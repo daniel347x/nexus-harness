@@ -5,6 +5,7 @@ pane restart, and the two same-origin HTTP routes.
 No native login is touched: the status reader and the restart process are injected, and a synthetic
 state directory under a temporary HOME keeps every write away from real state.
 """
+import scratch_settings
 import contextlib
 import http.client
 import json

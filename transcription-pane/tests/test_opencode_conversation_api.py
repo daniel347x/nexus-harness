@@ -1,4 +1,5 @@
 """Authenticated ephemeral upstream -> production Handler -> one mailbox -> unchanged inspector."""
+import scratch_settings
 import copy
 import importlib.util
 import json

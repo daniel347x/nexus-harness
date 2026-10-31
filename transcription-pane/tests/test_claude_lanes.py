@@ -1,4 +1,5 @@
 """U4.4: operation-local observers and history-independent Manager controls; inert hosts only."""
+import scratch_settings
 import json
 from pathlib import Path
 import struct

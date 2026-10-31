@@ -1,3 +1,4 @@
+import scratch_settings
 import http.client
 import json
 import sys

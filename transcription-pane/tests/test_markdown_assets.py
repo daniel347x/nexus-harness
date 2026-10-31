@@ -1,4 +1,5 @@
 """Local assets use the retained Handler without server/runtime configuration changes."""
+import scratch_settings
 import http.client
 from http.server import ThreadingHTTPServer
 from pathlib import Path

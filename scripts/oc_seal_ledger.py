@@ -1,7 +1,8 @@
-"""The local append-only seal index; absent or unreadable means unsealed.
+"""The Library's append-only seal index; absent or unreadable means unsealed.
 
 Only this module reads/writes the JSON lines. Readers cache by path, mtime and
-size; writers use one O_APPEND write and fsync, without locks or retries.
+size; writers use one O_APPEND write and fsync under the loader's WSL lock,
+without retries. Only the cut-over rewrites the ledger, under that same lock.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ import threading
 import time
 
 import oc_history_settings
+import mark_files
 
 
 _lock = threading.Lock()  # only the in-process reader cache, not the append path
@@ -25,22 +27,24 @@ _cache: dict[str, dict] = {}
 #   id=opc-history@oc_seal_ledger.append,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Append one seal-index JSON line at the settings path with one O_APPEND os.write then fsync; no lock file or retries and failures are left for the seal caller to report without undoing its seal.,
+#   comment=Append one Library seal-index JSON line under the settings' WSL seal lock with one O_APPEND write plus fsync; no retries. The same lock serializes cut-over rewrites; failures remain the seal caller's to report without undoing its seal.,
 # ]
 def append(core, sealed_at, seal, by):
-    """Append a seal in epoch milliseconds; the caller owns failure reporting."""
-    path = Path(oc_history_settings.load().seal_ledger_path)
+    """Append a seal in epoch milliseconds under its WSL lock; caller reports failures."""
+    settings = oc_history_settings.load()
+    path = Path(settings.mark_path('seals'))
     entry = {'core': core, 'sealed_at': sealed_at, 'seal': seal, 'by': by,
              'at': int(time.time() * 1000)}
     body = (json.dumps(entry, separators=(',', ':')) + '\n').encode('utf-8')
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        if os.write(fd, body) != len(body):
-            raise OSError('short seal-ledger append')
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    with mark_files.locked(settings.mark_lock('seals')):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            if os.write(fd, body) != len(body):
+                raise OSError('short seal-ledger append')
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def _entry(value):
@@ -58,12 +62,12 @@ def _entry(value):
 #   id=opc-history@oc_seal_ledger.read,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Latest well-formed line per program core in file order; absent or unreadable is empty and malformed lines are skipped; the in-process reader cache is keyed only by path and mtime/size with no expiry or cap.,
+#   comment=Read the Library ledger through the one loader: latest well-formed line per core in file order, absent/unreadable empty and malformed lines skipped. Reader cache stays keyed only by path and mtime/size, with no expiry or cap.,
 # ]
 def read() -> dict[str, dict]:
-    """Read the index, latest line in file order winning (not the largest clock)."""
+    """Read the Library index, latest line in file order winning (not the largest clock)."""
     global _cache_path, _cache_stamp, _cache
-    path = Path(oc_history_settings.load().seal_ledger_path)
+    path = Path(oc_history_settings.load().mark_path('seals'))
     with _lock:
         try:
             stat = path.stat()

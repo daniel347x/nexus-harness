@@ -6,6 +6,7 @@ creates no cockpit run state under an isolated HOME, no cockpit source remains
 on disk, and a native Claude UUID can only ever meet the explicit refusal --
 never the OpenCode Send bridge.
 """
+import scratch_settings
 import json
 import subprocess
 import sys

@@ -5,6 +5,21 @@ Claude host about every socket it guards. Every test therefore starts with OC_CL
 path where no host listens (a test that wants a host sets its own), and with the routing switch cleared.
 """
 import pytest
+import json
+
+
+@pytest.fixture(autouse=True)
+def _scratch_history_settings(tmp_path, monkeypatch):
+    """Keep every mark and lock away from live data, including partial test configs."""
+    import oc_history_settings
+    paths = {key: str(tmp_path / value) for key, value in (
+        ('library_dir', 'library'), ('lock_dir', 'locks'),
+        ('archive_path', 'history/archive.sqlite3'), ('export_dir', 'exports'))}
+    config = tmp_path / 'history-settings.json'
+    config.write_text(json.dumps(paths), encoding='utf-8')
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    for key in ('library_dir', 'lock_dir'):
+        monkeypatch.setitem(oc_history_settings.DEFAULTS, key, paths[key])
 
 
 @pytest.fixture(scope="session")

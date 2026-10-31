@@ -1,4 +1,5 @@
 """Inert durable host + actual ephemeral pane HTTP; no production socket/process."""
+import scratch_settings
 import base64
 import copy
 import http.client

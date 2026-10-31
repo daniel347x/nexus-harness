@@ -5,6 +5,7 @@ agent with no seat/worker/helper/conductor/warm/quick/program/fork ownership sta
 or a manager-sessions folder alone never makes one. `program_rows` projects every nonparked session;
 the one shared universe, not a second age filter here, decides which whole units a view lists.
 """
+import scratch_settings
 import sys
 import unittest
 from pathlib import Path

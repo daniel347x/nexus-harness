@@ -1,4 +1,5 @@
 """U06 real ephemeral HTTP with inert durable Manager intent/receipt transport."""
+import scratch_settings
 import copy
 import http.client
 import json

@@ -1,5 +1,6 @@
 """View's recent roots (the outer history): the ViewRoots store's rules on a scratch file, and GET/POST /api/view/roots
 through the shared Handler guard on an ephemeral loopback port."""
+import scratch_settings
 import http.client
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 
 from browser_scratch import scratch_dir
@@ -51,6 +53,35 @@ class StoreTests(unittest.TestCase):
 
     def visit(self, key, handle, **extra):
         return self.store.apply(change('visit', key=key, root=node(handle, **extra), device='phone'))
+
+    def test_v1_default_home_and_lock(self):
+        from oc_history_settings import load
+        settings, store = load(), ViewRoots()
+        self.assertEqual(store.path, pathlib.Path(settings.mark_path('view_roots')))
+        self.assertEqual(store.lock_path, pathlib.Path(settings.mark_lock('view_roots')))
+        self.assertEqual(ViewRoots(self.path).lock_path, store.lock_path)
+
+    def test_v2_interleaved_instances_wait_and_keep_both_roots(self):
+        from test_claude_launch import interleaved_writes
+        other = ViewRoots(self.path, clock=self.clock)
+        interleaved_writes(self, self.path,
+            lambda: self.visit('node:ap:ROOT01', '[ap:ROOT01]'),
+            lambda: other.apply(change('visit', key='node:ap:ROOT02', root=node('[ap:ROOT02]'))))
+        self.assertEqual({r['key'] for r in self.store.read()['roots']}, {'node:ap:ROOT01', 'node:ap:ROOT02'})
+
+    def test_v3_unreadable_apply_raises_with_bytes_unchanged(self):
+        self.visit('node:ap:ROOT01', '[ap:ROOT01]')
+        before, read_text = self.path.read_bytes(), pathlib.Path.read_text
+
+        def denied(path, *args, **kwargs):
+            if path == self.path:
+                raise PermissionError('denied')
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(pathlib.Path, 'read_text', denied):
+            with self.assertRaises(PermissionError):
+                self.store.apply(change('limit', limit=10))
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_missing_file_is_an_empty_list_with_the_default_limit(self):
         reply = self.store.read()
@@ -161,7 +192,7 @@ class StoreTests(unittest.TestCase):
         probe.chmod(0o600)
         if stat.S_IMODE(probe.stat().st_mode) == 0o600:  # a Windows drive (the shared scratch) keeps no modes
             self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
-            self.assertEqual(stat.S_IMODE(self.path.parent.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(self.store.lock_path.parent.stat().st_mode), 0o700)
         probe.unlink()
         self.assertEqual(json.loads(self.path.read_text())['schemaVersion'], 1)
         self.path.write_text('{not json')

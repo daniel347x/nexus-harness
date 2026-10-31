@@ -54,8 +54,8 @@ into a new program verdict.
 ```python
 from program_cards import ProgramCards, group, GROUPS, GROUP_TITLES
 
-cards = ProgramCards()  # uses oc_history_settings.load().pins_path's parent
-# Optional pins_path names the existing pins FILE; clock/warn are injectable.
+cards = ProgramCards()  # defaults from oc_history_settings.load(): mark_path('cards'), mark_lock('cards')
+# Optional folder/lock_dir override those defaults; clock/warn are injectable.
 card = await cards.write(wf, '[ap:ABC123]', by='forklift of Manager-Session-232',
                          purpose='…', owed=['Dan: try the result.'], kind='quick')
 card = await cards.write(wf, '[ap:ABC123]', by='Conductor -001', result='…', owed='none')
@@ -93,7 +93,7 @@ full without moving/replacing the card.
 
 ## Local projection
 
-`‹pins folder›/program-cards/‹CORE›.json`, exactly:
+`‹app-marks›/program-cards/‹CORE›.json`, exactly:
 
 ```text
 {schemaVersion: 1, core, root, card, title, kind: quick|full,
@@ -112,10 +112,11 @@ of quick_state, not another owner of its state or a second Owed record.
 Its `updated` stamp may be minute-, second- or ISO-precision (including a YAML
 datetime); the recorded precision is retained, not rounded to the minute.
 
-Writes hold `program-cards/CORE.lock` (fcntl flock; separate stable file, never
+Writes hold `‹lock_dir›/program-cards/CORE.lock` in WSL (fcntl flock; separate stable file, never
 the replaced JSON inode), read the live note before editing, then write the
-local file **only after Workflowy succeeds**. Replacement is atomic, 0600, in a
-0700 directory. A crash between Workflowy and local storage is healable, not a
+Library file **only after Workflowy succeeds**. Publication is atomic with
+read-back; E: mode bits are not asserted. Locks are 0600 in 0700 WSL folders.
+A crash between Workflowy and local storage is healable, not a
 reason to repeat a create blindly. Resume is the specified local-only lifecycle
 exception; it preserves text/provenance and never writes Workflowy or stars.
 
@@ -159,10 +160,12 @@ short-circuit the no-current-Result/resume rule, Owed, halt or Keep.
 
 ## Star store
 
-Every mutation in `SessionPins` uses its in-process lock **and** an fcntl sidecar
-file lock, with a fresh read inside, then atomically replaces the private 0600 JSON
-file. Active entries live in `pins`; unstar and Clear move whole **program** entries
-to `retained` in that same document (`{schemaVersion: 1, pins, retained?}`). Ordinary
+Every mutation in `SessionPins` uses its in-process lock **and** the WSL fcntl
+lock from `mark_lock('stars')`, with a fresh read inside, then atomically publishes
+the Library file from `mark_path('stars')` with read-back, without asserting E: mode bits.
+Active entries live in `pins`; unstar and Clear move whole **program** entries
+to `retained` in that same document (`{schemaVersion: 1, pins, retained?, lineage?}`).
+Every write carries `lineage` unchanged. Ordinary
 re-star restores the exact `pinned_at`, Keep and every other field; a never-starred
 program gets a new timestamp. Repeated stars preserve the active entry unchanged.
 `get`/`all` expose only active stars: retained records confer no live-list inclusion

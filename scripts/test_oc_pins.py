@@ -1,4 +1,4 @@
-"""Pins retain every key, use the settings path and replace atomically/private."""
+"""Library stars retain every key and lineage; strict verified writes take WSL locks."""
 import fcntl
 import json
 import os
@@ -14,6 +14,7 @@ from unittest.mock import patch
 import pytest
 
 import oc_pins
+import oc_history_settings
 from oc_pins import SessionPins, star_new_program
 
 
@@ -44,9 +45,9 @@ SESSION = 'session:claude:cc-01234567-89ab-cdef-0123-456789abcdef'
 
 
 def test_settings_path_and_set_unset(tmp_path, monkeypatch):
-    path = tmp_path / 'private' / 'pins.json'
+    path = tmp_path / 'library' / 'app-marks' / 'session-pins.json'
     config = tmp_path / 'settings.json'
-    config.write_text(json.dumps({'pins_path': str(path)}))
+    config.write_text(json.dumps({'library_dir': str(tmp_path / 'library'), 'lock_dir': str(tmp_path / 'locks')}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     pins = SessionPins(clock=lambda: 123.456)
     assert pins.path == path and pins.all() == {}
@@ -77,6 +78,7 @@ def test_bad_key_raises_before_writing(tmp_path, key):
 def test_atomic_owner_only_replace(tmp_path):
     path = tmp_path / 'private' / 'pins.json'
     path.parent.mkdir(mode=0o755)
+    folder_mode = stat.S_IMODE(path.parent.stat().st_mode)
     pins = SessionPins(path)
     replace = os.replace
     observations = []
@@ -85,16 +87,16 @@ def test_atomic_owner_only_replace(tmp_path):
         observations.append(json.loads(Path(source).read_text()))
         assert Path(source).parent == path.parent
         assert stat.S_IMODE(Path(source).stat().st_mode) == 0o600
-        assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+        assert stat.S_IMODE(path.parent.stat().st_mode) == folder_mode  # never chmod the data folder
         replace(source, target)
 
-    with patch('oc_pins.os.replace', side_effect=observed_replace), \
-            patch('oc_pins.os.fsync', wraps=os.fsync) as fsync:
+    with patch('mark_files.os.replace', side_effect=observed_replace), \
+            patch('mark_files.os.fsync', wraps=os.fsync) as fsync:
         pins.set('program:5CKYAT')
     assert fsync.call_count == 1 and observations[0]['schemaVersion'] == 1
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     # The JSON file is replaced; its fcntl sidecar is a separate, surviving file.
-    assert sorted(item.name for item in path.parent.iterdir()) == ['pins.json', 'pins.json.lock']
+    assert sorted(item.name for item in path.parent.iterdir()) == ['pins.json']
 
 
 def test_missing_malformed_and_unreadable_are_empty(tmp_path):
@@ -189,16 +191,17 @@ def test_sidecar_lock_is_separate_private_and_survives_replace(tmp_path):
     pins = SessionPins(path)
     pins.set('program:5CKYAT')
     lock = pins.lock_path
-    assert lock == path.with_name('pins.json.lock') and lock != path
+    assert lock == Path(oc_history_settings.load().mark_lock('stars')) and lock != path
     assert stat.S_IMODE(lock.stat().st_mode) == 0o600
-    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(lock.parent.stat().st_mode) == 0o700
     inode, before = lock.stat().st_ino, path.read_bytes()
     pins.set(SESSION)
     assert path.read_bytes() != before and lock.stat().st_ino == inode
-    assert sorted(item.name for item in path.parent.iterdir()) == ['pins.json', 'pins.json.lock']
+    assert sorted(item.name for item in path.parent.iterdir()) == ['pins.json']
 
 
 def test_every_mutation_holds_the_sidecar_lock(tmp_path, monkeypatch):
+    import mark_files
     pins = SessionPins(tmp_path / 'pins.json', clock=lambda: 1)
     pins.set('program:5CKYAT')
     calls, real_flock = [], fcntl.flock
@@ -207,16 +210,17 @@ def test_every_mutation_holds_the_sidecar_lock(tmp_path, monkeypatch):
         calls.append(operation)
         return real_flock(fd, operation)
 
-    monkeypatch.setattr(oc_pins, 'fcntl', SimpleNamespace(
+    monkeypatch.setattr(mark_files, 'fcntl', SimpleNamespace(
         flock=observed, LOCK_EX=fcntl.LOCK_EX, LOCK_UN=fcntl.LOCK_UN))
     pins.set('program:AAAAAA')
     pins.mark('program:AAAAAA', 'keep')
     pins.remove_many(['program:AAAAAA'])
     pins.restore({'program:AAAAAA': {'pinned_at': 1, 'mark': 'keep'}})
-    assert calls == [fcntl.LOCK_EX, fcntl.LOCK_UN] * 4
+    assert calls == [fcntl.LOCK_EX] * 4  # closing the context's fd releases its flock
 
 
 def test_interprocess_lost_update_is_impossible(tmp_path, monkeypatch):
+    import mark_files
     path = tmp_path / 'pins.json'
     ready, go = tmp_path / 'child-ready', tmp_path / 'child-go'
     script = tmp_path / 'child.py'
@@ -237,7 +241,7 @@ def test_interprocess_lost_update_is_impossible(tmp_path, monkeypatch):
             attempted.set()
             return real_flock(fd, operation)
 
-        monkeypatch.setattr(oc_pins, 'fcntl', SimpleNamespace(
+        monkeypatch.setattr(mark_files, 'fcntl', SimpleNamespace(
             flock=observed, LOCK_EX=fcntl.LOCK_EX, LOCK_UN=fcntl.LOCK_UN))
         written = []
 
@@ -330,7 +334,7 @@ def test_retained_program_entries_survive_fresh_locked_atomic_writes(tmp_path):
         writes.append(value)
         replace(source, target)
 
-    with patch('oc_pins.os.replace', side_effect=observed_replace):
+    with patch('mark_files.os.replace', side_effect=observed_replace):
         stale.set('program:SECOND')
     assert len(writes) == 1 and writes[0]['pins'] == {'program:SECOND': {'pinned_at': 2}}
     first.set('program:FIRST1')
@@ -369,6 +373,114 @@ def test_program_clear_restar_then_undo_keeps_newer_active_fields(tmp_path):
     pins.set('program:5CKYAT', False)
     pins.set('program:5CKYAT')
     assert pins.get('program:5CKYAT') == {'pinned_at': 0.5, 'extra': ['exact']}
+
+
+def test_p1_library_defaults_and_wsl_lock_even_for_explicit_path(tmp_path):
+    settings = oc_history_settings.load()
+    pins = SessionPins()
+    assert pins.path == Path(settings.mark_path('stars'))
+    assert pins.lock_path == Path(settings.mark_lock('stars'))
+    explicit = SessionPins(tmp_path / 'elsewhere' / 'stars.json')
+    assert explicit.lock_path == pins.lock_path
+    pins.set('program:ABC123')
+    assert not list(Path(settings.library_dir).rglob('*.lock'))
+    assert pins.lock_path.is_file()
+
+
+def test_p2_lineage_survives_every_mutation(tmp_path):
+    path = tmp_path / 'stars.json'
+    lineage = {'from': 'cutover', 'at': 123.5, 'extra': ['verbatim']}
+    path.write_text(json.dumps({'schemaVersion': 1, 'pins': {}, 'lineage': lineage}))
+    pins = SessionPins(path, clock=lambda: 5)
+    for change in (lambda: pins.set('program:ABC123'), lambda: pins.mark('program:ABC123', 'keep'),
+                   lambda: pins.remove_many(['program:ABC123']),
+                   lambda: pins.restore({'program:ABC123': {'pinned_at': 5, 'mark': 'keep'}})):
+        change()
+        assert json.loads(path.read_text())['lineage'] == lineage
+
+
+def test_p3_standing_is_fresh_and_distinguishes_every_state(tmp_path, monkeypatch):
+    path = tmp_path / 'stars.json'
+    pins = SessionPins(path)
+    assert pins.standing() == {'state': 'absent', 'pins': {}, 'path': str(path), 'detail': ''}
+    pins.set('program:ABC123')
+    assert pins.standing()['state'] == 'no-lineage'
+    data = json.loads(path.read_text())
+    for bad in (None, {}, {'from': '', 'at': 1}, {'from': 'cutover', 'at': True}):
+        path.write_text(json.dumps({**data, 'lineage': bad}))
+        assert pins.standing()['state'] == 'no-lineage'
+    path.write_text(json.dumps({**data, 'lineage': {'from': 'cutover', 'at': 1}}))
+    assert pins.standing()['state'] == 'ok'
+    assert pins.standing()['pins'] == {'program:ABC123': {'pinned_at': data['pins']['program:ABC123']['pinned_at']}}
+    read_text = Path.read_text
+    monkeypatch.setattr(Path, 'read_text', lambda self, *a, **k: (_ for _ in ()).throw(PermissionError('denied'))
+                        if self == path else read_text(self, *a, **k))
+    assert pins.standing()['state'] == 'unreadable' and 'denied' in pins.standing()['detail']
+    monkeypatch.setattr(Path, 'read_text', read_text)
+    for text in ('{', '', '[]'):
+        path.write_text(text)
+        standing = pins.standing()
+        assert standing['state'] == 'unreadable' and standing['pins'] == {} and standing['detail']
+    path.unlink()
+    assert pins.standing()['state'] == 'absent'
+
+
+@pytest.mark.parametrize('operation', ['set', 'mark', 'remove_many', 'restore'])
+def test_p4_unreadable_mutation_leaves_bytes_unchanged(tmp_path, monkeypatch, operation):
+    path = tmp_path / 'stars.json'
+    path.write_text('{"schemaVersion":1,"pins":{"program:ABC123":{"pinned_at":1}}}')
+    before = path.read_bytes()
+    pins = SessionPins(path)
+    read_text = Path.read_text
+    monkeypatch.setattr(Path, 'read_text', lambda self, *a, **k: (_ for _ in ()).throw(PermissionError('denied'))
+                        if self == path else read_text(self, *a, **k))
+    changes = {'set': lambda: pins.set('program:NEW001'), 'mark': lambda: pins.mark('program:ABC123', 'keep'),
+               'remove_many': lambda: pins.remove_many(['program:ABC123']),
+               'restore': lambda: pins.restore({'program:NEW001': {'pinned_at': 2}})}
+    with pytest.raises(PermissionError, match='denied'):
+        changes[operation]()
+    assert path.read_bytes() == before
+
+
+def test_p5_unparseable_mutation_preserves_bytes_without_lineage(tmp_path):
+    path = tmp_path / 'stars.json'
+    path.write_bytes(b'{not json')
+    pins = SessionPins(path)
+    pins.set('program:ABC123')
+    saved = list(tmp_path.glob('stars.json.unreadable-*'))
+    assert len(saved) == 1 and saved[0].read_bytes() == b'{not json'
+    assert pins.standing()['state'] == 'no-lineage'
+    assert 'lineage' not in json.loads(path.read_text())
+
+
+def test_p6_data_fchmod_failure_is_tolerated(tmp_path, monkeypatch):
+    path = tmp_path / 'library' / 'stars.json'
+    pins = SessionPins(path)
+    fchmod = os.fchmod
+
+    def refused(fd, mode):
+        target = Path(os.readlink(f'/proc/self/fd/{fd}'))
+        if target.parent == path.parent and target.name.startswith('.'):
+            raise OSError('DrvFs modes')
+        return fchmod(fd, mode)
+
+    monkeypatch.setattr(os, 'fchmod', refused)
+    pins.set('program:ABC123')
+    assert pins.get('program:ABC123')
+
+
+def test_p7_legacy_wsl_stars_are_never_used_even_at_birth(tmp_path, monkeypatch):
+    monkeypatch.setenv('HOME', str(tmp_path / 'home'))
+    legacy = Path.home() / '.local/state/opencode-companion/transcription-pane/session-pins.json'
+    legacy.parent.mkdir(parents=True)
+    legacy.write_bytes(b'{"schemaVersion":1,"pins":{"program:OLD001":{"pinned_at":1}}}')
+    before = legacy.read_bytes()
+    pins = SessionPins()
+    assert pins.all() == {}
+    star_new_program('[ap:NEW001]')
+    assert set(pins.all()) == {'program:NEW001'}
+    assert pins.path == Path(oc_history_settings.load().mark_path('stars'))
+    assert legacy.read_bytes() == before
 
 
 def test_session_unstar_still_discards_the_entry(tmp_path):

@@ -1,5 +1,6 @@
 """📦 History's server half (MasterSpec [ap:UHKPV1] §3.8): /api/history/* through the real Handler over §3 fixture
 archives the tests build themselves (history_fixture: §3.3's DDL; the archiver is never imported)."""
+import scratch_settings
 import hashlib
 import http.client
 import json
@@ -91,7 +92,10 @@ class Pane(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.path = Path(self.temp.name) / 'history' / 'archive.sqlite3'
         config = Path(self.temp.name) / 'session-history.json'
-        config.write_text(json.dumps({'archive_path': str(self.path)}), encoding='utf-8')
+        config.write_text(json.dumps({'archive_path': str(self.path),
+                                      'library_dir': str(Path(self.temp.name) / 'library'),
+                                      'lock_dir': str(Path(self.temp.name) / 'locks'),
+                                      'export_dir': str(Path(self.temp.name) / 'exports')}), encoding='utf-8')
         self.env = mock.patch.dict(os.environ, {'OC_SESSION_HISTORY_CONFIG': str(config)})
         self.env.start()
         self.reader = HistoryArchive()

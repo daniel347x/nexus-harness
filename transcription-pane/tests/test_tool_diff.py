@@ -1,4 +1,5 @@
 """Offline Diff v1 evidence, not input-only previews or filesystem reconstruction."""
+import scratch_settings
 import copy
 import json
 from pathlib import Path

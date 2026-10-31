@@ -1,4 +1,6 @@
 """Actual-wire cards API, isolated stores and inert Workflowy; never the live pane."""
+import scratch_settings
+from dataclasses import replace
 import fcntl
 import http.client
 from http.server import ThreadingHTTPServer
@@ -15,16 +17,19 @@ import server
 from oc_pins import SessionPins
 from program_cards import ProgramCards, render_note
 from universe import UniverseEvidence
+from oc_history_settings import load
 
 
 class CardsRoutes(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.path = Path(self.temp.name) / 'session-pins.json'
-        self.pins = SessionPins(self.path, clock=lambda: 1234.5)
-        self.cards = ProgramCards(self.path)
+        settings = replace(load(), library_dir=str(Path(self.temp.name) / 'library'),
+                           lock_dir=str(Path(self.temp.name) / 'locks'))
+        self.path = Path(settings.mark_path('stars'))
+        self.pins = SessionPins(self.path, settings.mark_lock('stars'), clock=lambda: 1234.5)
+        self.cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
         self.ledger = {}
-        self.evidence = UniverseEvidence(pins=self.pins, ledger=lambda: self.ledger)
+        self.evidence = UniverseEvidence(settings=settings, pins=self.pins, ledger=lambda: self.ledger)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.session_pins = self.pins
         self.httpd.program_cards = self.cards
@@ -65,7 +70,7 @@ class CardsRoutes(unittest.TestCase):
                  'owed': {'items': list(owed), 'at': at, 'by': 'fixture'} if owed is not None else None,
                  'state_seen': None, 'resumed_at': None, 'workflowy_modified': at,
                  'written_at': at, 'source': 'write'}
-        self.cards.folder.mkdir(exist_ok=True)
+        self.cards.folder.mkdir(parents=True, exist_ok=True)
         (self.cards.folder / f'{core}.json').write_text(json.dumps(value), encoding='utf-8')
         if starred:
             self.pins.set('program:' + core)

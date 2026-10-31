@@ -1,4 +1,5 @@
 """U06b inert stream/history/activity contracts; no native process or production IPC."""
+import scratch_settings
 import json
 import hashlib
 import http.client

@@ -1,4 +1,5 @@
 """U4 negative postconditions and cheap retained-prefix injection; never a live host."""
+import scratch_settings
 from pathlib import Path
 import subprocess
 import unittest

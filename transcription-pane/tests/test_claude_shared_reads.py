@@ -1,4 +1,5 @@
 """U4.4 shared viewer reads/disconnects: ephemeral HTTP and inert host fixtures only."""
+import scratch_settings
 import http.client
 import json
 import socket

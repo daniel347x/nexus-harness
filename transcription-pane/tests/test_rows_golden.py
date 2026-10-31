@@ -2,6 +2,7 @@
 
 ROWS_GOLDEN_WRITE=1 python3 -m unittest discover -s transcription-pane/tests -p test_rows_golden.py
 """
+import scratch_settings
 import copy
 import json
 import os

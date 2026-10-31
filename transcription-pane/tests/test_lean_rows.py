@@ -1,4 +1,5 @@
 """The lean outline of an events page (lean_rows; ?lean=1 on the Claude and OpenCode events routes) for the rounds map."""
+import scratch_settings
 import copy
 import importlib.util
 import json

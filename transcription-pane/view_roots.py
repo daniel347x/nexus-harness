@@ -1,8 +1,9 @@
 """View's recent roots (the outer history): the roots View showed most recently, each kept with its own inner history
 and Dan's note on why it mattered, in one JSON file on the pane server, so the phone and the desktop share them.
 
-Storage: ~/.local/state/opencode-companion/transcription-pane/view-roots.json (0600 in a 0700 folder, atomic
-replace). The browser owns what a root and an inner-history entry are (view-history.js cleans them on the way in);
+Storage: the Library file from mark_path('view_roots'), with its lock in WSL
+from mark_lock('view_roots'). Mutations read strictly and publish atomically with
+read-back, without asserting E: mode bits. The browser owns root and inner-entry shapes;
 this store only checks their shape and size, orders them (the most recently used first: shown, or dug into), keeps
 at most `limit` of them plus up to NOTED_MAX older ones that carry a note (a note keeps a root), and answers each
 change with the list. One root's inner history travels whole only when it is asked for (visit, open); the list
@@ -12,14 +13,17 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
+import sys
 import threading
 import time
 
-ROOTS_PATH = Path.home() / '.local/state/opencode-companion/transcription-pane/view-roots.json'
+_SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
+if _SCRIPTS not in sys.path:
+    sys.path.insert(0, _SCRIPTS)
+import mark_files
+import oc_history_settings
 LIMITS = (10, 20, 30, 50, 100)
 DEFAULT_LIMIT = 30
 NOTED_MAX = 100          # roots with a note kept beyond the limit
@@ -157,28 +161,36 @@ def _used(root):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One shared Recent-roots store: private atomic JSON with inner histories, cursors, notes and use order intact. Visit/open/save/note/remove/limit retain their existing rules; describe enriches only missing root name/description/version in bounded cache-only batches outside the store lock, then merges against current identities without resurrecting removed roots. Older pages cannot erase enriched metadata; GET never waits for the daemon.,
+#   comment=One Library Recent-roots store with a WSL flock and strict verified mutations; inner histories/cursors/notes/use order and limits stay intact. describe resolves bounded cache-only metadata outside the locks then strictly rereads and merges current identities, never resurrecting removals. GET stays display-only and never waits for the daemon.,
 # ]
 class ViewRoots:
-    """Root keys -> {entries, cursor, note, device, created, visited, saved, noted}; the list plus its limit."""
+    """Library roots and limit; thread + WSL locks protect strict verified mutations."""
 
-    def __init__(self, path=None, clock=time.time):
-        self.path = Path(path if path is not None else ROOTS_PATH)
+    def __init__(self, path=None, lock_path=None, clock=time.time):
+        settings = oc_history_settings.load() if path is None or lock_path is None else None
+        self.path = Path(path if path is not None else settings.mark_path('view_roots'))
+        self.lock_path = Path(lock_path if lock_path is not None else settings.mark_lock('view_roots'))
         self.clock = clock
         self.lock = threading.Lock()
         self._cache, self._stamp = None, None
 
-    def _read(self):
+    def _read(self, strict=False):
         try:
             stat = self.path.stat()
-        except OSError:
+        except OSError as error:
+            if strict and not isinstance(error, FileNotFoundError):
+                raise
             self._cache, self._stamp = {'limit': DEFAULT_LIMIT, 'roots': []}, None
             return self._cache
         stamp = (stat.st_mtime_ns, stat.st_size)
-        if stamp != self._stamp or self._cache is None:
+        if strict or stamp != self._stamp or self._cache is None:
             data = {'limit': DEFAULT_LIMIT, 'roots': []}
+            state, raw, error = mark_files.read_document(self.path)
+            if strict and state == 'unreadable':
+                raise error
+            if strict and state == 'unparseable':
+                mark_files.preserve_unreadable(self.path)
             try:
-                raw = json.loads(self.path.read_text(encoding='utf-8'))
                 if isinstance(raw, dict):
                     if raw.get('limit') in LIMITS:
                         data['limit'] = raw['limit']
@@ -202,20 +214,8 @@ class ViewRoots:
         return self._cache
 
     def _write(self, data):
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.path.parent.chmod(0o700)
         body = json.dumps({'schemaVersion': 1, **data}, ensure_ascii=False, indent=1).encode('utf-8')
-        fd, temp = tempfile.mkstemp(prefix='.view-roots-', dir=str(self.path.parent))
-        try:
-            with os.fdopen(fd, 'wb') as target:
-                os.fchmod(target.fileno(), 0o600)
-                target.write(body)
-                target.flush()
-                os.fsync(target.fileno())
-            os.replace(temp, self.path)
-        finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
+        mark_files.publish(self.path, body)
         self._stamp = None
 
     @staticmethod
@@ -248,10 +248,10 @@ class ViewRoots:
     #   id=opc-pane@ViewRoots.describe,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Metadata-only backfill for up to 12 listed roots: take identities under the store lock, resolve distinct roots from cache/config outside it, then reread and merge only name/description/version. Keeps concurrent notes/history/use order, never resurrects removals, and persists successful reads once.,
+    #   comment=Metadata-only backfill for up to 12 listed roots: snapshot identities under the thread lock, resolve cache/config outside it, then strictly reread under thread + WSL locks and merge only name/description/version through verified publication. Keeps notes/history/use order and never resurrects removals.,
     # ]
     def describe(self, args, read_metadata):
-        """Backfill old roots once, fail-soft; resolver reads node cache/group config only, never live Workflowy."""
+        """Resolve cache-only metadata fail-soft; merge under the WSL flock with a strict fresh read."""
         if not isinstance(args, dict) or set(args) != {'schemaVersion', 'op', 'keys'} or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1 or args.get('op') != 'describe':
             raise ValueError('describe takes exactly schemaVersion 1, op and keys')
         keys = args['keys']
@@ -277,9 +277,9 @@ class ViewRoots:
             except Exception:
                 # Cosmetic metadata must never refuse a root, erase old text or prevent later roots from succeeding.
                 continue
-        with self.lock:
+        with self.lock, mark_files.locked(self.lock_path):
             self._stamp = None
-            data = copy.deepcopy(self._read())
+            data = copy.deepcopy(self._read(strict=True))
             changed = False
             for key, target, metadata in changes:
                 found = next((r for r in data['roots'] if r['key'] == key), None)
@@ -318,10 +318,10 @@ class ViewRoots:
             raise ValueError(f'a note is text of at most {NOTE_MAX} characters')
         if op == 'limit' and args['limit'] not in LIMITS:
             raise ValueError('limit is one of ' + ', '.join(map(str, LIMITS)))
-        with self.lock:
+        with self.lock, mark_files.locked(self.lock_path):
             # Re-read on a change, so another page's completed replace is kept.
             self._stamp = None
-            data = copy.deepcopy(self._read())
+            data = copy.deepcopy(self._read(strict=True))
             now = self.clock()
             found = next((r for r in data['roots'] if r['key'] == key), None) if key else None
             opened = None

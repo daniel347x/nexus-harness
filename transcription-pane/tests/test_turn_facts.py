@@ -1,4 +1,5 @@
 """Model and thinking-level labels: only what each native record states, never a default or a guess."""
+import scratch_settings
 import http.client
 import json
 import sys

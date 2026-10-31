@@ -36,6 +36,7 @@ import oc_quick  # noqa: E402
 import oc_seat  # noqa: E402
 import oc_view  # noqa: E402
 from oc_pins import SessionPins
+import mark_files
 import build_manager_quick_agent as manager_quick  # noqa: E402
 from oc_client import parse_model_ref  # noqa: E402
 
@@ -45,9 +46,9 @@ AUTH = "Dan, Manager-Session-163, 2026-10-10 — 'go ahead, and don't overbuild 
 @pytest.fixture(autouse=True)
 def isolated_pins(tmp_path, monkeypatch):
     """Every CLI test uses a temporary store, never Dan's real favorites."""
-    path = tmp_path / 'private' / 'pins.json'
+    path = tmp_path / 'library' / 'app-marks' / 'session-pins.json'
     config = tmp_path / 'history-settings.json'
-    config.write_text(json.dumps({'pins_path': str(path)}))
+    config.write_text(json.dumps({'library_dir': str(tmp_path / 'library'), 'lock_dir': str(tmp_path / 'locks')}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     return SessionPins(path)
 
@@ -777,7 +778,7 @@ def test_every_quick_route_stars_at_root_birth_before_job_or_sessions(
     if mode == 'unwritable':
         def fail_replace(*args):
             raise PermissionError('store is read-only')
-        monkeypatch.setattr(oc_pins.os, 'replace', fail_replace)
+        monkeypatch.setattr(mark_files.os, 'replace', fail_replace)
     assert oc_quick.main() == 0
     out = capsys.readouterr().out
     if mode == 'dry':

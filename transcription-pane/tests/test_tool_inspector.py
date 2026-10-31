@@ -2,6 +2,7 @@
 
 Never uses live OpenCode, installed service credentials, browser actions or paid requests.
 """
+import scratch_settings
 import copy
 import email.message
 import importlib.util

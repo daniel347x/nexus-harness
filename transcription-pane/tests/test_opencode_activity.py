@@ -1,4 +1,5 @@
 """Fast busy/call AND location-owned shell observations, including idle owners, without histories or outputs."""
+import scratch_settings
 import http.client
 import json
 import sys
@@ -360,8 +361,8 @@ class ActivityReader(unittest.TestCase):
                  'metadata': {'sessionID': SID_A}, 'time': {'started': NOW * 1000}}
         fake = FakeOpenCode(shells={'/default': [shell]})
         with tempfile.TemporaryDirectory() as home:
-            settings = replace(load(), pins_path=str(Path(home) / 'pins.json'))
-            universe = UniverseEvidence(settings=settings, pins=SessionPins(settings.pins_path), ledger=lambda: {})
+            settings = replace(load(), library_dir=str(Path(home) / 'library'), lock_dir=str(Path(home) / 'locks'))
+            universe = UniverseEvidence(settings=settings, ledger=lambda: {})
             clock = [NOW]
             reader = OpenCodePrograms(request=fake, clock=lambda: clock[0], spawn=lambda work: work(), universe_state=universe)
             old = NOW - 200 * 86400

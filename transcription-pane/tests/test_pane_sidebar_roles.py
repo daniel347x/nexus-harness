@@ -1,6 +1,7 @@
 """Round 6 sidebar: every session's real role (host registry + seat labels, a host twin's role,
 else the working folder), the Manager-Session label for Managers only, and a sidebar rename
 through the same display-only name store New Manager writes. Inert host, temporary transcripts."""
+import scratch_settings
 import http.client
 import json
 import re

@@ -4,6 +4,7 @@ Inert transport only: a recording fake host client, a fake launcher built on the
 launcher's exact request builder, temporary name stores. No production socket, process, prompt
 publication or inference.
 """
+import scratch_settings
 import argparse
 import http.client
 import json
@@ -66,6 +67,132 @@ def fake_run_launch(names, seen):
             model=args.model, effort=args.effort))
         return {'status': 'launch_requested', 'sent': False, 'warnings': [], 'record': record}
     return run
+
+
+def interleaved_writes(case, path, first, second):
+    """Pause the first publish while the second instance must wait on the same flock."""
+    ready, release, attempted = threading.Event(), threading.Event(), threading.Event()
+    errors = []
+    replace = os.replace
+
+    def pause(source, target):
+        if threading.current_thread().name == 'mark-first' and Path(target) == path:
+            ready.set()
+            if not release.wait(5):
+                raise AssertionError('first publish was not released')
+        return replace(source, target)
+
+    def work(change, signal=False):
+        if signal:
+            attempted.set()
+        try:
+            change()
+        except BaseException as error:
+            errors.append(error)
+
+    one = threading.Thread(target=work, args=(first,), name='mark-first')
+    two = threading.Thread(target=work, args=(second, True), name='mark-second')
+    with patch.object(os, 'replace', side_effect=pause):
+        try:
+            one.start()
+            case.assertTrue(ready.wait(5), repr(errors))
+            two.start()
+            case.assertTrue(attempted.wait(5))
+            two.join(.2)
+            blocked = two.is_alive()
+        finally:
+            release.set()
+            one.join(5)
+            if two.ident is not None:
+                two.join(5)
+    case.assertTrue(blocked, 'second writer did not wait for the first read/publish')
+    case.assertFalse(one.is_alive() or two.is_alive())
+    case.assertEqual(errors, [])
+
+
+class LibraryStores(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        config = self.root / 'history.json'
+        config.write_text(json.dumps({key: str(self.root / value) for key, value in (
+            ('library_dir', 'library'), ('lock_dir', 'locks'),
+            ('archive_path', 'archive.sqlite3'), ('export_dir', 'exports'))}))
+        env = patch.dict(os.environ, {'OC_SESSION_HISTORY_CONFIG': str(config)})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_nm1_names_home_and_lock(self):
+        from oc_history_settings import load
+        settings, names = load(), SessionNames()
+        self.assertEqual(names.path, Path(settings.mark_path('names')))
+        self.assertEqual(names.lock_path, Path(settings.mark_lock('names')))
+        self.assertEqual(SessionNames(self.root / 'other.json').lock_path, names.lock_path)
+        names.set(NEW, 'A name')
+        self.assertTrue(names.lock_path.is_file())
+        self.assertEqual(list(Path(settings.library_dir).rglob('*.lock')), [])
+
+    def test_nm2_names_interleaved_instances_keep_both_changes(self):
+        path = self.root / 'names.json'
+        first, second = SessionNames(path), SessionNames(path)
+        interleaved_writes(self, path, lambda: first.set(NEW, 'First'), lambda: second.set(OLD, 'Second'))
+        self.assertEqual(first.all(), {NEW: 'First', OLD: 'Second'})
+        first.forget(NEW)
+        self.assertEqual(second.all(), {OLD: 'Second'})
+
+    def test_nm3_first_messages_home_lock_and_unreadable_write(self):
+        from oc_history_settings import load
+        settings, messages = load(), FirstMessages()
+        self.assertEqual(messages.path, Path(settings.mark_path('first_messages')))
+        self.assertEqual(messages.lock_path, Path(settings.mark_lock('first_messages')))
+        messages.set({'manager': 'Saved'})
+        before, read_text = messages.path.read_bytes(), Path.read_text
+
+        def denied(path, *args, **kwargs):
+            if path == messages.path:
+                raise PermissionError('denied')
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', denied):
+            self.assertEqual(messages.get()['manager'], DEFAULT_FIRST_MESSAGES['manager'])
+            with self.assertRaises(PermissionError):
+                messages.set({'subSession': 'Changed'})
+        self.assertEqual(messages.path.read_bytes(), before)
+
+    def test_nm4_first_messages_interleaved_instances_keep_both_changes(self):
+        path = self.root / 'messages.json'
+        first, second = FirstMessages(path), FirstMessages(path)
+        interleaved_writes(self, path, lambda: first.set({'manager': 'First'}),
+                           lambda: second.set({'subSession': 'Second'}))
+        self.assertEqual(first.get()['manager'], 'First')
+        self.assertEqual(first.get()['subSession'], 'Second')
+
+    def test_names_strict_mutations_and_first_message_preservation(self):
+        for operation in ('set', 'forget'):
+            with self.subTest(operation=operation):
+                path = self.root / f'{operation}.json'
+                names = SessionNames(path)
+                names.set(NEW, 'Saved')
+                before, read_text = path.read_bytes(), Path.read_text
+
+                def denied(target, *args, **kwargs):
+                    if target == path:
+                        raise PermissionError('denied')
+                    return read_text(target, *args, **kwargs)
+
+                change = (lambda: names.set(OLD, 'Changed')) if operation == 'set' else lambda: names.forget(NEW)
+                with patch.object(Path, 'read_text', denied):
+                    with self.assertRaises(PermissionError):
+                        change()
+                self.assertEqual(path.read_bytes(), before)
+                path.write_bytes(b'{broken')
+                change()
+                self.assertEqual(next(path.parent.glob(path.name + '.unreadable-*')).read_bytes(), b'{broken')
+        messages = FirstMessages(self.root / 'broken-messages.json')
+        messages.path.write_bytes(b'{broken')
+        messages.set({'manager': 'New'})
+        self.assertEqual(next(self.root.glob('broken-messages.json.unreadable-*')).read_bytes(), b'{broken')
 
 
 class NamesAndDefaults(unittest.TestCase):

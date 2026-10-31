@@ -4,6 +4,7 @@ Every native read, activation and executor is injected; only temporary SQLite st
 an ephemeral loopback Handler server are used. No login, credential store, quota endpoint,
 OpenCode singleton, host restart or paid request is touched.
 """
+import scratch_settings
 from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 import json

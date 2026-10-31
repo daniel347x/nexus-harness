@@ -1,4 +1,5 @@
 """Desktop gates over real ephemeral HTTP, with an authenticated inert OpenCode upstream."""
+import scratch_settings
 import http.client
 import json
 from pathlib import Path

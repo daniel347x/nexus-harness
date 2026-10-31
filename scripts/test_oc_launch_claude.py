@@ -100,11 +100,11 @@ def env(tmp_path, monkeypatch):
     test installs them (a Claude launch must never create an OpenCode session)."""
     host = ConductorHost(tmp_path)
     wf = FakeWorkflowy(root_note())
-    pins_path = tmp_path / 'private' / 'pins.json'
+    star_path = tmp_path / 'library' / 'app-marks' / 'session-pins.json'
     config = tmp_path / 'history-settings.json'
-    config.write_text(json.dumps({'pins_path': str(pins_path)}))
+    config.write_text(json.dumps({'library_dir': str(tmp_path / 'library'), 'lock_dir': str(tmp_path / 'locks')}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
-    ns = SimpleNamespace(host=host, wf=wf, sessions=[], status={}, created=[], cards=[], pins=SessionPins(pins_path))
+    ns = SimpleNamespace(host=host, wf=wf, sessions=[], status={}, created=[], cards=[], pins=SessionPins(star_path))
     async def card(wf, root, **kwargs):
         ns.cards.append((root, kwargs))
     monkeypatch.setattr(oc_launch, 'write_birth', card)
@@ -595,13 +595,13 @@ def test_even_an_empty_registry_resume_is_not_a_birth(env, monkeypatch, mode):
 @pytest.mark.parametrize('backend', ['claude', 'opencode'])
 @pytest.mark.parametrize('adopt', [False, True])
 def test_unwritable_store_warns_once_and_full_launch_still_succeeds(env, monkeypatch, backend, adopt):
-    import oc_pins
+    import mark_files
     env.wf.note = root_note(oc_launch.compose_row(1, 'seeded', False, AUTH, [], '    ') if adopt else '')
     kw = birth_backend(env, monkeypatch, backend)
 
     def fail_replace(*args):
         raise PermissionError('store is read-only')
-    monkeypatch.setattr(oc_pins.os, 'replace', fail_replace)
+    monkeypatch.setattr(mark_files.os, 'replace', fail_replace)
     code, out = launch(seeded=True, resume=False, **kw)
     assert code == 0, out
     assert out.count('⚠️ program [ap:PROG01] was not starred') == 1 and 'store is read-only' in out

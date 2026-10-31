@@ -2,6 +2,7 @@
 
 Every host call charges a deterministic fake clock patched into claude_live; nothing sleeps in real time
 and no production socket or process is touched."""
+import scratch_settings
 import base64
 import json
 import time

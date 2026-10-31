@@ -1,4 +1,5 @@
 """Whole V2 conversation, raw-size authority, cursor/topology and byte-bound contracts."""
+import scratch_settings
 import copy
 import json
 import pathlib

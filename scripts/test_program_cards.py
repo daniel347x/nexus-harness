@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 
 import program_cards as pc
+from oc_history_settings import load
 
 
 CORE = 'ABC123'
@@ -90,7 +91,8 @@ def record(note=None, **extra):
 
 
 def store(tmp_path, *, clock=None):
-    return pc.ProgramCards(tmp_path / 'private' / 'pins.json', clock=clock or (lambda: AT + 120))
+    return pc.ProgramCards(tmp_path / 'library' / 'app-marks' / 'program-cards', tmp_path / 'locks' / 'program-cards',
+                           clock=clock or (lambda: AT + 120))
 
 
 def run(coro):
@@ -278,7 +280,7 @@ def test_birth_creates_plain_tagged_top_card_and_exact_local_schema(tmp_path):
     assert set(result) == {'schemaVersion', 'core', 'root', 'card', 'title', 'kind', 'purpose', 'result',
                            'owed', 'state_seen', 'resumed_at', 'workflowy_modified', 'written_at', 'source'}
     assert set(result['purpose']) == {'text', 'at', 'by', 'rev'}
-    assert stat.S_IMODE(cards.folder.stat().st_mode) == 0o700
+    assert stat.S_IMODE(cards.lock_dir.stat().st_mode) == 0o700
     for path in cards.folder.iterdir():
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert not any(c[0] == 'live' for c in wf.calls)
@@ -531,7 +533,7 @@ def test_program_lock_shared_with_another_process_and_survives_replace(tmp_path)
 import fcntl, sys
 sys.path.insert(0, sys.argv[1])
 from program_cards import ProgramCards
-cards = ProgramCards(sys.argv[2])
+cards = ProgramCards(sys.argv[2], sys.argv[3])
 fd = cards._lock_fd('ABC123')
 try:
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -544,7 +546,7 @@ os.close(fd)
 cards.resume('ABC123', at=9999999999)
 '''
     proc = subprocess.Popen([sys.executable, '-c', child, str(Path(pc.__file__).parent),
-                             str(tmp_path / 'private' / 'pins.json')],
+                             str(cards.folder), str(cards.lock_dir)],
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         assert proc.stdout.readline().strip() == 'blocked'
@@ -558,10 +560,10 @@ cards.resume('ABC123', at=9999999999)
 
 def test_settings_path_and_bad_files(tmp_path, monkeypatch):
     config = tmp_path / 'config.json'
-    config.write_text(json.dumps({'pins_path': str(tmp_path / 'custom' / 'stars.json')}))
+    config.write_text(json.dumps({'library_dir': str(tmp_path / 'custom'), 'lock_dir': str(tmp_path / 'locks')}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     cards = pc.ProgramCards()
-    assert cards.folder == tmp_path / 'custom' / 'program-cards'
+    assert cards.folder == tmp_path / 'custom' / 'app-marks' / 'program-cards'
     assert cards.load(ROOT) is None and cards.all() == {}
     cards.folder.mkdir(parents=True)
     cards._path(CORE).write_text('not JSON')
@@ -569,3 +571,64 @@ def test_settings_path_and_bad_files(tmp_path, monkeypatch):
     for bad in ('../../escape', 'program:ABC123', 'abc123'):
         with pytest.raises(ValueError):
             cards.load(bad)
+
+
+def test_c1_library_folder_and_wsl_locks(tmp_path):
+    settings, cards = load(), pc.ProgramCards()
+    assert cards.folder == Path(settings.mark_path('cards'))
+    assert cards.lock_dir == Path(settings.mark_lock('cards'))
+    assert pc.ProgramCards(tmp_path / 'other').lock_dir == cards.lock_dir
+    run(cards.write(Workflowy(), ROOT, by='M', purpose='Saved'))
+    assert (cards.lock_dir / f'{CORE}.lock').is_file()
+    assert not list(Path(settings.library_dir).rglob('*.lock'))
+
+
+def test_c2_fchmod_failure_on_data_save_is_tolerated(tmp_path, monkeypatch):
+    cards = pc.ProgramCards()
+    fchmod = os.fchmod
+
+    def refused(fd, mode):
+        path = Path(os.readlink(f'/proc/self/fd/{fd}'))
+        if path.parent == cards.folder and path.name.startswith('.'):
+            raise OSError('DrvFs modes')
+        return fchmod(fd, mode)
+
+    monkeypatch.setattr(os, 'fchmod', refused)
+    assert run(cards.write(Workflowy(), ROOT, by='M', purpose='Saved'))['purpose']['text'] == 'Saved'
+
+
+def test_c3_only_exact_library_card_names_are_enumerated(tmp_path):
+    cards = pc.ProgramCards()
+    assert cards.folder == tmp_path / 'library' / 'app-marks' / 'program-cards'
+    cards.folder.mkdir(parents=True)
+    for filename in ('ABC123.json', 'ABC123.sync-conflict-x.json', '.ABC123-x.tmp', '[ap:XYZ789].json', 'abc123.json'):
+        (cards.folder / filename).write_text('{"core":"ABC123"}')
+    with patch.object(cards, 'load', wraps=cards.load) as read:
+        assert cards.all() == {'ABC123': {'core': 'ABC123'}}
+    assert [call.args[0] for call in read.call_args_list] == ['ABC123']
+
+
+@pytest.mark.parametrize('operation', ['write', 'sync', 'resume'])
+@pytest.mark.parametrize('problem', ['unreadable', 'unparseable'])
+def test_c4_previous_card_is_read_strictly(tmp_path, monkeypatch, operation, problem):
+    cards, wf = pc.ProgramCards(), Workflowy()
+    cards.folder = tmp_path / 'cards'
+    run(cards.write(wf, ROOT, by='M', purpose='Original'))
+    path = cards.folder / f'{CORE}.json'
+    if problem == 'unparseable':
+        path.write_bytes(b'{broken')
+    before = path.read_bytes()
+    read_text = Path.read_text
+    if problem == 'unreadable':
+        monkeypatch.setattr(Path, 'read_text', lambda self, *a, **k: (_ for _ in ()).throw(PermissionError('denied'))
+                            if self == path else read_text(self, *a, **k))
+    change = {'write': lambda: run(cards.write(wf, ROOT, by='M', purpose='Changed')),
+              'sync': lambda: run(cards.sync(wf, ROOT)), 'resume': lambda: cards.resume(ROOT)}[operation]
+    if problem == 'unreadable':
+        with pytest.raises(PermissionError, match='denied'):
+            change()
+        assert path.read_bytes() == before
+    else:
+        change()
+        saved = list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
+        assert len(saved) == 1 and saved[0].read_bytes() == before

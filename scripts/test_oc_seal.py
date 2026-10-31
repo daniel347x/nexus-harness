@@ -13,10 +13,11 @@ import oc_seal
 
 @pytest.fixture
 def seal_env(tmp_path, monkeypatch):
-    path = tmp_path / 'state' / 'seals.jsonl'
+    path = tmp_path / 'library' / 'app-marks' / 'program-seals.jsonl'
     config = tmp_path / 'settings.json'
-    config.write_text(json.dumps({'seal_ledger_path': str(path), 'archive_path': str(tmp_path / 'history/archive.sqlite3'),
-                                  'export_dir': str(tmp_path / 'exports'), 'pins_path': str(tmp_path / 'pins.json')}))
+    config.write_text(json.dumps({'library_dir': str(tmp_path / 'library'), 'lock_dir': str(tmp_path / 'locks'),
+                                  'archive_path': str(tmp_path / 'history/archive.sqlite3'),
+                                  'export_dir': str(tmp_path / 'exports')}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     calls = []
     state = {'seal': None, 'clear': True, 'capture_ok': True, 'pointer_ok': True}

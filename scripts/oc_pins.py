@@ -2,15 +2,13 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import fcntl
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 
+import mark_files
 import oc_history_settings
 
 
@@ -23,7 +21,7 @@ _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|session:(?:opencode:ses_[A-Za-z0-
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,
 #   kind=ast,
-#   comment=The one star store: active pins alone reach readers; program unstar/Clear retain the whole entry in the same JSON document and restar restores it exactly. Every mutation keeps both locks and a fresh read plus atomic 0600 replace; Keep never invents a star and Undo never overwrites an active entry. Session pins and opted-out subclasses still delete outright; no cap or expiry.,
+#   comment=The one Library star store with its lock in WSL: strict fresh mutations preserve unreadable bytes and lineage through verified atomic publication. Active pins alone reach readers; program Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. standing reports whether R4 can trust the store; other payloads opt out of retention.,
 # ]
 class SessionPins:
     """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
@@ -36,91 +34,93 @@ class SessionPins:
     and ``mark`` see ACTIVE pins only: retained metadata gives no inclusion or
     trim protection, and a Keep never invents a star. ``restore`` is atomic Undo:
     a currently active key keeps its newer fields. Every mutation holds ``self.lock`` and then an
-    exclusive ``fcntl`` lock on a sidecar file (never the JSON file, which is
-    atomically replaced) and reads fresh inside it, so CLI and pane writers never
-    lose each other's stars or marks. Reads stay mtime/size cached and accept any
+    exclusive flock in WSL (never beside the Library file, which is atomically
+    replaced and read back) and reads strictly inside it. I/O errors fail the
+    mutation; unparseable bytes are preserved aside before starting empty.
+    The cut-over's lineage is carried unchanged. Display reads stay mtime/size cached and accept any
     ``schemaVersion``; there is no cap, expiry, gate or confirmation.
     """
 
     _retain_programs = True
+    _store_name = 'stars'
+    _payload = 'pins'
 
-    def __init__(self, path=None, clock=time.time):
-        self.path = Path(path if path is not None else oc_history_settings.load().pins_path)
-        self.lock_path = self.path.with_name(self.path.name + '.lock')
+    def __init__(self, path=None, lock_path=None, clock=time.time):
+        settings = oc_history_settings.load() if path is None or lock_path is None else None
+        self.path = Path(path if path is not None else settings.mark_path(self._store_name))
+        self.lock_path = Path(lock_path if lock_path is not None else settings.mark_lock(self._store_name))
         self.clock = clock
         self.lock = threading.Lock()
         self._cache, self._retained, self._stamp = {}, {}, None
+        self._lineage = {}
+        self._state, self._detail = 'absent', ''
 
     @staticmethod
     def _check_key(key):
         if not isinstance(key, str) or not _PIN_KEY.fullmatch(key):
             raise ValueError('a session:<session key> or program:<CORE> pin key is required')
 
-    def _read(self):
+    def _read(self, strict=False):
+        """Cached display read, or a fresh invariant-4 read inside a mutation's locks."""
         try:
             stat = self.path.stat()
-        except OSError:
+        except OSError as error:
             self._cache, self._retained, self._stamp = {}, {}, None
+            self._lineage = {}
+            self._state = 'absent' if isinstance(error, FileNotFoundError) else 'unreadable'
+            self._detail = '' if self._state == 'absent' else str(error)
+            if strict and self._state == 'unreadable':
+                raise
             return self._cache
         stamp = (stat.st_mtime_ns, stat.st_size)
-        if stamp != self._stamp:
-            try:
-                data = json.loads(self.path.read_text(encoding='utf-8'))
-                pins = data.get('pins') if isinstance(data, dict) else None
-                self._cache = {key: dict(value) for key, value in pins.items()
-                               if isinstance(value, dict) and type(value.get('pinned_at')) in (int, float)} \
-                    if isinstance(pins, dict) else {}
-                retained = data.get('retained') if isinstance(data, dict) else None
-                self._retained = {key: dict(value) for key, value in retained.items()
-                                  if key.startswith('program:') and _PIN_KEY.fullmatch(key)
-                                  and key not in self._cache and isinstance(value, dict)
-                                  and type(value.get('pinned_at')) in (int, float)} \
-                    if isinstance(retained, dict) and self._retain_programs else {}
-            except (OSError, ValueError):
-                self._cache, self._retained = {}, {}
+        if strict or stamp != self._stamp:
+            state, data, error = mark_files.read_document(self.path)
+            if strict and state == 'unreadable':
+                raise error
+            if strict and state == 'unparseable':
+                mark_files.preserve_unreadable(self.path)
+            parsed = state == 'ok' and isinstance(data, dict)
+            document = data if parsed else {}
+            pins = document.get(self._payload)
+            self._cache = {key: (dict(value) if self._retain_programs else {'pinned_at': value['pinned_at']})
+                           for key, value in pins.items()
+                           if isinstance(value, dict) and type(value.get('pinned_at')) in (int, float)} \
+                if isinstance(pins, dict) else {}
+            retained = document.get('retained')
+            self._retained = {key: dict(value) for key, value in retained.items()
+                              if key.startswith('program:') and _PIN_KEY.fullmatch(key)
+                              and key not in self._cache and isinstance(value, dict)
+                              and type(value.get('pinned_at')) in (int, float)} \
+                if isinstance(retained, dict) and self._retain_programs else {}
+            self._lineage = {'lineage': document['lineage']} if self._retain_programs and 'lineage' in document else {}
+            lineage = document.get('lineage')
+            lineaged = (isinstance(lineage, dict) and isinstance(lineage.get('from'), str)
+                        and bool(lineage['from']) and type(lineage.get('at')) in (int, float))
+            self._state = ('ok' if lineaged else 'no-lineage') if parsed else ('absent' if state == 'absent' else 'unreadable')
+            self._detail = str(error) if error else ('' if parsed or state == 'absent' else 'expected a JSON object')
             self._stamp = stamp
         return self._cache
 
     @contextmanager
     def _sidecar(self):
-        """Hold the exclusive sidecar lock; its file is never the atomically replaced JSON."""
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.path.parent.chmod(0o700)
-        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        """Hold only the WSL sidecar; never create or chmod the Library folder here."""
+        with mark_files.locked(self.lock_path):
             yield
-        finally:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            finally:
-                os.close(fd)
 
     def _write(self, pins):
-        data = {'schemaVersion': 1, 'pins': pins}
+        data = {'schemaVersion': 1, self._payload: pins, **self._lineage}
         if self._retained:
             data['retained'] = self._retained
         body = json.dumps(data, ensure_ascii=False, indent=1).encode('utf-8')
-        fd, temp = tempfile.mkstemp(prefix='.session-pins-', dir=str(self.path.parent))
-        try:
-            with os.fdopen(fd, 'wb') as target:
-                os.fchmod(target.fileno(), 0o600)
-                target.write(body)
-                target.flush()
-                os.fsync(target.fileno())
-            os.replace(temp, self.path)
-        finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
+        mark_files.publish(self.path, body)
         self._stamp = None
 
     def _change(self, change):
-        """One mutation: both locks, a FRESH read, then a write only if something changed."""
+        """One mutation: both locks, a strict fresh read, then publish only a change."""
         with self.lock:
             with self._sidecar():
                 self._stamp = None
-                pins = dict(self._read())
+                pins = dict(self._read(strict=True))
                 result, changed = change(pins)
                 if changed:
                     self._write(pins)
@@ -134,6 +134,13 @@ class SessionPins:
     def all(self):
         with self.lock:
             return {key: dict(value) for key, value in self._read().items()}
+
+    def standing(self):
+        """Freshly stat/read the ★ store: R4 trusts only a parsed document with lineage."""
+        with self.lock:
+            self._stamp = None
+            pins = {key: dict(value) for key, value in self._read().items()}
+            return {'state': self._state, 'pins': pins, 'path': str(self.path), 'detail': self._detail}
 
     def set(self, key, pinned=True):
         """Star/unstar; program off/on restores every field, session off still deletes."""

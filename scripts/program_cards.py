@@ -16,13 +16,13 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 import warnings
 from zoneinfo import ZoneInfo
 
 import oc_history_settings
+import mark_files
 
 
 SCHEMA_VERSION = 1
@@ -351,18 +351,21 @@ def _retain_precision(parts, previous, modified=None):
 #   id=program-cards@ProgramCards,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=One private atomic per-program projection beside SessionPins: process-locked Workflowy-first text writes, cache-only single-card healing without older overwrite, exact local resume stamps and cheap mtime-cached reads; no polling or liveness fetching.,
+#   comment=One per-program Library projection with WSL locks: Workflowy-first writes, strict previous-card reads and verified atomic publication; cache-only healing never overwrites newer data, resume stamps remain exact, and display reads stay cheap. No polling or liveness fetching.,
 # ]
 class ProgramCards:
     """Shared store. wf has the existing async call/read_note client interface.
 
     Local methods use CORE/[ap:CORE]; write/sync also accept a root UUID. The
-    pins_path argument names the SAME pins file as SessionPins, not a new home.
+    folder and lock_dir default together through the one settings loader to the
+    Library cards folder and its WSL lock folder. Mutations read strictly and
+    publish atomically with read-back; E: mode bits are never asserted.
     """
 
-    def __init__(self, pins_path=None, *, clock=time.time, warn=_warn):
-        pins = Path(pins_path if pins_path is not None else oc_history_settings.load().pins_path)
-        self.folder = pins.parent / 'program-cards'
+    def __init__(self, folder=None, lock_dir=None, *, clock=time.time, warn=_warn):
+        settings = oc_history_settings.load() if folder is None or lock_dir is None else None
+        self.folder = Path(folder if folder is not None else settings.mark_path('cards'))
+        self.lock_dir = Path(lock_dir if lock_dir is not None else settings.mark_lock('cards'))
         self.clock, self.warn = clock, warn
         self._cache = {}
         self._cache_lock = threading.Lock()
@@ -371,9 +374,9 @@ class ProgramCards:
         return self.folder / f'{core_of(core)}.json'
 
     def _lock_fd(self, core):
-        self.folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.folder.chmod(0o700)
-        fd = os.open(self.folder / f'{core_of(core)}.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        self.lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.lock_dir.chmod(0o700)
+        fd = os.open(self.lock_dir / f'{core_of(core)}.lock', os.O_RDWR | os.O_CREAT, 0o600)
         os.fchmod(fd, 0o600)
         return fd
 
@@ -400,44 +403,40 @@ class ProgramCards:
         finally:
             os.close(fd)
 
-    def load(self, root):
-        """Local only, returns a deep copy; missing/unreadable is no card."""
+    def load(self, root, *, strict=False):
+        """Copy a cached display card, or read strictly inside a mutation's flock."""
         path = self._path(root)
         with self._cache_lock:
             try:
                 stat = path.stat()
                 stamp = stat.st_mtime_ns, stat.st_size, stat.st_ino
                 cached = self._cache.get(path)
-                if cached is None or cached[0] != stamp:
-                    card = json.loads(path.read_text(encoding='utf-8'))
-                    if not isinstance(card, dict):
+                if strict or cached is None or cached[0] != stamp:
+                    state, card, error = mark_files.read_document(path)
+                    if strict and state == 'unreadable':
+                        raise error
+                    if strict and state == 'unparseable':
+                        mark_files.preserve_unreadable(path)
+                    if state != 'ok' or not isinstance(card, dict):
+                        self._cache.pop(path, None)
                         return None
                     self._cache[path] = stamp, card
                 return deepcopy(self._cache[path][1])
-            except (OSError, ValueError):
+            except OSError as error:
                 self._cache.pop(path, None)
+                if strict and not isinstance(error, FileNotFoundError):
+                    raise
                 return None
 
     def all(self, cores=None):
         """Local only; callers normally select their program stars first."""
         if cores is None:
-            cores = [p.stem for p in self.folder.glob('*.json') if _CORE.fullmatch(p.stem)]
+            cores = [p.stem for p in self.folder.glob('*.json') if re.fullmatch(r'[A-Z0-9]{6}\.json', p.name)]
         return {core_of(core): card for core in cores if (card := self.load(core)) is not None}
 
     def _save(self, card):
         path = self._path(card['core'])
-        fd, temp = tempfile.mkstemp(prefix=f'.{card["core"]}-', dir=self.folder)
-        try:
-            with os.fdopen(fd, 'w', encoding='utf-8') as target:
-                os.fchmod(target.fileno(), 0o600)
-                json.dump(card, target, ensure_ascii=False, indent=1)
-                target.write('\n')
-                target.flush()
-                os.fsync(target.fileno())
-            os.replace(temp, path)
-        finally:
-            if os.path.exists(temp):
-                os.unlink(temp)
+        mark_files.publish(path, (json.dumps(card, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
         with self._cache_lock:
             self._cache.pop(path, None)
         return deepcopy(card)
@@ -456,12 +455,13 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.write,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Under the program flock find-or-create its plain tagged card, live-read/retain untouched clocks, repair supplied stamps and align the card title with the unprefixed root, move to top, then publish acknowledged text and Workflowy modifiedAt locally; never retry writes.,
+    #   comment=Under the WSL program flock strictly read the previous Library card, find-or-create the plain tagged Workflowy card and retain precise untouched clocks, repair supplied stamps/title and move to top; publish acknowledged text with atomic read-back, never retry writes.,
     # ]
     async def write(self, wf, root, *, by, purpose=None, result=None, owed=None, state=None, why='revised', kind=None):
         """Plumbing for oc.sh card and births; errors leave the last local card.
 
-        A failure after a Workflowy acknowledgement is healed by sync, never by
+        A strict previous-card read precedes all Workflowy mutation. A failure
+        after a Workflowy acknowledgement is healed by sync, never by
         blindly repeating create. Untouched parts retain their precise local
         clocks. Supplied parts can repair their own damaged stamp syntax. Owed
         can be updated alone by the Manager.
@@ -476,7 +476,7 @@ class ProgramCards:
         core = await _root_core(wf, root)
         async with self._async_locked(core):
             identity, children = await _terrain(wf, f'[ap:{core}]')
-            previous = self.load(core)
+            previous = self.load(core, strict=True)
             found = find_card(children, warn=self.warn)
             parts = {'purpose': None, 'result': None, 'owed': None}
             if found:
@@ -529,20 +529,21 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.sync,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Heal one program from a fresh daemon-cache snapshot, discovering its tagged card and preserving resume stamps and precise part times; an older snapshot never replaces a newer local copy, but updated quick state/promotion still projects.,
+    #   comment=Heal one program from a fresh daemon-cache snapshot under its WSL flock and a strict previous-card read; retain resume/part precision and never replace a newer Library card with older data. Updated quick state/promotion still projects through verified publication.,
     # ]
     async def sync(self, wf, root, *, source='sync'):
         """No Workflowy writes. source='fresh' for a single-card popup read.
 
         The pane/CLI owns the read's observer deadline/fail-soft presentation.
-        This module does not hide the last local card on a failed fresh read.
+        This module does not hide the last local card on a failed fresh read;
+        an unreadable previous file fails the mutation rather than replacing it.
         """
         if source not in ('sync', 'fresh'):
             raise ValueError('sync source must be sync or fresh')
         core = await _root_core(wf, root)
         async with self._async_locked(core):
             identity, children = await _terrain(wf, f'[ap:{core}]')
-            previous = self.load(core)
+            previous = self.load(core, strict=True)
             found = find_card(children, warn=self.warn)
             if found is None:
                 return previous
@@ -557,13 +558,13 @@ class ProgramCards:
     #   id=program-cards@ProgramCards.resume,
     #   slice_labels=opc-basic,opc-pane,
     #   kind=ast,
-    #   comment=Stamp the existing local card at accepted resume/relaunch under the same flock; halted_only checks the current halted Result inside that lock for confirmed Conductor steers, retaining text/provenance and never writing Workflowy or stars.,
+    #   comment=Stamp an existing Library card at accepted resume/relaunch under its WSL flock and a strict fresh read; halted_only checks the current halted Result there. Verified atomic publication retains text/provenance and never writes Workflowy or stars.,
     # ]
     def resume(self, root, *, at=None, halted_only=False):
-        """Local-only; absent card is a no-op, and halted_only tests under the lock."""
+        """Local-only; strict read under the WSL lock, absent card a no-op, then verified save."""
         core = core_of(root)
         with self._locked(core):
-            card = self.load(core)
+            card = self.load(core, strict=True)
             if card is None:
                 return None
             if halted_only:

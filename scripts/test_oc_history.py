@@ -94,7 +94,7 @@ def isolated_settings(tmp_path, monkeypatch):
     config = tmp_path / 'config.json'
     config.write_text(json.dumps({key: str(tmp_path / name) for key, name in (
         ('archive_path', 'archive/archive.sqlite3'), ('export_dir', 'exports'),
-        ('seal_ledger_path', 'seals.jsonl'), ('pins_path', 'pins.json'), ('library_dir', 'library'))}))
+        ('library_dir', 'library'), ('lock_dir', 'locks'))}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     monkeypatch.setenv('OC_TELEMETRY_DIR', str(tmp_path / 'telemetry'))
     monkeypatch.setenv('OPENCODE_BASE', 'http://127.0.0.1:1')
@@ -859,31 +859,22 @@ def test_backup_writer_keeps_a_conversation_the_archive_never_saw(archive_env):
     assert h.rebuild(h.oc_history_settings.load().export_dir, target)['sessions'] == 2
 
 
-def test_sweep_copies_only_the_allowlisted_mark_files(archive_env, monkeypatch):
-    """Piece D: the daily sweep's marks/ copy is an explicit allowlist, never the state folder."""
+def test_h3_sweep_has_no_marks_result_or_retired_folder(archive_env, monkeypatch):
+    """Marks are written in place; a sweep never copies even a planted legacy star file."""
     e = archive_env
+    monkeypatch.setenv('HOME', str(e.tmp / 'old-home'))
     settings = h.oc_history_settings.load()
-    home = e.tmp / 'home'
-    pane = home / '.local/state/opencode-companion/transcription-pane'
-    pane.mkdir(parents=True)
-    state = Path(settings.pins_path).parent
-    (state / 'program-cards').mkdir()
-    files = {Path(settings.pins_path): 'pins', state / 'sidebar-showcase.json': 'pinned',
-             pane / 'session-names.json': 'names', pane / 'view-roots.json': 'roots',
-             state / 'program-cards' / 'ABC123.json': 'card', Path(settings.seal_ledger_path): 'seal'}
-    for path, text in files.items():
-        path.write_text(text)
-    for secret in (state / 'program-cards' / 'ABC123.json.lock', state / 'claude-account-switch.json',
-                   state / 'chatgpt-switch.sqlite3', pane / 'claude-account-switch.log'):
-        secret.write_text('never copied')
-    monkeypatch.setattr(h.Path, 'home', classmethod(lambda cls: home))
+    legacy = Path.home() / '.local/state/opencode-companion/transcription-pane/session-pins.json'
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text('{"schemaVersion":1,"pins":{"program:OLD001":{"pinned_at":1}}}')
+    pins = SessionPins()
+    pins.set('program:APP001')
+    before = pins.path.read_bytes()
+    h.meta_set(e.con, 'seals_backfilled_at', MS)
     result = h.sweep(e.con, settings, sources=e.sources, telemetry=e.telemetry)
-    marks = Path(settings.marks_dir)
-    assert result['marks'] == {'dir': str(marks), 'copied': 6, 'failures': []}
-    copied = sorted(str(p.relative_to(marks)) for p in marks.rglob('*') if p.is_file())
-    assert copied == sorted(['pins.json', 'sidebar-showcase.json', 'session-names.json', 'view-roots.json',
-                             'program-cards/ABC123.json', 'seals.jsonl'])
-    assert (marks / 'program-cards' / 'ABC123.json').read_text() == 'card'
+    assert 'marks' not in result
+    assert not (Path(settings.library_dir) / 'marks').exists()
+    assert pins.path.read_bytes() == before
 
 
 def test_rebuild_unit_newest_archived_image_across_months(archive_env):
@@ -1041,7 +1032,7 @@ def test_status_missing_is_empty_and_setting_problems_reported_once(tmp_path, mo
     config = tmp_path / 'settings.json'
     settings = h.oc_history_settings.load()
     config.write_text(json.dumps({**{k: getattr(settings, k) for k in (
-        'archive_path', 'export_dir', 'seal_ledger_path', 'pins_path')}, 'sweep_idle_hours': 'wrong'}))
+        'archive_path', 'export_dir', 'library_dir', 'lock_dir')}, 'sweep_idle_hours': 'wrong'}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     assert h.main(['status']) == 0
     output = capsys.readouterr().out
@@ -1343,6 +1334,8 @@ def trim_env(archive_env):
                          'SEALED': '```yaml\nprogram_seal:\n  state: sealed\n```'})
     e.host = FakeHost(e.sources)
     e.pins = SessionPins()
+    e.pins.path.parent.mkdir(parents=True, exist_ok=True)
+    e.pins.path.write_text(json.dumps({'schemaVersion': 1, 'pins': {}, 'lineage': {'from': 'cutover', 'at': 0}}))
     e.plan = lambda **kw: h.trim_plan(MS, con=e.con, sources=e.sources, host=e.host,
                                     workflowy_factory=lambda: e.wf, pins=e.pins, **kw)
     e.run = lambda **kw: h.prune(e.con, sources=e.sources, host=e.host,
@@ -1353,6 +1346,120 @@ def trim_env(archive_env):
 def trim_rows(plan):
     return {r['key']: r for g in plan['programs'] for r in g['sessions']} | {
         r['key']: r for r in plan['freestanding']}
+
+
+@pytest.mark.parametrize('state', ['absent', 'unreadable', 'unparseable', 'empty', 'non-object', 'no-lineage', 'ok'])
+def test_h1_star_standing_is_fail_closed_at_r4_and_reported_once(trim_env, monkeypatch, capsys, state):
+    e = trim_env
+    if state == 'absent':
+        e.pins.path.unlink()
+    elif state in ('unparseable', 'empty', 'non-object'):
+        e.pins.path.write_bytes({'unparseable': b'{broken', 'empty': b'', 'non-object': b'[]'}[state])
+    elif state == 'no-lineage':
+        e.pins.path.write_text('{"schemaVersion":1,"pins":{}}')
+    elif state == 'unreadable':
+        read_text = Path.read_text
+
+        def denied(path, *args, **kwargs):
+            if path == e.pins.path:
+                raise PermissionError('star store read denied')
+            return read_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'read_text', denied)
+    plan = e.plan()
+    if state == 'ok':
+        assert set(plan['eligible']) == {CC, OC}
+        assert plan['stars'] == {'state': 'ok', 'path': str(e.pins.path)}
+        e.pins.set('program:ABC123')
+        assert e.plan()['programs'][0]['exclusion']['blocked_by'] == 'program:ABC123'
+    else:
+        expected = state if state in ('absent', 'no-lineage') else 'unreadable'
+        assert plan['eligible'] == []
+        assert plan['stars'] == {'state': expected, 'path': str(e.pins.path)}
+        for item in trim_rows(plan).values():
+            assert item['rule'] == 'R4' and item['blocked_by'] == 'star-store'
+            assert item['reason'].startswith(f'★ store {expected}: {e.pins.path}')
+        h.print_trim_plan(plan)
+        assert sum(line.startswith('★ store ') for line in capsys.readouterr().out.splitlines()) == 1
+
+
+def test_h2_prune_rechecks_star_store_that_broke_after_planning(trim_env, monkeypatch):
+    e = trim_env
+    calls = fake_oc_delete(e, monkeypatch)
+    write_plan = h.write_trim_plan
+
+    def break_after_plan(plan, settings):
+        assert set(plan['eligible']) == {CC, OC}
+        result = write_plan(plan, settings)
+        e.pins.path.write_bytes(b'{broken after plan')
+        return result
+
+    monkeypatch.setattr(h, 'write_trim_plan', break_after_plan)
+    result = e.run()
+    assert calls == [] and result['deleted'] == []
+    assert any('★ store unreadable' in item['reason'] for item in result['skipped'])
+    assert all(row['pruned_at'] is None for row in e.con.execute('SELECT pruned_at FROM sessions'))
+
+
+def rebuilt_library_first_sweep(e, monkeypatch, *, stars_present):
+    """Images + carried mark files, no working archive: exercise the actual first sweep."""
+    monkeypatch.setattr(h, 'now_ms', lambda: MS)
+    other = 'ses_otherU4ABC123'
+    e.sources.infos.append(oc_info(other, metadata={'program': '[ap:DEF456]', 'kind': 'worker'}))
+    e.sources.messages[other] = []
+    e.sources.records[0].update(owner='gone', native_transcript_path_expected=str(e.path))
+    archive_and_export(e)
+    settings = replace(h.oc_history_settings.load(), trim_enabled=True)
+    if stars_present:
+        pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars'))
+        pins.path.parent.mkdir(parents=True, exist_ok=True)
+        pins.path.write_text(json.dumps({'schemaVersion': 1, 'pins': {'program:ABC123': {'pinned_at': 1}},
+                                         'lineage': {'from': 'cutover', 'at': 1}}))
+    h.oc_seal_ledger.append('ABC123', MS - 8 * 86400000, '[ap:SEALED]', 'oc_seal')
+    ledger_path = Path(settings.mark_path('seals'))
+    carried = ledger_path.read_bytes()
+    e.con.close()
+    for suffix in ('', '-wal', '-shm'):
+        Path(settings.archive_path + suffix).unlink(missing_ok=True)
+    assert h.seed_missing(settings) is not None
+    rebuilt = h.open_archive(settings.archive_path)
+    e.con = rebuilt
+    try:
+        assert h.meta_get(rebuilt, 'seals_backfilled_at') is None
+        assert rebuilt.execute('SELECT count(*) FROM sessions').fetchone()[0] == 3
+        e.wf = FakeWorkflowy({'ABC123': ('[ap:ABC123] PROGRAM: Starred', root_note('[ap:SEALED]')),
+                             'DEF456': ('[ap:DEF456] PROGRAM: Unstarred', root_note('[ap:SEALED]')),
+                             'SEALED': '```yaml\nprogram_seal:\n  state: sealed\n```'},
+                            {'DEF456': (MS - 8 * 86400000) / 1000})
+        e.host = FakeHost(e.sources)
+        calls = fake_oc_delete(e, monkeypatch)
+        result = h.sweep(rebuilt, settings, sources=e.sources, telemetry=e.telemetry,
+                         workflowy_factory=lambda: e.wf, host=e.host)
+        assert result['seals']['cores'] == result['seals']['sealed'] == 1
+        assert not result['seals']['failures']
+        assert ledger_path.read_bytes().startswith(carried)
+        lines = [json.loads(line) for line in ledger_path.read_text().splitlines()]
+        assert [line['core'] for line in lines] == ['ABC123', 'DEF456']
+        assert h.meta_get(rebuilt, 'seals_backfilled_at') is not None
+        return result, calls, 'opencode:' + other, settings
+    finally:
+        rebuilt.close()
+
+
+def test_h4_rebuilt_archive_first_sweep_reads_carried_stars_and_ledger(archive_env, monkeypatch):
+    result, calls, other, settings = rebuilt_library_first_sweep(archive_env, monkeypatch, stars_present=True)
+    plan = result['trim']['plan']
+    assert set(plan['eligible']) == {other} and calls == [other.removeprefix('opencode:')]
+    assert plan['stars'] == {'state': 'ok', 'path': settings.mark_path('stars')}
+    assert {item['rule'] for item in trim_rows(plan).values() if item.get('program_core') == 'ABC123'} == {'R4'}
+
+
+def test_h5_rebuilt_archive_first_sweep_without_star_store_keeps_every_program(archive_env, monkeypatch):
+    result, calls, other, settings = rebuilt_library_first_sweep(archive_env, monkeypatch, stars_present=False)
+    plan = result['trim']['plan']
+    assert plan['eligible'] == [] and calls == []
+    assert plan['stars'] == {'state': 'absent', 'path': settings.mark_path('stars')}
+    assert all(item['rule'] == 'R4' and item['blocked_by'] == 'star-store' for item in trim_rows(plan).values())
 
 
 @pytest.mark.parametrize('rule', ['R1', 'R2', 'R3', 'R4', 'R5', 'R6', 'R7'])

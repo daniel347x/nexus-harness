@@ -3,6 +3,7 @@
 Everything runs in scratch folders (a scratch settings file for the server's import, an injected ItemStars and fake
 readers), so the real Manager Library on E:, the real pin store and every live reader are never touched.
 """
+import scratch_settings
 import http.client
 import json
 import os
@@ -12,14 +13,17 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from http.server import ThreadingHTTPServer
 from urllib.parse import parse_qs, urlencode
 
 _SCRATCH = tempfile.mkdtemp(prefix='item-stars-')
 _PREVIOUS_CONFIG = os.environ.get('OC_SESSION_HISTORY_CONFIG')
 _CONFIG = Path(_SCRATCH) / 'history.json'
-_CONFIG.write_text(json.dumps({'pins_path': str(Path(_SCRATCH) / 'session-pins.json'),
-                               'library_dir': str(Path(_SCRATCH) / 'library')}), encoding='utf-8')
+_CONFIG.write_text(json.dumps({'library_dir': str(Path(_SCRATCH) / 'library'),
+                               'lock_dir': str(Path(_SCRATCH) / 'locks'),
+                               'archive_path': str(Path(_SCRATCH) / 'archive.sqlite3'),
+                               'export_dir': str(Path(_SCRATCH) / 'exports')}), encoding='utf-8')
 os.environ['OC_SESSION_HISTORY_CONFIG'] = str(_CONFIG)
 try:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -168,6 +172,46 @@ class Store(unittest.TestCase):
             return ({'kind': 'message', 'role': 'user', 'excerpt': text[:200], 'availability': 'full', 'session': OC},
                     {'schemaVersion': 1, 'key': self.key, 'kind': 'message', 'text': text})
         return run
+
+    def test_i1_default_lock_comes_from_the_loader(self):
+        from oc_history_settings import load
+        settings = load()
+        self.assertEqual(ItemStars().lock_path, Path(settings.item_favorites_lock))
+        self.assertEqual(ItemStars(self.root / 'other').lock_path, Path(settings.item_favorites_lock))
+
+    def test_i2_unreadable_index_raises_and_changes_no_bytes(self):
+        self.store.star(self.key, self.capture())
+        before = self.store.index_path.read_bytes()
+        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
+        read_text = Path.read_text
+
+        def denied(path, *args, **kwargs):
+            if path == self.store.index_path:
+                raise PermissionError('denied')
+            return read_text(path, *args, **kwargs)
+
+        with patch.object(Path, 'read_text', denied):
+            for operation in (lambda: self.store.star(self.key, self.capture()), lambda: self.store.unstar(self.key),
+                              lambda: self.store.note(self.key, 'Changed')):
+                self.store._stamp = None
+                with self.assertRaises(PermissionError):
+                    operation()
+        self.assertEqual(self.store.index_path.read_bytes(), before)
+        self.assertEqual({p.name: p.read_bytes() for p in self.store.bodies.iterdir()}, bodies)
+
+    def test_i3_unparseable_index_is_preserved_then_starts_empty(self):
+        self.store.star(self.key, self.capture())
+        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
+        self.store.index_path.write_bytes(b'{broken')
+        self.store._stamp = None
+        self.key = 'item:' + OC + '@msg_new'
+        self.store.star(self.key, self.capture('New'))
+        saved = list(self.store.folder.glob('index.json.unreadable-*'))
+        self.assertEqual(len(saved), 1)
+        self.assertEqual(saved[0].read_bytes(), b'{broken')
+        self.assertEqual(set(self.store.all()), {self.key})
+        for name, body in bodies.items():
+            self.assertEqual((self.store.bodies / name).read_bytes(), body)
 
     def test_star_saves_body_read_back_and_is_idempotent(self):
         entry, how = self.store.star(self.key, self.capture('x' * 50000))

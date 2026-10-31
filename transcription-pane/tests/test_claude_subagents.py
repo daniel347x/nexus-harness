@@ -1,4 +1,5 @@
 """Pinned-native-layout policy fixtures; no native process, private history or inference."""
+import scratch_settings
 import json
 import tempfile
 import unittest

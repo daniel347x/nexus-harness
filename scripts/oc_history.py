@@ -1212,17 +1212,14 @@ def finish_archive_run(con, settings, result, *, sources=None, backfill=False, w
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Daily child-process sweep: archive changed idle sessions, complete the one-time seal census, refresh ledger metadata, publish backups and copy the small mark files into the Manager Library's marks/ (copy_marks: a failure is reported, never fails the archive work); only Dan's trim_enabled switch then calls the one prune executor. With the switch off no trim plan or extra host/Workflowy call runs; persist last_sweep counts and duration.,
+#   comment=Daily child-process sweep: archive changed idle sessions, finish seal backfill/metadata and publish backups, then run the one prune executor only when trim_enabled. Marks already live in the Library and are never copied here; R4's fresh star-store standing protects trimming. Persist last_sweep counts and duration; switch off adds no trim calls.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
+    """Archive and finish its publications, then optionally prune; marks have no sweep copy."""
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
     start = time.perf_counter()
     result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
     finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
-    try:
-        result['marks'] = copy_marks(settings)
-    except Exception as error:  # the backup copy is a convenience: the archive run stands
-        result['marks'] = {'copied': 0, 'failures': [{'file': '*', 'reason': str(error)}]}
     if settings.trim_enabled:
         result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
                                workflowy_factory=workflowy_factory, print_report=False)
@@ -1236,48 +1233,6 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
         con.rollback()
         raise
     return result
-
-
-# The small mark files the Manager App keeps in WSL (stars, 📌 pins, names, View roots, cards, seals): an explicit
-# allowlist, never the folder (it also holds credentials, account-switch state, logs and SQLite stores).
-HOME_MARK_FILES = ('session-names.json', 'view-roots.json')   # claude_launch / view_roots: HOME-based defaults
-
-
-# @beacon[
-#   id=opc-history@copy_marks,
-#   slice_labels=opc-history,
-#   kind=ast,
-#   comment=Copies the allowlisted mark files into settings.marks_dir (Manager Library marks/): session-pins.json and sidebar-showcase.json beside pins_path, session-names.json and view-roots.json under HOME's pane state, the program-cards JSON files (never a .lock) and the seal ledger; each by temp + fsync + replace; a missing file is skipped and a failed one reported. Never credentials, tokens, logs or databases.,
-# ]
-def copy_marks(settings, *, home=None):
-    """One copy of each mark file into marks/; returns {dir, copied, failures}."""
-    pins = Path(settings.pins_path)
-    state = pins.parent
-    pane = Path(home or Path.home()) / '.local/state/opencode-companion/transcription-pane'
-    sources = [(pins, pins.name), (state / 'sidebar-showcase.json', 'sidebar-showcase.json')]  # the ★ and 📌 stores
-    sources += [(pane / name, name) for name in HOME_MARK_FILES]
-    sources += [(path, 'program-cards/' + path.name) for path in sorted((state / 'program-cards').glob('*.json'))]
-    sources.append((Path(settings.seal_ledger_path), Path(settings.seal_ledger_path).name))
-    target, copied, failures = Path(settings.marks_dir), 0, []
-    for source, name in sources:
-        if not source.is_file():
-            continue
-        dest, temp = target / name, None
-        try:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            fd, temp = tempfile.mkstemp(prefix='.' + dest.name + '-', suffix='.tmp', dir=dest.parent)
-            with os.fdopen(fd, 'wb') as out:
-                out.write(source.read_bytes())
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(temp, dest)
-            copied += 1
-        except OSError as error:
-            failures.append({'file': name, 'reason': str(error)})
-        finally:
-            if temp and os.path.exists(temp):
-                os.unlink(temp)
-    return {'dir': str(target), 'copied': copied, 'failures': failures}
 
 
 def period_for(created_at, grain='month'):
@@ -1775,7 +1730,7 @@ def write_originals(con, settings, row, removed, *, sources, host, state_root=No
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule, optionally scoped to named programs: live membership and deletion subtrees join the archive; ledger age precedes the two root/seal reads, then liveness/pins and Manager/persist/whole verified checks. First exclusions propagate to ancestors; last-moment R3/R4/R7 reuses only root/seal observations and the signature-checked export index, never a verified result. Reports where the full originals go and how many the run would write.,
+#   comment=The ONE R1-R7 trim rule: after seal age/state and liveness, R4 holds every program unless the Library star store is readable/parseable with lineage, then applies the unchanged program/member-star rule. Each plan/recheck gets fresh standing; exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Reuses root/seal observations, never a verified result.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -1787,14 +1742,18 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     the executor's projection: R3/R4 still see the whole program, while R7 reads
     only the conversations that this deletion would remove. program_facts holds
     only the original two Workflowy observations, never a cached verified result.
+    The default star store and WSL lock come together from this plan's settings.
+    R4 trusts stars only with a fresh ok standing (including lineage); its place
+    after R2/R3 and the other rules is unchanged, including session-star protection.
     """
     from oc_backend import HostConnection, host_socket, seat_busy
     start = time.perf_counter()
     now, settings, sources = now if now is not None else now_ms(), settings or oc_history_settings.load(), sources or Sources()
     days = settings.trim_sealed_days if older_than_days is None else older_than_days
     ledger = oc_seal_ledger.read() if ledger is None else ledger
-    pins = SessionPins(settings.pins_path) if pins is None else pins
-    pinned = pins.all() if hasattr(pins, 'all') else pins
+    pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
+    standing = pins.standing()
+    pinned = standing['pins']
     owned = con is None
     if owned:
         con = open_archive(settings.archive_path, readonly=True)
@@ -1902,9 +1861,15 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                                    else 'not ended on the host', row['key'])
                         break
             if problem is None:
-                pin = next((key for key in ['program:' + core] + ['session:' + r['key'] for r in members] if key in pinned), None)
-                if pin:
-                    problem = ('R4', 'program or a member is starred', pin.removeprefix('session:'))
+                if standing['state'] != 'ok':
+                    reason = f"★ store {standing['state']}: {standing['path']}"
+                    if standing['detail']:
+                        reason += f" ({standing['detail']})"
+                    problem = ('R4', reason, 'star-store')
+                else:
+                    pin = next((key for key in ['program:' + core] + ['session:' + r['key'] for r in members] if key in pinned), None)
+                    if pin:
+                        problem = ('R4', 'program or a member is starred', pin.removeprefix('session:'))
             if problem:
                 group['exclusion'] = dict(zip(('rule', 'reason', 'blocked_by'), problem))
             for row in members:
@@ -1965,6 +1930,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         forget = 'forget' in (health.get('implemented') or [])
         originals = sum(not r.get('delete_with') and (r['backend'] == 'opencode' or forget) for r in eligible)
         return {'created_at': now, 'trim_sealed_days': days, 'trim_enabled': settings.trim_enabled,
+                'stars': {'state': standing['state'], 'path': standing['path']},
                 'programs': groups, 'freestanding': freestanding, 'eligible': [r['key'] for r in eligible],
                 'summary': {'programs': sum(any(r.get('eligible') for r in g['sessions']) for g in groups),
                     'sessions': len(eligible), 'backends': dict(Counter(r['backend'] for r in eligible)), 'bytes': totals,
@@ -1985,11 +1951,13 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
 
 
 def print_trim_plan(plan, *, dry_run=True):
-    """One readable account, grouped rather than a thousand individual skip lines."""
+    """One grouped account, with one standalone star-store line while R4 holds all programs."""
     summary, sizes = plan['summary'], plan['summary']['bytes']
     print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs would leave the live stores.")
     print(f"Only programs still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live, waiting or starred; never Managers or #oc-persist work. Every removed conversation must be archived, unchanged and backed up.")
     print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
+    if plan['stars']['state'] != 'ok':
+        print(f"★ store {plan['stars']['state']}: {plan['stars']['path']}")
     print(f"OpenCode: {summary['backends'].get('opencode', 0)} conversations; estimated {sizes['opencode']:,} bytes of message JSON (archive raw_bytes, not measured database pages).")
     print(f"Claude: {summary['backends'].get('claude', 0)} conversations; {sizes['claude_transcripts']:,} transcript bytes + {sizes['claude_subagents']:,} subagent-folder bytes + {sizes['claude_runs']:,} run-folder bytes. Host database space is not measured.")
     print('Database files do not shrink: deleted pages are reused; no VACUUM.')
@@ -2506,7 +2474,7 @@ def _print_restore(result):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for history prune, sweep and sessions --prune, with an optional explicit program scope: dry run writes only JSON/report; children-first execution uses the existing OpenCode deleter or feature-detected forget. Each action gets fresh trim_plan R3/R4/R7, no cached ok, then write_originals' verified full original; a changed source or failed original skips the action, never deleting. Skips keep ancestors; pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
+#   comment=The ONE trim executor for prune/sweep/sessions: children-first actions get fresh trim_plan R3/R4/R7, including fail-closed star-store standing, then verified full originals. Changes/failures skip and keep ancestors; pruned_at follows DELETE or an observed completed tombstone, then exports republish. Dry run writes only its report/JSON; no cached ok or alternate star path.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None):
@@ -2515,12 +2483,14 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     Claude completion is observed once through state after forget; an unfinished
     background job stays pending and the next run observes its tombstone again.
     Accepting a job is never recorded as a completed deletion (L-04).
+    The same Library star store is passed to every per-action recheck, which
+    reads fresh standing and skips if the star list broke after planning.
     """
     from oc_backend import HostConnection, host_socket
     from oc_sessions import _delete
     settings = settings or oc_history_settings.load()
     sources, host = sources or Sources(), host or HostConnection(host_socket())
-    pins = SessionPins(settings.pins_path) if pins is None else pins
+    pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
     owned = con is None
     if owned:
         if not dry_run:

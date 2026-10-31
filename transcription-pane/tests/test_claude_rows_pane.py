@@ -1,4 +1,5 @@
 """Rows IPC versus the same replay fixture, through real ephemeral pane HTTP. Never a Host."""
+import scratch_settings
 import copy
 import json
 from pathlib import Path

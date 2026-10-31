@@ -1,4 +1,5 @@
 """Whole-history Refine mode: uncropped eligible prose and JS-parity block boundaries."""
+import scratch_settings
 import http.client
 import json
 import sys

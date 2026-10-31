@@ -5,6 +5,7 @@ Every test injects its own scratch SessionPins, and the settings loader points a
 config before `server` is imported, so the real pins file is never read or written. No live
 host, OpenCode service or pane process is involved: the readers are recording stand-ins.
 """
+import scratch_settings
 import http.client
 import json
 import os
@@ -22,7 +23,12 @@ _PREVIOUS_CONFIG = os.environ.get('OC_SESSION_HISTORY_CONFIG')
 # server builds its ONE UniverseEvidence (and its SessionPins) at import: hand it a scratch
 # settings file so the singleton's pin store can never name the real one, then put the
 # process environment back so no other module inherits this test's file.
-os.environ['OC_SESSION_HISTORY_CONFIG'] = str(Path(_SCRATCH) / 'history.json')
+_CONFIG = Path(_SCRATCH) / 'history.json'
+_CONFIG.write_text(json.dumps({'library_dir': str(Path(_SCRATCH) / 'library'),
+                               'lock_dir': str(Path(_SCRATCH) / 'locks'),
+                               'archive_path': str(Path(_SCRATCH) / 'archive.sqlite3'),
+                               'export_dir': str(Path(_SCRATCH) / 'exports')}), encoding='utf-8')
+os.environ['OC_SESSION_HISTORY_CONFIG'] = str(_CONFIG)
 try:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
@@ -101,8 +107,8 @@ class RecordingPrograms:
 class Routes(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix='u2-2-routes-store-')
-        self.pins_path = Path(self.home) / 'state' / 'session-pins.json'
-        self.pins = SessionPins(path=self.pins_path)
+        self.star_path = Path(self.home) / 'state' / 'session-pins.json'
+        self.pins = SessionPins(path=self.star_path)
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.session_pins = self.pins
         self.facade = RecordingFacade()
@@ -142,7 +148,7 @@ class Pins(Routes):
     def test_a_missing_store_answers_an_empty_pin_set(self):
         status, reply = self.request('/api/pins')
         self.assertEqual((status, reply), (200, {'schemaVersion': 1, 'pins': {}}))
-        self.assertFalse(self.pins_path.exists())        # a read never creates the store
+        self.assertFalse(self.star_path.exists())        # a read never creates the store
 
     def test_keep_mark_set_cleared_and_missing_star_never_created(self):
         self.assertEqual(self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'mark': 'keep'})[0], 200)
@@ -182,10 +188,10 @@ class Pins(Routes):
             status, reply = self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'pinned': False})
             self.assertEqual((status, reply), (200, {'schemaVersion': 1, 'pins': {}}))
             self.assertEqual(self.request('/api/pins')[1]['pins'], {})
-            before = self.pins_path.read_bytes()
+            before = self.star_path.read_bytes()
             self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'mark': None})
-            self.assertEqual(self.pins_path.read_bytes(), before)
-            self.httpd.session_pins = SessionPins(self.pins_path, clock=lambda: 9999)
+            self.assertEqual(self.star_path.read_bytes(), before)
+            self.httpd.session_pins = SessionPins(self.star_path, clock=lambda: 9999)
             status, reply = self.post_pin({'schemaVersion': 1, 'key': self.PROGRAM, 'pinned': True})
             self.assertEqual((status, reply), (200, {'schemaVersion': 1, 'pins': {self.PROGRAM: original}}))
 
@@ -196,7 +202,7 @@ class Pins(Routes):
             status, reply = self.post_pin({'schemaVersion': 1, 'key': key, 'pinned': True})
             self.assertEqual((status, reply['status']), (400, 'schema'), key)
         self.assertEqual(self.pins.all(), {})
-        self.assertFalse(self.pins_path.exists())
+        self.assertFalse(self.star_path.exists())
 
     def test_a_malformed_write_schema_is_a_400(self):
         payloads = ({'schemaVersion': 2, 'key': self.PROGRAM, 'pinned': True},

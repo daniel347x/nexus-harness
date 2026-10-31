@@ -5,6 +5,7 @@ Everything here is inert: a temporary state root, a temporary `elevenlabs.json`,
 HTTP opener. No real key, no network call, no ElevenLabs request, no browser.
 """
 from __future__ import annotations
+import scratch_settings
 
 import hashlib
 import http.client

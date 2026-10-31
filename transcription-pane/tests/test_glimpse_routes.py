@@ -1,4 +1,5 @@
 """Guarded NEXUS boundary, with mock tools and exact live-file fixtures only."""
+import scratch_settings
 import contextlib
 import datetime
 import http.client

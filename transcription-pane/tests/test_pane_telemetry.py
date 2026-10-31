@@ -1,4 +1,5 @@
 """PaneTelemetry: one worker, recomputed only when a probe moved, live decided per answer; never the live records."""
+import scratch_settings
 from pathlib import Path
 import sys
 import threading

@@ -1,4 +1,5 @@
 """The one backend-neutral live-unit rule; no live stores or services."""
+import scratch_settings
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -100,7 +101,8 @@ class UniverseTests(unittest.TestCase):
 
     def test_evidence_is_independent_nonexpiring_and_failed_scan_keeps_its_snapshot(self):
         with tempfile.TemporaryDirectory() as scratch:
-            state = UniverseEvidence(settings=self.settings, pins=SessionPins(Path(scratch) / 'pins.json'), ledger=lambda: {})
+            settings = replace(self.settings, library_dir=str(Path(scratch) / 'library'), lock_dir=str(Path(scratch) / 'locks'))
+            state = UniverseEvidence(settings=settings, ledger=lambda: {})
             state.publish('opencode', [row('opencode:worker', program='ABC123', days=1)])
             self.assertEqual(state.project('week', NOW)[0], {'program:ABC123'})
             state.publish('claude', [row('claude:old', program='ABC123')])
@@ -132,7 +134,8 @@ class UniverseTests(unittest.TestCase):
     def test_retained_program_metadata_has_no_star_inclusion(self):
         with tempfile.TemporaryDirectory() as scratch:
             stars = SessionPins(Path(scratch) / 'stars.json')
-            state = UniverseEvidence(settings=self.settings, pins=stars, ledger=lambda: {'OLD001': {}})
+            state = UniverseEvidence(settings=self.settings, pins=stars, showcase=Showcase(Path(scratch) / 'showcase.json'),
+                                     ledger=lambda: {'OLD001': {}})
             state.publish('claude', [row('claude:cc-old', program='OLD001')])
             stars.set('program:OLD001')
             stars.mark('program:OLD001', 'keep')
