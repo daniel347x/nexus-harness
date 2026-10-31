@@ -67,17 +67,27 @@
     check(prefix+': a failed save rolls back only that item; marks set before and during it survive',
       star(failWord).textContent==='☆'&&S.isStarred(prior.key)&&S.isStarred(final.key)&&S.isStarred('mark-set-during-save')&&S.isStarred('another-conversation-native-mark'));
     filter.click();await sleep(30);
-    const all=oc?'OCfirst,OClast':'H01,H02,H05',kept=oc?'OCfirst':'H01,H02';
-    check(prefix+' ★: either message or final reply selects its round, all that round’s message rows kept ['+words()+']',
-      words()===all&&list.children.length===(oc?5:6)&&filter.getAttribute('aria-pressed')==='true');
+    const mineWords=()=>[...list.children].filter(n=>n.dataset.wake==='you').map(n=>n.querySelector('.round-line').textContent.split('\n')[0]).join();
+    check(prefix+' ★: only starred rows, not their unstarred question, reply or same-round steer ['+words()+' | '+mineWords()+']',
+      words()===finalWord&&mineWords()===priorWord+','+messageWord&&list.children.length===3&&filter.getAttribute('aria-pressed')==='true');
     own(messageWord).click();await sleep(40);
     check(prefix+' ★: unstar changes only its own item and keeps the open row; other marks untouched',
-      JSON.stringify(S.calls.at(-1))===JSON.stringify([message.key,false,message.ref])&&words()===all&&!S.isStarred(message.key)&&S.isStarred(final.key)&&S.isStarred(prior.key));
+      JSON.stringify(S.calls.at(-1))===JSON.stringify([message.key,false,message.ref])&&own(messageWord).textContent==='☆'&&words()===finalWord&&!S.isStarred(message.key)&&S.isStarred(final.key)&&S.isStarred(prior.key));
     filter.click();filter.click();await sleep(30);
-    check(prefix+' ★: filtering afresh drops only the round no longer starred ['+words()+']',words()===kept);
+    check(prefix+' ★: filtering afresh drops only the unstarred row ['+words()+' | '+mineWords()+']',words()===finalWord&&mineWords()===priorWord&&list.children.length===2);
     const writes=S.calls.length;S.external(message.key,true);await sleep(30);
-    check(prefix+' ★: a native mark set elsewhere arrives in the open filter, without a replacement save',words()===all&&S.calls.length===writes);
-    check(prefix+': no tool or notice ☆, every round still seen and the pill grey',list.querySelectorAll('.round-star').length===(oc?5:6)&&
+    check(prefix+' ★: a native mark set elsewhere adds only its own row, without a replacement save',words()===finalWord&&mineWords()===priorWord+','+messageWord&&S.calls.length===writes);
+    const pairedWord=oc?'OCone':'H01',paired=question(pairedWord).star;
+    S.external(paired.key,true);await sleep(30);own(pairedWord).click();await sleep(40);
+    check(prefix+' ★ regression: unstar a question whose reply is starred; only the question changes and stays until re-read',
+      JSON.stringify(S.calls.at(-1))===JSON.stringify([paired.key,false,paired.ref])&&own(pairedWord).textContent==='☆'&&star(finalWord).textContent==='★'&&S.isStarred(final.key)&&S.isStarred(prior.key));
+    filter.click();filter.click();await sleep(30);
+    check(prefix+' ★ regression: the still-starred reply cannot admit its unstarred question or another unstarred message in the round',
+      !mine(pairedWord)&&words()===finalWord&&mineWords()===priorWord+','+messageWord&&list.children.length===3);
+    const afterUnstar=S.calls.length;close.click();pill.click();await sleep(30);
+    check(prefix+' ★ regression: close/reopen remembers the filter and cannot resurrect the question or write another star',
+      filter.getAttribute('aria-pressed')==='true'&&!mine(pairedWord)&&star(finalWord).textContent==='★'&&list.children.length===3&&S.calls.length===afterUnstar);
+    check(prefix+': no tool or notice ☆, every round still seen and the pill grey',list.querySelectorAll('.round-star').length===3&&
       rounds().rounds.every(e=>e.seen===true)&&!rounds().streaming&&!rounds().live&&!pill.dataset.unseen&&pill.textContent==='↓ Latest');
     // No marks in this conversation: History uses the ordinary empty-filter message, not a read-only refusal.
     for(const item of [final,message,prior])S.external(item.key,false);
@@ -393,13 +403,23 @@
     check('phone B: a star set on Dan\'s message in the conversation (its own ☆ there) shows on his row, not on the reply row',myStar('R10').textContent==='★'&&starOf('R10').textContent==='☆');
     el('rounds-starred').click();await sleep(30);
     const mineListed=()=>yours().map(n=>n.querySelector('.round-line').textContent.split('\n')[0]).join();
-    check('phone ★: the filter lists the rounds with either row starred, both rows of each, from the outline too ['+items()+' | '+mineListed()+']',
-      items()==='seen:R05,seen:R08,seen:R10'&&mineListed()==='R05,R08,R10'&&list.children.length===6&&el('rounds-starred').getAttribute('aria-pressed')==='true');
+    check('phone ★: only each starred row is listed, from the outline too; a starred reply never admits its unstarred question ['+items()+' | '+mineListed()+']',
+      items()==='seen:R05'&&mineListed()==='R08,R10'&&list.children.length===3&&el('rounds-starred').getAttribute('aria-pressed')==='true');
     myStar('R10').click();await sleep(60);
-    check('phone ★: unstarring his message there unstars that item alone, and the round stays in the open list ['+items()+']',S.calls.at(-1)?.[0]===openerKey('R10')&&
-      S.calls.at(-1)[1]===false&&items()==='seen:R05,seen:R08,seen:R10'&&myStar('R10').textContent==='☆'&&starOf('R10').textContent==='☆');
+    check('phone ★: unstarring his message there unstars that item alone, and its row stays in the open list ['+items()+']',S.calls.at(-1)?.[0]===openerKey('R10')&&
+      S.calls.at(-1)[1]===false&&items()==='seen:R05'&&mineListed()==='R08,R10'&&myStar('R10').textContent==='☆'&&!starOf('R10'));
     el('rounds-starred').click();await sleep(30);el('rounds-starred').click();await sleep(30);
-    check('phone ★: filtered afresh, only the rounds still starred ['+items()+']',items()==='seen:R05,seen:R08'&&list.children.length===4);
+    check('phone ★: filtered afresh, only the rows still starred ['+items()+']',items()==='seen:R05'&&mineListed()==='R08'&&list.children.length===2);
+    S.external(openerKey('R05'),true);await sleep(30);myStar('R05').click();await sleep(40);
+    check('phone ★ regression: a question and its reply both starred, unstar clears only the question',
+      !S.isStarred(openerKey('R05'))&&S.isStarred(finalKey('R05'))&&myStar('R05').textContent==='☆'&&starOf('R05').textContent==='★');
+    el('rounds-close').click();pill.click();await sleep(40);
+    check('phone ★ regression: reopen in favorites-only drops the unstarred question despite its starred reply',
+      el('rounds-starred').getAttribute('aria-pressed')==='true'&&!mine('R05')&&items()==='seen:R05'&&mineListed()==='R08'&&list.children.length===2);
+    S.external(finalKey('R08'),true);await sleep(30);starOf('R08').click();await sleep(40);
+    el('rounds-starred').click();el('rounds-starred').click();await sleep(30);
+    check('phone ★ regression: the inverse too, an unstarred reply is absent while its starred question and other stars stay',
+      !starOf('R08')&&myStar('R08').textContent==='★'&&starOf('R05').textContent==='★'&&!mine('R05')&&list.children.length===2);
     el('rounds-starred').click();el('rounds-close').click();await sleep(40);
     for(const [key,E,last] of [[hkey,H.E,'Recovery'],[ockey,O.E,'OClast']])await historyStars({device:'phone',w,key,E,
       open:()=>api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived '+key}}),
@@ -564,8 +584,18 @@
     check('desktop B: the ☆ on Dan\'s message row stars his message alone',DS.calls.at(-1)?.[1]===true&&
       DS.calls.at(-1)[0]===DL.E.find(e=>e.kind==='user'&&String(e.text).startsWith('# D05\n')).star.key&&dmyStar('D05').textContent==='★'&&dstar('D05').textContent==='☆');
     de('history-rounds-starred').click();await sleep(40);
-    check('desktop ★: the filter lists the rounds with either row starred, both rows of each ['+ditems()+']',!de('history-rounds-starred').hidden&&ditems()==='seen:D04,seen:D05'&&
-      dyours().length===2&&dlist.children.length===4);
+    check('desktop ★: only each starred row is listed, not its unstarred question or reply ['+ditems()+']',!de('history-rounds-starred').hidden&&ditems()==='seen:D04'&&
+      !dmine('D04')&&dmyStar('D05').textContent==='★'&&!dli('D05')&&dlist.children.length===2);
+    const dquestion=DL.E.find(e=>e.kind==='user'&&String(e.text).startsWith('# D04\n')).star;
+    DS.external(dquestion.key,true);await sleep(30);dmyStar('D04').click();await sleep(40);
+    check('desktop ★ regression: unstar a question whose reply is starred, without clearing the reply or another question',
+      JSON.stringify(DS.calls.at(-1))===JSON.stringify([dquestion.key,false,dquestion.ref])&&dmyStar('D04').textContent==='☆'&&dstar('D04').textContent==='★'&&dmyStar('D05').textContent==='★');
+    de('history-rounds-starred').click();de('history-rounds-starred').click();await sleep(40);
+    check('desktop ★ regression: all/favorites re-read removes the question, keeping the starred reply and other question',
+      !dmine('D04')&&ditems()==='seen:D04'&&dmyStar('D05').textContent==='★'&&!dli('D05')&&dlist.children.length===2);
+    const dwrites=DS.calls.length;de('history-rounds-close').click();badge.click();await sleep(40);
+    check('desktop ★ regression: close/reopen keeps favorites-only, with no ghost question or extra write',
+      de('history-rounds-starred').getAttribute('aria-pressed')==='true'&&!dmine('D04')&&dstar('D04').textContent==='★'&&dlist.children.length===2&&DS.calls.length===dwrites);
     de('history-rounds-starred').click();de('history-rounds-close').click();await sleep(40);
     for(const [key,E,last] of [[hkey,H.E,'Recovery'],[ockey,O.E,'OClast']])await historyStars({device:'desktop',w:dw,key,E,
       open:()=>dapi.browse({storeRef:'history',backend:'history',key,archivedBackend:key.startsWith('opencode:')?'opencode':'claude',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',

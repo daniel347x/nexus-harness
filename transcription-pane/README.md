@@ -3074,8 +3074,9 @@ really seen), and a tap on one reads the window around it. A pane server without
 restart) answers 400 and the sheet quietly lists the loaded rounds, as before. With the item-stars store
 (`opcItemStars`) every row has its own **☆** (★ once starred: the same record as the ☆ on that message in
 the conversation): your message's row stars your message, a reply row the round's final reply; and the
-sheet's head a **★** filter listing the rounds with either row starred, both rows of each (one unstarred
-while it is open stays listed); with no store, neither shows. In History these are the same native-id item stars and
+sheet's head a **★** filter listing only individually starred rows, never their unstarred question or reply
+(a row unstarred while it is open stays listed until the filter is toggled or the sheet reopened); with no store,
+neither shows. In History these are the same native-id item stars and
 the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. Seen-ness stays in
 this page's memory: a reload starts fresh. A tap on a row closes the sheet and jumps straight to it
 (`phoneShowTurn`): an instant scroll that puts that message of yours, or the round's final reply (no final reply: its last row; the round
@@ -3700,7 +3701,8 @@ the loaded rows read from its lean outline while the list is open (lean=1 pages 
 seen-ness or scroll changed and the list's view kept, and one older than the window jumped to; an old server's 400 quiet
 (the loaded rounds as before, asked once); a ☆ per row against a stub `opcItemStars` (a reply row's stars the final
 reply alone, a message row's his message alone, rollback on a false answer, a star set on his message itself shown on
-his row, unstar while filtered) and the ★ filter listing the rounds with either row starred, both rows of each; none
+his row, unstar while filtered) and the ★ filter listing only individually starred rows; an unstarred question stays
+absent after toggling or reopening even when its reply remains starred (and the inverse); none
 without a store or before it answers. 📦 History cases on both devices cover Claude's heuristic including an interrupt,
 OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordinary outline pages with no `lean`,
 all rounds seen and none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
