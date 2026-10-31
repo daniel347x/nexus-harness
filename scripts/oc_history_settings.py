@@ -28,15 +28,13 @@ DEFAULTS = {
     'export_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary/history',
     'originals_dir': 'full-originals',
     'archive_path': '~/.local/state/opencode-companion/history/archive.sqlite3',
-    'seal_ledger_path': '~/.local/state/opencode-companion/program-seals.jsonl',
-    'pins_path': '~/.local/state/opencode-companion/transcription-pane/session-pins.json',
     'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
     'lock_dir': '~/.local/state/opencode-companion/transcription-pane',
     'trim_sealed_days': 7,
     'trim_enabled': False,
 }
 CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config' / 'session-history.json'
-_PATH_KEYS = ('export_dir', 'originals_dir', 'archive_path', 'seal_ledger_path', 'pins_path', 'library_dir', 'lock_dir')
+_PATH_KEYS = ('export_dir', 'originals_dir', 'archive_path', 'library_dir', 'lock_dir')
 MARK_FILES = {
     'stars': 'session-pins.json',
     'showcase': 'sidebar-showcase.json',
@@ -65,8 +63,6 @@ class Settings:
     export_dir: str
     originals_dir: str
     archive_path: str
-    seal_ledger_path: str
-    pins_path: str
     library_dir: str
     lock_dir: str
     trim_sealed_days: int | float
@@ -98,17 +94,11 @@ class Settings:
     def cutover_dir(self) -> str:
         return os.path.join(self.lock_dir, 'marks-cutover')
 
-    @property
-    def marks_dir(self) -> str:
-        """Where the daily sweep copies the small mark files (stars, pins, names, roots, cards, seals)."""
-        return os.path.join(self.library_dir, 'marks')
-
-
 # @beacon[
 #   id=opc-history@oc_history_settings.load,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one flat settings reader: repository or env-selected JSON over DEFAULTS with retained diagnostics and no range gates; paths expand at each load. library_dir holds item-favorites/ and app-marks/; every mark lock is under WSL lock_dir; relative originals_dir follows export_dir.,
+#   comment=The one flat settings reader: repository or env-selected JSON over DEFAULTS with retained diagnostics and no range gates; paths expand at each load. All mark homes derive from library_dir (item-favorites/ and app-marks/) and all locks from WSL lock_dir, never per-store path settings; relative originals_dir follows export_dir.,
 # ]
 def load() -> Settings:
     """Load settings without caching, printing, range gates or startup failures.
@@ -117,6 +107,7 @@ def load() -> Settings:
     own types. An alternate file replaces the repository override, not DEFAULTS.
     A relative originals_dir is a folder under export_dir; an absolute one stands alone.
     library_dir holds item-favorites/ and app-marks/; all mark locks use lock_dir.
+    Every mark path is derived by Settings, with no per-store path setting.
     """
     values, problems = dict(DEFAULTS), []
     path = Path(os.path.expanduser(os.environ.get('OC_SESSION_HISTORY_CONFIG', str(CONFIG_PATH))))

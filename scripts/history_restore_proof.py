@@ -175,8 +175,8 @@ class Proof:
             (self.root / name).mkdir(parents=True, exist_ok=True, mode=0o700)
         (self.root / 'opencode/config/opencode/opencode.json').write_text('{}\n')
         paths = {'archive_path': str(self.archive_path), 'export_dir': str(self.export_dir),
-                 'originals_dir': str(self.originals_dir), 'pins_path': str(self.root / 'marks/pins.json'),
-                 'seal_ledger_path': str(self.root / 'marks/seals.jsonl'), 'library_dir': str(self.root / 'library')}
+                 'originals_dir': str(self.originals_dir), 'lock_dir': str(self.root / 'locks'),
+                 'library_dir': str(self.root / 'library')}
         write_json(self.root / 'history-config.json', {**paths, 'trim_enabled': False})
 
     def select_originals(self):
@@ -252,8 +252,11 @@ sys.path.insert(0, sys.argv[1])
 import oc_client, oc_backend, oc_history, oc_history_settings
 root = Path(sys.argv[2]).resolve()
 s = oc_history_settings.load()
-keys = set(oc_history_settings._PATH_KEYS) | {'originals_dir','item_favorites_dir','marks_dir'}
+keys = set(oc_history_settings._PATH_KEYS) | {'originals_dir','item_favorites_dir','item_favorites_lock','app_marks_dir','cutover_dir'}
 paths = {k: str(getattr(s,k)) for k in sorted(keys)}
+for name in oc_history_settings.MARK_FILES:
+    paths['mark_path(' + name + ')'] = s.mark_path(name)
+    paths['mark_lock(' + name + ')'] = s.mark_lock(name)
 paths['Sources.projects'] = str(oc_history.Sources().projects)
 for p in paths.values(): assert Path(p).resolve().is_relative_to(root), p
 assert not s.trim_enabled

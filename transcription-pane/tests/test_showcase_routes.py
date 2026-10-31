@@ -64,9 +64,9 @@ class Routes(unittest.TestCase):
         self.home = tempfile.mkdtemp(prefix='showcase-store-')
         self.addCleanup(shutil.rmtree, self.home, True)   # LIFO: servers close first
         self.settings = replace(load(), library_dir=str(Path(self.home) / 'library'), lock_dir=str(Path(self.home) / 'locks'))
-        self.pins_path = Path(self.settings.mark_path('stars'))
+        self.star_path = Path(self.settings.mark_path('stars'))
         self.showcase_path = Path(self.settings.mark_path('showcase'))
-        self.pins = SessionPins(self.pins_path, self.settings.mark_lock('stars'))
+        self.pins = SessionPins(self.star_path, self.settings.mark_lock('stars'))
         self.store = Showcase(self.showcase_path, self.settings.mark_lock('showcase'))
         self.httpd = self.server(session_pins=self.pins, showcase=self.store)
 
@@ -137,14 +137,14 @@ class ShowcaseStore(Routes):
     def test_a_missing_store_answers_an_empty_showcase_and_creates_nothing(self):
         self.assertEqual(self.request(), (200, {'schemaVersion': 1, 'showcase': {}}))
         self.assertFalse(self.showcase_path.exists())    # a read never creates the store
-        self.assertFalse(self.pins_path.exists())
+        self.assertFalse(self.star_path.exists())
 
     def test_the_store_is_its_own_file_beside_the_star_store(self):
-        self.assertEqual(self.showcase_path, self.pins_path.with_name(SHOWCASE_FILE))
+        self.assertEqual(self.showcase_path, Path(self.settings.mark_path('showcase')))
         self.assertEqual(self.store.path, self.showcase_path)
-        self.assertNotEqual(self.store.path, self.pins_path)
+        self.assertNotEqual(self.store.path, self.star_path)
         self.assertEqual(self.post({'schemaVersion': 1, 'key': self.PROGRAM, 'pinned': True})[0], 200)
-        self.assertFalse(self.pins_path.exists())        # a showcase write never creates the ★ store
+        self.assertFalse(self.star_path.exists())        # a showcase write never creates the ★ store
         self.assertTrue(self.showcase_path.is_file())  # no E: mode assertion
         self.assertFalse(list(Path(self.settings.library_dir).rglob('*.lock')))
         payload = json.loads(self.showcase_path.read_text(encoding='utf-8'))
@@ -184,7 +184,7 @@ class ShowcaseStore(Routes):
         self.assertEqual(fresh.get(self.PROGRAM), {'pinned_at': 99})
         self.assertEqual(json.loads(self.showcase_path.read_text()),
                          {'schemaVersion': 1, 'showcase': {self.PROGRAM: {'pinned_at': 99}}})
-        self.assertFalse(self.pins_path.exists())
+        self.assertFalse(self.star_path.exists())
 
     def test_no_cap_and_no_confirmation(self):
         keys = ['program:S%05d' % index for index in range(25)]
@@ -194,11 +194,11 @@ class ShowcaseStore(Routes):
 
     def test_showcase_pins_never_reach_the_star_store(self):
         self.pins.set('program:STAR01')
-        star_bytes = self.pins_path.read_bytes()
+        star_bytes = self.star_path.read_bytes()
         star_entry = self.pins.get('program:STAR01')
         self.assertEqual(self.post({'schemaVersion': 1, 'key': self.PROGRAM, 'pinned': True})[0], 200)
         self.assertEqual(self.pins.all(), {'program:STAR01': star_entry})
-        self.assertEqual(self.pins_path.read_bytes(), star_bytes)   # byte-identical ★ store
+        self.assertEqual(self.star_path.read_bytes(), star_bytes)   # byte-identical ★ store
         self.assertEqual(list(self.store.all()), [self.PROGRAM])
         self.assertNotIn('STAR01', self.showcase_path.read_text(encoding='utf-8'))
         code, reply = self.request('/api/pins')

@@ -32,10 +32,10 @@ def test_defaults_and_repository_file(tmp_path, monkeypatch):
     assert loaded == {**expanded_defaults(tmp_path), 'trim_enabled': True,
                       'library_dir': repository['library_dir'],
                       'lock_dir': str(tmp_path / '.local/state/opencode-companion/transcription-pane')}
-    assert len(loaded) == 18
+    assert len(loaded) == 16
     library = settings.load()
     assert library.item_favorites_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/item-favorites'
-    assert library.marks_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/marks'
+    assert library.app_marks_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/app-marks'
     assert loaded['originals_dir'] == '/mnt/e/__daniel347x/__Files/ManagerLibrary/history/full-originals'
 
 
@@ -159,3 +159,11 @@ def test_lock_dir_expands_from_config(tmp_path, monkeypatch):
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     monkeypatch.setenv('HOME', str(tmp_path))
     assert settings.load().lock_dir == str(tmp_path / 'locks')
+
+
+def test_removed_mark_paths_have_no_surface():
+    loaded = settings.load()
+    repository = json.loads(settings.CONFIG_PATH.read_text())
+    for name in ('pins_path', 'seal_ledger_path', 'marks_dir'):
+        assert not hasattr(loaded, name)
+        assert name not in settings.DEFAULTS and name not in settings._PATH_KEYS and name not in repository
