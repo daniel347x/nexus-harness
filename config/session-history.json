@@ -15,5 +15,5 @@
   "pins_path": "~/.local/state/opencode-companion/transcription-pane/session-pins.json",
   "library_dir": "/mnt/e/__daniel347x/__Files/ManagerLibrary",
   "trim_sealed_days": 7,
-  "trim_enabled": false
+  "trim_enabled": true
 }
