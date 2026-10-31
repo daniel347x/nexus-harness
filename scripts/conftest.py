@@ -9,13 +9,14 @@ import json
 
 
 @pytest.fixture(autouse=True)
-def _scratch_history_settings(tmp_path, monkeypatch):
-    """Keep every mark and lock away from live data, including partial test configs."""
+def _scratch_history_settings(tmp_path, tmp_path_factory, monkeypatch):
+    """Isolate marks/locks without adding the guard's config to a test's output directory."""
     import oc_history_settings
     paths = {key: str(tmp_path / value) for key, value in (
         ('library_dir', 'library'), ('lock_dir', 'locks'),
         ('archive_path', 'history/archive.sqlite3'), ('export_dir', 'exports'))}
-    config = tmp_path / 'history-settings.json'
+    # Mark-path tests use tmp_path; only the guard's own config belongs elsewhere.
+    config = tmp_path_factory.mktemp('history-settings') / 'history-settings.json'
     config.write_text(json.dumps(paths), encoding='utf-8')
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     for key in ('library_dir', 'lock_dir'):
