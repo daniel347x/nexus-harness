@@ -2342,10 +2342,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._showcase_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/showcase behind the unchanged /m origin guard: the visual-only 📌 store (its own sidebar-showcase.json beside session-pins.json, never favorites, cards or Workflowy). GET answers every showcase pin; POST sets/clears exactly {schemaVersion 1, key, pinned true|false}; no query, cap, expiry or confirmation.,
+    #   comment=GET/POST /api/showcase behind the unchanged /m origin guard: the visual-only 📌 store in the Library's app-marks/sidebar-showcase.json with its WSL lock, never favorites, cards or Workflowy. GET answers every showcase pin; POST sets/clears exactly {schemaVersion 1, key, pinned true|false}; no query, cap, expiry or confirmation.,
     # ]
     def _showcase_route(self, query):
-        """The visual-only 📌 store: set/unset a showcase pin beside the one ★ store."""
+        """Set/unset a visual-only 📌 pin in the Library showcase store with its WSL lock."""
         store = getattr(self.server, 'showcase', None) or _showcase
         try:
             self._claude_origin()

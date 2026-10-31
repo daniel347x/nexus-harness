@@ -426,7 +426,7 @@ not duplicated into Running now; its yellow stubs still say **shown in Pinned**.
 family or running entry appears. An empty selection quietly explains how to pin; with no pins the
 ordinary view needs no empty section. Choose **Show: every session**, a section or a role to switch
 the selection without changing saved folds. Desktop and phone Programs use this same code. The independent
-`showcase.py` store is `sidebar-showcase.json` beside `session-pins.json`, shared by both devices
+`showcase.py` store is `app-marks/sidebar-showcase.json` in the Manager Library, with its lock in WSL `lock_dir`, shared by both devices
 and retained across pane restarts. It keeps pinned whole units available outside the live age window,
 without starring them or changing lifecycle. Other devices pick up changes on the list's usual cycle.
 **Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
@@ -446,7 +446,7 @@ is closed. Cards and `oc.sh starred`, including its offline fallback, use origin
 star chronology within each group (equal timestamps break by pin key). Card text
 and execution never change from these actions; real progress can still change the
 group and star colour. No confirmation, favorite cap or expiry.
-The pane reads `program-cards/CORE.json` beside `session-pins.json`, written by `oc.sh card`;
+The pane reads the Library's `app-marks/program-cards/CORE.json`, written by `oc.sh card`, with per-core locks in WSL `lock_dir`;
 `scripts/program_cards.py` supplies the one shared grouping rule over existing live/seal evidence.
 The sidebar's existing ten-second list cycle refreshes local cards only, including an open pop-up,
 without Workflowy reads or a redraw under a finger; the reading position stays put. Opening one
@@ -983,7 +983,7 @@ handling; no cross-origin OPTIONS grant; no-store):
   `name` (≤80 printable characters; empty forgets the chosen name); same-origin JSON; writes the
   display-only name store, never identity, Send or a process.
 - `GET /api/pins` — `{schemaVersion:1,pins:{key:{pinned_at:<epoch seconds>,…}}}` from the one
-  `SessionPins` store (settings `pins_path`); a missing file means empty. `POST /api/pins` takes
+  `SessionPins` store (the Library's `app-marks/session-pins.json`); a missing file displays empty. `POST /api/pins` takes
   exactly `{schemaVersion:1,key,pinned:<Boolean>}` or `{schemaVersion:1,key,mark:"keep"|null}`, same-origin JSON under rename's origin rules,
   and returns the same envelope. Keys are `program:CORE` or `session:claude:cc-UUID`, its
   `/agent-ID` subagent, or `session:opencode:ses_…`. A malformed key is 400. Mark changes only an
@@ -996,7 +996,7 @@ handling; no cross-origin OPTIONS grant; no-store):
   No cap, expiry or confirmation. Missing file means empty; repeated pin keeps its timestamp.
 - `GET /api/item-stars` — `{schemaVersion:1,revision,stars:{key:entry}}`, the active ☆ item favorites (single
   messages and tool calls) from `item-favorites/index.json` in the Manager Library (settings `library_dir`; the
-  lock file stays in WSL beside `pins_path`). `?rev=R` answers `{unchanged:true}` while the index is the same;
+  lock file stays in WSL `lock_dir`). `?rev=R` answers `{unchanged:true}` while the index is the same;
   `?key=K` answers one star's `entry` and its saved `body`. An entry holds `pinned_at`, `kind` (message|call),
   `session`, `role`, `tool`, `status`, `time`, a 200-character `excerpt`, `availability`
   (full|partial|preview|oversize), `seq`, `backend`, the display `label` (title, role, program, managerSession),
@@ -1448,7 +1448,7 @@ current behavior only.
   repeat or lost reply answers the first launch, never a second conversation. The current Manager
   is never touched; the new one becomes the Send target when ready (Dan picking another target
   first wins) and the right pane shows it. A reload keeps watching for it. Names live in
-  `~/.local/state/opencode-companion/transcription-pane/session-names.json` (display only).
+  `app-marks/session-names.json` in the Manager Library (display only; lock in WSL `lock_dir`).
 * **The first message.** Once the new Manager is the Send target, the pane sends it Dan's default
   first message (his Manager Sessions opener, `Manager-Session-{N}` filled in from the name) as one
   journaled Send, exactly as Send journals one (OpenCode: one journaled intent), never the draft; its
@@ -1456,7 +1456,7 @@ current behavior only.
   the text in an empty draft for a deliberate Send. Untick *send its first message* in the form to
   launch without one. **Default first messages** (folded in the form; the phone's New Manager form
   has the same) edits the two templates, one saved copy for desktop and phone (`GET`/`POST
-  /api/claude/first-messages`, `first-messages.json` beside `session-names.json`; an empty box or
+  /api/claude/first-messages`, the Library's `app-marks/first-messages.json`, with its lock in WSL `lock_dir`; an empty box or
   **Restore defaults** returns to the built-in text): `{N}` is the Manager-Session number as written,
   `{letter}` the sub-session letter, `{name}` the whole name.
 * **↳ Sub-session** (beside ＋ New Manager; on the phone the green ↳ beside ＋) starts the next
@@ -2613,7 +2613,7 @@ The **inner history**, browser-style:
 
 **Recent roots** (the outer history): the roots View showed lately, each kept with its own inner history and a note.
 - **One list for the phone and the desktop**, on the pane server (`view_roots.py`, `GET|POST /api/view/roots`, the file
-  `~/.local/state/opencode-companion/transcription-pane/view-roots.json`), most recently used first (shown, or dug into):
+  `app-marks/view-roots.json` in the Manager Library, with its lock in WSL `lock_dir`), most recently used first (shown, or dug into):
   the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); a root with a note stays past that (up to
   100 more). Each change is one op (visit, open, save, note, remove, limit, or metadata-only describe) answered with the list.
 - **Every fresh root is listed.** Opening a listed root again (a chat link, a pick) shows the root with its earlier digging

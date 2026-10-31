@@ -7,7 +7,7 @@ child conversation link. It saves **no thinking, tool output or attachments**.
 Native fork transcripts retain their copied base conversation, in file order.
 
 Archiving and dry runs delete nothing. Only an explicit `history prune`, or a
-sweep after Dan switches trimming on, removes verified live copies, and only
+sweep with trimming enabled, removes verified live copies, and only
 after writing each one's **full original**, compressed and read back, beside the
 backups (§ *Full originals*). `junk`
 removes only the Claude host's empty-sid derived-row residue, not
@@ -21,15 +21,16 @@ into a request thread.
 | `~/.local/state/opencode-companion/history/archive.sqlite3` | Working SQLite archive on WSL ext4; directory 0700, file 0600; WAL, FULL synchronous commits, 10-second SQLite busy timeout |
 | `E:\__daniel347x\__Files\ManagerLibrary\history\session-history-YYYY-MM.jsonl.gz` | Complete monthly backups in the Manager Library, the one Windows folder Dan backs up (`/mnt/e/__daniel347x/__Files/ManagerLibrary/history` in WSL) |
 | `…\ManagerLibrary\history\full-originals\YYYY-MM\<backend>-<id>.tar.gz` | One trimmed conversation's full original each, written by the trim before it deletes anything (`originals_dir`) |
-| `…\ManagerLibrary\marks\` | The daily sweep's copy of the small mark files (below) |
-| `~/.local/state/opencode-companion/program-seals.jsonl` | Append-only local seal index, owned by `oc_seal_ledger.py`; a missing line means unsealed |
+| `…\ManagerLibrary\app-marks\` | Every mark store below, written in place; locks stay in WSL `lock_dir` |
+| `…\ManagerLibrary\app-marks\program-seals.jsonl` | Append-only seal index, owned by `oc_seal_ledger.py`; a missing line means unsealed |
 | `dirname(archive_path)/history.log` | The detached seal child's and daily sweep's output, plus seal-backfill diagnostics |
 
-The Manager Library (`library_dir`) holds exactly `history/`, `item-favorites/`
-(☆ single messages and tool calls, written by the pane), `workflowy/` (Workflowy
-exports, the GLIMPSE extension's Archive folder) and `marks/`. The working SQLite
-stores stay in WSL. Missing archive, export and ledger paths are created by their
-writers; readers treat an absent archive or ledger as empty. A **missing archive
+The Manager Library (`library_dir`) holds `history/`, `item-favorites/`
+(☆ single messages and tool calls, written by the pane), `app-marks/` (every other
+mark) and `workflowy/` (Workflowy exports, the GLIMPSE extension's Archive folder).
+The old daily copy, `marks/`, is retired: never read and may be deleted.
+The working SQLite stores stay in WSL. Missing archive, export and ledger paths
+are created by their writers; readers treat an absent archive or ledger as empty. A **missing archive
 is never started empty over its backups**: every writing verb (`sweep`, `seals`,
 `export`, `archive`, `prune`, and so the seal's detached child and the pane's
 sweep child) first rebuilds it from the images in `export_dir` (`seed_missing`,
@@ -114,7 +115,9 @@ The single `trim_plan` rule reports the first failing rule, in this order:
 3. **R3:** nothing in the program may be live or waiting on either backend.
    Claude uses the existing busy and owner-proved-gone predicates; OpenCode
    uses its active-session API.
-4. **R4:** no star on the program or any member, including a descendant.
+4. **R4:** the ★ store must be present, readable, parseable and carry `lineage`;
+   otherwise every program is held. With that standing, no star on the program
+   or any member, including a descendant.
 5. **R5:** Managers never go, with either backend's role spelling.
 6. **R6:** a program carrying `#oc-persist` stays.
 7. **R7:** every conversation the deletion removes must be archived, unchanged
@@ -130,10 +133,9 @@ hand) are one count, *Already gone from the live stores (in 📦 History)*, not
 "Kept" lines. The report also says where the full originals go and how many
 files the run would write.
 
-`trim_enabled` stays **false**. Dan sees the dry run and opens a few archived
-programs in 📦 History before he decides whether the Manager switches trimming
-on in the committed config, or performs one explicit `history prune`. There is
-no confirmation, force flag, batch cap or cooling-off delay.
+Trimming has been on in the repository config (`trim_enabled: true`) since
+2026-10-31. An explicit `history prune` uses the same rules. There is no
+confirmation, force flag, batch cap or cooling-off delay.
 
 The one executor deletes children first through OpenCode's existing API
 deleter (404 means already gone), or uses the host's `forget` verb when health
@@ -183,12 +185,8 @@ Only the sweep thread waits for it. Child failures wait for the next scheduled
 check, not an immediate retry.
 
 A sweep archives changed sessions idle at least `sweep_idle_hours`, refreshes
-unit seal metadata, publishes every missing/stale export, copies the small mark
-files into the Library's `marks/` (an explicit allowlist: the ★ store at
-`pins_path`, `sidebar-showcase.json`, `program-cards/*.json`, HOME's
-`session-names.json` and `view-roots.json`, and the seal ledger; never
-credentials, logs or databases; a failed copy is listed in the sweep result and
-never fails the archive work), and records its counts and completion time. Only when `trim_enabled` is true does it then call
+unit seal metadata, publishes every missing/stale export, and records its counts
+and completion time. Only when `trim_enabled` is true does it then call
 the same trim executor; when false it adds no trim plan or host/Workflowy call.
 The first sweep (or full `archive --all`) also runs
 the pre-ledger seal backfill once. It reads each known program root and uses
@@ -221,17 +219,82 @@ types use their defaults and are listed once by `history status`.
 | `sweep_idle_hours` / `sweep_every_hours` | 24 / 24 |
 | `sweep_start_delay_minutes` / `sweep_check_minutes` | 10 / 15 |
 | `export_grain` | `"month"` (`"year"` is also supported) |
-| `archive_path` / `export_dir` / `seal_ledger_path` | The paths above |
+| `archive_path` / `export_dir` | The paths above |
 | `originals_dir` | `"full-originals"`: relative = a folder under `export_dir` (so it follows the backup folder); an absolute path stands alone |
-| `pins_path` | `~/.local/state/opencode-companion/transcription-pane/session-pins.json` |
-| `library_dir` | `/mnt/e/__daniel347x/__Files/ManagerLibrary`: its `item-favorites/` and `marks/` are derived; `export_dir` defaults to its `history/` |
-| `trim_sealed_days` / `trim_enabled` | 7 / `false` (Dan's automatic-trim switch) |
+| `library_dir` | `/mnt/e/__daniel347x/__Files/ManagerLibrary`: its `item-favorites/` and `app-marks/` are derived; `export_dir` defaults to its `history/` |
+| `lock_dir` | `~/.local/state/opencode-companion/transcription-pane`: every mark lock, plus the cut-over's `marks-cutover/` |
+| `trim_sealed_days` | 7 |
+| `trim_enabled` | `false` shipped; the repository config sets `true` (Dan's automatic-trim switch) |
 
 **For tests or measurements, override all four output paths** (`archive_path`,
-`export_dir`, `seal_ledger_path`, `pins_path`) in a scratch config; a relative
+`export_dir`, `library_dir`, `lock_dir`) in a scratch config; a relative
 `originals_dir` follows `export_dir` there. A fresh HOME
 alone does not redirect the absolute Windows backup folder. To isolate
 telemetry's own cache too, set `OC_TELEMETRY_DIR` before the process imports it.
+
+## Marks in the Library
+
+Every mark is written when it is set, not by the sweep. Under
+`<library_dir>/app-marks/`, the loader's `mark_path(name)` and `mark_lock(name)`
+select these files and WSL locks (lock paths are relative to `lock_dir`):
+
+| Mark | Library file | WSL lock |
+|---|---|---|
+| ★, Keep and retained entries | `session-pins.json` | `session-pins.json.lock` |
+| 📌 visual pins | `sidebar-showcase.json` | `sidebar-showcase.json.lock` |
+| 🔖 program bookmarks (written from U5 on) | `program-bookmarks.json` | `program-bookmarks.json.lock` |
+| Display names | `session-names.json` | `session-names.json.lock` |
+| Saved first messages | `first-messages.json` | `first-messages.json.lock` |
+| View's recent roots | `view-roots.json` | `view-roots.json.lock` |
+| Program card projections | `program-cards/<CORE>.json` | `program-cards/<CORE>.lock` |
+| Seal ledger | `program-seals.jsonl` | `program-seals.jsonl.lock` |
+
+Mutations read fresh under their WSL flock. An unreadable file fails the change
+with its bytes unchanged; an unparseable or empty JSON file is copied aside as
+`<name>.unreadable-<UTC stamp>`, then the change proceeds from empty (a failed
+copy is reported without blocking). Documents publish by same-folder temp,
+fsync, replace and read-back; the seal ledger appends one fsynced line under its
+lock. E: mode bits are not asserted. Locks are 0600 in 0700 WSL folders. The ☆
+store stays in `item-favorites/`, with `<lock_dir>/item-favorites.lock`.
+
+The ★ document carries
+`lineage: {"from": "cutover" | "fresh-start", "at": <epoch seconds>}`
+through every write. Only the cut-over stamps it. A store created
+from absent or rewritten after an unparseable read has no lineage, so R4 holds
+every program. R4 cannot detect a lineaged but stale copy (backup freshness is
+Dan's) or stars Dan removed himself.
+
+**Cut-over, run by the Conductor at U4's merge:**
+
+0. Wait until `pgrep -af 'oc_history.py|oc_starred.py|oc_seal.py' | grep -v -e pgrep -e 'grep -v'` prints nothing.
+1. Fast-forward `main` and push; in that same shell command line run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh marks cutover --no-lineage`. This merges without stamping lineage, keeping trimming held.
+2. Run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/transcription-pane/start.sh restart` in the background and let it finish.
+3. Run `bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh marks cutover`. It merges intervening old-pane writes and stamps `{"from": "cutover", "at": <epoch seconds>}`; R4 then trusts the store.
+
+`oc.sh marks cutover [--no-lineage | --fresh-start] [--from-state DIR]` requires
+an existing `library_dir`. It reads the old WSL layout under `--from-state`
+(default `~/.local/state/opencode-companion`), never modifies those files, and
+holds `<lock_dir>/marks-cutover/cutover.lock`; `base/` and `runs.jsonl` live there
+too. Each store merges under its own lock against its recorded base; one side's
+change wins over the other's unchanged value. Conflicts keep the Library value
+if present, otherwise WSL's, and are reported; cards also keep the later non-null
+`resumed_at` and are never deleted. The ledger is a stable append-only merge.
+The run prints a summary per store and ends with
+`old WSL files: read only, not modified`. Exit 0 means merged or no source, 1 a store/run-ledger error,
+2 could not start or refused flags. A publication failure names the step reached
+(for example `Library published; base not advanced`); other stores continue,
+the run exits 1, and a re-run converges. Unchanged re-runs publish nothing.
+
+**On a new machine, never run the plain cut-over.** Copy the Library, including
+`app-marks/`, before the first `start.sh`; marks open there and fresh WSL locks
+are created on first use. History rebuilds from its images, not from the marks.
+Only for a machine that never had a ★ store, `oc.sh marks cutover --fresh-start`
+reads no WSL source and stamps `{"from": "fresh-start", "at": <epoch seconds>}`,
+creating `{schemaVersion: 1, pins: {}}` if absent and keeping existing entries.
+An already-lineaged store is unchanged; an unreadable or unparseable store exits
+1 without a write. `--fresh-start` cannot combine with `--no-lineage` or
+`--from-state` (exit 2). It is never for a store rewritten after an unparseable
+read: repair its `.unreadable-*` copy by hand and put it back instead.
 
 ## Archive, witnesses and verification
 
