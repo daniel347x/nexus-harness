@@ -296,8 +296,13 @@ copied again): `oc.sh history archive --all` reads every Claude transcript and
 every OpenCode message list once, then publishes every month's backup again. The
 pane's History reader draws a mid-turn message as a user row (`originKind` its
 origin), a notice as the live OpenCode notice row (kind `synthetic`), and passes
-`end` on as the row's `turnEnd`, never as a receipt row; restart the pane's server
-before that copy, so its reader is the version-3 one. The SHA-256 is of the
+`end` on as the row's `turnEnd`, never as a receipt row. The shared rounds map
+uses that marker as OpenCode's exact boundary; bodies without it use the
+reply-without-tool-call heuristic. Claude History uses that heuristic, also
+closing an unfinished run at the next user or task turn. All History rounds are
+seen, none under way; their ☆ is the existing native-id message or final-reply
+item star, not a new round key. Restart the pane's server before that copy, so
+its reader is the version-3 one. The SHA-256 is of the
 **uncompressed** compact UTF-8 JSON, not the compressed bytes. Unparsable lines
 and unknown record types are counted in `notes_json`; readable content is still
 archived. An incomplete last JSONL record waits until a later run.

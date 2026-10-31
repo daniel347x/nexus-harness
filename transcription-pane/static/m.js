@@ -1403,14 +1403,15 @@ const phoneManager = (() => {
   }
   // One displayed row as the rounds read it (seen-latest.js rounds): with its node, or (phoneOutline) none, shown instead.
   // A lean row's text stops at 2000 characters: its end is the row's textEnd, unknown (null) from a server without it.
-  const roundItem=(event,node)=>({seq:event.seq,kind:event.kind,uuid:event.uuid || null,time:event.time,text:event.text,
-    partial:!!event.partial,calls:event.calls?.length || 0,receipt:null,runId:null,star:event.star || null,node,...(node ? {} : {shown:true,
-      ...(typeof event.textEnd === 'string' ? {end:event.textEnd} : typeof event.text === 'string' && event.text.length >= 2000 ? {end:null} : {})})});
+  // full: an ordinary History outline page, whose text is complete, not a lean cut.
+  const roundItem=(event,node,full=false)=>({seq:event.seq,kind:event.kind,uuid:event.uuid || null,time:event.time,text:event.text,
+    partial:!!event.partial,calls:event.calls?.length || 0,receipt:null,turnEnd:typeof event.turnEnd === 'string' ? event.turnEnd : null,runId:null,star:event.star || null,node,...(node ? {} : {shown:true,
+      ...(typeof event.textEnd === 'string' ? {end:event.textEnd} : typeof event.text === 'string' && event.text.length >= 2000 ? {end:full ? event.text.slice(-600) : null} : {})})});
   // Events that show no row but matter to the rounds: the receipt that ends one; what woke one (an OpenCode notice,
   // a Claude task with its run id). A tool-result carrier says nothing about rounds.
   const MARKS=new Set(['result','task','synthetic','system']);
   const markItem=event=>({seq:event.seq,kind:event.kind,uuid:event.uuid || null,time:event.time,calls:0,node:null,
-    text:typeof event.text === 'string' ? event.text.slice(0,2000) : '',receipt:event.receipt || null,runId:event.runId || null});
+    text:typeof event.text === 'string' ? event.text.slice(0,2000) : '',receipt:event.receipt || null,turnEnd:typeof event.turnEnd === 'string' ? event.turnEnd : null,runId:event.runId || null});
   // A row the conversation shows: your prose, or the assistant's prose, tool calls or stored thinking.
   const visibleRow=event=>event.kind === 'user' ? prose(event) : event.kind === 'assistant' && (prose(event) || !!event.calls?.length || hasThinking(event));
   // Answers the rows it created or repainted, for the seen tracker (trackRows).
@@ -1424,7 +1425,7 @@ const phoneManager = (() => {
       let row=chat.rows.get(key) || [...chat.rows.values()].find(r=>r.event.recordRef && r.event.recordRef === event.recordRef);
       if (!visibleRow(event)) {
         if (row) { row.node.remove(); chat.rows.delete(row.key); }
-        if (MARKS.has(event.kind) && Number.isSafeInteger(event.seq) && (!event.scope || event.scope === 'main')) (chat.marks ||= new Map()).set(key,markItem(event));
+        if ((MARKS.has(event.kind) || typeof event.turnEnd === 'string') && Number.isSafeInteger(event.seq) && (!event.scope || event.scope === 'main')) (chat.marks ||= new Map()).set(key,markItem(event));
         continue;
       }
       chat.marks?.delete(key);
@@ -1638,40 +1639,40 @@ const phoneManager = (() => {
   const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,fresh:false,first:null,rounds:[],live:null});
   // The shown conversation's rounds (seen-latest.js rounds), kept per conversation (thinkingMemory's identity, so a resync,
   // ⤒ First, ↓ Latest or a turn opened from View keeps them), with a Claude conversation's pending background tasks, so a
-  // wake-up names its task by run id even from a server that sends task rows without one. A 📦 History conversation has
-  // no end-of-turn receipts, hence no rounds and never one under way.
+  // wake-up names its task by run id even from a server that sends task rows without one. History uses the same engine
+  // with its archived backend's stored/inferred ends; all its rounds are seen, none under way.
   function chatRounds(chat) {
     if (!chat?.roundItems) return NO_ROUNDS;
     const live=chat.reader.backend === 'claude' ? (chat.viewer ? state.viewing?.liveState : state.target?.liveState) : null, tasks=live?.background_tasks;
     const key=thinkingMemory(chat).conversation;
-    return seen().rounds(key,chat.roundItems,{epoch:chat.fileEpoch,end:!chat.start && chat.reader.backend !== 'history',outline:state.outlines?.get(key)?.view,
+    return seen().rounds(key,chat.roundItems,{epoch:chat.fileEpoch,end:!chat.start && chat.reader.backend !== 'history',history:chat.reader.backend === 'history' ? (chat.key.startsWith('opencode:') ? 'opencode' : 'claude') : null,outline:state.outlines?.get(key)?.view,
       tasks:tasks && typeof tasks === 'object' && !tasks.status ? Object.values(tasks) : []});
   }
   // @beacon[
   //   id=opc-pane@phoneOutline,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds sheet's whole-conversation outline, read while the sheet is open: the shown conversation's rows that are not on the page, from its first row up to the window (on past it after ⤒ First or a turn read around its position), as lean pages (lean=1, by position, one at a time; a long message's text cut, its end beside it as textEnd), made into node-less round items by the page's own rules (visibleRow, roundItem, markItem) and kept per conversation (state.outlines, this page's memory); chatRounds hands it to seen-latest.js rounds(), which takes it once it reaches the window, so every round of the conversation is listed. It writes no row, scroll or seen-ness. An old server's 400 (no lean) quietly leaves the loaded rounds for that conversation; any other failure, until the next opening. 📦 History has no rounds to map.,
+  //   comment=The rounds sheet's whole-conversation outline through visibleRow, roundItem and markItem: live readers use lean pages up to the resident window (on past it after a position read); History reads ordinary fromSeq pages through the archive's end, never lean=1. Node-less items retain stored turnEnd and existing item stars, and chatRounds feeds the shared rounds engine. Retained only in the existing per-conversation outline for this page; changes no conversation row, scroll or seen-ness. A live old server's 400 quietly leaves its loaded rounds; another failure can retry at the next opening.,
   // ]
   async function phoneOutline(chat) {
-    if (!chat?.loaded || chat.reader.backend === 'history' || !chat.sessionRef || !chat.scopeRef || !Number.isSafeInteger(chat.top)) return;
-    const key=thinkingMemory(chat).conversation, outlines=state.outlines ||= new Map();
+    if (!chat?.loaded || !chat.sessionRef || !chat.scopeRef || !Number.isSafeInteger(chat.top)) return;
+    const hist=chat.reader.backend === 'history', key=thinkingMemory(chat).conversation, outlines=state.outlines ||= new Map();
     let o=outlines.get(key);
     if (!o || o.epoch !== chat.fileEpoch) o={epoch:chat.fileEpoch,end:0,items:[],view:null,reading:false,unsupported:false};
     outlines.delete(key); outlines.set(key,o); while (outlines.size > 8) outlines.delete(outlines.keys().next().value);
-    if (o.reading || o.unsupported) return;
+    if (o.reading || o.unsupported || hist && o.complete) return;
     o.reading=true; let grew=false;
     try {
-      while (roundsOpen() && shown() === chat && o.end < (chat.start ? Infinity : chat.top)) {
-        const data=await request(chat.reader.events(chat,{fromSeq:o.end,lean:1,...(o.epoch ? {fileEpoch:o.epoch} : {})}),undefined,{backend:chat.reader.backend});
+      while (roundsOpen() && shown() === chat && o.end < (hist || chat.start ? Infinity : chat.top)) {
+        const data=await request(chat.reader.events(chat,{fromSeq:o.end,...(hist ? {} : {lean:1}),...(o.epoch ? {fileEpoch:o.epoch} : {})}),undefined,{backend:chat.reader.backend});
         if (shown() !== chat || !chat.reader.same(chat,data) || data.fileEpoch !== o.epoch || !Array.isArray(data.events)) break;
         const rows=data.events.filter(e=>Number.isSafeInteger(e?.seq) && e.seq >= o.end);
         for (const event of rows) {
-          const item=visibleRow(event) ? roundItem(event,null) : MARKS.has(event.kind) && (!event.scope || event.scope === 'main') ? markItem(event) : null;
+          const item=visibleRow(event) ? roundItem(event,null,hist) : (MARKS.has(event.kind) || typeof event.turnEnd === 'string') && (!event.scope || event.scope === 'main') ? markItem(event) : null;
           if (item) o.items.push(item);
         }
         if (rows.length) { o.end=rows.at(-1).seq+1; grew=true; }
-        if (!rows.length || (data.rowsAhead ?? data.hasMore) === false) break;  // the conversation's newest row
+        if (!rows.length || (data.rowsAhead ?? data.hasMore) === false) { o.complete=true; break; }  // the conversation's newest row
       }
     } catch (e) { if (e.status === 400) o.unsupported=true; }  // an old pane server has no lean pages: the loaded rounds stay
     finally {
@@ -1709,7 +1710,7 @@ const phoneManager = (() => {
     const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, store=globalThis.opcItemStars?.available ? globalThis.opcItemStars : null, only=!!store && !!state.roundsStarred;
     const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},you:shown()?.you || 'You'}) : 0;
     $('rounds-empty').hidden=listed > 0; text($('rounds-summary'),lib ? lib.summary(s) : '');
-    text($('rounds-empty'),shown()?.reader.backend === 'history' ? '📦 History keeps no end-of-turn receipts, so it has no rounds to list.' : only ? 'No starred round here.' : 'No finished round here yet.');
+    text($('rounds-empty'),only ? 'No starred round here.' : shown()?.reader.backend === 'history' ? 'No finished round in this conversation.' : 'No finished round here yet.');
     const filter=$('rounds-starred'); if (filter) { filter.hidden=!store; filter.setAttribute('aria-pressed',String(only)); }
   }
   // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds, or all.

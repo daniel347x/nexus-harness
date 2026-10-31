@@ -42,10 +42,11 @@ function fixture({sidebarOnly=false}={}) {
     replaceChildren(...items){for(const x of this.children)x.parentNode=null;this.children=[];this.append(...items);}
     remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
     setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}
+    querySelector(){return null;}querySelectorAll(){return [];}
     getBoundingClientRect(){return {top:0,bottom:100};}
   }
   const el=id=>{if(!nodes.has(id)){const node=new Node();node.id=id;nodes.set(id,node);}return nodes.get(id);};
-  const doc={hidden:false,activeElement:null,body:{dataset:{view:sidebarOnly?'programs':''}},getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>null,addEventListener(){}};
+  const doc={hidden:false,activeElement:null,body:{dataset:{view:sidebarOnly?'programs':''}},getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>null,querySelectorAll:()=>[],addEventListener(){}};
   const answers={history:null,glance:null};
   const context={TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},
     BroadcastChannel:class{postMessage(){}},fetch:async url=>{

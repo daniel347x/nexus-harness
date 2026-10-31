@@ -236,7 +236,7 @@ function phoneRules() {
 test('📦 phone: Read › of an archived row is admitted as backend history by its key and read through READERS.history, read-only',()=>{
   const rules=phoneRules(),refs=refsOf(KEY),open=session=>({type:'open-session',schemaVersion:1,session});
   const v=rules.viewerSession(open({backend:'history',key:KEY,...refs,title:'Manager-Session-225',label:'Manager'}));
-  assert.deepEqual({...v},{backend:'history',key:KEY,...refs,executionId:null,title:'Manager-Session-225',label:'Manager'},'never an execution: never matched to a Manager chip or promoted');
+  assert.deepEqual({...v},{backend:'history',key:KEY,...refs,executionId:null,title:'Manager-Session-225',label:'Manager',program:null},'never an execution: never matched to a Manager chip or promoted');
   assert.equal(rules.viewerSession(open({backend:'history',key:'claude:not-a-key',...refs})),null,'a malformed key is refused');
   assert.equal(rules.viewerSession(open({backend:'history',key:KEY,sessionRef:refs.sessionRef})),null,'both handles are required');
   const reader=rules.READERS.history,chat={key:KEY,sessionRef:refs.sessionRef};

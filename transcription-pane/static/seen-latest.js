@@ -1,7 +1,7 @@
 'use strict';
 
 // What is NEW to the reader of a conversation view: which rows have been seen, and which ROUNDS (the run of rows that
-// ends in one end-of-turn receipt) are still unseen above or below the reading position, for the ↓ Latest pill of the
+// ends in one end-of-turn receipt, or History's stored/inferred end) are still unseen above or below the reading position, for the ↓ Latest pill of the
 // phone (m.js) and the desktop viewer (sessions.js) and the rounds pop-up it opens, which lists every round of the
 // conversation. See createSeenTracker.
 (() => {
@@ -28,16 +28,19 @@
     const label = description || (timer && /--label[= ]+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(c)?.slice(1).find(Boolean)) || c;
     return {icon: type === 'local_agent' ? '🤖' : bell ? '🔔' : timer ? '⏱' : '⚙', label: firstLine(label) || 'Background command'};
   }
-  // A Claude task row's own label: its description line, else the quoted command its summary names.
-  function taskLabel(text) {
+  // A Claude task row's own label: its description line, else the quoted command its summary names. History keeps
+  // the raw notification XML instead of the live reader's labelled lines; only History asks for that form.
+  function taskLabel(text, history = false) {
     const lines = String(text || '').split('\n'), field = key => lines.find(l => l.startsWith(key + ': '))?.slice(key.length + 2);
-    return field('description') || /"([^"]+)"/.exec(field('summary') || '')?.[1] || field('summary') || '';
+    const summary = field('summary') || (history ? decode(/<summary>([\s\S]*?)<\/summary>/.exec(String(text || ''))?.[1] || '').trim() : '');
+    return field('description') || /"([^"]+)"/.exec(summary)?.[1] || summary || '';
   }
   // What woke a round, from rows alone: Dan's message, an OpenCode notice (a background shell's command, a subagent's
-  // description, a system line) or, on Claude (no row at a wake-up's start), the receipt's origin joined to the waking
-  // task by its run id; null when nothing says.
-  function wakeOf(first, rows, end, tasks) {
+  // description, a system line) or, on live Claude, the receipt's origin joined to the waking task by its run id.
+  // History Claude has the raw task notification at the start instead; null when nothing says.
+  function wakeOf(first, rows, end, tasks, history = false) {
     if (first?.kind === 'user' && said(first.text)) return {icon: '💬', kind: 'you', label: firstLine(first.text)};
+    if (history && first?.kind === 'task') return {icon: '⚙', kind: 'task', label: firstLine(taskLabel(first.text, true)) || 'Background task'};
     if (first?.kind === 'synthetic' || first?.kind === 'system') {
       const text = String(first.text || '').replace(/^OpenCode · \w+\n/, '');
       const agent = /<subagent\b[^>]*\bdescription="([^"]*)"/.exec(text), shell = /<shell\b[^>]*\bcommand="([^"]*)"/.exec(text);
@@ -62,13 +65,13 @@
     return {head: text.slice(0, CLIP), tail: row?.end === undefined ? text.slice(-CLIP) : typeof row.end === 'string' ? row.end.slice(-CLIP) : null};
   }
   // One round's facts, from its rows in order (marks and displayed rows; a displayed row carries its node, or, read from
-  // the conversation's outline and not on the page, says shown) and its receipt (null while it streams): its final reply
+  // the conversation's outline and not on the page, says shown) and its closing row (null while it streams): its final reply
   // (the last settled assistant prose with no tool call, and no message of Dan's, after it), the row it is judged and
   // jumped by (the final; without one, its last displayed row; a streaming round's first reply row, else its first row),
   // Dan's messages in it (each its own row in the list, with its star and its start and end), the reply's start and end
   // (the final, else the last assistant prose), what woke it, its tool calls and its times. The same judgement by
   // position whether or not a row is on the page.
-  function summarize(rows, end, whole, tasks) {
+  function summarize(rows, end, whole, tasks, history = false) {
     const content = rows.filter(row => row.node || row.shown);
     let final = null;
     for (let i = content.length - 1; i >= 0; i--) {
@@ -79,12 +82,12 @@
     const times = rows.map(row => row.time).filter(Number.isFinite), spoke = final || [...content].reverse().find(row => row.kind === 'assistant' && said(row.text));
     return {final, target: final || (end ? content.at(-1) : content.find(row => row.kind !== 'user') || content[0]) || null, whole,
       you: content.filter(row => row.kind === 'user' && said(row.text)).map(row => ({seq: row.seq, uuid: row.uuid || null, time: row.time, star: row.star || null, ...clip(row)})),
-      reply: spoke ? clip(spoke) : null, wake: wakeOf(whole ? rows[0] : null, rows, end, tasks),
+      reply: spoke ? clip(spoke) : null, wake: wakeOf(whole ? rows[0] : null, rows, end, tasks, history),
       tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
       end: Number.isFinite(end?.time) ? end.time : times.length ? Math.max(...times) : null,
-      outcome: !end ? 'streaming' : final ? 'done' : end.receipt?.subtype || (end.receipt?.is_error ? 'error' : 'ended')};
+      outcome: !end ? 'streaming' : final ? 'done' : end.turnEnd || end.receipt?.subtype || (end.receipt?.is_error ? 'error' : 'ended')};
   }
-  // One conversation's rounds, kept by the receipt row's uuid (never result_index, which restarts with each generation),
+  // One conversation's rounds, kept by the closing row's uuid (never result_index, which restarts with each generation),
   // in this page's memory only: a handful of conversations, the least recent forgotten first.
   function ledgerOf(key) {
     let ledger = ledgers.get(key);
@@ -97,7 +100,7 @@
   //   id=opc-pane@createSeenTracker,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Seen-ness for the Latest pill: per ROW, seen once its END (a zero-height .seen-end sentinel kept as the row's last child) has been inside the scroll viewport of a DISPLAYED conversation (never while the page is hidden, the conversation/frame not rendered, or the page's own displayed() says no: the phone's rounds sheet over it), watched by ONE IntersectionObserver plus each recount; rows read by a page load are born seen, live arrivals (Following or not) are unseen unless their end is in view. Per ROUND (rounds(): a receipt-delimited run, kept by the receipt row's uuid in a per-conversation ledger that survives re-reads, resync and trimming): a round is seen once its final reply's end has been seen (no final: its last displayed row); a round re-read born seen stays unseen until it is really seen; a seen round's rows stop being new. rounds() answers unseen completed rounds above and below (by its row's end, else by position when not loaded), the streaming round and whether its unseen rows are below (amber) or anywhere (fresh: the maximized text box's pill), the first unseen round and the pop-up's list: every round of the conversation, the rows not on the page joining from its lean outline (node-less, judged by position; reading them changes no seen-ness). seenAll(key) is the pop-up's Mark all seen. No jump or Follow clears anything. Without IntersectionObserver it is inert.,
+  //   comment=Seen-ness for the Latest pill: per ROW, seen once its END (a zero-height .seen-end sentinel kept as the row's last child) has been inside a DISPLAYED conversation, watched by one IntersectionObserver plus each recount; rows read by a page load are born seen, live arrivals unseen unless their end is in view. Per ROUND, live receipts delimit runs and a round is seen only once its final reply's end is seen (without a final, its last displayed row); re-reading an unseen round never clears it. History's stored/inferred rounds are always seen and never streaming. The shared rounds ledger and node-less outline feed both devices' same list and pills. seenAll(key) is Mark all seen; no jump or Follow clears anything. Without IntersectionObserver it is inert.,
   // ]
   function createSeenTracker(viewport, {onChange, isFinal, displayed} = {}) {
     const IO = viewport?.ownerDocument?.defaultView?.IntersectionObserver;
@@ -188,41 +191,58 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The round ledger, recounted at every pill repaint: items are the page's window in conversation order (displayed rows with their node, plus marks: receipts, task and notice rows), split at each result row; the conversation's lean outline (rows not on the page, node-less, shown marking a displayed row) joins them once, when it reaches the window, so every round of the conversation enters the ledger through the same summarize. A NEW completed round takes its row's state (born seen by a load or the outline, unseen if it arrived live off screen); an UNSEEN one turns seen only when its row was really viewed, and a fresh row of it read again (born seen) is put back unseen; a round not on the page keeps its state. Not-loaded rounds count by position against the window (older epochs above). Claude task run ids (task rows' runId, the live background_tasks) label task wake-ups. Each round's info carries its final reply's star, the reply's start and end, and Dan's messages in it (each with its seq, uuid, star, start and end: their own rows in the list). Answers counts, the streaming round (amber when its unseen rows are below), the first unseen round and the list.,
+    //   comment=The shared round ledger for both devices: live rows split only at result receipts with unchanged seen-ness; History splits at OpenCode turnEnd markers when present, otherwise settled replies without calls (Claude also closes an unfinished run at the next user/task). History rounds are always seen and never under way. The node-less outline joins the resident window through the same summarize; History keeps using its whole outline so an earlier stored marker rules out provisional heuristic cuts. Each round carries its final reply's existing item star and every user message's own star plus their positions and start/end previews. History Claude task summaries and OpenCode notices label wakes. No separate History painter or favorite store.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
     // conversation's rows from its first up to end (exclusive) as node-less items (the page's own item shape, shown on a
-    // displayed row), read from lean pages; taken ONCE per outline object, and only when it reaches the window (no gap),
-    // its rows outside the window joining the window's in order, so the ledger learns every round through this same code.
-    function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null} = {}) {
+    // displayed row), read from lean pages (History: ordinary pages); once per live outline object, on every History
+    // recount, and only when it reaches the window (no gap). Its rows outside the window join the window's in order.
+    // history: null for live readers, otherwise the archived backend (claude/opencode). A body with OpenCode end
+    // markers uses those alone; marker-less older bodies use the reply heuristic, never OpenCode user-turn cuts.
+    function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null, history = null} = {}) {
       tally();  // whatever is on screen now is seen first
       const ledger = ledgerOf(key), on = shown(), groups = [];
+      if (history && ledger.historyEpoch !== epoch) {
+        ledger.entries.clear(); ledger.historyEpoch = epoch; ledger.historyExact = false;
+      }
       if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
       for (const task of tasks) if (typeof task?.run_id === 'string' && task.run_id)
         ledger.tasks.set(task.run_id, {description: task.description || task.tool_input?.description || '', command: task.tool_input?.command || '', type: task.task_type});
       const seqs = items.map(item => item.seq).filter(Number.isSafeInteger), lo = seqs.length ? Math.min(...seqs) : Infinity, hi = seqs.length ? Math.max(...seqs) : -Infinity;
       let all = items;
-      if (outline && outline !== ledger.outline && outline.epoch === epoch && outline.end >= lo) {
+      if (outline && (history || outline !== ledger.outline) && outline.epoch === epoch && outline.end >= lo) {
         ledger.outline = outline;
         all = [...outline.items.filter(item => item.seq < lo || item.seq > hi), ...items].sort((a, b) => a.seq - b.seq);
       }
       for (const item of all) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
         ledger.tasks.set(item.runId, {description: taskLabel(item.text), command: '', type: null});
+      const exact = history === 'opencode' && (ledger.historyExact || all.some(item => typeof item.turnEnd === 'string'));
+      // A stored marker first found in the earlier outline replaces provisional cuts, not any item favorite. Retain
+      // that fact for a resident window with no marker of its own; an archive epoch change starts its map afresh.
+      if (exact && !ledger.historyExact) { ledger.entries.clear(); ledger.historyExact = true; }
       let rows = [], whole = all[0]?.seq === 0;
+      const close = endRow => { groups.push({rows, end: endRow, whole}); rows = []; whole = true; };
       for (const item of all) {
-        if (item.kind !== 'result') { rows.push(item); continue; }
-        groups.push({rows, end: item, whole}); rows = []; whole = true;
+        if (history && history !== 'opencode' && rows.length && (item.kind === 'task' || item.kind === 'user' && said(item.text))) close(rows.at(-1));
+        if (item.kind === 'result') { close(item); continue; }
+        rows.push(item);
+        if (history && (exact ? typeof item.turnEnd === 'string' : item.kind === 'assistant' && said(item.text) && !item.calls && !item.partial)) close(item);
       }
       const loaded = new Set();
       for (const group of groups) {
-        const id = group.end.uuid || 'seq:' + epoch + ':' + group.end.seq, facts = summarize(group.rows, group.end, group.whole, ledger.tasks);
+        const id = group.end.uuid || 'seq:' + epoch + ':' + group.end.seq, facts = summarize(group.rows, group.end, group.whole, ledger.tasks, history);
         let entry = ledger.entries.get(id);
         if (!entry) ledger.entries.set(id, entry = {id, seen: null, info: null});
         if (!entry.info || group.whole || !entry.info.whole)
           entry.info = {...facts, final: !!facts.final, target: undefined, star: facts.final?.star || null,
             seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
         entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
+        if (history) {
+          entry.seen = true;
+          for (const node of entry.nodes) if (unseen.has(node)) markSeen(node);
+          continue;
+        }
         const node = entry.node, record = node && records.get(node);
         if (entry.seen === true || node && !record) continue;  // decided; or its row is not tracked yet (the next repaint)
         // Not on the page (only the outline holds it): a read is not an arrival, so a new one is born seen and an unseen
@@ -252,7 +272,7 @@
         const top = items.find(item => item.node?.isConnected && item.node.getClientRects().length && item.node.getBoundingClientRect().bottom > v.top);
         for (const entry of loose) if (top && entry.info.seq < top.seq) above++; else below++;
       }
-      const tail = end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
+      const tail = !history && end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
       const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
       const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
       return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list,
