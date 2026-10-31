@@ -697,8 +697,8 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-rounds-summary { flex:1; min-width:0; font-size:var(--fs-small); color:var(--text-dim); }
 #history-rounds-close { flex:none; padding:1px 8px; }
 #history-rounds-list { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:5px; overflow-y:auto; overscroll-behavior:contain; }
-#history-rounds-list > li { flex:none; }
-#history-rounds-list .round-jump { display:block; width:100%; padding:5px 10px 6px; text-align:left; border:0; border-left:4px solid var(--line); border-radius:0 8px 8px 0; background:var(--surface-2); cursor:pointer; }
+#history-rounds-list > li { flex:none; display:flex; gap:4px; }
+#history-rounds-list .round-jump { display:block; flex:1 1 0; min-width:0; width:100%; padding:5px 10px 6px; text-align:left; border:0; border-left:4px solid var(--line); border-radius:0 8px 8px 0; background:var(--surface-2); cursor:pointer; }
 #history-rounds-list .round-jump:hover { filter:brightness(1.2); }
 #history-rounds-list .round-head { display:flex; align-items:baseline; gap:8px; min-width:0; }
 #history-rounds-list .round-wake { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -711,6 +711,10 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-rounds-list [data-wake=you] .round-wake { margin:-1px 0 -1px -4px; padding:0 6px; border-radius:4px; background:var(--you-bg); color:var(--you-label);
   box-shadow:inset 0 0 0 1px var(--you-border); }
 #history-rounds-empty { margin:2px; color:var(--text-dim); }
+/* A round's ☆ (seen-latest.js toggleStar, opcItemStars) beside its button; gold once starred. */
+#history-rounds-list .round-star { flex:none; width:30px; padding:0; font-size:16px; border:0; border-radius:6px; background:var(--surface-2); color:var(--text-dim); cursor:pointer; }
+#history-rounds-list .round-star[aria-pressed=true],#history-rounds-starred[aria-pressed=true] { color:#ffd75e; }
+#history-rounds-starred { flex:none; padding:1px 8px; }
 #history-rounds .rounds-foot { flex:none; display:flex; gap:8px; }
 #history-rounds .rounds-foot button { flex:1 1 0; padding:6px 10px; font-weight:650; border-radius:6px; }
 #history-rounds-latest { border-color:#91baff; background:#283d5b; }

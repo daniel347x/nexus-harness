@@ -4193,12 +4193,14 @@
     //   id=opc-pane@historyRoundsPanel,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, unseen ones shaded, the rounds you opened in your messages' colour, and the one under way, with what woke it, its first line, its tool calls and time; the first unseen ringed, focused and in the list's view, else the list at its newest. A round jumps to it (jumpRound through showTurn); ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
+    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, unseen ones shaded, the rounds you opened in your messages' colour, and the one under way, with what woke it, its first line, its tool calls and time; the first unseen ringed, focused and in the list's view, else the list at its newest. A round jumps to it (jumpRound through showTurn); with an item-stars store (opcItemStars) each finished round has its ☆ and the head a ★-only filter, repainted on the store's notices; ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
     // ]
     function roundsPanel(open,back=false) {
       const panel=$('history-rounds');if(!panel?.setAttribute || open===!!state.roundsShown)return;
       panel.hidden=!open;state.roundsShown=open?new Set():null;
       const list=$('history-rounds-list');if(open)list.replaceChildren();
+      // A ☆ set anywhere (here, on the message, a rollback) repaints the open list (opcItemStars, when there is one).
+      state.roundsUnsubscribe?.();state.roundsUnsubscribe=open?globalThis.opcItemStars?.subscribe?.(()=>{if(state.roundsShown)paintRoundsPanel();}) || null:null;
       latestBadge();  // paints the open panel
       if(open)void historyOutline();  // the rounds not on the page join the list as their outline arrives
       if(open) {
@@ -4212,9 +4214,11 @@
     }
     function paintRoundsPanel() {
       const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
-      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound}):0;
+      const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
+      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only}}):0;
       $('history-rounds-empty').hidden=shown>0;text($('history-rounds-summary'),lib?lib.summary(s):'');
-      text($('history-rounds-empty'),archived(state.session)?'📦 History keeps no end-of-turn receipts, so it has no rounds to list.':'No finished round here yet.');
+      text($('history-rounds-empty'),archived(state.session)?'📦 History keeps no end-of-turn receipts, so it has no rounds to list.':only?'No starred round here.':'No finished round here yet.');
+      const filter=$('history-rounds-starred');if(filter?.setAttribute){filter.hidden=!store;filter.setAttribute('aria-pressed',String(only));}
       text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
     }
     // A round clicked in the panel: it closes and showTurn shows the round's row (its final reply; without one its last
@@ -5535,6 +5539,9 @@
         $('history-rounds-close').onclick=()=>roundsPanel(false,true);
         $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
         $('history-rounds-seen').onclick=()=>{if(state.session)seen().seenAll(roundsKey());roundsPanel(false,true);};
+        // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds, or all.
+        if($('history-rounds-starred'))$('history-rounds-starred').onclick=()=>{state.roundsStarred=!state.roundsStarred;
+          if(state.roundsShown){state.roundsShown=new Set();$('history-rounds-list').replaceChildren();paintRoundsPanel();}};
         doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target))roundsPanel(false);},true);
         doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape'){event.preventDefault?.();roundsPanel(false,true);}});
       }

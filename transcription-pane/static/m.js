@@ -1603,7 +1603,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest pill's tap (and the maximized text box's rounds pill's), always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: phoneOutline), oldest first, unseen ones shaded, the rounds you opened in your messages' colour, and the one under way, with what woke it, its first line, its tool calls and time; opened on the first unseen (ringed), else on the newest. A round jumps to it (phoneJumpRound); ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
+  //   comment=The ↓ Latest pill's tap (and the maximized text box's rounds pill's), always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: phoneOutline), oldest first, unseen ones shaded, the rounds you opened in your messages' colour, and the one under way, with what woke it, its first line, its tool calls and time; opened on the first unseen (ringed), else on the newest. A round jumps to it (phoneJumpRound); with an item-stars store (opcItemStars) each finished round has its ☆ and the head a ★-only filter (starredRounds), repainted on the store's notices; ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
   // ]
   const roundsOpen=()=>$('rounds')?.hidden === false;
   function setRounds(open) {
@@ -1611,6 +1611,8 @@ const phoneManager = (() => {
     const panel=$('rounds-panel'), list=$('rounds-list');
     $('rounds').hidden=!open; state.roundsShown=open ? new Set() : null; panel.style.height='';
     if (open) list.replaceChildren();
+    // A ☆ set anywhere (here, on the message, a rollback) repaints the open list (opcItemStars, when there is one).
+    state.roundsUnsubscribe?.(); state.roundsUnsubscribe=open ? globalThis.opcItemStars?.subscribe?.(()=>{ if (roundsOpen()) paintRoundsSheet(); }) || null : null;
     offerLatest(shown());  // paints the open sheet; closed, what is on screen now counts as seen
     if (!open) return;
     void phoneOutline(shown());  // the rounds not on the page join the list as their outline arrives
@@ -1622,9 +1624,17 @@ const phoneManager = (() => {
     if (r.top < l.top || r.bottom > l.bottom) list.scrollTop+=Math.round(r.top-l.top);
   }
   function paintRoundsSheet() {
-    const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound}) : 0;
+    const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, store=globalThis.opcItemStars?.available ? globalThis.opcItemStars : null, only=!!store && !!state.roundsStarred;
+    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only}}) : 0;
     $('rounds-empty').hidden=listed > 0; text($('rounds-summary'),lib ? lib.summary(s) : '');
-    text($('rounds-empty'),shown()?.reader.backend === 'history' ? '📦 History keeps no end-of-turn receipts, so it has no rounds to list.' : 'No finished round here yet.');
+    text($('rounds-empty'),shown()?.reader.backend === 'history' ? '📦 History keeps no end-of-turn receipts, so it has no rounds to list.' : only ? 'No starred round here.' : 'No finished round here yet.');
+    const filter=$('rounds-starred'); if (filter) { filter.hidden=!store; filter.setAttribute('aria-pressed',String(only)); }
+  }
+  // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds, or all.
+  function starredRounds() {
+    state.roundsStarred=!state.roundsStarred;
+    if (!roundsOpen()) return;
+    state.roundsShown=new Set(); $('rounds-list').replaceChildren(); paintRoundsSheet();
   }
   // A round tapped in the sheet: it closes, and phoneShowTurn shows the round's row (its final reply; without one its last
   // row; the round under way: its first row), an instant scroll from where he is, so the rounds passed over stay unseen; a
@@ -4429,6 +4439,7 @@ const phoneManager = (() => {
     for (const id of ['rounds-close','rounds-backdrop']) $(id).addEventListener('click',()=>setRounds(false));
     $('rounds-latest').addEventListener('click',()=>{ setRounds(false); phoneLatest(); });
     $('rounds-seen').addEventListener('click',()=>{ const chat=shown(); if (chat) seen().seenAll(thinkingMemory(chat).conversation); setRounds(false); });
+    $('rounds-starred')?.addEventListener('click',starredRounds);
     $('first').addEventListener('click',()=>void phoneFirst());
     thinkingButton(); $('thinking-mode').addEventListener('click',toggleThinkingMode);
     // Only the Programs view (the same-origin sidebar frame) opens a session here.

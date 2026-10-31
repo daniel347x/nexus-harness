@@ -286,14 +286,15 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike): one button per round of the whole conversation in conversation order (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, each saying what woke it (a round your message opened is data-wake="you", in your messages' colour), its first line, its tool calls and time; unseen rounds are shaded, the first unseen marked. While it stays open the set only grows and each button is updated in place under its round's id; rounds placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger; jump(id) is the page's ('live' for the streaming round). Display only: no request, no scroll of the conversation.,
+  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike): one button per round of the whole conversation in conversation order (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, each saying what woke it (a round your message opened is data-wake="you", in your messages' colour), its first line, its tool calls and time; unseen rounds are shaded, the first unseen marked. While it stays open the set only grows and each button is updated in place under its round's id; rounds placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger; jump(id) is the page's ('live' for the streaming round). With an item-stars store (stars.store: opcItemStars, available) each finished round with a starrable final reply or opening message has a ☆ beside its button (★ when either is starred: the same record as the ☆ on the message; toggleStar), and stars.only lists the starred rounds alone (a round unstarred while the list is open stays in it); with none, neither. Display only: no request of its own, no scroll of the conversation.,
   // ]
-  function paintRounds(list, rounds, {shown, jump}) {
+  function paintRounds(list, rounds, {shown, jump, stars = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.round, li]));
-    for (const entry of s.rounds) shown.add(entry.id);
+    const store = stars?.store?.available ? stars.store : null, only = !!(store && stars.only);
+    for (const entry of s.rounds) if (!only || starred(store, entry.info)) shown.add(entry.id);
     const items = s.rounds.filter(entry => shown.has(entry.id)).map(entry => ({id: entry.id, info: entry.info,
       state: entry.id === s.first ? 'first' : entry.seen === false ? 'unseen' : 'seen'}));
-    if (s.live) items.push({id: 'live', info: s.live, state: 'live'});
+    if (s.live && !only) items.push({id: 'live', info: s.live, state: 'live'});
     // The first round in the list's view and where it sits, so rounds placed above it leave the list's reading position.
     const view = list.getBoundingClientRect?.(), anchor = view && [...list.children].find(li => li.getBoundingClientRect().bottom > view.top);
     const at = anchor?.getBoundingClientRect().top;
@@ -318,12 +319,33 @@
       if (info.wake?.kind === 'you') li.dataset.wake = 'you'; else delete li.dataset.wake;
       const called = {live: 'Round under way', seen: 'Seen round', first: 'First unseen round'}[state] || 'Unseen round';
       button.setAttribute('aria-label', called + ': ' + what + '. ' + gist + '. ' + meta.textContent + '. Jump to it');
+      // The ☆ beside it (a sibling, never inside the jump): only with a store, and only for a settled final or opener.
+      let star = li.querySelector('.round-star');
+      if (store && state !== 'live' && (info.star || info.opener)) {
+        if (!star) {
+          star = doc.createElement('button'); star.type = 'button'; star.className = 'round-star'; li.append(star);
+          star.addEventListener('click', () => toggleStar(li));
+        }
+        const on = starred(store, info);
+        text(star, on ? '★' : '☆'); star.setAttribute('aria-pressed', String(on)); star.setAttribute('aria-label', (on ? 'Unstar' : 'Star') + ' this round: ' + what);
+      } else star?.remove();
+      li.round = {info, store};
       return li;
     });
     for (const [id, li] of keep) if (!nodes.includes(li)) li.remove();
     nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
     if (anchor?.isConnected) { const moved = anchor.getBoundingClientRect().top - at; if (Math.abs(moved) >= 1) list.scrollTop += Math.round(moved); }
     return items.length;
+  }
+  // A round is starred when its final reply or the message that opened it is (opcItemStars keys, compared only).
+  const starred = (store, info) => !!store && [info?.star, info?.opener].some(star => star && store.isStarred(star.key));
+  // A round's ☆ tapped: starred, every starred key of the round is unstarred; otherwise its final reply is starred, else
+  // its opening message. The store answers at once (optimistic) and tells its subscribers, the page repaints.
+  function toggleStar(li) {
+    const {info, store} = li.round || {}; if (!info || !store?.available) return;
+    const keys = [info.star, info.opener].filter(Boolean), on = keys.filter(star => store.isStarred(star.key));
+    if (on.length) for (const star of on) void store.set(star, false);
+    else if (keys.length) void store.set(keys[0], true);
   }
   globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, summary, firstLine, PULSE_MS});
 })();

@@ -11,8 +11,10 @@
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   // A Claude-shaped conversation: your message (or none: a wake-up), tool calls with their result carriers, the final
   // reply, then the receipt; a wake-up's receipt names its task by run id.
-  const conversation=()=>{const E=[];
-    const add=(kind,extra={})=>{const n=E.length,e={uuid:'u-'+n,recordRef:'r-'+n,scope:'main',seq:n,kind,status:'stored',text:'',calls:[],partial:false,time:1760000000+n*10,...extra};E.push(e);return e;};
+  // A message with text is starrable: its row carries the server's star {key, ref} (opaque to the page).
+  let named=0;const conversation=()=>{const E=[],name='c'+(++named);
+    const add=(kind,extra={})=>{const n=E.length,e={uuid:'u-'+n,recordRef:'r-'+n,scope:'main',seq:n,kind,status:'stored',text:'',calls:[],partial:false,time:1760000000+n*10,...extra};
+      if((kind==='user'||kind==='assistant')&&extra.text)e.star={key:'item:'+name+'@u-'+n,ref:'ref-'+name+'-'+n};E.push(e);return e;};
     const reply=label=>label+' answer. '+'Words that give this reply some height on a phone screen. '.repeat(6);
     const tools=n=>{for(let i=0;i<n;i++){const k=E.length;add('assistant',{calls:[{block:0,id:'c'+k,name:'Bash',callRef:'cr'+k,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});add('user',{text:''});}};
     const round=(label,{by='you',calls=2}={})=>{
@@ -22,6 +24,15 @@
     };
     return {E,add,tools,reply,round};};
   const rgb=(w,node,prop)=>w.getComputedStyle(node)[prop];
+  // A fixture opcItemStars with exactly its five members (interface §2): optimistic set, rollback on a false answer,
+  // subscribers told of every change; external(key,on) is a star set elsewhere (the ☆ on the message itself).
+  const stub=(available=true)=>{const keys=new Set(),subs=new Set(),calls=[];let fail=false;
+    const tell=key=>{for(const fn of subs)fn(new Set([key]));};
+    return {available,isStarred:key=>!!key&&keys.has(key),
+      async set(star,on){calls.push([star.key,on,star.ref]);const was=keys.has(star.key);if(on)keys.add(star.key);else keys.delete(star.key);tell(star.key);
+        await sleep(20);if(!fail)return true;if(was)keys.add(star.key);else keys.delete(star.key);tell(star.key);return false;},
+      subscribe(fn){subs.add(fn);return()=>subs.delete(fn);},async refresh(){},
+      calls,fail:v=>{fail=v;},external(key,on){if(on)keys.add(key);else keys.delete(key);tell(key);}};};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -113,6 +124,7 @@
     check('phone: the sheet lists every round, oldest first, all seen ['+items()+']',!sheet.hidden&&
       items()==='seen:Opening,seen:Bellone,seen:Second,seen:Third,seen:Belltwo,seen:Fourth'&&el('rounds-summary').textContent==='Nothing unseen');
     check('phone: with nothing unseen the list opens on the newest round',lb.bottom<=vb.bottom+1&&lb.top>=vb.top-1);
+    check('phone ☆: no item-stars store on this page: no ☆ column and no ★ filter',!list.querySelector('.round-star')&&el('rounds-starred').hidden&&!w.opcItemStars);
     const you=[...list.children].filter(n=>n.dataset.wake==='you').map(n=>n.querySelector('.round-line').textContent.split(' ')[0]).join();
     const stripe=li('Second').querySelector('.round-wake'),plainWake=li('Bellone').querySelector('.round-wake');
     check('phone: the rounds Dan\'s own message opened stand out in his messages\' green ['+you+'] '+rgb(w,stripe,'backgroundColor')+' / '+rgb(w,plainWake,'backgroundColor'),
@@ -195,6 +207,38 @@
       el('read-status').textContent===status&&!/schema|400|unavailable/i.test(el('rounds-summary').textContent+el('read-status').textContent)&&phoneFixture.errors.length===0);
     el('rounds-close').click();await sleep(40);pill.click();await sleep(80);el('rounds-close').click();await sleep(40);
     check('phone ⤓ old server: not asked again in this page ('+oldReads().length+' lean read)',oldReads().length===1);
+
+    // ---- ☆ and the ★-only filter through an item-stars store: a stub with exactly opcItemStars' five members.
+    await api.selectManager(B.executionId);
+    await until(()=>api.state.chat?.executionId===B.executionId&&chat().loaded&&settled()&&has('R31 answer'),'long Manager again');await sleep(60);
+    window.itemStarsStub=stub;w.opcItemStars=stub(false);
+    pill.click();await until(()=>list.children.length===31,'every round');await sleep(40);
+    check('phone ☆: a store that has not answered (available false): no ☆ column and no ★ filter',!list.querySelector('.round-star')&&el('rounds-starred').hidden);
+    el('rounds-close').click();await sleep(40);
+    const S=stub(true);w.opcItemStars=S;
+    pill.click();await until(()=>list.children.length===31&&list.querySelector('.round-star'),'the ☆ column');await sleep(40);
+    const starOf=word=>li(word)?.querySelector('.round-star');
+    const finalKey=word=>LB.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer')).star.key;
+    const openerKey=word=>LB.E.find(e=>e.kind==='user'&&String(e.text).startsWith('# '+word+'\n')).star.key;
+    check('phone ☆: with the store each finished round has its ☆ beside (never inside) its button, and the head the ★ filter',
+      [...list.children].every(n=>n.querySelector('.round-star')?.textContent==='☆'&&n.firstElementChild.classList.contains('round-jump')&&!n.querySelector('.round-jump .round-star'))&&
+      !el('rounds-starred').hidden&&el('rounds-starred').getAttribute('aria-pressed')==='false');
+    const top0=conv.scrollTop;starOf('R05').click();
+    check('phone ☆: a tap stars the round\'s final reply (the same record as its message\'s ☆), shown at once, nothing jumps',S.calls.at(-1)?.[0]===finalKey('R05')&&
+      S.calls.at(-1)[1]===true&&S.calls.at(-1)[2]===LB.E.find(e=>e.star?.key===finalKey('R05')).star.ref&&starOf('R05').textContent==='★'&&
+      starOf('R05').getAttribute('aria-pressed')==='true'&&!sheet.hidden&&conv.scrollTop===top0);
+    await sleep(60);S.fail(true);starOf('R07').click();const at07=starOf('R07').textContent;await sleep(80);
+    check('phone ☆: a save that fails rolls back: ★ at once, ☆ again once the store answers false ['+at07+' → '+starOf('R07').textContent+']',at07==='★'&&starOf('R07').textContent==='☆');
+    S.fail(false);S.external(openerKey('R10'),true);
+    check('phone ☆: a star set on the message that opened a round (its ☆ in the conversation) shows on the round',starOf('R10').textContent==='★');
+    el('rounds-starred').click();await sleep(30);
+    check('phone ★: the filter lists the starred rounds alone, from the outline too ['+items()+']',items()==='seen:R05,seen:R10'&&el('rounds-starred').getAttribute('aria-pressed')==='true');
+    starOf('R10').click();await sleep(60);
+    check('phone ★: unstarring a round unstars every starred key of it, and its row stays in the open list ['+items()+']',S.calls.at(-1)?.[0]===openerKey('R10')&&
+      S.calls.at(-1)[1]===false&&items()==='seen:R05,seen:R10'&&starOf('R10').textContent==='☆');
+    el('rounds-starred').click();await sleep(30);el('rounds-starred').click();await sleep(30);
+    check('phone ★: filtered afresh, only the round still starred ['+items()+']',items()==='seen:R05');
+    el('rounds-starred').click();el('rounds-close').click();await sleep(40);
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
 
     // ---------------------------------------------------------------- the desktop viewer
@@ -219,7 +263,8 @@
           if(q.lean!==undefined&&q.sessionRef==='s3')return new Response(JSON.stringify(envelope('claude',{status:'schema',error:'invalid Claude query schema'})),{status:400});
           const at=q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-90),end=q.fromSeq!==undefined?Math.min(E.length,at+100):E.length,later=end<E.length;
           const lean=e=>({seq:e.seq,uuid:e.uuid,recordRef:e.recordRef,kind:e.kind,scope:e.scope,status:e.status,time:e.time,partial:e.partial,
-            text:typeof e.text==='string'?e.text.slice(0,2000):e.text,calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{})});
+            text:typeof e.text==='string'?e.text.slice(0,2000):e.text,calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{}),
+            ...(e.star?{star:e.star}:{})});
           data=envelope('claude',{sessionRef:q.sessionRef,scopeRef:'scope-'+n,fileEpoch:'epoch-'+n,leafRef:'leaf',targetRef:'target-s'+n,
             events:E.slice(at,end).map(e=>q.lean?lean(e):{...e}),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',
             hasMore:later,rowsAhead:later,nextCursor:later?'forward-'+end:null,deltaCursor:'delta',...(q.lean?{lean:true}:{})});
@@ -250,6 +295,7 @@
     check('desktop: at the newest turn the pill covers nothing '+JSON.stringify({pill:db.top,last:dlast.bottom}),db.top>=dlast.bottom-1);
     badge.click();await sleep(60);
     const dyou=[...dlist.children].filter(n=>n.dataset.wake==='you').length;
+    check('desktop ☆: no item-stars store: no ☆ column and no ★ filter',!dlist.querySelector('.round-star')&&de('history-rounds-starred').hidden);
     check('desktop: the panel lists every round oldest first, the ones Dan opened in his green ['+ditems()+'] '+dyou,!dpanel.hidden&&
       ditems()==='seen:Alpha,seen:Bellone,seen:Beta,seen:Gamma'&&dyou===3&&rgb(dw,dlist.children[2].querySelector('.round-wake'),'backgroundColor')==='rgba(63, 207, 122, 0.11)');
     de('history-rounds-close').click();await sleep(40);
@@ -289,6 +335,17 @@
       !/schema|400|unavailable/i.test(de('history-rounds-summary').textContent));
     de('history-rounds-close').click();await sleep(40);badge.click();await sleep(80);de('history-rounds-close').click();await sleep(40);
     check('desktop ⤓ old server: not asked again ('+dleanReads('s3').length+')',dleanReads('s3').length===1);
+    const DS=stub(true);dw.opcItemStars=DS;
+    await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s2'));
+    await until(()=>dapi.state.session?.sessionRef==='s2'&&!dapi.state.loading&&drow('D30 answer'),'desktop long again');await sleep(80);
+    badge.click();await until(()=>dlist.children.length===30&&dlist.querySelector('.round-star'),'desktop ☆ column');await sleep(40);
+    const dstar=word=>[...dlist.children].find(n=>n.querySelector('.round-line').textContent.startsWith(word))?.querySelector('.round-star');
+    dstar('D04').click();await sleep(40);
+    check('desktop ☆: each round has its ☆; a click stars the final reply, shown at once',DS.calls.at(-1)?.[1]===true&&
+      DS.calls.at(-1)[0]===DL.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('D04 answer')).star.key&&dstar('D04').textContent==='★'&&!dpanel.hidden);
+    de('history-rounds-starred').click();await sleep(40);
+    check('desktop ★: the filter lists the starred round alone ['+ditems()+']',!de('history-rounds-starred').hidden&&ditems()==='seen:D04');
+    de('history-rounds-starred').click();de('history-rounds-close').click();await sleep(40);
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

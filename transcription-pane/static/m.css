@@ -550,8 +550,8 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-close { flex: none; padding: 7px 14px; font-size: 15px; }
 #m-rounds-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px;
   overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
-#m-rounds-list > li { flex: none; }
-#m-rounds-list .round-jump { display: block; width: 100%; min-height: 48px; padding: 7px 10px 8px; text-align: left; font-size: 15px;
+#m-rounds-list > li { flex: none; display: flex; gap: 4px; }
+#m-rounds-list .round-jump { display: block; flex: 1 1 0; min-width: 0; width: 100%; min-height: 48px; padding: 7px 10px 8px; text-align: left; font-size: 15px;
   border: 0; border-left: 4px solid var(--line); border-radius: 0 10px 10px 0; background: #151a24; }
 #m-rounds-list .round-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 #m-rounds-list .round-wake { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -565,6 +565,10 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-list [data-wake="you"] .round-wake { margin: -2px 0 -2px -4px; padding: 1px 6px; border-radius: 5px; background: var(--you-bg); color: var(--you-label);
   box-shadow: inset 0 0 0 1px var(--you-border); }
 #m-rounds-list .round-jump:active { filter: brightness(1.25); }
+/* A round's ☆ (seen-latest.js toggleStar, opcItemStars): beside its button, thumb-sized; gold once starred. */
+#m-rounds-list .round-star { flex: none; width: 44px; padding: 0; font-size: 21px; border: 0; border-radius: 10px; background: #151a24; color: var(--dim); }
+#m-rounds-list .round-star[aria-pressed="true"], #m-rounds-starred[aria-pressed="true"] { color: #ffd75e; }
+#m-rounds-starred { flex: none; padding: 7px 12px; font-size: 15px; }
 #m-rounds-empty { margin: 2px; font-size: 14px; color: var(--dim); }
 .m-rounds-foot { flex: none; display: flex; gap: 8px; }
 .m-rounds-foot button { flex: 1 1 0; min-width: 0; height: 46px; font-size: 15.5px; font-weight: 650; border-radius: 12px; }
