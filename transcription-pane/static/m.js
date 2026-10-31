@@ -1552,21 +1552,22 @@ const phoneManager = (() => {
       isFinal:node=>node.classList.contains('m-final'),displayed:()=>!roundsOpen()}) ||
       {track:()=>false,seenAll(){},below:()=>0,tally:()=>({count:0,final:0}),rounds:()=>NO_ROUNDS});
   }
-  const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,fresh:false,first:null,rounds:[],recent:[],live:null});
+  const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,fresh:false,first:null,rounds:[],live:null});
   // The shown conversation's rounds (seen-latest.js rounds), kept per conversation (thinkingMemory's identity, so a resync,
   // ⤒ First, ↓ Latest or a turn opened from View keeps them), with a Claude conversation's pending background tasks, so a
-  // wake-up names its task by run id even from a server that sends task rows without one.
+  // wake-up names its task by run id even from a server that sends task rows without one. A 📦 History conversation has
+  // no end-of-turn receipts, hence no rounds and never one under way.
   function chatRounds(chat) {
     if (!chat?.roundItems) return NO_ROUNDS;
     const live=chat.reader.backend === 'claude' ? (chat.viewer ? state.viewing?.liveState : state.target?.liveState) : null, tasks=live?.background_tasks;
-    return seen().rounds(thinkingMemory(chat).conversation,chat.roundItems,{epoch:chat.fileEpoch,end:!chat.start,
+    return seen().rounds(thinkingMemory(chat).conversation,chat.roundItems,{epoch:chat.fileEpoch,end:!chat.start && chat.reader.backend !== 'history',
       tasks:tasks && typeof tasks === 'object' && !tasks.status ? Object.values(tasks) : []});
   }
   // @beacon[
   //   id=opc-pane@phoneRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest pill's tap (and the maximized text box's rounds pill's), always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): each unseen finished round, the last few seen and the one under way, with what woke it, its first line, its tool calls and time, the first unseen ringed and scrolled into the list's view. A round jumps to it (phoneJumpRound); ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
+  //   comment=The ↓ Latest pill's tap (and the maximized text box's rounds pill's), always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): every round of the conversation the ledger knows, oldest first, unseen ones shaded, the rounds you opened in your messages' colour, and the one under way, with what woke it, its first line, its tool calls and time; opened on the first unseen (ringed), else on the newest. A round jumps to it (phoneJumpRound); ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
   // ]
   const roundsOpen=()=>$('rounds')?.hidden === false;
   function setRounds(open) {
@@ -1578,13 +1579,15 @@ const phoneManager = (() => {
     if (!open) return;
     // Its height is kept while it stays open: a round arriving grows the list inside it, never moves a row under a finger.
     panel.style.height=Math.ceil(panel.getBoundingClientRect().height)+'px';
-    const first=list.querySelector('[data-state="first"]'); if (!first) return;
+    // The list's own scroll, never the page's: the first unseen round in view, else the newest.
+    const first=list.querySelector('[data-state="first"]'); if (!first) { list.scrollTop=list.scrollHeight; return; }
     const r=first.getBoundingClientRect(), l=list.getBoundingClientRect();
-    if (r.top < l.top || r.bottom > l.bottom) list.scrollTop+=Math.round(r.top-l.top);  // the list's own scroll, never the page's
+    if (r.top < l.top || r.bottom > l.bottom) list.scrollTop+=Math.round(r.top-l.top);
   }
   function paintRoundsSheet() {
-    const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, shown=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound}) : 0;
-    $('rounds-empty').hidden=shown > 0; text($('rounds-summary'),lib ? lib.summary(s) : '');
+    const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound}) : 0;
+    $('rounds-empty').hidden=listed > 0; text($('rounds-summary'),lib ? lib.summary(s) : '');
+    text($('rounds-empty'),shown()?.reader.backend === 'history' ? '📦 History keeps no end-of-turn receipts, so it has no rounds to list.' : 'No finished round here yet.');
   }
   // A round tapped in the sheet: it closes, and phoneShowTurn shows the round's row (its final reply; without one its last
   // row; the round under way: its first row), an instant scroll from where he is, so the rounds passed over stay unseen; a
@@ -1609,31 +1612,17 @@ const phoneManager = (() => {
   //   id=opc-pane@offerLatest,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): offered while every part of the last item is off screen, after ⤒ First, or whenever completed rounds are unseen ABOVE (then even at the bottom, Following); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain ↓ Latest; pulsing about 5 s as new material arrives (trackRows) or it turns red. The maximized text box's own pill (#m-rounds-pill, shown only there) carries the same rounds counted without layout ("2 new", ⋯ while one is under way, amber while only that round has unseen rows). Either tap opens the rounds sheet (setRounds), repainted here while open.,
+  //   comment=The ↓ Latest pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): always on screen while the conversation has rows, wherever Dan is in it (the way into the rounds list); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else grey ↓ Latest (nothing new); pulsing about 5 s as new material arrives (trackRows) or it turns red. The maximized text box's own pill (#m-rounds-pill, shown only there, also always) carries the same rounds counted without layout ("2 new", ⋯ while one is under way, amber while only that round has unseen rows, else grey Rounds). Either tap opens the rounds sheet (setRounds), repainted here while open.,
   // ]
-  // ↓ Latest means "something below you": offered only while every part of the
-  // last item (the last visible block of the last row: a message, its thinking or its last tool
-  // call) is off screen, so a view parked just above the end does not offer it, and anything new
-  // arriving below brings it back. After ⤒ First the newest window is not loaded, so it stays offered.
-  // Unseen rounds above keep it offered at the bottom too: they are why it is there.
   function offerLatest(chat) {
     const badge=$('latest'), rounds=state.rounds=chatRounds(chat); // also marks rows and rounds whose end is on screen now
-    badge.hidden=!chat?.rows.size || (!chat.start && !rounds.above && (state.follow || lastInView()));
+    badge.hidden=!chat?.rows.size;
     if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden ? null : rounds,'↓ Latest');
     // The maximized text box's own pill (m.css shows it only there): the same rounds counted without layout ("2 new ⋯").
     const pill=$('rounds-pill');
-    if (pill) { pill.hidden=!chat?.rows.size || !(rounds.total || rounds.streaming);
-      if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(pill,pill.hidden ? null : rounds,'',{compact:true}); }
+    if (pill) { pill.hidden=!chat?.rows.size;
+      if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(pill,pill.hidden ? null : rounds,'Rounds',{compact:true}); }
     if (roundsOpen()) paintRoundsSheet();
-  }
-  function lastInView() {
-    const shows=node=>!node.hidden && !node.classList.contains('seen-end') && node.getClientRects().length > 0;
-    let row=$('messages').lastElementChild;
-    while (row && !shows(row)) row=row.previousElementSibling;
-    if (!row) return true;
-    const last=[...row.children].filter(shows).at(-1) || row;
-    const r=last.getBoundingClientRect(), c=$('conversation').getBoundingClientRect();
-    return r.bottom-c.top > 1 && c.bottom-r.top > 1;
   }
   // @beacon[
   //   id=opc-pane@phoneReadChat,

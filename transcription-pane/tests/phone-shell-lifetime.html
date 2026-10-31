@@ -64,7 +64,7 @@
       const snapshot=()=>({shell:d.body.dataset.thumb==='on',focused:d.activeElement===box,focus:d.activeElement?.id,view:api.state.view,
         viewTop:el('scroll').scrollTop,windowY:w.scrollY,vvHeight:w.visualViewport.height,vvTop:w.visualViewport.offsetTop,
         bell:bounds(el('latest')),programs:bounds(el('view-programs')),chat:bounds(el('chat')),page:bounds(el('page')),
-        following:api.state.follow,convTop:conv.scrollTop,convMax:conv.scrollHeight-conv.clientHeight,latestHidden:el('latest').hidden,sheet:!el('rounds').hidden});
+        following:api.state.follow,convTop:conv.scrollTop,convMax:conv.scrollHeight-conv.clientHeight,latestHidden:el('latest').hidden,latestLit:el('latest').dataset.unseen||'',sheet:!el('rounds').hidden});
       return {w,d,el,api,box,conv,bounds,snapshot};
     }
     const nativeTap=async(p,x,y,kind)=>{
@@ -124,7 +124,8 @@
         before.focused&&before.vvHeight===(mode==='up'?411:751)&&!before.following&&!before.latestHidden);
       const {trace,opened,latestTrace}=await bellToEnd(p,kind,mode==='red'),after=p.snapshot();
       record(label+' · FIRST bell tap opens the rounds sheet, jumping nothing',opened.sheet&&!opened.following);
-      record(label+' · ONE tap on its ↓ Latest reaches the actual end and withdraws Latest',!after.sheet&&after.following&&after.convMax-after.convTop<=1&&after.latestHidden);
+      record(label+' · ONE tap on its ↓ Latest reaches the actual end, the pill staying on screen in grey',!after.sheet&&after.following&&after.convMax-after.convTop<=1&&
+        !after.latestHidden&&!after.latestLit);
       const at=fixture.clipboard.length;p.el('strip-log').click();await until(()=>fixture.clipboard.length>at,'diagnostic copy');
       steps.push({scenario:'first bell tap · '+label,before,trace,opened,latestTrace,after,diagnostics:fixture.clipboard.at(-1)});
       // Independent control: naturally end the shell with a neutral trusted tap BEFORE measuring/tapping Latest.
@@ -133,7 +134,7 @@
         const r=c.conv.getBoundingClientRect();await nativeTap(c,r.left+35,Math.max(20,r.top+60),kind);
         const controlBefore=c.snapshot(),control=await bellToEnd(c,kind),controlAfter=c.snapshot();
         record(kind+' · neutral-tap control ends the shell first, then ONE bell tap opens the sheet and ONE ↓ Latest tap reaches the end',
-          !controlBefore.shell&&control.opened.sheet&&controlAfter.following&&controlAfter.convMax-controlAfter.convTop<=1&&controlAfter.latestHidden);
+          !controlBefore.shell&&control.opened.sheet&&controlAfter.following&&controlAfter.convMax-controlAfter.convTop<=1&&!controlAfter.latestHidden&&!controlAfter.latestLit);
         steps.push({scenario:'neutral tap control · '+kind,before:controlBefore,trace:control.trace,opened:control.opened,latestTrace:control.latestTrace,after:controlAfter});
       }
     }
@@ -194,7 +195,8 @@
       record('cancelled bell press · blur holds shell until click or native cancellation, no activation on press',p.snapshot().shell&&!p.api.state.follow);
       fire('pointercancel');await sleep(80);record('cancelled bell press · cancellation releases shell without jumping',!p.snapshot().shell&&!p.api.state.follow);
       p.el('latest').click();await sleep(80);record('ordinary accessibility click · the bell opens the rounds sheet, no jump',p.snapshot().sheet&&!p.api.state.follow);
-      p.el('rounds-latest').click();await sleep(80);record('ordinary accessibility click · the sheet\'s ↓ Latest reaches the end',!p.snapshot().sheet&&p.api.state.follow&&p.el('latest').hidden);
+      p.el('rounds-latest').click();await sleep(80);record('ordinary accessibility click · the sheet\'s ↓ Latest reaches the end, the pill grey',!p.snapshot().sheet&&p.api.state.follow&&
+        !p.el('latest').hidden&&!p.el('latest').dataset.unseen);
     }
     // The rounds sheet's controls are under the same press hold as the bell (#m-rounds in its selector and cancellation).
     {

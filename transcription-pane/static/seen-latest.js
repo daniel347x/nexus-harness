@@ -2,10 +2,11 @@
 
 // What is NEW to the reader of a conversation view: which rows have been seen, and which ROUNDS (the run of rows that
 // ends in one end-of-turn receipt) are still unseen above or below the reading position, for the ↓ Latest pill of the
-// phone (m.js) and the desktop viewer (sessions.js) and the rounds pop-up it opens. See createSeenTracker.
+// phone (m.js) and the desktop viewer (sessions.js) and the rounds pop-up it opens, which lists every round of the
+// conversation. See createSeenTracker.
 (() => {
-  const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, RECENT = 3, pulses = new WeakMap(), ledgers = new Map();
-  const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], recent: [], live: null});
+  const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, pulses = new WeakMap(), ledgers = new Map();
+  const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], live: null});
   const inert = Object.freeze({enabled: false, track: () => false, seenAll() {}, isSeen: () => true, below: () => 0,
     tally: () => ({count: 0, final: 0}), rounds: () => none});
   const said = text => typeof text === 'string' && !!text.trim();
@@ -231,14 +232,14 @@
       const tail = end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
       const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
       const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
-      const recent = list.filter(entry => entry.seen).slice(-RECENT).map(entry => entry.id);
-      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list, recent,
+      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list,
         live: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null}};
     }
     return Object.freeze({enabled: true, track, seenAll, isSeen, below, tally, rounds});
   }
   // The pill's lit states, per ROUND: red (data-unseen="final") while any completed round is unseen, the accent amber
-  // (data-unseen="true") while only the streaming round has unseen rows below, else plain. Its label counts unseen
+  // (data-unseen="true") while only the streaming round has unseen rows below, else plain (the pages' grey: nothing new;
+  // the pill stays on screen to open the rounds list). Its label counts unseen
   // completed rounds above (↑N) and below (↓N), and ⋯ while a round streams in; compact (no layout: the phone's
   // maximized text box, the conversation not on screen) counts them all as "N new", ⋯ while one streams in, amber while
   // only that round has unseen rows. Turning red pulses on its own. The click (opening the rounds list) is the page's.
@@ -273,14 +274,17 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike): one button per round in conversation order, the unseen ones, the last few seen and the streaming one, each saying what woke it, its first line, its tool calls and time; the first unseen is marked. While it stays open the set only grows and each button is updated in place under its round's id (nothing moves under a finger); jump(id) is the page's ('live' for the streaming round). Display only: no request, no scroll of the conversation.,
+  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike): one button per round of the whole conversation in conversation order (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, each saying what woke it (a round your message opened is data-wake="you", in your messages' colour), its first line, its tool calls and time; unseen rounds are shaded, the first unseen marked. While it stays open the set only grows and each button is updated in place under its round's id; rounds placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger; jump(id) is the page's ('live' for the streaming round). Display only: no request, no scroll of the conversation.,
   // ]
   function paintRounds(list, rounds, {shown, jump}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.round, li]));
-    for (const entry of s.rounds) if (entry.seen === false || s.recent.includes(entry.id)) shown.add(entry.id);
+    for (const entry of s.rounds) shown.add(entry.id);
     const items = s.rounds.filter(entry => shown.has(entry.id)).map(entry => ({id: entry.id, info: entry.info,
       state: entry.id === s.first ? 'first' : entry.seen === false ? 'unseen' : 'seen'}));
     if (s.live) items.push({id: 'live', info: s.live, state: 'live'});
+    // The first round in the list's view and where it sits, so rounds placed above it leave the list's reading position.
+    const view = list.getBoundingClientRect?.(), anchor = view && [...list.children].find(li => li.getBoundingClientRect().bottom > view.top);
+    const at = anchor?.getBoundingClientRect().top;
     const nodes = items.map(({id, info, state}) => {
       let li = keep.get(id);
       if (!li) {
@@ -291,7 +295,7 @@
         head.append(wake, meta); button.append(head, line); li.append(button);
         button.addEventListener('click', () => jump(li.dataset.round));
       }
-      const [wake, meta] = li.firstChild.firstChild.children, line = li.firstChild.lastChild;
+      const button = li.querySelector('.round-jump'), [wake, meta] = button.firstChild.children, line = button.lastChild;
       const what = info.wake ? info.wake.icon + ' ' + info.wake.label : state === 'live' ? '⋯ Under way' : info.whole ? '⚙ Round' : '⚙ Round (its start is earlier)';
       const gist = info.final ? info.line : state === 'live' ? (info.line || 'working…') : '⚠ ' + info.outcome + (info.line ? ' · ' + info.line : '');
       const tools = info.tools + (info.tools === 1 ? ' tool' : ' tools') + (info.whole ? '' : '+');
@@ -299,12 +303,14 @@
       text(wake, what); text(line, gist || '—');
       text(meta, [tools, state === 'live' ? 'since ' + clock(info.start) : clock(info.end)].filter(Boolean).join(' · '));
       li.dataset.state = state;
+      if (info.wake?.kind === 'you') li.dataset.wake = 'you'; else delete li.dataset.wake;
       const called = {live: 'Round under way', seen: 'Seen round', first: 'First unseen round'}[state] || 'Unseen round';
-      li.firstChild.setAttribute('aria-label', called + ': ' + what + '. ' + gist + '. ' + meta.textContent + '. Jump to it');
+      button.setAttribute('aria-label', called + ': ' + what + '. ' + gist + '. ' + meta.textContent + '. Jump to it');
       return li;
     });
     for (const [id, li] of keep) if (!nodes.includes(li)) li.remove();
     nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
+    if (anchor?.isConnected) { const moved = anchor.getBoundingClientRect().top - at; if (Math.abs(moved) >= 1) list.scrollTop += Math.round(moved); }
     return items.length;
   }
   globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, summary, firstLine, PULSE_MS});

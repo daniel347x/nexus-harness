@@ -4124,7 +4124,7 @@
       if(on){state.newCount=0;if(!byScroll && state.session)void latest();else stickToLatest();}
       ribbon();
     }
-    const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,first:null,rounds:[],recent:[],live:null});
+    const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,first:null,rounds:[],live:null});
     // The rows' and rounds' seen-ness (seen-latest.js): one tracker for the conversation viewport; nothing becomes seen
     // while the conversation is not on the screen (💬 hidden, the frame hidden, a hidden page). A final reply is turn-final.
     function seen() {
@@ -4133,10 +4133,11 @@
     }
     // This conversation's rounds (seen-latest.js rounds), kept per conversation identity and scope, with a Claude host
     // Manager's pending background tasks, so a wake-up names its task by run id even from a server without task run ids.
+    // A 📦 History conversation has no end-of-turn receipts, hence no rounds and never one under way.
     function historyRounds() {
       if(!state.session || !state.roundItems)return NO_ROUNDS;
       const tasks=!isOpenCode(state.session)?state.liveState?.background_tasks:null;
-      return seen().rounds(roundsKey(),state.roundItems,{epoch:state.epoch,end:!state.next,tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[]});
+      return seen().rounds(roundsKey(),state.roundItems,{epoch:state.epoch,end:!state.next && !archived(state.session),tasks:tasks && typeof tasks==='object' && !tasks.status?Object.values(tasks):[]});
     }
     const roundsKey=()=>identityOf(state.session)+'|'+(state.scope?.label || '');
     // live: the rows came from the live tail (Following or not); answers whether new material arrived.
@@ -4145,25 +4146,17 @@
       for(const row of rows)if(state.rows.get(row.key)===row)arrived=seen().track(row.node,{live,version:row.signature})||arrived;
       return arrived;
     }
-    // Any part of the last displayed row's last block on screen: nothing is below.
-    function lastInView() {
-      const shows=node=>!node.hidden && !node.classList?.contains('seen-end') && node.getClientRects().length>0;
-      let row=null;for(let i=state.order.length-1;i>=0 && !row;i--){const node=state.rows.get(state.order[i])?.node;if(node && shows(node))row=node;}
-      if(!row)return true;
-      const last=[...row.children].filter(shows).at(-1) || row,r=last.getBoundingClientRect(),v=$('history-viewport').getBoundingClientRect();
-      return r.bottom-v.top>1 && v.bottom-r.top>1;
-    }
     // @beacon[
     //   id=opc-pane@historyLatestBadge,
-    //   slice_labels=opc-pane,
+    //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating ↓ Latest pill at the bottom right of the conversation (the phone's, on the desktop), per ROUND (seen-latest.js rounds over state.roundItems, recounted at every repaint and scroll): shown while paused with the last row wholly off screen or newer rows not loaded, or whenever completed rounds are unseen ABOVE (then even Following at the bottom); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else plain; pulsing on each arrival and on turning red; the same counts feed the Paused label. Its click opens the rounds panel (roundsPanel), repainted here while open.,
+    //   comment=The floating ↓ Latest pill at the bottom right of the conversation (the phone's, on the desktop), per ROUND (seen-latest.js rounds over state.roundItems, recounted at every repaint and scroll): always shown while a conversation has rows, wherever the reader is (the way into the rounds list); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else grey (nothing new); pulsing on each arrival and on turning red; the same counts feed the Paused label. Its click opens the rounds panel (roundsPanel), repainted here while open.,
     // ]
     function latestBadge() {
       const rounds=state.rounds=historyRounds(); // also marks rows and rounds whose end is on screen now
       state.roundsNote=[rounds.above && '↑'+rounds.above,rounds.below && '↓'+rounds.below].filter(Boolean).join(' ');
       const badge=$('history-latest-badge');if(typeof badge?.getClientRects!=='function')return; // no layout (a test double): nothing to place
-      badge.hidden=!state.session || !state.order.length || (!rounds.above && (state.follow || (loadState()!=='behind' && lastInView())));
+      badge.hidden=!state.session || !state.order.length;
       if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:rounds,'↓ Latest');
       if(state.roundsShown)paintRoundsPanel();
     }
@@ -4171,20 +4164,27 @@
     //   id=opc-pane@historyRoundsPanel,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): each unseen finished round, the last few seen and the one under way, with what woke it, its first line, its tool calls and time, the first unseen ringed and focused. A round jumps to it (jumpRound through showTurn); ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
+    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows, oldest first, unseen ones shaded, the rounds you opened in your messages' colour, and the one under way, with what woke it, its first line, its tool calls and time; the first unseen ringed, focused and in the list's view, else the list at its newest. A round jumps to it (jumpRound through showTurn); ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
     // ]
     function roundsPanel(open,back=false) {
       const panel=$('history-rounds');if(!panel?.setAttribute || open===!!state.roundsShown)return;
       panel.hidden=!open;state.roundsShown=open?new Set():null;
-      if(open)$('history-rounds-list').replaceChildren();
+      const list=$('history-rounds-list');if(open)list.replaceChildren();
       latestBadge();  // paints the open panel
-      if(open)(panel.querySelector('[data-state=first] button') || $('history-rounds-latest')).focus?.({preventScroll:true});
+      if(open) {
+        const first=panel.querySelector('[data-state=first] button');
+        // The list's own scroll, never the conversation's: the first unseen round in view, else the newest.
+        if(!first)list.scrollTop=list.scrollHeight;
+        else{const r=first.getBoundingClientRect(),l=list.getBoundingClientRect();if(r.top<l.top || r.bottom>l.bottom)list.scrollTop+=Math.round(r.top-l.top);}
+        (first || $('history-rounds-latest')).focus?.({preventScroll:true});
+      }
       else if(back && !$('history-latest-badge').hidden)$('history-latest-badge').focus?.({preventScroll:true});
     }
     function paintRoundsPanel() {
       const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
       const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound}):0;
       $('history-rounds-empty').hidden=shown>0;text($('history-rounds-summary'),lib?lib.summary(s):'');
+      text($('history-rounds-empty'),archived(state.session)?'📦 History keeps no end-of-turn receipts, so it has no rounds to list.':'No finished round here yet.');
       text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
     }
     // A round clicked in the panel: it closes and showTurn shows the round's row (its final reply; without one its last

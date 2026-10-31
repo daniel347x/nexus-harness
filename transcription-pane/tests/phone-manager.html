@@ -333,15 +333,16 @@
     const conversation=el('conversation');conversation.scrollTop=0;conversation.dispatchEvent(new w.Event('scroll'));
     check('scrolled up, a ↓ Latest pill appears and following pauses',!el('latest').hidden&&!api.state.follow);
     el('latest').click();check('the ↓ Latest pill opens the rounds sheet and moves nothing',!el('rounds').hidden&&!api.state.follow&&conversation.scrollTop===0);
-    el('rounds-latest').click();check('the sheet\'s ↓ Latest returns to the newest message and resumes following',el('rounds').hidden&&el('latest').hidden&&api.state.follow&&
+    el('rounds-latest').click();check('the sheet\'s ↓ Latest returns to the newest message and resumes following, the pill staying on screen in grey',el('rounds').hidden&&
+      !el('latest').hidden&&!el('latest').dataset.unseen&&api.state.follow&&
       conversation.scrollHeight-conversation.clientHeight-conversation.scrollTop<2);
-    // Dan: Latest means "something new below"; parked over any part of the last item there is nothing to fetch.
+    // Dan: the pill is always on screen (the way into the rounds list), lit only when something is new.
     const lastPiece=()=>[...el('messages').lastElementChild.children].filter(n=>!n.hidden&&!n.classList.contains('seen-end')&&n.getClientRects().length).at(-1);
     const park=gap=>{conversation.scrollTop+=lastPiece().getBoundingClientRect().top-(conversation.getBoundingClientRect().bottom-gap);conversation.dispatchEvent(new w.Event('scroll'));};
     phoneFixture.eventQueue.push({events:[event(18,'assistant','LONG_LAST answer line. '.repeat(120))]});await api.readChat();
     park(20);
-    check('scrolled well up a long last message, its first line still on screen: following pauses and no ↓ Latest is offered',
-      lastPiece().textContent.startsWith('LONG_LAST')&&!api.state.follow&&el('latest').hidden);
+    check('scrolled well up a long last message, its first line still on screen: following pauses and the pill stays, grey (nothing new)',
+      lastPiece().textContent.startsWith('LONG_LAST')&&!api.state.follow&&!el('latest').hidden&&!el('latest').dataset.unseen);
     park(-3);
     check('the last item wholly off screen offers ↓ Latest',!api.state.follow&&!el('latest').hidden);
     park(20);const parkedTop=conversation.scrollTop;
@@ -349,7 +350,7 @@
     check('a new item arriving below a parked view offers ↓ Latest without moving the view',el('messages').lastElementChild.textContent.includes('NEW_BELOW')&&
       !el('latest').hidden&&!api.state.follow&&conversation.scrollTop===parkedTop);
     phoneFixture.eventQueue.push({events:[],eventUpdates:[event(19,'assistant','')]});await api.readChat();
-    check('once that item is gone again, the visible last item withdraws ↓ Latest',!el('messages').textContent.includes('NEW_BELOW')&&el('latest').hidden);
+    check('once that item is gone again, the pill stays on screen, grey',!el('messages').textContent.includes('NEW_BELOW')&&!el('latest').hidden&&!el('latest').dataset.unseen);
     phoneFixture.eventQueue.push({events:[],eventUpdates:[event(18,'assistant','')]});await api.readChat();
     el('latest').click();el('rounds-latest').click();
     {
@@ -565,7 +566,8 @@
     check('the first message’s copy button copies its exact Markdown source',phoneFixture.clipboardWrites.at(-1)==='FIRST_PROMPT: you are the **Manager**.');
     phoneFixture.clipboardWrites.length=0;phoneFixture.firstPage=null;
     el('latest').click();el('rounds-latest').click();await until(()=>el('messages').querySelector('table'));
-    check('↓ Latest returns to the live newest window and resumes following',!el('messages').textContent.includes('FIRST_PROMPT')&&api.state.follow&&el('latest').hidden&&
+    check('↓ Latest returns to the live newest window and resumes following, the pill grey',!el('messages').textContent.includes('FIRST_PROMPT')&&api.state.follow&&
+      !el('latest').hidden&&!el('latest').dataset.unseen&&
       !api.state.chat.start&&firstButton.getAttribute('aria-pressed')==='false'&&box.value==='Draft survives a stale read.');
     // Dan, iPhone: with the keyboard up and a long dictation the conversation must keep a real screenful. On any layout
     // whose smaller dimension is under 500 px the box is a fixed three-line window and the draft scrolls inside it.
