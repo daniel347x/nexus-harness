@@ -138,7 +138,7 @@ class Inventory(unittest.TestCase):
     def host(self, rows):
         class Host:
             def call(self, method, **params):
-                assert method == "list" and params == {"summary": True, "all": True}
+                assert method == "list" and params == {"summary": True, "all": True, "paged": True, "cursor": None}
                 return rows
         return Host()
 

@@ -235,8 +235,9 @@ def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) 
     Otherwise a missing host socket file means no Claude session can exist ({}), and a host that does not answer is
     (None, None, why): the caller decides what an unknown answer means."""
     try:
+        from claude_headless.client import list_all
         host = host or oc_claude.connect(require_seats=required)
-        return host, {r.get("execution_id"): r for r in host.call("list", all=True)}, None  # every record: registry ids and title clashes
+        return host, {r.get("execution_id"): r for r in list_all(host.call)}, None  # every record: registry ids and title clashes
     except oc_backend.SeatError as e:
         if required:
             raise

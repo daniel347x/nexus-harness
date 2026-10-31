@@ -350,7 +350,7 @@ def is_claude_handle(handle: str | None) -> bool:
 #   id=oc-backend@resolve_claude_id,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The cc- router: exact cc-UUID or bare UUID (checked on the host), or cc- + a unique ≥8-hex prefix among host records; never fuzzy, never OpenCode's resolve_sid.,
+#   comment=The cc- router: exact cc-UUID or bare UUID checked on the host or cc- plus a unique ≥8-hex prefix among ALL host summaries through the shared page reader (old hosts keep one array); never fuzzy or OpenCode's resolve_sid.,
 # ]
 def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | None = None) -> str:
     """The exact `cc-<uuid>` a handle names, or a loud SeatError (no correction, no guess)."""
@@ -371,7 +371,8 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
     if not re.fullmatch(r"[0-9a-f]+", flat) or len(flat) < 8:
         raise SeatError(f"❌ {handle!r}: give the exact cc-… id, or cc- plus at least 8 hex characters of it")
     # A prefix names one session among ALL of them (the default list is two weeks plus live/busy).
-    rows = host.call("list", summary=True, all=True) if records is None else records
+    from claude_headless.client import list_all
+    rows = list_all(host.call, summary=True) if records is None else records
     hits = sorted({r["native_uuid"] for r in rows if str(r.get("native_uuid", "")).replace("-", "").startswith(flat)})
     if len(hits) == 1:
         return "cc-" + hits[0]

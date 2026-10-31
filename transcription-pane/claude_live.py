@@ -42,6 +42,7 @@ from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_st
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
 from claude_headless.context import input_tokens as context_input_tokens, timestamp_seconds  # noqa: E402
 from claude_headless.host import list_program, list_recency  # noqa: E402
+from claude_headless.client import list_all  # noqa: E402
 from oc_backend import seat_busy  # noqa: E402
 from universe import UniverseEvidence, session_key  # noqa: E402
 
@@ -948,11 +949,13 @@ class ClaudeFacade:
             return self.client
         return self.idle_client if idle else self.inventory_client
 
-    def _inventory_call(self, method, **params):
-        """Use the same fixed reader transport without holding the control/facade lock."""
+    def _inventory_call(self, method, *, all_records=False, **params):
+        """Use the fixed reader without the facade lock; all-view pages each own their existing 12 s budget."""
         try:
             client = self._source_client()
-            value = self._client_call(client, method, deadline=time.monotonic() + 12, **params)
+            def call(method, **request):
+                return self._client_call(client, method, deadline=time.monotonic() + 12, **request)
+            value = list_all(call, **params) if method == 'list' and all_records else call(method, **params)
             if method == 'list':
                 if not isinstance(value, list):
                     raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
@@ -1043,12 +1046,15 @@ class ClaudeFacade:
         The optional health receipt belongs to this inventory only, never shared
         across operations. All-view also reads it for the quiet caption; live
         activity keeps its existing list-only lane and the normal list cadence refreshes load.
+        Everything-live's unbounded inventory exhausts shared list pages before list-shape/name handling;
+        the original single array from an old host remains complete. Other view/selector calls are unchanged.
         """
         if live or role == 'Manager':
             return self._inventory_call('list', summary=True, **({'live': True} if live else {}))
         settings = self.universe.settings
         window = settings.view_wide_window_days if view == 'month' else settings.view_window_days
-        records = self._inventory_call('list', summary=True, **({'all': True} if view == 'all' else {'window_days': window}))
+        records = self._inventory_call('list', summary=True, all_records=view == 'all',
+                                       **({} if view == 'all' else {'window_days': window}))
         try:
             observed = self._inventory_call('health')
             if isinstance(observed, dict) and health is not None:

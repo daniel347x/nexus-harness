@@ -78,7 +78,7 @@ class Host:
         assert method in ("list", "state", "tool_snapshot", "health")
         self.calls.append((method, params))
         if method == "list":
-            assert params == {"summary": True, "all": True}
+            assert params == {"summary": True, "all": True, "paged": True, "cursor": None}
             return self.rows
         if method == "state":
             return next(r for r in self.rows if r["execution_id"] == params["execution_id"])
@@ -310,7 +310,8 @@ def test_main_only_uses_read_rpc_and_gets(monkeypatch, capsys):
     assert db.main([], environ={"CC_CONTEXT_EXECUTION_ID": M}) == 0
     output = capsys.readouterr().out
     assert "1 doorbells live · 0 started sessions unwatched" in output and f"{SEAT} · quick seat · watched" in output
-    assert host.calls == [("list", {"summary": True, "all": True}), ("state", {"execution_id": M})]
+    assert host.calls == [("list", {"summary": True, "all": True, "paged": True, "cursor": None}),
+                          ("state", {"execution_id": M})]  # Old fixture still answers in ONE call; no health/retry.
 
 
 def test_backend_failure_is_not_silently_empty(monkeypatch, capsys):
