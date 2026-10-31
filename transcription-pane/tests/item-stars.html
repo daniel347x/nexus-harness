@@ -12,13 +12,34 @@
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   // ---- the item store, as /api/item-stars answers (one per page): captures by key + ref, unstar keeps it retained,
   // a star with no ref only restores, notes, saved copies and resolve.
-  const store=()=>({stars:{},retained:{},bodies:{},items:{},posts:[],fail:0,rev:1});
+  const store=()=>({stars:{},retained:{},bodies:{},items:{},posts:[],fail:0,rev:1,readers:{},archives:{},trimmed:{},readerCalls:[]});
+  const readerKey=(backend,address)=>JSON.stringify({backend,address});
+  const archive=(S,session,key,call=false)=>{
+    const events=Array.from({length:550},(_,n)=>({seq:n,uuid:'history-u'+n,recordRef:'history-r'+n,kind:n%2?'assistant':'user',status:'stored',
+      text:n===230?'Annual report: the exact saved item':'History message '+n,calls:[],time:1760000000+n}));
+    if(call){events[230].kind='assistant';events[230].calls=[{id:'prt_report',block:0,name:'Bash',status:'stored',archived:true,previewData:{command:'annual report'},star:{key,ref:'history-tool'}}];}
+    else events[230].star={key,ref:'history-message'};
+    const a={key:session,sessionRef:'h-'+session,scopeRef:'h-main',title:'Annual report conversation',events};S.archives[session]=a;return a;
+  };
+  const archivePage=(S,url)=>{
+    const q=Object.fromEntries(new URL(url,location.href).searchParams),a=S.archives[q.key],E=a.events;
+    const start=q.cursor?Number(q.cursor):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100),end=Math.min(start+100,E.length),more=end<E.length;
+    return {schemaVersion:1,backend:'history',source:'history',status:'complete',sessionRef:a.sessionRef,scopeRef:a.scopeRef,fileEpoch:'history-epoch',
+      events:E.slice(start,end),eventUpdates:[],hasMore:more,rowsAhead:more,nextCursor:more?String(end):null,deltaCursor:null};
+  };
   const route=(S,url,init)=>{
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),of=key=>key.slice(5,key.indexOf('@'));
     const ok=data=>({status:200,data}),err=(status,code,error)=>({status,data:{schemaVersion:1,status:code,error:error || code}});
     const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || null,revision:String(S.rev),stars:S.stars});
-    if(u.pathname==='/api/item-stars/resolve'){const session=of(q.key),uuid=session.slice('claude:cc-'.length);
-      return ok({schemaVersion:1,key:q.key,session,seq:(S.stars[q.key] || S.retained[q.key])?.seq ?? null,live:{backend:'claude',executionId:'cc-'+uuid,uuid,agentId:null,verified:false},history:null});}
+    if(u.pathname==='/api/item-stars/resolve'){const session=of(q.key),uuid=session.slice('claude:cc-'.length),a=S.archives[session];
+      if(q.reader){const reader=JSON.parse(q.reader);S.readerCalls.push(reader);
+        const E=reader.backend==='history'?S.archives[reader.address[0]]?.events:S.trimmed[session]?null:S.readers[JSON.stringify(reader)];
+        const row=E?.find(e=>e.star?.key===q.key || e.calls?.some(c=>c.star?.key===q.key));
+        return ok({schemaVersion:1,key:q.key,session,reader,seq:row?.seq??null,available:!!E,complete:!!E,fileEpoch:'located-epoch'});}
+      const live=S.trimmed[session]?null:session.startsWith('opencode:')?{backend:'opencode',id:session.slice(9)}:
+        {backend:'claude',executionId:'cc-'+uuid,uuid,agentId:null,verified:false};
+      return ok({schemaVersion:1,key:q.key,session,seq:(S.stars[q.key] || S.retained[q.key])?.seq ?? null,live,trimmed:!!S.trimmed[session],
+        history:a?{key:session,sessionRef:a.sessionRef,scopeRef:a.scopeRef,title:a.title}:null});}
     if(!init?.method || init.method==='GET'){
       if(q.key){const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
       return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars});
@@ -58,6 +79,8 @@
       scopes:[{label:'main',scopeRef:'main-'+uuid}],title,createdAt:created,lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
     const A=manager(ua,'Manager A','2026-10-20T10:00:00Z'),B=manager(ub,'Manager B','2026-10-19T10:00:00Z');
     const CA=conversation(PS,ua,'A'),CB=conversation(PS,ub,'B');
+    PS.readers[readerKey('claude',[A.sessionRef,A.scopes[0].scopeRef])]=CA.E;
+    PS.readers[readerKey('claude',[B.sessionRef,B.scopes[0].scopeRef])]=CB.E;
     const userKey=CA.star(CA.add('user',{text:'Please check the build'}),'A-u0','Please check the build');
     const callKey=CA.tool('msg_A1','toolu_A1','make test');
     const finalKey=CA.star(CA.add('assistant',{text:'The build is green.'}),'msg_A3','The build is green.');
@@ -68,6 +91,7 @@
     PS.items[ghostKey]={entry:{kind:'message',role:'assistant',time:1760000070,excerpt:'A reply since rewritten',availability:'full',seq:7},body:{kind:'message',text:'A reply since rewritten'}};
     pin(PS,ghostKey,{title:'Manager B',role:'Manager'});
     window.itemStarsPhone=(url,init)=>route(PS,url,init);
+    window.historyPhone=url=>archivePage(PS,url);
     window.phoneFixture={A,B,EA:CA.E,EB:CB.E,requests:[],errors:[],clip:''};
     const mock=`
       const fixture=parent.phoneFixture;
@@ -83,6 +107,7 @@
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
         if(url.startsWith('/api/item-stars')){const r=parent.itemStarsPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+        if(url.startsWith('/api/history/events'))return new Response(JSON.stringify(parent.historyPhone(url)));
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid});
         const m=q.sessionRef===fixture.B.sessionRef || q.executionId===fixture.B.executionId?fixture.B:fixture.A,E=m===fixture.B?fixture.EB:fixture.EA;
         let data;
@@ -220,6 +245,37 @@
     check('phone: Programs\' ⋯ → ★ Starred opens the same sheet at All',!sheet.hidden&&scope('all').getAttribute('aria-checked')==='true');
     d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
     check('phone: Escape closes the sheet',sheet.hidden&&!d.body.classList.contains('m-stars-open'));
+
+    // Reader coordinates are not interchangeable, in either direction. The new checks keep going on a red so a
+    // before-fix run records every case rather than hiding the later ones behind its first failed jump.
+    PS.stars[bKey]={...PS.stars[bKey],backend:'history',seq:443};
+    await api.leaveViewer();await until(()=>settled(),'back before live jump');
+    const historyToLive=await api.showItem(bKey,PS.stars[bKey]);await sleep(40);
+    record('phone: a History-set star at 443 finds live row 5, not its saved coordinate',historyToLive&&chat()?.reader.backend==='claude'&&
+      d.querySelector('.m-flash .m-prose')?.textContent.trim()==='B answer five'&&api.state.selected===A.executionId&&el('draft').value==='my draft, untouched');
+    // The host's retained tombstone can still be on screen, even though History.prunedAt is not filled in yet.
+    const hb=archive(PS,CB.session,bKey);PS.trimmed[CB.session]=true;
+    const beforeTrimRead=phoneFixture.requests.length,beforeJumpPosts=PS.posts.length;
+    const trimmed=await api.showItem(bKey,PS.stars[bKey]);await sleep(40);
+    record('phone: a trimmed Claude already on screen opens History, not its still-listed live tombstone',trimmed&&chat()?.reader.backend==='history'&&
+      api.state.viewing?.key===CB.session&&d.querySelector('.m-flash .m-prose')?.textContent.trim()==='Annual report: the exact saved item'&&
+      !phoneFixture.requests.slice(beforeTrimRead).some(u=>u.startsWith('/api/claude/events'))&&PS.posts.length===beforeJumpPosts);
+    const reportSession='claude:cc-cccccccc-cccc-4ccc-8ccc-cccccccccccc',reportKey='item:'+reportSession+'@msg_report',ha=archive(PS,reportSession,reportKey);
+    PS.items[reportKey]={entry:{kind:'message',backend:'claude',seq:443,excerpt:'Annual report'},body:{kind:'message',text:'Annual report: the exact saved item'}};
+    pin(PS,reportKey,{title:ha.title,role:'Session'});PS.rev++;await w.opcItemStars.refresh();
+    api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:reportSession,sessionRef:ha.sessionRef,scopeRef:ha.scopeRef,title:ha.title}});
+    await until(()=>settled()&&chat().reader.backend==='history','History tail');
+    api.starred('all');await sleep(30);item(reportKey).querySelector('.opc-stars-show').click();await sleep(160);
+    record('phone: from the ★ list while reading History, live 443 resolves to History 230, outside its newest page',
+      chat()?.reader.backend==='history'&&chat()?.from===210&&d.querySelector('.m-flash .m-prose')?.textContent.trim()==='Annual report: the exact saved item'&&sheet.hidden&&
+      PS.readerCalls.some(r=>r.backend==='history'&&r.address[0]===reportSession)&&PS.stars[reportKey].seq===443&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
+    const ocSession='opencode:ses_report123456',ocKey='item:'+ocSession+'@msg_report/prt_report',ho=archive(PS,ocSession,ocKey,true);
+    PS.items[ocKey]={entry:{kind:'call',backend:'opencode',seq:443,excerpt:'Annual tool'},body:{kind:'call',name:'Bash',input:'annual report'}};
+    pin(PS,ocKey,{title:ho.title,role:'Session'});
+    const toolJump=await api.showItem(ocKey,PS.stars[ocKey]);await sleep(40);
+    record('phone: an OpenCode History call jumps to its own bar by key, not a neighbouring message',toolJump&&chat()?.reader.backend==='history'&&
+      api.state.viewing?.key===ocSession&&d.querySelector('.m-flash')?.matches('details.m-tool')&&d.querySelector('.m-flash summary')?.textContent.includes('Bash')&&
+      PS.posts.length===beforeJumpPosts&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
 
     // ---------------------------------------------------------------- the desktop viewer inside its editor frame
@@ -227,6 +283,8 @@
       read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
     const DS=store(),u1='11111111-1111-4111-8111-111111111111',u2='22222222-2222-4222-8222-222222222222';
     const C1=conversation(DS,u1,'D1'),C2=conversation(DS,u2,'D2');
+    DS.readers[readerKey('claude',['s1','scope-1'])]=C1.E;
+    DS.readers[readerKey('claude',['s2','scope-2'])]=C2.E;
     const d1Key=C1.star(C1.add('user',{text:'Desktop question one'}),'D1-u0','Desktop question one');C1.star(C1.add('assistant',{text:'Desktop answer one'}),'msg_D1','Desktop answer one');
     for(let n=0;n<130;n++){const e=C2.add(n%2?'assistant':'user',{text:n===5?'D2 answer five':'D2 message '+n});C2.star(e,'msg_D2_'+n,e.text);}
     const d2Key='item:'+C2.session+'@msg_D2_5';

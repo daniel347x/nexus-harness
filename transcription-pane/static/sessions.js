@@ -1744,7 +1744,7 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View's conversation-turn root on the desktop (Show in conversation), the rounds panel's jump (jumpRound) and the ★ list's Show in conversation (readOnly, by its key): the conversation pane, shown again if the editor's 💬 toggle hid it (revealPane; View stays on screen beside it), comes to that session (already on screen, else found in the list by its identity, a subagent under its parent, an OpenCode conversation by its ses_ id), the window around the turn is read from its position when it is not on screen (⤒ First's paging, from 20 rows before it, Paused; ↓ Latest returns to the newest), then the turn is scrolled to the middle of the conversation and flashed; a thinking turn opens its thinking, a tool turn flashes its bar (never an Inspect). readOnly browses without targeting (browse's view-only mode), so the Send target and the draft stay put; a key finds only the row or call its reader stamped with that key, never a position fallback, else it says the item is not there.,
+    //   comment=View's conversation-turn root and the rounds panel keep their positional jump; the ★ list supplies a position freshly resolved by key in this exact reader. Show the conversation pane read-only for stars, read the located window if needed, and page through it without a key-search page cap; only the stamped message or call can flash, never a neighbour or an Inspect. Send targeting and drafts stay untouched.,
     // ]
     async function showTurn(turn) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
@@ -1766,7 +1766,11 @@
       const onScreen=loose=>{const rows=[...state.rows.values()];return key?rows.find(stamped):turn.uuid && !loose?rows.find(r=>rowUuid(r)===turn.uuid):rows.find(r=>r.seq===turn.seq);};
       let row=onScreen(false);
       if(!row){await fromStart(Math.max(0,turn.seq-20));row=onScreen(false);}
-      for(let i=0;!row && i<4 && state.next;i++){await loadNewer();row=onScreen(false);}
+      const session=state.session;
+      for(let i=0;!row && (key || i<4) && state.next && (!key || state.session===session);i++){
+        const next=state.next;await loadNewer();row=onScreen(false);
+        if(key && state.next===next)break; // a failed page cannot render the located item; do not spin on that read
+      }
       row=row || onScreen(true);
       if(!row){notice(key?'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':'That turn is not in this conversation any more.',true);return false;}
       if(turn.kind==='thinking')for(const block of row.thinking)if(!block.node.classList.contains('thinking-empty'))block.node.open=true;
@@ -1805,31 +1809,55 @@
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The ★ list's Show in conversation on the desktop: asks where the starred item's conversation is now (GET /api/item-stars/resolve), then showTurn reveals it read-only by its key: the conversation on screen as it is; an OpenCode session by its ses_ id; a Claude session by its uuid in the live list (host first, the stored transcripts read if needed) or a subagent under its parent; else its 📦 History copy (also what a 📦 History list offers). Never targets a Manager or touches the draft; found nowhere, it says so.,
+    //   comment=The desktop ★ list's read-only jump: discover live/History copies, then resolve the key in each chosen reader's exact backend/address before opening it through showTurn. Prefer the on-screen copy, then live host/native or OpenCode unless the list is in History, else History; a forget tombstone never opens live. Saved seq is not transferred between readers; missing keys never flash neighbours, and Send target/draft/stars stay untouched.,
     // ]
     async function showStar(key,entry) {
       let where;
       try{where=await opcItemStars.resolve(key);}catch(e){notice('Cannot find that starred item: '+e.message,true);return false;}
       showPane('conversation');
-      const seq=Number.isSafeInteger(where.seq)?where.seq:0,live=where.live,title=entry?.label?.title || null;
-      const turn=descriptor=>showTurn({session:{title,descriptor},seq,key,readOnly:true});
-      if(where.session && where.session===conversationKey())return turn({identity:identityOf(state.session)});
-      if(!state.archive && live?.backend==='opencode')return turn({backend:'opencode',identity:'opencode:'+live.id,id:live.id});
+      const live=where.live,title=entry?.label?.title || null,attempted=new Set();let missing=false,failure=null;
+      const readerOf=(session,scope)=>archived(session)?{backend:'history',address:[session.key]}:
+        isOpenCode(session)?{backend:'opencode',address:[session.id]}:{backend:'claude',address:[session.sessionRef,scope?.scopeRef]};
+      const turn=async(session,scope=null)=>{
+        scope=scope || session.scopes?.find(s=>s.label==='main') || session.scopes?.[0];
+        const reader=readerOf(session,scope),address=JSON.stringify(reader);if(attempted.has(address))return false;attempted.add(address);
+        let found;
+        try{found=await opcItemStars.resolve(key,reader);}catch(e){failure=e.message;return false;}
+        if(!Number.isSafeInteger(found.seq)){
+          if(found.available && found.complete)missing=true;
+          else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
+          return false;
+        }
+        // A host and its native transcript have the same conversation key but different addresses and row numbers.
+        if(JSON.stringify(readerOf(state.session || {},state.scope))!==address)await browse(session,scope,null,{readOnly:true});
+        return showTurn({session:{title,descriptor:{identity:identityOf(state.session)}},seq:found.seq,key,readOnly:true});
+      };
+      if(where.session && where.session===conversationKey() && (!where.trimmed || archived(state.session)))
+        if(await turn(state.session,state.scope))return true;
+      if(!state.archive && live?.backend==='opencode')if(await turn(openCodeSession(live.id)))return true;
       if(!state.archive && live?.backend==='claude') {
-        if(live.agentId)return turn({backend:'claude',identity:'sub:'+live.uuid+':'+live.agentId,parentUuid:live.uuid,agentId:live.agentId});
-        const find=()=>state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===live.uuid && Array.isArray(r.scopes))
-          .sort((a,b)=>Number(b.source==='host')-Number(a.source==='host') || (b.generation || 0)-(a.generation || 0))[0] || null;
-        let row=find();if(!row){await list();row=find();}if(!row){await list(true);row=find();}
-        if(row)return turn({backend:'claude',identity:identityOf(row),scopeLabel:'main'});
+        for(let pass=0;pass<3;pass++) {
+          if(pass)await list(pass===2);
+          if(live.agentId) {
+            const row=await sameSession({parentUuid:live.uuid,agentId:live.agentId,role:'subagent',source:'native'}).catch(()=>null);
+            if(row && await turn(row))return true;
+          } else {
+            const rows=state.inventory.filter(r=>role(r)!=='subagent' && r.uuid===live.uuid && Array.isArray(r.scopes))
+              .sort((a,b)=>Number(b.source==='host')-Number(a.source==='host') || (b.generation || 0)-(a.generation || 0));
+            for(const row of rows)if(await turn(row))return true;
+          }
+        }
       }
       if(where.history) {
         try {
           const data=await json('/api/history/sessions?'+new URLSearchParams({keys:where.history.key}),{},Infinity);
           const row=[...(data?.claude || []),...(data?.opencode || [])].find(r=>archived(r) && r.archived?.key===where.history.key && ref(r.sessionRef) && Array.isArray(r.scopes) && r.scopes.length);
-          if(row){await browse(historySession(row),null,null,{readOnly:true});return turn({identity:'history:'+where.history.key});}
+          if(row && await turn(historySession(row)))return true;
         } catch(_){/* said below */}
       }
-      notice(state.archive && live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
+      notice(failure?'Cannot find that starred item: '+failure:missing?
+        'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':
+        state.archive && live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
         'That conversation is not available any more; its saved copy stays in the ★ list.',true);
       return false;
     }

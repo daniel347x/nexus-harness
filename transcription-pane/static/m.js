@@ -703,7 +703,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneShowTurn,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's conversation-turn root (Show in conversation), the rounds sheet's jump (phoneJumpRound) and the ★ list's Show in conversation (readOnly, by its key): Chat shows that session again (its Manager chip, or the viewed session reopened read-only; already in Chat only a maximized text box gives the conversation back, the keyboard shell left at home), the window around the turn is read from its position when it is not on screen (⤒ First's one held page, from 20 rows before it; ↓ Latest returns to the newest), then the turn is scrolled, instantly, into the middle of the part of the conversation on the screen (with the keyboard up, above the text box) and flashed, and the reading line the shell keeps through the keyboard's coming and going is taken there; a tool turn opens, and the input or output it came from is scrolled into view. readOnly never selects a Manager (another one opens as a viewed session; the selected one comes back as it was left), so the Send target and the draft stay put; a key finds only the row or call its reader stamped with that key (a few pages on from its position at most) and otherwise says the item is not there, never a neighbour.,
+  //   comment=View and the rounds sheet keep their positional jump; the ★ list supplies a position freshly resolved by key in the exact Chat reader. Read that window if needed and page to the stamped message or call without a key-search page cap, then center and flash it above the keyboard; tools keep their existing opening behavior. A star never selects a Manager or changes its draft or Send target, and never flashes a neighbour.,
   // ]
   async function phoneShowTurn(turn) {
     if (!turn?.session || !Number.isSafeInteger(turn.seq)) return false;
@@ -726,8 +726,8 @@ const phoneManager = (() => {
       if (!rebindShown()) return false;
       chat=shown(); chat.start=true; chat.from=Math.max(0,turn.seq-20); chat.seek=false; state.follow=false;
       await phoneReadChat();
-      // A starred item may sit a little after the place it was starred at: a few pages on, never another row.
-      for (let i=0; key && !find(shown()) && shown() === chat && chat.start && i<4; i++) if (!await phonePage(1)) break;
+      // A byte-bounded page can end before the freshly located row; continue rendering until it is reached.
+      while (key && !find(shown()) && shown() === chat && chat.start) if (!await phonePage(1)) break;
     }
     const row=find(shown());
     if (!row) { notice(key ? 'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' : 'That turn is not in this conversation any more.',true,'read-status'); return false; }
@@ -763,33 +763,54 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneShowItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ★ list's Show in conversation on the phone: asks where the starred item's conversation is now (GET /api/item-stars/resolve), then shows it read-only through phoneShowTurn by its key: the conversation on screen as it is; a listed Manager (the selected one as it was left, another as a viewed session); an OpenCode session by its ses_ id; a Claude session found by its uuid (host first) or a subagent under its parent; else its 📦 History copy. Never selects a Manager, changes the Send target or touches the draft; a conversation found nowhere says so.,
+  //   comment=The phone ★ list's read-only jump: discover copies, resolve the key in the exact destination backend/address before opening through phoneShowTurn, preferring the on-screen copy then live host/native or OpenCode then History as before. A forget tombstone opens History instead. Saved seq is never transferred between readers; only the stamped item can flash, with no Manager selection, draft or store change.,
   // ]
   async function phoneShowItem(key, entry) {
     let where;
     try { where=await opcItemStars.resolve(key); }
     catch (e) { showPhoneView('chat'); notice('Cannot find that starred item: '+e.message,true,'read-status'); return false; }
-    const seq=Number.isSafeInteger(where.seq) ? where.seq : 0, title=entry?.label?.title || null, label=entry?.label?.role || null;
-    const show=session=>phoneShowTurn({session,seq,key,readOnly:true});
-    const view=descriptor=>show({kind:'viewer',descriptor});
-    if (where.session && where.session === conversationKey())  // already on screen: no reopening at all
-      return state.viewing ? view(state.viewing) : show({kind:'manager',executionId:backendOf(state.target) === 'claude' ? state.selected : null,
-        opencodeSessionId:backendOf(state.target) === 'opencode' ? state.selected : null});
+    const title=entry?.label?.title || null, label=entry?.label?.role || null, attempted=new Set();let missing=false,failure=null;
+    const show=async(session,reader)=>{
+      const address=JSON.stringify(reader);if(attempted.has(address))return false;attempted.add(address);
+      let found;
+      try { found=await opcItemStars.resolve(key,reader); } catch(e) { failure=e.message;return false; }
+      if (!Number.isSafeInteger(found.seq)) {
+        if(found.available && found.complete)missing=true;
+        else if(found.available || (found.error && !['missing','stale','stale-epoch','stale-generation'].includes(found.status)))failure=found.error || 'the conversation reader has not supplied its whole history';
+        return false;
+      }
+      return phoneShowTurn({session,seq:found.seq,key,readOnly:true});
+    };
+    const view=descriptor=>show({kind:'viewer',descriptor},{backend:descriptor.backend,
+      address:descriptor.backend === 'history' ? [descriptor.key] : descriptor.backend === 'opencode' ? [descriptor.id || descriptor.sessionRef] : [descriptor.sessionRef,descriptor.scopeRef]});
+    const manager=row=>show({kind:'manager',executionId:backendOf(row) === 'claude' ? mid(row) : null,
+      opencodeSessionId:backendOf(row) === 'opencode' ? mid(row) : null},{backend:backendOf(row),
+      address:backendOf(row) === 'opencode' ? [mid(row)] : [row.sessionRef,mainScope(row)]});
+    if (where.session && where.session === conversationKey() && (!where.trimmed || shown()?.reader.backend === 'history')) {
+      if(state.viewing) { if(await view(state.viewing))return true; }
+      else if(state.target && await manager(state.target))return true;
+    }
     const live=where.live;
     if (live?.backend === 'opencode') {
-      if (state.managers.some(t=>backendOf(t) === 'opencode' && mid(t) === live.id)) return show({kind:'manager',opencodeSessionId:live.id});
-      return view({backend:'opencode',id:live.id,sessionRef:live.id,title:title || live.id,label:label || 'OpenCode'});
+      const row=state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === live.id);
+      if (row && await manager(row))return true;
+      if (await view({backend:'opencode',id:live.id,sessionRef:live.id,title:title || live.id,label:label || 'OpenCode'}))return true;
     }
     if (live?.backend === 'claude') {
-      if (!live.agentId && state.managers.some(t=>backendOf(t) === 'claude' && mid(t) === live.executionId)) return show({kind:'manager',executionId:live.executionId});
-      let row=null;
-      try { row=await findClaudeSession(live.agentId ? {agentId:live.agentId,parentUuid:live.uuid} : {uuid:live.uuid,anySource:true}); } catch (_) { /* its History copy, below */ }
-      if (row) return view({backend:'claude',sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.source === 'host' ? row.executionId : null,
-        uuid:row.uuid,source:row.source,parentUuid:live.agentId ? live.uuid : null,agentId:live.agentId || null,title:title || row.title || live.uuid,label:label || 'Session'});
+      const listed=!live.agentId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === live.executionId);
+      if (listed && await manager(listed))return true;
+      for(const source of live.agentId ? ['native'] : ['any','native']) {
+        let row=null;
+        try { row=await findClaudeSession(live.agentId ? {agentId:live.agentId,parentUuid:live.uuid} : {uuid:live.uuid,source,anySource:source === 'any'}); } catch (_) { /* its History copy, below */ }
+        if (row && await view({backend:'claude',sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.source === 'host' ? row.executionId : null,
+          uuid:row.uuid,source:row.source,parentUuid:live.agentId ? live.uuid : null,agentId:live.agentId || null,title:title || row.title || live.uuid,label:label || 'Session'}))return true;
+      }
     }
-    if (where.history) return view({backend:'history',key:where.history.key,sessionRef:where.history.sessionRef,scopeRef:where.history.scopeRef,
-      title:title || where.history.title || where.history.key,label:'History'});
-    showPhoneView('chat'); notice('That conversation is not available any more; its saved copy stays in the ★ list.',true,'read-status');
+    if (where.history && await view({backend:'history',key:where.history.key,sessionRef:where.history.sessionRef,scopeRef:where.history.scopeRef,
+      title:title || where.history.title || where.history.key,label:'History'}))return true;
+    showPhoneView('chat');notice(failure ? 'Cannot find that starred item: '+failure : missing ?
+      'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' :
+      'That conversation is not available any more; its saved copy stays in the ★ list.',true,'read-status');
     return false;
   }
   function bindViewer() {

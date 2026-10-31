@@ -152,7 +152,9 @@
     } catch (e) { showNote('Note not saved: ' + e.message, true); return false; }
   }
   function body(key) { return call(ROUTE + '?' + new URLSearchParams({key})); }
-  function resolve(key) { return call(ROUTE + '/resolve?' + new URLSearchParams({key})); }
+  function resolve(key, reader = null) {
+    return call(ROUTE + '/resolve?' + new URLSearchParams({key, ...(reader ? {reader: JSON.stringify(reader)} : {})}));
+  }
   function entries() { return new Map([...stars].filter(([, entry]) => !entry.pending)); }
   // ---- the ★ Starred list (A's): one renderer for the desktop pop-over and the phone full-screen sheet. The page gives
   // the host element, where its conversation is (here() → {session, program}) and its read-only reveal (show); the list
