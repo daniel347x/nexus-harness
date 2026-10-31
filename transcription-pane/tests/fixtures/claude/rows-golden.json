@@ -32,10 +32,21 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "star": {
+              "key": "item:claude:cc-11111111-1111-4111-8111-111111111111@fixture-last-reply",
+              "ref": [
+                "claude",
+                [
+                  1,
+                  2
+                ],
+                0
+              ]
+            },
             "seq": 0
           },
           {
-            "recordRef": 1,
+            "recordRef": 3,
             "uuid": "fixture-result",
             "kind": "result",
             "scope": "main",
@@ -210,7 +221,18 @@
                 "outputBytes": 14,
                 "status": "stored",
                 "time": 1800000001,
-                "resultTime": 1800000019
+                "resultTime": 1800000019,
+                "star": {
+                  "key": "item:claude:cc-11111111-1111-4111-8111-111111111111@fixture-message/fixture-tool",
+                  "ref": [
+                    "claude",
+                    [
+                      2,
+                      3
+                    ],
+                    0
+                  ]
+                }
               }
             ],
             "orphanResults": [],
@@ -230,10 +252,21 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "star": {
+              "key": "item:claude:cc-11111111-1111-4111-8111-111111111111@fixture-message",
+              "ref": [
+                "claude",
+                [
+                  2,
+                  3
+                ],
+                0
+              ]
+            },
             "seq": 0
           },
           {
-            "recordRef": 2,
+            "recordRef": 4,
             "uuid": "tool-result",
             "kind": "user",
             "scope": "main",
@@ -253,7 +286,7 @@
             "seq": 1
           },
           {
-            "recordRef": 3,
+            "recordRef": 5,
             "uuid": "result",
             "kind": "result",
             "scope": "main",
@@ -495,10 +528,21 @@
             "replayGenerations": [
               2
             ],
+            "star": {
+              "key": "item:claude:cc-11111111-1111-4111-8111-111111111111@proved",
+              "ref": [
+                "claude",
+                [
+                  1,
+                  2
+                ],
+                0
+              ]
+            },
             "seq": 0
           },
           {
-            "recordRef": 1,
+            "recordRef": 3,
             "uuid": "unproved",
             "kind": "user",
             "scope": "main",
@@ -519,7 +563,7 @@
           },
           {
             "model": null,
-            "recordRef": 2,
+            "recordRef": 4,
             "uuid": "tool",
             "kind": "assistant",
             "scope": "main",
@@ -551,7 +595,7 @@
                     ]
                   }
                 },
-                "callRef": 3,
+                "callRef": 5,
                 "outputBytes": null,
                 "status": "ambiguous",
                 "time": 1800000002,
@@ -570,7 +614,7 @@
             "seq": 2
           },
           {
-            "recordRef": 4,
+            "recordRef": 6,
             "uuid": "output-1",
             "kind": "user",
             "scope": "main",
@@ -590,7 +634,7 @@
             "seq": 3
           },
           {
-            "recordRef": 5,
+            "recordRef": 7,
             "uuid": "output-2",
             "kind": "user",
             "scope": "main",
@@ -611,7 +655,7 @@
           },
           {
             "model": null,
-            "recordRef": 6,
+            "recordRef": 8,
             "uuid": "join-cases",
             "kind": "assistant",
             "scope": "main",
@@ -632,7 +676,7 @@
                     "entries": []
                   }
                 },
-                "callRef": 7,
+                "callRef": 9,
                 "outputBytes": 6,
                 "status": "stored",
                 "time": 1800000005,
@@ -651,7 +695,7 @@
                     "entries": []
                   }
                 },
-                "callRef": 8,
+                "callRef": 10,
                 "outputBytes": 5,
                 "status": "error",
                 "time": 1800000005,
@@ -670,7 +714,7 @@
                     "entries": []
                   }
                 },
-                "callRef": 9,
+                "callRef": 11,
                 "outputBytes": null,
                 "status": "pending-or-missing",
                 "time": 1800000005,
@@ -689,7 +733,7 @@
             "seq": 5
           },
           {
-            "recordRef": 10,
+            "recordRef": 12,
             "uuid": "join-results",
             "kind": "user",
             "scope": "main",
@@ -710,7 +754,7 @@
           },
           {
             "model": null,
-            "recordRef": 11,
+            "recordRef": 13,
             "uuid": null,
             "kind": "assistant",
             "scope": "main",
@@ -742,7 +786,7 @@
                     ]
                   }
                 },
-                "callRef": 12,
+                "callRef": 14,
                 "outputBytes": null,
                 "status": "not-final-fragment",
                 "time": 1800000007,
@@ -762,7 +806,7 @@
           },
           {
             "model": null,
-            "recordRef": 13,
+            "recordRef": 15,
             "uuid": null,
             "kind": "assistant",
             "scope": "main",
@@ -783,7 +827,7 @@
           },
           {
             "model": null,
-            "recordRef": 14,
+            "recordRef": 16,
             "uuid": "conflict",
             "kind": "assistant",
             "scope": "main",
@@ -800,11 +844,22 @@
             "generation": 1,
             "provenance": "host-durable-feed",
             "replayGenerations": [],
+            "star": {
+              "key": "item:claude:cc-11111111-1111-4111-8111-111111111111@other",
+              "ref": [
+                "claude",
+                [
+                  1,
+                  2
+                ],
+                9
+              ]
+            },
             "seq": 9
           },
           {
             "model": null,
-            "recordRef": 15,
+            "recordRef": 17,
             "uuid": "anchor",
             "kind": "assistant",
             "scope": "main",
@@ -824,7 +879,7 @@
             "seq": 10
           },
           {
-            "recordRef": 16,
+            "recordRef": 18,
             "uuid": "task:foreground-tool",
             "kind": "task",
             "scope": "main",
@@ -845,7 +900,7 @@
           },
           {
             "model": null,
-            "recordRef": 17,
+            "recordRef": 19,
             "uuid": null,
             "kind": "assistant",
             "scope": "main",
@@ -865,7 +920,7 @@
             "seq": 12
           },
           {
-            "recordRef": 18,
+            "recordRef": 20,
             "uuid": "result",
             "kind": "result",
             "scope": "main",
@@ -896,7 +951,7 @@
           },
           {
             "model": null,
-            "recordRef": 19,
+            "recordRef": 21,
             "uuid": "page-0",
             "kind": "assistant",
             "scope": "main",
@@ -917,7 +972,7 @@
           },
           {
             "model": null,
-            "recordRef": 20,
+            "recordRef": 22,
             "uuid": "page-1",
             "kind": "assistant",
             "scope": "main",
@@ -938,7 +993,7 @@
           },
           {
             "model": null,
-            "recordRef": 21,
+            "recordRef": 23,
             "uuid": "page-2",
             "kind": "assistant",
             "scope": "main",
@@ -959,7 +1014,7 @@
           },
           {
             "model": null,
-            "recordRef": 22,
+            "recordRef": 24,
             "uuid": "page-3",
             "kind": "assistant",
             "scope": "main",
@@ -980,7 +1035,7 @@
           },
           {
             "model": null,
-            "recordRef": 23,
+            "recordRef": 25,
             "uuid": "page-4",
             "kind": "assistant",
             "scope": "main",
@@ -1001,7 +1056,7 @@
           },
           {
             "model": null,
-            "recordRef": 24,
+            "recordRef": 26,
             "uuid": "page-5",
             "kind": "assistant",
             "scope": "main",
@@ -1022,7 +1077,7 @@
           },
           {
             "model": null,
-            "recordRef": 25,
+            "recordRef": 27,
             "uuid": "page-6",
             "kind": "assistant",
             "scope": "main",
@@ -1043,7 +1098,7 @@
           },
           {
             "model": null,
-            "recordRef": 26,
+            "recordRef": 28,
             "uuid": "page-7",
             "kind": "assistant",
             "scope": "main",
@@ -1064,7 +1119,7 @@
           },
           {
             "model": null,
-            "recordRef": 27,
+            "recordRef": 29,
             "uuid": "page-8",
             "kind": "assistant",
             "scope": "main",
@@ -1085,7 +1140,7 @@
           },
           {
             "model": null,
-            "recordRef": 28,
+            "recordRef": 30,
             "uuid": "page-9",
             "kind": "assistant",
             "scope": "main",
@@ -1106,7 +1161,7 @@
           },
           {
             "model": null,
-            "recordRef": 29,
+            "recordRef": 31,
             "uuid": "page-10",
             "kind": "assistant",
             "scope": "main",
@@ -1127,7 +1182,7 @@
           },
           {
             "model": null,
-            "recordRef": 30,
+            "recordRef": 32,
             "uuid": "page-11",
             "kind": "assistant",
             "scope": "main",
@@ -1148,7 +1203,7 @@
           },
           {
             "model": null,
-            "recordRef": 31,
+            "recordRef": 33,
             "uuid": "page-12",
             "kind": "assistant",
             "scope": "main",
@@ -1169,7 +1224,7 @@
           },
           {
             "model": null,
-            "recordRef": 32,
+            "recordRef": 34,
             "uuid": "page-13",
             "kind": "assistant",
             "scope": "main",
@@ -1190,7 +1245,7 @@
           },
           {
             "model": null,
-            "recordRef": 33,
+            "recordRef": 35,
             "uuid": "page-14",
             "kind": "assistant",
             "scope": "main",
@@ -1211,7 +1266,7 @@
           },
           {
             "model": null,
-            "recordRef": 34,
+            "recordRef": 36,
             "uuid": "page-15",
             "kind": "assistant",
             "scope": "main",
@@ -1232,7 +1287,7 @@
           },
           {
             "model": null,
-            "recordRef": 35,
+            "recordRef": 37,
             "uuid": "page-16",
             "kind": "assistant",
             "scope": "main",
@@ -1253,7 +1308,7 @@
           },
           {
             "model": null,
-            "recordRef": 36,
+            "recordRef": 38,
             "uuid": "page-17",
             "kind": "assistant",
             "scope": "main",
@@ -1274,7 +1329,7 @@
           },
           {
             "model": null,
-            "recordRef": 37,
+            "recordRef": 39,
             "uuid": "page-18",
             "kind": "assistant",
             "scope": "main",
@@ -1295,7 +1350,7 @@
           },
           {
             "model": null,
-            "recordRef": 38,
+            "recordRef": 40,
             "uuid": "page-19",
             "kind": "assistant",
             "scope": "main",
@@ -1316,7 +1371,7 @@
           },
           {
             "model": null,
-            "recordRef": 39,
+            "recordRef": 41,
             "uuid": "page-20",
             "kind": "assistant",
             "scope": "main",
@@ -1337,7 +1392,7 @@
           },
           {
             "model": null,
-            "recordRef": 40,
+            "recordRef": 42,
             "uuid": "page-21",
             "kind": "assistant",
             "scope": "main",
@@ -1358,7 +1413,7 @@
           },
           {
             "model": null,
-            "recordRef": 41,
+            "recordRef": 43,
             "uuid": "page-22",
             "kind": "assistant",
             "scope": "main",
@@ -1379,7 +1434,7 @@
           },
           {
             "model": null,
-            "recordRef": 42,
+            "recordRef": 44,
             "uuid": "page-23",
             "kind": "assistant",
             "scope": "main",
@@ -1400,7 +1455,7 @@
           },
           {
             "model": null,
-            "recordRef": 43,
+            "recordRef": 45,
             "uuid": "page-24",
             "kind": "assistant",
             "scope": "main",
@@ -1421,7 +1476,7 @@
           },
           {
             "model": null,
-            "recordRef": 44,
+            "recordRef": 46,
             "uuid": "page-25",
             "kind": "assistant",
             "scope": "main",
@@ -1442,7 +1497,7 @@
           },
           {
             "model": null,
-            "recordRef": 45,
+            "recordRef": 47,
             "uuid": "page-26",
             "kind": "assistant",
             "scope": "main",
@@ -1463,7 +1518,7 @@
           },
           {
             "model": null,
-            "recordRef": 46,
+            "recordRef": 48,
             "uuid": "page-27",
             "kind": "assistant",
             "scope": "main",
@@ -1484,7 +1539,7 @@
           },
           {
             "model": null,
-            "recordRef": 47,
+            "recordRef": 49,
             "uuid": "page-28",
             "kind": "assistant",
             "scope": "main",
@@ -1505,7 +1560,7 @@
           },
           {
             "model": null,
-            "recordRef": 48,
+            "recordRef": 50,
             "uuid": "page-29",
             "kind": "assistant",
             "scope": "main",
@@ -1526,7 +1581,7 @@
           },
           {
             "model": null,
-            "recordRef": 49,
+            "recordRef": 51,
             "uuid": "page-30",
             "kind": "assistant",
             "scope": "main",
@@ -1547,7 +1602,7 @@
           },
           {
             "model": null,
-            "recordRef": 50,
+            "recordRef": 52,
             "uuid": "page-31",
             "kind": "assistant",
             "scope": "main",
@@ -1568,7 +1623,7 @@
           },
           {
             "model": null,
-            "recordRef": 51,
+            "recordRef": 53,
             "uuid": "page-32",
             "kind": "assistant",
             "scope": "main",
@@ -1589,7 +1644,7 @@
           },
           {
             "model": null,
-            "recordRef": 52,
+            "recordRef": 54,
             "uuid": "page-33",
             "kind": "assistant",
             "scope": "main",
@@ -1610,7 +1665,7 @@
           },
           {
             "model": null,
-            "recordRef": 53,
+            "recordRef": 55,
             "uuid": "page-34",
             "kind": "assistant",
             "scope": "main",
@@ -1631,7 +1686,7 @@
           },
           {
             "model": null,
-            "recordRef": 54,
+            "recordRef": 56,
             "uuid": "page-35",
             "kind": "assistant",
             "scope": "main",
@@ -1652,7 +1707,7 @@
           },
           {
             "model": null,
-            "recordRef": 55,
+            "recordRef": 57,
             "uuid": "page-36",
             "kind": "assistant",
             "scope": "main",
@@ -1673,7 +1728,7 @@
           },
           {
             "model": null,
-            "recordRef": 56,
+            "recordRef": 58,
             "uuid": "page-37",
             "kind": "assistant",
             "scope": "main",
@@ -1694,7 +1749,7 @@
           },
           {
             "model": null,
-            "recordRef": 57,
+            "recordRef": 59,
             "uuid": "page-38",
             "kind": "assistant",
             "scope": "main",
@@ -1715,7 +1770,7 @@
           },
           {
             "model": null,
-            "recordRef": 58,
+            "recordRef": 60,
             "uuid": "page-39",
             "kind": "assistant",
             "scope": "main",
@@ -1736,7 +1791,7 @@
           },
           {
             "model": null,
-            "recordRef": 59,
+            "recordRef": 61,
             "uuid": "page-40",
             "kind": "assistant",
             "scope": "main",
@@ -1757,7 +1812,7 @@
           },
           {
             "model": null,
-            "recordRef": 60,
+            "recordRef": 62,
             "uuid": "page-41",
             "kind": "assistant",
             "scope": "main",
@@ -1778,7 +1833,7 @@
           },
           {
             "model": null,
-            "recordRef": 61,
+            "recordRef": 63,
             "uuid": "page-42",
             "kind": "assistant",
             "scope": "main",
@@ -1799,7 +1854,7 @@
           },
           {
             "model": null,
-            "recordRef": 62,
+            "recordRef": 64,
             "uuid": "page-43",
             "kind": "assistant",
             "scope": "main",
@@ -1820,7 +1875,7 @@
           },
           {
             "model": null,
-            "recordRef": 63,
+            "recordRef": 65,
             "uuid": "page-44",
             "kind": "assistant",
             "scope": "main",
@@ -1841,7 +1896,7 @@
           },
           {
             "model": null,
-            "recordRef": 64,
+            "recordRef": 66,
             "uuid": "page-45",
             "kind": "assistant",
             "scope": "main",
@@ -1862,7 +1917,7 @@
           },
           {
             "model": null,
-            "recordRef": 65,
+            "recordRef": 67,
             "uuid": "page-46",
             "kind": "assistant",
             "scope": "main",
@@ -1883,7 +1938,7 @@
           },
           {
             "model": null,
-            "recordRef": 66,
+            "recordRef": 68,
             "uuid": "page-47",
             "kind": "assistant",
             "scope": "main",
@@ -1904,7 +1959,7 @@
           },
           {
             "model": null,
-            "recordRef": 67,
+            "recordRef": 69,
             "uuid": "page-48",
             "kind": "assistant",
             "scope": "main",
@@ -1925,7 +1980,7 @@
           },
           {
             "model": null,
-            "recordRef": 68,
+            "recordRef": 70,
             "uuid": "page-49",
             "kind": "assistant",
             "scope": "main",
@@ -1946,7 +2001,7 @@
           },
           {
             "model": null,
-            "recordRef": 69,
+            "recordRef": 71,
             "uuid": "page-50",
             "kind": "assistant",
             "scope": "main",
@@ -1967,7 +2022,7 @@
           },
           {
             "model": null,
-            "recordRef": 70,
+            "recordRef": 72,
             "uuid": "page-51",
             "kind": "assistant",
             "scope": "main",
@@ -1988,7 +2043,7 @@
           },
           {
             "model": null,
-            "recordRef": 71,
+            "recordRef": 73,
             "uuid": "page-52",
             "kind": "assistant",
             "scope": "main",
@@ -2009,7 +2064,7 @@
           },
           {
             "model": null,
-            "recordRef": 72,
+            "recordRef": 74,
             "uuid": "page-53",
             "kind": "assistant",
             "scope": "main",
@@ -2030,7 +2085,7 @@
           },
           {
             "model": null,
-            "recordRef": 73,
+            "recordRef": 75,
             "uuid": "page-54",
             "kind": "assistant",
             "scope": "main",
@@ -2051,7 +2106,7 @@
           },
           {
             "model": null,
-            "recordRef": 74,
+            "recordRef": 76,
             "uuid": "page-55",
             "kind": "assistant",
             "scope": "main",
@@ -2072,7 +2127,7 @@
           },
           {
             "model": null,
-            "recordRef": 75,
+            "recordRef": 77,
             "uuid": "page-56",
             "kind": "assistant",
             "scope": "main",
@@ -2093,7 +2148,7 @@
           },
           {
             "model": null,
-            "recordRef": 76,
+            "recordRef": 78,
             "uuid": "page-57",
             "kind": "assistant",
             "scope": "main",
@@ -2114,7 +2169,7 @@
           },
           {
             "model": null,
-            "recordRef": 77,
+            "recordRef": 79,
             "uuid": "page-58",
             "kind": "assistant",
             "scope": "main",
@@ -2135,7 +2190,7 @@
           },
           {
             "model": null,
-            "recordRef": 78,
+            "recordRef": 80,
             "uuid": "page-59",
             "kind": "assistant",
             "scope": "main",
@@ -2156,7 +2211,7 @@
           },
           {
             "model": null,
-            "recordRef": 79,
+            "recordRef": 81,
             "uuid": "page-60",
             "kind": "assistant",
             "scope": "main",
@@ -2177,7 +2232,7 @@
           },
           {
             "model": null,
-            "recordRef": 80,
+            "recordRef": 82,
             "uuid": "page-61",
             "kind": "assistant",
             "scope": "main",
@@ -2198,7 +2253,7 @@
           },
           {
             "model": null,
-            "recordRef": 81,
+            "recordRef": 83,
             "uuid": "page-62",
             "kind": "assistant",
             "scope": "main",
@@ -2219,7 +2274,7 @@
           },
           {
             "model": null,
-            "recordRef": 82,
+            "recordRef": 84,
             "uuid": "page-63",
             "kind": "assistant",
             "scope": "main",
@@ -2240,7 +2295,7 @@
           },
           {
             "model": null,
-            "recordRef": 83,
+            "recordRef": 85,
             "uuid": "page-64",
             "kind": "assistant",
             "scope": "main",
@@ -2261,7 +2316,7 @@
           },
           {
             "model": null,
-            "recordRef": 84,
+            "recordRef": 86,
             "uuid": "page-65",
             "kind": "assistant",
             "scope": "main",
@@ -2282,7 +2337,7 @@
           },
           {
             "model": null,
-            "recordRef": 85,
+            "recordRef": 87,
             "uuid": "page-66",
             "kind": "assistant",
             "scope": "main",
@@ -2303,7 +2358,7 @@
           },
           {
             "model": null,
-            "recordRef": 86,
+            "recordRef": 88,
             "uuid": "page-67",
             "kind": "assistant",
             "scope": "main",
@@ -2324,7 +2379,7 @@
           },
           {
             "model": null,
-            "recordRef": 87,
+            "recordRef": 89,
             "uuid": "page-68",
             "kind": "assistant",
             "scope": "main",
@@ -2345,7 +2400,7 @@
           },
           {
             "model": null,
-            "recordRef": 88,
+            "recordRef": 90,
             "uuid": "page-69",
             "kind": "assistant",
             "scope": "main",
@@ -2366,7 +2421,7 @@
           },
           {
             "model": null,
-            "recordRef": 89,
+            "recordRef": 91,
             "uuid": "page-70",
             "kind": "assistant",
             "scope": "main",
@@ -2387,7 +2442,7 @@
           },
           {
             "model": null,
-            "recordRef": 90,
+            "recordRef": 92,
             "uuid": "page-71",
             "kind": "assistant",
             "scope": "main",
@@ -2408,7 +2463,7 @@
           },
           {
             "model": null,
-            "recordRef": 91,
+            "recordRef": 93,
             "uuid": "page-72",
             "kind": "assistant",
             "scope": "main",
@@ -2429,7 +2484,7 @@
           },
           {
             "model": null,
-            "recordRef": 92,
+            "recordRef": 94,
             "uuid": "page-73",
             "kind": "assistant",
             "scope": "main",
@@ -2450,7 +2505,7 @@
           },
           {
             "model": null,
-            "recordRef": 93,
+            "recordRef": 95,
             "uuid": "page-74",
             "kind": "assistant",
             "scope": "main",
@@ -2471,7 +2526,7 @@
           },
           {
             "model": null,
-            "recordRef": 94,
+            "recordRef": 96,
             "uuid": "page-75",
             "kind": "assistant",
             "scope": "main",
@@ -2492,7 +2547,7 @@
           },
           {
             "model": null,
-            "recordRef": 95,
+            "recordRef": 97,
             "uuid": "page-76",
             "kind": "assistant",
             "scope": "main",
@@ -2513,7 +2568,7 @@
           },
           {
             "model": null,
-            "recordRef": 96,
+            "recordRef": 98,
             "uuid": "page-77",
             "kind": "assistant",
             "scope": "main",
@@ -2534,7 +2589,7 @@
           },
           {
             "model": null,
-            "recordRef": 97,
+            "recordRef": 99,
             "uuid": "page-78",
             "kind": "assistant",
             "scope": "main",
@@ -2555,7 +2610,7 @@
           },
           {
             "model": null,
-            "recordRef": 98,
+            "recordRef": 100,
             "uuid": "page-79",
             "kind": "assistant",
             "scope": "main",
@@ -2576,7 +2631,7 @@
           },
           {
             "model": null,
-            "recordRef": 99,
+            "recordRef": 101,
             "uuid": "page-80",
             "kind": "assistant",
             "scope": "main",
@@ -2597,7 +2652,7 @@
           },
           {
             "model": null,
-            "recordRef": 100,
+            "recordRef": 102,
             "uuid": "page-81",
             "kind": "assistant",
             "scope": "main",
@@ -2618,7 +2673,7 @@
           },
           {
             "model": null,
-            "recordRef": 101,
+            "recordRef": 103,
             "uuid": "page-82",
             "kind": "assistant",
             "scope": "main",
@@ -2639,7 +2694,7 @@
           },
           {
             "model": null,
-            "recordRef": 102,
+            "recordRef": 104,
             "uuid": "page-83",
             "kind": "assistant",
             "scope": "main",
@@ -2660,7 +2715,7 @@
           },
           {
             "model": null,
-            "recordRef": 103,
+            "recordRef": 105,
             "uuid": "page-84",
             "kind": "assistant",
             "scope": "main",
@@ -2681,7 +2736,7 @@
           },
           {
             "model": null,
-            "recordRef": 104,
+            "recordRef": 106,
             "uuid": "page-85",
             "kind": "assistant",
             "scope": "main",
@@ -2702,7 +2757,7 @@
           },
           {
             "model": null,
-            "recordRef": 105,
+            "recordRef": 107,
             "uuid": "page-86",
             "kind": "assistant",
             "scope": "main",
@@ -2723,7 +2778,7 @@
           },
           {
             "model": null,
-            "recordRef": 106,
+            "recordRef": 108,
             "uuid": "page-87",
             "kind": "assistant",
             "scope": "main",
@@ -2744,7 +2799,7 @@
           },
           {
             "model": null,
-            "recordRef": 107,
+            "recordRef": 109,
             "uuid": "page-88",
             "kind": "assistant",
             "scope": "main",
@@ -2765,7 +2820,7 @@
           },
           {
             "model": null,
-            "recordRef": 108,
+            "recordRef": 110,
             "uuid": "page-89",
             "kind": "assistant",
             "scope": "main",
@@ -2786,7 +2841,7 @@
           },
           {
             "model": null,
-            "recordRef": 109,
+            "recordRef": 111,
             "uuid": "page-90",
             "kind": "assistant",
             "scope": "main",
@@ -2807,7 +2862,7 @@
           },
           {
             "model": null,
-            "recordRef": 110,
+            "recordRef": 112,
             "uuid": "page-91",
             "kind": "assistant",
             "scope": "main",
@@ -2828,7 +2883,7 @@
           },
           {
             "model": null,
-            "recordRef": 111,
+            "recordRef": 113,
             "uuid": "page-92",
             "kind": "assistant",
             "scope": "main",
@@ -2849,7 +2904,7 @@
           },
           {
             "model": null,
-            "recordRef": 112,
+            "recordRef": 114,
             "uuid": "page-93",
             "kind": "assistant",
             "scope": "main",
@@ -2870,7 +2925,7 @@
           },
           {
             "model": null,
-            "recordRef": 113,
+            "recordRef": 115,
             "uuid": "page-94",
             "kind": "assistant",
             "scope": "main",
@@ -2891,7 +2946,7 @@
           },
           {
             "model": null,
-            "recordRef": 114,
+            "recordRef": 116,
             "uuid": "page-95",
             "kind": "assistant",
             "scope": "main",
@@ -2912,7 +2967,7 @@
           },
           {
             "model": null,
-            "recordRef": 115,
+            "recordRef": 117,
             "uuid": "page-96",
             "kind": "assistant",
             "scope": "main",
@@ -2933,7 +2988,7 @@
           },
           {
             "model": null,
-            "recordRef": 116,
+            "recordRef": 118,
             "uuid": "page-97",
             "kind": "assistant",
             "scope": "main",
@@ -2954,7 +3009,7 @@
           },
           {
             "model": null,
-            "recordRef": 117,
+            "recordRef": 119,
             "uuid": "page-98",
             "kind": "assistant",
             "scope": "main",
@@ -2975,7 +3030,7 @@
           },
           {
             "model": null,
-            "recordRef": 118,
+            "recordRef": 120,
             "uuid": "page-99",
             "kind": "assistant",
             "scope": "main",
@@ -2996,7 +3051,7 @@
           },
           {
             "model": null,
-            "recordRef": 119,
+            "recordRef": 121,
             "uuid": "page-100",
             "kind": "assistant",
             "scope": "main",
@@ -3017,7 +3072,7 @@
           },
           {
             "model": null,
-            "recordRef": 120,
+            "recordRef": 122,
             "uuid": "page-101",
             "kind": "assistant",
             "scope": "main",
@@ -3038,7 +3093,7 @@
           },
           {
             "model": null,
-            "recordRef": 121,
+            "recordRef": 123,
             "uuid": "page-102",
             "kind": "assistant",
             "scope": "main",
@@ -3059,7 +3114,7 @@
           },
           {
             "model": null,
-            "recordRef": 122,
+            "recordRef": 124,
             "uuid": "page-103",
             "kind": "assistant",
             "scope": "main",
@@ -3800,7 +3855,7 @@
                 "time": 1800000013,
                 "ordinal": 10,
                 "generation": 1,
-                "key": "123",
+                "key": "125",
                 "type": "task",
                 "status": "task_started",
                 "taskType": "local_agent",
@@ -3814,7 +3869,7 @@
                 "time": 1800000014,
                 "ordinal": 11,
                 "generation": 1,
-                "key": "124:text",
+                "key": "126:text",
                 "type": "text",
                 "text": "child prose",
                 "textBytes": 11,
@@ -3825,12 +3880,12 @@
                 "time": 1800000014,
                 "ordinal": 11,
                 "generation": 1,
-                "key": "124:1:child-call",
+                "key": "126:1:child-call",
                 "type": "call",
                 "name": "Bash",
                 "id": "child-call",
                 "block": 1,
-                "callRef": 125,
+                "callRef": 127,
                 "status": "pending-or-missing",
                 "previewData": {
                   "schemaVersion": 1,
@@ -3860,7 +3915,7 @@
                 "time": 1800000015,
                 "ordinal": 12,
                 "generation": 1,
-                "key": "126",
+                "key": "128",
                 "type": "task",
                 "status": "task_notification",
                 "taskType": null,
@@ -3874,7 +3929,7 @@
                 "time": 1800000018,
                 "ordinal": 14,
                 "generation": 1,
-                "key": "127",
+                "key": "129",
                 "type": "task",
                 "status": "task_notification",
                 "taskType": null,
@@ -3921,7 +3976,7 @@
         "scope": "agent:agent-call",
         "rows": [
           {
-            "recordRef": 123,
+            "recordRef": 125,
             "uuid": "task:agent-task:task_started",
             "kind": "task",
             "scope": "agent:agent-call",
@@ -3942,7 +3997,7 @@
           },
           {
             "model": null,
-            "recordRef": 124,
+            "recordRef": 126,
             "uuid": "child",
             "kind": "assistant",
             "scope": "agent:agent-call",
@@ -3974,7 +4029,7 @@
                     ]
                   }
                 },
-                "callRef": 125,
+                "callRef": 127,
                 "outputBytes": null,
                 "status": "pending-or-missing",
                 "time": 1800000014,
@@ -3993,7 +4048,7 @@
             "seq": 1
           },
           {
-            "recordRef": 126,
+            "recordRef": 128,
             "uuid": "task:child-task",
             "kind": "task",
             "scope": "agent:agent-call",
@@ -4013,7 +4068,7 @@
             "seq": 2
           },
           {
-            "recordRef": 127,
+            "recordRef": 129,
             "uuid": "task:agent-task:task_notification",
             "kind": "task",
             "scope": "agent:agent-call",

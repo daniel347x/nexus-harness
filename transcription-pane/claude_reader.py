@@ -20,6 +20,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
+import item_keys
 from tool_diff import claude_diff, recorded_value
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / "scripts")
@@ -1792,7 +1793,7 @@ class ClaudeReader:
             source_progress = {"indexedBytes": index.offset, "indexedRecords": len(index.records),
                                "sourceBytes": index.signature[2] if index.signature else None,
                                "status": index.status, "kind": "native-transcript"}
-            return envelope(sessionRef=self._ref("session", (index.store, index.path)),
+            page = envelope(sessionRef=self._ref("session", (index.store, index.path)),
                             scopeRef=self._scope_ref(index, scope), leafRef=self._ref("leaf", identity),
                             fileEpoch=index.epoch, targetRef=target, events=rows, branches=choices,
                             traces=sorted({r.scope for r in index.records if r.scope != "main"}),
@@ -1807,6 +1808,8 @@ class ClaudeReader:
                             change="append" if cursor and direction == "delta" else "snapshot",
                             nextCursor=self._ref("event-cursor", (identity, end, "forward", snapshot_revision, diagnostic_end)) if more else None,
                             deltaCursor=self._ref("event-cursor", (identity, len(selected), "delta", snapshot_revision, len(boundaries))) if selected else None)
+            # Every ☆ star on the page gets its ref: this session/scope and the row's position on the path.
+            return item_keys.stamp_refs(page, "claude", [page["sessionRef"], page["scopeRef"]])
 
     def _join(self, index, call_record, call, selected):
         candidates = [(r, c) for r in selected for c in r.calls if c["id"] == call["id"]]
@@ -1849,25 +1852,37 @@ class ClaudeReader:
                           "time": record.time, "resultTime": getattr(result[0], "time", None) if result else None})
         orphans = [b["id"] for b in record.results if not any(c["id"] == b["id"] for r in selected for c in r.calls)]
         facts = {}
+        message = fields["message"].members()
         if record.kind == "assistant":
             # The block's model and thinking level exactly as this record states them (display only).
-            message = fields["message"].members()
             api_error = "isApiErrorMessage" in fields and fields["isApiErrorMessage"].kind == "true"
             _, model, level = call_facts(_span_fact(message, "model"), _span_fact(fields, "effort"),
                                          _span_fact(fields, "perTurnEffort"), api_error)
             facts = {"model": model, "effort": level}
-        return {**facts, "recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
-                "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
-                "status": "body-limit" if size > BODY_LIMIT else record.reason or "stored",
-                "text": prose if size <= BODY_LIMIT else None, "textBytes": size,
-                "calls": calls, "thinking": thinking, "partial": False,
-                "orphanResults": orphans, "replays": record.replay, "time": record.time,
-                # Display-only record facts: a user record that only carries tool
-                # results (already shown under their calls) can be folded away.
-                "toolResults": len(record.results),
-                "isMeta": scalar(fields, "isMeta", default=False) is True,
-                "originKind": (scalar(fields["origin"].members(), "kind", "string") if "origin" in fields
-                               and fields["origin"].kind == "object" else None)}
+        event = {**facts, "recordRef": self._ref("record", (index.store, index.path, record.scope, index.epoch, record.uuid, record.offset)),
+                 "uuid": record.uuid, "kind": record.kind, "scope": record.scope,
+                 "status": "body-limit" if size > BODY_LIMIT else record.reason or "stored",
+                 "text": prose if size <= BODY_LIMIT else None, "textBytes": size,
+                 "calls": calls, "thinking": thinking, "partial": False,
+                 "orphanResults": orphans, "replays": record.replay, "time": record.time,
+                 # Display-only record facts: a user record that only carries tool
+                 # results (already shown under their calls) can be folded away.
+                 "toolResults": len(record.results),
+                 "isMeta": scalar(fields, "isMeta", default=False) is True,
+                 "originKind": (scalar(fields["origin"].members(), "kind", "string") if "origin" in fields
+                                and fields["origin"].kind == "object" else None)}
+        # ☆ keys: one API message's records share its provider message id; a user message is its record uuid.
+        message_id = scalar(message, "id", "string") if record.kind == "assistant" else record.uuid
+        return item_keys.stamp_row(event, self._item_session(index, record), message_id)
+
+    def _item_session(self, index, record):
+        """This record's canonical session key (item_keys): a subagent's is its parent's uuid plus its agent id."""
+        agent = self._agent(index.store, index.path)
+        if agent:
+            return item_keys.claude_session(agent[0], agent[1]) if record.scope == "agent:" + agent[1] else None
+        if record.scope == "main":
+            return item_keys.claude_session(index.session)
+        return item_keys.claude_session(index.session, record.scope[6:]) if record.scope.startswith("agent:") else None
 
     def validate_target(self, targetRef):
         with self.lock:

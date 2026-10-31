@@ -19,13 +19,23 @@ into a request thread.
 | File | Purpose |
 |---|---|
 | `~/.local/state/opencode-companion/history/archive.sqlite3` | Working SQLite archive on WSL ext4; directory 0700, file 0600; WAL, FULL synchronous commits, 10-second SQLite busy timeout |
-| `E:\__daniel347x\__Files\SessionHistoryArchives\session-history-YYYY-MM.jsonl.gz` | Complete monthly backups in the Windows folder Dan backs up (`/mnt/e/__daniel347x/__Files/SessionHistoryArchives` in WSL) |
-| `…\SessionHistoryArchives\full-originals\YYYY-MM\<backend>-<id>.tar.gz` | One trimmed conversation's full original each, written by the trim before it deletes anything (`originals_dir`) |
+| `E:\__daniel347x\__Files\ManagerLibrary\history\session-history-YYYY-MM.jsonl.gz` | Complete monthly backups in the Manager Library, the one Windows folder Dan backs up (`/mnt/e/__daniel347x/__Files/ManagerLibrary/history` in WSL) |
+| `…\ManagerLibrary\history\full-originals\YYYY-MM\<backend>-<id>.tar.gz` | One trimmed conversation's full original each, written by the trim before it deletes anything (`originals_dir`) |
+| `…\ManagerLibrary\marks\` | The daily sweep's copy of the small mark files (below) |
 | `~/.local/state/opencode-companion/program-seals.jsonl` | Append-only local seal index, owned by `oc_seal_ledger.py`; a missing line means unsealed |
 | `dirname(archive_path)/history.log` | The detached seal child's and daily sweep's output, plus seal-backfill diagnostics |
 
-Missing archive, export and ledger paths are created by their writers; readers
-treat an absent archive or ledger as empty. Two archive runs may overlap: SQLite
+The Manager Library (`library_dir`) holds exactly `history/`, `item-favorites/`
+(☆ single messages and tool calls, written by the pane), `workflowy/` (Workflowy
+exports, the GLIMPSE extension's Archive folder) and `marks/`. The working SQLite
+stores stay in WSL. Missing archive, export and ledger paths are created by their
+writers; readers treat an absent archive or ledger as empty. A **missing archive
+is never started empty over its backups**: every writing verb (`sweep`, `seals`,
+`export`, `archive`, `prune`, and so the seal's detached child and the pane's
+sweep child) first rebuilds it from the images in `export_dir` (`seed_missing`,
+the same path as `rebuild`); a bad image stops the writer instead. Republishing a
+month never drops a conversation that is in the old image but has no archive row
+at all: it is carried over verbatim (the header's `carried` count). Two archive runs may overlap: SQLite
 serializes their transactions. There is no lock file, source cache, retry loop,
 retention cap or TTL. Telemetry uses `oc_telemetry`'s own existing read-only
 sources and incremental cache.
@@ -171,8 +181,12 @@ Only the sweep thread waits for it. Child failures wait for the next scheduled
 check, not an immediate retry.
 
 A sweep archives changed sessions idle at least `sweep_idle_hours`, refreshes
-unit seal metadata, publishes every missing/stale export, and records its
-counts and completion time. Only when `trim_enabled` is true does it then call
+unit seal metadata, publishes every missing/stale export, copies the small mark
+files into the Library's `marks/` (an explicit allowlist: the ★ store at
+`pins_path`, `sidebar-showcase.json`, `program-cards/*.json`, HOME's
+`session-names.json` and `view-roots.json`, and the seal ledger; never
+credentials, logs or databases; a failed copy is listed in the sweep result and
+never fails the archive work), and records its counts and completion time. Only when `trim_enabled` is true does it then call
 the same trim executor; when false it adds no trim plan or host/Workflowy call.
 The first sweep (or full `archive --all`) also runs
 the pre-ledger seal backfill once. It reads each known program root and uses
@@ -208,6 +222,7 @@ types use their defaults and are listed once by `history status`.
 | `archive_path` / `export_dir` / `seal_ledger_path` | The paths above |
 | `originals_dir` | `"full-originals"`: relative = a folder under `export_dir` (so it follows the backup folder); an absolute path stands alone |
 | `pins_path` | `~/.local/state/opencode-companion/transcription-pane/session-pins.json` |
+| `library_dir` | `/mnt/e/__daniel347x/__Files/ManagerLibrary`: its `item-favorites/` and `marks/` are derived; `export_dir` defaults to its `history/` |
 | `trim_sealed_days` / `trim_enabled` | 7 / `false` (Dan's automatic-trim switch) |
 
 **For tests or measurements, override all four output paths** (`archive_path`,
@@ -242,7 +257,23 @@ summary shape (which excludes a native fork's copied base from its own facts).
 If neither records nor host supply a clock, `created_at` and `last_at` use the source file's `st_mtime_ns // 1_000_000` at archive time, not a zero sentinel; a subagent never borrows its parent's host clock. A changed witness republishes both old and new periods, including an old period now empty.
 
 Bodies are dense source-order turns (`seq`, `role`, `ts`, `text`, then optional
-assistant `tools`, `model`, `effort`, or user `origin`). The SHA-256 is of the
+`id`, then assistant `tools`, `model`, `effort`, or user `origin`); each tool stub
+is `name`, `status`, `preview` (≤120 characters), `child`, then optional `id`.
+Archive version 2 adds the two `id`s, the native identities the ☆ item keys are
+built from (`transcription-pane/item_keys.py`): a Claude assistant turn's provider
+message id (the one its split records are coalesced by), a Claude user turn's
+record uuid, an OpenCode turn's `msg_…` id; a stub's `toolu_…` or `prt_…` (an
+OpenCode part id only when unique in its message). An id is written only when the
+source has one, so History offers a ☆ only on turns and calls archived with ids.
+Version-1 bodies (no ids) stay valid: `valid_turns`, and so `verified` and
+`rebuild`, accept both shapes; the bump only makes the next archive run copy every
+still-readable conversation again, once, with ids (its cheap stat/clock pre-test
+matches the current version only), through the writer's usual protections. A
+conversation whose source is gone keeps its version-1 body, with no ☆ in History.
+Run that first copy deliberately, at a quiet time and before trimming is ever
+switched on (a trimmed conversation cannot be copied again): `oc.sh history
+archive --all` reads every Claude transcript and every OpenCode message list once,
+then publishes every month's backup again. The SHA-256 is of the
 **uncompressed** compact UTF-8 JSON, not the compressed bytes. Unparsable lines
 and unknown record types are counted in `notes_json`; readable content is still
 archived. An incomplete last JSONL record waits until a later run.
@@ -299,7 +330,7 @@ To rebuild from the Windows backups alone, into a new working archive:
 
 ```sh
 bash scripts/oc.sh history rebuild \
-  --from-exports /mnt/e/__daniel347x/__Files/SessionHistoryArchives \
+  --from-exports /mnt/e/__daniel347x/__Files/ManagerLibrary/history \
   --to /path/to/restored/archive.sqlite3
 ```
 
