@@ -2291,17 +2291,17 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. mode 'send' is R&S's Refine (phoneRefineAndSend): After ---'s passage, Cancel on the R&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so R&S sends only an applied result.,
+  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result.,
   // ]
-  async function phoneRefine(mode) {
+  async function phoneRefine(mode, chained=false) {
     if (state.viewing) return 'refused'; // Refine reads a Manager's context; a viewed session has no composer
     $('draft').classList.remove('m-refined');
     if (state.refineAbort) { state.refineAbort.abort(); return 'cancelled'; }
-    const sinceBreak=mode === 'break', chained=mode === 'send', button=$(chained ? 'refine-send' : sinceBreak ? 'refine-break' : 'refine'), label=button.textContent;
-    // R&S marks its notes as its own; a stop adds that nothing was sent and stays on screen (an error) until Dan is back.
+    const sinceBreak=mode === 'break', button=$(chained ? 'refine-send' : sinceBreak ? 'refine-break' : 'refine'), label=button.textContent;
+    // RA&S marks its notes as its own; a stop adds that nothing was sent and stays on screen (an error) until Dan is back.
     const say=(text,error=false)=>notice(chained ? 'Refine & Send · '+text : text,error);
     const stop=(text,error=false)=>notice(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text,error || chained);
-    const box=$('draft'), passage=sinceBreak || chained ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
+    const box=$('draft'), passage=sinceBreak ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
       draftRevision=state.draftRevision, omit=noContext();
     if (!original.trim()) { stop('Nothing to Refine.'); return 'refused'; }
     if (!transcription.trim()) { stop(passage.sinceBreak ? 'Nothing after the last ---; text kept.' : 'The selection is empty; text kept.'); return 'refused'; }
@@ -2365,12 +2365,12 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=R&S, so Dan can tap and walk away: phoneRefine('send') refines After ---'s passage (the selection, else the text after the last --- line, else the whole box) and, only when it applied its result, the ordinary phoneSend sends the whole box once to the same Manager (Claude or OpenCode, journalled, reconnecting or steering as ever). Refine's own checks are the only stops, each saying nothing was sent; no confirmation. Its button shares Send's hold (renderJournals) and is Cancel while its Refine runs. Holds the screen awake for the chain (holdScreenAwake); its wiring holds one pane-activity lease across both steps.,
+  //   comment=RA&S, so Dan can choose and walk away: its menu's two choices (setRasMenu) run this at once with the passage, mode 'refine' (Refine's: the selection, else the whole box) or 'break' (After ---'s: the selection, else the text after the last --- line, else the whole box; the default). phoneRefine(mode, chained) refines it and, only when it applied its result, the ordinary phoneSend sends the whole box once to the same Manager (Claude or OpenCode, journalled, reconnecting or steering as ever). Refine's own checks are the only stops, each saying nothing was sent; no confirmation. Its button shares Send's hold (renderJournals) and is Cancel while its Refine runs (a tap then cancels, no menu). Holds the screen awake for the chain (holdScreenAwake); its wiring holds one pane-activity lease across both steps.,
   // ]
-  async function phoneRefineAndSend() {
+  async function phoneRefineAndSend(mode='break') {
     const release=holdScreenAwake();
     try {
-      if (await phoneRefine('send') !== 'applied') return;
+      if (await phoneRefine(mode,true) !== 'applied') return;
       await phoneSend(true);
       remindThinking(setting('refine_think_level','medium'));  // the costly-level reminder, under the Send's line now
     } finally { release(); }
@@ -2969,10 +2969,22 @@ const phoneManager = (() => {
       if (state.tune === tune) { renderTune(); void readTune(); }
     }
   }
-  // ⋯ More: the rarely used actions in a small menu above the button row.
+  // ⋯ More: the rarely used actions in a small menu above the button row. One composer menu at a time: every caller
+  // that closes this one (a view change, a sheet opening, a tap elsewhere) closes RA&S's too.
   function setMoreMenu(open) {
     if (open) renderInterrupt();
     $('more-menu').hidden=!open; $('more').setAttribute('aria-expanded',String(open));
+    $('ras-menu').hidden=true; $('refine-send').setAttribute('aria-expanded','false');
+  }
+  // @beacon[
+  //   id=opc-pane@setRasMenu,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=RA&S's pop-up, the ⋯ menu's kind and place (over the text box, moving nothing): a tap on RA&S opens it, unless a Refine is running (that tap cancels it, as before); Refine, then Send or After ---, then Send runs phoneRefineAndSend at once with that passage. A tap outside, Escape, the button again or ⋯ closes it. Its items take the ⋯ items' ordinary click, the press hold and the live-keyboard range guard (wirePasteSelection); RA&S itself acts on its lift (wireTapOnLift).,
+  // ]
+  function setRasMenu(open) {
+    setMoreMenu(false);
+    $('ras-menu').hidden=!open; $('refine-send').setAttribute('aria-expanded',String(open));
   }
   // ＋ New Manager: the desktop's New Manager (app.js openNewManager / launchNewManager /
   // adoptLaunchedManager), phone-sized: the same defaults route, the same one launch request and
@@ -4072,7 +4084,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneTapOnLift,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The text box's action row (Refine, After ---, ⋯, R&S, Send; any #m-actions > button) acts when a touch lifts on a button, not on the click iOS sends after it: between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A lift within 12 px of its touch and inside the button as it was then clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). wirePasteSelection separately preserves the live-keyboard range and leaves full-height controls' focus native; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a swallowed late click even when its capture listener was enabled after this handler.,
+  //   comment=The text box's action row (Refine, After ---, ⋯, RA&S, Send; any #m-actions > button) acts when a touch lifts on a button, not on the click iOS sends after it (⋯ and RA&S then open their menus, whose items keep the ordinary click): between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A lift within 12 px of its touch and inside the button as it was then clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). wirePasteSelection separately preserves the live-keyboard range and leaves full-height controls' focus native; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a swallowed late click even when its capture listener was enabled after this handler.,
   // ]
   function wireTapOnLift() {
     let tap=null, swallowUntil=0;
@@ -4281,8 +4293,8 @@ const phoneManager = (() => {
     // At measured full height leave the control's native focus default alone; preventing it can revive that old draft
     // focus on iOS. This owner never calls draft.focus(), and wireTapOnLift still owns action-row lift activation.
     // The maximized text box's rounds pill and the rounds sheet too: opened mid-dictation, any tap in it (a round, Close,
-    // the backdrop) keeps the text box as it was.
-    for (const action of ['paste','refine','refine-break','refine-send','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds']) $(action).addEventListener('pointerdown',event=>{
+    // the backdrop) keeps the text box as it was. RA&S's two choices as well: the range they refine is the box's.
+    for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds']) $(action).addEventListener('pointerdown',event=>{
       const viewport=window.visualViewport;
       if (document.activeElement === box && (!viewport || viewport.height < window.innerHeight)) event.preventDefault();
     });
@@ -4295,7 +4307,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/R&S/Send (R&S holding one send lease across both steps), the ⋯ menu, First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus, First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4325,14 +4337,19 @@ const phoneManager = (() => {
     // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.
     $('draft-margin').addEventListener('click',()=>$('draft').blur());
     thumbStrip=wireThumbStrip();  // the combined view's equivalent: the keyboard shell and its strip while the text box has focus
-    wireTapOnLift();  // Refine, After ---, ⋯, R&S and Send act on a touch's lift, before the shell can come or go under the finger
+    wireTapOnLift();  // Refine, After ---, ⋯, RA&S and Send act on a touch's lift, before the shell can come or go under the finger
     // ⋯ → Strip diagnostics, or /m?thumbdebug=1 recording from the start.
     $('strip-log').addEventListener('click',()=>void phoneStripDiagnostics());
     window.visualViewport?.addEventListener('resize',updatePhoneViewport); window.visualViewport?.addEventListener('scroll',updatePhoneViewport);
     window.addEventListener('resize',updatePhoneViewport); updatePhoneViewport();
     $('refine').addEventListener('click',paneActivity('refine',()=>phoneRefine()));
     $('refine-break').addEventListener('click',paneActivity('refine',()=>phoneRefine('break'))); $('send').addEventListener('click',paneActivity('send',()=>phoneSend()));
-    $('refine-send').addEventListener('click',paneActivity('send',phoneRefineAndSend));  // one lease across R&S's Refine and its Send
+    // RA&S opens its two choices; while a Refine runs (RA&S reads Cancel during its own) the tap cancels it, as before. A
+    // choice runs at once, held as the button is (Send's hold), with one lease across its Refine and its Send.
+    const rasChain=paneActivity('send',phoneRefineAndSend);
+    $('refine-send').addEventListener('click',()=>state.refineAbort ? rasChain() : setRasMenu($('ras-menu').hidden));
+    for (const [id,mode] of [['ras-refine','refine'],['ras-break','break']])
+      $(id).addEventListener('click',()=>{ setRasMenu(false); if (!$('refine-send').disabled) return rasChain(mode); });
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
     $('interrupt').addEventListener('click',paneActivity('control',phoneInterrupt));
     $('status-history').addEventListener('click',()=>setMoreMenu(false)); // status-toast.js opens the log without changing the draft
@@ -4364,9 +4381,10 @@ const phoneManager = (() => {
       $(id).addEventListener(kind,()=>{$(id).dataset.chosen='1'; newChoice();});
     // The menu closes on any tap outside it; Escape closes the menu, then the View, then New Manager.
     document.addEventListener('pointerdown',event=>{if (!$('more-menu').hidden && !event.target.closest?.('#m-more-menu, #m-more')) setMoreMenu(false);},true);
+    document.addEventListener('pointerdown',event=>{if (!$('ras-menu').hidden && !event.target.closest?.('#m-ras-menu, #m-refine-send')) setRasMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
-      if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
       else if (!$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});

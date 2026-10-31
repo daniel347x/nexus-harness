@@ -112,7 +112,7 @@
                   <button id="m-refine" type="button">Refine</button>
                   <button id="m-refine-break" type="button" aria-disabled="false" title="Refine only the text after the last --- line">After ---</button>
                   <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
-                  <button id="m-refine-send" type="button" aria-label="Refine and Send" title="Refine and Send: refines what After --- would (the selection, else the text after the last --- line, else the whole box), then sends the whole box">R&amp;S</button>
+                  <button id="m-refine-send" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send">RA&amp;S</button>
                   <button id="m-send" type="button">Send</button>
                 </div>
                 <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
@@ -124,6 +124,11 @@
                   <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
                   <button id="m-strip-log" type="button" role="menuitem" title="Strip diagnostics: record what the thumb strip and the screen do, then copy it for the Manager">Strip diagnostics<small>Record the thumb strip for the Manager</small></button>
                   <button id="m-status-history" type="button" role="menuitem">Status messages<small>Full Send, Refine and other notes from this page</small></button>
+                </div>
+                <!-- RA&S's two choices, each refining and then sending the whole box (m.js setRasMenu, phoneRefineAndSend). -->
+                <div id="m-ras-menu" role="menu" aria-label="Refine or After ---, then Send" hidden>
+                  <button id="m-ras-refine" type="button" role="menuitem">Refine, then Send<small>The selection, else the whole box</small></button>
+                  <button id="m-ras-break" type="button" role="menuitem">After ---, then Send<small>The text after the last ---, else the whole box</small></button>
                 </div>
               </div>
               <div id="m-status" role="status" aria-live="polite"></div>

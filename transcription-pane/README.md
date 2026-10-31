@@ -1503,13 +1503,16 @@ view → open `http://127.0.0.1:9911` on the other side). He works only in this 
 3. **📤 Send** (Ctrl+Enter · Ctrl+Alt+Shift+Enter · Shift+F11 · F4) posts it to the OpenCode session, and
    CodeNomad shows it. Nothing is typed into CodeNomad.
 
-**✨📤 Refine & Send**, beside Send, does both for when you will send as soon as Refine returns: Refine runs exactly
-as ✨ Refine does (the selection, or everything; ⏹ Cancel and +30s in Refine's place), and only once it has applied its
-result does the ordinary Send send the whole box, to whatever Send would send it to. A failed or canceled Refine, a
-changed target, or text edited meanwhile sends nothing and keeps the text; the status line then ends *Refine & Send:
-nothing sent*. It adds no question of its own (the legacy CodeNomad target keeps Send's own existing prompts), is
-available whenever Send is, and holds one pane-activity lease across both steps. The phone's R&S is the same idea
-(see *Phone Manager page*).
+**✨📤 RA&S** (Refine or After ---, then Send), beside Send, does both for when you will send as soon as Refine
+returns. A click opens a small menu above it with two choices; a click outside, Escape or RA&S again closes it.
+**Refine, then Send** refines exactly as ✨ Refine does (the selection, or everything); **After ---, then Send**
+refines the selection, else only the text after the last line that is just `---` (outside code fences; everything
+above goes as draft-before context), else everything. Either runs at once (⏹ Cancel and +30s in Refine's place),
+and only once Refine has applied its result does the ordinary Send send the whole box, to whatever Send would send it
+to. A failed or canceled Refine, a changed target, or text edited meanwhile sends nothing and keeps the text; the
+status line then ends *Refine & Send: nothing sent*. It adds no question of its own (the legacy CodeNomad target keeps
+Send's own existing prompts), is available whenever Send is (a click on it while a Refine runs cancels that Refine),
+and holds one pane-activity lease across both steps. The phone's RA&S is the same (see *Phone Manager page*).
 
 ### Claude accounts: new-work default and separate full restart
 
@@ -1903,7 +1906,8 @@ instruction fence. The two draft blocks have fixed wrappers (not editable parts)
 older overrides; all of it is background only, never cleaned, echoed, moved or merged into the output. Only the
 selected text is returned and spliced back. With no selection (the whole box) there are no draft blocks and the
 prompt tells the agent the transcription **is** the whole draft; that request layout is otherwise unchanged. Every
-Refine entry point (the button, Alt+R / Alt+Shift+R and ✨📤 Refine & Send) takes this path. Whitespace-only sides are omitted, and
+Refine entry point (the button, Alt+R / Alt+Shift+R and both ✨📤 RA&S choices; After ---, then Send's text above the last
+`---` goes as draft-before, as a selection's would) takes this path. Whitespace-only sides are omitted, and
 **Refine without conversation context** suppresses chat history only, never the draft.
 
 **History choice:** ⚙ → **Refine context** defaults to **Whole conversation**, with no history crop on desktop,
@@ -3214,7 +3218,7 @@ keyboard leaves). It measures the screen as `visualViewport.pageTop` less `windo
 both where positions count from the visible screen (iOS WebKit) and where they count from the
 page's layout (Chrome). Your own touch, press or wheel lets the line go, and a conversation
 following its newest message keeps following. A
-finger on one of the text box's buttons (Refine, After ---, ⋯ and its items, R&S, Send, maximize) or the
+finger on one of the text box's buttons (Refine, After ---, ⋯ and RA&S and their menus' items, Send, maximize) or the
 top view buttons (Chat, Programs, Context, View) or **↓ Latest** holds the
 frame still until that tap's click: the keyboard resizing or the box losing
 focus waits until the click has landed (or the touch was cancelled, or the next touch lands
@@ -3226,7 +3230,7 @@ That captured late focus is replayed in desktop checks, not reproduced by a real
 the original first Programs tap after Wispr still needs its phone recheck/capture below.
 Sliding a thumb on the lower button row still reveals the top row without pressing a button: it scrolls
 the shell with the keyboard up, the ordinary document after dismissal. The action row itself
-(Refine, After ---, ⋯, R&S, Send) acts when the touch **lifts** on a button (within 12 px of where it
+(Refine, After ---, ⋯, RA&S, Send) acts when the touch **lifts** on a button (within 12 px of where it
 went down, inside the button as it was then), not on the click iOS sends afterwards: between the
 two, focus moves (Send leaves the box) and the frame and its strip can come or go, shifting the row
 before iOS hit-tests the click, which then landed elsewhere or nowhere. That later click, wherever it
@@ -3259,8 +3263,8 @@ use Wispr's checkmark, hide the keyboard, tap Programs once without a slide or s
 immediately (return to Chat only if needed). A separate fresh reload and capture immediately after hiding,
 **before** any Programs tap, records the already-visible row without changing that tap's preconditions.
 
-Dictate/type in the box, then use the button row, **Refine · After --- · ⋯ · R&S · Send**, with the text
-box's maximize icon after it. Send is last, R&S (Refine and Send) just before it, and the small ⋯ keeps both away
+Dictate/type in the box, then use the button row, **Refine · After --- · ⋯ · RA&S · Send**, with the text
+box's maximize icon after it. Send is last, RA&S (Refine or After ---, then Send) just before it, and the small ⋯ keeps both away
 from the Refine buttons. Each button is its label's width plus an equal share of the rest, so every label stays whole on
 an iPhone with the keyboard up. ⋯ opens a
 small menu above the row with the rarely used actions, **Paste**, **What Refine sends**, **Re-check
@@ -3315,17 +3319,21 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   This conditional link records your disposition and preserves the original, making no POST; any
   later press of Send is a genuinely new message. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send.
-- **R&S** (Refine and Send) is for when you will send as soon as Refine returns: tap it and walk away.
-  It refines what After --- would (the selection; else the text after the last `---` line; else the
-  whole box) and, only once that Refine has applied its result, sends the whole box exactly as Send
-  does (the same journal, receipts, reconnect and steer, to the same Manager). Nothing asks you
+- **RA&S** (Refine or After ---, then Send) is for when you will send as soon as Refine returns: tap it,
+  pick one of its two choices in the small menu that opens above the row (like ⋯'s; a tap elsewhere
+  or RA&S again closes it), and walk away. **Refine, then Send** refines what Refine would (the
+  selection, else the whole box); **After ---, then Send** refines what After --- would (the
+  selection; else the text after the last `---` line; else the whole box). Either runs at once and,
+  only once that Refine has applied its result, sends the whole box exactly as Send
+  does (the same journal, receipts, reconnect and steer, to the same Manager). Nothing else asks you
   anything. Refine's own checks are the only stops: a failed or cancelled Refine, another chip, or
   the text edited meanwhile (Wispr typing included) sends nothing and keeps the text, and the
   status line says *Refine & Send stopped · … Nothing sent.*, kept on screen as an error until you
   are back (your own cancel is a plain note). Send's own refusals still apply after the Refine (an
   OpenCode Manager's changed creation/directory witness, a Manager not ready). While its Refine runs
-  the button reads **Cancel**, and any Refine button cancels it. It shares Send's hold: dimmed while
-  a Send is unresolved, so it never pays for a Refine whose Send would be refused. A session opened
+  the button reads **Cancel**, and any Refine button cancels it (a tap on RA&S while any Refine runs
+  cancels it and opens no menu). It shares Send's hold: dimmed while a Send is unresolved (a choice
+  in a menu opened earlier then runs nothing), so it never pays for a Refine whose Send would be refused. A session opened
   read-only from Programs meanwhile does not stop it. While it runs the page holds a **Screen Wake
   Lock** where the browser offers one (iOS 18.4 and later in a browser tab, not a Home Screen app),
   so the phone does not auto-lock before the Send; the outcome releases it. Refine's provider call
@@ -3478,7 +3486,7 @@ colours, tool bars (sizes, preview, Copy, live refresh; Readable/Pretty/Raw inpu
 output and a Markdown body with Rendered/Source, sanitizing, a selection deferring a repaint, and Wrap
 scrolling inside the reader, never the page; the recorded Diff first in the opened bar with its line numbers,
 colors, Wrap, layout, shell/pending/none states, Show all and its reader stopped when the bar goes), thinking, ↓ Latest,
-the compact phone text box and growing tablet text box, the action row's real buttons (⋯ → Paste placement and selection, and After --- refining only the text after the last `---` line, included; R&S has its own suite below), selection
+the compact phone text box and growing tablet text box, the action row's real buttons (⋯ → Paste placement and selection, and After --- refining only the text after the last `---` line, included; RA&S has its own suite below), selection
 Refine → journaled Send → exact clear, end-reaching Refine (whole box, selected tail and After --- with trailing blank
 lines) leaving no selection/ring, the caret at the actual end and long text scrolled to the bottom without focus, and
 middle-selection Refine retaining its selection/ring in normal and maximized composers; the red thinking reminder at max and xhigh (none at high or below), Send locked
@@ -3572,16 +3580,23 @@ the pin. A compact box's opening tap may land short of the final character; a ta
 Run just that check with `--suite phone-composer`.
 `refine-and-send` runs the same way at Dan's 428×751 (the actual `/m` page; inert Claude, OpenCode and Refine provider,
 each provider call held until the fixture answers, fails or cancels it; a recorded Screen Wake Lock): the five-button
-row whole and thumb-sized with the keyboard down and up, maximized, and at 390×844; Refine alone, its cancelling second
-tap, After --- and Send alone unchanged; R&S applying, then sending exactly once the refined text through the
-journalled Send (the selection, or the text after the last `---`, refined; the whole box sent), on a Claude and an
-OpenCode Manager; nothing sent and the text kept, said by an error that stays, when Refine fails, is cancelled (R&S's
-own Cancel or the Refine button), the draft is edited, another chip is chosen or the box is empty; an OpenCode witness
-change refused by Send; R&S sharing Send's hold for an unresolved earlier Send; a session read meanwhile not stopping
-it; one trusted touch with the keyboard up acting once on its lift; and the wake lock held, taken again after the page
-was hidden, and released by every outcome. The desktop's ✨📤 Refine & Send is `refine-and-send.test.cjs` (`node --test`,
-the actual `app.js` offline): the button beside Send and following its availability, one send of the refined box, the
-selection refined alone, and nothing sent on a failed or canceled Refine, an edited text or a changed target.
+row whole and thumb-sized with the keyboard down and up, maximized, and at 390×844; RA&S's menu (its two choices
+thumb-sized, on screen above the row, normal and maximized, moving nothing; closed by a tap outside, Escape, RA&S
+again or ⋯; one menu at a time); Refine alone, its cancelling second tap, After --- and Send alone unchanged; each
+choice applying, then sending exactly once the refined text through the journalled Send (Refine, then Send: the
+selection or the whole box, `---` and all; After ---, then Send: the selection, the text after the last `---`, or
+the whole box; the whole box sent), on a Claude and an OpenCode Manager; nothing sent and the text kept, said by an
+error that stays, when Refine fails (either choice), is cancelled (RA&S's own Cancel or the Refine button; RA&S also
+cancelling Refine alone, opening no menu), the draft is edited, another chip is chosen, the box is empty or nothing
+follows the last `---`; an OpenCode witness change refused by Send; RA&S and a choice in an already open menu sharing
+Send's hold for an unresolved earlier Send; a session read meanwhile not stopping it; with the keyboard up, one
+trusted touch on RA&S opening its choices once on its lift and a second on a choice running it once, the keyboard
+and a selection kept; and the wake lock held, taken again after the page was hidden, and released by every outcome.
+The desktop's ✨📤 RA&S is `refine-and-send.test.cjs` (`node --test`, the actual `app.js` offline): the button beside
+Send with its menu (opened by a click, closed by a click outside, Escape or RA&S again, a click while a Refine runs
+cancelling it) and following Send's availability, one send of the refined box by either choice (the passage each
+refines, a fenced `---` not counting), the selection refined alone, and nothing sent on a failed or canceled
+Refine, nothing after the last `---`, an edited text or a changed target.
 `phone-programs-max` runs the same way: the actual `/m` page with the actual Programs page in its frame (three Managers of
 one family, a dozen programs) at 390×844 with the visual viewport smaller than the layout viewport (664 px, as iOS reports
 it): Programs maximized fills exactly that visual viewport, the family is one line and the programs list keeps at least 70%

@@ -1,6 +1,7 @@
-// Desktop Refine and Send through the actual app.js (offline VM; inert provider stream and /api/send): one
-// refine('send') of the selection or everything, and only an applied result goes on to the ordinary send() of the
-// whole box. The phone's R&S is the refine-and-send browser suite.
+// Desktop RA&S through the actual app.js (offline VM; inert provider stream and /api/send): a click on RA&S opens its two
+// choices; Refine, then Send refines the selection or everything, After ---, then Send the selection, else the text after
+// the last --- line, else everything; only an applied result goes on to the ordinary send() of the whole box. The phone's
+// RA&S is the refine-and-send browser suite.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -12,12 +13,19 @@ function fixture(response = { stop_reason: 'end_turn', content: [{ type: 'text',
   const f = pane({ response });
   f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
   vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  // The page's document listeners (a tap outside RA&S's menu, Escape), kept so a test can fire them.
+  const listeners = [];
+  f.ctx.document.addEventListener = (type, fn) => listeners.push({ type, fn });
+  f.fire = (type, event) => { for (const l of listeners) if (l.type === type) l.fn({ preventDefault() {}, ...event }); };
+  f.el('ras-menu').hidden = true;  // as index.html has it
   f.api.wire();
   return f;
 }
 const sends = f => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body);
 const calls = f => f.requests.filter(([url]) => url.startsWith('https://'));
-const press = f => f.el('refine-send-btn').onclick();  // the actual button's handler, as wire() set it
+// RA&S, then one of its choices ('refine' or 'break'), through the actual handlers wire() set.
+const press = (f, passage = 'refine') => { f.el('refine-send-btn').onclick(); return f.el(passage === 'break' ? 'ras-break' : 'ras-refine').onclick(); };
+const menuOpen = f => f.el('ras-menu').hidden === false;
 const statusText = f => f.el('status').textContent;
 // The provider call, with something happening while it is out (the box edited, a cancel, the target changed).
 function during(f, act) {
@@ -25,13 +33,26 @@ function during(f, act) {
   f.ctx.fetch = async (url, options) => { if (url.startsWith('https://')) await act(); return fetch(url, options); };
 }
 
-test('the button sits beside 📤 Send and is wired to Refine and Send', () => {
+test('RA&S sits beside 📤 Send, a menu button over its two choices', () => {
   const html = fs.readFileSync(path.join(__dirname, '../static/index.html'), 'utf8');
-  assert.match(html, /<button id="send-btn"[^>]*>📤 Send<\/button>\s*<button id="refine-send-btn" class="btn btn-send"[^>]*>✨📤 Refine &amp; Send<\/button>/);
-  assert.equal(typeof fixture().el('refine-send-btn').onclick, 'function');
+  assert.match(html, /<button id="send-btn"[^>]*>📤 Send<\/button>\s*<span id="ras-slot"><button id="refine-send-btn" class="btn btn-send" aria-haspopup="menu" aria-expanded="false" aria-controls="ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send[^"]*">✨📤 RA&amp;S<\/button>/);
+  assert.match(html, /<span id="ras-menu" role="menu"[^>]*hidden>\s*<button id="ras-refine"[^>]*>Refine, then Send<small>[^<]+<\/small><\/button>\s*<button id="ras-break"[^>]*>After ---, then Send<small>[^<]+<\/small><\/button>\s*<\/span><\/span>/);
+  const f = fixture();
+  for (const id of ['refine-send-btn', 'ras-refine', 'ras-break']) assert.equal(typeof f.el(id).onclick, 'function');
 });
 
-test('Refine and Send refines everything, then sends exactly the refined box once', async () => {
+test('a click on RA&S opens its choices and runs nothing; RA&S again, a click outside or Escape closes them', async () => {
+  const f = fixture(); f.box.value = 'raw words';
+  f.el('refine-send-btn').onclick(); await new Promise(setImmediate);
+  assert.equal(menuOpen(f), true); assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0); assert.equal(f.box.value, 'raw words');
+  f.el('refine-send-btn').onclick(); assert.equal(menuOpen(f), false);
+  f.el('refine-send-btn').onclick(); f.fire('pointerdown', { target: { closest: () => null } }); assert.equal(menuOpen(f), false);
+  f.el('refine-send-btn').onclick(); f.fire('pointerdown', { target: { closest: sel => sel.includes('#ras-menu') ? {} : null } }); assert.equal(menuOpen(f), true);
+  f.fire('keydown', { key: 'Escape' }); assert.equal(menuOpen(f), false);
+  assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0);
+});
+
+test('Refine, then Send refines everything, then sends exactly the refined box once', async () => {
   const f = fixture(); f.box.value = 'raw dictated words';
   await press(f);
   assert.equal(calls(f).length, 1);
@@ -39,11 +60,55 @@ test('Refine and Send refines everything, then sends exactly the refined box onc
   assert.equal(f.api.state.refineAbort, null); assert.equal(f.api.state.sending, false);
 });
 
-test('a selection is refined alone and the whole box is sent', async () => {
-  const f = fixture({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned middle.' }] });
-  f.box.value = 'Keep this. RAW MIDDLE. Keep that.'; f.box.setSelectionRange(11, 22);
-  await press(f);
-  assert.deepEqual(sends(f).map(body => body.text), ['Keep this. Cleaned middle. Keep that.']);
+test('a selection is refined alone and the whole box is sent, by either choice', async () => {
+  for (const passage of ['refine', 'break']) {
+    const f = fixture({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned middle.' }] });
+    f.box.value = 'Keep this. RAW MIDDLE. Keep that.\n\n---\n\ntail'; f.box.setSelectionRange(11, 22);
+    await press(f, passage);
+    assert.deepEqual(sends(f).map(body => body.text), ['Keep this. Cleaned middle. Keep that.\n\n---\n\ntail']);
+  }
+});
+
+test('After ---, then Send refines only the text after the last --- line and sends the whole box once', async () => {
+  const f = fixture({ stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned tail.' }] });
+  f.box.value = 'Part one, done.\n```\n---\n```\n---\n\nraw tail words\n\n';
+  await press(f, 'break');
+  assert.equal(calls(f).length, 1); assert.equal(menuOpen(f), false);
+  // Only the tail went as the passage: the fenced --- did not count, and everything above was draft-before context.
+  const user = JSON.stringify(calls(f)[0][1]);
+  assert.match(user, /raw tail words/); assert.match(user, /Part one, done\./);
+  assert.deepEqual(sends(f).map(body => body.text), ['Part one, done.\n```\n---\n```\n---\n\nCleaned tail.']);  // Send trims, as ever
+});
+
+test('After ---, then Send with no --- refines the whole box; Refine, then Send refines the whole box even with one', async () => {
+  const none = fixture(); none.box.value = 'no break here';
+  await press(none, 'break');
+  assert.deepEqual(sends(none).map(body => body.text), ['Cleaned whole.']);
+  const whole = fixture(); whole.box.value = 'Part one.\n\n---\n\npart two';
+  await press(whole, 'refine');
+  assert.deepEqual(sends(whole).map(body => body.text), ['Cleaned whole.']);
+});
+
+test('nothing after the last ---: After ---, then Send refuses before any call and sends nothing', async () => {
+  const f = fixture(); f.box.value = 'Above.\n\n---\n\n';
+  await press(f, 'break');
+  assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0); assert.equal(f.box.value, 'Above.\n\n---\n\n');
+  assert.equal(statusText(f), 'nothing after the last --- · Refine & Send: nothing sent');
+});
+
+test('a choice runs nothing while RA&S is unavailable (Send’s hold), and closes the menu', async () => {
+  const f = fixture(); f.box.value = 'held';
+  f.el('refine-send-btn').onclick(); f.el('refine-send-btn').disabled = true;
+  await f.el('ras-break').onclick();
+  assert.equal(menuOpen(f), false); assert.equal(calls(f).length, 0); assert.equal(sends(f).length, 0);
+});
+
+test('a click on RA&S while a Refine runs cancels it, as before, and opens no menu', async () => {
+  const f = fixture(); f.box.value = 'Cancel me';
+  during(f, () => f.el('refine-send-btn').onclick());
+  await press(f, 'break');
+  assert.equal(sends(f).length, 0); assert.equal(f.box.value, 'Cancel me'); assert.equal(menuOpen(f), false);
+  assert.equal(statusText(f), 'refine canceled · Refine & Send: nothing sent');
 });
 
 test('a failed Refine sends nothing, keeps the text and says so', async () => {
