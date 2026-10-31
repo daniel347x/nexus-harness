@@ -178,6 +178,16 @@ def subscription_problems(auth):
     return problems
 
 
+def initialize_confirms_subscription(account):
+    """Does the native initialize's account block confirm a subscription login (no API billing)?
+
+    Unlike auth status's short ``max``, initialize reports the plan's display name, which Anthropic
+    renames: ``Claude Max`` until 2026-10-31, then ``Claude Ultra`` for the same Max login. The
+    property is no API billing, so a first-party account naming a Max or Ultra plan is confirmed."""
+    name = str(account.get('subscriptionType') or '').lower()
+    return account.get('apiProvider') in (None, 'firstParty') and any(word in name for word in ('max', 'ultra'))
+
+
 # @beacon[
 #   id=opc@subscription_preflight,
 #   slice_labels=opc-basic,opc-claude-seats,
@@ -971,7 +981,7 @@ class NativeSession:
                         self.update(native_session_state=native_state, native_state_cursor=cursor)
                     # The running binary's own version (display/diagnosis; never a collection gate).
                     self.update(native_cli_version=response.get('response', {}).get('claude_code_version'))
-                    confirmed = 'max' in str(account.get('subscriptionType', '')).lower()
+                    confirmed = initialize_confirms_subscription(account)
                     self.update(initialized=response.get('subtype') == 'success',
                                 initialize_max_confirmed=confirmed,
                                 state='ready' if confirmed and response.get('subtype') == 'success'

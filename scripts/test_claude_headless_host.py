@@ -1440,3 +1440,18 @@ def test_steer_keeps_every_other_send_guard(tmp_path, hold, match):
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('account,confirmed', [
+    ({'subscriptionType': 'Claude Max', 'apiProvider': 'firstParty'}, True),
+    ({'subscriptionType': 'Claude Ultra', 'apiProvider': 'firstParty'}, True),
+    ({'subscriptionType': 'Claude Max'}, True),
+    ({'subscriptionType': 'Claude Pro', 'apiProvider': 'firstParty'}, False),
+    ({'subscriptionType': '', 'apiProvider': 'firstParty'}, False),
+    ({}, False),
+    ({'subscriptionType': 'Claude Ultra', 'apiProvider': 'bedrock'}, False),
+])
+def test_initialize_confirms_a_renamed_max_plan(account, confirmed):
+    """initialize names the plan for display: 'Claude Max', renamed 'Claude Ultra' for the same login."""
+    from claude_headless.host import initialize_confirms_subscription
+    assert initialize_confirms_subscription(account) is confirmed
