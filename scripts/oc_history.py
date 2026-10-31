@@ -1730,7 +1730,7 @@ def write_originals(con, settings, row, removed, *, sources, host, state_root=No
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: after seal age/state and liveness, R4 holds every program unless the Library star store is readable/parseable with lineage, then applies the unchanged program/member-star rule. Each plan/recheck gets fresh standing; exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Reuses root/seal observations, never a verified result.,
+#   comment=The ONE R1-R7 trim rule: after seal age/state and liveness, R4 holds every program unless the Library star store is readable/parseable with lineage, then holds only a starred program, never a session star. Each plan/recheck gets fresh standing; exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Reuses root/seal observations, never a verified result.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -1743,8 +1743,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     only the conversations that this deletion would remove. program_facts holds
     only the original two Workflowy observations, never a cached verified result.
     The default star store and WSL lock come together from this plan's settings.
-    R4 trusts stars only with a fresh ok standing (including lineage); its place
-    after R2/R3 and the other rules is unchanged, including session-star protection.
+    R4 trusts stars only with a fresh ok standing (including lineage); only a
+    program star holds trimming, not a session star. Its place after R2/R3 and
+    the other rules is unchanged.
     """
     from oc_backend import HostConnection, host_socket, seat_busy
     start = time.perf_counter()
@@ -1867,9 +1868,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                         reason += f" ({standing['detail']})"
                     problem = ('R4', reason, 'star-store')
                 else:
-                    pin = next((key for key in ['program:' + core] + ['session:' + r['key'] for r in members] if key in pinned), None)
-                    if pin:
-                        problem = ('R4', 'program or a member is starred', pin.removeprefix('session:'))
+                    pin = 'program:' + core
+                    if pin in pinned:
+                        problem = ('R4', 'program is starred', pin)
             if problem:
                 group['exclusion'] = dict(zip(('rule', 'reason', 'blocked_by'), problem))
             for row in members:
@@ -1954,7 +1955,7 @@ def print_trim_plan(plan, *, dry_run=True):
     """One grouped account, with one standalone star-store line while R4 holds all programs."""
     summary, sizes = plan['summary'], plan['summary']['bytes']
     print(('DRY RUN — nothing deleted. ' if dry_run else '') + f"{summary['sessions']} conversations in {summary['programs']} programs would leave the live stores.")
-    print(f"Only programs still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live, waiting or starred; never Managers or #oc-persist work. Every removed conversation must be archived, unchanged and backed up.")
+    print(f"Only programs still sealed for at least {plan['trim_sealed_days']:g} days, with nothing live or waiting and no program ★; never Managers or #oc-persist work. Session stars do not hold trimming. Every removed conversation must be archived, unchanged and backed up.")
     print(f"Automatic trimming is {'on' if plan['trim_enabled'] else 'OFF'}. Switching it on is Dan's decision, carried out by the Manager.")
     if plan['stars']['state'] != 'ok':
         print(f"★ store {plan['stars']['state']}: {plan['stars']['path']}")

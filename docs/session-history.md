@@ -116,12 +116,13 @@ The single `trim_plan` rule reports the first failing rule, in this order:
    Claude uses the existing busy and owner-proved-gone predicates; OpenCode
    uses its active-session API.
 4. **R4:** the ★ store must be present, readable, parseable and carry `lineage`;
-   otherwise every program is held. With that standing, no star on the program
-   or any member, including a descendant.
+   otherwise every program is held. With that standing, only a program ★ holds
+   the program. A session ★ means "find this again": it does not hold trimming
+   and stays set, with the History copy and full original kept.
 5. **R5:** Managers never go, with either backend's role spelling.
 6. **R6:** a program carrying `#oc-persist` stays.
 7. **R7:** every conversation the deletion removes must be archived, unchanged
-   and backed up, with no pinned or Manager descendant. That includes recursive
+   and backed up, with no Manager descendant. That includes recursive
    OpenCode children and the Claude subagent folder. A kept child keeps its
    ancestors, and an unarchived live member reports `not-archived`.
 
