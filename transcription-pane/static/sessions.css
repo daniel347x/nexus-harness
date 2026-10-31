@@ -688,14 +688,15 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
   #history-latest-badge[data-unseen=final][data-pulse=on] { animation:none; box-shadow:0 2px 10px rgba(0,0,0,.45),0 0 0 3px var(--final-accent); } }
 .seen-end { display:block; height:0; margin:0; padding:0; }
 /* ↓ Latest's click: the rounds list (sessions.js roundsPanel, seen-latest.js paintRounds), a panel over the conversation's
-   bottom right, just above the pill. A reply row's left bar: red unseen (the first unseen ringed), dim seen, amber under
-   way; each of your messages is its own row above, on your messages' green. */
+   bottom right, just above the pill. A reply row's left bar: red unseen, dim seen, amber under way; each of your messages
+   is its own row above, on your messages' green. An unseen round is marked below as one unit. */
 #history-rounds { position:absolute; z-index:6; right:14px; bottom:52px; width:min(440px,calc(100% - 28px)); max-height:min(70%,560px);
   display:flex; flex-direction:column; gap:8px; padding:10px 12px 12px; border:1px solid var(--line-strong); border-radius:10px;
   background:var(--surface); box-shadow:0 8px 28px rgba(0,0,0,.55); }
 #history-rounds[hidden] { display:none; }
 #history-rounds .rounds-head { flex:none; display:flex; align-items:baseline; gap:10px; }
 #history-rounds-summary { flex:1; min-width:0; font-size:var(--fs-small); color:var(--text-dim); }
+#history-rounds-summary[data-unseen=true] { color:#ff9a92; font-weight:650; }
 #history-rounds-close { flex:none; padding:1px 8px; }
 #history-rounds-list { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:5px; overflow-y:auto; overscroll-behavior:contain; }
 #history-rounds-list > li { flex:none; display:flex; gap:4px; }
@@ -714,11 +715,19 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-rounds-list .round-text:is([data-clip=split],[data-clip=open]) .round-gap { display:block; }
 #history-rounds-list .round-end { display:none; max-height:calc(2 * 1.35em); overflow:hidden; flex-direction:column; justify-content:flex-end; }
 #history-rounds-list .round-text[data-clip=split] .round-end { display:flex; }
-#history-rounds-list :is([data-state=unseen],[data-state=first]) .round-jump { border-left-color:var(--final-accent); background:var(--final-bg); }
+/* An UNSEEN round (seen-latest.js paintRounds), never mistaken for an answer's faint red: its reply row a solid red
+   "● New" tag, a full red ring and a deep red ground (the first unseen: a thicker, brighter ring); each of your messages
+   in it keeps its green but wears the same ring and a red ●, so the round reads as one. */
+#history-rounds-list .round-new { flex:none; align-self:center; padding:0 7px 1px; border-radius:999px; background:#e0392e; color:#fff;
+  font-size:var(--fs-small); font-weight:750; line-height:1.35; letter-spacing:.02em; white-space:nowrap; }
+#history-rounds-list [data-unseen] .round-new { padding:0; background:none; color:var(--final-accent); }
+#history-rounds-list :is([data-state=unseen],[data-state=first]) .round-jump { border-left-color:var(--final-accent); background:rgba(255,107,97,.24); box-shadow:inset 0 0 0 2px var(--final-accent); }
 #history-rounds-list :is([data-state=unseen],[data-state=first]) .round-text { color:var(--text); }
-#history-rounds-list [data-state=first] .round-jump { box-shadow:inset 0 0 0 2px var(--final-border); background:rgba(255,107,97,.16); }
+#history-rounds-list [data-state=first] .round-jump { box-shadow:inset 0 0 0 3px #ff8f87; background:rgba(255,107,97,.3); }
 #history-rounds-list [data-state=live] .round-jump { border-left-color:var(--running-border); background:var(--running-bg); }
 #history-rounds-list [data-wake=you] .round-jump { border-left-color:var(--you-accent); background:var(--you-bg); box-shadow:inset 0 0 0 1px var(--you-border); }
+#history-rounds-list [data-wake=you][data-unseen] .round-jump { box-shadow:inset 0 0 0 2px var(--final-accent); }
+#history-rounds-list [data-wake=you][data-unseen=first] .round-jump { box-shadow:inset 0 0 0 3px #ff8f87; }
 #history-rounds-list [data-wake=you] .round-wake { color:var(--you-label); }
 #history-rounds-empty { margin:2px; color:var(--text-dim); }
 /* A row's ☆ (seen-latest.js toggleStar, opcItemStars): its own item's, beside its button; gold once starred. */

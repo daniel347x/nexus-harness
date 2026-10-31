@@ -67,6 +67,11 @@
 :root[data-glare="on"] :is(.m-small, .m-lines, .m-caption, #m-latest, #m-rounds-pill, .m-section, .rv-whole, #m-tune-for, #m-rounds-summary, #m-rounds-list .round-meta,
   .m-meter-sub, .m-meter-amount, .m-note, .m-usage-foot, #m-new-form label, #m-new-status, #m-new-options summary) { font-size: 14px; }
 :root[data-glare="on"] .m-meters:empty::before { font-size: 14px; }
+/* The rounds list's unseen round: its "● New" tag, the ● on your message and the head's count larger and brighter
+   (the red ring and ground keep their colour). */
+:root[data-glare="on"] #m-rounds-list .round-new { font-size: 14px; }
+:root[data-glare="on"] #m-rounds-list [data-unseen] .round-new { font-size: 16.5px; }
+:root[data-glare="on"] #m-rounds-summary[data-unseen="true"] { color: #ffc2bc; }
 /* The always-visible ↓ Latest and rounds pills when nothing is new: still grey, their print and rim bright. */
 :root[data-glare="on"] :is(#m-latest, #m-rounds-pill):not([data-unseen]) { color: #fff; border-color: #a3afc2; }
 :root[data-glare="on"] .m-viewer-role { font-size: 13px; }

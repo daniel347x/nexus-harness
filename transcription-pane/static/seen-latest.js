@@ -342,7 +342,7 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike), in conversation order: for every round of the whole conversation (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, a row for each message of Dan's in it (data-wake="you", his messages' green, "💬 You" and its time; a tap jumps to that message: jump(id, {seq, uuid})) and then its reply row (what woke it, ↳ Reply after his message, ⋯ Under way, its tool calls and time; unseen rounds shaded, the first unseen marked; a tap jumps to the round: jump(id)). Every row previews its message's start and end (fill: a short one whole, else two lines, a small ⋯ row and the last two). While it stays open the set of rows only grows and each row is updated in place under its key; rows placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger. With an item-stars store (stars.store: opcItemStars, available) each row with a starrable item (Dan's message; a finished round's final reply) has its own ☆ beside it, starring that item alone (toggleStar; ★ when starred: the same record as the ☆ on the message), and stars.only admits each row by its own item star, never its question's or reply's (an unstarred row stays only until the list is re-read); with none, neither. Display only: no request of its own, no scroll of the conversation.,
+  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike), in conversation order: for every round of the whole conversation (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, a row for each message of Dan's in it (data-wake="you", his messages' green, "💬 You" and its time; a tap jumps to that message: jump(id, {seq, uuid})) and then its reply row (what woke it, ↳ Reply after his message, ⋯ Under way, its tool calls and time; a tap jumps to the round: jump(id)). An unseen round reads as one unit: its reply row data-state unseen (the first one first) with a "● New" tag in its head, each of its message rows data-unseen (true or first) with a "●" tag, and the pages' CSS rings them red over a deeper red ground (the first unseen's ring thicker). Every row previews its message's start and end (fill: a short one whole, else two lines, a small ⋯ row and the last two). While it stays open the set of rows only grows and each row is updated in place under its key; rows placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger. With an item-stars store (stars.store: opcItemStars, available) each row with a starrable item (Dan's message; a finished round's final reply) has its own ☆ beside it, starring that item alone (toggleStar; ★ when starred: the same record as the ☆ on the message), and stars.only admits each row by its own item star, never its question's or reply's, except that an unseen round's rows are always listed, so the ★ view never hides a round the pill counts (an unstarred row stays only until the list is re-read); with none, neither. Display only: no request of its own, no scroll of the conversation.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, you = 'You'}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
@@ -356,8 +356,10 @@
         key: 'you:' + (message.uuid || round.info.epoch + ':' + message.seq)})),
       {round, key: round.id, item: round.state !== 'live' ? round.info.star : null}
     ]);
-    // Admission and open-list retention are per ROW: a starred reply must not keep an unstarred question listed.
-    for (const row of rows) if (!only || row.item && store.isStarred(row.item.key)) shown.add(row.key);
+    // Admission and open-list retention are per ROW: a starred reply must not keep an unstarred question listed. An
+    // unseen round is always listed whole: the ★ view must never hide what the ↓ Latest pill counts.
+    const fresh = state => state === 'first' || state === 'unseen';
+    for (const row of rows) if (!only || row.item && store.isStarred(row.item.key) || fresh(row.round.state)) shown.add(row.key);
     // The first row in the list's view and where it sits, so rows placed above it leave the list's reading position.
     const view = list.getBoundingClientRect?.(), anchor = view && [...list.children].find(li => li.getBoundingClientRect().bottom > view.top);
     const at = anchor?.getBoundingClientRect().top, width = list.clientWidth, measure = [];
@@ -367,21 +369,25 @@
       if (!li) {
         li = doc.createElement('li'); li.dataset.key = key;
         const button = doc.createElement('button'); button.type = 'button'; button.className = 'round-jump';
-        const head = doc.createElement('span'), wake = doc.createElement('span'), meta = doc.createElement('span');
+        const head = doc.createElement('span'), tag = doc.createElement('span'), wake = doc.createElement('span'), meta = doc.createElement('span');
         const body = doc.createElement('span'), line = doc.createElement('span'), gap = doc.createElement('span'), end = doc.createElement('span');
-        head.className = 'round-head'; wake.className = 'round-wake'; meta.className = 'round-meta';
+        head.className = 'round-head'; tag.className = 'round-new'; wake.className = 'round-wake'; meta.className = 'round-meta';
         body.className = 'round-text'; line.className = 'round-line'; gap.className = 'round-gap'; end.className = 'round-end';
         gap.textContent = '⋯'; gap.setAttribute('aria-hidden', 'true'); end.append(doc.createElement('span'));
-        head.append(wake, meta); body.append(line, gap, end); button.append(head, body); li.append(button);
+        tag.hidden = true; tag.setAttribute('aria-hidden', 'true');
+        head.append(tag, wake, meta); body.append(line, gap, end); button.append(head, body); li.append(button);
         button.addEventListener('click', () => jump(li.dataset.round, li.message || null));
       }
       li.dataset.round = id;
-      const button = li.firstChild, [wake, meta] = button.firstChild.children;
+      const button = li.firstChild, [tag, wake, meta] = button.firstChild.children, unseen = fresh(state);
+      // An unseen round's tag: "● New" on its reply row, a "●" on each message of Dan's in it (the round as one unit).
+      tag.hidden = !unseen; if (unseen) text(tag, message ? '●' : '● New');
       let what, said, called = '';
       if (message) {
         what = '💬 ' + you; said = message;
         text(meta, clock(message.time));
         li.dataset.wake = 'you'; delete li.dataset.state; li.message = {seq: message.seq, uuid: message.uuid};
+        if (unseen) { li.dataset.unseen = state === 'first' ? 'first' : 'true'; called = 'In an unseen round: '; } else delete li.dataset.unseen;
       } else {
         const replying = info.wake?.kind === 'you' && !!info.you?.length;
         what = info.wake && !replying ? info.wake.icon + ' ' + info.wake.label : state === 'live' ? '⋯ Under way' : replying ? '↳ Reply' :
@@ -389,7 +395,7 @@
         said = state === 'live' ? info.reply || {head: 'working…', tail: 'working…'} : info.final ? info.reply : noted('⚠ ' + info.outcome, info.reply);
         const tools = info.tools + (info.tools === 1 ? ' tool' : ' tools') + (info.whole ? '' : '+');
         text(meta, [tools, state === 'live' ? 'since ' + clock(info.start) : clock(info.end)].filter(Boolean).join(' · '));
-        li.dataset.state = state; delete li.dataset.wake; li.message = null;
+        li.dataset.state = state; delete li.dataset.wake; delete li.dataset.unseen; li.message = null;
         called = ({live: 'Round under way', seen: 'Seen round', first: 'First unseen round'}[state] || 'Unseen round') + ': ';
       }
       text(wake, what); fill(button.lastChild, said, width, measure);

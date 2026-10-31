@@ -3,7 +3,7 @@
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
 <script>
 // The ↓ Latest pill is always on screen: grey while nothing is new, red/amber as before when something is. Its pop-up lists
-// every round of the conversation (not only the unseen and the last few), unseen ones shaded; each of Dan's messages is its
+// every round of the conversation (not only the unseen and the last few), an unseen one marked ● New; each of Dan's messages is its
 // own row in his green right above its round's reply row, with its own ☆, and every row previews its message's start and
 // end (a short one whole). 📦 History lists inferred Claude rounds and exact OpenCode turnEnd rounds, all seen, none under way.
 (async()=>{
@@ -263,15 +263,38 @@
       pill.dataset.pulse==='on'&&rgb(w,pill,'backgroundColor')==='rgb(154, 42, 34)');
     pill.click();await sleep(60);
     const bg=word=>rgb(w,li(word).querySelector('.round-jump'),'backgroundColor');
-    check('phone: every round listed, the two unseen shaded apart from the seen (first unseen ringed) ['+items()+'] '+[bg('Fourth'),bg('Fifth'),bg('Bellthree')].join(' | '),
+    check('phone: every round listed, the two unseen on a deep red ground apart from the seen (first unseen deeper) ['+items()+'] '+[bg('Fourth'),bg('Fifth'),bg('Bellthree')].join(' | '),
       items()==='seen:Opening,seen:Bellone,seen:Second,seen:Third,seen:Belltwo,seen:Fourth,first:Fifth,unseen:Bellthree'&&
-      bg('Fourth')==='rgb(21, 26, 36)'&&/^rgba\(255, 107, 97, 0\.08[56]\)$/.test(bg('Bellthree'))&&bg('Fifth')==='rgba(255, 107, 97, 0.16)');
-    // ☀ glare mode: the same list readable in the sun: the meta grows, the green stripe brightens.
+      bg('Fourth')==='rgb(21, 26, 36)'&&bg('Bellthree')==='rgba(255, 107, 97, 0.24)'&&bg('Fifth')==='rgba(255, 107, 97, 0.3)');
+    // An unseen round is unmistakable and reads as one unit, never as an answer's faint red: its reply row a solid red
+    // "● New" tag and a full red ring (the first unseen's thicker), Dan's message row in it its green kept with a red ● and the same ring.
+    const tag=n=>n.querySelector('.round-new'),tagShown=n=>!!tag(n)&&w.getComputedStyle(tag(n)).display!=='none',ring=n=>rgb(w,n.querySelector('.round-jump'),'boxShadow');
+    check('phone: an unseen reply row wears a solid red "● New" tag and a red ring, the first unseen\'s thicker; a seen row neither ['+
+      [tag(li('Fifth')).textContent,rgb(w,tag(li('Fifth')),'backgroundColor'),ring(li('Fifth')),ring(li('Bellthree')),ring(li('Fourth'))].join(' | ')+']',
+      tagShown(li('Fifth'))&&tagShown(li('Bellthree'))&&tag(li('Fifth')).textContent==='● New'&&tag(li('Bellthree')).textContent==='● New'&&
+      rgb(w,tag(li('Fifth')),'backgroundColor')==='rgb(224, 57, 46)'&&rgb(w,tag(li('Fifth')),'color')==='rgb(255, 255, 255)'&&
+      ring(li('Fifth'))==='rgb(255, 143, 135) 0px 0px 0px 3px inset'&&ring(li('Bellthree'))==='rgb(255, 107, 97) 0px 0px 0px 2px inset'&&
+      !tagShown(li('Fourth'))&&!tagShown(li('Bellone'))&&ring(li('Fourth'))==='none'&&li('Fifth').querySelector('.round-wake').textContent==='↳ Reply');
+    check('phone: Dan\'s message row in the unseen round keeps its green but wears a red ● and the same ring; a seen round\'s message row neither ['+
+      [mine('Fifth').dataset.unseen,tag(mine('Fifth')).textContent,rgb(w,mine('Fifth').querySelector('.round-jump'),'backgroundColor'),ring(mine('Fifth')),ring(mine('Fourth'))].join(' | ')+']',
+      mine('Fifth').dataset.unseen==='first'&&tagShown(mine('Fifth'))&&tag(mine('Fifth')).textContent==='●'&&rgb(w,tag(mine('Fifth')),'color')==='rgb(255, 107, 97)'&&
+      rgb(w,mine('Fifth').querySelector('.round-jump'),'backgroundColor')==='rgba(63, 207, 122, 0.11)'&&rgb(w,mine('Fifth').querySelector('.round-jump'),'borderLeftColor')==='rgb(63, 207, 122)'&&
+      ring(mine('Fifth'))==='rgb(255, 143, 135) 0px 0px 0px 3px inset'&&mine('Fifth').querySelector('.round-wake').textContent==='💬 You'&&
+      /^In an unseen round: 💬 You\. Fifth\. /.test(mine('Fifth').querySelector('.round-jump').getAttribute('aria-label'))&&
+      !mine('Fourth').dataset.unseen&&!tagShown(mine('Fourth'))&&ring(mine('Fourth'))==='rgba(63, 207, 122, 0.55) 0px 0px 0px 1px inset');
+    check('phone: the list agrees with the pill: as many rounds marked New as it counts, and the head says how many, in red ['+
+      el('rounds-summary').textContent+' | '+rgb(w,el('rounds-summary'),'color')+']',
+      replies().filter(tagShown).length===2&&rounds().total===2&&pill.textContent==='↓2'&&el('rounds-summary').textContent==='2 unseen below'&&
+      el('rounds-summary').dataset.unseen==='true'&&rgb(w,el('rounds-summary'),'color')==='rgb(255, 154, 146)');
+    // ☀ glare mode: the same list readable in the sun: the meta grows, the green stripe brightens, the New tag grows.
     d.documentElement.dataset.glare='on';await sleep(30);
-    check('phone ☀: in glare the rounds list stays readable on 390 px: brighter stripe text, the meta at 14 px, the shading kept '+
-      [rgb(w,mine('Fifth').querySelector('.round-wake'),'color'),w.getComputedStyle(li('Fifth').querySelector('.round-meta')).fontSize,bg('Bellthree')].join(' | '),
+    check('phone ☀: in glare the rounds list stays readable on 390 px: brighter stripe text, the meta at 14 px, the New tag larger, the marking kept '+
+      [rgb(w,mine('Fifth').querySelector('.round-wake'),'color'),w.getComputedStyle(li('Fifth').querySelector('.round-meta')).fontSize,bg('Bellthree'),
+        w.getComputedStyle(tag(li('Fifth'))).fontSize,w.getComputedStyle(tag(mine('Fifth'))).fontSize,rgb(w,el('rounds-summary'),'color')].join(' | '),
       rgb(w,mine('Fifth').querySelector('.round-wake'),'color')==='rgb(166, 245, 196)'&&w.getComputedStyle(li('Fifth').querySelector('.round-meta')).fontSize==='14px'&&
-      /^rgba\(255, 107, 97, 0\.08[56]\)$/.test(bg('Bellthree'))&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+      bg('Bellthree')==='rgba(255, 107, 97, 0.24)'&&ring(li('Fifth'))==='rgb(255, 143, 135) 0px 0px 0px 3px inset'&&
+      w.getComputedStyle(tag(li('Fifth'))).fontSize==='14px'&&w.getComputedStyle(tag(mine('Fifth'))).fontSize==='16.5px'&&
+      rgb(w,el('rounds-summary'),'color')==='rgb(255, 194, 188)'&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
     el('rounds-seen').click();await sleep(40);
     check('phone ☀: Mark all seen leaves the pill on screen in grey with bright print '+say()+' '+rgb(w,pill,'color'),
       !pill.hidden&&!pill.dataset.unseen&&rgb(w,pill,'backgroundColor')===GREY&&rgb(w,pill,'color')==='rgb(255, 255, 255)');

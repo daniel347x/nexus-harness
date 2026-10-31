@@ -561,8 +561,8 @@ body.m-tune-open { overflow: hidden; }
 #m-tune-status[data-error="true"] { color: #ffbdad; }
 /* ↓ Latest's tap: the rounds list (m.js setRounds, seen-latest.js paintRounds) in a bottom sheet over the visible screen,
    within thumb reach; as tall as its rounds, at most most of the screen, the list scrolling inside. Nothing under it pans,
-   moves or counts as seen while it is open. A reply row's left bar: red unseen (the first unseen ringed), dim seen, amber
-   under way; each of your messages is its own row above, on your messages' green. */
+   moves or counts as seen while it is open. A reply row's left bar: red unseen, dim seen, amber under way; each of your
+   messages is its own row above, on your messages' green. An unseen round is marked below as one unit. */
 #m-rounds { position: fixed; z-index: 35; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
   display: flex; flex-direction: column; justify-content: flex-end; touch-action: none; }
 #m-rounds-backdrop { position: absolute; inset: 0; background: rgba(5,8,14,.62); }
@@ -573,6 +573,7 @@ body.m-tune-open { overflow: hidden; }
 .m-rounds-head > div { flex: 1; min-width: 0; }
 #m-rounds-title { margin: 0; font-size: 17px; font-weight: 650; }
 #m-rounds-summary { display: block; font-size: 13px; color: var(--dim); }
+#m-rounds-summary[data-unseen="true"] { color: #ff9a92; font-weight: 650; }
 #m-rounds-close { flex: none; padding: 7px 14px; font-size: 15px; }
 #m-rounds-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px;
   overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
@@ -593,11 +594,20 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-list .round-text:is([data-clip="split"], [data-clip="open"]) .round-gap { display: block; }
 #m-rounds-list .round-end { display: none; max-height: calc(2 * 1.35em); overflow: hidden; flex-direction: column; justify-content: flex-end; }
 #m-rounds-list .round-text[data-clip="split"] .round-end { display: flex; }
-#m-rounds-list [data-state="unseen"] .round-jump, #m-rounds-list [data-state="first"] .round-jump { border-left-color: var(--final-accent); background: var(--final-bg); }
-#m-rounds-list [data-state="unseen"] .round-text, #m-rounds-list [data-state="first"] .round-text { color: #e4e8ef; }
-#m-rounds-list [data-state="first"] .round-jump { box-shadow: inset 0 0 0 2px var(--final-border); background: rgba(255,107,97,.16); }
+/* An UNSEEN round (seen-latest.js paintRounds) must stand out at arm's length and never read as an answer's faint red:
+   its reply row a solid red "● New" tag, a full red ring and a deep red ground (the first unseen: a thicker, brighter
+   ring); each of your messages in it keeps its green but wears the same ring and a red ●, so the round reads as one. */
+#m-rounds-list .round-new { flex: none; align-self: center; padding: 1px 8px 2px; border-radius: 999px; background: #e0392e; color: #fff;
+  font-size: 12.5px; font-weight: 750; line-height: 1.3; letter-spacing: .02em; white-space: nowrap; }
+#m-rounds-list [data-unseen] .round-new { padding: 0; background: none; color: var(--final-accent); font-size: 15px; }
+#m-rounds-list :is([data-state="unseen"], [data-state="first"]) .round-jump { border-left-color: var(--final-accent); background: rgba(255,107,97,.24);
+  box-shadow: inset 0 0 0 2px var(--final-accent); }
+#m-rounds-list :is([data-state="unseen"], [data-state="first"]) .round-text { color: #f4f6fa; }
+#m-rounds-list [data-state="first"] .round-jump { box-shadow: inset 0 0 0 3px #ff8f87; background: rgba(255,107,97,.3); }
 #m-rounds-list [data-state="live"] .round-jump { border-left-color: var(--running-border); background: var(--running-bg); }
 #m-rounds-list [data-wake="you"] .round-jump { border-left-color: var(--you-accent); background: var(--you-bg); box-shadow: inset 0 0 0 1px var(--you-border); }
+#m-rounds-list [data-wake="you"][data-unseen] .round-jump { box-shadow: inset 0 0 0 2px var(--final-accent); }
+#m-rounds-list [data-wake="you"][data-unseen="first"] .round-jump { box-shadow: inset 0 0 0 3px #ff8f87; }
 #m-rounds-list [data-wake="you"] .round-wake { color: var(--you-label); }
 #m-rounds-list .round-jump:active { filter: brightness(1.25); }
 /* A row's ☆ (seen-latest.js toggleStar, opcItemStars): its own item's, beside its button, thumb-sized; gold once starred. */

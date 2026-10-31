@@ -161,8 +161,8 @@ just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.j
 conversation, each of your messages its own row above its round's reply row and every row previewing its
 message's start and end, the rounds above the loaded rows read from its lean outline while the panel is open
 (📦 History uses ordinary archive pages, all its rounds seen and none under way),
-`historyOutline`; the first unseen round ringed and focused, else the list at its newest; a ☆ per row and the ★
-filter as on the phone): a row jumps straight to its message or round (`showTurn`, an instant scroll,
+`historyOutline`; an unseen round marked **● New** as on the phone, the first one focused, else the list at its
+newest; a ☆ per row and the ★ filter as on the phone, which never hides an unseen round): a row jumps straight to its message or round (`showTurn`, an instant scroll,
 so the rounds passed over stay unseen); its **↓ Latest** does what the toggle does (the newest turn,
 Following, which marks seen only what then comes on screen; ⟳ Reconnect on a view that stopped
 updating); **Mark all seen** counts this conversation's rounds as seen; ✕, Escape or a click outside
@@ -3061,7 +3061,7 @@ a wake-up's tool calls never turn the unseen answer before it orange. The same o
 **A tap on the pill always opens the rounds sheet** (never a jump), a bottom sheet over the visible
 screen (`setRounds` in `m.js`; the list is `seen-latest.js` `paintRounds`): oldest first, every round of
 the conversation and the one under way: each of your messages its own row on your messages' green (💬 You
-and its time), then the round's reply row, unseen ones shaded (a red bar on a red ground), with what woke it
+and its time), then the round's reply row, with what woke it
 (↳ Reply after your message; 🔔 a doorbell, ⏱ a timer, 🤖 a subagent or ⚙ another background command, from
 OpenCode's notice or, on Claude, the receipt's origin joined by its run id to the task row, or to the pending
 task the page saw in the Manager's live state, else "Background task"; a Claude History task's own notification
@@ -3069,7 +3069,11 @@ summary; ⓘ a notice), its tool calls and its
 time. Every row previews its message's start and end: a short message whole; a longer one (more than four
 lines there) its first two lines, a very small ⋯ row and its last two (a message read from the outline past
 2000 characters carries its end as `textEnd`; from a pane server without it, its start and the ⋯ alone).
-It opens on the first unseen (ringed, from your message above it), else on the newest; a round arriving while it is open
+**An unseen round is marked as one unit:** its reply row carries a solid red **● New** tag at the start of its
+head, a full red ring and a deep red ground (the first unseen's ring thicker and brighter), and your message row
+in that round keeps its green but wears a red **●** and the same red ring; seen rows have neither, and the head
+says how many in red (*1 unseen above*). So it never reads as an ordinary answer's faint red bar.
+It opens on the first unseen (from your message above it), else on the newest; a round arriving while it is open
 is added below, and rounds read into it above keep what is in view where it is. **The whole
 conversation:** while the sheet is open, the rows above the loaded window (and past it after ⤒ First or
 a round read around its position) are read as lean pages for live conversations (`phoneOutline` in `m.js`: the conversation's
@@ -3082,8 +3086,9 @@ really seen), and a tap on one reads the window around it. A pane server without
 restart) answers 400 and the sheet quietly lists the loaded rounds, as before. With the item-stars store
 (`opcItemStars`) every row has its own **☆** (★ once starred: the same record as the ☆ on that message in
 the conversation): your message's row stars your message, a reply row the round's final reply; and the
-sheet's head a **★** filter listing only individually starred rows, never their unstarred question or reply
-(a row unstarred while it is open stays listed until the filter is toggled or the sheet reopened); with no store,
+sheet's head a **★** filter listing only individually starred rows, never their unstarred question or reply,
+except that an unseen round always stays listed (the filter, remembered until the page reloads, never hides what the
+pill counts); a row unstarred while it is open stays listed until the filter is toggled or the sheet reopened; with no store,
 neither shows. In History these are the same native-id item stars and
 the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. Seen-ness stays in
 this page's memory: a reload starts fresh. A tap on a row closes the sheet and jumps straight to it
@@ -3705,7 +3710,8 @@ round under way is amber ⋯ ↓ until its receipt; ↓ Latest leaves the round 
 bottom); an interrupted round counts until its last row is seen; nothing is seen under the maximized text box or while
 the page is hidden; ⤒ First then ↓ Latest keeps an unseen round unseen; on the desktop, Follow on and a hidden 💬 the same.
 The pill's tap opens the rounds sheet (phone) or panel (desktop): every round, the first unseen
-ringed; what woke each (a doorbell by its pending task's command from the live state, a timer by its task row's run id,
+ringed, exactly the rounds the pill counts marked ● New; at the end with "↑1" and the ★ filter left on, the unseen round
+still listed whole (its message row and its New reply row), on both devices; what woke each (a doorbell by its pending task's command from the live state, a timer by its task row's run id,
 an unknown task as "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was;
 a round finishing while it is open stays unseen under it and moves nothing in it; a round tapped lands at the top (a tall
 reply) and flashes a brighter red of its own (never a colour that hides its red), the rounds passed over staying unseen; Mark all seen; ↓ Latest; a round no longer loaded is read
@@ -3713,7 +3719,9 @@ around its position. The maximized text box's own pill: grey "Rounds" with nothi
 "2 new" red in the editor's top right corner beside the thumb margin, its tap opening the sheet and a round tapped there
 giving the conversation back.
 `rounds-map` loads the same actual pages: the grey pill at the newest message, Following, covering nothing; every round
-listed, unseen ones shaded, each of Dan's messages its own row in his green right above its round's reply row (↳ Reply;
+listed, an unseen round marked as one unit (its reply row's solid red ● New tag, red ring and deep red ground, the first
+unseen's ring thicker; his message row in it green with a red ● and the same ring; none on a seen row; the head's count
+in red, as many as the pill counts; the tags larger in ☀ glare), each of Dan's messages its own row in his green right above its round's reply row (↳ Reply;
 a tap shows that message, flashing a brighter green of its own, one older than the window read around it; one opening a round under way before the ⋯ Under
 way row), readable on 390 px in ☀ glare; every row's preview (a short message whole with no ⋯; a longer one its first
 two lines, a small ⋯ row and its last two lines, Dan's as tall as a reply's; an outline row past 2000 characters with its

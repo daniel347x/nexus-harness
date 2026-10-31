@@ -229,12 +229,28 @@
     check('phone: ⤒ First then ↓ Latest (the conversation read again): the round passed over is still unseen above "↑1" '+say(),
       rounds().total===1&&rounds().above===1&&pill.textContent==='↑1');
 
+    // Dan's case: at the end, "↑1", with the ★-only filter left on from earlier (the sheet remembers it). The unseen round
+    // the pill counts never vanishes: its message row and its "● New" reply row stay listed; seen unstarred rows stay out.
+    w.opcItemStars={available:true,isStarred:()=>false,async set(){return true;},subscribe:()=>()=>{},async refresh(){}};
+    pill.click();await sleep(40);el('rounds-starred').click();await sleep(40);el('rounds-close').click();await sleep(40);pill.click();await sleep(40);
+    const listed=()=>[...list.children].map(n=>(n.dataset.wake==='you'?'you':n.dataset.state)+':'+n.querySelector('.round-line').textContent.split(/[ \n]/)[0]).join();
+    const newTag=n=>n.querySelector('.round-new'),lead=list.firstElementChild,lr=list.getBoundingClientRect();
+    check('phone ★: reopened with favorites-only still on, the unseen round above stays listed whole, marked New, in view; nothing seen and unstarred ['+listed()+'] '+el('rounds-summary').textContent+' '+say(),
+      el('rounds-starred').getAttribute('aria-pressed')==='true'&&listed()==='you:Twelfth,first:Twelfth'&&lead.dataset.unseen==='first'&&
+      newTag(lead).textContent==='●'&&!newTag(lead).hidden&&newTag(li('Twelfth')).textContent==='● New'&&!newTag(li('Twelfth')).hidden&&
+      el('rounds-empty').hidden&&el('rounds-summary').textContent==='1 unseen above'&&el('rounds-summary').dataset.unseen==='true'&&pill.textContent==='↑1'&&
+      li('Twelfth').getBoundingClientRect().bottom<=lr.bottom+1&&lead.getBoundingClientRect().top>=lr.top-1);
+    el('rounds-starred').click();await sleep(40);el('rounds-close').click();await sleep(40);delete w.opcItemStars;
+
     // At the bottom, Following, a round unseen above: the sheet. A round finishing while it is open is listed, and stays
     // unseen although Following pins it on screen (the sheet covers it); the sheet keeps its height, so nothing in it moves.
     pill.click();await sleep(40);
     check('phone: at the bottom the pill\'s tap opens the sheet too: the unseen round above ringed among all the others ['+items()+'] '+el('rounds-summary').textContent,
       !sheet.hidden&&items().endsWith(',seen:Coda,seen:Eleventh,first:Twelfth,seen:Thirteenth')&&replies().length===16&&rounds().rounds.length===16&&
       el('rounds-summary').textContent==='1 unseen above');
+    check('phone: the list agrees with the pill "↑1": exactly one round marked New (its reply "● New", its message row "●"), the one the ledger counts',
+      pill.textContent==='↑1'&&rounds().total===1&&[...list.querySelectorAll('.round-new')].filter(n=>!n.hidden).map(n=>n.textContent).join()==='●,● New'&&
+      mine('Twelfth')?.dataset.unseen==='first'&&!newTag(li('Twelfth')).hidden&&newTag(li('Thirteenth')).hidden&&!mine('Thirteenth')?.dataset.unseen);
     const firstTop=list.firstElementChild.getBoundingClientRect().top,sheetHeight=panel.getBoundingClientRect().height;
     await arrive(()=>P.round('Fourteenth',{by:'run-gone'}),'Fourteenth answer');
     check('phone: a round finishing while the sheet is open: listed unseen (its task unknown: "Background task"), not seen though pinned on screen, nothing in the sheet moved '+say(),
@@ -344,10 +360,24 @@
       !dpanel.hidden&&ditems()==='seen:Alpha,seen:Beta,seen:Gamma,first:Delta,seen:Epsilon,seen:Zeta'&&de('history-rounds-summary').textContent==='1 unseen above'&&
       dd.activeElement===dli('Delta').querySelector('button')&&dli('Delta').querySelector('.round-wake').textContent==='⚙ Background task'&&
       dpanel.getBoundingClientRect().bottom<=badge.getBoundingClientRect().top&&dplace()===dbefore);
+    const dtag=n=>n.querySelector('.round-new'),dring=n=>dw.getComputedStyle(n.querySelector('.round-jump')).boxShadow;
+    check('desktop: the unseen round is marked New: a solid red "● New" tag, a thicker red ring on a deep red ground; the seen rows neither, the head in red ['+
+      [dtag(dli('Delta')).textContent,dring(dli('Delta')),dw.getComputedStyle(dli('Delta').querySelector('.round-jump')).backgroundColor,dring(dli('Gamma'))].join(' | ')+']',
+      !dtag(dli('Delta')).hidden&&dtag(dli('Delta')).textContent==='● New'&&dw.getComputedStyle(dtag(dli('Delta'))).backgroundColor==='rgb(224, 57, 46)'&&
+      dring(dli('Delta'))==='rgb(255, 143, 135) 0px 0px 0px 3px inset'&&dw.getComputedStyle(dli('Delta').querySelector('.round-jump')).backgroundColor==='rgba(255, 107, 97, 0.3)'&&
+      dtag(dli('Gamma')).hidden&&dring(dli('Gamma'))==='none'&&[...dlist.querySelectorAll('.round-new')].filter(n=>!n.hidden).length===drounds().total&&
+      de('history-rounds-summary').dataset.unseen==='true'&&dw.getComputedStyle(de('history-rounds-summary')).color==='rgb(255, 154, 146)');
     dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(60);
     check('desktop: Escape closes it exactly as it was, focus back on the pill '+dplace(),dpanel.hidden&&dplace()===dbefore&&dd.activeElement===badge);
     badge.click();await sleep(60);v.dispatchEvent(new dw.PointerEvent('pointerdown',{bubbles:true}));await sleep(60);
     check('desktop: a press outside closes it too, nothing moved '+dplace(),dpanel.hidden&&dplace()===dbefore);
+    // The ★-only filter never hides the unseen round the pill counts; seen unstarred rows stay out.
+    dw.opcItemStars={available:true,isStarred:()=>false,async set(){return true;},subscribe:()=>()=>{},async refresh(){}};
+    badge.click();await sleep(60);de('history-rounds-starred').click();await sleep(60);
+    check('desktop ★: favorites-only keeps the unseen round listed, marked New, and nothing seen and unstarred ['+ditems()+'] '+dplace(),
+      de('history-rounds-starred').getAttribute('aria-pressed')==='true'&&ditems()==='first:Delta'&&dlist.children.length===1&&!dtag(dli('Delta')).hidden&&
+      de('history-rounds-empty').hidden&&badge.textContent==='↑1');
+    de('history-rounds-starred').click();await sleep(60);de('history-rounds-close').click();await sleep(60);delete dw.opcItemStars;
 
     // Paused at the top with rounds unseen below: a click on the third jumps straight to it, an instant scroll that passes
     // over the other two, which stay unseen (above now); it is flashed, and seen once its end has been on screen.
