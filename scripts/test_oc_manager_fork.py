@@ -477,6 +477,9 @@ def test_a_forklift_keeps_the_shared_note_and_adds_its_own_stamp(native, capsys)
     assert native["forks"][0]["title"] == f"Manager-Session-227 ▸ 🚜 forklift · {TITLE}"
     assert BELLS["launch"] in native["sends"][0]["prompt"]
     assert "You are now the Manager's FORKLIFT" in native["sends"][0]["prompt"]
+    for words in (f"`🚜 Forklift · {TITLE}` (`ap_id: auto`)", "whatever your route",      # the same receipt as on Claude
+                  "its first line is the receipt's AP-ID, then that same report", "`verb: point.capture`, with `ap_id: auto`"):
+        assert words in native["sends"][0]["prompt"], words
     assert f"🚜 FORKLIFT {NEW} · fork of {ME} (Manager-Session-227)" in capsys.readouterr().out
 
 
@@ -874,7 +877,7 @@ def test_a_native_forklift_that_launched_nothing_is_4_without_reading_the_host(m
     assert oc_seat.forklift_wait(NEW, doorbell=None, max_s=60, caller=None) == oc_backend.EXIT_ATTENTION
     out = capsys.readouterr().out
     # The lookup must not raise (the native id tolerates a missing Claude host); the exit-4 line names the outcome.
-    assert f"🚜 forklift {NEW} ended" in out and "its final message above says why" in out
+    assert f"🚜 forklift {NEW} ended" in out and "its final message above says why, its receipt's AP-ID first" in out
     assert "could not check the Claude host" in out and "could not check OpenCode" not in out
     assert "Traceback" not in out
 

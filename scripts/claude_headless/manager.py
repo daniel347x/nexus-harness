@@ -130,7 +130,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   minor issues go in its final message, not a launch gate. Its writes stay its own program's records
   and one Board-row insert; no other existing AP, no Residue. Useful new local APs in the session Dock
   are allowed, slightly discouraged but encouraged when of clear value; each opens with its forklift
-  title and `cc-…` id as creator, and its final message lists every AP it created. Residue, curation,
+  title and `cc-…` id as creator, and its receipt lists every AP it created. Residue, curation,
   other steering and the rest of the Board remain yours. Both fork kinds read 🚦 PARALLEL PROGRAMS
   [ap:8TRTVQ] and route by it before launching or editing code/shared documentation: fresh
   `oc.sh view --running --records`, `oc.sh view --recent 30 --records` and git, not copied observations.
@@ -152,7 +152,9 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   you set none.** A quick fork worker's rings when it finishes and prints its final message, AP-ID
   first: read the result Anchor Point and report it to Dan. A forklift's rings
   once, when the forklift is done: with its program's launch line, or at once if it launched nothing
-  (its final message says why, or asks Dan's decision); `--doorbell program` (Dan asks to hear when a
+  (its final message says why, or asks Dan's decision). Whatever its route, a forklift also leaves one
+  receipt, a local `🚜 Forklift · ‹title›` Anchor Point in the session Dock whose AP-ID leads its final
+  message: read it, as you read a fork's `🍴 Result`. `--doorbell program` (Dan asks to hear when a
   quick program is done) then waits on that program's Conductor and rings when it stops; `--doorbell
   none` rings nothing. Only your own process ending (a restart, a crash) stops a doorbell unheard, as it
   does every doorbell; the fork runs on, and `oc.sh seat info cc-… --tail 20000` reads its result. Exit 2:

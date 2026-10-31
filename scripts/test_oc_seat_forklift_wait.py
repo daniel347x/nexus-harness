@@ -114,8 +114,9 @@ def test_a_forklift_that_ends_without_a_conductor_is_4(world, monkeypatch, capsy
     code, waits = run(world, monkeypatch, {FORK: 0})
     assert code == oc_backend.EXIT_ATTENTION and [w[0] for w in waits.calls] == [FORK]
     out = capsys.readouterr().out
-    assert f"🚜 forklift {FORK} ended without a running Conductor: its final message above says why" in out
-    assert "read [ap:" not in out
+    assert (f"🚜 forklift {FORK} ended without a running Conductor: its final message above says why, its receipt's "
+            "AP-ID first") in out
+    assert "read [ap:" not in out              # the receipt surfaces as a fork's result does: first in the final message
     assert world["registry"].log == [("arm", FORK), ("disarm", FORK)]
 
 

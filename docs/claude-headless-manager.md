@@ -481,7 +481,11 @@ or files, Project Maps, Residue and Board for conflicts or anything urgent, then
 blocker means no launch and an immediate final message; minor issues are mentioned, not a launch gate.
 Its writes remain its own program's records and one Board-row insert; no other existing AP, no Residue.
 New APs are allowed, slightly discouraged but encouraged when of clear value: local, in the session
-Dock, each opening with `Created by forklift "‹title›" (cc-…).`, all listed in its final message.
+Dock, each opening with `Created by forklift "‹title›" (cc-…).` Whatever its route (launched, steered,
+waiting, asking Dan, refused or blocked), it ends by writing one of them, its receipt `🚜 Forklift · ‹title›`
+(`ap_id: auto`): ROUTE line and comparison, `Worker:` line, Purpose, then what it launched or steered, the
+other APs it created, its choices, minor issues and any question for Dan. Its final message is the
+receipt's AP-ID, then that same report; the Manager reads the receipt as it reads a `🍴 Result`.
 Both fork kinds read PARALLEL PROGRAMS [ap:8TRTVQ] before launching or editing code/shared documentation:
 fresh `oc.sh view --running --records`, `oc.sh view --recent 30 --records` and the git overview, never conversation copies.
 The opt-in cached-root records line points to SkyView, current Briefs, StageConfiguration, quick job

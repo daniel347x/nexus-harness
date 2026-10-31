@@ -153,7 +153,7 @@ def test_the_opening_note_says_what_the_fork_is_and_is_not(forklift):
     text = note(forklift=forklift)
     for words in ("You are a fork of the Manager, doing one job for it.", "Manager-Session-219", "(tool call toolu_1)",
                   "Never run it, or any `--fork-self`, again.", "There is no socket and no job note",
-                  "your result is your final message" if forklift else "write your result, and any PARTIAL, to a local Anchor Point",
+                  "your result is your receipt and your final message" if forklift else "write your result, and any PARTIAL, to a local Anchor Point",
                   f"read {oc_seat.QUICK_RULES} now", "you do not talk to Dan" if not forklift else "You do not talk to Dan",
                   f"Never pass {MGR} to any script.", "Leave the Agent and SendMessage tools unused",
                   f"--parent-seat {NEW} --no-wait", "/mnt/e/x/manager-sessions is not your project",
@@ -167,13 +167,35 @@ def test_the_opening_note_says_what_the_fork_is_and_is_not(forklift):
                       "Project Maps, Residue and the Board", "A real blocker means do not launch",
                       "Minor issues and soft signals are not a launch gate", "only local Anchor Points",
                       "slightly discouraged but encouraged when of clear value",
-                      f'Created by forklift "X" ({NEW}).', "list every Anchor Point you create",
-                      "Edit no other existing Anchor Point", "its one Board-row insert"):
+                      f'Created by forklift "X" ({NEW}).', "your receipt is one of them and lists the others",
+                      "Edit no other existing Anchor Point", "its one Board-row insert", "🚜 Forklift · X", "ap_id: auto",
+                      "whatever your route", "STEERED, WAITING, ASK DAN, refused or blocked",
+                      "write your receipt and end at once", "its first line is the receipt's AP-ID",
+                      "the Manager reads the receipt"):
             assert words in text
     else:
         for words in ("🍴 Result · X", "ap_id: auto", "Anchor Points are encouraged, consolidated there",
                       "its first line is the result's AP-ID", "Manager reads the Anchor Point and reports it to Dan"):
             assert words in text
+
+
+@pytest.mark.parametrize("forklift", [False, True])
+def test_both_kinds_lead_the_final_message_with_the_ap_id_then_route_then_the_worker_line(forklift):
+    """One first-lines order for both kinds, as PARALLEL PROGRAMS puts ROUTE right after the first line: the AP-ID
+    (a fork's 🍴 Result, a forklift's 🚜 receipt), the ROUTE line and comparison, the Worker line; a forklift's
+    Purpose follows that line, and its final message repeats the receipt's report after the AP-ID."""
+    text = note(forklift=forklift)
+    if forklift:
+        assert "its first line is the receipt's AP-ID, then that same report." in text
+        report = text[text.index("it holds your report: "):text.index("Then end with your final message")]
+        marks = ("ROUTE line and one-sentence comparison", f"`Worker: {NEW} · forklift of Manager-Session-219",
+                 "the same Purpose paragraph", "the program root")
+    else:
+        report = text[text.index("its first line is the result's AP-ID"):]
+        marks = ("AP-ID", "ROUTE line and one-sentence comparison", f"`Worker: {NEW} · fork of Manager-Session-219")
+    at = [report.index(m) for m in marks]
+    assert at == sorted(at)
+    assert "first line `Worker:" not in text and "fixed first line" not in text
 
 
 @pytest.mark.parametrize("forklift", [False, True])
@@ -223,7 +245,28 @@ def test_every_opening_note_is_pinned_word_for_word_without_a_socket(forklift, b
             ("A quick program's `oc.sh quick` adds its own Board row.", "A quick program's `oc.sh quick` writes its own card, not a Board row."),
             ("({manager})`, then the clause's ROUTE", "({manager})`, then the same Purpose paragraph, then the clause's ROUTE"),
         )
-        for old, new in card_changes:
+        receipt_changes = (
+            ("do not launch: end at once", "do not launch: write your receipt and end at once"),
+            ("your result is your final message;", "your result is your receipt and your final message (both below);"),
+            ("so curation picks it up; list every Anchor Point you create in your final message.",
+             "so curation picks it up; your receipt is one of them and lists the others."),
+            ("repeat it in your final message immediately after the fixed first line `Worker:",
+             "repeat it in your receipt and your final message immediately after the line `Worker:"),
+            ("is not your project. End with your result as your final message, whole and under 20,000 characters: its "
+             "first line `Worker: {sid} · forklift of Manager-Session-{session} ({manager})`, then the same Purpose "
+             "paragraph, then the clause's ROUTE line and one-sentence comparison, then the program root",
+             "is not your project. At the end, whatever your route (launched, PROCEED or PROCEED+NOTE, STEERED, "
+             "WAITING, ASK DAN, refused or blocked), write your receipt: one local Anchor Point in this session's Dock, "
+             "`🚜 Forklift · {title}` (`ap_id: auto`). After its `Created by forklift` line it holds your report: the "
+             "clause's ROUTE line and one-sentence comparison, then `Worker: {sid} · forklift of "
+             "Manager-Session-{session} ({manager})`, then the same Purpose paragraph, then the program root"),
+            ("every Anchor Point you created, minor", "every other Anchor Point you created, minor"),
+            ("question for Dan. STEERED",
+             "question for Dan. Then end with your final message, whole and under 20,000 characters: its first line "
+             "is the receipt's AP-ID, then that same report. The doorbell prints that message; the Manager reads the "
+             "receipt, as it reads a fork's result. STEERED"),
+        )
+        for old, new in card_changes + receipt_changes:
             assert template.count(old) == 1
             template = template.replace(old, new, 1)
     expected = template.format(sid=NEW, manager=MGR, session="219", model="claude-opus-5-5", effort="max",
