@@ -42,6 +42,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
+from claude_headless.client import list_all
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXIT_ERROR, EXIT_NO_HOST,  # noqa: E402
                         EXIT_HANDED_OVER, EXIT_RUNNING, EXIT_UNKNOWN, LAUNCH_ROLES, HostConnection, SeatError, backend_for,
@@ -547,11 +549,11 @@ def settings_line(record: dict) -> str:
 
 
 def known_window(host: HostConnection, model: str, record: dict | None = None) -> int | None:
-    """The native context window this host has measured for `model` (any session's `context_windows`), or None."""
+    """The measured native window for `model`, from every full host record through the shared page reader."""
     from claude_headless.controls import compare_model
     rows = [record or {}]
     try:
-        rows += host.call("list", all=True) or []
+        rows += list_all(host.call)
     except SeatError:
         pass
     for row in rows:
@@ -1242,12 +1244,12 @@ def session_row(record: dict) -> dict:
 #   id=oc-claude@sessions_on_socket,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every Claude session ever started on one socket (AP-core match), newest first, as normalized rows a listing can union with OpenCode's.,
+#   comment=Every Claude session ever started on one socket (AP-core match) through the shared full-record page reader with old-host fallback; newest first as normalized rows a listing can union with OpenCode's.,
 # ]
 def sessions_on_socket(socket: str, *, host: HostConnection | None = None) -> list[dict]:
     host = host or connect(require_seats=False)
     # "Ever started": every record on the socket, at any age (the default list is two weeks plus live/busy).
-    rows = [session_row(r) for r in host.call("list", socket=socket, all=True) if same_socket(r.get("socket"), socket)]
+    rows = [session_row(r) for r in list_all(host.call, socket=socket) if same_socket(r.get("socket"), socket)]
     return sorted(rows, key=lambda r: r.get("created") or 0, reverse=True)
 
 

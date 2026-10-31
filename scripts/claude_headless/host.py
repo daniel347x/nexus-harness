@@ -1,5 +1,6 @@
 """One native owner/writer; durable supervision, never an execution/silence deadline."""
 import asyncio
+import base64
 from collections import deque
 from datetime import datetime, timezone
 import fcntl
@@ -20,6 +21,7 @@ import uuid
 
 from .store import FORGET_TABLES, JUNK_TABLES, Store, private_dir, private_file
 from .wire import PARSE_LIMIT, array_items_raw, member_raw, read_packet, write_packet
+from . import wire
 from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, user_origin
 from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page, ROW_PAGE_EVENTS
@@ -342,11 +344,11 @@ def list_program(record):
 
 # @beacon[
 #   id=opc@list_view,
-#   slice_labels=opc-basic,
+#   slice_labels=opc-basic,opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=The host list's ONE window and its modes: by default the last two weeks (LIST_WINDOW_DAYS) plus anything live or busy; a newly archived tombstone is visible for that window without changing its historical activity; all or window_days widen it; execution_ids and programs and live select at any age instead; summary drops bulky fields and socket narrows. Unknown parameters are ignored, so callers still filter.,
+#   comment=The host list's ONE selection and answer path: window plus live or busy and recent tombstones; all widens and selectors replace the window; summary and socket retain their meanings. Opt-in pages use stable identity cursors and an initial upper fence with exact wire-byte fitting; unpaged clients keep the original array. Only page candidates are completed; unknown selection parameters remain ignored.,
 # ]
-def list_view(records, params, now=None, answer=None):
+def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view', ipc_limit=None):
     """``list``'s window and optional modes over the records it would return.
 
     By default only records whose most recent turn (:func:`list_recency`) is within ``LIST_WINDOW_DAYS``, plus every
@@ -359,7 +361,33 @@ def list_view(records, params, now=None, answer=None):
     True``; ``socket`` (an AP handle; same AP core, else the same text) narrows the answer. Parameters this host does
     not know are ignored, and so is a malformed value (the default applies): callers re-filter, and an older host
     answered every full record. ``answer`` (the host's) turns each record kept into the row answered, so a narrow
-    answer builds only its own rows."""
+    answer builds only its own rows. ``paged: true`` opts into ``records/cursor/has_more`` instead of the original
+    array. Pages walk immutable native UUIDs, not mutable cache/table order or state. Their initial upper UUID
+    fences the walk; additions ahead of the cursor and inside that fence may join it, those behind it or beyond
+    the fence wait for the next enumeration. Every continuously present selected record is returned once.
+    Cursors bind the host incarnation and query; malformed, foreign or stale ones fail, never restart the walk.
+    ``limit`` is a per-page row preference (default 100), not an enumeration cap. Wire bytes can shorten a page;
+    one row that cannot fit on its own fails loudly. ``ipc_limit`` is an internal test seam, never a wire param.
+    """
+    paged = params.get('paged') is True
+    if paged:
+        # Sorting keys never depend on activity, ownership, state or SQLite's REPLACE order.
+        records = sorted(records, key=lambda r: r['native_uuid'])
+        keys = {r['native_uuid'] for r in records}
+        query = hashlib.sha256(json.dumps({k: v for k, v in params.items() if k not in ('paged', 'cursor', 'limit')},
+            sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
+        cursor = params.get('cursor')
+        after, upper = None, records[-1]['native_uuid'] if records else None
+        if cursor is not None:
+            try:
+                version, scope, selected, after, upper = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+                if (version != 1 or scope != cursor_scope or selected != query or not isinstance(after, str)
+                        or not isinstance(upper, str) or after >= upper or after not in keys or upper not in keys):
+                    raise ValueError
+            except (ValueError, TypeError, AttributeError, UnicodeError) as error:
+                raise ValueError('invalid or stale list cursor') from error
+        records = [r for r in records if (after is None or r['native_uuid'] > after)
+                   and (upper is None or r['native_uuid'] <= upper)]
     wanted = params.get('execution_ids')
     wanted = {w for w in wanted if isinstance(w, str)} if isinstance(wanted, list) else None
     programs = params.get('programs')
@@ -383,11 +411,41 @@ def list_view(records, params, now=None, answer=None):
         key = core.group(1) if core else socket_handle.strip()
         records = [r for r in records if isinstance(r.get('socket'), str) and
                    ((m.group(1) if (m := _AP_CORE.search(r['socket'])) else r['socket'].strip()) == key)]
-    if answer is not None:
-        records = [answer(r) for r in records]
-    if params.get('summary') is True:
-        records = [{**{k: v for k, v in r.items() if k not in LIST_SUMMARY_OMITS}, 'summary': True} for r in records]
-    return records
+    def row(record):
+        value = answer(record) if answer is not None else record
+        if params.get('summary') is True:
+            value = {**{k: v for k, v in value.items() if k not in LIST_SUMMARY_OMITS}, 'summary': True}
+        return value
+
+    if not paged:
+        return [row(r) for r in records]
+
+    limit = params.get('limit', 100)
+    if type(limit) is not int or limit < 1:
+        limit = 100
+    budget = wire.IPC_LIMIT if ipc_limit is None else ipc_limit
+    page, row_bytes = [], 0
+    result = {'records': page, 'cursor': None, 'has_more': False}
+    for index, record in enumerate(records):
+        value = row(record)
+        size = len(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        more = index + 1 < len(records)
+        token = base64.urlsafe_b64encode(json.dumps([1, cursor_scope, query, record['native_uuid'], upper],
+            separators=(',', ':')).encode()).decode() if more else None
+        candidate = {'records': [], 'cursor': token, 'has_more': more}
+        # This is write_packet's exact JSON spelling, including its success envelope, UTF-8 and commas.
+        overhead = len(json.dumps({'ok': True, 'result': candidate}, ensure_ascii=False,
+            separators=(',', ':')).encode('utf-8'))
+        if overhead + row_bytes + size + len(page) > budget:
+            if not page:
+                raise ValueError('one list record exceeds the IPC response limit')
+            break  # At most one lookahead row is completed but not returned.
+        page.append(value)
+        row_bytes += size
+        result.update(cursor=token, has_more=more)
+        if len(page) >= limit:
+            break
+    return result
 
 
 # @beacon[
@@ -1762,6 +1820,7 @@ class Host:
         self.startup.update(self.store.startup_timings)
         self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
+        self.list_cursor_scope = secrets.token_hex(16)  # An old host's cursor cannot resume on its replacement.
         self.rows_backfill_wake = asyncio.Event()
         self.rows_backfill_wake.set()  # Startup's queued sets join the long-lived worker after bind.
         self.store.rows_writer = self.append_rows
@@ -1824,7 +1883,7 @@ class Host:
     #   id=opc@Host.finalize_start_ready,
     #   slice_labels=opc-claude-restart,
     #   kind=ast,
-    #   comment=After late binding, asynchronously probes ordinary health/list and shares the operation's exact factual ready/notice finalizer; no early endpoint, physical recovery coordinator, native launch or semantic replay.,
+    #   comment=After late binding, asynchronously probes ordinary health and one bounded list page and shares the operation's exact factual ready/notice finalizer; no early endpoint, whole-inventory readiness dependency, physical recovery coordinator, native launch or semantic replay.,
     # ]
     async def finalize_start_ready(self):
         """Probe the EXISTING bound endpoint, then share the coordinator's factual finalizer.
@@ -1841,7 +1900,7 @@ class Host:
             try:
                 probe = self.ready_probe or Client(self.socket_path).acall
                 health = await probe('health')
-                await probe('list', all=True, summary=True)
+                await probe('list', all=True, summary=True, paged=True, limit=1)
                 record = self.observer_recovery.read(self.start_operation)
                 if (not record or not record.get('transition') or
                         record['transition'].get('start_token') != self.start_token):
@@ -3356,7 +3415,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One local verb per capability: expose default-only choice and exact account admission beside existing launch/control/recovery APIs; health and row observations remain independent of native work.,
+    #   comment=One local verb per capability: retain launch/control/recovery and default-account admission; advertise opt-in list paging on the same selection path with host-incarnation cursors. Health and row observations remain independent of native work.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
@@ -3384,6 +3443,7 @@ class Host:
                     'load': self.load_health(),
                     # `list` answers the last two weeks plus anything live or busy unless `all`/`window_days`.
                     'list_window_days': LIST_WINDOW_DAYS,
+                    'list_paging': 1,
                     # Open escalations go on a Send's receipt for every role, never a refusal (oc_* scripts
                     # read this to tell a host started before that change from one after it).
                     'escalations_at_send': 'recorded',
@@ -3492,7 +3552,8 @@ class Host:
                     return record  # a live session's state is already a fresh row of its own
                 row = self.store.fresh(*stored[key])
                 return {**row, 'reconnect_policy': RECONNECT_POLICY, **self.attention_fields(key, row)}
-            return list_view(list(chosen.values()), params, now=self.supervisor.clock(), answer=answer)
+            return list_view(list(chosen.values()), params, now=self.supervisor.clock(), answer=answer,
+                             cursor_scope=self.list_cursor_scope)
         if method == 'program_activity':
             # Wave-1 ruling R5, its own branch beside `list`'s: one pass over the records the host already holds
             # (`Store.cached_sessions`: no SQL, no decode, no copy). Nothing is capped, expired or refused.

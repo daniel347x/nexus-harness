@@ -1109,14 +1109,15 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
     """Registry rows OTHER than the newest live one whose session may still be running, on either backend → [(label,
     why)]: the one-active-Conductor rule ([ap:O2QNOF] §6) holds across OpenCode and the Claude host. A Claude-bound
     row is asked on the host (busy, background waits, a scheduled recovery or unknown ownership = running); a host
-    that does not answer leaves it unknown, which is not idle."""
+    that does not answer leaves it unknown, which is not idle. Full host records use the shared page reader."""
     found: list[tuple[str, str]] = []
     others = [x for x in rows if row_binding(x) and x is not live_row and row_backend(x) in ("opencode", "claude")]
     records: dict | None = None
     problem = ""
     if any(row_backend(x) == "claude" for x in others):
         try:
-            records = {rec.get("execution_id"): rec for rec in oc_claude.connect(require_seats=False).call("list", all=True)}
+            from claude_headless.client import list_all
+            records = {rec.get("execution_id"): rec for rec in list_all(oc_claude.connect(require_seats=False).call)}
         except oc_backend.SeatError as e:
             if not oc_backend.host_socket().exists():
                 records = {}

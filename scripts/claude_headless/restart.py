@@ -51,6 +51,8 @@ import tempfile
 import time
 import uuid
 
+from .client import list_all
+
 REFUSED_EXIT = 3
 ERROR_EXIT = 1
 DEFAULT_TIMEOUT = 120.0
@@ -224,7 +226,7 @@ def session_name(record: dict) -> str:
 #   id=opc@claude_restart_settle_unknown_levels,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Before refusing, asks the host to settle each live session held ONLY by an unknown task level (native readback; process-tree proof stop as the explicit fallback), awaits every stop's proved exit and re-reads the list. Never a blind kill.,
+#   comment=Before refusing, asks the host to settle each live session held ONLY by an unknown task level (native readback; process-tree proof stop as the explicit fallback), awaits every stop's proved exit through complete paged enumerations and re-reads the list. Old hosts retain their one-list answer; never a blind kill.,
 # ]
 def settle_unknown_levels(client, unsettled, *, witness_fn, timeout, clock, sleep, interval, lifecycle=None):
     """Ask the host to settle each session whose only hold is the unknown task level.
@@ -261,7 +263,7 @@ def settle_unknown_levels(client, unsettled, *, witness_fn, timeout, clock, slee
         wanted = {record.get("execution_id") for record in stopped}
 
         def stops_proved_gone():
-            current = {row.get("execution_id"): row for row in client.call("list", all=True) or []}
+            current = {row.get("execution_id"): row for row in list_all(client.call)}
             return all(execution_id in current and owner_proved_dead(current[execution_id])
                        and not pid_witness_alive(current[execution_id], witness_fn)
                        for execution_id in wanted)
@@ -873,7 +875,7 @@ class RestartLifecycle:
                                             source='external_coordinator')
                 if evidence:
                     try:
-                        self.client.call('list', all=True, summary=True)
+                         self.client.call('list', all=True, summary=True, paged=True, limit=1)
                     except Exception as error:
                         self.patch(fields={'service': {'state': 'unconfirmed', 'error': type(error).__name__}}, essential=False)
                         raise RestartError('replacement is alive but required list/store service is unavailable') from error
@@ -965,6 +967,9 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                        notify_manager=None, control=None, operation_id=None, lifecycle=None, initial=None) -> dict:
     """Existing native settlement/old-host stop proof, integrated with the durable lifecycle.
 
+    Each full-record read exhausts the shared paged enumeration (one original array on an old host), including
+    owner-exit polls and the final guard. No settlement predicate or physical-effect ordering changes.
+
     ``witness_fn``/``clock``/``sleep``/``kill_fn``/``starter`` are injection seams for the inert
     tests; production callers leave them alone. ``starter`` defaults to
     ``start_host_fresh(socket, state_root)`` on the inspected endpoint. ``control`` is the pane's
@@ -979,7 +984,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
     report = lifecycle.report
 
     try:
-        rows = list(client.call("list", all=True) or [])
+        rows = list_all(client.call)
     except Exception as error:  # transport only; nothing has been read or touched yet
         raise RestartRefused(
             f"no reachable host at {socket_path!r}; refusing to start a second host blindly - "
@@ -1011,7 +1016,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                 stopped = [row["session"] for row in settled if row["outcome"] == "stopped"]
                 if stopped:
                     report["phases"]["stopped_on_process_tree_proof"] = stopped
-                rows = list(client.call("list", all=True) or [])
+                rows = list_all(client.call)
                 unsettled, historical = partition_unsettled(rows)
         if account is not None and close_idle:
             capabilities = client.call('health') or {}
@@ -1049,7 +1054,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                     return all(row.get('outcome') == 'ended' for row in statuses)
                 poll_until(observer_owners_ended, timeout=timeout, clock=clock, sleep=sleep, interval=interval,
                     error=RestartRefused, message='observer shutdown still pending; real stop receipts retained in recovery index ' + operation_id)
-                rows = list(client.call('list', all=True) or [])
+                rows = list_all(client.call)
                 unsettled, historical = partition_unsettled(rows)
         if unsettled:
             detail = ("refusing to restart: unsettled work must be reviewed first - " + "; ".join(
@@ -1110,7 +1115,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
 
         if holds:
             def owners_proved_gone():
-                current = client.call("list", all=True) or []
+                current = list_all(client.call)
                 return all(owner_proved_dead(record) and not pid_witness_alive(record, witness_fn)
                            for record in current)
 
@@ -1122,7 +1127,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                          "never kill it)"))
 
         # Final guard: fresh reads immediately before the signal.
-        final_rows = list(client.call("list", all=True) or [])
+        final_rows = list_all(client.call)
         lifecycle.observe_native_exits(final_rows)
         late_unsettled, late_historical = partition_unsettled(final_rows)
         if late_unsettled:
@@ -1494,7 +1499,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One command family for guarded restart/switch and same-ID recovery/status while absent or starting; emits typed claude-restart/1 facts on every outcome and restores recorded Manager policy only after releasing the physical transition lock.,
+#   comment=One command family for guarded restart/switch and same-ID recovery/status while absent or starting; status proves list/store service with one bounded page (the original array on old hosts). Emits typed claude-restart/1 facts and restores recorded Manager policy only after releasing the physical transition lock.,
 # ]
 def main(argv=None) -> int:
     parser = build_parser()
@@ -1536,7 +1541,7 @@ def main(argv=None) -> int:
                         try:
                             reader = open_client(args)
                             health = reader.call('health')
-                            reader.call('list', all=True, summary=True)
+                            reader.call('list', all=True, summary=True, paged=True, limit=1)
                             observation['service'] = service_evidence(record['transition'], health, selector,
                                 _posix_witness, source='read_only_status')
                         except (OSError, RuntimeError):

@@ -225,6 +225,8 @@ def test_bound_host_finalizes_through_ordinary_endpoint_after_coordinator_death(
     monkeypatch.setattr(host_module, 'witness', h.witness)
     async def probe(method, **kw):
         probes.append(method)
+        if method == 'list':
+            assert kw == {'all': True, 'summary': True, 'paged': True, 'limit': 1}
         return h.client.call(method, **kw)
     host = host_module.Host(h.state_root, h.client.socket_path, operation_id=h.operation_id,
                             start_token=token, ready_probe=probe)

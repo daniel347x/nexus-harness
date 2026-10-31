@@ -289,7 +289,8 @@ from oc_binding import is_reservation, row_backend, row_binding, row_session_id 
 
 def claude_live_checker():
     """→ live(cc_id) -> bool for newest_live_row: the Claude host knows that session (a record exists, in any state, as
-    an OpenCode session exists until deleted). One host `list` per checker. A host that does not answer counts every
+    an OpenCode session exists until deleted). One complete paged enumeration per checker (one list on an old host).
+    A host that does not answer counts every
     Claude id as live (unknown is never 'gone'); no host socket file at all means no Claude session can exist."""
     known: dict = {}
 
@@ -297,9 +298,10 @@ def claude_live_checker():
         if "ids" not in known:
             import oc_backend
             import oc_claude
+            from claude_headless.client import list_all
             try:
                 host = oc_claude.connect(require_seats=False)
-                known["ids"] = {r.get("execution_id") for r in host.call("list", summary=True, all=True)}
+                known["ids"] = {r.get("execution_id") for r in list_all(host.call, summary=True)}
             except oc_backend.SeatError:
                 known["ids"] = set() if not oc_backend.host_socket().exists() else None
         return True if known["ids"] is None else sid in known["ids"]

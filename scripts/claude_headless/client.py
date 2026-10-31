@@ -18,6 +18,58 @@ def unpack(response):
     return response['result']
 
 
+def _list_requests(params):
+    """One paging/fallback state machine shared by sync and async transports."""
+    cursor, seen, records = None, set(), []
+    while True:
+        reply = yield {**params, 'all': True, 'paged': True, 'cursor': cursor}
+        if isinstance(reply, list):
+            if cursor is not None:
+                raise HostError('list reply changed format during enumeration')
+            return reply  # An old host ignores paging params and answers the complete original array.
+        if (not isinstance(reply, dict) or not isinstance(reply.get('records'), list)
+                or type(reply.get('has_more')) is not bool or 'cursor' not in reply
+                or not all(isinstance(row, dict) for row in reply['records'])):
+            raise HostError('unexpected list page shape')
+        records.extend(reply['records'])
+        if not reply['has_more']:
+            return records
+        cursor = reply['cursor']
+        if not reply['records'] or not isinstance(cursor, str) or not cursor or cursor in seen:
+            raise HostError('list cursor made no progress')
+        seen.add(cursor)
+
+
+# @beacon[
+#   id=opc@list_all,
+#   slice_labels=opc-claude-restart,opc-claude-seats,
+#   kind=ast,
+#   comment=Every host record through one caller-supplied transport: consume byte-bounded list pages or accept an old host's one complete array; shape-detect anew for each enumeration with no cached capability or retry. Repeated or malformed continuations fail rather than loop; async callers share the same state machine through alist_all.,
+# ]
+def list_all(call, **params):
+    """Enumerate through Client.call, HostConnection.call or the pane's budgeted call adapter."""
+    requests = _list_requests(params)
+    request = next(requests)
+    while True:
+        reply = call('list', **request)
+        try:
+            request = requests.send(reply)
+        except StopIteration as done:
+            return done.value
+
+
+async def alist_all(call, **params):
+    """Async transport adapter for :func:`list_all`'s exact enumeration contract."""
+    requests = _list_requests(params)
+    request = next(requests)
+    while True:
+        reply = await call('list', **request)
+        try:
+            request = requests.send(reply)
+        except StopIteration as done:
+            return done.value
+
+
 # @beacon[
 #   id=opc@ClaudeHostClient,
 #   slice_labels=opc-basic,

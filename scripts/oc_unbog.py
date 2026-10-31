@@ -27,7 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from claude_headless.client import Client  # noqa: E402
+from claude_headless.client import Client, list_all  # noqa: E402
 from claude_headless.restart import partition_unsettled, session_name  # noqa: E402
 
 AUTHORITY = ('Dan explicit operator interrupt (oc.sh unbog): ending a stuck turn so the guarded host restart '
@@ -76,7 +76,7 @@ def describe(record, reasons):
 
 
 def snapshot(client):
-    rows = list(client.call('list', all=True) or [])
+    rows = list_all(client.call)
     blocking, historical = partition_unsettled(rows)
     return rows, blocking, historical
 
@@ -102,7 +102,7 @@ def show(client):
 
 
 def interrupt(client, ids):
-    rows = {r.get('execution_id'): r for r in client.call('list', all=True) or []}
+    rows = {r.get('execution_id'): r for r in list_all(client.call)}
     for execution_id in ids:
         record = rows.get(execution_id)
         if record is None:
@@ -162,7 +162,7 @@ def stop_idle(client, execution_id):
     context MCP helper. Anything else refuses and changes nothing.
     """
     def record_now():
-        for row in client.call('list', all=True) or []:
+        for row in list_all(client.call):
             if row.get('execution_id') == execution_id:
                 return row
         return None

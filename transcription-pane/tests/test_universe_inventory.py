@@ -16,6 +16,7 @@ from oc_pins import SessionPins
 from claude_headless.host import list_view, program_activity
 from claude_reader import ClaudeReader, ReaderError
 from claude_live import ClaudeFacade, PaneHostClient
+from unittest.mock import patch
 from opencode_programs import OpenCodePrograms
 
 NOW = 1_800_000_000.0
@@ -181,6 +182,53 @@ class Inventory(unittest.TestCase):
         self.assertEqual(host.call('state', execution_id=host.records[0]['execution_id'])['execution_id'], host.records[0]['execution_id'])
         self.assertEqual(len(host.call('list', all=True)), 3)
         self.assertEqual(len(host.call('list', execution_ids=[host.records[0]['execution_id']])), 1)
+
+    def test_everything_live_consumes_pages_before_list_shape_and_name_handling(self):
+        host = FakeHost([record(n) for n in range(1, 8)])
+        real_call = host.call
+        def paged(method, **params):
+            if method == 'list':
+                self.assertTrue(params.get('paged'), 'Everything live requested an unbounded array')
+                params['limit'] = 2
+            return real_call(method, **params)
+        host.call = paged
+        facade = self.facade(host)
+        named = []
+        facade.names = object()
+        facade._attach_names = lambda records: named.append(len(records))
+        rows = self.all_rows(facade, view='all')
+        self.assertEqual({r['executionId'] for r in rows}, {r['execution_id'] for r in host.records})
+        self.assertEqual(named, [7], 'list-shaped validation/names happen once, after all host pages')
+        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 4)
+
+    def test_everything_live_old_host_uses_one_original_array_without_cached_detection(self):
+        host = FakeHost([record(n) for n in range(1, 5)])
+        real_call, old = host.call, [True]
+        def compatible(method, **params):
+            if method == 'list' and old[0]:
+                params = {k: v for k, v in params.items() if k not in ('paged', 'cursor', 'limit')}
+            elif method == 'list':
+                params['limit'] = 1
+            return real_call(method, **params)
+        host.call = compatible
+        facade = self.facade(host)
+        self.assertEqual(len(self.all_rows(facade, view='all')), 4)
+        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 1)
+        old[0] = False
+        self.assertEqual(len(self.all_rows(facade, view='all')), 4)
+        self.assertEqual(sum(method == 'list' for method, _ in host.calls), 5)
+
+    def test_every_host_page_owns_a_fresh_existing_reader_budget(self):
+        host = FakeHost([record(n) for n in range(1, 6)])
+        facade = self.facade(host)
+        deadlines = []
+        def call(client, method, *, deadline=None, **params):
+            deadlines.append(deadline)
+            return client.call(method, **{**params, 'limit': 2})
+        facade._client_call = call
+        with patch('claude_live.time.monotonic', side_effect=[100, 115, 130]):
+            self.assertEqual(len(facade._inventory_call('list', all_records=True, summary=True)), 5)
+        self.assertEqual(deadlines, [112, 127, 142])
 
     def test_cursors_bind_view_but_manager_and_live_cursors_do_not(self):
         host = FakeHost([record(n, days=1) for n in range(1, 70)])
