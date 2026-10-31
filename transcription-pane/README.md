@@ -993,7 +993,9 @@ handling; no cross-origin OPTIONS grant; no-store):
   (optional `label`): the server reads the item again through its own reader at the stamped `ref` (a key not found
   there is 409 `changed`, never a neighbour), saves it whole (`bodies/<sha256 of key>.json`, read back before the
   ACK) and answers the index; an already starred key keeps its first copy, a retained one is restored exactly.
-  `{schemaVersion:1,key,starred:false}` moves the entry and body to `retained`; `{schemaVersion:1,key,note}` sets the
+  `{schemaVersion:1,key,starred:true}` with no `ref` (the ★ list's Star again) only restores a retained star (404
+  `missing` for a key never saved; nothing is read). `{schemaVersion:1,key,starred:false}` moves the entry and body to
+  `retained`; `{schemaVersion:1,key,note}` sets the
   one-line note (`""` clears). `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
   (`live`: an OpenCode session that still answers, or a Claude identity for the page's own list; `history`: its
   📦 archived copy; neither: only the saved copy remains). Same `/m` origin policy as stars; no cap, expiry,
@@ -2076,6 +2078,34 @@ These tests prove the offline pane transport, not what a dictation tool typed or
 
 **Activate this safety update:** reload the pane page after saving any unsaved text externally. Only static assets
 changed; no pane/OpenCode/proxy server restart or extension reload is required for these changes.
+
+## ☆ Starred items (one message or tool call)
+
+A ☆ saves one exact item for good: one tap, no confirmation, the whole item as its reader returns it, keyed by its
+permanent id (`item_keys.py`; the store and routes are under `/api/item-stars` above). It is independent of session ★,
+program ★ and trimming: a starred item never keeps its program or conversation from being trimmed.
+
+- **Where the ☆ is.** On `/m`: in each message head beside 🔊 ⧉, on each tool bar (its tap never opens or closes the
+  bar) and in an opened tool's top row beside Wrap and Refresh. A row still streaming, thinking, notices and an old pane
+  server show none. Gold ★ once starred; a second tap unstars. With the keyboard up a ☆ tap keeps the keyboard and the
+  keyboard shell's press hold, like the composer's buttons. The desktop ☆ placements are documented with the viewer.
+- **★ Starred list.** `/m` Chat ⋯ → ★ Starred (opening at This conversation), Programs' global ⋯ → ★ Starred (All, in
+  /m's sheet), the desktop ribbon's ★ Starred (This conversation) and its global ⋯ (All): a full-screen sheet on the
+  phone, a pop-over on the desktop (`item-stars.js` `openList`, one renderer). This conversation / This program / All
+  (This program only where the conversation's program is known), a text filter, newest star first. Each entry: 🔧 tool ·
+  status or 💬 who, the excerpt, where and when, its note. Tapping it shows the saved copy with Copy; **Show in
+  conversation**; **⧉ For a Manager** copies a Markdown block (what, where with its session id and program, when, the
+  note, the key, the excerpt); **Note** sets one line; **Unstar** keeps the entry listed, dimmed, until the list closes,
+  and **Star again** restores it exactly (saved copy and note).
+- **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
+  without ever changing the Send target or the draft: on `/m` another Manager opens as a viewed session (✕ returns; its
+  own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
+  the viewer opens it view-only (`showStar`, `showTurn`, `browse`'s `state.viewOnly`, shown as "· view only" in the
+  ribbon) and stays so through its own Reload, scope changes and reconnects, until a deliberate ▤ in the list, another
+  conversation or Use as Send / Refine target. The row (or tool bar) carrying that exact key is flashed, a few pages after
+  its starred position at most; if no row carries it, it says the item is not there, never showing a neighbour. A
+  conversation no longer live opens its 📦 History copy; found nowhere, the saved copy remains.
+- **Activation:** server routes and stamping need the pane-server restart; the page parts need a reload.
 
 ## Read Aloud (🔊 on a conversation turn)
 
@@ -3567,6 +3597,17 @@ reply) and flashes, the rounds passed over staying unseen; Mark all seen; ↓ La
 around its position. The maximized text box's own pill: hidden with nothing new, ⋯ amber for a round under way, "2 new"
 red in the editor's top right corner beside the thumb margin, its tap opening the sheet and a round tapped there giving
 the conversation back.
+`item-stars` loads the actual `/m` page and the actual desktop viewer (in a frame named as the editor's, so targeting is
+observable) with `item-stars.js` against inert readers whose rows carry stamped stars and a fake `/api/item-stars`: a
+☆ only on settled heads and tool bars (none while streaming), thumb-sized without lifting a head; one tap posts that
+item's key, ref and label, nothing moved; the bar's ☆ never opens the bar and the opened top row shows the same ★; a failed
+save rolls back with its note; with the keyboard up a ☆ press keeps the keyboard and holds the shell until its click; ⋯ →
+★ Starred opens the full-screen sheet at This conversation, All, the filter, the saved copy, ⧉ For a Manager, a note,
+Unstar kept listed and Star again without a ref; Show in conversation for a missing item says so and flashes nothing, for
+another Manager opens it as a viewed session at exactly the starred row with the selection, saved target and draft
+unchanged; Programs' opener and Escape. On the desktop a deliberate open targets (the control), the ribbon's ★ and the
+global ⋯ open the pop-over, and Show in conversation opens the other Manager view only at exactly the starred row with
+no target action, through its Reload too, until Use as Send / Refine target.
 `?app=` loads another `m.js` for a before/after comparison. `phone-caret.html` taps the actual `/m` text box for
 real at the end of a long draft scrolled to its end: the caret lands in the last paragraph, and nothing under the finger
 ever changes (iOS places the caret after the focus event, possibly later still; Chrome resolves the click earlier and cannot

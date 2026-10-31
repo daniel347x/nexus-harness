@@ -1,0 +1,300 @@
+<!doctype html><meta charset="utf-8"><title>☆ item stars: the phone ☆, the ★ Starred list on both surfaces, the read-only Show in conversation — actual /m page and desktop viewer, inert readers</title>
+<style>body{margin:0}#phone{width:390px;height:844px;border:0}#claude-sessions-frame{width:1100px;height:760px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><iframe id="claude-sessions-frame" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
+<script>
+// One tap on a ☆ saves that exact item (its reader's stamped star), never opening a tool bar, moving the conversation or
+// dropping the keyboard; the ★ list (This conversation / This program / All, filter, saved copy, note, ⧉ For a Manager,
+// Unstar / Star again) opens from Chat ⋯ and Programs' ⋯ on the phone, the ribbon and the global ⋯ on the desktop; its Show in
+// conversation opens the conversation read-only at the row carrying the key and never changes the Send target or the draft.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
+  // ---- the item store, as /api/item-stars answers (one per page): captures by key + ref, unstar keeps it retained,
+  // a star with no ref only restores, notes, saved copies and resolve.
+  const store=()=>({stars:{},retained:{},bodies:{},items:{},posts:[],fail:0,rev:1});
+  const route=(S,url,init)=>{
+    const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),of=key=>key.slice(5,key.indexOf('@'));
+    const ok=data=>({status:200,data}),err=(status,code,error)=>({status,data:{schemaVersion:1,status:code,error:error || code}});
+    const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || null,revision:String(S.rev),stars:S.stars});
+    if(u.pathname==='/api/item-stars/resolve'){const session=of(q.key),uuid=session.slice('claude:cc-'.length);
+      return ok({schemaVersion:1,key:q.key,session,seq:(S.stars[q.key] || S.retained[q.key])?.seq ?? null,live:{backend:'claude',executionId:'cc-'+uuid,uuid,agentId:null,verified:false},history:null});}
+    if(!init?.method || init.method==='GET'){
+      if(q.key){const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
+      return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars});
+    }
+    const body=JSON.parse(init.body);S.posts.push(body);
+    if(S.fail){S.fail--;return err(409,'changed','that message is no longer where it was');}
+    if('note' in body){const e=S.stars[body.key];if(!e)return err(404,'missing');if(body.note)e.note=body.note;else delete e.note;S.rev++;return ok(reply(body.key));}
+    if(body.starred===false){if(S.stars[body.key]){S.retained[body.key]=S.stars[body.key];delete S.stars[body.key];S.rev++;}return ok(reply(body.key));}
+    if(S.stars[body.key])return ok({...reply(body.key),saved:'existing'});
+    if(S.retained[body.key]){S.stars[body.key]=S.retained[body.key];delete S.retained[body.key];S.rev++;return ok({...reply(body.key),saved:'restored'});}
+    if(typeof body.ref!=='string')return err(404,'missing','that item is not in the ★ history');
+    const item=S.items[body.key];if(!item)return err(409,'changed');
+    S.stars[body.key]={...item.entry,session:of(body.key),label:body.label || {},pinned_at:Date.now()/1000};S.bodies[body.key]=item.body;S.rev++;
+    return ok({...reply(body.key),saved:'captured'});
+  };
+  // A conversation's rows with the stars their reader stamps (none on a streaming row); every starrable item registered.
+  const conversation=(S,uuid,label)=>{const E=[],session='claude:cc-'+uuid;
+    const add=(kind,extra={})=>{const n=E.length,e={uuid:label+'-u'+n,recordRef:label+'-r'+n,scope:'main',seq:n,kind,status:'stored',text:'',calls:[],partial:false,time:1760000000+n*10,...extra};E.push(e);return e;};
+    const star=(e,message,text)=>{const key='item:'+session+'@'+message;e.star={key,ref:'r1.'+label+'.'+e.seq};
+      S.items[key]={entry:{kind:'message',role:e.kind,time:e.time,excerpt:text.slice(0,200),availability:'full',seq:e.seq},body:{kind:'message',text}};return key;};
+    const tool=(message,id,input)=>{const e=add('assistant'),key='item:'+session+'@'+message+'/'+id;
+      e.calls=[{block:0,id,name:'Bash',callRef:'cr-'+label+e.seq,inputBytes:10,outputBytes:12,status:'stored',previewData:{command:input},time:e.time,star:{key,ref:'r1.'+label+'.'+e.seq}}];
+      S.items[key]={entry:{kind:'call',role:'assistant',tool:'Bash',status:'stored',time:e.time,excerpt:input,availability:'full',seq:e.seq},body:{kind:'call',name:'Bash',status:'stored',input,output:'all green'}};
+      add('user');return key;};
+    return {E,add,star,tool,session};};
+  const pin=(S,key,label)=>{S.stars[key]={...S.items[key].entry,session:key.slice(5,key.indexOf('@')),label,pinned_at:1760000500};S.bodies[key]=S.items[key].body;};
+  try {
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars]=await Promise.all([
+      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
+      'vendor/highlight.min.js','diff-view.js','item-stars.js'].map(read));
+    // ---------------------------------------------------------------- the phone (/m): Managers A (selected) and B
+    const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
+      scopes:[{label:'main',scopeRef:'main-'+uuid}],title,createdAt:created,lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
+    const A=manager(ua,'Manager A','2026-10-20T10:00:00Z'),B=manager(ub,'Manager B','2026-10-19T10:00:00Z');
+    const CA=conversation(PS,ua,'A'),CB=conversation(PS,ub,'B');
+    const userKey=CA.star(CA.add('user',{text:'Please check the build'}),'A-u0','Please check the build');
+    const callKey=CA.tool('msg_A1','toolu_A1','make test');
+    const finalKey=CA.star(CA.add('assistant',{text:'The build is green.'}),'msg_A3','The build is green.');
+    CA.add('assistant',{text:'Still writ',partial:true});
+    for(let n=0;n<130;n++){const e=CB.add(n%2?'assistant':'user',{text:n===5?'B answer five':'B message '+n});CB.star(e,'msg_B'+n,e.text);}
+    const bKey='item:'+CB.session+'@msg_B5',ghostKey='item:'+CB.session+'@msg_gone';
+    pin(PS,bKey,{title:'Manager B',role:'Manager'});
+    PS.items[ghostKey]={entry:{kind:'message',role:'assistant',time:1760000070,excerpt:'A reply since rewritten',availability:'full',seq:7},body:{kind:'message',text:'A reply since rewritten'}};
+    pin(PS,ghostKey,{title:'Manager B',role:'Manager'});
+    window.itemStarsPhone=(url,init)=>route(PS,url,init);
+    window.phoneFixture={A,B,EA:CA.E,EB:CB.E,requests:[],errors:[],clip:''};
+    const mock=`
+      const fixture=parent.phoneFixture;
+      addEventListener('error',e=>fixture.errors.push(e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,300)));
+      const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{fixture.clip=text;}}});
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
+        setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      window.fetch=async(url,init)=>{
+        url=String(url);fixture.requests.push(url);
+        if(url.startsWith('/api/item-stars')){const r=parent.itemStarsPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+        const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid});
+        const m=q.sessionRef===fixture.B.sessionRef || q.executionId===fixture.B.executionId?fixture.B:fixture.A,E=m===fixture.B?fixture.EB:fixture.EA;
+        let data;
+        if(url.startsWith('/api/claude/sessions'))data=env({sessions:[fixture.A,fixture.B],hasMore:false,status:'complete'});
+        else if(url.startsWith('/api/claude/state'))data=env({...who(m),capabilities:m.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false}});
+        else if(url.startsWith('/api/claude/tool-record'))data=env({callRef:q.callRef,fileEpoch:q.fileEpoch,input:'make test',output:'all green',status:'stored',inputFinal:true,inputBytes:9,outputBytes:9});
+        else if(url.startsWith('/api/claude/events')){
+          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
+          const end=Math.min(E.length,at+100),more=end<E.length;
+          data=env({...who(m),sessionRef:m.sessionRef,scopeRef:m.scopes[0].scopeRef,fileEpoch:'epoch',events:E.slice(at,end).map(e=>JSON.parse(JSON.stringify(e))),eventUpdates:[],
+            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end});
+        }else throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };
+    `;
+    const frame=document.getElementById('phone');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,itemStars,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);
+    const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
+    const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
+    const rowOf=text=>[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.trim()===text);
+    const starOf=text=>rowOf(text)?.querySelector('.m-head .m-star');
+    const bar=()=>el('messages').querySelector('details.m-tool');
+    await until(()=>api&&el('managers').querySelectorAll('[data-execution-id]').length===2,'Managers');
+    el('managers').querySelector('[data-execution-id="'+A.executionId+'"]').click();
+    await until(()=>settled()&&rowOf('The build is green.')&&w.opcItemStars.available,'Manager A');await sleep(40);
+    el('draft').value='my draft, untouched';el('draft').dispatchEvent(new w.Event('input'));
+    const savedTarget=()=>w.localStorage.getItem('pane_m_v1:target');
+
+    // ☆ shows only where the reader stamped a star: settled user and assistant heads, the tool bar; never a streaming row.
+    const streaming=[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.includes('Still writ'));
+    check('phone: a ☆ in each settled message head (yours and the answer) and on the tool bar; none on the row still streaming',
+      starOf('Please check the build')&&!starOf('Please check the build').hidden&&starOf('The build is green.')&&!starOf('The build is green.').hidden&&
+      bar()?.querySelector('summary .m-star')&&!bar().querySelector('summary .m-star').hidden&&streaming&&streaming.querySelector('.m-star')?.hidden!==false);
+    const hit=starOf('Please check the build').getBoundingClientRect();
+    check('phone: the head ☆ is thumb-sized (at least 34×28 CSS px) and lifts no head: '+JSON.stringify([Math.round(hit.width),Math.round(hit.height),rowOf('Please check the build').querySelector('.m-head').getBoundingClientRect().height]),
+      hit.width>=34&&hit.height>=28&&rowOf('Please check the build').querySelector('.m-head').getBoundingClientRect().height<=24);
+
+    // One tap stars that exact message: its key and ref, this conversation's display hints, no confirmation, nothing moved.
+    const top=conv.scrollTop,posts=PS.posts.length;starOf('Please check the build').click();
+    await until(()=>w.opcItemStars.isStarred(userKey)&&!PS.posts.slice(posts).length===false,'star');await sleep(30);
+    const post=PS.posts.at(-1);
+    check('phone: one tap stars the message: its stamped key and ref, label Manager A, gold ★, the conversation unmoved '+JSON.stringify(post),
+      post.key===userKey&&post.ref==='r1.A.0'&&post.starred===true&&post.label?.title==='Manager A'&&post.label?.role==='Manager'&&
+      starOf('Please check the build').textContent==='★'&&starOf('Please check the build').classList.contains('opc-starred')&&conv.scrollTop===top&&d.activeElement!==el('draft'));
+    // The tool bar's ☆: the call itself, and the bar stays closed.
+    bar().querySelector('summary .m-star').click();await until(()=>w.opcItemStars.isStarred(callKey),'call star');await sleep(30);
+    check('phone: the tool bar\'s ☆ stars that call (its own key) and never opens the bar',PS.posts.at(-1).key===callKey&&!bar().open&&
+      bar().querySelector('summary .m-star').textContent==='★');
+    bar().querySelector('summary').click();await until(()=>bar().open&&bar().querySelector('.m-tool-top .m-star'),'bar opened');await sleep(60);
+    check('phone: the opened tool\'s top row carries the same ★ (one call, one star)',bar().querySelector('.m-tool-top .m-star').textContent==='★'&&!bar().querySelector('.m-tool-top .m-star').hidden);
+    bar().querySelector('summary').click();await sleep(20);
+
+    // A failed save rolls the ★ back and says why.
+    PS.fail=1;starOf('The build is green.').click();await sleep(80);
+    check('phone: a failed save rolls the ★ back to ☆ and says why',!w.opcItemStars.isStarred(finalKey)&&starOf('The build is green.').textContent==='☆'&&
+      d.querySelector('.opc-star-note')?.dataset.error==='true'&&/Star not saved/.test(d.querySelector('.opc-star-note').textContent));
+
+    // The keyboard and the bell's press hold: with the text box's keyboard up, a ☆ press keeps the keyboard (its pointerdown
+    // is held) and holds the shell until its click, like the composer's buttons.
+    const press=node=>{const e=new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,isPrimary:true,button:0});node.dispatchEvent(e);return e.defaultPrevented;};
+    w.focus();w.visualViewport.height=w.innerHeight-320;el('draft').focus();await sleep(20);
+    const shellOn=d.body.dataset.thumb==='on',keptStar=press(starOf('The build is green.'));
+    el('draft').blur();await sleep(10);const held=d.body.dataset.thumb==='on';
+    d.dispatchEvent(new w.MouseEvent('click',{bubbles:true}));await sleep(10);const released=d.body.dataset.thumb!=='on';
+    el('draft').focus();await sleep(10);press(rowOf('The build is green.').querySelector('.m-prose'));el('draft').blur();await sleep(10);
+    const plainOff=d.body.dataset.thumb!=='on';
+    check('phone: with the keyboard up a ☆ press keeps the keyboard and holds the shell until its click (a press on the prose does not) '+JSON.stringify({shellOn,keptStar,held,released,plainOff}),
+      shellOn&&keptStar&&held&&released&&plainOff);
+    w.visualViewport.height=w.innerHeight;w.visualViewport.dispatchEvent(new w.Event('resize'));await sleep(10);
+
+    // ⋯ → ★ Starred: a full-screen sheet at This conversation (this Manager's two stars, not B's).
+    const sheet=el('stars'),items=()=>[...sheet.querySelectorAll('.opc-stars-item')],keys=()=>items().map(n=>n.dataset.key);
+    const scope=name=>sheet.querySelector('[data-scope="'+name+'"]');
+    check('phone: ⋯ shows ★ Starred once the server has item stars',!el('stars-open').hidden);
+    el('more').click();await sleep(10);el('stars-open').click();await sleep(40);
+    const sb=sheet.getBoundingClientRect();
+    check('phone: ★ Starred opens a full-screen sheet at This conversation: this Manager\'s own stars, newest first ['+keys().join(' | ')+']',
+      !sheet.hidden&&sb.top<=1&&sb.height>=w.innerHeight-2&&scope('conversation').getAttribute('aria-checked')==='true'&&
+      keys().join()===[callKey,userKey].join()&&scope('program').hidden&&el('more-menu').hidden);
+    check('phone: each entry says what it is, the excerpt, where and when ['+items().map(n=>n.querySelector('.opc-stars-what').textContent).join(' | ')+']',
+      items()[0].querySelector('.opc-stars-what').textContent==='🔧 Bash · stored'&&items()[1].querySelector('.opc-stars-what').textContent==='💬 You'&&
+      items()[1].querySelector('.opc-stars-excerpt').textContent==='Please check the build'&&/Manager A/.test(items()[1].querySelector('.opc-stars-where').textContent));
+    scope('all').click();await sleep(20);
+    check('phone: All lists every star, other conversations included ['+keys().length+']',keys().length===4&&keys().includes(bKey));
+    const filter=sheet.querySelector('.opc-stars-filter');filter.value='five';filter.dispatchEvent(new w.Event('input'));await sleep(20);
+    check('phone: the filter narrows to what matches ['+keys().join()+']',keys().join()===bKey);
+    filter.value='';filter.dispatchEvent(new w.Event('input'));await sleep(20);
+    // A keyboard press in the sheet's own filter still takes the keyboard there.
+    w.visualViewport.height=w.innerHeight-320;el('draft').focus();
+    check('phone: a press on the sheet\'s filter is never held (the field takes the keyboard); its buttons are',!press(filter)&&press(scope('all')));
+    d.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true}));el('draft').blur();w.visualViewport.height=w.innerHeight;w.visualViewport.dispatchEvent(new w.Event('resize'));await sleep(10);
+    // A tap shows the saved copy, whole, with Copy.
+    const item=key=>items().find(n=>n.dataset.key===key);
+    item(callKey).querySelector('.opc-stars-head').click();await until(()=>item(callKey)?.querySelector('.opc-stars-saved-text'),'saved copy');
+    check('phone: tapping an entry shows its saved copy: the call\'s input and output ['+item(callKey).querySelector('.opc-stars-saved-text').textContent.replace(/\n/g,'⏎')+']',
+      /^Bash · stored⏎⏎INPUT⏎make test⏎⏎OUTPUT⏎all green$/.test(item(callKey).querySelector('.opc-stars-saved-text').textContent.replace(/\n/g,'⏎')));
+    // ⧉ For a Manager: a Markdown block with what, where, when and the key.
+    item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
+    check('phone: ⧉ For a Manager copies what was flagged, where, when and the key ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',
+      phoneFixture.clip.startsWith("**★ Starred message** · Dan's")&&phoneFixture.clip.includes('session `cc-'+ua+'`')&&phoneFixture.clip.includes('`'+userKey+'`')&&
+      phoneFixture.clip.includes('> Please check the build'));
+    // Note: one line of his own, shown in the list.
+    item(userKey).querySelector('.opc-stars-note-edit').click();await sleep(20);
+    const noteInput=item(userKey).querySelector('.opc-stars-noteedit input');noteInput.value='ask about flaky tests';
+    item(userKey).querySelector('.opc-stars-noteedit').requestSubmit();await until(()=>item(userKey)?.querySelector('.opc-stars-note'),'note');
+    check('phone: a note is saved (one POST) and shown on the entry',PS.posts.at(-1).note==='ask about flaky tests'&&item(userKey).querySelector('.opc-stars-note').textContent==='📝 ask about flaky tests');
+    // Unstar keeps the entry listed until close; Star again restores it exactly (no ref sent: never read again).
+    item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>!w.opcItemStars.isStarred(userKey),'unstar');await sleep(20);
+    const after=item(userKey);
+    check('phone: Unstar keeps the entry listed, dimmed, with Star again; the head ☆ goes back to ☆',after?.dataset.unstarred==='true'&&
+      after.querySelector('.opc-stars-toggle').textContent==='☆ Star again'&&starOf('Please check the build').textContent==='☆'&&PS.posts.at(-1).starred===false);
+    after.querySelector('.opc-stars-toggle').click();await until(()=>w.opcItemStars.isStarred(userKey),'star again');await sleep(20);
+    check('phone: Star again restores it exactly (no ref sent), note kept ',PS.posts.at(-1).starred===true&&!('ref' in PS.posts.at(-1))&&
+      item(userKey)?.dataset.unstarred!=='true'&&PS.stars[userKey].note==='ask about flaky tests'&&starOf('Please check the build').textContent==='★');
+
+    // Show in conversation: an item that is gone says so, never a neighbour.
+    item(ghostKey).querySelector('.opc-stars-show').click();
+    await until(()=>/not in this conversation any more/.test(el('read-status').textContent),'gone item');await sleep(30);
+    check('phone: Show in conversation for an item that is no longer there says so, flashes nothing; Send target and draft unchanged',sheet.hidden&&
+      !d.querySelector('.m-flash')&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
+    await api.leaveViewer();await until(()=>settled()&&rowOf('The build is green.'),'back to A');
+    // Another Manager's star: opened read-only (a viewed session), the starred row itself flashed, Send and the draft untouched.
+    api.starred('all');await sleep(30);
+    item(bKey).querySelector('.opc-stars-show').click();
+    await until(()=>settled()&&d.querySelector('.m-flash'),'jump to B');await sleep(30);
+    const flashed=d.querySelector('.m-flash');
+    check('phone: Show in conversation opens another Manager read-only at exactly the starred row: viewed, not selected, the draft and saved target as they were '+
+      JSON.stringify({viewing:api.state.viewing?.executionId,selected:api.state.selected,from:chat().from,flashed:flashed?.querySelector('.m-prose')?.textContent}),
+      api.state.viewing?.executionId===B.executionId&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched'&&
+      flashed?.querySelector('.m-prose')?.textContent.trim()==='B answer five'&&d.querySelectorAll('.m-flash').length===1&&chat().from===0&&!el('readonly').hidden);
+    // Programs' global ⋯ asks /m for the sheet at All.
+    w.opcStarredList();await sleep(30);
+    check('phone: Programs\' ⋯ → ★ Starred opens the same sheet at All',!sheet.hidden&&scope('all').getAttribute('aria-checked')==='true');
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
+    check('phone: Escape closes the sheet',sheet.hidden&&!d.body.classList.contains('m-stars-open'));
+    check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
+
+    // ---------------------------------------------------------------- the desktop viewer inside its editor frame
+    const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
+      read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
+    const DS=store(),u1='11111111-1111-4111-8111-111111111111',u2='22222222-2222-4222-8222-222222222222';
+    const C1=conversation(DS,u1,'D1'),C2=conversation(DS,u2,'D2');
+    const d1Key=C1.star(C1.add('user',{text:'Desktop question one'}),'D1-u0','Desktop question one');C1.star(C1.add('assistant',{text:'Desktop answer one'}),'msg_D1','Desktop answer one');
+    for(let n=0;n<130;n++){const e=C2.add(n%2?'assistant':'user',{text:n===5?'D2 answer five':'D2 message '+n});C2.star(e,'msg_D2_'+n,e.text);}
+    const d2Key='item:'+C2.session+'@msg_D2_5';
+    pin(DS,d1Key,{title:'Manager-Session-1',role:'Manager'});pin(DS,d2Key,{title:'Manager-Session-2',role:'Manager'});
+    window.itemStarsDesk=(url,init)=>route(DS,url,init);
+    const hellos=[];addEventListener('message',e=>{if(e.data?.type==='hello')hellos.push(e.data);});
+    window.deskFixture={E1:C1.E,E2:C2.E,errors:[],requests:[]};
+    const dmock=`
+      window.fixture=parent.deskFixture;
+      addEventListener('error',e=>fixture.errors.push(e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
+      const envelope=x=>({schemaVersion:1,backend:'claude',...x});
+      const session=(n,uuid,created)=>({sessionRef:'s'+n,uuid,title:'Manager-Session-'+n,sessionLabel:'Manager-Session-'+n,cwd:'/work',source:'host',role:'Manager',state:'ready',lifecycle:'live',
+        executionId:'cc-'+uuid,generation:1,createdAt:created,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+n,label:'main'}]});
+      const S=[session(1,'${u1}',1002),session(2,'${u2}',1001)];
+      window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
+        if(url.startsWith('/api/item-stars')){const r=parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        const q=Object.fromEntries(new URL(url,'http://x').searchParams);
+        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
+        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
+        else if(url.startsWith('/api/claude/events')){
+          const n=q.sessionRef==='s2'?2:1,E=n===2?fixture.E2:fixture.E1;
+          const at=q.cursor==='delta'?E.length:q.cursor?Number(q.cursor.slice('forward-'.length)):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-90);
+          const end=Math.min(E.length,at+90),more=end<E.length;
+          data=envelope({sessionRef:'s'+n,scopeRef:'scope-'+n,fileEpoch:'epoch-'+n,leafRef:'leaf',targetRef:'target-s'+n,
+            events:E.slice(at,end).map(e=>JSON.parse(JSON.stringify(e))),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta'});
+        }
+        else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
+        else throw new Error('No live request: '+url);
+        return new Response(JSON.stringify(data));};
+    `;
+    const desk=document.getElementById('claude-sessions-frame');
+    desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,seenLatest,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+        .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>desk.onload=r);await sleep(200);
+    const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('item-stars');
+    const drow=text=>[...de('history-events').children].find(n=>n.querySelector('.event-prose')?.textContent.trim()===text);
+    const ditems=()=>[...pop.querySelectorAll('.opc-stars-item')].map(n=>n.dataset.key),dscope=name=>pop.querySelector('[data-scope="'+name+'"]');
+    await until(()=>dapi.state.inventory?.length===2&&dw.opcItemStars.available,'desktop inventory').catch(e=>{throw new Error(e.message+' ['+deskFixture.errors.join(' | ')+']');});
+    // A deliberate open of a live Manager targets it (the editor hears hello): the control for the read-only checks below.
+    await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u1));
+    await until(()=>dapi.state.session&&!dapi.state.loading&&drow('Desktop answer one'),'desktop open');await sleep(80);
+    check('desktop: a deliberate open of a live Manager targets it (the editor hears hello) ['+hellos.length+']',hellos.length>=1);
+    check('desktop: the ribbon shows ★ Starred and the global ⋯ its ★ entry once the server has item stars',!de('ribbon-stars').hidden&&
+      !!dd.querySelector('.global-menu .item-stars-open')&&!dd.querySelector('.global-menu .item-stars-open').hidden);
+    de('ribbon-stars').click();await sleep(40);
+    check('desktop: the ribbon\'s ★ opens the pop-over at This conversation ['+ditems().join(' | ')+']',!pop.hidden&&dscope('conversation').getAttribute('aria-checked')==='true'&&
+      ditems().join()===d1Key&&dscope('program').hidden);
+    dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
+    check('desktop: Escape closes it',pop.hidden);
+    dd.querySelector('.global-menu .item-stars-open').click();await sleep(40);
+    check('desktop: the global ⋯ entry opens it at All ['+ditems().length+']',!pop.hidden&&dscope('all').getAttribute('aria-checked')==='true'&&ditems().length===2);
+    hellos.length=0;
+    pop.querySelector('.opc-stars-item[data-key="'+d2Key+'"] .opc-stars-show').click();
+    await until(()=>dapi.state.session?.uuid===u2&&!dapi.state.loading&&de('history-events').querySelector('.reveal-flash'),'desktop jump').catch(e=>{throw new Error(e.message+' '+JSON.stringify({uuid:dapi.state.session?.uuid,loading:dapi.state.loading,notice:de('sessions-notice')?.textContent,status:de('history-status')?.textContent,rows:dapi.state.rows.size,viewOnly:dapi.state.viewOnly,errors:deskFixture.errors,req:deskFixture.requests.filter(u=>/events|item-stars/.test(u)).slice(-6)}));});await sleep(300);
+    const dflash=[...de('history-events').querySelectorAll('.reveal-flash')];
+    check('desktop: Show in conversation opens the other Manager view only at exactly the starred row, with no target action (no hello) '+
+      JSON.stringify({hellos:hellos.length,viewOnly:dapi.state.viewOnly,flashed:dflash.map(n=>n.querySelector('.event-prose')?.textContent),ribbon:de('ribbon-session').textContent}),
+      pop.hidden&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&dflash[0].querySelector('.event-prose')?.textContent.trim()==='D2 answer five'&&
+      /· view only$/.test(de('ribbon-session').textContent));
+    de('history-reload').click();await until(()=>!dapi.state.loading&&drow('D2 message 129'),'reload');await sleep(300);
+    check('desktop: Reload of that view-only conversation still targets nothing ['+hellos.length+']',hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2);
+    de('history-target').disabled=false;de('history-target').click();await sleep(60);
+    check('desktop: Use as Send / Refine target is the deliberate way out: view-only ends and the editor hears hello ['+hellos.length+']',hellos.length===1&&dapi.state.viewOnly===null);
+    check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
+  } catch(e) { checks.push({name:e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

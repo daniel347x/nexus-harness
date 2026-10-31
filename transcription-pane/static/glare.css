@@ -68,6 +68,8 @@
   .m-meter-sub, .m-meter-amount, .m-note, .m-usage-foot, #m-new-form label, #m-new-status, #m-new-options summary) { font-size: 14px; }
 :root[data-glare="on"] .m-meters:empty::before { font-size: 14px; }
 :root[data-glare="on"] .m-viewer-role { font-size: 13px; }
+:root[data-glare="on"] .m-star:not(.opc-starred) { color: #e3e8ef; }
+:root[data-glare="on"] #m-stars :is(.opc-stars-count, .opc-stars-when, .opc-stars-where, .opc-stars-saved-note) { font-size: 14.5px; color: #e3e8ef; }
 :root[data-glare="on"] :is(#m-status, #m-release, #m-tune-note, #m-tune-status) { font-size: 14.5px; }
 :root[data-glare="on"] :is(#m-readonly, #m-extras p, #m-setup-status) { font-size: 15px; }
 

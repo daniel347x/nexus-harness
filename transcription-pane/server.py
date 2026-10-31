@@ -2372,7 +2372,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_stars_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/item-stars and GET /api/item-stars/resolve behind the /m origin guard, with /api/pins' envelopes: the active index (rev answers unchanged), one saved copy by key, star (the item read again through its own reader by its stamped ref, saved whole and read back before the ACK), unstar (kept under retained), the one-line note, and where the item's conversation is now. No cap, expiry, rate limit or confirmation.,
+    #   comment=GET/POST /api/item-stars and GET /api/item-stars/resolve behind the /m origin guard, with /api/pins' envelopes: the active index (rev answers unchanged), one saved copy by key, star (the item read again through its own reader by its stamped ref, saved whole and read back before the ACK), star with no ref (the ★ list's Star again: restores a retained star exactly, never captures), unstar (kept under retained), the one-line note, and where the item's conversation is now. No cap, expiry, rate limit or confirmation.,
     # ]
     def _item_stars_route(self, path, query):
         """☆ items: active index, one saved copy, star/unstar/note, and the read-only Show-in-conversation lookup."""
@@ -2414,6 +2414,12 @@ class Handler(BaseHTTPRequestHandler):
                 if fields in ({'ref', 'starred'}, {'ref', 'starred', 'label'}) and args['starred'] is True and isinstance(args['ref'], str):
                     entry, saved = store.star(args['key'], lambda: self._item_capture(args['key'], args['ref'], args.get('label')))
                     reply = {'entry': entry, 'saved': saved}
+                elif fields == {'starred'} and args['starred'] is True:
+                    # The ★ list's Star again: no row to read, so only a retained (or active) star comes back.
+                    def never_saved():
+                        raise CaptureError(404, 'missing', 'that item is not in the ★ history; star it in its conversation')
+                    entry, saved = store.star(args['key'], never_saved)
+                    reply = {'entry': entry, 'saved': saved}
                 elif fields in ({'starred'}, {'ref', 'starred'}) and args['starred'] is False:
                     store.unstar(args['key'])
                     reply = {'entry': None}
@@ -2422,7 +2428,8 @@ class Handler(BaseHTTPRequestHandler):
                         raise ReaderError(404, 'missing', 'that item is not starred')
                     reply = {'entry': store.get(args['key'])[0]}
                 else:
-                    raise ValueError('an item star is {key, ref, starred: true[, label]}, {key, starred: false} or {key, note}')
+                    raise ValueError('an item star is {key, ref, starred: true[, label]}, {key, starred: true} (restore), '
+                                     '{key, starred: false} or {key, note}')
             except ValueError as error:
                 raise ReaderError(400, 'schema', str(error)) from error
             return self._json(200, {'schemaVersion': 1, 'key': args['key'], **reply,

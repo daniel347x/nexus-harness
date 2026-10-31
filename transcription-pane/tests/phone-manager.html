@@ -1196,9 +1196,9 @@
     phoneFixture.longContext=true;edit('Draft before.\n\nSELECTED passage\n\nDraft after.');box.focus();box.setSelectionRange(15,31);
     const touchDown=id=>{const e=new w.PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'});el(id).dispatchEvent(e);return e.defaultPrevented;};
     const moreKept=touchDown('more');el('more').click();
-    check('⋯ keeps the editor range and opens a small menu just above the row: Paste, What Refine sends, Re-check settings, Teams message break, Strip diagnostics, Status messages',moreKept&&d.activeElement===box&&
+    check('⋯ keeps the editor range and opens a small menu just above the row: Paste, What Refine sends, Re-check settings, Teams message break, Strip diagnostics, ★ Starred, Status messages',moreKept&&d.activeElement===box&&
       box.selectionStart===15&&box.selectionEnd===31&&!el('more-menu').hidden&&el('more').getAttribute('aria-expanded')==='true'&&
-      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-interrupt|m-paste|m-refine-view|m-recheck|m-teams|m-strip-log|m-status-history'&&touchDown('strip-log')&&touchDown('paste')&&
+      [...el('more-menu').querySelectorAll('button')].map(n=>n.id).join('|')==='m-interrupt|m-paste|m-refine-view|m-recheck|m-teams|m-strip-log|m-stars-open|m-status-history'&&touchDown('strip-log')&&touchDown('paste')&&touchDown('stars-open')&&
       el('more-menu').getBoundingClientRect().bottom<=el('actions').getBoundingClientRect().top&&el('more-menu').getBoundingClientRect().left>=0);
     const viewKept=touchDown('refine-view'),contextsBefore=phoneFixture.contexts.length,sentBeforeView=phoneFixture.providers.length;el('refine-view').click();
     rangeKeyboard(false); // the View's existing blur dismisses the OS keyboard before the full-screen sheet is measured
