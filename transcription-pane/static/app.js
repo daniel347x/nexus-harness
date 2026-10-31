@@ -110,11 +110,12 @@ function short(sid) { return sid ? sid.slice(0, 12) + '…' : ''; }
 //   id=opc-pane@retainOriginal,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Browser-local full-original recovery before Refine/Send/restore: native legacy recovery is retained; OpenCode Managers use independent uncapped per-original slots and exact readback, never cropping or evicting their long dictation.,
+//   comment=Browser-local full-original recovery: what was submitted (Send) in the bounded 10-entry / 2 MiB list. With drafts (drafts.js) a Refine's original stays with its own draft instead (its one alternate version: Undo Refine), so nothing before Refine is copied here and no unbounded OpenCode slot is made; without drafts (one box) the old before-Refine/Send/restore copies, OpenCode Managers' uncapped per-original slots included, are unchanged.,
 // ]
 function retainOriginal(text, action) {
+  if (drafts && action === 'Refine') return true;  // the draft itself keeps it until the result applies, then as its Undo Refine
   try {
-    if (state.backend === 'claude' && state.ocManagerTarget) {
+    if (!drafts && state.backend === 'claude' && state.ocManagerTarget) {
       const raw = JSON.stringify({text,action,at:new Date().toISOString()}), key = 'pane_manager_original_v1:'+crypto.randomUUID();
       ls.set(key,raw); if (ls.get(key) !== raw) throw new Error('original write readback failed');
       return true;
@@ -155,6 +156,8 @@ function showRecovery() {
     const extra=[];
     for (let i=0;i<localStorage.length;i++) { const key=localStorage.key(i); if (key?.startsWith('pane_manager_original_v1:')) extra.push(JSON.parse(ls.get(key))); }
     if (globalThis.opcOpenCodeManager) for (const op of openCodeManagerApi().entries('send')) extra.push({text:op.intent.original,action:'OpenCode Send '+op.operationId,at:new Date(op.createdAt).toISOString()});
+    // Each open draft's one alternate version: its text before its last Refine, or a Refine result it did not take.
+    if (drafts) for (const d of drafts.list()) if (d.alt) extra.push({text:d.alt.text,action:(d.alt.kind === 'original' ? 'Refine' : 'using it (a Refine result not applied)')+' · '+drafts.nameOf(d.id)+' draft',at:new Date(d.alt.at || Date.now()).toISOString()});
     const entries = [...extra.reverse(),...readOriginals()], sel = $('recovery-select');
     sel.innerHTML = '';
     entries.forEach((e, i) => sel.add(new Option(e.at + ' · before ' + e.action + ' · ' + kb(utf8len(e.text)), String(i))));
@@ -162,9 +165,15 @@ function showRecovery() {
     sel.onchange = preview; preview();
     $('recovery-restore').disabled = !entries.length;
     $('recovery-restore').onclick = () => {
-      if (state.refineAbort || state.sending) return status('wait for Refine/Send before restoring', 'err');
       const text = entries[Number(sel.value)]?.text;
       if (text === undefined) return;
+      // With drafts a restored original becomes a draft of its own: no draft is ever overwritten.
+      if (drafts) {
+        try { drafts.add(text); showActiveDraft(); $('recovery-dialog').close(); status('original restored as a draft of its own', 'ok'); }
+        catch (e) { status('not restored: ' + e.message, 'err'); }
+        return;
+      }
+      if (state.refineAbort || state.sending) return status('wait for Refine/Send before restoring', 'err');
       const box = $('transcript');
       if (box.value && box.value !== text) {
         if (!confirm('Restore this original? The current box will also be saved in recovery.')) return;
@@ -213,6 +222,87 @@ const state = {
   claudeLaunch: null, claudeReconnectRefusal: null,
   ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
 };
+// Several drafts (drafts.js, mounted by wire()): the box shows the active one; each Refine and Send keeps the draft it
+// started on. null without drafts.js (the offline fixtures, an older page): one box, exactly as before.
+let drafts = null, shownDraft = null;
+// Each draft's running Refine (key: its draft id): its AbortController, with its own deadline as ctrl.end.
+const jobs = new Map();
+function draftText(id) { return !drafts || id === drafts.activeId() ? $('transcript').value : drafts.get(id)?.text ?? null; }
+// A frozen witness's draft unchanged: its own revision with drafts, else the page's draft revision as before.
+function draftUnchanged(frozen) {
+  return drafts && frozen.draftId ? drafts.get(frozen.draftId)?.rev === frozen.draftRev : state.draftRevision === frozen.draftRevision;
+}
+function draftWho(id) {
+  if (!drafts || id === drafts.activeId() || drafts.list().length < 2) return '';
+  const name = drafts.nameOf(id); return name[0].toUpperCase() + name.slice(1) + ' draft · ';
+}
+// The active draft into the box (a chip, ＋, a delete, a sent draft, Undo Refine, a restore, another tab's change).
+function showActiveDraft() {
+  if (!drafts) return;
+  const d = drafts.active(), box = $('transcript');
+  if (shownDraft !== d.id || box.value !== d.text) {
+    clearTimeout(draftTimer); shownDraft = d.id;
+    box.value = d.text; draftChanged(); saveDraft();
+    box.setSelectionRange(d.text.length, d.text.length); box.scrollTop = box.scrollHeight;
+  }
+  syncRefine();
+}
+// The box wears the active draft's colour, flashing while that draft refines.
+function paintDraftBox() {
+  if (!drafts) return;
+  const box = $('transcript'), d = drafts.active(); if (!d) return;
+  box.style.setProperty('--dr-box', drafts.colorOf(d.id)); box.dataset.draftColor = drafts.nameOf(d.id);
+  box.dataset.draftRefining = String(jobs.has(d.id));
+}
+// The Refine slot and Send's hold follow the active draft's own Refine: its Cancel / +30s, or ✨ Refine.
+function syncRefine(doneLabel = null) {
+  if (!drafts) return;
+  const ctrl = jobs.get(drafts.activeId()) || null;
+  state.refineAbort = ctrl; state.refineTimeoutEnd = ctrl?.end ?? null;
+  if (ctrl) showRefineRunning(ctrl); else if ($('cancel-btn') || doneLabel) restoreRefineButton(doneLabel);
+  paintDraftBox(); renderTarget();
+}
+// @beacon[
+//   id=opc-pane@switchDraft,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Desktop draft chips: a tap (or ＋, id null: the empty draft) puts that draft in the box; a Refine or Send keeps running on the draft it started on, so switching never cancels or redirects one.,
+// ]
+function switchDraft(id) {
+  if (!drafts) return;
+  if (id === null) { try { drafts.openEmpty(); } catch (e) { return status(e.message, 'err'); } }
+  else if (!drafts.switchTo(id)) return;
+  showActiveDraft(); $('transcript').focus();
+}
+// A Send's exact receipt clears the draft it sent, by id, wherever the box is now; only that draft unchanged since the Send.
+// Without drafts: the saved draft, then the box, as before.
+function clearSentDraft(frozen, original) {
+  if (drafts && frozen?.draftId) {
+    const id = frozen.draftId;
+    if (id === drafts.activeId() && $('transcript').value !== original) return false;
+    if (!drafts.sent(id, frozen.draftRev, original)) return false;
+    showActiveDraft();
+    return true;
+  }
+  if (!clearSavedDraft(original)) return false;
+  $('transcript').value = ''; draftChanged(); clearTimeout(draftTimer);
+  return true;
+}
+// A chip's menu: Undo Refine / Use Refine result (swap), Copy, Delete (the menu asked once more), Restore deleted.
+async function draftAction(kind, id) {
+  try {
+    if (kind === 'swap') {
+      if (jobs.has(id)) return status('this draft is refining; wait for it or cancel it first · text kept', 'err');
+      const d = drafts.swapAlt(id); showActiveDraft();
+      status(d?.alt?.kind === 'refined' ? 'Undo Refine: the text before it is back; the refined text is one click away in the same menu' : 'the refined text is in the draft; the text before it stays in the same menu', 'ok');
+    } else if (kind === 'copy') {
+      status(await copyText(drafts.get(id)?.text || '') ? 'draft copied' : 'clipboard unavailable', 'ok');
+    } else if (kind === 'delete') {
+      const ctrl = jobs.get(id); if (ctrl) { ctrl.reason_ = 'user'; ctrl.abort(); }
+      drafts.remove(id); showActiveDraft(); status('draft deleted · hold (or right-click) any draft chip → Restore deleted draft brings it back', 'ok');
+    } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); status('deleted draft restored', 'ok'); }
+  } catch (e) { status('draft not changed: ' + e.message, 'err'); }
+}
 
 // @beacon[
 //   id=opc-pane@invalidateTarget,
@@ -226,22 +316,29 @@ function invalidateTarget() {
   state.targetValidationAbort?.abort(); state.targetValidationAbort = null;
   state.ctx = null;
   if (state.refineAbort) { state.refineAbort.reason_ = 'target'; state.refineAbort.abort(); }
+  for (const ctrl of jobs.values()) { ctrl.reason_ = 'target'; ctrl.abort(); }  // every draft's Refine read that target
   $('ctx-info').textContent = '—'; $('cache-info').textContent = '—';
 }
 
 function draftChanged() {
   state.draftRevision++;
+  // The box's text into its draft at once (its own revision is the Refine/Send witness); the page's saved draft stays debounced.
+  if (drafts && shownDraft === drafts.activeId()) {
+    try { drafts.setText(drafts.activeId(), $('transcript').value); }
+    catch (e) { status('draft NOT saved: browser storage unavailable/full; keep the page open and save text externally', 'err'); }
+  }
 }
 
 // @beacon[
 //   id=opc-pane@freezeRefineTarget,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Freeze the selected backend-qualified Manager or legacy target with monotonic target/page/draft revisions before awaits; context outages never imply deliberate no-context.,
+//   comment=Freeze the selected backend-qualified Manager or legacy target with monotonic target/page/draft revisions (with drafts, also the draft and its own text revision) before awaits; context outages never imply deliberate no-context.,
 // ]
-function freezeRefineTarget() {
+function freezeRefineTarget(id = drafts ? drafts.activeId() : null) {
   return Object.freeze({backend: state.backend, targetRevision: state.targetRevision,
     draftRevision: state.draftRevision, pageEpoch: state.pageEpoch,
+    ...(drafts ? {draftId: id, draftRev: drafts.get(id)?.rev ?? -1} : {}),
     noContext: state.backend === 'claude' && ls.get(K.nativeNoContext, 'false') === 'true',
     target: state.backend === 'claude' ? (state.ocManagerTarget ? Object.freeze({...state.ocManagerTarget}) : state.claudeTarget ? Object.freeze({...state.claudeTarget}) : null) :
       (state.target ? Object.freeze({...state.target}) : null)});
@@ -249,7 +346,7 @@ function freezeRefineTarget() {
 
 function sameRefineTarget(frozen, draft = false) {
   if (state.backend !== frozen.backend || state.targetRevision !== frozen.targetRevision ||
-      state.pageEpoch !== frozen.pageEpoch || (draft && state.draftRevision !== frozen.draftRevision)) return false;
+      state.pageEpoch !== frozen.pageEpoch || (draft && !draftUnchanged(frozen))) return false;
   if (frozen.backend !== 'claude') return (state.target?.id || null) === (frozen.target?.id || null);
   if ((ls.get(K.nativeNoContext, 'false') === 'true') !== frozen.noContext) return false;
   if (frozen.target?.backend === 'opencode' || state.ocManagerTarget)
@@ -1160,7 +1257,7 @@ function refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser, 
   return { provider: p, model, apiKey, system, user, controller: ctrl, anthropicUser, cacheKey, routerCache: true,
     // Preserve the PC's settings read on each existing retry, without page reads inside the core.
     get thinking() { return getThink(); }, get outputTokens() { return getOutputTokens(p, model); },
-    deadline: () => state.refineTimeoutEnd };
+    deadline: () => ctrl?.end ?? state.refineTimeoutEnd };  // a draft's Refine keeps its own deadline (+30s included)
 }
 async function callOnce(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey) {
   return opcRefineCore.callOnce(refineCallOptions(p, model, apiKey, system, user, ctrl, anthropicUser, cacheKey));
@@ -1200,11 +1297,11 @@ function showRefineRunning(ctrl) {
   slot.innerHTML = '<button id="cancel-btn" class="btn btn-cancel">⏹ Cancel <span id="countdown">' + Math.floor(refineDeadlineMs() / 60000) + ':00</span></button> '
     + '<button id="plus30-btn" class="btn btn-quiet">+30s</button>';
   $('cancel-btn').onclick = () => { ctrl.reason_ = 'user'; ctrl.abort(); };
-  $('plus30-btn').onclick = () => { state.refineTimeoutEnd += 30000; };
+  $('plus30-btn').onclick = () => { if (ctrl.end) ctrl.end += 30000; state.refineTimeoutEnd += 30000; };
   const tick = setInterval(() => {
-    const el = $('countdown');
-    if (!el || !state.refineTimeoutEnd) return clearInterval(tick);
-    const s = Math.max(0, Math.ceil((state.refineTimeoutEnd - Date.now()) / 1000));
+    const el = $('countdown'), end = ctrl.end ?? state.refineTimeoutEnd;
+    if (!el || !end || (ctrl.end && state.refineAbort !== ctrl)) return clearInterval(tick);
+    const s = Math.max(0, Math.ceil((end - Date.now()) / 1000));
     el.textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
     el.style.color = s <= 30 && Math.floor(Date.now() / 500) % 2 ? 'var(--red)' : '';
   }, 250);
@@ -1226,7 +1323,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything.,
+//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything.,
 // ]
 async function refine(mode, passage) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
@@ -1244,16 +1341,25 @@ async function refine(mode, passage) {
   const apiKey = ensureKey(p);
   if (!apiKey) return;
   if (!retainOriginal(full, 'Refine')) return;
-  const ctrl = new AbortController();
-  state.refineAbort = ctrl;
-  state.refineTimeoutEnd = Date.now() + refineDeadlineMs();
-  box.readOnly = true; $('send-btn').disabled = true;
-  showRefineRunning(ctrl);
+  const ctrl = new AbortController(), id = frozen.draftId ?? null;
+  // A draft's own clipboard copies and notes: none while the box shows another draft (Dan is working there).
+  const here = () => !drafts || id === drafts.activeId(), who = () => draftWho(id);
+  if (drafts) {
+    // In the background, per draft: the box stays editable (an edit only stops the result applying), and only the
+    // draft on screen shows its Cancel / +30s and holds Send (syncRefine makes it state.refineAbort).
+    ctrl.end = Date.now() + refineDeadlineMs();
+    jobs.set(id, ctrl); drafts.mark(id, 'refining'); syncRefine();
+  } else {
+    state.refineAbort = ctrl;
+    state.refineTimeoutEnd = Date.now() + refineDeadlineMs();
+    box.readOnly = true; $('send-btn').disabled = true;
+    showRefineRunning(ctrl);
+  }
   const t0 = Date.now();
   let doneLabel = null, outcome = 'failed';
   try {
-    await copyText(target);
-    status('reading context…', 'info');
+    if (here()) await copyText(target);
+    if (here()) status('reading context…', 'info');
     if (!sameRefineTarget(frozen, true)) throw new Error('Refine target/draft changed; original retained');
     const ctx = frozen.backend === 'claude' ? (frozen.noContext ? null : await buildContext(frozen, ctrl.signal)) :
       (frozen.target ? (await refreshContext(false)) : null);
@@ -1265,43 +1371,61 @@ async function refine(mode, passage) {
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const request = refineRequest(full, a, b, usingSel, ctx);
     const { history, draftBefore, draftAfter } = request;
-    status('✨ refining ' + (sinceBreak ? 'after the last ---' : usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
+    status(who() + '✨ refining ' + (sinceBreak ? 'after the last ---' : usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
         (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context')), 'info');
     const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
-    await revalidateRefineTarget(frozen, ctrl.signal, ctx);
+    // With drafts, an edit to this draft while it ran (the target unchanged) is no failure: the edits stay and the
+    // finished result is parked below; a changed target, page or backend still fails the revalidation.
+    const edited = () => !!drafts && sameRefineTarget(frozen) && (!draftUnchanged(frozen) || draftText(id) !== full);
+    if (!edited()) await revalidateRefineTarget(frozen, ctrl.signal, ctx);
     const cleaned = (res.text || '').replace(/\s+$/, '');
     if (!cleaned.trim()) throw incompleteResponse('empty text');
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
-    const copied = await copyText(cleaned);
-    await revalidateRefineTarget(frozen, ctrl.signal, ctx);
+    const copied = here() ? await copyText(cleaned) : false;
+    if (!edited()) await revalidateRefineTarget(frozen, ctrl.signal, ctx);
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     showCost(res.cost, res.estimated, Date.now() - t0, res.cache);
-    if (box.value !== full) {
-      status('input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : '; clipboard unavailable') + unsent, 'err');
+    const next = full.substring(0, a) + cleaned + full.substring(b);
+    if (edited() || draftText(id) !== full) {
+      // Edited while it ran: the edits stay; with drafts the finished result waits in that draft's menu (Use Refine result).
+      let parked = false;
+      if (drafts?.get(id)) try { drafts.setAlt(id, next, 'refined'); drafts.mark(id, 'failed', 'Refine finished after an edit: its result is in the menu'); parked = true; } catch (_) {}
+      status(who() + 'input changed meanwhile: original/result not applied' + (copied ? '; result on clipboard' : here() ? '; clipboard unavailable' : '')
+        + (parked ? '; the result waits in the draft’s menu (hold its chip): Use Refine result' : '') + unsent, 'err');
       remindThinking(think);
       doneLabel = '⚠ Selection changed'; outcome = 'discarded';
     } else {
-      box.value = full.substring(0, a) + cleaned + full.substring(b); draftChanged();
-      box.focus({ preventScroll: true });
-      box.setSelectionRange(a, a + cleaned.length);
-      const draftSaved = saveDraft();
-      status('✨ refined ✓ · original in recovery' + (copied ? '' : ' · clipboard unavailable')
+      let draftSaved = true;
+      if (here()) {
+        box.value = next; draftChanged();
+        box.focus({ preventScroll: true });
+        box.setSelectionRange(a, a + cleaned.length);
+        draftSaved = saveDraft();
+      } else try { drafts.setText(id, next); } catch (_) { draftSaved = false; }
+      if (drafts) try { drafts.setAlt(id, full, 'original'); drafts.mark(id, chained ? null : 'refined'); } catch (_) { draftSaved = false; }
+      status(who() + '✨ refined ✓ · original ' + (drafts ? 'kept with the draft (hold its chip: Undo Refine)' : 'in recovery') + (copied || !here() ? '' : ' · clipboard unavailable')
         + (draftSaved ? '' : ' · refined draft NOT saved; keep page open/save externally'), draftSaved ? 'ok' : 'err');
       remindThinking(think);
       doneLabel = sinceBreak ? '✓ Refined after ---' : usingSel ? '✓ Replaced selection' : '✓ Refined'; outcome = 'applied';
     }
   } catch (err) {
-    if (err.userCanceled) { status('refine canceled' + unsent, 'info'); doneLabel = '✓ Canceled'; outcome = 'cancelled'; }
+    if (err.userCanceled) { status(who() + 'refine canceled' + unsent, 'info'); doneLabel = '✓ Canceled'; outcome = 'cancelled'; }
     else if (err.status === 401 || err.status === 403) { ls.del(K.key[p]); status('API key rejected (' + err.status + '): cleared, refine again to re-enter it' + unsent, 'err'); }
-    else { status('refine failed: ' + err.message + unsent, 'err'); doneLabel = '✗ Failed'; }
+    else { status(who() + 'refine failed: ' + err.message + unsent, 'err'); doneLabel = '✗ Failed'; }
+    if (drafts && outcome !== 'cancelled') drafts.mark(id, 'failed', 'Refine stopped: ' + err.message);
   } finally {
-    state.refineAbort = null; state.refineTimeoutEnd = null;
-    box.readOnly = false; $('send-btn').disabled = state.backend === 'claude';
-    restoreRefineButton(doneLabel);
-    renderTarget();
+    if (drafts) {
+      jobs.delete(id); if (drafts.get(id)?.mark === 'refining') drafts.mark(id, null);
+      syncRefine(here() ? doneLabel : null);
+    } else {
+      state.refineAbort = null; state.refineTimeoutEnd = null;
+      box.readOnly = false; $('send-btn').disabled = state.backend === 'claude';
+      restoreRefineButton(doneLabel);
+      renderTarget();
+    }
   }
   return outcome;
 }
@@ -1452,22 +1576,24 @@ function renderOpenCodeManager(fresh=false) {
 //   id=opc-pane@applyOpenCodeSendReceipt,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Exact native pending/delivered evidence can clear only the unchanged desktop page/target/draft plus exact persisted selection/draft markers; originals and old-target journals stay retained, never a reload clear or a second Send.,
+//   comment=Exact native pending/delivered evidence can clear only the unchanged desktop page/target/draft plus exact persisted selection/draft markers (with drafts: the sent draft by id and its own revision, wherever the box is now); originals and old-target journals stay retained, never a reload clear or a second Send.,
 // ]
 function applyOpenCodeSendReceipt(record) {
   const api=openCodeManagerApi();
   if (!api.acknowledged(record) || record.handledAck) return record;
   const original=record.intent.original, frozen=record.frozen;
   let note='Exact '+record.receipt.state+' receipt · original retained';
-  const unchanged=frozen && sameRefineTarget(frozen,true) && $('transcript').value === original &&
-    record.savedTarget === ls.get(K.managerTarget) && record.savedDraft === ls.get(K.managerDraft);
+  // With drafts the sent draft's own revision is the witness (a switch rewrites the page's saved-draft marker).
+  const unchanged=frozen && sameRefineTarget(frozen,true) && draftText(frozen.draftId) === original &&
+    record.savedTarget === ls.get(K.managerTarget) && (drafts && frozen.draftId ? true : record.savedDraft === ls.get(K.managerDraft));
   if (unchanged && !record.draftSaveFailed) {
     try {
       ls.set(K.lastSent,record.intent.submitted);
-      if (clearSavedDraft(original)) { $('transcript').value=''; draftChanged(); clearTimeout(draftTimer); note+=' · unchanged draft cleared'; }
+      if (clearSentDraft(frozen,original)) note+=' · unchanged draft cleared';
       else note+=' · stored draft changed; kept';
     } catch (e) { note+=' · draft kept: '+e.message; }
   } else note+=' · draft/page/target changed; retained draft WAS sent, do not resend';
+  if (drafts && frozen?.draftId && !/draft cleared/.test(note)) drafts.clearLive(frozen.draftId);
   record=api.save({...record,handledAck:true,note});
   if (api.same(record.intent.target,state.ocManagerTarget) && frozen?.targetRevision === state.targetRevision)
     status('OpenCode '+note,'ok','opencode:'+record.operationId);
@@ -1479,27 +1605,30 @@ function applyOpenCodeSendReceipt(record) {
 //   kind=ast,
 //   comment=Desktop direct OpenCode Manager Send journals complete original/submitted/target/native id before one steer POST; busy and unknown context never refuse it. Exact receipt plus unchanged page/target/draft and persisted markers alone clear; a lost reply only queries.,
 // ]
-async function sendOpenCodeManager() {
-  const api=openCodeManagerApi(), original=$('transcript').value;
+async function sendOpenCodeManager(id=drafts ? drafts.activeId() : null) {
+  const api=openCodeManagerApi(), original=draftText(id) ?? '';
   if (!original.trim()) return status('nothing to send','err');
-  if (state.refineAbort || state.sending || state.targetValidationAbort) return;
-  const frozen=freezeRefineTarget(), target=frozen.target;
+  if ((state.refineAbort && (!drafts || id === drafts.activeId())) || state.sending || state.targetValidationAbort) return;
+  const frozen=freezeRefineTarget(id), target=frozen.target;
   let prior;
   try { prior=api.pending(target); }
   catch (e) { return status('OpenCode recovery: '+e.message+' · draft kept; nothing sent','err'); }
-  if (prior) { prior=await api.poll(prior); applyOpenCodeSendReceipt(prior); if (api.pending(target)) return status('This OpenCode Send is uncertain; query its receipt or use I checked — release it. Nothing resent.','info'); }
-  clearTimeout(draftTimer); const draftSaved=saveDraft();
+  if (prior) { prior=await api.poll(prior); applyOpenCodeSendReceipt(prior); if (api.pending(target)) return status(draftWho(id)+'This OpenCode Send is uncertain; query its receipt or use I checked — release it. Nothing resent.','info'); }
+  // The page's saved draft is the box's; a draft sent from the background is already stored as itself.
+  let draftSaved=true; if (!drafts || id === drafts.activeId()) { clearTimeout(draftTimer); draftSaved=saveDraft(); }
   state.sending=true; renderTarget();
+  let executing=false;
   try {
     const observed=await api.validate(target.sessionId);
-    if (!api.same(observed.target,target) || !sameRefineTarget(frozen,true) || $('transcript').value !== original) throw new Error('Manager or draft changed; nothing sent');
+    if (!api.same(observed.target,target) || !sameRefineTarget(frozen,true) || draftText(id) !== original) throw new Error('Manager or draft changed; nothing sent');
     const record=await api.begin('send',{target,original,submitted:original.trim(),delivery:'steer'},
       {frozen,savedTarget:ls.get(K.managerTarget),savedDraft:ls.get(K.managerDraft),draftSaveFailed:!draftSaved});
-    if (!sameRefineTarget(frozen,true) || $('transcript').value !== original) { api.release(record); throw new Error('Manager or draft changed before POST; prepared intent released, never sent'); }
+    if (!sameRefineTarget(frozen,true) || draftText(id) !== original) { api.release(record); throw new Error('Manager or draft changed before POST; prepared intent released, never sent'); }
+    executing=true; drafts?.mark(id,'sending');
     const result=await api.execute(record);
     if (api.acknowledged(result)) applyOpenCodeSendReceipt(result);
-    else status('OpenCode Send '+(result.receipt?.state || 'uncertain')+' · full original retained; querying this id only','info','opencode:'+result.operationId);
-  } catch (e) { status('OpenCode Send: '+e.message+' · draft retained; any saved intent is query-only','err'); }
+    else status(draftWho(id)+'OpenCode Send '+(result.receipt?.state || 'uncertain')+' · full original retained; querying this id only','info','opencode:'+result.operationId);
+  } catch (e) { if (!executing) drafts?.mark(id,'failed','OpenCode Send: '+e.message); status(draftWho(id)+'OpenCode Send: '+e.message+' · draft retained; any saved intent is query-only','err'); }
   finally { state.sending=false; renderTarget(); }
 }
 // @beacon[
@@ -2339,18 +2468,18 @@ function applyClaudeSendReceipt(op, data) {
   // Send's draft still waits for the exact replay ACK.
   if ((op.acknowledged || queued) && !op.handledAck) {
     let saved = true; try { ls.set(K.lastSent,op.submitted); } catch (_) { saved = false; }
-    const unchanged = !op.draftSaveFailed && sameRefineTarget(op.frozen,true) && $('transcript').value === op.original;
+    const unchanged = !op.draftSaveFailed && sameRefineTarget(op.frozen,true) && draftText(op.frozen?.draftId) === op.original;
     if (saved && unchanged) {
-      // Persist the cleared draft BEFORE clearing the visible editor. Quota failure preserves it.
+      // Persist the cleared draft BEFORE clearing the visible editor. Quota failure preserves it. With drafts the sent
+      // draft goes (by id; its key deleted, then its chip), wherever the box is now.
       let cleared;
-      try { cleared = clearSavedDraft(op.original); }
+      try { cleared = clearSentDraft(op.frozen, op.original); }
       catch (e) { op.note += ' · draft NOT cleared: '+e.message; saveClaudeJournal(K.claudeSend,op); return; }
-      if (cleared) {
-        $('transcript').value = ''; draftChanged(); clearTimeout(draftTimer);
-        op.note += ' · unchanged draft cleared; original retained';
-      } else op.note += ' · stored draft changed; draft retained';
+      if (cleared) op.note += ' · unchanged draft cleared; original retained';
+      else op.note += ' · stored draft changed; draft retained';
     } else op.note += !saved ? ' · last-sent NOT saved; draft retained' : op.draftSaveFailed ?
       ' · draft NOT saved at Send; draft retained' : ' · draft/page/target changed; draft retained';
+    if (drafts && op.frozen?.draftId && !/draft cleared/.test(op.note)) drafts.clearLive(op.frozen.draftId);
     op.handledAck = true; saveClaudeJournal(K.claudeSend,op);
     // Supplemental clipboard work cannot delay the exact draft/target check or steal focus.
     copyText(op.submitted);
@@ -2460,7 +2589,7 @@ async function awaitReconnectedManager(t, record, exact) {
 //   kind=ast,
 //   comment=Manager Send flushes this tab's draft and journals full original/UUID before one POST (a busy own turn takes a steer); sleeping targets reconnect first without resending unresolved UUIDs; frozen/rebound revisions and exact ACK plus unchanged persisted original guard the clear.,
 // ]
-async function sendClaude() {
+async function sendClaude(id = drafts ? drafts.activeId() : null) {
   if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · draft retained','info');
   const selected = state.claudeTarget;
   if (selected?.lifecycle === 'ended' && !reconnectableManager(selected)) return status(endedManagerText(selected),'info');
@@ -2468,7 +2597,7 @@ async function sendClaude() {
   if (state.claudeTargetError) return status('Claude Send blocked: '+state.claudeTargetError,'err');
   if (!isClaudeManager(selected) && !reconnectableManager(selected)) return status('Claude Send unavailable: only a registered Manager is writable; this target is view-only','err');
   if (state.claudeJournalError) return status('native Send blocked: '+state.claudeJournalError,'err');
-  if (state.refineAbort || state.claudeControlSending) return status('wait for Refine/control; draft retained','err');
+  if ((state.refineAbort && (!drafts || id === drafts.activeId())) || state.claudeControlSending) return status('wait for Refine/control; draft retained','err');
   let prior = pendingConversationSend(selected);
   if (prior && !reconnectableManager(selected)) {
     status('previous Send on this conversation pending/uncertain; checking its exact receipt, never resending; draft retained','err','send:'+prior.messageUuid);
@@ -2484,11 +2613,13 @@ async function sendClaude() {
         (prior.note || 'receipt unresolved')+'). Look at the conversation: if you know whether it arrived, press “I checked — release it” and Send again. It is never resent; your draft is kept.','err','send:'+prior.messageUuid);
     }
   }
-  const full = $('transcript').value, text = full.trim();
+  const full = draftText(id) ?? '', text = full.trim();
   if (!text) return status('nothing to send','err');
   // Send can return a queued steer before the ordinary 400 ms input debounce.
-  // Flush our deliberate edit now, never at ACK over another tab's newer text.
-  clearTimeout(draftTimer); const draftSaved = saveDraft(), frozen = freezeRefineTarget();
+  // Flush our deliberate edit now, never at ACK over another tab's newer text. A draft sent from the background (RA&S)
+  // is already stored as itself; the page's saved draft stays the box's.
+  let draftSaved = true; if (!drafts || id === drafts.activeId()) { clearTimeout(draftTimer); draftSaved = saveDraft(); }
+  const frozen = freezeRefineTarget(id);
   state.sending = true; renderTarget();
   let op;
   try {
@@ -2497,12 +2628,12 @@ async function sendClaude() {
     // rebind then advances the target revision, and that new exact revision (not "any")
     // is the witness every later guard requires, so an away/back retarget cancels too.
     const original = () => {
-      if (!sameRefineTarget(frozen,true) || $('transcript').value !== full)
+      if (!sameRefineTarget(frozen,true) || draftText(id) !== full)
         throw new Error('target/draft changed; check it and Send again');
     };
     const reboundExact = () => {
-      if (state.backend !== 'claude' || state.pageEpoch !== frozen.pageEpoch || state.draftRevision !== frozen.draftRevision ||
-          $('transcript').value !== full || state.targetRevision !== rebindRevision ||
+      if (state.backend !== 'claude' || state.pageEpoch !== frozen.pageEpoch || !draftUnchanged(frozen) ||
+          draftText(id) !== full || state.targetRevision !== rebindRevision ||
           state.claudeTarget?.targetRef !== t.targetRef || state.claudeTarget?.generation !== t.generation)
         throw new Error('target/draft changed after reconnect; message not sent');
     };
@@ -2554,11 +2685,12 @@ async function sendClaude() {
     // A reconnected Send freezes the *rebound* authority last, so an exact ACK may clear
     // the unchanged draft exactly as an ordinary live Send does.
     op = {schemaVersion:1,target:t,messageUuid:crypto.randomUUID(),original:full,submitted:text,at:Date.now(),
-      frozen:rebound ? freezeRefineTarget() : frozen,acknowledged:false,uncertain:true,
+      frozen:rebound ? freezeRefineTarget(id) : frozen,acknowledged:false,uncertain:true,
       ...(!draftSaved ? {draftSaveFailed:true} : {}),...(steer ? {steer:true} : {})};
     saveClaudeJournal(K.claudeSend,op); state.claudeSend = op;
     // No awaits between the final revision check, journal readback and single semantic POST.
     (rebound ? reboundExact : original)();
+    drafts?.mark(id, 'sending');
     const result = await claudeRequest('/api/claude/send',{...claudeIdentity(t),messageUuid:op.messageUuid,original:full,submitted:text,...(steer ? {steer:true} : {})});
     applyClaudeSendReceipt(op,result);
     // Settings the host could not confirm never stop a Send; the receipt line says so.
@@ -2576,6 +2708,7 @@ async function sendClaude() {
       op.note = op.refused ? 'server refused; draft retained' : 'response uncertain; querying same UUID only, never resend';
       try { saveClaudeJournal(K.claudeSend,op); } catch (_) {}
     }
+    if (!op || op.refused) drafts?.mark(id, 'failed', 'Not sent: ' + e.message);  // an uncertain reply stays → until its receipt
     if (e.reconnectRefused) status('Not sent — Claude would not reconnect '+(selected?.title || 'this Manager')+': '+e.message+
       (/New Manager/.test(e.message) ? '' : ' Way out: ＋ New Manager starts a fresh conversation (this one stays in the list).')+' Your draft is kept.','err');
     else status((op ? 'Manager Send '+(op.refused ? 'not submitted' : 'uncertain') : 'Manager Send not submitted')+': '+e.message+' · draft retained','err',
@@ -2657,17 +2790,19 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Target-discriminated Send: integrated OpenCode Managers journal one native steer and exact receipts; native Claude and legacy OpenCode follow/manual/queue keep their existing adapters and draft guards.,
+//   comment=Target-discriminated Send of one draft (the box's, or RA&S's own by id): integrated OpenCode Managers journal one native steer and exact receipts; native Claude and legacy OpenCode follow/manual/queue keep their existing adapters and draft guards.,
 // ]
-async function send() {
-  if (state.sending) return;
-  if (state.backend === 'claude' && state.ocManagerTarget) return sendOpenCodeManager();
-  if (state.backend === 'claude') return sendClaude();
+async function send(which) {
+  // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
+  const draftId = drafts ? (typeof which === 'string' && drafts.get(which) ? which : drafts.activeId()) : null;
+  if (state.sending) { if (drafts && draftId !== drafts.activeId()) status(draftWho(draftId) + 'Refine & Send stopped · another Send was in flight. Refined, not sent: Send it when that one settles', 'err'); return; }
+  if (state.backend === 'claude' && state.ocManagerTarget) return sendOpenCodeManager(draftId);
+  if (state.backend === 'claude') return sendClaude(draftId);
   const targetRevision = state.targetRevision;
-  const box = $('transcript');
-  const full = box.value, text = full.trim();
+  const box = $('transcript'), frozenDraft = freezeRefineTarget(draftId);
+  const full = draftText(draftId) ?? '', text = full.trim();
   if (!text) return status('nothing to send', 'err');
-  if (state.refineAbort) return status('a refine is running', 'err');
+  if (state.refineAbort && (!drafts || draftId === drafts.activeId())) return status('a refine is running', 'err');
   const t = state.target && { ...state.target }; // immutable target snapshot across awaits
   if (!t) return status('no session to send to: open one in CodeNomad, or pick one', 'err');
   if (state.targetSource === 'stale' && !confirm('The CodeNomad watcher has gone quiet. Send to the last known session anyway?\n\n' + t.title)) return;
@@ -2676,7 +2811,7 @@ async function send() {
   const mode = ls.get(K.targetMode, 'follow');
   const revision = state.watcher?.revision;
   const body = { text, sessionId: t.id, targetMode: mode === 'follow' ? 'follow' : 'manual', watcherRevision: revision };
-  clearTimeout(draftTimer); const draftSavedAtSend = saveDraft();
+  let draftSavedAtSend = true; if (!drafts || draftId === drafts.activeId()) { clearTimeout(draftTimer); draftSavedAtSend = saveDraft(); }
   state.sending = true;
   $('send-btn').disabled = true;
   try {
@@ -2698,10 +2833,10 @@ async function send() {
     try { ls.set(K.lastSent, text); } catch (e) { lastSaved = false; }
     const copied = await copyText(text);
     let draftSaved = draftSavedAtSend, storedChanged = false;
-    if (draftSaved && state.backend !== 'claude' && state.targetRevision === targetRevision && box.value === full) {
+    if (draftSaved && state.backend !== 'claude' && state.targetRevision === targetRevision && draftText(draftId) === full &&
+        (!drafts || draftUnchanged(frozenDraft))) {
       try {
-        if (clearSavedDraft(full)) { box.value = ''; draftChanged(); clearTimeout(draftTimer); }
-        else storedChanged = true;
+        if (!clearSentDraft(frozenDraft, full)) storedChanged = true;
       } catch (_) { draftSaved = false; }
     } // retain edits/retarget or another tab's saved text during Send
     status('📤 sent' + (body.delivery ? ' (queued)' : '') + ' → ' + t.title + (id ? '  ' + id : '') + ' · ' + r.thinking
@@ -2719,10 +2854,12 @@ async function send() {
 //   id=opc-pane@refineAndSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of the whole box, dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget).,
+//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of THAT draft whole (by id, even after the box moved to another draft), dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget).,
 // ]
 async function refineAndSend(passage) {
-  if (await refine('send', passage) === 'applied') await send();
+  // The draft it began on is the one it sends, even after the box moved to another draft meanwhile.
+  const id = drafts ? drafts.activeId() : undefined;
+  if (await refine('send', passage) === 'applied') await send(id);
 }
 // RA&S's pop-up, the phone's kind: a click on RA&S opens its two choices (while a Refine runs that click cancels it, as
 // before); a choice runs refineAndSend at once if RA&S is available, as the button itself would. A click outside, Escape
@@ -2909,11 +3046,23 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing editor's dictation, backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts; the outer divider reaches CSS pixel floors and the tool divider allows 85 percent; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
+//   comment=The existing editor's dictation (with drafts.js: the chip row, the old draft migrated into the first draft, another tab's drafts), backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts; the outer divider reaches CSS pixel floors and the tool divider allows 85 percent; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
 // ]
 function wire() {
   const box = $('transcript');
   box.value = ls.get(K.draft, ''); draftChanged();
+  // The drafts: the old single draft becomes the first (yellow) one; the box shows the active draft as it was left.
+  if (globalThis.opcDrafts && typeof document.createElement === 'function' && $('drafts')) {
+    try {
+      drafts = opcDrafts.create({prefix: 'pane_drafts_v1', page: state.pageEpoch});
+      const d = drafts.load(box.value); shownDraft = d.id;
+      if (box.value !== d.text) { box.value = d.text; draftChanged(); saveDraft(); }
+      opcDrafts.mount($('drafts'), drafts, {pick: switchDraft, add: () => switchDraft(null), act: (kind, id) => void draftAction(kind, id)});
+      drafts.onChange(what => { if (what === 'sync' && drafts.activeId() !== shownDraft) showActiveDraft(); else paintDraftBox(); });
+      globalThis.addEventListener?.('storage', e => drafts?.sync(e));
+      paintDraftBox();
+    } catch (e) { drafts = null; $('drafts').hidden = true; status('drafts unavailable (' + e.message + '); the box keeps one draft as before', 'err'); }
+  } else if ($('drafts')) $('drafts').hidden = true;
   box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;
@@ -2924,8 +3073,14 @@ function wire() {
     document.addEventListener('pointerdown', (e) => { if ($('ras-menu').hidden === false && !e.target?.closest?.('#ras-menu, #refine-send-btn')) setRasMenu(false); }, true);
   }
   $('restore-btn').onclick = () => {
+    const last = ls.get(K.lastSent);
+    if (drafts) {  // a draft of its own, so no draft (and no running Refine or Send) is touched
+      if (!last) return status('nothing sent yet', 'err');
+      try { drafts.add(last); showActiveDraft(); status('last sent message restored as a draft of its own', 'ok'); } catch (e) { status('not restored: ' + e.message, 'err'); }
+      return;
+    }
     if (state.refineAbort || state.sending) return status('wait for Refine/Send before restoring', 'err');
-    const last = ls.get(K.lastSent); if (!last) return status('nothing sent yet', 'err');
+    if (!last) return status('nothing sent yet', 'err');
     if (box.value.trim() && !confirm('Replace what is in the box with the last sent message?')) return;
     if (box.value && !retainOriginal(box.value, 'last-sent restore')) return;
     box.value = last; draftChanged(); saveDraft(); box.focus();
@@ -2968,6 +3123,7 @@ function wire() {
     catch (_) { e.target.checked = ls.get(K.nativeNoContext, 'false') === 'true'; return status('Context choice not saved; unchanged', 'err'); }
     state.ctx = null;
     if (state.refineAbort) { state.refineAbort.reason_ = 'context'; state.refineAbort.abort(); }
+    for (const ctrl of jobs.values()) { ctrl.reason_ = 'context'; ctrl.abort(); }
     renderTarget();
   };
   $('ctx-view').onclick = showRefineView;

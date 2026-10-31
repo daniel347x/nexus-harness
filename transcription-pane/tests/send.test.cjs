@@ -4,7 +4,7 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 const app = fs.readFileSync(path.join(__dirname, '../static/app.js'), 'utf8');
-const start = app.indexOf('async function send() {');
+const start = app.indexOf('async function send(');
 const end = app.indexOf('\n}', start) + 2;
 assert.ok(start >= 0 && end > start);
 
@@ -34,11 +34,13 @@ function pane({ error, busy = false, confirm = () => true, mode = 'follow', sour
     navigator: { clipboard: { writeText: async () => {} } },
     retainOriginal: () => true, copyText: async () => true,
     setTimeout: () => {}, clearTimeout() {}, refreshContext: () => {},
+    // No drafts.js here: the one box, as before (drafts.test.cjs covers several drafts).
+    drafts: null, shownDraft: null, jobs: new Map(),
   };
   // Lift the real persistence helpers too: the ordinary Send-time flush is not
   // a destructive clear, and clearSavedDraft must read the actual saved original.
-  const helpers = ['draftChanged','saveDraft','clearSavedDraft'].map(name=>{
-    const from = app.indexOf('function '+name+'() {') >= 0 ? app.indexOf('function '+name+'() {') : app.indexOf('function '+name+'(original) {');
+  const helpers = ['draftChanged','saveDraft','clearSavedDraft','draftText','draftWho','clearSentDraft','freezeRefineTarget'].map(name=>{
+    const from = app.indexOf('function '+name+'(');
     assert.ok(from >= 0); return app.slice(from,app.indexOf('\n}',from)+2);
   }).join('\n');
   vm.createContext(ctx); vm.runInContext(helpers+'\n'+app.slice(start, end), ctx);

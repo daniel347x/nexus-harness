@@ -1,0 +1,339 @@
+'use strict';
+// Several drafts at once, desktop editor and phone page alike: ONE text box on each page, the drafts as data. A row of
+// colour chips above the box, one per draft, shows each draft's colour and first words; a tap puts that draft in the box,
+// ＋ opens the empty draft, press-and-hold (or right-click) opens a chip's menu (Undo Refine / Use Refine result, Copy,
+// Delete, Restore deleted). Refine, After ---, RA&S and Send stay the pages' own and act on the draft they were started
+// on, so a draft refines or sends in the background while another one is in the box.
+//
+// Storage, per device and page (the pages pass their own prefix): one key per draft (PREFIX:<id>) and one index key
+// (PREFIX: order, active, the last deleted draft). The set of draft keys is the truth for which drafts exist: a key the
+// index does not list (another tab made it) is added back on load, so no tab can lose another's draft. Every write is
+// read back; a failed write throws, and the pages keep the text visible and say so.
+(function (root) {
+  // A fixed sequence of colours, yellow first, chosen to stay apart on the pages' dark ground; a new draft takes the first
+  // colour no open draft uses, so every draft keeps its colour until it is sent or deleted.
+  const PALETTE = [
+    ['yellow', '#f5c518'], ['cyan', '#22c7e8'], ['pink', '#ff5fa2'], ['green', '#3fcf6a'], ['orange', '#ff8a1f'],
+    ['violet', '#9b7bff'], ['red', '#ff4d4d'], ['teal', '#14b8a6'], ['lime', '#a3e635'], ['blue', '#4c8dff'],
+    ['peach', '#ffb38a'], ['magenta', '#e040fb'], ['gold', '#c9a227'], ['sky', '#7dd3fc'], ['rose', '#fb7185'],
+    ['mint', '#86efac'], ['amber', '#f59e0b'], ['lavender', '#c4b5fd'], ['coral', '#ff7a5c'], ['olive', '#9aa83a'],
+    ['indigo', '#818cf8'], ['salmon', '#fa8072'], ['aqua', '#5eead4'], ['silver', '#cbd5e1']];
+  const MAX = PALETTE.length, HOLD_MS = 480, HOLD_SLOP = 10, SENT_MS = 2500;
+  // Persisted marks survive a reload (a Refine cut off by one says so); 'sending' and 'sent' live in this page only.
+  const MARKS = new Set(['refining', 'refined', 'failed']);
+
+  // A draft's chip label: its first words, Markdown heading marks and runs of space folded away; CSS cuts it to fit.
+  function label(text) {
+    const line = String(text || '').replace(/^[\s#>*-]+/, '').replace(/\s+/g, ' ').trim();
+    return line ? line.slice(0, 40) : 'New';
+  }
+  function words(text) { const t = String(text || '').trim(); return t ? t.split(/\s+/).length : 0; }
+
+  // @beacon[
+  //   id=opc-pane@createDrafts,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The per-device draft store for one page (prefix): one verified key per draft plus an order/active index; load re-adds any draft key the index misses (another tab's), migrates the page's old single draft into the first (yellow) draft and turns a Refine a reload cut off into a stopped mark. Per-draft text revisions witness background Refine and Send; at most one empty draft, only while active; a sent draft's key goes at once and its chip shows ✓ briefly; each draft keeps one alternate version (before its last Refine, or a Refine result that arrived after an edit) for Undo Refine.,
+  // ]
+  function create({ prefix, storage = root.localStorage, page = 'page', now = () => Date.now(),
+    random = () => root.crypto.randomUUID(), later = (fn, ms) => root.setTimeout(fn, ms) } = {}) {
+    const INDEX = prefix, ITEM = prefix + ':';
+    const drafts = new Map(), live = new Map();  // id -> record; id -> {mark, note} for this page only
+    let order = [], active = null, deleted = null;
+    const listeners = new Set();
+
+    function read(key) { try { return storage.getItem(key); } catch (_) { return null; } }
+    function write(key, value) {
+      storage.setItem(key, value);
+      if (storage.getItem(key) !== value) throw new Error('browser storage readback failed');
+    }
+    function valid(d) {
+      return d && d.schemaVersion === 1 && typeof d.id === 'string' && /^[0-9a-f]{8,32}$/.test(d.id) && typeof d.text === 'string' &&
+        Number.isSafeInteger(d.color) && d.color >= 0 && d.color < MAX && Number.isSafeInteger(d.rev);
+    }
+    function persist(d) { d.updatedAt = now(); d.writer = page; write(ITEM + d.id, JSON.stringify(d)); }
+    function persistIndex() { write(INDEX, JSON.stringify({ schemaVersion: 1, order, active, deleted })); }
+    function changed(what = 'paint') { for (const fn of listeners) { try { fn(what); } catch (_) { /* a page's painter never breaks the store */ } } }
+    // A sent chip still showing its ✓ no longer holds its colour: the next draft may take it at once.
+    function freeColor(skip = null) {
+      const used = new Set([...drafts.values()].filter(d => d.id !== skip && live.get(d.id)?.mark !== 'sent').map(d => d.color));
+      for (let i = 0; i < MAX; i++) if (!used.has(i)) return i;
+      return -1;
+    }
+    function newId() { let id; do id = String(random()).replace(/-/g, '').slice(0, 12).toLowerCase(); while (drafts.has(id) || !/^[0-9a-f]{8,32}$/.test(id)); return id; }
+    function make(text = '', color = freeColor()) {
+      if (color < 0) throw new Error('All ' + MAX + ' draft colours are in use; send or delete a draft first');
+      const d = { schemaVersion: 1, id: newId(), color, text, rev: 0, createdAt: now(), updatedAt: now(), alt: null, mark: null, note: '' };
+      persist(d); drafts.set(d.id, d); order.push(d.id);
+      return d;
+    }
+    function empty(d) { return !!d && !d.text.trim() && !d.alt && !live.has(d.id) && d.mark !== 'refining'; }
+    // Leaving an empty draft makes it vanish: the row never fills with blank chips.
+    function sweep(keep) {
+      for (const id of [...order]) if (id !== keep && empty(drafts.get(id))) {
+        try { storage.removeItem(ITEM + id); } catch (_) { /* a stale empty key is harmless and swept next time */ }
+        drafts.delete(id); order = order.filter(x => x !== id);
+      }
+    }
+
+    // Load: every stored draft, in the index's order, orphans after by creation. A sync (another tab wrote) reads only:
+    // writing the index back from both tabs, each with its own active draft, would bounce storage events between them.
+    function load(legacyText = '', { write: writing = true } = {}) {
+      let index = null; try { index = JSON.parse(read(INDEX) || 'null'); } catch (_) { index = null; }
+      drafts.clear();
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i); if (!key?.startsWith(ITEM)) continue;
+        try { const d = JSON.parse(read(key)); if (valid(d) && key === ITEM + d.id) drafts.set(d.id, { alt: null, mark: null, note: '', ...d }); } catch (_) { /* an unreadable key is left as it is */ }
+      }
+      const listed = Array.isArray(index?.order) ? index.order.filter(id => drafts.has(id)) : [];
+      const orphans = [...drafts.keys()].filter(id => !listed.includes(id)).sort((a, b) => drafts.get(a).createdAt - drafts.get(b).createdAt);
+      order = [...new Set([...listed, ...orphans])];
+      deleted = index?.deleted && typeof index.deleted.text === 'string' ? index.deleted : null;
+      active = drafts.has(index?.active) ? index.active : order[order.length - 1] || null;
+      if (!writing) return api.active();
+      // Two drafts on one colour (two tabs created at once): the later one moves to a free colour.
+      const seen = new Set();
+      for (const id of order) { const d = drafts.get(id); if (seen.has(d.color)) { const c = freeColor(id); if (c >= 0) { d.color = c; try { persist(d); } catch (_) {} } } seen.add(d.color); }
+      for (const d of drafts.values()) if (d.mark === 'refining') {
+        d.mark = 'failed'; d.note = 'Its Refine did not finish (a reload or a closed tab cut it off); the text is kept.';
+        try { persist(d); } catch (_) {}
+      }
+      if (!drafts.size) { const d = make(String(legacyText || '')); active = d.id; }
+      sweep(active);
+      persistIndex();
+      return api.active();
+    }
+
+    const api = {
+      PALETTE, MAX, label, words,
+      list: () => order.map(id => drafts.get(id)).filter(Boolean),
+      get: id => drafts.get(id) || null,
+      active: () => drafts.get(active) || null,
+      activeId: () => active,
+      colorOf: id => { const d = drafts.get(id); return d ? PALETTE[d.color][1] : null; },
+      nameOf: id => { const d = drafts.get(id); return d ? PALETTE[d.color][0] : 'draft'; },
+      live: id => live.get(id) || null,
+      deleted: () => deleted,
+      onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
+      load,
+      // The box's text into a draft (the active one, as the page's input arrives; or another, when its Refine applies).
+      // An edit ends a finished-Refine or stopped mark: the chip then shows the plain draft again.
+      setText(id, text) {
+        const d = drafts.get(id); if (!d) return null;
+        if (d.text === text) return d;
+        d.text = text; d.rev++;
+        if (d.mark === 'refined' || d.mark === 'failed') { d.mark = null; d.note = ''; }
+        if (live.get(id)?.mark === 'sending') live.delete(id);  // edited after Send: its receipt can no longer clear it
+        persist(d); changed('text');
+        return d;
+      },
+      switchTo(id) {
+        if (!drafts.has(id) || id === active || live.get(id)?.mark === 'sent') return false;
+        active = id; sweep(active); persistIndex(); changed('switch');
+        return true;
+      },
+      // ＋: the empty draft (this one if it is empty, else an existing empty one, else a new one in the first free colour).
+      openEmpty() {
+        const here = drafts.get(active);
+        if (empty(here)) return here;
+        const blank = api.list().find(empty) || make('');
+        active = blank.id; sweep(active); persistIndex(); changed('switch');
+        return blank;
+      },
+      canAdd: () => freeColor() >= 0 || api.list().some(empty),
+      // A restored text (↩ last sent, ↩ originals) becomes a draft of its own and takes the box: it never overwrites one.
+      add(text) {
+        const blank = api.list().find(empty);
+        const d = blank || make(String(text));
+        if (blank) { d.text = String(text); d.rev++; persist(d); }
+        active = d.id; sweep(active); persistIndex(); changed('switch');
+        return d;
+      },
+      mark(id, mark, note = '') {
+        const d = drafts.get(id); if (!d) return;
+        if (mark === 'sending' || mark === 'sent') { live.set(id, { mark, note }); changed('mark'); return; }
+        live.delete(id);
+        const next = MARKS.has(mark) ? mark : null;
+        if (d.mark === next && d.note === note) { changed('mark'); return; }
+        d.mark = next; d.note = next ? note : '';
+        try { persist(d); } catch (_) { /* a mark is display only; the text is already stored */ }
+        changed('mark');
+      },
+      clearLive(id) { if (live.delete(id)) changed('mark'); },
+      // One alternate version per draft: 'original' = its text before the last applied Refine (Undo Refine); 'refined' =
+      // a Refine result that arrived after the draft was edited (Use Refine result). Both versions stay when swapped.
+      setAlt(id, text, kind) {
+        const d = drafts.get(id); if (!d) return;
+        d.alt = typeof text === 'string' ? { text, kind: kind === 'refined' ? 'refined' : 'original', at: now() } : null;
+        persist(d); changed('alt');
+      },
+      swapAlt(id) {
+        const d = drafts.get(id); if (!d?.alt) return null;
+        const current = d.text, alt = d.alt;
+        d.text = alt.text; d.rev++; d.alt = { text: current, kind: alt.kind === 'original' ? 'refined' : 'original', at: now() };
+        d.mark = null; d.note = '';
+        persist(d); changed('text');
+        return d;
+      },
+      // A deliberate delete keeps the deleted text in one slot (Restore deleted). The active draft gives the box to the
+      // empty draft, never to another draft holding text.
+      remove(id, { keep = true } = {}) {
+        const d = drafts.get(id); if (!d) return null;
+        storage.removeItem(ITEM + id);
+        if (storage.getItem(ITEM + id) !== null) throw new Error('browser storage would not delete the draft');
+        drafts.delete(id); live.delete(id); order = order.filter(x => x !== id);
+        if (keep && d.text.trim()) deleted = { text: d.text, color: d.color, at: now() };
+        if (active === id) { active = null; const blank = api.list().find(empty) || make(''); active = blank.id; }
+        persistIndex(); changed('remove');
+        return d;
+      },
+      // Back in its own colour where no other draft holds it (the empty draft gives its colour up and becomes it).
+      restoreDeleted() {
+        if (!deleted) return null;
+        const blank = api.list().find(empty);
+        const others = new Set([...drafts.values()].filter(d => d !== blank && live.get(d.id)?.mark !== 'sent').map(d => d.color));
+        const color = !others.has(deleted.color) ? deleted.color : blank ? blank.color : freeColor();
+        let d;
+        if (blank) { blank.text = deleted.text; blank.color = color; blank.rev++; persist(blank); d = blank; }
+        else d = make(deleted.text, color);
+        deleted = null; active = d.id; sweep(active); persistIndex(); changed('switch');
+        return d;
+      },
+      // A Send's exact receipt: the draft it sent goes. Its key is deleted at once (a reload never brings it back); its
+      // chip stays a moment with ✓, and the box, if it showed that draft, moves to the empty draft.
+      sent(id, rev, text) {
+        const d = drafts.get(id);
+        if (!d || d.rev !== rev || d.text !== text) return false;
+        storage.removeItem(ITEM + id);
+        if (storage.getItem(ITEM + id) !== null) return false;
+        live.set(id, { mark: 'sent', note: '' });
+        if (active === id) { const blank = api.list().find(x => x.id !== id && empty(x)) || make(''); active = blank.id; }
+        persistIndex(); changed('sent');
+        later(() => { drafts.delete(id); live.delete(id); order = order.filter(x => x !== id); try { persistIndex(); } catch (_) {} changed('remove'); }, SENT_MS);
+        return true;
+      },
+      // Another tab of this page changed a draft or the index: take its drafts, never the box's own active draft text.
+      sync(event) {
+        if (event && event.key !== null && event.key !== INDEX && !event.key?.startsWith(ITEM)) return false;
+        const keepActive = active, mine = drafts.get(active) ? { ...drafts.get(active) } : null, ghosts = [...live];
+        load('', { write: false });
+        if (mine && (!drafts.has(keepActive) ? mine.text.trim() : drafts.get(keepActive).text !== mine.text)) {
+          // The draft in this tab's box stays this tab's: saved again if the other tab sent or deleted it while it held
+          // text here; if both tabs edited it, this tab keeps its text and the next edit's save decides (the last writer
+          // wins, as the one draft always did), with nothing written back from here meanwhile.
+          if (!drafts.has(keepActive)) { order.push(keepActive); drafts.set(keepActive, mine); try { persist(mine); } catch (_) {} }
+          else drafts.set(keepActive, mine);
+        }
+        if (drafts.has(keepActive)) active = keepActive;
+        for (const [id, mark] of ghosts) if (drafts.has(id) || mark.mark === 'sent') live.set(id, mark);
+        changed('sync');
+        return true;
+      },
+    };
+    return api;
+  }
+
+  // @beacon[
+  //   id=opc-pane@mountDraftRow,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The chip row above a page's text box: one colour chip per draft (its first words, a pulse while it refines, ✨ refined, → sending, ✓ sent, ! stopped), the active chip lit, then ＋; nodes are reused by draft id so a repaint never moves a chip under a finger. A tap picks, a 480 ms still press or a right-click opens the chip's menu (its preview, Undo Refine / Use Refine result, Copy, Delete asking once more for a draft with text, Restore deleted), which the page answers through its callbacks.,
+  // ]
+  function mount(row, store, { pick, add, act, doc = row.ownerDocument }) {
+    const chips = new Map();
+    let menu = null, hold = null, swallow = false;
+    const plus = doc.createElement('button');
+    plus.type = 'button'; plus.className = 'dr-add'; plus.textContent = '＋';
+    plus.title = 'New draft: an empty box in the next colour; the other drafts stay as they are';
+    plus.setAttribute('aria-label', 'New draft');
+    plus.addEventListener('click', () => { closeMenu(); add(); });
+    row.append(plus);
+
+    function closeMenu() { if (menu) { menu.remove(); menu = null; } }
+    function openMenu(id, chip) {
+      closeMenu();
+      const d = store.get(id); if (!d) return;
+      menu = doc.createElement('div'); menu.className = 'dr-menu'; menu.setAttribute('role', 'menu');
+      menu.style.setProperty('--dr', store.colorOf(id));
+      const head = doc.createElement('div'); head.className = 'dr-menu-head';
+      head.textContent = (d.text.trim() ? d.text.trim().slice(0, 160) + (d.text.trim().length > 160 ? '…' : '') : 'Empty draft');
+      const meta = doc.createElement('small'); meta.textContent = store.nameOf(id) + ' · ' + store.words(d.text) + ' words' + (d.note ? ' · ' + d.note : '');
+      head.append(meta); menu.append(head);
+      const item = (text, fn, cls = '') => {
+        const b = doc.createElement('button'); b.type = 'button'; b.setAttribute('role', 'menuitem'); b.textContent = text; if (cls) b.className = cls;
+        b.addEventListener('click', event => { event.stopPropagation(); fn(b); }); menu.append(b); return b;
+      };
+      if (d.alt) item(d.alt.kind === 'original' ? '↶ Undo Refine (the text before it)' : '✨ Use Refine result (finished after you edited)', () => { closeMenu(); act('swap', id); });
+      if (d.text.trim()) item('Copy text', () => { closeMenu(); act('copy', id); });
+      const del = item('Delete draft', b => {
+        if (d.text.trim() && b.dataset.armed !== 'true') { b.dataset.armed = 'true'; b.textContent = 'Tap again to delete · ' + store.words(d.text) + ' words'; return; }
+        closeMenu(); act('delete', id);
+      }, 'dr-danger');
+      if (store.live(id)?.mark === 'sending') del.disabled = true;
+      const gone = store.deleted();
+      if (gone) item('Restore deleted draft (' + PALETTE[gone.color][0] + ' · ' + label(gone.text).slice(0, 24) + ')', () => { closeMenu(); act('restore', id); });
+      item('Close', () => closeMenu());
+      // In the flow right under the row, never positioned over the page: the phone's keyboard shell moves and scales
+      // what is fixed or absolute, and a menu in the flow is where the finger already is on every device.
+      row.parentNode.insertBefore(menu, row.nextSibling);
+    }
+    doc.addEventListener('pointerdown', event => { if (menu && !menu.contains(event.target) && !event.target.closest?.('.dr-chip')) closeMenu(); }, true);
+    doc.addEventListener('keydown', event => { if (event.key === 'Escape' && menu) { closeMenu(); event.stopPropagation(); } }, true);
+
+    function wireChip(chip) {
+      chip.addEventListener('pointerdown', event => {
+        if (!event.isPrimary || event.button > 0) return;
+        swallow = false;  // iOS may send no click after a long press: never let that swallow this new tap
+        clearTimeout(hold?.timer);
+        hold = { x: event.clientX, y: event.clientY, timer: setTimeout(() => { hold = null; swallow = true; openMenu(chip.dataset.id, chip); }, HOLD_MS) };
+      });
+      const cancel = () => { if (hold) { clearTimeout(hold.timer); hold = null; } };
+      chip.addEventListener('pointermove', event => { if (hold && Math.hypot(event.clientX - hold.x, event.clientY - hold.y) > HOLD_SLOP) cancel(); });
+      for (const kind of ['pointerup', 'pointercancel', 'pointerleave']) chip.addEventListener(kind, cancel);
+      chip.addEventListener('contextmenu', event => { event.preventDefault(); cancel(); swallow = true; openMenu(chip.dataset.id, chip); });
+      chip.addEventListener('click', event => {
+        if (swallow) { swallow = false; event.preventDefault(); return; }
+        closeMenu(); pick(chip.dataset.id);
+      });
+    }
+    function badge(mark) { return { refining: '⟳', refined: '✨', failed: '!', sending: '→', sent: '✓' }[mark] || ''; }
+    function paint() {
+      const list = store.list(), ids = new Set(list.map(d => d.id));
+      for (const [id, chip] of chips) if (!ids.has(id)) { chip.remove(); chips.delete(id); }
+      for (const d of list) if (!chips.has(d.id)) {
+        const chip = doc.createElement('button'); chip.type = 'button'; chip.className = 'dr-chip'; chip.dataset.id = d.id;
+        const text = doc.createElement('span'); text.className = 'dr-label';
+        const mark = doc.createElement('span'); mark.className = 'dr-mark'; mark.setAttribute('aria-hidden', 'true');
+        chip.append(text, mark); wireChip(chip); chips.set(d.id, chip);
+      }
+      // Moved only when out of place: re-inserting a chip under a finger would cancel its press (and its click).
+      let next = plus;
+      for (const d of [...list].reverse()) { const chip = chips.get(d.id); if (chip.nextSibling !== next || chip.parentNode !== row) row.insertBefore(chip, next); next = chip; }
+      for (const d of list) {
+        const chip = chips.get(d.id);
+        const here = d.id === store.activeId(), mark = store.live(d.id)?.mark || d.mark || '';
+        chip.style.setProperty('--dr', PALETTE[d.color][1]);
+        chip.setAttribute('aria-pressed', String(here));
+        chip.dataset.mark = mark;
+        chip.querySelector('.dr-label').textContent = label(d.text);
+        chip.querySelector('.dr-mark').textContent = badge(mark);
+        const states = { refining: 'refining', refined: 'refined, not sent', failed: 'stopped', sending: 'sent, awaiting its receipt', sent: 'delivered' };
+        chip.title = PALETTE[d.color][0] + ' draft' + (states[mark] ? ' · ' + states[mark] : '') + (d.note ? ' · ' + d.note : '') +
+          (d.text.trim() ? '\n' + d.text.trim().slice(0, 200) : '') + '\nTap: show it · hold: its menu';
+        chip.setAttribute('aria-label', PALETTE[d.color][0] + ' draft: ' + label(d.text) + (states[mark] ? ', ' + states[mark] : ''));
+      }
+      plus.disabled = !store.canAdd();
+      plus.title = plus.disabled ? 'All ' + MAX + ' draft colours are in use: send or delete a draft first' : 'New draft: an empty box in the next colour; the other drafts stay as they are';
+      const lit = chips.get(store.activeId());
+      if (lit && typeof lit.scrollIntoView === 'function' && row.scrollWidth > row.clientWidth) {
+        const a = lit.offsetLeft, b = a + lit.offsetWidth;
+        if (a < row.scrollLeft || b > row.scrollLeft + row.clientWidth) row.scrollLeft = Math.max(0, a - 24);
+      }
+    }
+    store.onChange(paint);
+    paint();
+    return { paint, closeMenu, menuOpen: () => !!menu };
+  }
+
+  root.opcDrafts = { create, mount, PALETTE, label, words };
+})(globalThis);

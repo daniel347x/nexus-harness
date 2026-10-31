@@ -1575,6 +1575,36 @@ status line then ends *Refine & Send: nothing sent*. It adds no question of its 
 Send's own existing prompts), is available whenever Send is (a click on it while a Refine runs cancels that Refine),
 and holds one pane-activity lease across both steps. The phone's RA&S is the same (see *Phone Manager page*).
 
+### Several drafts, each refining in the background (desktop and phone)
+
+A row of colour chips above the text box, one per draft, each showing its first words (`static/drafts.js` /
+`drafts.css`, mounted by `app.js` `wire()` and `m.js` `phoneStart()`). A tap puts that draft in the box; Refine, After
+---, RA&S and Send act on the draft in the box as before. **＋** opens the empty draft (the first free of 24 fixed
+colours, yellow first); an empty draft that is left vanishes, so at most one empty draft exists, and only while it is in
+the box. Press and hold (or right-click) a chip for its menu: its preview, **↶ Undo Refine** / **✨ Use Refine result**,
+**Copy text**, **Delete draft** (a draft holding text asks once more, in the menu) and **Restore deleted draft** (the
+last one deleted). The active chip is lit and the box wears its colour as a ring.
+
+Each draft refines on its own (`jobs` in both pages): switch drafts while one refines and write, refine or send in
+another; only the draft in the box shows its Cancel (desktop: Cancel / +30s with its own deadline) and holds Send. A
+Refine freezes its draft, passage and Manager and applies its complete result to **that draft** only if it is
+unchanged (its own text revision), in the box when shown, else in the stored draft (chip ✨). The box is never read-only
+during Refine; an edit meanwhile keeps the edit and parks the result as that draft's *Use Refine result*. RA&S sends
+the draft it began on, by id, even from the background; its stops send nothing (as before), and a Send already in flight
+or unresolved to that Manager stops it too, the draft refined and kept. Chip marks: pulse = refining, ✨ = refined, not
+sent, → = sent, awaiting its receipt, ✓ = delivered (the chip then goes; the others close up and keep their colours),
+! = stopped (a failed Refine, a stopped RA&S, a refused Send, or a Refine a reload cut off; text kept). The exact-receipt
+clear is unchanged in substance but clears **the draft that was sent**, by id, even after another draft took the box;
+if the box showed it, the box moves to the empty draft. A target, backend or no-context change still cancels every
+running Refine.
+
+Storage is per browser profile and origin, as the one draft was (no sync between devices yet): one key per draft
+(`pane_drafts_v1:<id>`, phone `pane_m_v1:drafts:<id>`) plus an order/active index; a draft key the index misses (another
+tab's) is added back on load. The old single draft becomes the first (yellow) draft. Each draft keeps one alternate
+version (its text before its last applied Refine, or a parked result). Checks: `tests/drafts.test.cjs` (the store, and the
+desktop's actual `app.js` refining one draft in the background while another is sent, RA&S from the background, an edit
+during Refine). Activation: a page reload (desktop and `/m`).
+
 ### Claude accounts: new-work default and separate full restart
 
 **Use ‹label› for new work** changes only the default for new native generations, immediately,
@@ -2081,7 +2111,10 @@ or the entire box if no selection.
 ### Recovery (not just the clipboard)
 
 **↩ originals** opens full, read-only previews and restores recent originals into the box. Before each Refine
-request and Send submission, the full **untrimmed box** is saved and read back from browser-local storage. This
+request and Send submission, the full **untrimmed box** is saved and read back from browser-local storage. **With
+drafts** (*Several drafts* above) only what was submitted (Send) goes into this list; a Refine's original stays with
+its own draft as that draft's Undo Refine (listed here per draft too), no unbounded per-original OpenCode slot is made,
+and Restore (and ↩ last sent) puts the text into a draft of its own, never over a draft. This
 also preserves unselected text when refining a selection. Clipboard before/after remains supplemental; denied
 clipboard access is shown, but does not jeopardize recovery, and a clipboard write the browser never settles
 gives up after 2.5 s, so it can never hold Refine (or the read-only editor) open. Restoring over a nonempty box first saves that box
@@ -3433,6 +3466,8 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   in the middle stays selected and gets the green Refine ring; tapping Refine again or Send clears
   that ring. The maximized phone box follows the same rule; desktop behavior is unchanged.
   **Last original** holds the full untrimmed original as read-only text for recovery; its **Copy** copies all of it.
+  With drafts it is the draft in the box's own text before its last applied Refine (that draft's menu also offers
+  Undo Refine); a Send no longer overwrites it.
   A failed context read is shown; tap Refine again to retry, never silently run without it.
   The same button turns amber **Cancel** while running; no phone inference deadline or message-length cap.
   Completed at xhigh or max, it adds the red thinking reminder under its status line (see *Thinking levels*).

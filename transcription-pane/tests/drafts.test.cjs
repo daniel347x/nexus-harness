@@ -1,0 +1,171 @@
+// Several drafts (static/drafts.js): the store's rules on their own, then the desktop's actual app.js with drafts loaded
+// (offline VM, inert provider and /api/send): a long Refine runs in the background while another draft is written and sent,
+// RA&S sends the draft it began on, and an edit during a Refine keeps the edit and parks the result. On the code before
+// drafts, refine() holds the one box read-only and blocks Send until it ends, and there is no drafts.js to load.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const { webcrypto } = require('node:crypto');
+const { pane, streamResponse, messageEvents } = require('./pane-fixture.cjs');
+const src = fs.readFileSync(path.join(__dirname, '../static/drafts.js'), 'utf8');
+
+function memory(map = new Map()) {
+  return { map, get length() { return map.size; }, key: i => [...map.keys()][i] ?? null, getItem: k => map.get(k) ?? null,
+    setItem: (k, v) => map.set(k, String(v)), removeItem: k => map.delete(k) };
+}
+function store(storage = memory(), page = 'tab-a') {
+  const ctx = vm.createContext({ crypto: webcrypto, setTimeout: () => 0 });
+  vm.runInContext(src, ctx);
+  const timers = [];
+  const s = ctx.opcDrafts.create({ prefix: 'p', storage, page, later: fn => timers.push(fn) });
+  return { s, storage, timers, api: ctx.opcDrafts };
+}
+
+test('the old single draft becomes the first (yellow) draft, and ＋ keeps at most one empty draft, only while active', () => {
+  const { s, storage } = store();
+  const first = s.load('old dictation');
+  assert.equal(s.list().length, 1); assert.equal(first.text, 'old dictation'); assert.equal(s.nameOf(first.id), 'yellow');
+  const blank = s.openEmpty();
+  assert.equal(s.nameOf(blank.id), 'cyan'); assert.equal(s.activeId(), blank.id);
+  assert.equal(s.openEmpty().id, blank.id, 'a second ＋ stays on the same empty draft');
+  s.switchTo(first.id);
+  assert.deepEqual(Array.from(s.list(), d => d.id), [first.id], 'leaving an empty draft makes it vanish');
+  assert.equal(storage.getItem('p:' + blank.id), null);
+});
+
+test('colours stay with their drafts; a freed colour is the next one taken; 24 drafts at most', () => {
+  const { s } = store();
+  const y = s.load('yellow text');
+  const c = s.add('cyan text'), p = s.add('pink text');
+  assert.deepEqual(Array.from(s.list(), d => s.nameOf(d.id)), ['yellow', 'cyan', 'pink']);
+  s.remove(c.id);
+  assert.deepEqual(Array.from(s.list(), d => s.nameOf(d.id)), ['yellow', 'pink'], 'the others close up and keep their colours');
+  assert.equal(s.nameOf(s.add('next').id), 'cyan');
+  while (s.list().length < s.MAX) s.add('more ' + s.list().length);
+  assert.equal(s.canAdd(), false);
+  assert.throws(() => s.add('one too many'), /draft colours are in use/);
+  assert.ok(y && p);
+});
+
+test('a Send receipt clears only the unchanged draft it sent: key gone at once, ✓ a moment, the box to the empty draft', () => {
+  const { s, storage, timers } = store();
+  const long = s.load('long dictation');
+  const reply = s.add('one sentence');
+  assert.equal(s.sent(reply.id, reply.rev, 'other text'), false, 'a different text never clears');
+  assert.equal(s.sent(reply.id, reply.rev - 1, 'one sentence'), false, 'an edit since Send never clears');
+  assert.equal(s.sent(reply.id, reply.rev, 'one sentence'), true);
+  assert.equal(storage.getItem('p:' + reply.id), null, 'a reload never brings it back');
+  assert.equal(s.live(reply.id).mark, 'sent');
+  assert.equal(s.active().text, '', 'the box moves to the empty draft, never into the long one');
+  assert.notEqual(s.activeId(), long.id);
+  timers.forEach(fn => fn());
+  assert.equal(s.get(reply.id), null); assert.ok(s.get(long.id));
+});
+
+test('another tab: a draft key the index misses is added back, a cut-off Refine says so, and this tab keeps its own box', () => {
+  const storage = memory();
+  const a = store(storage, 'tab-a').s;
+  const mine = a.load('tab A text');
+  const b = store(storage, 'tab-b').s;
+  b.load('');
+  const theirs = b.add('tab B draft');
+  // Tab B's index write is lost (tab A writes its own), yet B's draft key exists: A's next load lists it.
+  a.switchTo(mine.id);
+  const again = store(storage, 'tab-c').s; again.load('');
+  assert.ok(again.list().some(d => d.id === theirs.id && d.text === 'tab B draft'));
+  // A Refine marked running in storage when a page loads: that page cut it off.
+  a.mark(mine.id, 'refining');
+  const reloaded = store(storage, 'tab-d').s; reloaded.load('');
+  assert.equal(reloaded.get(mine.id).mark, 'failed'); assert.match(reloaded.get(mine.id).note, /did not finish/);
+  // Tab B edits the draft tab A shows: A's box text is not overwritten by the sync.
+  a.setText(mine.id, 'tab A typing');
+  storage.setItem('p:' + mine.id, JSON.stringify({ ...JSON.parse(storage.getItem('p:' + mine.id)), text: 'tab B typing', rev: 99 }));
+  a.sync({ key: 'p:' + mine.id });
+  assert.equal(a.get(mine.id).text, 'tab A typing');
+});
+
+test('one alternate version per draft: Undo Refine swaps both ways; Delete keeps one deleted draft to restore', () => {
+  const { s } = store();
+  const d = s.load('refined text');
+  s.setAlt(d.id, 'original dictation', 'original');
+  s.swapAlt(d.id);
+  assert.equal(s.get(d.id).text, 'original dictation'); assert.equal(s.get(d.id).alt.text, 'refined text'); assert.equal(s.get(d.id).alt.kind, 'refined');
+  s.swapAlt(d.id);
+  assert.equal(s.get(d.id).text, 'refined text'); assert.equal(s.get(d.id).alt.kind, 'original');
+  s.remove(d.id);
+  assert.equal(s.deleted().text, 'refined text'); assert.equal(s.active().text, '');
+  const back = s.restoreDeleted();
+  assert.equal(back.text, 'refined text'); assert.equal(s.nameOf(back.id), 'yellow'); assert.equal(s.activeId(), back.id);
+});
+
+// ---- The desktop's actual app.js with drafts loaded into the page (the fixture has no DOM for the chip row).
+function desktop() {
+  const gates = [];
+  const f = pane({ responseHook: () => new Promise(resolve => gates.push(text =>
+    resolve(streamResponse(messageEvents({ stop_reason: 'end_turn', content: [{ type: 'text', text }] }))))) });
+  f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
+  vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  vm.runInContext(src, f.ctx);
+  f.box.style.setProperty = (name, value) => { f.box.style[name] = value; };  // the fixture's element has no CSSStyleDeclaration
+  f.run = code => vm.runInContext(code, f.ctx);
+  f.run("drafts = opcDrafts.create({prefix:'pane_drafts_v1', page:state.pageEpoch}); shownDraft = drafts.load($('transcript').value).id;");
+  f.type = text => { f.box.value = text; f.run('draftChanged()'); };
+  f.release = text => gates.shift()(text);
+  f.provider = async () => { for (let i = 0; i < 50 && !gates.length; i++) await new Promise(r => setImmediate(r)); assert.ok(gates.length, 'provider called'); };
+  f.sends = () => f.requests.filter(([url]) => url === '/api/send').map(([, body]) => body.text);
+  return f;
+}
+
+test('desktop: a long Refine runs in the background while another draft is written and sent; its result lands in its own draft', async () => {
+  const f = desktop();
+  f.type('Long dictation, um, about the release.');
+  const long = f.run('drafts.activeId()');
+  const refining = f.api.refine();
+  await f.provider();
+  assert.notEqual(f.api.state.refineAbort, null); assert.notEqual(f.box.readOnly, true, 'the box is never read-only during Refine');
+  f.run('switchDraft(null)'); f.type('Quick reply to the doorbell.');
+  const reply = f.run('drafts.activeId()');
+  assert.notEqual(reply, long); assert.equal(f.api.state.refineAbort, null, 'Send is free on the other draft');
+  await f.api.send();
+  assert.deepEqual(f.sends(), ['Quick reply to the doorbell.']);
+  assert.equal(f.storage.has('pane_drafts_v1:' + reply), false, 'the sent draft is gone');
+  assert.equal(f.box.value, '', 'the box moved to the empty draft');
+  f.release('Long dictation about the release.');
+  assert.equal(await refining, 'applied');
+  const d = f.run(`drafts.get('${long}')`);
+  assert.equal(d.text, 'Long dictation about the release.'); assert.equal(d.mark, 'refined');
+  assert.deepEqual({ text: d.alt.text, kind: d.alt.kind }, { text: 'Long dictation, um, about the release.', kind: 'original' });
+  assert.equal(f.box.value, '', 'the result never lands in the box showing another draft');
+  assert.match(f.el('status').textContent, /^Yellow draft · ✨ refined/);
+});
+
+test('desktop: RA&S sends the draft it began on once its Refine applies, while the box shows another draft', async () => {
+  const f = desktop();
+  f.type('First thread, refine and send it.');
+  const first = f.run('drafts.activeId()');
+  const chain = f.run("refineAndSend('refine')");
+  await f.provider();
+  f.run('switchDraft(null)'); f.type('Second thread, still dictating.');
+  f.release('First thread, refined.');
+  await chain;
+  assert.deepEqual(f.sends(), ['First thread, refined.']);
+  assert.equal(f.storage.has('pane_drafts_v1:' + first), false);
+  assert.equal(f.box.value, 'Second thread, still dictating.', 'the box was never touched');
+});
+
+test('desktop: an edit while its Refine runs keeps the edit and parks the result as Use Refine result', async () => {
+  const f = desktop();
+  f.type('Original words.');
+  const id = f.run('drafts.activeId()');
+  const refining = f.api.refine();
+  await f.provider();
+  f.type('Original words. And more dictation.');
+  f.release('Refined words.');
+  assert.equal(await refining, 'discarded');
+  const d = f.run(`drafts.get('${id}')`);
+  assert.equal(d.text, 'Original words. And more dictation.'); assert.equal(d.alt.kind, 'refined'); assert.equal(d.alt.text, 'Refined words.');
+  f.run(`drafts.swapAlt('${id}')`);
+  assert.equal(f.run(`drafts.get('${id}').text`), 'Refined words.');
+});

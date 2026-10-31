@@ -96,6 +96,12 @@ const phoneManager = (() => {
     // First-class OpenCode Managers: their measured Context reads, the shared journal's last read error, and the
     // slower state cadence (the fast activity read carries busy).
     ocContexts:new Map(), ocContextNext:new Map(), ocContextBusy:new Set(), ocJournalError:null, ocNextState:0, ocControlNext:new Map()};
+  // Several drafts (drafts.js): the box shows the active one, each Refine and Send keeps the draft it started on. null on
+  // a page without drafts.js, or when its storage cannot load: then the box is the one draft, exactly as before.
+  let drafts=globalThis.opcDrafts ? opcDrafts.create({prefix:NS+'drafts',page:state.page}) : null;
+  let shownDraft=null, legacyOriginal='';
+  // Each draft's running Refine (key: draft id; null without drafts): its controller and the button that shows Cancel.
+  const jobs=new Map();
 
   function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
   function read(key) { return localStorage.getItem(key); }
@@ -127,8 +133,82 @@ const phoneManager = (() => {
   }
   function changedDraft() {
     state.draftRevision++;
-    try { saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
+    try { drafts?.setText(drafts.activeId(),$('draft').value); saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
     fitDraft();
+  }
+  // ---- The draft a Refine or Send was started on, wherever the box is now (drafts.js); without drafts, the one box.
+  function draftText(id) { return !drafts || id === drafts.activeId() ? $('draft').value : drafts.get(id)?.text ?? null; }
+  function draftRev(id) { return drafts ? drafts.get(id)?.rev ?? -1 : state.draftRevision; }
+  function draftSame(id, rev, text) {
+    if (!drafts) return rev === state.draftRevision && $('draft').value === text;
+    const d=drafts.get(id);
+    return !!d && d.rev === rev && d.text === text && (id !== drafts.activeId() || $('draft').value === text);
+  }
+  // A note about a draft the box no longer shows names it by its colour.
+  function draftWho(id) {
+    if (!drafts || id === drafts.activeId() || drafts.list().length < 2) return '';
+    const name=drafts.nameOf(id); return name[0].toUpperCase()+name.slice(1)+' draft · ';
+  }
+  // A Send's exact receipt clears the draft it sent, by id, even after another draft took the box; only that draft
+  // unchanged since the Send (its own revision and text). If the box showed it, the box moves to the empty draft.
+  function clearSent(id, rev, text) {
+    if (!drafts?.get(id) || (id === drafts.activeId() && $('draft').value !== text) || !drafts.sent(id,rev,text)) return false;
+    showActiveDraft(); return true;
+  }
+  // The active draft into the box (after a switch, ＋, a delete, a sent draft, an Undo Refine or another tab's change).
+  function showActiveDraft() {
+    if (!drafts) return;
+    const d=drafts.active(), box=$('draft');
+    if (shownDraft !== d.id || box.value !== d.text) {
+      box.value=d.text; box.classList.remove('m-refined'); box.setSelectionRange(d.text.length,d.text.length); box.scrollTop=box.scrollHeight;
+      shownDraft=d.id; state.draftRevision++;
+      try { saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
+      fitDraft();
+    }
+    syncRefine();
+  }
+  // The box wears the active draft's colour, flashing while that draft refines; Last original is that draft's.
+  function paintDraftBox() {
+    if (!drafts) return;
+    const box=$('draft'), d=drafts.active(); if (!d) return;
+    box.style.setProperty('--dr-box',drafts.colorOf(d.id)); box.dataset.draftColor=drafts.nameOf(d.id);
+    box.dataset.draftRefining=String(jobs.has(d.id));
+    $('original').value=d.alt?.kind === 'original' ? d.alt.text : d.alt ? '' : legacyOriginal;
+  }
+  // The Refine buttons show the active draft's own Refine: Cancel only where that draft's Refine runs.
+  const REFINE_LABELS={refine:'Refine','refine-break':'After ---','refine-send':'RA&S'};
+  function syncRefine() {
+    const job=jobs.get(drafts ? drafts.activeId() : null);
+    state.refineAbort=job?.controller || null;
+    for (const [id,text] of Object.entries(REFINE_LABELS)) { const b=$(id); b.textContent=job?.button === id ? 'Cancel' : text; b.dataset.busy=String(job?.button === id); }
+    markBreakButton(); paintDraftBox();
+  }
+  // @beacon[
+  //   id=opc-pane@phoneSwitchDraft,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A draft chip's tap or ＋ puts that draft (or the empty one) in the box; every Refine and Send keeps running on the draft it started on, so switching never cancels or redirects one. A viewed read-only session has no composer to switch.,
+  // ]
+  function switchDraft(id) {
+    if (!drafts || state.viewing) return;
+    if (id === null) { try { drafts.openEmpty(); } catch (e) { return notice(e.message,true); } }
+    else if (!drafts.switchTo(id)) return;
+    showActiveDraft();
+  }
+  // A chip's menu: Undo Refine / Use Refine result (swap), Copy, Delete (the menu asked once more), Restore deleted.
+  async function draftAction(kind, id) {
+    try {
+      if (kind === 'swap') {
+        if (jobs.has(id)) return notice('This draft is refining; wait for it or cancel it first. Text kept.',true);
+        const d=drafts.swapAlt(id); showActiveDraft();
+        notice(d?.alt?.kind === 'refined' ? 'Undo Refine: the text before it is back; the refined text is one tap away in the same menu.' : 'The refined text is in the draft; the text before it stays in the same menu.');
+      } else if (kind === 'copy') {
+        await navigator.clipboard.writeText(drafts.get(id)?.text || ''); notice('Draft copied.');
+      } else if (kind === 'delete') {
+        jobs.get(id)?.controller.abort();
+        drafts.remove(id); showActiveDraft(); notice('Draft deleted. Hold any draft chip → Restore deleted draft brings it back.');
+      } else if (kind === 'restore') { drafts.restoreDeleted(); showActiveDraft(); notice('Deleted draft restored.'); }
+    } catch (e) { notice('Draft not changed: '+e.message,true); }
   }
   // Layout viewport, never the keyboard's visualViewport: an iPad stays an iPad with its keyboard up.
   const compactDraft=window.matchMedia('(max-width: 499px), (max-height: 499px)');
@@ -147,6 +227,9 @@ const phoneManager = (() => {
     thumbStrip?.fit();  // keep the keyboard shell at home, including an iPad's growing box
   }
   function retainOriginal(text) {
+    // With drafts the draft's own stored text is the backup until Refine applies; the version before an applied Refine
+    // then stays with the draft (its menu's Undo Refine), and Last original shows the active draft's.
+    if (drafts) return '';
     $('original').value = text;
     try { write(KEYS.original,text); return ''; }
     catch (e) { return 'Original remains in Last original on this page; browser backup failed: '+e.message; }
@@ -222,10 +305,15 @@ const phoneManager = (() => {
     const node=damagedLine(); if (!node) return;
     text(node,shown()?.damaged ? DAMAGED_ROWS : '');
   }
-  function frozenIntent() { return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId:state.selected}; }
+  function frozenIntent(id=drafts ? drafts.activeId() : null) {
+    return {page:state.page,selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,executionId:state.selected,
+      ...(drafts ? {draftId:id,draftRev:draftRev(id)} : {})};
+  }
+  // The witness names its draft: that draft unchanged (its own revision and text), wherever the box is now.
   function unchanged(witness, text) {
-    return witness.page === state.page && witness.selectionRevision === state.selectionRevision &&
-      witness.draftRevision === state.draftRevision && witness.executionId === state.selected && $('draft').value === text;
+    if (witness.page !== state.page || witness.selectionRevision !== state.selectionRevision || witness.executionId !== state.selected) return false;
+    if (drafts && witness.draftId) return draftSame(witness.draftId,witness.draftRev,text);
+    return witness.draftRevision === state.draftRevision && $('draft').value === text;
   }
   function guard(witness,text) { if (!unchanged(witness,text)) throw new Error('Manager or text changed; message not sent, draft kept'); }
   const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
@@ -2101,11 +2189,16 @@ const phoneManager = (() => {
     if (ack && !record.releasedAt && !record.handledAck && target) {
       let saved=null; try { saved=JSON.parse(read(KEYS.draft) || 'null'); } catch (_) {}
       let text=note;
-      if (ocDraftClearable(record,{currentTarget:state.target,selected:state.selected,page:state.page,
+      if (drafts && record.draftId) {
+        // The draft it sent, by id: the same Manager and witness, and that draft unchanged since the Send.
+        const same=state.selected === target.sessionId && mid(state.target) === target.sessionId && state.target?.witness === target.witness;
+        if (same && clearSent(record.draftId,record.draftRev,record.intent.original)) text+=' Unchanged draft cleared; original retained in the journal.';
+        else { text+=' Draft/Manager changed; text retained.'; drafts.clearLive(record.draftId); }
+      } else if (ocDraftClearable(record,{currentTarget:state.target,selected:state.selected,page:state.page,
           selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,draftValue:$('draft').value,
           selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,storedSelectionMarker:read(KEYS.selectionMarker),boot:state.bootDraft,saved})) {
         try {
-          saveDraft(''); $('draft').value=''; state.draftRevision++; fitDraft();
+          saveDraft(''); $('draft').value=''; state.draftRevision++; drafts?.setText(drafts.activeId(),''); fitDraft();
           text+=' Unchanged draft cleared; original retained in the journal.';
         } catch (e) { text+=' Draft could not be saved as cleared: '+e.message+'; text retained.'; }
       } else text+=' Draft/Manager changed; text retained.';
@@ -2114,6 +2207,7 @@ const phoneManager = (() => {
     } else if (record.note !== note) {
       updated=ocApi.save({...record,note});
     }
+    if (drafts && record.draftId && ['conflict','failed'].includes(record.receipt?.state)) drafts.mark(record.draftId,'failed',note);
     if (!quiet || ack) {
       const failure=['conflict','failed'].includes(record.receipt?.state);
       if (target?.sessionId === state.selected) notice(note,failure);
@@ -2193,6 +2287,8 @@ const phoneManager = (() => {
     const released=op.state === 'released';
     op.receipt=receipt;
     if (!released) op.state=receipt.acknowledged || receipt.completed || receipt.cancelled ? 'settled' : 'accepted';
+    // Settled without delivery evidence (cancelled, completed with no ACK) or released: the draft's → mark goes.
+    if (drafts && op.witness?.draftId && op.state !== 'accepted' && !(receipt.acknowledged || (op.steer && receipt.queued))) drafts.clearLive(op.witness.draftId);
     op.note=released ? 'Released; receipt observed, never resent.' : receipt.acknowledged ? 'Delivered (exact replay ACK).' :
       receipt.cancelled ? 'Cancelled before delivery; text retained, never resent.' : queued ? 'Queued for the busy Manager at its next tool step.' :
       receipt.completed ? 'Completed; no exact ACK, text retained.' : 'Durably accepted; awaiting exact replay ACK.';
@@ -2201,11 +2297,16 @@ const phoneManager = (() => {
       const restored=op.witness.page !== state.page;
       const same=state.selected === op.target.executionId && $('draft').value === op.original &&
         (restored || unchanged(op.witness,op.original));
-      if (same) {
+      if (drafts && op.witness.draftId) {
+        // The draft it sent, by id (its own revision is stored, so a reload changes nothing): same Manager, that draft unchanged.
+        if (state.selected === op.target.executionId && clearSent(op.witness.draftId,op.witness.draftRev,op.original))
+          op.note+=' Unchanged draft cleared; original retained in the journal.';
+        else { op.note+=' Draft/Manager changed; text retained.'; drafts.clearLive(op.witness.draftId); }
+      } else if (same) {
         // Do not clobber changed persisted text from another phone tab either.
         const saved=JSON.parse(read(KEYS.draft) || 'null');
         if (saved?.executionId === state.selected && saved.text === op.original) {
-          saveDraft(''); $('draft').value=''; state.draftRevision++; fitDraft();
+          saveDraft(''); $('draft').value=''; state.draftRevision++; drafts?.setText(drafts.activeId(),''); fitDraft();
           op.note+=' Unchanged draft cleared; original retained in the journal.';
         } else op.note+=' Stored draft differs; text retained.';
       } else op.note+=' Draft/Manager changed; text retained.';
@@ -2270,21 +2371,22 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). R&S calls it chained after its applied Refine: the same Send, except that a session opened read-only from Programs meanwhile does not stop it (R&S began on this Manager's own composer).,
+  //   comment=Deliberate Send of one draft (the box's, or R&S's own in the background, by id) clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). R&S calls it chained after its applied Refine: the same Send, except that a session opened read-only from Programs meanwhile does not stop it (R&S began on this Manager's own composer).,
   // ]
-  async function phoneSend(chained=false) {
+  async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null) {
     // A viewed session never receives Send; R&S, begun on the Manager's own composer, still sends to that Manager.
     if (state.viewing && chained !== true) return notice('Read-only · Send goes to Managers; draft kept.',true);
-    $('draft').classList.remove('m-refined');
-    if (state.sending) return;
+    if (!drafts || id === drafts.activeId()) $('draft').classList.remove('m-refined');
+    // One Send at a time; R&S finishing on a draft in the background says why it sent nothing, its draft kept.
+    if (state.sending) { if (chained) { notice(draftWho(id)+'Refine & Send stopped · another Send was in flight. Refined, not sent: Send it when that one settles.',true); drafts?.mark(id,'failed','Refined, not sent: another Send was in flight'); } return; }
     let t=state.target;
-    if (backendOf(t) === 'opencode') return openCodeSend();
+    if (backendOf(t) === 'opencode') return openCodeSend(id);
     if (!registered(t)) return notice('Choose a listed Manager; draft kept.',true);
-    const original=$('draft').value, submitted=original.trim(); if (!submitted) return notice('Nothing to send.');
+    const original=draftText(id) ?? '', submitted=original.trim(); if (!submitted) return notice('Nothing to send.');
     restoreJournals();
     const prior=pending(t);
-    if (prior) { notice('Previous Send '+prior.messageUuid.slice(0,8)+' is unresolved; checking its receipt only. Draft kept.',true); await pollReceipts(); return; }
-    const witness=frozenIntent(); let op, posted=false;
+    if (prior) { notice(draftWho(id)+'Previous Send '+prior.messageUuid.slice(0,8)+' is unresolved; checking its receipt only. Draft kept.',true); if (chained) drafts?.mark(id,'failed','Refined, not sent: an earlier Send is unresolved'); await pollReceipts(); return; }
+    const witness=frozenIntent(id); let op, posted=false;
     state.sending=true; renderState();
     try {
       if (reconnectable(t)) t=await reconnect(t,witness,original);
@@ -2302,7 +2404,7 @@ const phoneManager = (() => {
         ...(busy(t.liveState) ? {steer:true} : {})};
       saveJournal(op);
       // No await between the durable readback, final input witness and the sole POST.
-      guard(witness,original); posted=true;
+      guard(witness,original); posted=true; drafts?.mark(id,'sending');
       const reply=await request('/api/claude/send',{...identity(t),messageUuid,original,submitted,...(op.steer ? {steer:true} : {})});
       phoneApplyReceipt(op,reply);
       if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
@@ -2313,7 +2415,9 @@ const phoneManager = (() => {
         op.note=(posted ? (op.state === 'refused' ? 'Host refused: ' : 'Reply uncertain; querying same UUID only, never resending: ') : 'Not posted: ')+e.message;
         try { saveJournal(op); } catch (_) { /* Visible draft and any existing journal stay intact. */ }
       }
-      notice((op?.note || 'Not sent: '+e.message)+' · draft kept',true);
+      // An uncertain reply stays → (its receipt decides); anything else is a stop on this draft.
+      if (op?.state !== 'uncertain') drafts?.mark(id,'failed',op?.note || 'Not sent: '+e.message);
+      notice(draftWho(id)+(op?.note || 'Not sent: '+e.message)+' · draft kept',true);
       if (!posted && RESYNC.has(e.code)) await resync(e.message);
     } finally { state.sending=false; renderState(); }
   }
@@ -2324,19 +2428,20 @@ const phoneManager = (() => {
   //   kind=ast,
   //   comment=An OpenCode Manager Send has no watcher and no busy refusal: the exact target is revalidated (witness, root-Manager authority), the full original/submitted text and backend-qualified target are saved and read back by the shared journal before ONE execute request, and busy Managers take the native steer. A lost reply only polls that operation's receipt; a mismatch is a visible conflict, never success; the button stays held until exact evidence or Dan's deliberate release.,
   // ]
-  async function openCodeSend() {
-    const original=$('draft').value, submitted=original.trim();
+  async function openCodeSend(id=drafts ? drafts.activeId() : null) {
+    const original=draftText(id) ?? '', submitted=original.trim();
     if (!submitted) return notice('Nothing to send.');
     if (!ocApi) return notice('OpenCode Manager support is not loaded on this page; reload it. Draft kept.',true);
     let t=state.target;
     if (backendOf(t) !== 'opencode' || !t.sessionId) return notice('Choose a listed Manager; draft kept.',true);
     restoreJournals();
     const prior=ocPending(t);
-    if (prior) { notice('Previous OpenCode Send is unresolved; checking that operation only. Draft kept.',true); await pollOpenCodeReceipts(); return; }
-    const revision=state.selectionRevision, page=state.page, draftRevision=state.draftRevision,
+    if (prior) { notice(draftWho(id)+'Previous OpenCode Send is unresolved; checking that operation only. Draft kept.',true); await pollOpenCodeReceipts(); return; }
+    const revision=state.selectionRevision, page=state.page, draftRevision=state.draftRevision, rev=draftRev(id),
       selectionEpoch=state.selectionEpoch, selected=state.selected, witnessBefore=state.target?.witness;
     let savedDraftToken=null;
-    try { saveDraft(original); savedDraftToken=JSON.parse(read(KEYS.draft)).revisionToken; } catch (_) { /* journal still retains the full original; no draft clear */ }
+    // The saved draft (KEYS.draft) is the box's; a draft sent from the background has its own stored record instead.
+    if (!drafts || id === drafts.activeId()) try { saveDraft(original); savedDraftToken=JSON.parse(read(KEYS.draft)).revisionToken; } catch (_) { /* journal still retains the full original; no draft clear */ }
     state.sending=true; renderState();
     let record=null, posted=false;
     try {
@@ -2345,7 +2450,7 @@ const phoneManager = (() => {
       const data=await ocApi.request('manager?'+new URLSearchParams({id:t.sessionId}));
       if (revision !== state.selectionRevision || state.selected !== selected || state.selectionEpoch !== selectionEpoch)
         throw new Error('Manager changed; message not sent, draft kept');
-      if (state.draftRevision !== draftRevision || $('draft').value !== original) throw new Error('Text changed; message not sent, draft kept');
+      if (!draftSame(id,rev,original) || (!drafts && state.draftRevision !== draftRevision)) throw new Error('Text changed; message not sent, draft kept');
       if (!ocApi.valid(data.target) || data.target.sessionId !== t.sessionId || data.capabilities?.send !== true)
         throw new Error('OpenCode Manager authority missing; message not sent, draft kept');
       if (witnessBefore && data.target.witness !== witnessBefore)
@@ -2358,23 +2463,25 @@ const phoneManager = (() => {
       rememberOpenCodeTarget(data.target);
       const recoveryNote=retainOriginal(original);
       const local={page:state.page,selectionRevision:revision,draftRevision,selected,
-        selectionEpoch,selectionMarker:state.selectionMarker,savedDraftToken,backend:'opencode',sessionId:t.sessionId,witness:t.witness};
+        selectionEpoch,selectionMarker:state.selectionMarker,savedDraftToken,backend:'opencode',sessionId:t.sessionId,witness:t.witness,
+        ...(drafts ? {draftId:id,draftRev:rev} : {})};
       record=await ocApi.begin('send',{target:ocTarget(t),original,submitted,delivery:'steer'},local);
       // No await between the persisted intent's readback and the single execute request.
       if (revision !== state.selectionRevision || state.selected !== selected || state.selectionEpoch !== selectionEpoch ||
-          state.draftRevision !== draftRevision || $('draft').value !== original ||
+          (!drafts && state.draftRevision !== draftRevision) || !draftSame(id,rev,original) ||
           (witnessBefore && state.target?.witness !== witnessBefore)) {
         ocApi.release(record); // Never posted: the draft and the original are retained, and this is not a Send.
         return notice('Manager or text changed; message not sent, draft kept.',true);
       }
-      posted=true;
+      posted=true; drafts?.mark(id,'sending');
       const result=await ocApi.execute(record); // one upstream POST; a lost reply is polled, never reposted
       phoneApplyOcReceipt(result);
       if (recoveryNote) notice($('status').textContent+' '+recoveryNote,true);
     } catch (e) {
       const note=(posted ? 'Reply uncertain; checking this operation only, never resending: ' : 'Not sent: ')+e.message;
       if (record) { try { ocApi.save({...record,note,error:e.message,phase:'uncertain'}); } catch (_) {} }
-      notice(note+' · draft kept',true);
+      if (!posted) drafts?.mark(id,'failed',note);
+      notice(draftWho(id)+note+' · draft kept',true);
       if (!posted && RESYNC.has(e.code)) await resync(e.message);
     } finally { state.sending=false; renderState(); renderJournals(); }
   }
@@ -2510,18 +2617,21 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine retains full originals and shared provider billing: genuine whole/budgeted Manager prose, or explicit no-context without target validation. Monotonic draft/selection revisions guard complete-output application even for edits away and back; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result.,
+  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Genuine whole/budgeted Manager prose, or explicit no-context without target validation; a Manager change still discards; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result.,
   // ]
   async function phoneRefine(mode, chained=false) {
     if (state.viewing) return 'refused'; // Refine reads a Manager's context; a viewed session has no composer
     $('draft').classList.remove('m-refined');
-    if (state.refineAbort) { state.refineAbort.abort(); return 'cancelled'; }
-    const sinceBreak=mode === 'break', button=$(chained ? 'refine-send' : sinceBreak ? 'refine-break' : 'refine'), label=button.textContent;
+    // Each draft refines on its own: a Refine button on a draft whose Refine runs cancels it; any other draft may start one.
+    const id=drafts ? drafts.activeId() : null;
+    if (jobs.has(id)) { jobs.get(id).controller.abort(); return 'cancelled'; }
+    const sinceBreak=mode === 'break', button=chained ? 'refine-send' : sinceBreak ? 'refine-break' : 'refine';
     // RA&S marks its notes as its own; a stop adds that nothing was sent and stays on screen (an error) until Dan is back.
-    const say=(text,error=false)=>notice(chained ? 'Refine & Send · '+text : text,error);
-    const stop=(text,error=false)=>notice(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text,error || chained);
+    // A note about a draft the box no longer shows starts with its colour.
+    const say=(text,error=false)=>notice(draftWho(id)+(chained ? 'Refine & Send · '+text : text),error);
+    const stop=(text,error=false)=>notice(draftWho(id)+(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text),error || chained);
     const box=$('draft'), passage=sinceBreak ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
-      draftRevision=state.draftRevision, omit=noContext();
+      rev=draftRev(id), omit=noContext();
     if (!original.trim()) { stop('Nothing to Refine.'); return 'refused'; }
     if (!transcription.trim()) { stop(passage.sinceBreak ? 'Nothing after the last ---; text kept.' : 'The selection is empty; text kept.'); return 'refused'; }
     if (!omit && !registered(t) && !ocReady(t)) { stop('Choose a validated Manager for Refine; text kept.',true); return 'refused'; }
@@ -2529,12 +2639,12 @@ const phoneManager = (() => {
     const p=provider(), apiKey=setting('refine_'+p+'_api_key','').trim();
     if (!apiKey) { setExtra('setup'); $('key').focus(); stop('Enter or import your Refine key. Reading and Send need no key.'); return 'refused'; }
     const backupNote=retainOriginal(original), controller=new AbortController();
-    state.refineAbort=controller; button.textContent='Cancel'; button.dataset.busy='true';
+    jobs.set(id,{controller,button}); drafts?.mark(id,'refining'); syncRefine();
     say((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''));
     try {
       const ctx=omit ? null : await refineContext(t,selection,controller.signal);
       if (controller.signal.aborted) throw new Error('Refine cancelled');
-      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || draftRevision !== state.draftRevision || box.value !== original)
+      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || !draftSame(id,rev,original))
         throw Object.assign(new Error('Manager or text changed; Refine not applied'),{discarded:true});
       const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : []), thinking=setting('refine_think_level','medium');
       say((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context and your dictionary')+'…'+(backupNote ? ' '+backupNote : ''));
@@ -2542,16 +2652,23 @@ const phoneManager = (() => {
         system:requestText.system,user:requestText.user,anthropicUser:requestText.anthropicUser,routerCache:true,
         cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
       if (controller.signal.aborted) throw new Error('Refine cancelled; text kept');
-      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || draftRevision !== state.draftRevision || box.value !== original) {
-        stop('Refine completed, but the Manager or text changed; your text was kept.'); remindThinking(thinking); return 'discarded';
+      const cleaned=result.text.replace(/\s+$/,''), next=original.slice(0,start)+cleaned+original.slice(end);
+      if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || !draftSame(id,rev,original)) {
+        // The draft was edited while it ran: the edits stay, and the finished result waits in that draft's menu.
+        let kept='';
+        try { if (drafts?.get(id)) { drafts.setAlt(id,next,'refined'); drafts.mark(id,'failed','Refine finished after an edit: its result is in the menu'); kept=' The result waits in its menu (hold the draft’s chip): Use Refine result.'; } } catch (_) {}
+        stop('Refine completed, but the Manager or text changed; your text was kept.'+kept); remindThinking(thinking); return 'discarded';
       }
-      const cleaned=result.text.replace(/\s+$/,'');
-      box.value=original.slice(0,start)+cleaned+original.slice(end); changedDraft();
-      // After --- is the trailing block too: its parser leaves surrounding blank space outside the replacement.
-      if (end === original.length || passage.sinceBreak) {
-        box.setSelectionRange(box.value.length,box.value.length);
-        box.scrollTop=box.scrollHeight;  // no focus(): Refine must not open the keyboard just to show the end
-      } else { box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined'); }
+      // Its own draft gets the result, wherever the box is: the box itself when it shows that draft.
+      if (!drafts || id === drafts.activeId()) {
+        box.value=next; changedDraft();
+        // After --- is the trailing block too: its parser leaves surrounding blank space outside the replacement.
+        if (end === original.length || passage.sinceBreak) {
+          box.setSelectionRange(box.value.length,box.value.length);
+          box.scrollTop=box.scrollHeight;  // no focus(): Refine must not open the keyboard just to show the end
+        } else { box.setSelectionRange(start,start+cleaned.length); box.classList.add('m-refined'); }
+      } else drafts.setText(id,next);
+      if (drafts) { drafts.setAlt(id,original,'original'); drafts.mark(id,chained ? null : 'refined'); }
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
       recordLastRefine(cache,result);
       say((passage.sinceBreak ? 'Refined the part after the last ---.' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : ''));
@@ -2560,9 +2677,10 @@ const phoneManager = (() => {
     } catch (e) {
       if (controller.signal.aborted) { say('Refine cancelled; text kept.'+(chained ? ' Nothing sent.' : '')); return 'cancelled'; }
       stop('Refine failed: '+e.message+' · text kept'+(chained ? '.' : '; tap Refine to retry.'),true);
+      drafts?.mark(id,'failed','Refine failed: '+e.message);
       return e.discarded ? 'discarded' : 'failed';
     }
-    finally { state.refineAbort=null; button.textContent=label; button.dataset.busy='false'; markBreakButton(); }
+    finally { jobs.delete(id); if (drafts?.get(id)?.mark === 'refining') drafts.mark(id,null); syncRefine(); }
   }
   // While R&S runs the screen stays awake, where the browser offers a Screen Wake Lock (iOS 18.4+ in a browser tab), so the
   // phone's own auto-lock cannot pause the page's provider call before the Send. The chain's outcome releases it, never a
@@ -2584,13 +2702,14 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&S, so Dan can choose and walk away: its menu's two choices (setRasMenu) run this at once with the passage, mode 'refine' (Refine's: the selection, else the whole box) or 'break' (After ---'s: the selection, else the text after the last --- line, else the whole box; the default). phoneRefine(mode, chained) refines it and, only when it applied its result, the ordinary phoneSend sends the whole box once to the same Manager (Claude or OpenCode, journalled, reconnecting or steering as ever). Refine's own checks are the only stops, each saying nothing was sent; no confirmation. Its button shares Send's hold (renderJournals) and is Cancel while its Refine runs (a tap then cancels, no menu). Holds the screen awake for the chain (holdScreenAwake); its wiring holds one pane-activity lease across both steps.,
+  //   comment=RA&S, so Dan can choose and walk away (or work in another draft meanwhile): its menu's two choices (setRasMenu) run this at once with the passage, mode 'refine' (Refine's: the selection, else the whole box) or 'break' (After ---'s: the selection, else the text after the last --- line, else the whole box; the default). phoneRefine(mode, chained) refines it and, only when it applied its result, the ordinary phoneSend sends THAT draft whole once to the same Manager (Claude or OpenCode, journalled, reconnecting or steering as ever). Refine's own checks are the only stops, each saying nothing was sent; no confirmation. Its button shares Send's hold (renderJournals) and is Cancel while its Refine runs (a tap then cancels, no menu). Holds the screen awake for the chain (holdScreenAwake); its wiring holds one pane-activity lease across both steps.,
   // ]
   async function phoneRefineAndSend(mode='break') {
-    const release=holdScreenAwake();
+    // The draft it began on is the one it sends, even after the box moved to another draft meanwhile.
+    const id=drafts ? drafts.activeId() : null, release=holdScreenAwake();
     try {
       if (await phoneRefine(mode,true) !== 'applied') return;
-      await phoneSend(true);
+      await phoneSend(true,id);
       remindThinking(setting('refine_think_level','medium'));  // the costly-level reminder, under the Send's line now
     } finally { release(); }
   }
@@ -4546,6 +4665,8 @@ const phoneManager = (() => {
     for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars'])
       $(action).addEventListener('pointerdown',keepKeyboard);
     $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star')) keepKeyboard(event); });
+    // A draft chip, ＋ and a chip's menu: switching drafts with the keyboard up keeps it up, on the same box.
+    $('composer').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.dr-row, .dr-menu')) keepKeyboard(event); });
     // After --- follows the selection through the events the box and the document already fire; no polling.
     for (const kind of ['input','select','focus','blur']) box.addEventListener(kind,markBreakButton);
     document.addEventListener('selectionchange',markBreakButton);
@@ -4555,7 +4676,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup, restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4570,8 +4691,20 @@ const phoneManager = (() => {
           ownerToken:saved.selectionToken ?? selectionToken(saved.target ?? saved.executionId ?? null),
           draftRevision:state.draftRevision,selectionRevision:state.selectionRevision,selectionEpoch:state.selectionEpoch};
       }
-      $('original').value=read(KEYS.original) || '';
+      legacyOriginal=read(KEYS.original) || ''; $('original').value=legacyOriginal;
     } catch (e) { notice('Phone draft recovery unavailable: '+e.message,true); }
+    // The drafts: the old single draft becomes the first (yellow) one; the box shows the active draft as it was left.
+    if (!$('drafts')) drafts=null;  // a page without the chip row (an older m.html) keeps one draft
+    if (drafts) {
+      try {
+        const d=drafts.load($('draft').value); shownDraft=d.id;
+        if ($('draft').value !== d.text) $('draft').value=d.text;
+        opcDrafts.mount($('drafts'),drafts,{pick:switchDraft,add:()=>switchDraft(null),act:(kind,id)=>void draftAction(kind,id)});
+        drafts.onChange(what=>{ if (what === 'sync' && drafts.activeId() !== shownDraft) showActiveDraft(); else paintDraftBox(); });
+        window.addEventListener('storage',event=>drafts?.sync(event));
+        syncRefine();
+      } catch (e) { drafts=null; $('drafts').hidden=true; notice('Drafts unavailable ('+e.message+'); the box keeps one draft as before.',true); }
+    } else if ($('drafts')) $('drafts').hidden=true;
     restoreJournals(); restoreControls(); restoreOpenCodeLaunch(); showSetup(); fitDraft(); setMaximized(null);
     compactDraft.addEventListener('change',fitDraft);
     if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();
@@ -4649,7 +4782,7 @@ const phoneManager = (() => {
     $('key').addEventListener('change',()=>saveSetting('refine_'+provider()+'_api_key',$('key').value.trim()));
     $('model').addEventListener('change',()=>saveSetting('refine_'+provider()+'_model',$('model').value.trim()));
     $('thinking').addEventListener('change',()=>saveSetting('refine_think_level',$('thinking').value));
-    $('no-context').addEventListener('change',()=>{saveSetting(KEYS.noContext,$('no-context').checked ? 'true' : 'false');state.refineAbort?.abort();});
+    $('no-context').addEventListener('change',()=>{saveSetting(KEYS.noContext,$('no-context').checked ? 'true' : 'false');for (const job of jobs.values()) job.controller.abort();});
     $('dictionary').addEventListener('change',()=>{
       try { const terms=JSON.parse($('dictionary').value); if (!Array.isArray(terms) || terms.some(t=>typeof t !== 'string')) throw new Error('expected an array of spellings');
         saveSetting('refine_dictionary',$('dictionary').value); notice('Dictionary saved.',false,'setup-status'); }
@@ -4703,7 +4836,7 @@ const phoneManager = (() => {
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
-    starred:phoneStarred,showItem:phoneShowItem,conversationKey,
+    starred:phoneStarred,showItem:phoneShowItem,conversationKey,drafts:()=>drafts,switchDraft,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
     rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};
 })();

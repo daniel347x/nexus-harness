@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/account-switch.css">
   <link rel="stylesheet" href="/status-toast.css">
   <link rel="stylesheet" href="/teams-break.css">
+  <link rel="stylesheet" href="/drafts.css">
   <link rel="stylesheet" href="/diff-view.css">
   <link rel="stylesheet" href="/read-aloud.css">
   <link rel="stylesheet" href="/glare.css">
@@ -106,6 +107,8 @@
           <section id="m-composer" aria-label="Message">
             <div id="m-readonly" role="status" hidden>Read-only · Send goes to Managers</div>
             <div id="m-composer-body">
+              <!-- The drafts: one colour chip per draft, then ＋ (drafts.js mounts it; m.js switches the box). -->
+              <div id="m-drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
               <div id="m-draft-row">
                 <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
                 <!-- The maximized text box's rounds pill (m.css shows it there only; m.js offerLatest paints it): its tap opens the rounds sheet. -->
@@ -295,6 +298,7 @@
   <script src="/manager-order.js"></script>
   <script src="/status-toast.js"></script>
   <script src="/opencode-manager.js"></script>
+  <script src="/drafts.js"></script>
   <script src="/m.js"></script>
   <script src="/account-switch.js"></script>
   <script src="/chatgpt-accounts.js"></script>
