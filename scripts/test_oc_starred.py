@@ -15,7 +15,9 @@ from program_cards import ProgramCards, replace_parts, GROUPS
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     path = tmp_path / 'private' / 'pins.json'
-    pins, cards = SessionPins(path, clock=lambda: 100), ProgramCards(path, clock=lambda: 200)
+    pins = SessionPins(path, clock=lambda: 100)
+    cards = ProgramCards(tmp_path / 'library' / 'app-marks' / 'program-cards', tmp_path / 'locks' / 'program-cards',
+                         clock=lambda: 200)
     monkeypatch.setattr(cli, 'SessionPins', lambda: pins)
     monkeypatch.setattr(cli, 'ProgramCards', lambda: cards)
     monkeypatch.setattr(cli.oc_seal_ledger, 'read', lambda: {})

@@ -11,27 +11,27 @@ The browser allocates the native UUID. The host refuses a second launch of a reg
 so a repeated or lost-reply request can never create two conversations; it answers with the
 first launch's record instead.
 
-Names are display-only: ``session-names.json`` (owner-only) maps a native UUID to the name
-chosen at launch, and the viewer shows it as that row's title. A name is never identity or
-authority.
+Names are display-only: the Library's ``session-names.json`` maps a native UUID
+to its chosen name, never identity or authority. Saved first messages live there
+too. The one loader supplies every path; both stores take a WSL flock and use
+strict reads plus verified atomic publication without asserting E: mode bits.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 import uuid as uuid_module
 
 from claude_reader import ReaderError
+import mark_files
+import oc_history_settings
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPTS = REPO / 'scripts'
-NAMES_PATH = Path.home() / '.local/state/opencode-companion/transcription-pane/session-names.json'
 OC_CONFIG = SCRIPTS / '.oc_config.json'
 NAME_LIMIT = 80
 NAMES_LIMIT = 4096
@@ -63,13 +63,15 @@ def valid_name(value):
 #   id=opc-pane@SessionNames,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Display-only names chosen at New Manager launch: native UUID to name in one owner-only file, cached by mtime; never identity or Send authority.,
+#   comment=Display-only names in the Library with a WSL flock: set/forget read strictly and publish atomically with read-back; display reads stay mtime-cached. Names never grant identity or Send authority.,
 # ]
 class SessionNames:
-    """Durable display names: native UUID -> name chosen at launch (display only)."""
+    """Durable Library display names; thread + WSL locks serialize strict mutations."""
 
-    def __init__(self, path=NAMES_PATH):
-        self.path = Path(path)
+    def __init__(self, path=None, lock_path=None):
+        settings = oc_history_settings.load() if path is None or lock_path is None else None
+        self.path = Path(path if path is not None else settings.mark_path('names'))
+        self.lock_path = Path(lock_path if lock_path is not None else settings.mark_lock('names'))
         self.lock = threading.Lock()
         self._cache, self._stamp = {}, None
 
@@ -113,11 +115,12 @@ class SessionNames:
         self._write(native_uuid, None)
 
     def _write(self, native_uuid, name):
-        with self.lock:
-            try:
-                data = json.loads(self.path.read_text(encoding='utf-8'))
-            except (OSError, ValueError):
-                data = {}
+        with self.lock, mark_files.locked(self.lock_path):
+            state, data, error = mark_files.read_document(self.path)
+            if state == 'unreadable':
+                raise error
+            if state == 'unparseable':
+                mark_files.preserve_unreadable(self.path)
             names = data.get('names') if isinstance(data, dict) and isinstance(data.get('names'), dict) else {}
             if name is None:
                 names.pop(native_uuid, None)
@@ -125,21 +128,12 @@ class SessionNames:
                 names[native_uuid] = {'name': name, 'named_at': time.time()}
             while len(names) > NAMES_LIMIT:
                 names.pop(min(names, key=lambda k: names[k].get('named_at') or 0))
-            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             body = json.dumps({'schemaVersion': 1, 'names': names}, ensure_ascii=False, indent=1).encode('utf-8')
-            fd, temp = tempfile.mkstemp(prefix='.session-names-', dir=str(self.path.parent))
-            try:
-                os.fchmod(fd, 0o600)
-                os.write(fd, body)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(temp, self.path)
+            mark_files.publish(self.path, body)
             self._stamp = None
             return name
 
 
-FIRST_MESSAGES_PATH = NAMES_PATH.with_name('first-messages.json')
 FIRST_MESSAGE_LIMIT = 16 * 1024
 _OPENER = ("Greetings! Please node.read the description of this Anchor Dock:\n\n"
            "🛰️ MANAGER SESSIONS — the human side of the Program Conductor Toolkit: managing conductor programs from "
@@ -162,24 +156,28 @@ DEFAULT_FIRST_MESSAGES = {
 #   id=opc-pane@FirstMessages,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The editable default first messages (new Manager, new sub-session) that ＋ New Manager and ↳ New sub-session send: Dan's saved text in one owner-only file beside session-names.json, else the built-in defaults; empty restores a default. Desktop and phone share it.,
+#   comment=Saved first messages for new Managers/sub-sessions in the Library with their own WSL flock and strict verified mutations; display reads fall back to built-ins and empty/default text removes an override. Desktop and phone share the same templates.,
 # ]
 class FirstMessages:
-    """Dan's saved first-message templates, shared by every pane page (desktop and phone)."""
+    """Dan's Library first-message templates with a WSL flock, shared by every pane page."""
 
     KINDS = tuple(DEFAULT_FIRST_MESSAGES)
 
-    def __init__(self, path=FIRST_MESSAGES_PATH):
-        self.path = Path(path)
+    def __init__(self, path=None, lock_path=None):
+        settings = oc_history_settings.load() if path is None or lock_path is None else None
+        self.path = Path(path if path is not None else settings.mark_path('first_messages'))
+        self.lock_path = Path(lock_path if lock_path is not None else settings.mark_lock('first_messages'))
         self.lock = threading.Lock()
 
-    def _saved(self):
-        try:
-            data = json.loads(self.path.read_text(encoding='utf-8'))
-        except (OSError, ValueError):
-            return {}
+    def _saved(self, strict=False):
+        state, data, error = mark_files.read_document(self.path)
+        if strict and state == 'unreadable':
+            raise error
+        if strict and state == 'unparseable':
+            mark_files.preserve_unreadable(self.path)
         saved = data.get('messages') if isinstance(data, dict) else None
-        return {k: v for k, v in (saved or {}).items() if k in self.KINDS and isinstance(v, str) and v.strip()}
+        return {k: v for k, v in saved.items() if k in self.KINDS and isinstance(v, str) and v.strip()} \
+            if isinstance(saved, dict) else {}
 
     def get(self):
         """{manager, subSession, defaults, custom}: the text each launch sends, the built-ins, which are Dan's own."""
@@ -195,23 +193,15 @@ class FirstMessages:
         for text in changes.values():
             if not isinstance(text, str) or len(text) > FIRST_MESSAGE_LIMIT:
                 raise ValueError(f'a first message is text of at most {FIRST_MESSAGE_LIMIT} characters')
-        with self.lock:
-            saved = self._saved()
+        with self.lock, mark_files.locked(self.lock_path):
+            saved = self._saved(strict=True)
             for kind, text in changes.items():
                 if text.strip() and text != DEFAULT_FIRST_MESSAGES[kind]:
                     saved[kind] = text
                 else:
                     saved.pop(kind, None)
-            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             body = json.dumps({'schemaVersion': 1, 'messages': saved}, ensure_ascii=False, indent=1).encode('utf-8')
-            fd, temp = tempfile.mkstemp(prefix='.first-messages-', dir=str(self.path.parent))
-            try:
-                os.fchmod(fd, 0o600)
-                os.write(fd, body)
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            os.replace(temp, self.path)
+            mark_files.publish(self.path, body)
         return self.get()
 
 

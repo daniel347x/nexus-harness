@@ -31,8 +31,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/pins                  {schemaVersion 1, key, pinned} or {schemaVersion 1, key, mark keep|null}:
                                   set/clear one ★ pin or its Keep mark and answer the
                                    store's pins; same origin policy as /m
-  GET  /api/showcase              every visual-only 📌 showcase pin from its own sidebar-showcase.json beside
-                                   the ★ pin store (never favorites, cards or Workflowy); same origin policy as /m
+  GET  /api/showcase              every visual-only 📌 pin from the Library's app-marks/sidebar-showcase.json
+                                    with its WSL lock (never favorites, cards or Workflowy); same origin policy as /m
   POST /api/showcase             {schemaVersion 1, key, pinned}: set/clear one showcase pin and answer the
                                    store's showcase; same origin policy as /m, no cap or confirmation
   GET  /api/item-stars[?rev=R]    every active ☆ item favorite (message or tool call) from the Manager Library's
@@ -41,7 +41,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   whole (body read back first); {…, key, starred false} unstars (kept, restorable);
                                   {…, key, note} sets the one-line note. No cap, expiry or confirmation
   GET  /api/item-stars/resolve?key=K  where a starred item's conversation is now: live, 📦 History, or neither
-  GET  /api/program-cards          every favorite grouped from local cards, pins and existing live/seal evidence
+  GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
+                                    mark locks stay in WSL lock_dir
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
                                   failing soft to the local copy; same origin policy as /m on every card route
   POST /api/program-cards/clear    {schemaVersion 1, group forgettable | cores [...]}: unstar, never seal
@@ -140,10 +141,10 @@ from item_stars import CaptureError, ItemStars, capture_item, locate_item  # noq
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
 _session_universe = UniverseEvidence()
-_program_cards = ProgramCards(_session_universe.pins.path)
+_program_cards = ProgramCards()
 # The visual-only 📌 showcase keeps its own file beside the ★ store; it is never fed
 # into favorites, cards or program records, and a ★ pin never reaches it.
-_showcase = Showcase()  # its own sidebar-showcase.json beside the settings ★ store
+_showcase = Showcase()  # its own Library file and WSL lock from the one settings loader
 # ☆ single messages and tool calls: index + saved bodies in the Manager Library (E:), the lock in WSL state.
 _item_stars = ItemStars()
 

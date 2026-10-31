@@ -1,19 +1,24 @@
 """The seal ledger's durable single-write appends and file-ordered read cache."""
 import json
 import os
+import fcntl
 from pathlib import Path
+import subprocess
+import sys
 from unittest.mock import patch
 
 import pytest
 
 import oc_seal_ledger as ledger
+from oc_history_settings import load
 
 
 @pytest.fixture
 def ledger_path(tmp_path, monkeypatch):
-    path = tmp_path / 'state' / 'program-seals.jsonl'
+    path = tmp_path / 'library' / 'app-marks' / 'program-seals.jsonl'
     config = tmp_path / 'settings.json'
-    config.write_text(json.dumps({'seal_ledger_path': str(path)}))
+    config.write_text(json.dumps({'library_dir': str(tmp_path / 'library'), 'lock_dir': str(tmp_path / 'locks'),
+                                  'archive_path': str(tmp_path / 'archive.sqlite3'), 'export_dir': str(tmp_path / 'exports')}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     return path
 
@@ -89,7 +94,7 @@ def test_path_is_part_of_cache_identity(ledger_path, tmp_path, monkeypatch):
     ledger.append('5CKYAT', 1, None, 'backfill')
     assert ledger.read()
     other_config = tmp_path / 'other-settings.json'
-    other_config.write_text(json.dumps({'seal_ledger_path': str(tmp_path / 'absent.jsonl')}))
+    other_config.write_text(json.dumps({'library_dir': str(tmp_path / 'other-library'), 'lock_dir': str(tmp_path / 'locks')}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(other_config))
     assert ledger.read() == {}
 
@@ -99,3 +104,41 @@ def test_append_failure_has_no_retry(ledger_path):
         with pytest.raises(OSError, match='disk full'):
             ledger.append('5CKYAT', 1, None, 'backfill')
     assert write.call_count == 1
+
+
+def test_l1_ledger_home_and_lock(ledger_path):
+    settings = load()
+    assert ledger_path == Path(settings.mark_path('seals'))
+    ledger.append('ABC123', 1, None, 'backfill')
+    assert ledger_path.is_file()
+    assert Path(settings.mark_lock('seals')).is_file()
+    assert not list(Path(settings.library_dir).rglob('*.lock'))
+
+
+def test_l2_append_waits_for_the_wsl_lock(ledger_path, tmp_path):
+    lock_path = tmp_path / 'locks' / 'program-seals.jsonl.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    code = ('import sys; sys.path.insert(0, sys.argv[1]); import oc_seal_ledger; '
+            'print("started", flush=True); oc_seal_ledger.append("ABC123", 1, None, "backfill")')
+    proc = subprocess.Popen([sys.executable, '-c', code, str(Path(ledger.__file__).parent)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert proc.stdout.readline().strip() == 'started'
+        with pytest.raises(subprocess.TimeoutExpired):
+            proc.wait(timeout=.2)
+        assert not ledger_path.exists()
+    finally:
+        os.close(fd)
+        stdout, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == 0, (stdout, stderr)
+    assert ledger_path.is_file()
+
+
+def test_l3_library_read_keeps_file_order_and_skips_bad_lines(ledger_path):
+    ledger_path.parent.mkdir(parents=True)
+    first = {'core': 'ABC123', 'sealed_at': 10, 'at': 100, 'seal': None, 'by': 'backfill'}
+    last = {**first, 'sealed_at': 20, 'at': 50}
+    ledger_path.write_text(json.dumps(first) + '\n{broken\n' + json.dumps(last) + '\n')
+    assert ledger.read() == {'ABC123': last}

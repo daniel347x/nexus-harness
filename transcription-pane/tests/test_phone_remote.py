@@ -214,13 +214,17 @@ class PhoneRemoteTests(unittest.TestCase):
         self.assertEqual(self.host.writes, [])
 
     def test_cards_reads_clear_restore_and_keep_share_the_phone_policy(self):
+        from dataclasses import replace
+        from oc_history_settings import load
         from oc_pins import SessionPins
         from program_cards import ProgramCards
         from universe import UniverseEvidence
-        pins = SessionPins(Path(self.temp.name) / 'session-pins.json')
+        settings = replace(load(), library_dir=str(Path(self.temp.name) / 'library'),
+                           lock_dir=str(Path(self.temp.name) / 'locks'))
+        pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars'))
         self.httpd.session_pins = pins
-        self.httpd.program_cards = ProgramCards(pins.path)
-        self.httpd.session_universe = UniverseEvidence(pins=pins, ledger=lambda: {})
+        self.httpd.program_cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
+        self.httpd.session_universe = UniverseEvidence(settings=settings, pins=pins, ledger=lambda: {})
         self.httpd.glimpse_client_factory = lambda: (_ for _ in ()).throw(server.GlimpseError('fixture offline'))
         routes = [('/api/program-cards', 'GET', None), ('/api/program-cards?core=CARD01', 'GET', None),
                   ('/api/program-cards?core=CARD01&fresh=1', 'GET', None),

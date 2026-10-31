@@ -3,8 +3,10 @@
     <library_dir>/item-favorites/index.json          {schemaVersion, stars: {key: entry}, retained: {key: entry}}
     <library_dir>/item-favorites/bodies/<sha256(key)>.json   the saved copy, whole, as the readers returned it
 
-The folder comes from the one settings loader (`library_dir`); the lock file stays in WSL state beside the pin
-store (only WSL processes write, and E: is DrvFs). Every write takes the lock, reads fresh, writes temp + fsync +
+The folder comes from the one settings loader (`library_dir`); its item_favorites_lock
+stays in WSL lock_dir (only WSL processes write, and E: is DrvFs). Mutations fail on
+unreadable index bytes and preserve unparseable ones aside before starting empty.
+Every write takes the lock, reads fresh, writes temp + fsync +
 atomic replace and reads the bytes back. Star is idempotent (an active key keeps its first evidence); unstar moves
 the entry to `retained` with its body, and starring again restores it exactly. No cap, expiry or confirmation; the
 store grows with the stars, never with the sessions. Unknown files in bodies/ (Syncthing) are never enumerated.
@@ -24,6 +26,7 @@ import time
 
 import item_keys
 import oc_history_settings
+import mark_files
 
 SCHEMA = 1
 NOTE_LIMIT = 500
@@ -162,7 +165,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The ☆ item store in the Manager Library: index.json plus one body per star, lock in WSL. Star captures only when the key is neither active (idempotent: first evidence kept) nor retained (restored exactly); the body is written and read back before the index entry is published. Unstar keeps entry and body under retained; note edits an active star. No cap, expiry or confirmation.,
+#   comment=The ☆ Library item store with the loader's WSL lock: strict index reads fail I/O mutations and preserve unparseable bytes before starting empty. Star keeps first evidence or restores retained entries exactly; verified bodies precede index publication. Unstar retains entry/body and note edits active entries; no cap/expiry/confirmation.,
 # ]
 class ItemStars:
     """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
@@ -171,8 +174,7 @@ class ItemStars:
     def __init__(self, folder=None, lock_path=None, clock=time.time):
         settings = oc_history_settings.load() if folder is None or lock_path is None else None
         self.folder = Path(folder if folder is not None else settings.item_favorites_dir)
-        self.lock_path = Path(lock_path if lock_path is not None else
-                              Path(settings.pins_path).with_name('item-favorites.lock'))
+        self.lock_path = Path(lock_path if lock_path is not None else settings.item_favorites_lock)
         self.index_path = self.folder / 'index.json'
         self.bodies = self.folder / 'bodies'
         self.clock = clock
@@ -271,11 +273,20 @@ class ItemStars:
             raise OSError(f'{path.name} did not read back as written')
 
     def _change(self, change):
-        """One mutation: both locks, a FRESH read, then the index written (and read back) only if it changed."""
+        """Both locks and a strict fresh index read; preserve unparseable bytes, then publish only a change."""
         with self.lock:
             with self._sidecar():
                 self._stamp = None
-                index = {name: dict(entries) for name, entries in self._read().items()}
+                state, data, error = mark_files.read_document(self.index_path)
+                if state == 'unreadable':
+                    raise error
+                if state == 'unparseable':
+                    mark_files.preserve_unreadable(self.index_path)
+                data = data if isinstance(data, dict) else {}
+                index = {name: {key: dict(entry) for key, entry in (data.get(name) or {}).items()
+                                if item_keys.valid(key) and isinstance(entry, dict)
+                                and type(entry.get('pinned_at')) in (int, float)}
+                         for name in ('stars', 'retained')}
                 result, changed = change(index)
                 if changed:
                     data = json.dumps({'schemaVersion': SCHEMA, **index}, ensure_ascii=False, indent=1).encode('utf-8')
