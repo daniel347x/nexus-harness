@@ -2463,7 +2463,7 @@ def restore(con, settings, key, *, sources=None, host=None):
             else:
                 verified_keys.extend(_restore_claude(original, sources, host, item))
         except Exception as error:
-            item['detail'] = str(error)
+            item['detail'] = str(error) + '; any completed native writes remain; run the same command again'
             if isinstance(error, OriginalUnusable):
                 item['original_verdict'] = error.kind
         if item['outcome'] not in ('restored', 'already-restored'):
@@ -2842,15 +2842,24 @@ def main(argv=None):
         print(compact(rebuild(args.from_exports, args.to)))
         return 0
     if args.verb == 'restore':
-        seed_missing(settings)
-        con = open_archive(settings.archive_path)
+        con = None
         try:
+            seed_missing(settings)
+            con = open_archive(settings.archive_path)
             result = restore(con, settings, args.key)
-            _print_restore(result)
-            return int(bool(result['exports']['failures']) or any(
-                item['outcome'] not in ('restored', 'already-restored') for item in result['conversations']))
+        except Exception as error:
+            item = {'key': args.key, 'backend': args.key.split(':')[0], 'outcome': 'failed', 'original': None,
+                    'detail': 'History preparation: ' + str(error) + '; run the same command again',
+                    'differences': [], 'not_imported': []}
+            result = {'key': args.key, 'conversations': [item], 'history_cleared': [],
+                      'exports': {'exported': [], 'failures': []}}
+            history_log('restore ' + compact(item), settings)
         finally:
-            con.close()
+            if con is not None:
+                con.close()
+        _print_restore(result)
+        return int(bool(result['exports']['failures']) or any(
+            item['outcome'] not in ('restored', 'already-restored') for item in result['conversations']))
     if args.verb in ('sweep', 'seals', 'export') or (args.verb == 'archive' and not args.dry_run):
         seed_missing(settings)  # a missing archive starts from its backups, never empty over them
     if args.verb in ('sweep', 'seals'):

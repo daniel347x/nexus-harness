@@ -61,6 +61,8 @@ bash scripts/oc.sh history status
 bash scripts/oc.sh history prune --dry-run
 # On Dan's word, the Manager may perform one trim run:
 bash scripts/oc.sh history prune
+bash scripts/oc.sh history restore opencode:ses_ID
+bash scripts/oc.sh history restore claude:cc-UUID
 bash scripts/oc.sh history junk
 ```
 
@@ -387,7 +389,9 @@ drive backup). One gzip tar per conversation, filed by the UTC month of its
   stdout/stderr/stdin streams), and `host-record.json` (the host's `state`
   record). Transcripts must still match their stored witnesses; a subagent
   transcript the archive lacks keeps the conversation live. The host's derived
-  database rows are not copied: they are rebuilt from those raw streams.
+  database rows are not copied or rebuilt from those raw streams. After a
+  restore, earlier turns come from the transcript and History; the host's row
+  view starts again with the next generation.
 - Every file carries `manifest.json`: key, backend, program, title,
   `created_at`, `written_at`, the stored witnesses, and each member's source,
   size and SHA-256.
@@ -400,10 +404,42 @@ tool output survive exactly. `history status` counts them (`originals`,
 `originals_bytes`). `rebuild`, `status`'s export count, `export` and the V3 index
 read only top-level `session-history-*` files and never see this subfolder.
 
-To read one back by hand (no restore tool), from WSL or Windows `tar`:
+To bring a trimmed conversation back as live, with its native ids:
 
 ```sh
-tar -tzvf …/full-originals/2026-10/claude-cc-UUID.tar.gz            # list
-tar -xzf  …/full-originals/2026-10/opencode-ses_ID.tar.gz -C /tmp/x  # extract
-tar -xzOf …/full-originals/2026-10/opencode-ses_ID.tar.gz messages.json | jq . | less
+bash scripts/oc.sh history restore opencode:ses_ID
+bash scripts/oc.sh history restore claude:cc-UUID
 ```
+
+Use the key shown in 📦 History (bare `ses_ID` and `cc-UUID` also work). A Claude
+subagent key restores its main original, including all its subagents. OpenCode
+restores missing ancestors first, then the selected session and its descendants,
+through OpenCode's own import route. Claude restores the transcript, its folder
+and the host run files, then asks the host's `reinstate` verb to lift the tombstone
+or insert the original record. Only `run_dir` and the expected transcript path
+move to those restored locations; cwd, program, labels and other fields stay as
+stored. Nothing is launched and no login is copied.
+
+The command reads and verifies the original without changing it. Existing files
+and sessions are compared, never overwritten (a transcript that has grown from
+the original is accepted). After verifying the live conversation, it clears
+History's trim mark for exactly those keys and republishes their backup images,
+so the normal archiver follows later turns under the same keys. No mark store is
+touched. A re-run verifies what is already back and completes an interruption;
+after completion it reports `already restored` without changing conversation
+data, History rows or images. Each conversation has one plain outcome line and
+one log entry; a compact JSON result follows. Exit 0 means every conversation is
+restored/already restored, 1 means an incomplete outcome, 2 a usage error. There
+is no confirmation, preparatory step or extra flag.
+
+If the host lacks `reinstate`, the files are back for native `claude --resume
+UUID` from the original cwd, but the host needs the Manager's guarded restart;
+run the same command afterwards. A pending `forget` writes nothing: run it again
+when the host has finished removing the files. A conflict leaves existing data
+alone. As trimming currently stands, the next sweep can trim a restored
+conversation in a sealed program again; restore does not change trim policy.
+
+The unattended round trip uses `scripts/history_restore_proof.py`, a real
+scratch OpenCode server, host and rebuilt History, with no credentials or live
+restore. The final native Claude continuation check is Dan's, after the guarded
+host restart: restore a key, then `claude --resume UUID` from its cwd.

@@ -192,6 +192,16 @@ def test_restore_cli_seed_output_exit_and_log(tmp_path, monkeypatch, capsys):
     assert error.value.code == 2
 
 
+def test_restore_cli_preparation_failure_is_a_plain_rerunnable_outcome(monkeypatch, capsys):
+    def broken(settings):
+        raise OSError('scratch image unavailable')
+    monkeypatch.setattr(h, 'seed_missing', broken)
+    assert h.main(['restore', OC]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0].startswith('failed ' + OC) and 'same command again' in lines[0]
+    assert json.loads(lines[1])['history_cleared'] == []
+
+
 CHILD = 'ses_restorechild'
 CHILD_KEY = 'opencode:' + CHILD
 

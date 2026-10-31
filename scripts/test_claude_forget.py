@@ -106,13 +106,13 @@ def test_reinstate_lifts_real_forget_and_seeds_streams_before_reconstruction(tmp
             assert state['state'] == 'exited' and state['owner'] == 'gone'
             assert state['program'] == record['program'] and state['labels'] == record['labels'] and state['socket'] == record['socket']
             ends = {r['stream']: r['end'] for r in host.store.db.execute('SELECT * FROM stream_ends WHERE sid=?', (sid,))}
-            assert ends == {'stdout': len(b'restored stdout\n'), 'stdin': len(b'restored stdin\n'), 'stderr': 0}
             assert not host.store.db.execute('SELECT 1 FROM events WHERE sid=?', (sid,)).fetchone()
         # A new Host reconstructs the same on-disk record, not just this object's cache.
         with offline_host(tmp_path) as rebuilt:
             state = rebuilt.state(eid)
             assert not state.get('protocol_attention') and not state.get('session_directory_missing')
             assert not rebuilt.store.db.execute("SELECT 1 FROM events WHERE sid=? AND kind='raw_reconciliation_gap'", (sid,)).fetchone()
+            assert ends == {'stdout': len(b'restored stdout\n'), 'stdin': len(b'restored stdin\n'), 'stderr': 0}
     asyncio.run(scenario())
 
 
