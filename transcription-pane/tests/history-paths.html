@@ -1,0 +1,97 @@
+<!doctype html><meta charset="utf-8"><title>History starred paths across a year · actual shared sidebar</title>
+<style>iframe{height:900px;width:1000px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],sleep=ms=>new Promise(r=>setTimeout(r,ms)),assert=(ok,why)=>{if(!ok)throw Error(why);};
+  const test=async(name,fn)=>{try{await fn();checks.push({name,passed:true});}catch(e){checks.push({name,passed:false,error:String(e.stack||e)});}};
+  const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  try {
+    const [desktop,phone,css,pcss,js,order]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js'].map(read));
+    const mock=`
+      const fx=parent.pathsFixture;window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
+      addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason)));
+      const store=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)||null,setItem:(k,v)=>store.set(k,String(v))}});
+      const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+      const archived=(key,row)=>({...row,storeRef:'history',sessionRef:'h_'+key.replace(/[^A-Za-z0-9_-]/g,'_'),scopes:[{label:'main',scopeRef:'main'}],lifecycle:'ended',liveState:null,
+        capabilities:row.capabilities||{subagents:false},archived:{key,archivedAt:now,prunedAt:now-100}});
+      const cond=(n,core,title)=>archived('claude:cc-'+U(n),{uuid:U(n),executionId:'cc-'+U(n),source:'host',role:'conductor',displayRole:'conductor',title,createdAt:now-n,
+        lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:true,title},capabilities:{subagents:true}});
+      const first=cond(1,'PATH01','FIRST_PROGRAM'),old=cond(2,'PATH02','OLD_PROGRAM'),book=cond(3,'BOOK01','BOOKMARK_ONLY_PROGRAM');
+      const oc=(sid,program,parentSeat,title)=>archived('opencode:'+sid,{id:sid,program,kind:parentSeat?'helper':'seat',quick:true,conductorN:1,parentSeat,title,createdAt:now-200,busy:false});
+      const lead=oc('ses_pathlead00001','PATH01','cc-'+U(1),'FIRST_LEAD'),child=oc('ses_pathchild0001','PATH01',lead.id,'FIRST_STAR');
+      const olderLead=oc('ses_oldlead00001','PATH02','cc-'+U(2),'OLD_LEAD'),olderChild=oc('ses_oldchild0001','PATH02',olderLead.id,'OLD_STAR');
+      const native=Array.from({length:170},(_,i)=>{const agentId='agentlong_'+('x'.repeat(80))+i;return archived('claude:cc-'+U(2)+'/agent-'+agentId,
+        {uuid:U(2),parentUuid:U(2),agentId,source:'native',role:'subagent',description:'NATIVE_STAR_'+i,title:'NATIVE_STAR_'+i,createdAt:now-300});});
+      const freeRoot=oc('ses_freepathroot',null,null,'FREE_ROOT'),freeLead=oc('ses_freepathlead',null,freeRoot.id,'FREE_LEAD'),freeChild=oc('ses_freepathstar',null,freeLead.id,'FREE_STAR');
+      const groups={'program:PATH01':[first,lead,child],'program:PATH02':[old,olderLead,olderChild,...native],'program:BOOK01':[book],
+        ['session:'+freeRoot.archived.key]:[freeRoot,freeLead,freeChild]};
+      const rows=Object.values(groups).flat();while(rows.length<5200){const i=rows.length;rows.push(oc('ses_filler'+String(i).padStart(8,'0'),'FILL01',null,'UNMARKED_'+i));}
+      const all=new Map(rows.map(r=>[r.archived.key,r])),starKeys=[child,olderChild,freeChild,...native].map(r=>'session:'+r.archived.key);
+      fx.starKeys=starKeys;fx.stars=Object.fromEntries(starKeys.map((k,i)=>[k,{pinned_at:i+1}]));fx.stars['session:opencode:ses_notarchived1']={pinned_at:999};
+      fx.first=first;fx.old=old;fx.book=book;fx.oldKey=olderChild.archived.key;fx.unitRows=groups;
+      const env=(rows,extra={})=>({schemaVersion:1,backend:'history',status:'complete',claude:rows.filter(r=>!r.id),opencode:rows.filter(r=>r.id),...extra});
+      const response=data=>new Response(JSON.stringify(data));
+      window.fetch=async(url,options={})=>{url=String(url);fx.calls.push(url);const u=new URL(url,'http://fixture');if(options.method==='POST')throw Error('show-starred never writes');
+        if(u.pathname==='/api/pins')return response({schemaVersion:1,pins:fx.stars});
+        if(u.pathname==='/api/bookmarks')return response({schemaVersion:1,bookmarks:fx.bookmarks});
+        if(u.pathname==='/api/showcase')return response({schemaVersion:1,showcase:{}});
+        if(u.pathname==='/api/program-cards')return response({schemaVersion:1,groups:[],card_cores:[]});
+        if(u.pathname==='/api/history/programs'){const older=u.searchParams.has('before'),unit=older?'program:PATH02':'program:PATH01';
+          return response(env(groups[unit],{units:[{unit,kind:'program',program:unit.slice(8),sessions:groups[unit].length}],hasMore:!older,nextBefore:older?null:'older',total:{units:5,sessions:5200},archive:{lastSweepAt:now}}));}
+        if(u.pathname==='/api/history/sessions'){
+          if(u.searchParams.has('keys')){const raw=u.searchParams.get('keys'),keys=raw.split(',');fx.batches.push(keys);
+            if(keys.length>80||raw.length>4096)throw Error('existing History query bound exceeded');if(fx.holdKeys)await fx.holdKeys;
+            return response(env(keys.map(k=>all.get(k)).filter(Boolean),{missing:keys.filter(k=>!all.has(k))}));}
+          const unit=u.searchParams.get('unit');return response(env(groups[unit]||[],{missing:groups[unit]?[]:[unit]}));}
+        if(u.pathname==='/api/claude/sessions')return response({schemaVersion:1,backend:'claude',status:'complete',sessions:[],hasMore:false});
+        if(u.pathname==='/api/opencode/programs')return response({schemaVersion:1,backend:'opencode',status:'complete',sessions:[],observedAt:now});
+        return new Response('{}',{status:503});
+      };`;
+    for(const mobile of [false,true]){
+      window.pathsFixture={calls:[],batches:[],bookmarks:{},errors:[]};
+      const frame=document.getElementById('pane');frame.style.width=mobile?'390px':'1000px';const ready=new Promise(r=>frame.onload=r);
+      frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
+        .replace('</head>',()=>'<style>'+css+(mobile?pcss:'')+'</style></head>')
+        .replace('</body>',()=>[mock,order,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await ready;await sleep(50);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,fx=pathsFixture,prefix=mobile?'phone':'desktop';
+      await api.loadStars();await api.setView('history');
+      const program=core=>d.querySelector('.program-head[data-anchor="p:'+core+'"]'),row=text=>[...d.querySelectorAll('.session-open,.child-title')].find(n=>n.textContent.includes(text));
+      await test(prefix+': History per-program show-starred reveals its starred child through the same minimal ancestors',async()=>{
+        assert(program('PATH01')?.querySelector('.program-favorites'),'per-program control in History');
+        await api.foldFavorites(api.state.tree.programs.find(p=>p.core==='PATH01'));
+        assert(program('PATH01').getAttribute('aria-expanded')==='true'&&row('FIRST_STAR')&&row('FIRST_LEAD'),'starred child path visible');
+        assert(!api.state.tree.programs.some(p=>p.core==='PATH02'),'per-program fold does not load other programs');
+      });
+      await test(prefix+': global show-starred reaches every archived star in a 5200-conversation year before paging, with bounded key batches',async()=>{
+        d.getElementById('sessions-role').value='helper';api.inventory(true);
+        await api.foldFavorites();await sleep(50);
+        assert(d.getElementById('sessions-role').value==='all','global resets a narrower role filter');
+        for(const key of fx.starKeys)assert(d.querySelector('[data-star="'+key+'"]'),'missing starred path '+key);
+        assert(row('OLD_STAR')&&row('FREE_STAR')&&row('FREE_LEAD')&&row('FREE_ROOT'),'unpaged program and multi-generation freestanding paths');
+        assert(fx.batches.length>2&&fx.batches.every(b=>b.length<=80&&b.join(',').length<=4096),'batch both existing route bounds');
+        assert(api.state.archive.next==='older'&&fx.calls.filter(u=>u.startsWith('/api/history/programs')).length===1,'key/unit reads do not page or replace the cursor');
+        assert(!d.getElementById('sessions-notice').textContent,'a live-only missing key says nothing');
+        assert(api.state.inventory.length+api.state.oc.rows.length<300,'unmarked archive not loaded');
+      });
+      await test(prefix+': paged units and starred-key hydration share one row inventory without duplicate sessions',async()=>{
+        assert(api.state.tree.programs.some(p=>p.core==='PATH02'),'unpaged starred unit already hydrated');
+        const before=api.state.inventory.length+api.state.oc.rows.length;await api.historyPage();api.inventory(true);
+        const rows=[...api.state.inventory,...api.state.oc.rows];
+        assert(rows.length===before&&new Set(rows.map(r=>r.archived.key)).size===rows.length,'no duplicate rows from page 2');
+        assert(d.querySelectorAll('.program-head[data-anchor="p:PATH02"]').length===1&&api.state.archive.next===null,'one program and ordinary cursor');
+      });
+      await test(prefix+': leaving History during a show-starred read discards late archived rows and folds',async()=>{
+        d.getElementById('sessions-role').value='helper';api.inventory(true);
+        fx.holdKeys=new Promise(resolve=>fx.release=resolve);const before=fx.calls.length,read=api.foldFavorites();await sleep(20);
+        const started=fx.calls.slice(before).some(u=>u.includes('/api/history/sessions?keys='));
+        await api.setView('week');fx.release();await read;
+        assert(started,'History show-starred read started');assert(!api.state.archive&&!api.state.inventory.some(r=>r.archived)&&!api.state.oc.rows.some(r=>r.archived),'source switch owns publication');
+      });
+      assert(!fx.errors.length,fx.errors.join(' | '));
+    }
+  }catch(e){checks.push({name:'fixture setup',passed:false,error:String(e.stack||e)});}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

@@ -1942,14 +1942,48 @@
     //   id=opc-pane@foldFavorites,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Live program/global ★ paths through foldSubtree and minimalOpen using session stars only; History does nothing. Collapse open trees first otherwise reveal minimal paths through bars folds paging and active-only overlays. Global resets narrower Show filters; no star or target mutation.,
+    //   comment=Shared program/global ★ paths through foldSubtree and minimalOpen: collapse open trees first otherwise reveal session-star paths through bars paging and active-only overlays. History first reads marked keys and their complete units through existing sessions routes, including unpaged ancestors; source switches discard late reads. No mark or target mutation.,
     // ]
-    function foldFavorites(root=null,entry=root) {
-      if(state.archive || !state.tree)return;
+    async function foldFavorites(root=null,entry=root) {
+      if(!state.tree)return;
       const reset=!root && ($('sessions-role').value || 'all')!=='all';
       if(reset){$('sessions-role').value='all';inventory(true);}
       const collapse=!reset && (root?viewOpen(root.key,root.live || root.active,entry):treeExpanded());
       if(collapse){if(root)foldSubtree(root,entry,false);else foldTree(true,sidebarOnly);return;}
+      const h=state.archive;
+      if(h) {
+        // A page holds only the newest units. Read the marked conversations and then their units,
+        // not the whole archive. Transient sets are one click's work, never a cache or mark cleanup.
+        const units=new Set(root?['program:'+root.core]:[]),requested=new Set(),pending=[];
+        const enqueue=key=>{if(HISTORY_KEY.test(key || '') && !requested.has(key)){requested.add(key);pending.push(key);}};
+        const read=async query=>{
+          const data=await json('/api/history/sessions?'+new URLSearchParams(query),{signal:h.abort.signal},Infinity);
+          if(state.archive!==h)return null;
+          historyRows(data,query.unit?[{unit:query.unit}]:[]);return data;
+        };
+        if(!root)for(const key of Object.keys(state.stars))if(key.startsWith('session:'))enqueue(key.slice(8));
+        try {
+          while(pending.length) {
+            // Both existing route bounds apply: 80 keys and 4096 decoded query characters.
+            const batch=[];let length=0;
+            while(pending.length && batch.length<80 && length+pending[0].length+(batch.length?1:0)<=4096){const key=pending.shift();length+=key.length+(batch.length?1:0);batch.push(key);}
+            const data=await read({keys:batch.join(',')});if(!data)return;
+            for(const row of [...data.claude,...data.opencode]) {
+              const lin=row.lineage || row,core=lin.program;
+              if(/^[A-Z0-9]{6}$/.test(core || '')){units.add('program:'+core);continue;}
+              const parent=role(row)==='subagent'?'cc-'+row.parentUuid:lin.parentSeat || lin.parentId;
+              if(parent){const key=parent.startsWith('cc-')?'claude:'+parent:'opencode:'+parent;enqueue(key);}
+              else units.add('session:'+row.archived.key);
+            }
+            // An archived child can name an absent root; its whole unit is still addressable by that key.
+            for(const key of data.missing || [])units.add('session:'+key);
+          }
+          for(const unit of units)if(!await read({unit}))return;
+          if(state.archive!==h)return;
+          inventory(true);
+          if(root){root=state.tree.programs.find(p=>p.key===root.key);if(!root)return;entry={...root,groupKey:entry.groupKey};}
+        } catch(e) {if(state.archive===h)notice('Cannot show starred sessions: '+e.message,true);return;}
+      }
       const leaves=favoritePaths(),open=key=>minimalOpen(key,leaves),groups=new Set();
       const apply=(scope,where)=>{foldSubtree(scope,where,open,{leaves,render:false});
         if(leaves.shown.has(scope.key)){groups.add(where.groupKey);activeOverlay(where)?.shown.add(scope.key);}};
@@ -2189,10 +2223,10 @@
     }
     function favoritesLabel() {
       const button=$('sessions-favorites');if(!button)return;
-      button.hidden=!!state.archive;
+      button.hidden=false;
       const collapse=($('sessions-role').value || 'all')==='all' && treeExpanded();
       button.title=collapse?'Starred sessions: collapse open trees first; press again to open only the paths to starred sessions':
-        'Show starred sessions: open only their minimal paths across every program and freestanding tree (program stars do not count)';
+        'Show starred sessions: open only their minimal paths across every program and freestanding tree, including unpaged History units (program stars do not count)';
       button.setAttribute('aria-label',collapse?'Starred sessions: collapse trees first':'Show starred sessions');button.dataset.next=collapse?'collapse':'favorites';
     }
     // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click);
@@ -3251,7 +3285,7 @@
           const kept=[...state.auto].slice(-PROGRAM_AUTO_MAX);state.auto=new Set(kept);storeList(PROGRAM_AUTO,kept);
           if(autoOn)inventory();else foldTo(minimalOpen);
         });
-        title.append(fold);if(!state.archive)title.append(favorites);
+        title.append(fold,favorites);
         const rare=[shut,expand,auto,programHeading(p,head,name),starButton('program:'+p.core,true),showcaseButton('program:'+p.core)];
         if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
           card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';rare.push(card);}
@@ -3699,10 +3733,30 @@
       if(history){state.marksNextPoll=Date.now()+10000;void loadStars();void loadBookmarks();void loadProgramCards();}
     }
     // @beacon[
+    //   id=opc-pane@historyRows,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=The one archived-row ingestion for paged units and show-starred key/unit reads: validate the History envelope deduplicate canonical keys and fill the existing telemetry/turn caches. Full-unit identities join the existing page inventory without moving its cursor; no live reads or mark writes.,
+    // ]
+    function historyRows(data,units=data?.units || []) {
+      const h=state.archive;
+      if(!h || data?.schemaVersion!==1 || data.backend!=='history' || !['complete','empty'].includes(data.status) ||
+          !Array.isArray(data.claude) || !Array.isArray(data.opencode))throw Error('invalid History rows');
+      const now=Date.now(),have=new Set([...state.inventory,...state.oc.rows].map(r=>r.archived?.key));
+      const fresh=units.filter(u=>typeof u?.unit==='string' && !h.seen.has(u.unit));for(const u of fresh)h.seen.add(u.unit);
+      const claude=data.claude.filter(r=>archived(r) && ref(r.sessionRef) && Array.isArray(r.scopes) && !have.has(r.archived?.key));
+      const opencode=data.opencode.filter(r=>archived(r) && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id || '') && !have.has(r.archived?.key));
+      for(const r of [...claude,...opencode]){const sid=r.executionId || r.id;if(typeof sid==='string' && Array.isArray(r.telemetry?.segments))state.tele.set(sid,r.telemetry);}
+      for(const r of opencode){const f=r.turnFacts;if(f?.status==='complete')state.ocTurns.set(r.id,{data:{firstAt:f.firstAt,lastAt:f.lastAt},sig:ocTurnSig(r),at:now});}
+      if(data.claude.length || data.opencode.length)h.units.push(...fresh);
+      state.inventory=[...state.inventory,...claude];state.oc={rows:[...state.oc.rows,...opencode],status:'complete',error:null,stale:false,observedAt:now};
+      state.inventoryAt=now;state.listWindowDays=null;
+    }
+    // @beacon[
     //   id=opc-pane@historyPage,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=Reads the next /api/history/programs page (before = the last nextBefore) while 📦 History is the source: whole units newest first, each unit exactly once, no byte cap (a unit is never split); its rows join state.inventory/state.oc, their stored telemetry and OpenCode turn facts fill the renderers' detail caches, so nothing live is read; a stale answer after a switch is dropped.,
+    //   comment=Reads the next whole-unit History page newest first and joins it through historyRows, deduplicating units or rows already reached by show-starred without skipping unmarked members or moving the page cursor. Stored detail caches only; no live reads and a source switch drops late answers.,
     // ]
     async function historyPage() {
       const h=state.archive;if(!h || h.busy || (h.status && !h.more))return false;
@@ -3712,16 +3766,8 @@
         if(state.archive!==h)return false;
         if(!data || data.schemaVersion!==1 || data.backend!=='history' || !['complete','empty'].includes(data.status) || !Array.isArray(data.units) ||
           !Array.isArray(data.claude) || !Array.isArray(data.opencode) || (data.hasMore && !ref(data.nextBefore)))throw new Error('invalid History page');
-        const now=Date.now(),have=new Set([...state.inventory,...state.oc.rows].map(r=>r.archived?.key));
-        const fresh=data.units.filter(u=>typeof u?.unit==='string' && !h.seen.has(u.unit));for(const u of fresh)h.seen.add(u.unit);
-        const claude=data.claude.filter(r=>archived(r) && ref(r.sessionRef) && Array.isArray(r.scopes) && !have.has(r.archived?.key));
-        const opencode=data.opencode.filter(r=>archived(r) && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id || '') && !have.has(r.archived?.key));
-        for(const r of [...claude,...opencode]){const sid=r.executionId || r.id;if(typeof sid==='string' && Array.isArray(r.telemetry?.segments))state.tele.set(sid,r.telemetry);}
-        for(const r of opencode){const f=r.turnFacts;if(f?.status==='complete')state.ocTurns.set(r.id,{data:{firstAt:f.firstAt,lastAt:f.lastAt},sig:ocTurnSig(r),at:now});}
-        h.units.push(...fresh);state.inventory=[...state.inventory,...claude];
-        state.oc={rows:[...state.oc.rows,...opencode],status:'complete',error:null,stale:false,observedAt:now};
+        historyRows(data);
         Object.assign(h,{next:data.hasMore?data.nextBefore:null,more:!!data.hasMore,status:data.status,total:data.total || null,lastSweepAt:data.archive?.lastSweepAt ?? null});
-        state.inventoryAt=now;state.listWindowDays=null;
         message('sessions-status','📦 History · '+data.status+' · '+h.units.length+' of '+(data.total?.units ?? '?')+' units loaded · '+(data.total?.sessions ?? '?')+' sessions archived · newest first');
         return true;
       } catch(e) {if(state.archive===h)h.error=String(e.message || e).slice(0,200);return false;}
