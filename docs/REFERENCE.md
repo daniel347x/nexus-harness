@@ -198,7 +198,8 @@ It waits for that background call's assistant step to settle, then uses OpenCode
 boundary at the next message: no lost current-turn reads, no copied later Manager step, no source-history edits.
 An accidental foreground call copies the completed current-turn history before its still-running step and returns
 the ordinary manual re-arm warning; use background for the through-call snapshot and automatic bell.
-The Manager-only test, 55% context limit and 12-live-fork cap apply; a per-call receipt under
+The Manager-only test, 65% context limit (`--allow-high-context` forks past it in an emergency, with one line naming
+the context) and 12-live-fork cap apply; a per-call receipt under
 `~/.local/state/opencode-companion/manager-forks/` prevents replay even if the native fork reply is lost.
 Claude's Max quota/seat guard stays on Claude launches; an OpenCode fork never requires a working Claude host.
 The older `--fork-from ses_… --socket "[ap:JOB]"` route remains for quick programs and manual boundary forks.

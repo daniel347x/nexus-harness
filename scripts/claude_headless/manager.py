@@ -163,7 +163,8 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   does every doorbell; the fork runs on, and `oc.sh seat info cc-… --tail 20000` reads its result. Exit 2:
   run the re-arm it prints (it never forks); 4 needs attention and 5 UNKNOWN, never done; 9 handed over.
   Refused with `Nothing started`: a call it cannot find in your own conversation (a subagent's), past
-  55% of your window, a thirteenth live fork (12 already live), a call that already made a fork, and any fork (a fork never
+  65% of your window (in an emergency, `--allow-high-context` on the same call forks anyway, with one line
+  naming your context), a thirteenth live fork (12 already live), a call that already made a fork, and any fork (a fork never
   forks). When it is refused, tell Dan in a line and fall back: a fresh quick worker with the context
   written into its socket, or launch the program yourself. Claude Code's own native fork subagent is
   pinned off for this Manager; never use it.

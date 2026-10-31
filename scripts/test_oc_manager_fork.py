@@ -555,12 +555,23 @@ def test_a_manager_agent_root_with_no_ownership_stamp_is_the_authority(native):
 
 
 def test_the_room_guard_refuses_past_the_limit_before_any_fork(native, tmp_path, capsys):
-    native["context"] = (0.56, 560_000, 1_000_000)
-    with pytest.raises(SystemExit, match=r"at 56% of its window, past the 55% fork limit.*Nothing started"):
+    native["context"] = (0.66, 660_000, 1_000_000)
+    with pytest.raises(SystemExit, match=r"at 66% of its window, past the 65% fork limit: use a fresh quick worker "
+                                         r"with the context in its socket, or, in an emergency, run the same call "
+                                         r"again with `--allow-high-context`\. Nothing started\."):
         start(native)
     assert native["forks"] == [] and native["events"] == [] and claims_file(native, tmp_path) is None
-    native["context"] = (0.55, 550_000, 1_000_000)               # at the limit is still inside the room
+    native["context"] = (0.65, 650_000, 1_000_000)               # at the limit is still inside the room
     assert start(native) == oc_seat.ManagerFork(NEW, CALL, True)
+
+
+def test_allow_high_context_forks_past_the_limit_with_one_line(native, capsys):
+    native["context"] = (0.71, 710_000, 1_000_000)
+    assert start(native, allow_high_context=True) == oc_seat.ManagerFork(NEW, CALL, True)
+    assert native["events"] == ["fork", "send", "patch"]
+    out = capsys.readouterr().out
+    assert out.splitlines()[0] == "⚠️ forking at 71% of the Manager's window, past the 65% limit (--allow-high-context)"
+    assert out.count("--allow-high-context") == 1
 
 
 def test_an_unknown_context_reading_warns_and_forks_anyway(native, capsys):
@@ -587,7 +598,8 @@ def test_the_sub_session_stamp_reaches_seat_quick_from_its_own_flag(monkeypatch)
     monkeypatch.setattr(sys, "argv", ["oc_seat.py", "--session", "227-a", "quick", "--fork-self", "--title", TITLE,
                                       "--doorbell", "none"])
     assert oc_seat.main() == 0
-    assert seen == [{"title": TITLE, "forklift": False, "doorbell": "none", "variant": None}]
+    assert seen == [{"title": TITLE, "forklift": False, "doorbell": "none", "variant": None,
+                     "allow_high_context": False}]
     assert oc_seat.manager_session() == "227-a"
 
 

@@ -520,7 +520,8 @@ if it launched nothing; with `--doorbell program` it then waits on its quick pro
 one whose `launched_by` label names the forklift, and rings when it stops. `--doorbell none` rings
 nothing. Exit 2 prints the re-arm (`oc.sh seat wait cc-… --tail 20000` or `--forklift cc-…`). Refused with
 `Nothing started`: a caller that is not a Manager (a fork never forks), a call the transcript does not
-hold, a Manager past 55% of its window, 12 live forks of the same Manager (counted under the seat start
+hold, a Manager past 65% of its window (in an emergency, `--allow-high-context` on the same call forks
+anyway, printing one `⚠️ forking at N% …` line; the refusal names the flag), 12 live forks of the same Manager (counted under the seat start
 lock), a call that already made a fork, `--socket` (there is no socket form; a Manager meeting this
 refusal has an old system prompt from before the merge, and a fresh Manager Session has the new one); then the quota guard and
 seat cap. Run in the foreground by mistake, it forks and returns with a warning instead of waiting.

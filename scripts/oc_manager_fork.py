@@ -186,9 +186,9 @@ def context_reading(session):
 #   id=oc-manager-fork@start,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=OpenCode backend of oc_seat start_manager_fork: native session env and Manager authority; exact calling-shell history proof; context-status room; under one shared start lock cap and durable per-call claim then native fork before the next message, then the fork's result AP (oc_seat.fork_receipt; no refusal can leave one) on the announce line and in the first message. Preserve agent/model/location and shared opening doctrine; first-prompt failures retain the known fork id and claim. No Claude-host dependency.,
+#   comment=OpenCode backend of oc_seat start_manager_fork: native session env and Manager authority; exact calling-shell history proof; context-status room (oc_seat.check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line); under one shared start lock cap and durable per-call claim then native fork before the next message, then the fork's result AP (oc_seat.fork_receipt; no refusal can leave one) on the announce line and in the first message. Preserve agent/model/location and shared opening doctrine; first-prompt failures retain the known fork id and claim. No Claude-host dependency.,
 # ]
-def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None):
+def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, seat=None, allow_high_context=False):
     import oc_running
     if seat is None:
         import oc_seat as seat
@@ -202,9 +202,8 @@ def start(*, title, forklift=False, doorbell=None, variant=None, environ=None, s
                          "A fork never forks; start a fresh quick worker instead. Nothing started.")
     entry, call, background, before = call_proof(session, title, forklift=forklift, seat=oc_seat)
     used, tokens, window = context_reading(session)
-    if used is not None and used > oc_seat.MANAGER_FORK_ROOM:
-        raise SystemExit(f"❌ the Manager is at {used:.0%} of its window, past the {oc_seat.MANAGER_FORK_ROOM:.0%} fork "
-                         "limit: use a fresh quick worker with the context in its socket. Nothing started.")
+    oc_seat.check_fork_room(used, allow_high_context=allow_high_context,
+                            instead="use a fresh quick worker with the context in its socket")
     if used is None:
         print("⚠️ the Manager's context reading is unknown (no measured model call); forking anyway", flush=True)
     model = dict(session.get("model") or {})

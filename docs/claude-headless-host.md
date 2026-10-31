@@ -1060,7 +1060,8 @@ typed, and its `CC_CONTEXT_BINDING` proves the call to the host (`fork_self_bind
 that is not a Manager (a fork never forks), a call the Manager's own main chain does not hold (a Bash
 `tool_use` holding `--fork-self` and exactly this `--title`; a `manager-quick` or native subagent shares
 its environment but writes its own transcript), a call that already made a fork (`fork_call`), a
-Manager past 55% of its window (`MANAGER_FORK_ROOM`: use a fresh quick worker instead), 12 live forks of
+Manager past 65% of its window (`MANAGER_FORK_ROOM`: use a fresh quick worker instead, or, in an emergency,
+`--allow-high-context`, which forks anyway with one line naming the context), 12 live forks of
 that Manager already (`MAX_LIVE_MANAGER_FORKS`, counted inside the seat start lock); then the quota
 guard and seat cap. Title `Manager-Session-NNN ▸ ⚡ quick fork worker · T` (a forklift's
 `Manager-Session-NNN ▸ 🚜 forklift · T`, label `forklift: true`); labels `kind: fork`, `quick: true`,

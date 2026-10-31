@@ -52,7 +52,7 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              its latest user message, only while it is running that turn),
                                                               and --map names every Project Map the fork cross-checks,
                                                               else the program's maps (--no-map omits them)
-  quick   --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] --title T [--max 3000]
+  quick   --fork-self [--forklift] [--doorbell none|launch|program] [--variant V] [--allow-high-context] --title T [--max 3000]
                                                            → a Manager on either runtime forks ITSELF with ONE background call:
                                                              no socket, no job text; its job is the conversation and its
                                                              result a local AP named first in its final message.
@@ -197,7 +197,8 @@ host), never typed; its CC_CONTEXT_BINDING proves the call to the host.
                 a crash) kills every waiter, as today: the one silent ending; the fork runs on, and `seat info cc-…
                 --tail 20000` reads its result. A foreground call forks and returns 0 with a warning and the re-arm.
 Refused, `Nothing started`: a caller that is not a Manager (a fork never forks), a call the Manager's own main chain does
-not hold (a manager-quick or native subagent), a Manager past MANAGER_FORK_ROOM of its window, MAX_LIVE_MANAGER_FORKS
+not hold (a manager-quick or native subagent), a Manager past MANAGER_FORK_ROOM (65%) of its window (in an emergency,
+--allow-high-context forks anyway with one ⚠️ line naming the context), MAX_LIVE_MANAGER_FORKS
 live forks already or a call that already made a fork (both counted inside the seat start lock, including a newly
 launched fork whose first message is still being sent), --socket (there is no socket form), --no-wait, --timeout,
 --force or seat flags, a missing title, or --doorbell launch|program without --forklift; then the quota guard and seat
@@ -1785,9 +1786,25 @@ def refuse_claude_fork(source: str) -> None:
 
 # ------------------------------------------------------------------------------------ a Manager forks itself (either runtime)
 
-MANAGER_FORK_ROOM = 0.55
+MANAGER_FORK_ROOM = 0.65
 """D4: --fork-self refuses once the Manager's previous completed call is past this share of its window. The fork
-starts where the Manager stands, against the worker's land-by; past it, a fresh quick worker has more room."""
+starts where the Manager stands, against the worker's land-by; past it, a fresh quick worker has more room, and
+--allow-high-context forks anyway (check_fork_room)."""
+
+
+def check_fork_room(used: float | None, *, allow_high_context: bool, instead: str) -> None:
+    """--fork-self's one context gate on either runtime: past MANAGER_FORK_ROOM, refuse with `instead` (the runtime's
+    fresh-worker route) and the emergency flag; with --allow-high-context, one ⚠️ line naming the context, then on.
+    An unknown reading is not a refusal: the caller warns and forks."""
+    if not isinstance(used, (int, float)) or used <= MANAGER_FORK_ROOM:
+        return
+    if allow_high_context:
+        print(f"⚠️ forking at {used:.0%} of the Manager's window, past the {MANAGER_FORK_ROOM:.0%} limit "
+              "(--allow-high-context)", flush=True)
+        return
+    raise SystemExit(f"❌ the Manager is at {used:.0%} of its window, past the {MANAGER_FORK_ROOM:.0%} fork limit: "
+                     f"{instead}, or, in an emergency, run the same call again with `--allow-high-context`. "
+                     "Nothing started.")
 
 MAX_LIVE_MANAGER_FORKS = 12
 """At most this many live (busy) forks of one Manager at a time (Dan's ruling), counted inside the seat start lock
@@ -2257,15 +2274,16 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start; Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof and in-lock cap/claim before Max quota. No stdin, socket or job; its one Workflowy write is the fork's result AP (fork_receipt), made before the prompt names it, shown on the announce line and deleted when the launch is refused before the fork exists (kept on an unknown outcome). Each inherits model and level unless --variant; the shared opening doctrine and existing doorbells serve both.,
+#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start; Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof (check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line) and in-lock cap/claim before Max quota. No stdin, socket or job; its one Workflowy write is the fork's result AP (fork_receipt), made before the prompt names it, shown on the announce line and deleted when the launch is refused before the fork exists (kept on an unknown outcome). Each inherits model and level unless --variant; the shared opening doctrine and existing doorbells serve both.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
-                       variant: str | None = None, environ: dict | None = None) -> "ManagerFork":
+                       variant: str | None = None, environ: dict | None = None,
+                       allow_high_context: bool = False) -> "ManagerFork":
     """Fork the calling Manager into a quick fork worker (or, `forklift`, a forklift), printed as soon as the
     host has registered it. The Manager is found from this process's own environment (CC_CONTEXT_EXECUTION_ID, set by
     the host for that conversation's process tree), so its id is never typed; CC_CONTEXT_BINDING proves to the host
-    that the call comes from inside it. Prove this title/kind call, check room, and pass the live-count/claim precheck
-    into oc_claude.start's lock. No socket or job text; Unit 2's note uses the conversation as the job. The one
+    that the call comes from inside it. Prove this title/kind call, check room (check_fork_room; allow_high_context
+    forks past it with one line), and pass the live-count/claim precheck into oc_claude.start's lock. No socket or job text; Unit 2's note uses the conversation as the job. The one
     Workflowy write is the fork's result AP (fork_receipt), made after the room check because the first message names
     it; a launch refused before the fork exists deletes it (drop_fork_receipt), an unknown outcome keeps it, and a
     failed pre-creation leaves the fork to create its own.
@@ -2278,7 +2296,7 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
                                           oc_doorbell.nearest_runtime(env) == "opencode"):
         from oc_manager_fork import start
         return start(title=title, forklift=forklift, doorbell=doorbell, variant=variant, environ=env,
-                     seat=sys.modules[__name__])
+                     seat=sys.modules[__name__], allow_high_context=allow_high_context)
     me, binding = env.get("CC_CONTEXT_EXECUTION_ID"), env.get("CC_CONTEXT_BINDING")
     if not me or not binding:
         raise SystemExit("❌ --fork-self runs only inside a Claude Code Manager's own turn or an OpenCode Manager's "
@@ -2306,11 +2324,10 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
         raise oc_backend.SeatError(f"{e}\n   Nothing started.", e.exit_code) from None
     ctx = oc_claude.context_report(host, me, record)
     used = ctx.get("fraction_used") if ctx.get("ok") else None
-    if isinstance(used, (int, float)) and used > MANAGER_FORK_ROOM:
-        raise SystemExit(f"❌ the Manager is at {used:.0%} of its window, past the {MANAGER_FORK_ROOM:.0%} fork limit: a "
-                         "fork starts where the Manager stands and would have little room to work. Use a fresh quick "
-                         "worker instead (`oc.sh seat quick --agent quick-opus55-xhigh --socket \"[ap:JOB]\" "
-                         "--no-wait`), with the context it needs written into its socket. Nothing started.")
+    check_fork_room(used, allow_high_context=allow_high_context,
+                    instead="a fork starts where the Manager stands and would have little room to work. Use a fresh "
+                            "quick worker instead (`oc.sh seat quick --agent quick-opus55-xhigh --socket \"[ap:JOB]\" "
+                            "--no-wait`), with the context it needs written into its socket")
     if not isinstance(used, (int, float)):
         print(f"⚠️  the Manager's context reading is unknown ({ctx.get('reason') or 'no reading'}); forking anyway",
               flush=True)
@@ -2572,7 +2589,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant. No stdin; its one Workflowy write is the fork's pre-created result AP. start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own shared fork_doorbell or forklift_wait.,
+#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context. No stdin; its one Workflowy write is the fork's pre-created result AP. start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own shared fork_doorbell or forklift_wait.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -2584,6 +2601,7 @@ def cmd_quick(a) -> int:
     fork_self, forklift = getattr(a, "fork_self", False), getattr(a, "forklift", False)
     doorbell, maximum = getattr(a, "doorbell", None), getattr(a, "max", None)
     socket, title = getattr(a, "socket", None), getattr(a, "title", None)
+    allow_high_context = getattr(a, "allow_high_context", False)
     fork_from, before = getattr(a, "fork_from", None), getattr(a, "before", None)
     maps, no_map = getattr(a, "map", None), getattr(a, "no_map", False)
     agent, program = getattr(a, "agent", None), getattr(a, "program", None)
@@ -2592,7 +2610,8 @@ def cmd_quick(a) -> int:
     force, no_wait = getattr(a, "force", False), getattr(a, "no_wait", False)
     if not fork_self:
         stray = [flag for flag, value in (("--forklift", forklift), ("--doorbell", doorbell),
-                                          ("--max", maximum is not None)) if value]
+                                          ("--max", maximum is not None),
+                                          ("--allow-high-context", allow_high_context)) if value]
         if stray:
             raise SystemExit(f"❌ {', '.join(stray)} belong to the one-call `--fork-self` (no socket or job text); a "
                              "quick helper names its lead with --parent-seat. Nothing started.")
@@ -2611,7 +2630,8 @@ def cmd_quick(a) -> int:
                                           ("--no-wait", no_wait), ("--timeout", getattr(a, "timeout", None) is not None),
                                           ("--force", force)) if value]
         if given:
-            raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max and --variant: "
+            raise SystemExit(f"❌ --fork-self takes only --title, --forklift, --doorbell, --max, --variant and "
+                             "--allow-high-context: "
                              "the fork is the Manager's own conversation and model (level inherited unless --variant), and the "
                              f"call is its doorbell ({', '.join(given)} given). Nothing started.")
         if doorbell in ("launch", "program") and not forklift:
@@ -2620,7 +2640,8 @@ def cmd_quick(a) -> int:
         if not (title or "").strip():
             raise SystemExit("❌ --fork-self needs --title \"‹what›\" (a few plain words, its own for each fork). "
                              "Nothing started.")
-        fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell, variant=variant)
+        fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell, variant=variant,
+                                  allow_high_context=allow_high_context)
         max_s = FORK_WAIT_MAX if maximum is None else maximum
         if doorbell == "none":
             print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {fork.eid} · {title} started · no doorbell "
@@ -3716,6 +3737,9 @@ def main() -> int:
                    "program to wait on its quick program's one Conductor's first stop (full: launch only)")
     q.add_argument("--max", type=int, help=f"with the one-call --fork-self: how long its doorbell watches before exit 2 "
                    f"and the exact re-arm (default {FORK_WAIT_MAX})")
+    q.add_argument("--allow-high-context", action="store_true", help="with the one-call --fork-self, for emergencies: "
+                   f"fork even past the {MANAGER_FORK_ROOM * 100:.0f}%% context limit, with one line naming the "
+                   "Manager's context")
     q.add_argument("--fork-from", help="the Manager session to fork: a quick program's policy.fork_from.session, or the "
                    "Manager's own session id (the first line of its context_status)")
     q.add_argument("--before", help="with --fork-from: the message the fork stops before (a quick program's "

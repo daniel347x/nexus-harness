@@ -809,8 +809,8 @@ def test_an_in_lock_refusal_deletes_the_receipt_and_an_earlier_refusal_makes_non
     with pytest.raises(SystemExit, match="12 forks of this Manager are still live"):
         oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
     assert len(forking["receipts"]) == 1 and forking["dropped"] == [RCPT]
-    forking["host"].ctx = {"ok": True, "fraction_used": 0.61}
-    with pytest.raises(SystemExit, match="past the 55% fork limit"):
+    forking["host"].ctx = {"ok": True, "fraction_used": 0.71}
+    with pytest.raises(SystemExit, match="past the 65% fork limit"):
         oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
     assert len(forking["receipts"]) == 1                     # the room check runs before any write
 
@@ -918,8 +918,9 @@ def test_what_a_manager_fork_refuses(forking, capsys):
     host.health = {"seat_fork": 1}
     refused("predates Manager forks", error=oc_backend.SeatError)
     host.health = {"seat_fork": 1, "manager_fork": 1}
-    host.ctx = {"ok": True, "fraction_used": 0.61}
-    refused(r"at 61% of its window, past the 55% fork limit.*fresh quick worker")
+    host.ctx = {"ok": True, "fraction_used": 0.71}
+    refused(r"at 71% of its window, past the 65% fork limit.*fresh quick worker.*in an emergency, run the "
+            r"same call again with `--allow-high-context`")
     host.ctx = {"ok": True, "fraction_used": 0.20}
     busy = {"execution_id": "cc-x", "forked_from": MGR, "state": "ready", "owner": "host",
             "native_session_state": "running", "labels": {"title": "a fork"}}
@@ -931,6 +932,44 @@ def test_what_a_manager_fork_refuses(forking, capsys):
     host.ctx = {"ok": False, "reason": "no completed model call yet"}
     oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
     assert "context reading is unknown" in capsys.readouterr().out
+
+
+def test_the_limit_is_65_percent_and_its_refusal_names_the_emergency_flag(forking):
+    assert oc_seat.MANAGER_FORK_ROOM == 0.65
+    forking["host"].ctx = {"ok": True, "fraction_used": 0.65}                  # at the limit is still inside
+    oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
+    assert len(forking["started"]) == 1
+    forking["host"].ctx = {"ok": True, "fraction_used": 0.66}
+    with pytest.raises(SystemExit) as e:
+        oc_seat.start_manager_fork(title=TITLE, environ=forking["env"])
+    assert str(e.value) == (
+        "❌ the Manager is at 66% of its window, past the 65% fork limit: a fork starts where the Manager stands and "
+        "would have little room to work. Use a fresh quick worker instead (`oc.sh seat quick --agent "
+        "quick-opus55-xhigh --socket \"[ap:JOB]\" --no-wait`), with the context it needs written into its socket, or, "
+        "in an emergency, run the same call again with `--allow-high-context`. Nothing started.")
+    assert len(forking["started"]) == 1
+
+
+@pytest.mark.parametrize("forklift", [False, True])
+def test_allow_high_context_forks_past_the_limit_with_one_line(forking, monkeypatch, capsys, forklift):
+    forking["host"].ctx = {"ok": True, "fraction_used": 0.71}
+    set_call(forking, forklift=forklift)
+    monkeypatch.setattr(sys, "argv", quick_argv(*(["--forklift"] if forklift else []), "--allow-high-context",
+                                              "--doorbell", "none"))
+    assert oc_seat.main() == 0
+    assert len(forking["started"]) == 1 and forking["receipts"]                # the receipt is made as usual
+    out = capsys.readouterr().out
+    assert out.splitlines()[0] == "⚠️ forking at 71% of the Manager's window, past the 65% limit (--allow-high-context)"
+    assert out.count("--allow-high-context") == 1
+
+
+def test_allow_high_context_inside_the_limit_says_nothing_and_belongs_to_fork_self(forking, monkeypatch, capsys):
+    oc_seat.start_manager_fork(title=TITLE, environ=forking["env"], allow_high_context=True)
+    assert len(forking["started"]) == 1 and "--allow-high-context" not in capsys.readouterr().out
+    monkeypatch.setattr(sys, "argv", ["oc_seat.py", "quick", "--agent", "quick-ds41-flash", "--socket", "[ap:JOB001]",
+                                      "--allow-high-context"])
+    with pytest.raises(SystemExit, match=r"--allow-high-context belong to the one-call `--fork-self`"):
+        oc_seat.main()
 
 
 @pytest.mark.parametrize("live", [8, 11])
