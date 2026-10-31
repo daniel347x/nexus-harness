@@ -13,6 +13,7 @@ import tempfile
 import threading
 import unittest
 from http.server import ThreadingHTTPServer
+from urllib.parse import parse_qs, urlencode
 
 _SCRATCH = tempfile.mkdtemp(prefix='item-stars-')
 _PREVIOUS_CONFIG = os.environ.get('OC_SESSION_HISTORY_CONFIG')
@@ -285,9 +286,12 @@ class Routes(unittest.TestCase):
         class OpenCode:
             def events(self, *, id, fromSeq=None, fileEpoch=None, cursor=None):
                 test.assertEqual(id, SID)
-                start = fromSeq or 0
+                start = int(cursor) if cursor else fromSeq or 0
+                test.reads.append(('opencode', start))
                 chosen = [dict(r, calls=[dict(c) for c in r['calls']]) for r in rows[start:start + 100]]
-                return item_keys.stamp_refs(page_of(chosen), 'opencode', [id])
+                more = start + len(chosen) < len(rows)
+                return item_keys.stamp_refs({**page_of(chosen), 'hasMore': more,
+                                            'nextCursor': str(start + len(chosen)) if more else None}, 'opencode', [id])
 
             def snapshot(self, *, id, callRef, fileEpoch):
                 return {'input': 'in', 'output': 'out', 'status': 'stored', 'inputFinal': True}
@@ -302,6 +306,7 @@ class Routes(unittest.TestCase):
                 return {'claude': [], 'opencode': [], 'missing': ['x']}
 
         self.rows = rows
+        self.reads = []
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
         self.httpd.item_stars, self.httpd.opencode_conversation, self.httpd.history_archive = self.store, OpenCode(), Archive()
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -320,6 +325,129 @@ class Routes(unittest.TestCase):
     def star_of(self, text):
         page = item_keys.stamp_refs(page_of([dict(r) for r in self.rows]), 'opencode', [SID])
         return next(r for r in page['events'] if r['text'] == text)['star']
+
+    def save_position(self, key, backend, seq):
+        self.store.star(key, lambda: ({'session': item_keys.parse(key)[0], 'kind': 'message', 'backend': backend, 'seq': seq},
+                                     {'schemaVersion': 1, 'key': key, 'kind': 'message', 'text': 'saved whole'}))
+
+    def resolve_in(self, key, backend, address):
+        return self.request('/api/item-stars/resolve?' + urlencode(
+            {'key': key, 'reader': json.dumps({'backend': backend, 'address': address})}))
+
+    def fill_rows(self, key, position, total=750, call=False):
+        self.rows[:] = [{'seq': n, 'kind': 'assistant', 'text': 'neighbour ' + str(n), 'calls': []} for n in range(total)]
+        holder = self.rows[position]
+        if call:
+            holder = {'id': 'prt_target', 'status': 'stored'}
+            self.rows[position]['calls'] = [holder]
+        holder['star'] = {'key': key}
+
+    def test_resolve_finds_a_key_earlier_than_its_saved_position(self):
+        key = 'item:' + OC + '@msg_earlier'
+        self.save_position(key, 'opencode', 643)
+        self.fill_rows(key, 30)
+        before = self.store.index_path.read_bytes()
+        code, where = self.resolve_in(key, 'opencode', [SID])
+        self.assertEqual((code, where['available'], where['seq'], where['complete']), (200, True, 30, True))
+        self.assertEqual(self.reads, [('opencode', 0)])
+        self.assertEqual(self.store.index_path.read_bytes(), before)
+
+    def test_resolve_finds_a_call_later_by_more_than_four_pages(self):
+        key = 'item:' + OC + '@msg_later/prt_target'
+        self.save_position(key, 'opencode', 2)
+        self.fill_rows(key, 643, call=True)
+        code, where = self.resolve_in(key, 'opencode', [SID])
+        self.assertEqual((code, where['seq'], where['fileEpoch']), (200, 643, 'oc_epoch'))
+        self.assertEqual(self.reads, [('opencode', n) for n in range(0, 700, 100)])
+
+    def test_resolve_live_star_in_history_uses_historys_own_position(self):
+        import types
+        import history_fixture as fx
+        from history_archive import HistoryArchive
+        for session, backend in ((CLAUDE, 'claude'), (OC, 'opencode')):
+            with self.subTest(backend=backend):
+                key = 'item:' + session + '@msg_report'
+                self.save_position(key, backend, 443)
+                path = self.root / (backend + '.sqlite3')
+                archive = fx.Archive(path)
+                turns = [{**fx.user(n, 1_792_000_000_000 + n, 'turn ' + str(n)),
+                          'id': 'msg_report' if n == 230 else 'msg_' + str(n)} for n in range(550)]
+                archive.add(session, turns=turns, source=fx.host_record(UUID) if backend == 'claude' else None)
+                archive.close()
+                self.httpd.history_archive = HistoryArchive(settings=lambda: types.SimpleNamespace(archive_path=str(path)))
+                code, where = self.resolve_in(key, 'history', [session])
+                self.assertEqual((code, where['seq'], where['available']), (200, 230, True), where)
+                self.assertEqual(self.store.get(key)[0]['seq'], 443)  # evidence is never rewritten
+
+    def test_resolve_missing_key_exhausts_the_conversation_not_a_neighbour(self):
+        key = 'item:' + OC + '@msg_missing'
+        self.save_position(key, 'history', 443)
+        self.fill_rows('item:' + OC + '@msg_other', 230)
+        code, where = self.resolve_in(key, 'opencode', [SID])
+        self.assertEqual((code, where['seq'], where['available'], where['complete']), (200, None, True, True))
+        self.assertEqual(self.reads, [('opencode', n) for n in range(0, 800, 100)])
+        self.assertEqual(self.store.body(key)['text'], 'saved whole')
+
+    def test_resolve_claude_host_native_and_subagent_readers_and_cold_index(self):
+        test = self
+        for source, agent in (('host', ''), ('native', ''), ('native', '/agent-a1b2')):
+            with self.subTest(source=source, agent=agent):
+                key = 'item:' + CLAUDE + agent + '@msg_native/toolu_target'
+                pages = []
+
+                class Claude:
+                    def _inventory_call(self, method, **params):
+                        return []
+
+                    def events(self, **params):
+                        pages.append(params)
+                        if len(pages) == 1:
+                            return {'events': [], 'status': 'indexing'}
+                        start = int(params.get('cursor') or params.get('fromSeq') or 0)
+                        test.assertEqual((params['sessionRef'], params['scopeRef']), (source, 'main'))
+                        rows = [{'seq': n, 'kind': 'assistant', 'calls': [{'star': {'key': key}}] if n == 643 else []}
+                                for n in range(start, min(start + 100, 750))]
+                        return {'events': rows, 'source': source, 'fileEpoch': 'c_epoch', 'status': 'complete',
+                                'hasMore': start < 650, 'nextCursor': str(start + 100) if start < 650 else None}
+
+                self.httpd.claude_reader = Claude()
+                code, where = self.resolve_in(key, 'claude', [source, 'main'])
+                self.assertEqual((code, where['seq'], where['available']), (200, 643, True), where)
+                self.assertEqual(len(pages), 8)  # cold read plus all seven pages, not five attempts
+
+    def test_resolve_trimmed_claude_tombstone_is_not_live_even_before_pruned_at(self):
+        class Claude:
+            def _inventory_call(self, method, **params):
+                return [{'execution_id': 'cc-' + UUID, 'archived': {'at': 1793400000000, 'key': CLAUDE, 'by': 'forget'}}]
+
+            def events(self, **params):
+                raise AssertionError('never open a tombstone as a live conversation')
+
+        class Archive:
+            def route(self, path, query):
+                return {'claude': [{'sessionRef': 'h_session', 'scopes': [{'scopeRef': 'h_main'}],
+                                    'title': 'kept copy', 'archived': {'key': CLAUDE, 'prunedAt': None}}]}
+
+        self.httpd.claude_reader, self.httpd.history_archive = Claude(), Archive()
+        key = 'item:' + CLAUDE + '@msg_report'
+        code, where = self.request('/api/item-stars/resolve?' + urlencode({'key': key}))
+        self.assertEqual((code, where['live'], where['trimmed'], where['history']['key']), (200, None, True, CLAUDE))
+        code, where = self.resolve_in(key, 'claude', ['old_host_handle', 'main'])
+        self.assertEqual((code, where['available'], where['seq'], where['trimmed']), (200, False, None, True))
+
+    def test_resolve_destination_schema_and_unavailable_reader(self):
+        key = 'item:' + OC + '@msg_gone'
+        for reader in ({'backend': 'claude', 'address': ['only_one']}, {'backend': 'elsewhere', 'address': [SID]},
+                       {'backend': 'opencode', 'address': SID}, {'backend': 'opencode', 'address': None}):
+            with self.subTest(reader=reader):
+                code, _ = self.request('/api/item-stars/resolve?' + urlencode({'key': key, 'reader': json.dumps(reader)}))
+                self.assertEqual(code, 400)
+
+        def unavailable(**params):
+            raise ReaderError(404, 'missing', 'conversation removed')
+        self.httpd.opencode_conversation.events = unavailable
+        code, where = self.resolve_in(key, 'opencode', [SID])
+        self.assertEqual((code, where['available'], where['seq'], where['status']), (200, False, None, 'missing'))
 
     def test_star_unstar_note_and_reads(self):
         self.assertEqual(self.request('/api/item-stars'), (200, {'schemaVersion': 1, 'revision': '0', 'stars': {}}))

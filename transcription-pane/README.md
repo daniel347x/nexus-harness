@@ -1009,7 +1009,12 @@ handling; no cross-origin OPTIONS grant; no-store):
   `retained`; `{schemaVersion:1,key,note}` sets the
   one-line note (`""` clears). `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
   (`live`: an OpenCode session that still answers, or a Claude identity for the page's own list; `history`: its
-  📦 archived copy; neither: only the saved copy remains). Same `/m` origin policy as stars; no cap, expiry,
+  📦 archived copy; neither: only the saved copy remains). A Claude host's `forget` tombstone is not live, even
+  before History records `prunedAt`. With `reader=` (JSON `{backend,address}`, where `address` is
+  `[sessionRef,scopeRef]` for Claude, `[id]` for OpenCode or `[key]` for History), the same route scans that exact reader from the first page through
+  every continuation by stamped key and returns `available`, its own `seq`, `fileEpoch` and `complete`.
+  A null `seq` after a complete scan means absent; an unavailable or incomplete reader is not proof of absence.
+  The key-only reply's saved `seq` is evidence, never a destination coordinate. Same `/m` origin policy as stars; no cap, expiry,
   rate limit or confirmation. Keys come only from the readers: every events page stamps `star:{key,ref}` on each
   settled prose row and each call with final input (`item_keys.py`); see ☆ Starred items below.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
@@ -2125,9 +2130,12 @@ program ★ and trimming: a starred item never keeps its program or conversation
   own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
   the viewer opens it view-only (`showStar`, `showTurn`, `browse`'s `state.viewOnly`, shown as "· view only" in the
   ribbon) and stays so through its own Reload, scope changes and reconnects, until a deliberate ▤ in the list, another
-  conversation or Use as Send / Refine target. The row (or tool bar) carrying that exact key is flashed, a few pages after
-  its starred position at most; if no row carries it, it says the item is not there, never showing a neighbour. A
-  conversation no longer live opens its 📦 History copy; found nowhere, the saved copy remains.
+  conversation or Use as Send / Refine target. The key is located in the exact destination reader before its window
+  is opened, whether the item moved earlier or later by any distance, including when the other reader's copy is
+  already on screen. Only the row (or tool bar) carrying that stamped key is flashed, never a neighbour. The saved
+  position is not transferred between live host, native transcript and History readers; a whole-conversation scan
+  has no page or elapsed-time cutoff. If the item is truly absent, it says so; a conversation no longer live (including
+  a still-listed Claude trim tombstone) opens its 📦 History copy. Found nowhere, the saved copy remains.
 - **Activation:** server routes and stamping need the pane-server restart; the page parts need a reload.
 
 ## Read Aloud (🔊 on a conversation turn)
@@ -3642,7 +3650,8 @@ the right; none while a row streams or a call's input is not final; transparent 
 posting exactly `{schemaVersion:1,key,ref,starred:true}` with the conversation's labels, never moving the conversation,
 never Inspecting or sending; the tool column's head-row ☆ for the held call, one state with its bar in both directions,
 gone on ✕ clear and for a call with no star; a failed save rolled back with a toast; a row that settles gains its ☆ in
-place.
+place. In 📦 History, a star saved at live row 443 lands on History row 230 (outside its newest page); an archived
+call in the already-open copy flashes its own bar, with no Send, Inspect or star write.
 `rounds-pill` loads the actual `/m` page and the actual desktop viewer against inert readers whose rounds each end in
 their receipt: rounds read at load are seen; finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no
 layout shift); a wake-up round's tools never turn the unseen reply before it orange; only a final reply's END counts; a
@@ -3684,7 +3693,9 @@ save rolls back with its note; with the keyboard up a ☆ press keeps the keyboa
 ★ Starred opens the full-screen sheet at This conversation, All, the filter, the saved copy, ⧉ For a Manager, a note,
 Unstar kept listed and Star again without a ref; Show in conversation for a missing item says so and flashes nothing, for
 another Manager opens it as a viewed session at exactly the starred row with the selection, saved target and draft
-unchanged; Programs' opener and Escape. On the desktop a deliberate open targets (the control), the ribbon's ★ and the
+unchanged; a History-set position opened live, an already-on-screen Claude trim tombstone opening History before
+`prunedAt` is filled, live row 443 opened at History row 230 from the ★ list, and an OpenCode History tool's own bar;
+Programs' opener and Escape. On the desktop a deliberate open targets (the control), the ribbon's ★ and the
 global ⋯ open the pop-over, and Show in conversation opens the other Manager view only at exactly the starred row with
 no target action, through its Reload too, until Use as Send / Refine target.
 `?app=` loads another `m.js` for a before/after comparison. `phone-caret.html` taps the actual `/m` text box for
