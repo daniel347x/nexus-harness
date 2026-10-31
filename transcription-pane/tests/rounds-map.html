@@ -5,7 +5,7 @@
 // The ↓ Latest pill is always on screen: grey while nothing is new, red/amber as before when something is. Its pop-up lists
 // every round of the conversation (not only the unseen and the last few), unseen ones shaded; each of Dan's messages is its
 // own row in his green right above its round's reply row, with its own ☆, and every row previews its message's start and
-// end (a short one whole). A 📦 History conversation (no end-of-turn receipts) shows no phantom round under way.
+// end (a short one whole). 📦 History lists inferred Claude rounds and exact OpenCode turnEnd rounds, all seen, none under way.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -49,10 +49,28 @@
     const longAsk='# Third\nDan begins his third question here. '+'And he goes on explaining the details at some length. '.repeat(14)+'Dan ends the third question with these words.';
     P.round('Opening');P.round('Bellone',{by:'run-bell'});P.round('Second');P.round('Third',{ask:longAsk});P.round('Belltwo',{by:'run-bell'});
     P.round('Fourth',{answer:'Fourth answer. Short and whole.'});
-    // 📦 History: an archived conversation, prose only, no end-of-turn receipts.
-    const H=conversation();H.add('user',{text:'# Archived question\nDan asked this long ago.'});H.add('assistant',{text:H.reply('Archived')});
-    H.add('user',{text:'# Archived follow-up\nAnd this.'});H.add('assistant',{text:H.reply('Archived again')});
-    const hkey='claude:cc-66666666-6666-4666-8666-666666666666';
+    // 📦 History: five ordinary pages, no receipts. A settled reply without calls ends a Claude round; the next
+    // user closes an interrupted run. Full History text has a known end, including an exactly-2000-character message.
+    const archivedCall=id=>({block:0,id,callRef:'h_'+id,name:'Bash',status:'stored',previewData:null,inputBytes:null,outputBytes:null});
+    const H=conversation();
+    for(let i=1;i<=72;i++) {
+      const label='H'+String(i).padStart(2,'0'),tail='H02 closing words.';
+      H.add('user',{text:i===2?('# '+label+'\nDan asks at length. ').padEnd(2000-tail.length,'x')+tail:'# '+label+'\nDan asks about '+label+'.'});
+      for(let j=0;j<4;j++)H.add('assistant',{calls:[archivedCall('hc'+H.E.length)]});
+      H.add('assistant',{text:i===1?'H01 answer. '+'Archived words past the old lean cut. '.repeat(70)+'H01 closing words.':H.reply(label)});
+    }
+    H.add('user',{text:'# Interrupted\nDan asks before an interrupt.'});H.add('assistant',{text:'Interrupted work',calls:[archivedCall('hi')]});
+    H.add('user',{text:'# Recovery\nDan asks again.'});H.add('assistant',{text:H.reply('Recovery')});
+    const hkey='claude:cc-66666666-6666-4666-8666-666666666666',ockey='opencode:ses_archived00001',O=conversation();
+    O.add('user',{text:'# OCone\nFirst OpenCode question.'});O.add('assistant',{text:'OC intermediate text is not an end.'});
+    O.add('user',{text:'# OCsteer\nA steer in that same round.',originKind:'queued'});
+    O.add('assistant',{calls:[archivedCall('oc1')]});O.add('assistant',{text:O.reply('OCfirst'),turnEnd:'succeeded'});
+    O.add('synthetic',{text:'OpenCode · synthetic\n<shell id="sh_1" state="completed" command="make">',isMeta:true});
+    O.add('assistant',{calls:[archivedCall('oc2')]});O.add('assistant',{text:O.reply('OCwake'),turnEnd:'succeeded'});
+    O.add('synthetic',{text:'OpenCode · synthetic\n<subagent id="sub_1" description="Review" state="completed">',isMeta:true});
+    O.add('assistant',{text:'OC interrupted work',calls:[archivedCall('oc3')]});O.add('assistant',{text:'',turnEnd:'cancelled'});
+    O.add('user',{text:'# OClast\nLast OpenCode question.'});O.add('assistant',{text:O.reply('OClast'),turnEnd:'succeeded'});
+    const archives={[hkey]:H.E,[ockey]:O.E};
     // Two long conversations (more rows than the opening read loads): one on a pane server with lean pages, one on an old
     // server that answers lean=1 with its 400 schema error.
     const manager=(n,title)=>{const id=String(n).repeat(8)+'-'+String(n).repeat(4)+'-4'+String(n).repeat(3)+'-8'+String(n).repeat(3)+'-'+String(n).repeat(12);
@@ -63,7 +81,7 @@
         ...(i===2?{answer:'R02 answer. '+'Long words that fill the outline row well past its cut. '.repeat(45)+'R02 closing words.'}:{}),
         ...(i===4?{ask:'# R04\nDan asks about R04 at great length. '+'More of his long dictated question goes here. '.repeat(50)+'R04 closing words.'}:{})});return L;};
     const LB=long(),LC=long();
-    window.phoneFixture={A,E:P.E,H:H.E,hkey,requests:[],errors:[],tasks:{},managers:[A,B,C],convs:{[A.sessionRef]:P.E,[B.sessionRef]:LB.E,[C.sessionRef]:LC.E},oldServer:new Set([C.sessionRef])};
+    window.phoneFixture={A,E:P.E,archives,hkey,requests:[],errors:[],tasks:{},managers:[A,B,C],convs:{[A.sessionRef]:P.E,[B.sessionRef]:LB.E,[C.sessionRef]:LC.E},oldServer:new Set([C.sessionRef])};
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -95,8 +113,12 @@
           return reply(env('claude',{...who,sessionRef:A.sessionRef,scopeRef:A.scopes[0].scopeRef,fileEpoch:'epoch',events:q.lean?rows.map(lean):rows,
             ...(q.lean?{lean:true}:{eventUpdates:[],deltaCursor:'delta:'+end}),status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null}));
         }
-        if(url.startsWith('/api/history/events'))return reply(env('history',{source:'history',sessionRef:'hs-1',scopeRef:'hsc-1',fileEpoch:'h_e1',
-          events:fixture.H.map(e=>({...e})),hasMore:false,nextCursor:null,deltaCursor:null,rowsAhead:false,status:'complete',change:'snapshot'}));
+        if(url.startsWith('/api/history/events')){
+          if(q.lean!==undefined)return reply(env('history',{status:'bad-request',error:'unknown History parameter lean'}),400);
+          const E=fixture.archives[q.key],at=q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100),end=Math.min(E.length,at+100),more=end<E.length;
+          return reply(env('history',{source:'history',sessionRef:'hs-1',scopeRef:'hsc-1',fileEpoch:'h_e1',events:E.slice(at,end).map(e=>({...e})),
+            hasMore:more,nextCursor:more?'history:'+end:null,deltaCursor:null,rowsAhead:more,status:'complete',change:'snapshot'}));
+        }
         throw new Error('No real transport permitted: '+url);
       };
     `;
@@ -199,14 +221,32 @@
       lastTwo[0].dataset.round==='live'&&lastTwo[1].dataset.round==='live');
     el('rounds-close').click();await sleep(40);
 
-    // 📦 History: no end-of-turn receipts, so no rounds and nothing under way: the grey pill, and the sheet says why it is empty.
+    // 📦 History: the same rounds engine and painter; the full outline is ordinary History pages (lean is a 400).
     api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:hkey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived conversation'}});
-    await until(()=>api.state.viewing&&chat()?.loaded&&settled()&&has('Archived again answer'),'History read');await sleep(60);
+    await until(()=>api.state.viewing&&chat()?.loaded&&settled()&&has('Recovery answer'),'History read');await sleep(60);
     check('phone 📦: a History conversation: the pill grey "↓ Latest", no round under way, no unseen '+say(),
       !pill.hidden&&pill.textContent==='↓ Latest'&&!pill.dataset.unseen&&!rounds().streaming&&!rounds().live&&rounds().total===0);
-    pill.click();await sleep(60);
-    check('phone 📦: its sheet shows no phantom round, and says History keeps no receipts ['+items()+'] '+el('rounds-empty').textContent,
-      !sheet.hidden&&list.children.length===0&&!el('rounds-empty').hidden&&/History keeps no end-of-turn receipts/.test(el('rounds-empty').textContent));
+    const hplace=JSON.stringify({scroll:conv.scrollTop,follow:api.state.follow});
+    pill.click();await until(()=>replies().length===74,'phone History outline');await sleep(60);
+    const hreads=()=>phoneFixture.requests.filter(u=>u.startsWith('/api/history/events')&&new URL(u,location.href).searchParams.get('key')===hkey);
+    check('phone 📦 Claude: every inferred round listed, including the interrupted run closed by the next user; all seen, none under way',
+      !sheet.hidden&&el('rounds-empty').hidden&&replies().length===74&&yours().length===74&&rounds().rounds.filter(e=>!e.info.final).length===1&&
+      replies().every(n=>n.dataset.state==='seen')&&!list.querySelector('[data-state="first"],[data-state="unseen"],[data-state="live"]')&&el('rounds-summary').textContent==='Nothing unseen');
+    check('phone 📦 outline: five ordinary History pages by position, no lean, no scroll or seen-ness changed '+hreads().join(' | '),
+      hreads().filter(u=>u.includes('fromSeq=')).map(u=>new URL(u,location.href).searchParams.get('fromSeq')).join()==='0,100,200,300,400'&&hreads().every(u=>!u.includes('lean='))&&
+      JSON.stringify({scroll:conv.scrollTop,follow:api.state.follow})===hplace&&!pill.dataset.unseen&&rgb(w,pill,'backgroundColor')===GREY);
+    check('phone 📦 previews: full History outline text keeps its true end, even at exactly 2000 characters',
+      clipOf(li('H01'))==='split'&&endText(li('H01')).endsWith('H01 closing words.')&&clipOf(mine('H02'))==='split'&&endText(mine('H02')).endsWith('H02 closing words.'));
+    const h01=H.E.find(e=>e.kind==='assistant'&&e.text.startsWith('H01 answer'));
+    li('H01').querySelector('.round-jump').click();await until(()=>has('H01 answer')&&settled(),'phone History round jump');await sleep(60);
+    check('phone 📦 jump: an outline round uses its own History position and uuid, read around it and flashed',sheet.hidden&&chat().start&&chat().from===Math.max(0,h01.seq-20)&&rowOf('H01 answer').classList.contains('m-flash'));
+    pill.click();await until(()=>replies().length===74,'phone History map retained');await sleep(30);el('rounds-close').click();await sleep(30);
+    api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:ockey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived OpenCode'}});
+    await until(()=>chat()?.key===ockey&&chat().loaded&&settled()&&has('OClast answer'),'phone OpenCode History');await sleep(40);
+    pill.click();await until(()=>replies().length===4,'phone OpenCode History rounds');await sleep(40);
+    check('phone 📦 OpenCode: exactly four turnEnd rounds, not the intermediate text or steer; the invisible cancelled end survives',
+      rounds().rounds.map(e=>e.info.receipt).join()==='4,7,10,12'&&yours().length===3&&rounds().rounds[0].info.you.length===2&&rounds().rounds[2].info.outcome==='cancelled'&&
+      replies().every(n=>n.dataset.state==='seen')&&!rounds().streaming&&!rounds().live&&!pill.dataset.unseen&&pill.textContent==='↓ Latest'&&rgb(w,pill,'backgroundColor')===GREY);
     el('rounds-close').click();await sleep(40);
 
     // ---- the whole conversation: a Manager with more rows than the opening read loads; the rounds above the window
@@ -315,7 +355,7 @@
     const longD=i=>i===2?{answer:'D02 answer. '+'Desktop outline words past the lean cut. '.repeat(55)+'D02 closing words.'}:{};
     const DL=conversation(),DO=conversation(),DN=conversation();
     for(let i=1;i<=30;i++){const label='D'+String(i).padStart(2,'0');DL.round(label,{by:i%3===0?'run-bell':'you',...longD(i)});DO.round(label);DN.round(label,longD(i));}
-    window.deskFixture={E:D.E,H:H.E,hkey,errors:[],requests:[],convs:{s1:D.E,s2:DL.E,s3:DO.E,s4:DN.E}};
+    window.deskFixture={E:D.E,archives,hkey,errors:[],requests:[],convs:{s1:D.E,s2:DL.E,s3:DO.E,s4:DN.E}};
     const dmock=`
       window.fixture=parent.deskFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -339,8 +379,12 @@
             events:E.slice(at,end).map(e=>q.lean?lean(e):{...e}),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',
             hasMore:later,rowsAhead:later,nextCursor:later?'forward-'+end:null,deltaCursor:'delta',...(q.lean?{lean:true}:{})});
         }
-        else if(url.startsWith('/api/history/events'))data=envelope('history',{source:'history',sessionRef:'hs-1',scopeRef:'hsc-1',fileEpoch:'h_e1',events:fixture.H.map(e=>({...e})),
-          hasMore:false,nextCursor:null,deltaCursor:null,rowsAhead:false,leafRef:null,targetRef:null,branches:[],traces:[],diagnostics:[],status:'complete',change:'snapshot'});
+        else if(url.startsWith('/api/history/events')){
+          if(q.lean!==undefined)return new Response(JSON.stringify(envelope('history',{status:'bad-request',error:'unknown History parameter lean'})),{status:400});
+          const E=fixture.archives[q.key],at=q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100),end=Math.min(E.length,at+100),more=end<E.length;
+          data=envelope('history',{source:'history',sessionRef:'hs-1',scopeRef:'hsc-1',fileEpoch:'h_e1',events:E.slice(at,end).map(e=>({...e})),
+            hasMore:more,nextCursor:more?'history:'+end:null,deltaCursor:null,rowsAhead:more,leafRef:null,targetRef:null,branches:[],traces:[],diagnostics:[],status:'complete',change:'snapshot'});
+        }
         else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
         else throw new Error('No live request: '+url);
         return new Response(JSON.stringify(data));};
@@ -380,15 +424,32 @@
     dmine('Beta').querySelector('.round-jump').click();await sleep(120);
     const dask=[...de('history-events').children].find(n=>n.classList.contains('turn-user')&&n.textContent.includes('Dan asks about Beta.'));
     check('desktop A: clicking Dan\'s message row closes the panel and shows that message, flashed',dpanel.hidden&&!!dask&&dask.classList.contains('reveal-flash'));
-    // 📦 History on the desktop: archived, no receipts: the grey pill and an honest empty panel.
+    // 📦 History on the desktop: the same inferred/stored boundaries and ordinary full-conversation outline.
     await dapi.browse({storeRef:'history',backend:'history',key:hkey,archivedBackend:'claude',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
       title:'Archived conversation',source:'host',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}});
-    await until(()=>dapi.state.session?.storeRef==='history'&&!dapi.state.loading&&drow('Archived again answer'),'desktop History open');await sleep(80);
+    await until(()=>dapi.state.session?.storeRef==='history'&&!dapi.state.loading&&drow('Recovery answer'),'desktop History open');await sleep(80);
     check('desktop 📦: a History conversation: the pill grey "↓ Latest", no round under way '+dsay(),!badge.hidden&&badge.textContent==='↓ Latest'&&
       !badge.dataset.unseen&&!drounds().streaming&&!drounds().live);
-    badge.click();await sleep(60);
-    check('desktop 📦: its panel shows no phantom round and says why ['+ditems()+'] '+de('history-rounds-empty').textContent,!dpanel.hidden&&dlist.children.length===0&&
-      /History keeps no end-of-turn receipts/.test(de('history-rounds-empty').textContent));
+    const dhplace=JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow});
+    badge.click();await until(()=>dreplies().length===74,'desktop History outline');await sleep(60);
+    const dhreads=()=>deskFixture.requests.filter(u=>u.startsWith('/api/history/events')&&new URL(u,location.href).searchParams.get('key')===hkey);
+    check('desktop 📦 Claude: every inferred round listed including an interrupt, all seen and none under way',!dpanel.hidden&&de('history-rounds-empty').hidden&&dreplies().length===74&&dyours().length===74&&
+      drounds().rounds.filter(e=>!e.info.final).length===1&&dreplies().every(n=>n.dataset.state==='seen')&&de('history-rounds-summary').textContent==='Nothing unseen'&&!drounds().streaming);
+    check('desktop 📦 outline: accepts History envelopes and reads five ordinary pages, no lean, scroll or seen-ness changed',
+      dhreads().filter(u=>u.includes('fromSeq=')).map(u=>new URL(u,location.href).searchParams.get('fromSeq')).join()==='0,100,200,300,400'&&dhreads().every(u=>!u.includes('lean='))&&
+      JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow})===dhplace&&!badge.dataset.unseen&&rgb(dw,badge,'backgroundColor')===GREY);
+    check('desktop 📦 previews: full History text has its true end, including exactly 2000 characters',
+      dclip(dli('H01'))==='split'&&dend(dli('H01')).endsWith('H01 closing words.')&&dclip(dmine('H02'))==='split'&&dend(dmine('H02')).endsWith('H02 closing words.'));
+    dli('H01').querySelector('.round-jump').click();await until(()=>drow('H01 answer')&&!dapi.state.loading,'desktop History round jump');await sleep(80);
+    check('desktop 📦 jump: an outline round uses its own History position and uuid, read around it and flashed',dpanel.hidden&&drow('H01 answer').classList.contains('reveal-flash')&&
+      deskFixture.requests.some(u=>u.startsWith('/api/history/events')&&u.includes('fromSeq='+Math.max(0,h01.seq-20))));
+    await dapi.browse({storeRef:'history',backend:'history',key:ockey,archivedBackend:'opencode',id:'ses_archived00001',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
+      title:'Archived OpenCode',source:'opencode',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}});
+    await until(()=>dapi.state.session?.key===ockey&&!dapi.state.loading&&drow('OClast answer'),'desktop OpenCode History');await sleep(40);
+    badge.click();await until(()=>dreplies().length===4,'desktop OpenCode History rounds');await sleep(40);
+    check('desktop 📦 OpenCode: exactly four turnEnd rounds, no intermediate or user cuts, the cancelled end retained',drounds().rounds.map(e=>e.info.receipt).join()==='4,7,10,12'&&
+      dyours().length===3&&drounds().rounds[0].info.you.length===2&&drounds().rounds[2].info.outcome==='cancelled'&&dreplies().every(n=>n.dataset.state==='seen')&&
+      !drounds().streaming&&!drounds().live&&!badge.dataset.unseen&&badge.textContent==='↓ Latest'&&rgb(dw,badge,'backgroundColor')===GREY);
     de('history-rounds-close').click();await sleep(40);
 
     // ---- the whole conversation on the desktop: the newest rows loaded, the rest from the lean outline while the panel is open.
