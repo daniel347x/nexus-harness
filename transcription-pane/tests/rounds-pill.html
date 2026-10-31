@@ -106,16 +106,20 @@
     // and the one under way, oldest first, each saying what woke it, its first line, its tool calls and time. Close leaves
     // everything exactly as it was, and nothing under the sheet counts as seen.
     const sheet=el('rounds'),list=el('rounds-list'),panel=el('rounds-panel');
-    const items=()=>[...list.children].map(li=>li.dataset.state+':'+li.querySelector('.round-line').textContent.split(' ')[0]).join();
-    const li=word=>[...list.children].find(n=>n.querySelector('.round-line').textContent.startsWith(word));
+    // The reply rows, one per round (each of Dan's messages is its own row above, data-wake="you").
+    const replies=()=>[...list.children].filter(n=>n.dataset.wake!=='you');
+    const items=()=>replies().map(li=>li.dataset.state+':'+li.querySelector('.round-line').textContent.split(' ')[0]).join();
+    const li=word=>replies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
     const wake=word=>li(word)?.querySelector('.round-wake').textContent;
+    const mine=word=>[...list.children].find(n=>n.dataset.wake==='you'&&n.querySelector('.round-line').textContent.startsWith(word+'\n'));
     const place=()=>JSON.stringify({top:conv.scrollTop,follow:api.state.follow,pill:pill.textContent,lit:pill.dataset.unseen||'',total:rounds().total});
     let before=place();pill.click();await sleep(40);
     check('phone: the pill\'s tap opens the rounds sheet: every round, the first unseen ringed, the next, oldest first ['+items()+'] '+el('rounds-summary').textContent,
       !sheet.hidden&&items()==='seen:Opening,seen:Second,seen:Third,seen:Fourth,first:Fifth,unseen:Sixth'&&el('rounds-summary').textContent==='2 unseen below'&&
       li('Fifth').querySelector('.round-jump').getAttribute('aria-label').startsWith('First unseen round:'));
-    check('phone: each round says what woke it: the doorbell by its pending task\'s run id and command (old server, live state), your own message ['+wake('Fifth')+' | '+wake('Sixth')+']',
-      wake('Fifth')==='🔔 Doorbell for the audit worker'&&wake('Sixth')==='💬 Sixth'&&/^2 tools · \d/.test(li('Sixth').querySelector('.round-meta').textContent));
+    check('phone: each round says what woke it: the doorbell by its pending task\'s run id and command (old server, live state), your own message (its own row above the reply) ['+wake('Fifth')+' | '+wake('Sixth')+']',
+      wake('Fifth')==='🔔 Doorbell for the audit worker'&&wake('Sixth')==='↳ Reply'&&mine('Sixth')?.querySelector('.round-wake').textContent==='💬 You'&&
+      mine('Sixth').nextElementSibling===li('Sixth')&&!mine('Fifth')&&/^2 tools · \d/.test(li('Sixth').querySelector('.round-meta').textContent));
     const sheetBox=panel.getBoundingClientRect();
     check('phone: a bottom sheet within the screen, the conversation under it untouched '+place(),sheetBox.bottom<=w.innerHeight+1&&sheetBox.top>=0&&place()===before&&
       d.elementFromPoint(20,sheetBox.top-20)===el('rounds-backdrop'));
@@ -225,7 +229,7 @@
     // unseen although Following pins it on screen (the sheet covers it); the sheet keeps its height, so nothing in it moves.
     pill.click();await sleep(40);
     check('phone: at the bottom the pill\'s tap opens the sheet too: the unseen round above ringed among all the others ['+items()+'] '+el('rounds-summary').textContent,
-      !sheet.hidden&&items().endsWith(',seen:Coda,seen:Eleventh,first:Twelfth,seen:Thirteenth')&&list.children.length===16&&rounds().rounds.length===16&&
+      !sheet.hidden&&items().endsWith(',seen:Coda,seen:Eleventh,first:Twelfth,seen:Thirteenth')&&replies().length===16&&rounds().rounds.length===16&&
       el('rounds-summary').textContent==='1 unseen above');
     const firstTop=list.firstElementChild.getBoundingClientRect().top,sheetHeight=panel.getBoundingClientRect().height;
     await arrive(()=>P.round('Fourteenth',{by:'run-gone'}),'Fourteenth answer');
@@ -264,7 +268,7 @@
     el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&!has('Sixteenth answer'),'First without the newest round');
     pill.click();await sleep(40);
     check('phone: after ⤒ First the sheet still lists every round, the newest included, read or not ['+items()+']',
-      items().endsWith(',seen:Fourteenth,seen:Fifteenth,seen:Sixteenth')&&list.children.length===rounds().rounds.length&&rounds().rounds.length===19);
+      items().endsWith(',seen:Fourteenth,seen:Fifteenth,seen:Sixteenth')&&replies().length===rounds().rounds.length&&rounds().rounds.length===19);
     li('Sixteenth').querySelector('button').click();await until(()=>has('Sixteenth answer')&&settled(),'jump to a round not loaded');await sleep(60);
     check('phone: tapping a round not loaded reads the window from 20 rows before it and shows it flashed '+JSON.stringify({from:chat().from,seq:sixteenth.seq}),
       sheet.hidden&&chat().start&&chat().from===sixteenth.seq-20&&rowOf('Sixteenth answer').classList.contains('m-flash')&&!api.state.follow);
@@ -326,8 +330,9 @@
     // The pill's click ALWAYS opens the rounds panel just above it (no jump): the last seen rounds and the unseen one,
     // ringed and focused; Escape or a press outside only close it, exactly as it was.
     const dpanel=de('history-rounds'),dlist=de('history-rounds-list');
-    const ditems=()=>[...dlist.children].map(li=>li.dataset.state+':'+li.querySelector('.round-line').textContent.split(' ')[0]).join();
-    const dli=word=>[...dlist.children].find(n=>n.querySelector('.round-line').textContent.startsWith(word));
+    const dreplies=()=>[...dlist.children].filter(n=>n.dataset.wake!=='you');
+    const ditems=()=>dreplies().map(li=>li.dataset.state+':'+li.querySelector('.round-line').textContent.split(' ')[0]).join();
+    const dli=word=>dreplies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
     const dplace=()=>JSON.stringify({top:v.scrollTop,follow:dapi.state.follow,pill:badge.textContent,total:drounds().total});
     const dbefore=dplace();badge.click();await sleep(60);
     check('desktop: the pill\'s click opens the rounds panel above it, the unseen round ringed and focused ['+ditems()+'] '+de('history-rounds-summary').textContent,

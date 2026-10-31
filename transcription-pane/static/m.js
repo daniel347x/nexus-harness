@@ -1402,8 +1402,10 @@ const phoneManager = (() => {
     chat.roundItems=[...ordered.map(({event,node})=>roundItem(event,node)),...marks].sort((a,b)=>a.seq-b.seq);
   }
   // One displayed row as the rounds read it (seen-latest.js rounds): with its node, or (phoneOutline) none, shown instead.
+  // A lean row's text stops at 2000 characters: its end is the row's textEnd, unknown (null) from a server without it.
   const roundItem=(event,node)=>({seq:event.seq,kind:event.kind,uuid:event.uuid || null,time:event.time,text:event.text,
-    partial:!!event.partial,calls:event.calls?.length || 0,receipt:null,runId:null,star:event.star || null,node,...(node ? {} : {shown:true})});
+    partial:!!event.partial,calls:event.calls?.length || 0,receipt:null,runId:null,star:event.star || null,node,...(node ? {} : {shown:true,
+      ...(typeof event.textEnd === 'string' ? {end:event.textEnd} : typeof event.text === 'string' && event.text.length >= 2000 ? {end:null} : {})})});
   // Events that show no row but matter to the rounds: the receipt that ends one; what woke one (an OpenCode notice,
   // a Claude task with its run id). A tool-result carrier says nothing about rounds.
   const MARKS=new Set(['result','task','synthetic','system']);
@@ -1649,7 +1651,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneOutline,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds sheet's whole-conversation outline, read while the sheet is open: the shown conversation's rows that are not on the page, from its first row up to the window (on past it after ⤒ First or a turn read around its position), as lean pages (lean=1, by position, one at a time), made into node-less round items by the page's own rules (visibleRow, roundItem, markItem) and kept per conversation (state.outlines, this page's memory); chatRounds hands it to seen-latest.js rounds(), which takes it once it reaches the window, so every round of the conversation is listed. It writes no row, scroll or seen-ness. An old server's 400 (no lean) quietly leaves the loaded rounds for that conversation; any other failure, until the next opening. 📦 History has no rounds to map.,
+  //   comment=The rounds sheet's whole-conversation outline, read while the sheet is open: the shown conversation's rows that are not on the page, from its first row up to the window (on past it after ⤒ First or a turn read around its position), as lean pages (lean=1, by position, one at a time; a long message's text cut, its end beside it as textEnd), made into node-less round items by the page's own rules (visibleRow, roundItem, markItem) and kept per conversation (state.outlines, this page's memory); chatRounds hands it to seen-latest.js rounds(), which takes it once it reaches the window, so every round of the conversation is listed. It writes no row, scroll or seen-ness. An old server's 400 (no lean) quietly leaves the loaded rounds for that conversation; any other failure, until the next opening. 📦 History has no rounds to map.,
   // ]
   async function phoneOutline(chat) {
     if (!chat?.loaded || chat.reader.backend === 'history' || !chat.sessionRef || !chat.scopeRef || !Number.isSafeInteger(chat.top)) return;
@@ -1681,7 +1683,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest pill's tap (and the maximized text box's rounds pill's), always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: phoneOutline), oldest first, unseen ones shaded, the rounds you opened in your messages' colour, and the one under way, with what woke it, its first line, its tool calls and time; opened on the first unseen (ringed), else on the newest. A round jumps to it (phoneJumpRound); with an item-stars store (opcItemStars) each finished round has its ☆ and the head a ★-only filter (starredRounds), repainted on the store's notices; ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
+  //   comment=The ↓ Latest pill's tap (and the maximized text box's rounds pill's), always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: phoneOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row (unseen ones shaded), and the one under way, every row previewing its message's start and end; opened on the first unseen round (ringed) from your message above it, else on the newest. A row jumps to its message or round (phoneJumpRound); with an item-stars store (opcItemStars) each row has its own ☆ (your message, or the final reply) and the head a ★-only filter (starredRounds: the rounds with either row starred), repainted on the store's notices; ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
   // ]
   const roundsOpen=()=>$('rounds')?.hidden === false;
   function setRounds(open) {
@@ -1696,14 +1698,16 @@ const phoneManager = (() => {
     void phoneOutline(shown());  // the rounds not on the page join the list as their outline arrives
     // Its height is kept while it stays open: a round arriving grows the list inside it, never moves a row under a finger.
     panel.style.height=Math.ceil(panel.getBoundingClientRect().height)+'px';
-    // The list's own scroll, never the page's: the first unseen round in view, else the newest.
+    // The list's own scroll, never the page's: the first unseen round in view from its first row (Dan's message that
+    // opened it), else the newest.
     const first=list.querySelector('[data-state="first"]'); if (!first) { list.scrollTop=list.scrollHeight; return; }
-    const r=first.getBoundingClientRect(), l=list.getBoundingClientRect();
-    if (r.top < l.top || r.bottom > l.bottom) list.scrollTop+=Math.round(r.top-l.top);
+    const lead=list.querySelector('[data-round="'+CSS.escape(first.dataset.round)+'"]') || first;
+    const r=first.getBoundingClientRect(), l=list.getBoundingClientRect(), top=lead.getBoundingClientRect().top;
+    if (top < l.top || r.bottom > l.bottom) list.scrollTop+=Math.round(top-l.top);
   }
   function paintRoundsSheet() {
     const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, store=globalThis.opcItemStars?.available ? globalThis.opcItemStars : null, only=!!store && !!state.roundsStarred;
-    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only}}) : 0;
+    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},you:shown()?.you || 'You'}) : 0;
     $('rounds-empty').hidden=listed > 0; text($('rounds-summary'),lib ? lib.summary(s) : '');
     text($('rounds-empty'),shown()?.reader.backend === 'history' ? '📦 History keeps no end-of-turn receipts, so it has no rounds to list.' : only ? 'No starred round here.' : 'No finished round here yet.');
     const filter=$('rounds-starred'); if (filter) { filter.hidden=!store; filter.setAttribute('aria-pressed',String(only)); }
@@ -1715,10 +1719,11 @@ const phoneManager = (() => {
     state.roundsShown=new Set(); $('rounds-list').replaceChildren(); paintRoundsSheet();
   }
   // A round tapped in the sheet: it closes, and phoneShowTurn shows the round's row (its final reply; without one its last
-  // row; the round under way: its first row), an instant scroll from where he is, so the rounds passed over stay unseen; a
-  // round no longer loaded is read again around its position. A maximized text box gives the conversation back first.
-  function phoneJumpRound(id) {
-    const s=state.rounds || NO_ROUNDS, entry=id === 'live' ? null : s.rounds.find(e=>e.id === id), at=id === 'live' ? s.live : entry?.info;
+  // row; the round under way: its first reply row), or, for one of Dan's message rows (message: {seq, uuid}), that
+  // message: an instant scroll from where he is, so the rounds passed over stay unseen; a row no longer loaded is read
+  // again around its position. A maximized text box gives the conversation back first.
+  function phoneJumpRound(id, message=null) {
+    const s=state.rounds || NO_ROUNDS, entry=id === 'live' ? null : s.rounds.find(e=>e.id === id), at=message || (id === 'live' ? s.live : entry?.info);
     const chat=shown(), node=(id === 'live' ? s.live?.node : entry?.node) || null;
     setRounds(false);
     if (!chat || !at) return;

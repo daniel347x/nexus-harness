@@ -3,8 +3,9 @@
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
 <script>
 // The ↓ Latest pill is always on screen: grey while nothing is new, red/amber as before when something is. Its pop-up lists
-// every round of the conversation (not only the unseen and the last few), unseen ones shaded, the rounds Dan's own message
-// opened in his messages' green. A 📦 History conversation (no end-of-turn receipts) shows no phantom round under way.
+// every round of the conversation (not only the unseen and the last few), unseen ones shaded; each of Dan's messages is its
+// own row in his green right above its round's reply row, with its own ☆, and every row previews its message's start and
+// end (a short one whole). A 📦 History conversation (no end-of-turn receipts) shows no phantom round under way.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -17,9 +18,9 @@
       if((kind==='user'||kind==='assistant')&&extra.text)e.star={key:'item:'+name+'@u-'+n,ref:'ref-'+name+'-'+n};E.push(e);return e;};
     const reply=label=>label+' answer. '+'Words that give this reply some height on a phone screen. '.repeat(6);
     const tools=n=>{for(let i=0;i<n;i++){const k=E.length;add('assistant',{calls:[{block:0,id:'c'+k,name:'Bash',callRef:'cr'+k,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});add('user',{text:''});}};
-    const round=(label,{by='you',calls=2}={})=>{
-      if(by==='you')add('user',{text:'# '+label+'\nDan asks about '+label+'.'});
-      tools(calls);const text=reply(label);add('assistant',{text});
+    const round=(label,{by='you',calls=2,ask=null,answer=null}={})=>{
+      if(by==='you')add('user',{text:ask || '# '+label+'\nDan asks about '+label+'.'});
+      tools(calls);const text=answer || reply(label);add('assistant',{text});
       add('result',{text,receipt:{subtype:'success',is_error:false,...(by==='you'?{}:{origin:{kind:'task-notification',runId:by}})}});
     };
     return {E,add,tools,reply,round};};
@@ -44,7 +45,10 @@
     const uuid='55555555-5555-4555-8555-555555555555',P=conversation();
     const A={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
       scopes:[{label:'main',scopeRef:'main-'+uuid}],title:'Rounds map Manager',createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
-    P.round('Opening');P.round('Bellone',{by:'run-bell'});P.round('Second');P.round('Third');P.round('Belltwo',{by:'run-bell'});P.round('Fourth');
+    // Third: a long message of Dan's (its start and end previewed); Fourth: a short reply (shown whole).
+    const longAsk='# Third\nDan begins his third question here. '+'And he goes on explaining the details at some length. '.repeat(14)+'Dan ends the third question with these words.';
+    P.round('Opening');P.round('Bellone',{by:'run-bell'});P.round('Second');P.round('Third',{ask:longAsk});P.round('Belltwo',{by:'run-bell'});
+    P.round('Fourth',{answer:'Fourth answer. Short and whole.'});
     // 📦 History: an archived conversation, prose only, no end-of-turn receipts.
     const H=conversation();H.add('user',{text:'# Archived question\nDan asked this long ago.'});H.add('assistant',{text:H.reply('Archived')});
     H.add('user',{text:'# Archived follow-up\nAnd this.'});H.add('assistant',{text:H.reply('Archived again')});
@@ -53,8 +57,11 @@
     // server that answers lean=1 with its 400 schema error.
     const manager=(n,title)=>{const id=String(n).repeat(8)+'-'+String(n).repeat(4)+'-4'+String(n).repeat(3)+'-8'+String(n).repeat(3)+'-'+String(n).repeat(12);
       return {...A,uuid:id,executionId:'cc-'+id,targetRef:'target-'+id,sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}],title};};
+    // R02's reply and R04's message are longer than a lean row's 2000 characters: the outline cuts them and keeps their end.
     const B=manager(7,'Long Manager'),C=manager(8,'Old-server Manager'),long=()=>{const L=conversation();
-      for(let i=1;i<=30;i++)L.round('R'+String(i).padStart(2,'0'),{by:i%3===0?'run-bell':'you'});return L;};
+      for(let i=1;i<=30;i++)L.round('R'+String(i).padStart(2,'0'),{by:i%3===0?'run-bell':'you',
+        ...(i===2?{answer:'R02 answer. '+'Long words that fill the outline row well past its cut. '.repeat(45)+'R02 closing words.'}:{}),
+        ...(i===4?{ask:'# R04\nDan asks about R04 at great length. '+'More of his long dictated question goes here. '.repeat(50)+'R04 closing words.'}:{})});return L;};
     const LB=long(),LC=long();
     window.phoneFixture={A,E:P.E,H:H.E,hkey,requests:[],errors:[],tasks:{},managers:[A,B,C],convs:{[A.sessionRef]:P.E,[B.sessionRef]:LB.E,[C.sessionRef]:LC.E},oldServer:new Set([C.sessionRef])};
     const mock=`
@@ -80,9 +87,10 @@
           if(q.lean!==undefined&&fixture.oldServer.has(A.sessionRef))return reply(env('claude',{status:'schema',error:'invalid Claude query schema'}),400);
           const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
           const end=Math.min(E.length,at+100),more=end<E.length,rows=E.slice(at,end).map(e=>({...e}));
-          // lean=1: the server's outline projection (lean_rows.py): text cut, calls by name, no bodies.
+          // lean=1: the server's outline projection (lean_rows.py): text cut (its last 600 characters as textEnd), calls by name, no bodies.
           const lean=e=>({seq:e.seq,uuid:e.uuid,recordRef:e.recordRef,kind:e.kind,scope:e.scope,status:e.status,time:e.time,partial:e.partial,
-            text:typeof e.text==='string'?e.text.slice(0,2000):e.text,calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),
+            text:typeof e.text==='string'?e.text.slice(0,2000):e.text,...(typeof e.text==='string'&&e.text.length>2000?{textEnd:e.text.slice(-600)}:{}),
+            calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),
             ...(e.receipt?{receipt:e.receipt}:{}),...(e.runId?{runId:e.runId}:{}),...(e.star?{star:e.star}:{})});
           return reply(env('claude',{...who,sessionRef:A.sessionRef,scopeRef:A.scopes[0].scopeRef,fileEpoch:'epoch',events:q.lean?rows.map(lean):rows,
             ...(q.lean?{lean:true}:{eventUpdates:[],deltaCursor:'delta:'+end}),status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null}));
@@ -105,9 +113,19 @@
     const arrive=async(fn,text)=>{fn();await until(()=>has(text)&&settled(),'live '+text);await sleep(40);};
     const say=()=>JSON.stringify({pill:pill.textContent,hidden:pill.hidden,lit:pill.dataset.unseen||'',above:rounds().above,below:rounds().below,total:rounds().total,streaming:rounds().streaming,follow:api.state.follow});
     const sheet=el('rounds'),list=el('rounds-list');
-    const items=()=>[...list.children].map(li=>li.dataset.state+':'+li.querySelector('.round-line').textContent.split(' ')[0]).join();
-    const li=word=>[...list.children].find(n=>n.querySelector('.round-line').textContent.startsWith(word));
+    // The reply rows (one per round) and Dan's message rows (data-wake="you", each right above its round's reply row).
+    const replies=()=>[...list.children].filter(n=>n.dataset.wake!=='you'),yours=()=>[...list.children].filter(n=>n.dataset.wake==='you');
+    const items=()=>replies().map(li=>li.dataset.state+':'+li.querySelector('.round-line').textContent.split(' ')[0]).join();
+    const li=word=>replies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
+    const mine=word=>yours().find(n=>n.querySelector('.round-line').textContent.startsWith(word+'\n'));
+    const youRow=label=>[...el('messages').children].find(n=>n.classList.contains('m-user')&&n.textContent.includes('Dan asks about '+label+'.'));
     const GREY='rgb(42, 49, 61)';
+    // A row's preview: whole, split (its first two lines, the small ⋯ row, its last two) or open (an end not known).
+    const clipOf=n=>n.querySelector('.round-text').dataset.clip,shows=(n,cls)=>w.getComputedStyle(n.querySelector(cls)).display!=='none';
+    const lines=(n,cls)=>{const x=n.querySelector(cls);return Math.round(x.getBoundingClientRect().height/parseFloat(w.getComputedStyle(x).lineHeight));};
+    const endText=n=>n.querySelector('.round-end').textContent;
+    // The end box shows its text's LAST lines: the text's bottom on the box's bottom, what does not fit cut at the top.
+    const atEnd=n=>{const e=n.querySelector('.round-end'),b=e.getBoundingClientRect(),t=e.firstElementChild.getBoundingClientRect();return b.height>0&&Math.abs(t.bottom-b.bottom)<=1&&t.top<=b.top+1;};
 
     await until(()=>api&&el('managers').children.length===3,'Managers');
     el('managers').children[0].click();
@@ -125,12 +143,31 @@
       items()==='seen:Opening,seen:Bellone,seen:Second,seen:Third,seen:Belltwo,seen:Fourth'&&el('rounds-summary').textContent==='Nothing unseen');
     check('phone: with nothing unseen the list opens on the newest round',lb.bottom<=vb.bottom+1&&lb.top>=vb.top-1);
     check('phone ☆: no item-stars store on this page: no ☆ column and no ★ filter',!list.querySelector('.round-star')&&(!el('rounds-starred')||el('rounds-starred').hidden)&&!w.opcItemStars);
-    const you=[...list.children].filter(n=>n.dataset.wake==='you').map(n=>n.querySelector('.round-line').textContent.split(' ')[0]).join();
-    const stripe=li('Second').querySelector('.round-wake'),plainWake=li('Bellone').querySelector('.round-wake');
-    check('phone: the rounds Dan\'s own message opened stand out in his messages\' green ['+you+'] '+rgb(w,stripe,'backgroundColor')+' / '+rgb(w,plainWake,'backgroundColor'),
-      you==='Opening,Second,Third,Fourth'&&stripe.textContent==='💬 Second'&&rgb(w,stripe,'backgroundColor')==='rgba(63, 207, 122, 0.11)'&&
-      rgb(w,stripe,'color')==='rgb(126, 226, 166)'&&rgb(w,plainWake,'backgroundColor')==='rgba(0, 0, 0, 0)'&&!li('Bellone').dataset.wake);
-    el('rounds-close').click();await sleep(40);
+    // A · each of Dan's messages is its own row, in his green, right above the reply row of the round it opened.
+    const you=yours().map(n=>n.querySelector('.round-line').textContent.split('\n')[0]).join();
+    const own=mine('Second'),ownWake=own.querySelector('.round-wake'),reply2=li('Second'),plainWake=li('Bellone').querySelector('.round-wake');
+    check('phone A: each message of Dan\'s is its own row, in his green, right above its round\'s reply row ['+you+'] '+rgb(w,own.querySelector('.round-jump'),'backgroundColor')+' / '+reply2.querySelector('.round-wake').textContent,
+      you==='Opening,Second,Third,Fourth'&&yours().every(n=>n.nextElementSibling===replies().find(r=>r.dataset.round===n.dataset.round))&&own.nextElementSibling===reply2&&
+      ownWake.textContent==='💬 You'&&rgb(w,own.querySelector('.round-jump'),'backgroundColor')==='rgba(63, 207, 122, 0.11)'&&rgb(w,ownWake,'color')==='rgb(126, 226, 166)'&&
+      reply2.querySelector('.round-wake').textContent==='↳ Reply'&&!reply2.dataset.wake&&plainWake.textContent==='⚙ Background task'&&!li('Bellone').dataset.wake&&
+      rgb(w,li('Bellone').querySelector('.round-jump'),'backgroundColor')==='rgb(21, 26, 36)'&&/^💬 You\. Second\. /.test(own.querySelector('.round-jump').getAttribute('aria-label')));
+    // C · every row previews its message's start and end, about two lines each on a 390 px phone with a very small ⋯ row
+    // between; a short message shows whole, with no ⋯.
+    const shortAsk=mine('Second'),shortReply=li('Fourth'),midReply=li('Opening'),longOwn=mine('Third');
+    check('phone C: a short message shows whole, no ⋯ and no end ['+[clipOf(shortAsk),clipOf(shortReply),lines(shortAsk,'.round-line'),lines(shortReply,'.round-line')]+']',
+      clipOf(shortAsk)==='whole'&&clipOf(shortReply)==='whole'&&!shows(shortAsk,'.round-gap')&&!shows(shortAsk,'.round-end')&&!shows(shortReply,'.round-gap')&&
+      shortAsk.querySelector('.round-line').textContent==='Second\nDan asks about Second.'&&shortReply.querySelector('.round-line').textContent==='Fourth answer. Short and whole.'&&
+      lines(shortAsk,'.round-line')===2&&lines(shortReply,'.round-line')===1);
+    check('phone C: a reply taller than four lines here shows its first two lines, a very small ⋯ row and its last two ['+
+      [clipOf(midReply),lines(midReply,'.round-line'),lines(midReply,'.round-end'),midReply.querySelector('.round-gap').getBoundingClientRect().height]+']',
+      clipOf(midReply)==='split'&&lines(midReply,'.round-line')===2&&shows(midReply,'.round-gap')&&midReply.querySelector('.round-gap').getBoundingClientRect().height<=10&&
+      lines(midReply,'.round-end')===2&&atEnd(midReply)&&endText(midReply).endsWith('some height on a phone screen.')&&midReply.querySelector('.round-line').textContent.startsWith('Opening answer. Words'));
+    check('phone C: Dan\'s long message the same: its start, ⋯ and its own last words, as tall as a reply\'s ['+[clipOf(longOwn),lines(longOwn,'.round-line'),lines(longOwn,'.round-end')]+']',
+      clipOf(longOwn)==='split'&&lines(longOwn,'.round-line')===2&&lines(longOwn,'.round-end')===2&&atEnd(longOwn)&&endText(longOwn).endsWith('with these words.')&&
+      longOwn.querySelector('.round-line').textContent.startsWith('Third\nDan begins his third question here.')&&
+      Math.abs(longOwn.querySelector('.round-text').getBoundingClientRect().height-midReply.querySelector('.round-text').getBoundingClientRect().height)<1);
+    own.querySelector('.round-jump').click();await sleep(60);
+    check('phone A: tapping Dan\'s message row closes the sheet and shows that message, flashed, paused',sheet.hidden&&youRow('Second')?.classList.contains('m-flash')&&!api.state.follow);
 
     // Scrolled up, two rounds finish below: red as before, and in the list the two unseen are shaded apart from the seen.
     await touchTo(0);
@@ -145,13 +182,22 @@
     // ☀ glare mode: the same list readable in the sun: the meta grows, the green stripe brightens.
     d.documentElement.dataset.glare='on';await sleep(30);
     check('phone ☀: in glare the rounds list stays readable on 390 px: brighter stripe text, the meta at 14 px, the shading kept '+
-      [rgb(w,li('Fifth').querySelector('.round-wake'),'color'),w.getComputedStyle(li('Fifth').querySelector('.round-meta')).fontSize,bg('Bellthree')].join(' | '),
-      rgb(w,li('Fifth').querySelector('.round-wake'),'color')==='rgb(166, 245, 196)'&&w.getComputedStyle(li('Fifth').querySelector('.round-meta')).fontSize==='14px'&&
+      [rgb(w,mine('Fifth').querySelector('.round-wake'),'color'),w.getComputedStyle(li('Fifth').querySelector('.round-meta')).fontSize,bg('Bellthree')].join(' | '),
+      rgb(w,mine('Fifth').querySelector('.round-wake'),'color')==='rgb(166, 245, 196)'&&w.getComputedStyle(li('Fifth').querySelector('.round-meta')).fontSize==='14px'&&
       /^rgba\(255, 107, 97, 0\.08[56]\)$/.test(bg('Bellthree'))&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
     el('rounds-seen').click();await sleep(40);
     check('phone ☀: Mark all seen leaves the pill on screen in grey with bright print '+say()+' '+rgb(w,pill,'color'),
       !pill.hidden&&!pill.dataset.unseen&&rgb(w,pill,'backgroundColor')===GREY&&rgb(w,pill,'color')==='rgb(255, 255, 255)');
     delete d.documentElement.dataset.glare;
+    // A message of Dan's that opens a round still under way: its own row, then the round's row (⋯ Under way, working…).
+    await arrive(()=>P.add('user',{text:'# Ninth\nDan asks while nothing answers yet.'}),'Ninth');
+    pill.click();await sleep(60);
+    const lastTwo=[...list.children].slice(-2);
+    check('phone A: his message opening a round under way is its own row, the round\'s row after it ['+lastTwo.map(n=>(n.dataset.state||n.dataset.wake)+':'+n.querySelector('.round-wake').textContent).join()+']',
+      lastTwo[0].dataset.wake==='you'&&lastTwo[0].querySelector('.round-line').textContent==='Ninth\nDan asks while nothing answers yet.'&&
+      lastTwo[1].dataset.state==='live'&&lastTwo[1].querySelector('.round-wake').textContent==='⋯ Under way'&&lastTwo[1].querySelector('.round-line').textContent==='working…'&&
+      lastTwo[0].dataset.round==='live'&&lastTwo[1].dataset.round==='live');
+    el('rounds-close').click();await sleep(40);
 
     // 📦 History: no end-of-turn receipts, so no rounds and nothing under way: the grey pill, and the sheet says why it is empty.
     api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:hkey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived conversation'}});
@@ -175,14 +221,18 @@
       top>0&&windowed<31&&rounds().total===1&&pill.textContent==='↓1'&&leanReads().length===0);
     pill.click();await sleep(40);
     const unseenLi=()=>li('R31'),unseenAt=()=>unseenLi().getBoundingClientRect().top-list.getBoundingClientRect().top,atOpen=unseenAt();
-    await until(()=>rounds().rounds.length===31,'outline rounds');await sleep(60);
+    await until(()=>rounds().rounds.length===31&&replies().length===31,'outline rounds');await sleep(60);
     const after=JSON.stringify({scroll:conv.scrollTop,follow:api.state.follow,pill:pill.textContent,lit:pill.dataset.unseen||'',total:rounds().total});
     check('phone ⤓: the sheet open, the outline is read as lean pages by position up to the window ['+leanReads().map(u=>new URL(u,location.href).searchParams.get('fromSeq')).join()+']',
       leanReads().length===Math.ceil(top/100)&&leanReads().every(u=>/fromSeq=\d+/.test(u)&&/fileEpoch=epoch/.test(u)));
     check('phone ⤓: every round of the conversation is listed from its first, oldest first, each whole ['+items().split(',').slice(0,3).join()+' … '+items().split(',').slice(-2).join()+']',
-      list.children.length===31&&items().startsWith('seen:R01,seen:R02,seen:R03,')&&items().endsWith(',seen:R30,first:R31')&&
-      li('R01').querySelector('.round-wake').textContent==='💬 R01'&&li('R03').querySelector('.round-meta').textContent.startsWith('2 tools')&&
-      ![...list.children].some(n=>/its start is earlier/.test(n.textContent)));
+      replies().length===31&&items().startsWith('seen:R01,seen:R02,seen:R03,')&&items().endsWith(',seen:R30,first:R31')&&
+      li('R01').querySelector('.round-wake').textContent==='↳ Reply'&&mine('R01')?.nextElementSibling===li('R01')&&yours().length===21&&
+      li('R03').querySelector('.round-meta').textContent.startsWith('2 tools')&&![...list.children].some(n=>/its start is earlier/.test(n.textContent)));
+    check('phone C ⤓: outline rows cut at 2000 characters preview their start and their true end (textEnd) ['+[clipOf(li('R02')),clipOf(mine('R04'))]+']',
+      clipOf(li('R02'))==='split'&&atEnd(li('R02'))&&endText(li('R02')).endsWith('R02 closing words.')&&li('R02').querySelector('.round-line').textContent.startsWith('R02 answer. Long words')&&
+      clipOf(mine('R04'))==='split'&&atEnd(mine('R04'))&&endText(mine('R04')).endsWith('R04 closing words.')&&
+      mine('R04').querySelector('.round-line').textContent.startsWith('R04\nDan asks about R04 at great length.'));
     check('phone ⤓: the outline changes no seen-ness and no scroll: the same unseen round, the same red pill, the conversation where it was '+before+' → '+after,
       after===before&&rounds().total===1&&unseenLi().dataset.state==='first');
     check('phone ⤓: rounds arriving above in the open list leave the one in view where it was '+JSON.stringify([atOpen,unseenAt()]),Math.abs(unseenAt()-atOpen)<=1);
@@ -194,8 +244,16 @@
       sheet.hidden&&chat().start&&chat().from===Math.max(0,r03.seq-20)&&rowOf('R03 answer').classList.contains('m-flash')&&!api.state.follow&&rounds().total===1);
     pill.click();await sleep(60);
     check('phone ⤓: read around its position, the list still holds every round, the unseen one still unseen ['+items().split(',').slice(-2).join()+']',
-      list.children.length===31&&li('R31').dataset.state==='first');
+      replies().length===31&&li('R31').dataset.state==='first');
     el('rounds-latest').click();await until(()=>!chat().start&&chat().loaded&&settled(),'back to the newest');await sleep(40);
+    // A · one of Dan's message rows older than the window: a tap reads the window around that message and shows it.
+    pill.click();await until(()=>replies().length===31&&mine('R02'),'every round again');await sleep(40);
+    const ask02=LB.E.find(e=>e.kind==='user'&&String(e.text).startsWith('# R02\n'));
+    mine('R02').querySelector('.round-jump').click();
+    await until(()=>chat().start&&settled()&&youRow('R02'),'jump to a message row');await sleep(60);
+    check('phone A ⤓: tapping Dan\'s message row older than the window reads from 20 rows before it and shows that message flashed '+JSON.stringify({from:chat().from,seq:ask02.seq}),
+      sheet.hidden&&chat().from===Math.max(0,ask02.seq-20)&&youRow('R02').classList.contains('m-flash')&&!api.state.follow);
+    pill.click();await sleep(40);el('rounds-latest').click();await until(()=>!chat().start&&chat().loaded&&settled(),'back to the newest again');await sleep(40);
 
     // An old pane server (no lean pages): its 400 is quiet; the loaded rounds stay, exactly as before this feature.
     await api.selectManager(C.executionId);
@@ -203,7 +261,7 @@
     const status=el('read-status').textContent,oldReads=()=>phoneFixture.requests.filter(u=>u.startsWith('/api/claude/events')&&u.includes('lean=1')&&u.includes(C.sessionRef));
     pill.click();await until(()=>oldReads().length===1,'one lean read');await sleep(80);
     check('phone ⤓ old server: lean answered 400: no error shown, the loaded rounds listed as before ['+items().split(',').slice(0,2).join()+'] '+el('read-status').textContent,
-      !sheet.hidden&&list.children.length===rounds().rounds.length&&list.children.length<30&&!li('R01')&&li('R30')&&
+      !sheet.hidden&&replies().length===rounds().rounds.length&&replies().length<30&&!li('R01')&&li('R30')&&
       el('read-status').textContent===status&&!/schema|400|unavailable/i.test(el('rounds-summary').textContent+el('read-status').textContent)&&phoneFixture.errors.length===0);
     el('rounds-close').click();await sleep(40);pill.click();await sleep(80);el('rounds-close').click();await sleep(40);
     check('phone ⤓ old server: not asked again in this page ('+oldReads().length+' lean read)',oldReads().length===1);
@@ -212,41 +270,52 @@
     await api.selectManager(B.executionId);
     await until(()=>api.state.chat?.executionId===B.executionId&&chat().loaded&&settled()&&has('R31 answer'),'long Manager again');await sleep(60);
     window.itemStarsStub=stub;w.opcItemStars=stub(false);
-    pill.click();await until(()=>list.children.length===31,'every round');await sleep(40);
+    pill.click();await until(()=>replies().length===31,'every round');await sleep(40);
     check('phone ☆: a store that has not answered (available false): no ☆ column and no ★ filter',!list.querySelector('.round-star')&&el('rounds-starred').hidden);
     el('rounds-close').click();await sleep(40);
     const S=stub(true);w.opcItemStars=S;
-    pill.click();await until(()=>list.children.length===31&&list.querySelector('.round-star'),'the ☆ column');await sleep(40);
-    const starOf=word=>li(word)?.querySelector('.round-star');
+    pill.click();await until(()=>replies().length===31&&list.querySelector('.round-star'),'the ☆ column');await sleep(40);
+    const starOf=word=>li(word)?.querySelector('.round-star'),myStar=word=>mine(word)?.querySelector('.round-star');
     const finalKey=word=>LB.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer')).star.key;
     const openerKey=word=>LB.E.find(e=>e.kind==='user'&&String(e.text).startsWith('# '+word+'\n')).star.key;
-    check('phone ☆: with the store each finished round has its ☆ beside (never inside) its button, and the head the ★ filter',
+    const refOf=key=>LB.E.find(e=>e.star?.key===key).star.ref;
+    check('phone ☆: with the store every row has its own ☆ beside (never inside) its button, Dan\'s message rows too, and the head the ★ filter',
       [...list.children].every(n=>n.querySelector('.round-star')?.textContent==='☆'&&n.firstElementChild.classList.contains('round-jump')&&!n.querySelector('.round-jump .round-star'))&&
-      !el('rounds-starred').hidden&&el('rounds-starred').getAttribute('aria-pressed')==='false');
+      yours().length===21&&!el('rounds-starred').hidden&&el('rounds-starred').getAttribute('aria-pressed')==='false');
     const top0=conv.scrollTop;starOf('R05').click();
-    check('phone ☆: a tap stars the round\'s final reply (the same record as its message\'s ☆), shown at once, nothing jumps',S.calls.at(-1)?.[0]===finalKey('R05')&&
-      S.calls.at(-1)[1]===true&&S.calls.at(-1)[2]===LB.E.find(e=>e.star?.key===finalKey('R05')).star.ref&&starOf('R05').textContent==='★'&&
+    check('phone B: the reply row\'s ☆ stars the final reply alone (the same record as its message\'s ☆), shown at once, nothing jumps',S.calls.at(-1)?.[0]===finalKey('R05')&&
+      S.calls.at(-1)[1]===true&&S.calls.at(-1)[2]===refOf(finalKey('R05'))&&starOf('R05').textContent==='★'&&myStar('R05').textContent==='☆'&&
       starOf('R05').getAttribute('aria-pressed')==='true'&&!sheet.hidden&&conv.scrollTop===top0);
+    await sleep(60);myStar('R08').click();
+    check('phone B: the ☆ on Dan\'s message row stars his message alone; the reply row\'s ☆ stays ☆',S.calls.at(-1)?.[0]===openerKey('R08')&&S.calls.at(-1)[1]===true&&
+      S.calls.at(-1)[2]===refOf(openerKey('R08'))&&myStar('R08').textContent==='★'&&myStar('R08').getAttribute('aria-pressed')==='true'&&starOf('R08').textContent==='☆'&&
+      S.calls.filter(c=>c[1]).length===2);
     await sleep(60);S.fail(true);starOf('R07').click();const at07=starOf('R07').textContent;await sleep(80);
     check('phone ☆: a save that fails rolls back: ★ at once, ☆ again once the store answers false ['+at07+' → '+starOf('R07').textContent+']',at07==='★'&&starOf('R07').textContent==='☆');
     S.fail(false);S.external(openerKey('R10'),true);
-    check('phone ☆: a star set on the message that opened a round (its ☆ in the conversation) shows on the round',starOf('R10').textContent==='★');
+    check('phone B: a star set on Dan\'s message in the conversation (its own ☆ there) shows on his row, not on the reply row',myStar('R10').textContent==='★'&&starOf('R10').textContent==='☆');
     el('rounds-starred').click();await sleep(30);
-    check('phone ★: the filter lists the starred rounds alone, from the outline too ['+items()+']',items()==='seen:R05,seen:R10'&&el('rounds-starred').getAttribute('aria-pressed')==='true');
-    starOf('R10').click();await sleep(60);
-    check('phone ★: unstarring a round unstars every starred key of it, and its row stays in the open list ['+items()+']',S.calls.at(-1)?.[0]===openerKey('R10')&&
-      S.calls.at(-1)[1]===false&&items()==='seen:R05,seen:R10'&&starOf('R10').textContent==='☆');
+    const mineListed=()=>yours().map(n=>n.querySelector('.round-line').textContent.split('\n')[0]).join();
+    check('phone ★: the filter lists the rounds with either row starred, both rows of each, from the outline too ['+items()+' | '+mineListed()+']',
+      items()==='seen:R05,seen:R08,seen:R10'&&mineListed()==='R05,R08,R10'&&list.children.length===6&&el('rounds-starred').getAttribute('aria-pressed')==='true');
+    myStar('R10').click();await sleep(60);
+    check('phone ★: unstarring his message there unstars that item alone, and the round stays in the open list ['+items()+']',S.calls.at(-1)?.[0]===openerKey('R10')&&
+      S.calls.at(-1)[1]===false&&items()==='seen:R05,seen:R08,seen:R10'&&myStar('R10').textContent==='☆'&&starOf('R10').textContent==='☆');
     el('rounds-starred').click();await sleep(30);el('rounds-starred').click();await sleep(30);
-    check('phone ★: filtered afresh, only the round still starred ['+items()+']',items()==='seen:R05');
+    check('phone ★: filtered afresh, only the rounds still starred ['+items()+']',items()==='seen:R05,seen:R08'&&list.children.length===4);
     el('rounds-starred').click();el('rounds-close').click();await sleep(40);
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
 
     // ---------------------------------------------------------------- the desktop viewer
     const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
       read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
-    const D=conversation();D.round('Alpha');D.round('Bellone',{by:'run-bell'});D.round('Beta');D.round('Gamma');
-    const DL=conversation(),DO=conversation();for(let i=1;i<=30;i++){DL.round('D'+String(i).padStart(2,'0'),{by:i%3===0?'run-bell':'you'});DO.round('D'+String(i).padStart(2,'0'));}
-    window.deskFixture={E:D.E,H:H.E,hkey,errors:[],requests:[],convs:{s1:D.E,s2:DL.E,s3:DO.E}};
+    // Gamma's reply is past 2000 characters on the page; D02's in the outlines (s2 a server with textEnd, s4 one without).
+    const D=conversation();D.round('Alpha');D.round('Bellone',{by:'run-bell'});D.round('Beta');
+    D.round('Gamma',{answer:'Gamma answer. '+'Desktop words that make this reply long enough. '.repeat(50)+'Gamma closing words.'});
+    const longD=i=>i===2?{answer:'D02 answer. '+'Desktop outline words past the lean cut. '.repeat(55)+'D02 closing words.'}:{};
+    const DL=conversation(),DO=conversation(),DN=conversation();
+    for(let i=1;i<=30;i++){const label='D'+String(i).padStart(2,'0');DL.round(label,{by:i%3===0?'run-bell':'you',...longD(i)});DO.round(label);DN.round(label,longD(i));}
+    window.deskFixture={E:D.E,H:H.E,hkey,errors:[],requests:[],convs:{s1:D.E,s2:DL.E,s3:DO.E,s4:DN.E}};
     const dmock=`
       window.fixture=parent.deskFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -256,15 +325,16 @@
         executionId:'cc-u1',generation:1,createdAt:1001,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]};
       const more=(n,title)=>({...s,sessionRef:'s'+n,uuid:'u'+n,title,sessionLabel:title,executionId:'cc-u'+n,createdAt:1000-n,scopes:[{scopeRef:'scope-'+n,label:'main'}]});
       window.fetch=async(url)=>{let data;fixture.requests.push(url);const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
-        if(url.startsWith('/api/claude/sessions'))data=envelope('claude',{sessions:[s,more(2,'Long conversation'),more(3,'Old-server conversation')],hasMore:false,status:'complete'});
+        if(url.startsWith('/api/claude/sessions'))data=envelope('claude',{sessions:[s,more(2,'Long conversation'),more(3,'Old-server conversation'),more(4,'Older-lean conversation')],hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/events')){
           const E=fixture.convs[q.sessionRef],n=q.sessionRef.slice(1);
           if(q.lean!==undefined&&q.sessionRef==='s3')return new Response(JSON.stringify(envelope('claude',{status:'schema',error:'invalid Claude query schema'})),{status:400});
           const at=q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-90),end=q.fromSeq!==undefined?Math.min(E.length,at+100):E.length,later=end<E.length;
+          // s4: a pane server from before textEnd (its lean rows cut a long text with no end beside it).
           const lean=e=>({seq:e.seq,uuid:e.uuid,recordRef:e.recordRef,kind:e.kind,scope:e.scope,status:e.status,time:e.time,partial:e.partial,
-            text:typeof e.text==='string'?e.text.slice(0,2000):e.text,calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{}),
-            ...(e.star?{star:e.star}:{})});
+            text:typeof e.text==='string'?e.text.slice(0,2000):e.text,...(typeof e.text==='string'&&e.text.length>2000&&q.sessionRef!=='s4'?{textEnd:e.text.slice(-600)}:{}),
+            calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{}),...(e.star?{star:e.star}:{})});
           data=envelope('claude',{sessionRef:q.sessionRef,scopeRef:'scope-'+n,fileEpoch:'epoch-'+n,leafRef:'leaf',targetRef:'target-s'+n,
             events:E.slice(at,end).map(e=>q.lean?lean(e):{...e}),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',
             hasMore:later,rowsAhead:later,nextCursor:later?'forward-'+end:null,deltaCursor:'delta',...(q.lean?{lean:true}:{})});
@@ -285,7 +355,12 @@
     const drow=text=>[...de('history-events').children].find(n=>n.querySelector('.event-prose')?.textContent.startsWith(text));
     const dsay=()=>JSON.stringify({pill:badge.textContent,hidden:badge.hidden,lit:badge.dataset.unseen||'',total:drounds().total,streaming:drounds().streaming});
     const dlist=de('history-rounds-list'),dpanel=de('history-rounds');
-    const ditems=()=>[...dlist.children].map(li=>li.dataset.state+':'+li.querySelector('.round-line').textContent.split(' ')[0]).join();
+    const dreplies=()=>[...dlist.children].filter(n=>n.dataset.wake!=='you'),dyours=()=>[...dlist.children].filter(n=>n.dataset.wake==='you');
+    const ditems=()=>dreplies().map(li=>li.dataset.state+':'+li.querySelector('.round-line').textContent.split(' ')[0]).join();
+    const dli=word=>dreplies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
+    const dmine=word=>dyours().find(n=>n.querySelector('.round-line').textContent.startsWith(word+'\n'));
+    const dclip=n=>n.querySelector('.round-text').dataset.clip,dshows=(n,cls)=>dw.getComputedStyle(n.querySelector(cls)).display!=='none',dend=n=>n.querySelector('.round-end').textContent;
+    const datEnd=n=>{const e=n.querySelector('.round-end'),b=e.getBoundingClientRect(),t=e.firstElementChild.getBoundingClientRect();return b.height>0&&Math.abs(t.bottom-b.bottom)<=1&&t.top<=b.top+1;};
     await until(()=>dapi.state.inventory?.length,'desktop inventory').catch(e=>{throw new Error(e.message+' ['+deskFixture.errors.join(' | ')+']');});
     await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s1'));
     await until(()=>dapi.state.session&&!dapi.state.loading&&drow('Gamma answer'),'desktop open');await sleep(80);
@@ -294,11 +369,17 @@
     const dlast=drow('Gamma answer').getBoundingClientRect(),db=badge.getBoundingClientRect();
     check('desktop: at the newest turn the pill covers nothing '+JSON.stringify({pill:db.top,last:dlast.bottom}),db.top>=dlast.bottom-1);
     badge.click();await sleep(60);
-    const dyou=[...dlist.children].filter(n=>n.dataset.wake==='you').length;
     check('desktop ☆: no item-stars store: no ☆ column and no ★ filter',!dlist.querySelector('.round-star')&&(!de('history-rounds-starred')||de('history-rounds-starred').hidden));
-    check('desktop: the panel lists every round oldest first, the ones Dan opened in his green ['+ditems()+'] '+dyou,!dpanel.hidden&&
-      ditems()==='seen:Alpha,seen:Bellone,seen:Beta,seen:Gamma'&&dyou===3&&rgb(dw,dlist.children[2].querySelector('.round-wake'),'backgroundColor')==='rgba(63, 207, 122, 0.11)');
-    de('history-rounds-close').click();await sleep(40);
+    check('desktop A: the panel lists every round oldest first, each of Dan\'s messages its own row in his green right above its reply row ['+ditems()+'] '+dyours().length,!dpanel.hidden&&
+      ditems()==='seen:Alpha,seen:Bellone,seen:Beta,seen:Gamma'&&dyours().length===3&&dmine('Beta')?.nextElementSibling===dli('Beta')&&
+      rgb(dw,dmine('Beta').querySelector('.round-jump'),'backgroundColor')==='rgba(63, 207, 122, 0.11)'&&dmine('Beta').querySelector('.round-wake').textContent==='💬 You'&&
+      dli('Beta').querySelector('.round-wake').textContent==='↳ Reply');
+    check('desktop C: a reply on the page past 2000 characters previews its start, ⋯ and its true end; a short message shows whole ['+[dclip(dli('Gamma')),dclip(dmine('Beta'))]+']',
+      dclip(dli('Gamma'))==='split'&&datEnd(dli('Gamma'))&&dend(dli('Gamma')).endsWith('Gamma closing words.')&&dli('Gamma').querySelector('.round-line').textContent.startsWith('Gamma answer.')&&
+      dshows(dli('Gamma'),'.round-gap')&&dclip(dmine('Beta'))==='whole'&&!dshows(dmine('Beta'),'.round-gap')&&dmine('Beta').querySelector('.round-line').textContent==='Beta\nDan asks about Beta.');
+    dmine('Beta').querySelector('.round-jump').click();await sleep(120);
+    const dask=[...de('history-events').children].find(n=>n.classList.contains('turn-user')&&n.textContent.includes('Dan asks about Beta.'));
+    check('desktop A: clicking Dan\'s message row closes the panel and shows that message, flashed',dpanel.hidden&&!!dask&&dask.classList.contains('reveal-flash'));
     // 📦 History on the desktop: archived, no receipts: the grey pill and an honest empty panel.
     await dapi.browse({storeRef:'history',backend:'history',key:hkey,archivedBackend:'claude',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
       title:'Archived conversation',source:'host',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}});
@@ -316,13 +397,15 @@
     await until(()=>dapi.state.session?.sessionRef==='s2'&&!dapi.state.loading&&drow('D30 answer'),'desktop long open');await sleep(80);
     const dwindowed=drounds().rounds.length,dtop=Math.min(...dapi.state.roundItems.map(i=>i.seq)),dplace=()=>JSON.stringify({top:v.scrollTop,follow:dapi.state.follow,lit:badge.dataset.unseen||'',total:drounds().total});
     const dbefore=dplace();
-    badge.click();await until(()=>drounds().rounds.length===30,'desktop outline');await sleep(80);
+    badge.click();await until(()=>drounds().rounds.length===30&&dreplies().length===30,'desktop outline');await sleep(80);
     check('desktop ⤓: the panel open, the outline is read as lean pages up to the window, and every round is listed from the first ['+ditems().split(',').slice(0,2).join()+' … '+
       ditems().split(',').at(-1)+'] '+JSON.stringify({dwindowed,dtop,reads:dleanReads('s2').length}),
-      dwindowed<30&&dtop>0&&dleanReads('s2').length===Math.ceil(dtop/100)&&dlist.children.length===30&&ditems().startsWith('seen:D01,seen:D02,')&&ditems().endsWith(',seen:D30'));
+      dwindowed<30&&dtop>0&&dleanReads('s2').length===Math.ceil(dtop/100)&&dreplies().length===30&&dyours().length===20&&ditems().startsWith('seen:D01,seen:D02,')&&ditems().endsWith(',seen:D30'));
     check('desktop ⤓: the outline changes no seen-ness and no scroll '+dbefore+' → '+dplace(),dplace()===dbefore&&drounds().total===0);
+    check('desktop C ⤓: an outline reply cut at 2000 characters previews its start and its true end (textEnd) ['+dclip(dli('D02'))+']',
+      dclip(dli('D02'))==='split'&&datEnd(dli('D02'))&&dend(dli('D02')).endsWith('D02 closing words.')&&dli('D02').querySelector('.round-line').textContent.startsWith('D02 answer.'));
     const d02=DL.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('D02 answer'));
-    [...dlist.children].find(n=>n.querySelector('.round-line').textContent.startsWith('D02')).querySelector('.round-jump').click();
+    dli('D02').querySelector('.round-jump').click();
     await until(()=>drow('D02 answer')&&!dapi.state.loading,'desktop jump to an outline round');await sleep(120);
     check('desktop ⤓: clicking a round older than the window reads around its position (showTurn) and shows it flashed',dpanel.hidden&&!!drow('D02 answer')&&
       drow('D02 answer').classList.contains('reveal-flash')&&deskFixture.requests.some(u=>u.includes('sessionRef=s2&')&&u.includes('fromSeq='+Math.max(0,d02.seq-20))&&!u.includes('lean=1')));
@@ -331,20 +414,34 @@
     const dstatus=de('history-status').textContent;
     badge.click();await until(()=>dleanReads('s3').length===1,'desktop lean read');await sleep(120);
     check('desktop ⤓ old server: lean answered 400 quietly: the loaded rounds listed as before, no error shown ['+ditems().split(',').slice(0,2).join()+']',
-      !dpanel.hidden&&dlist.children.length===drounds().rounds.length&&dlist.children.length<30&&!/D01/.test(ditems())&&de('history-status').textContent===dstatus&&
+      !dpanel.hidden&&dreplies().length===drounds().rounds.length&&dreplies().length<30&&!/D01/.test(ditems())&&de('history-status').textContent===dstatus&&
       !/schema|400|unavailable/i.test(de('history-rounds-summary').textContent));
     de('history-rounds-close').click();await sleep(40);badge.click();await sleep(80);de('history-rounds-close').click();await sleep(40);
     check('desktop ⤓ old server: not asked again ('+dleanReads('s3').length+')',dleanReads('s3').length===1);
+    // A pane server with lean pages but no textEnd yet (before its restart): a cut text's end is unknown, so its row shows
+    // its start and the ⋯ alone, never the end of the cut piece as if it were the message's end.
+    await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s4'));
+    await until(()=>dapi.state.session?.sessionRef==='s4'&&!dapi.state.loading&&drow('D30 answer'),'desktop older-lean open');await sleep(80);
+    badge.click();await until(()=>dreplies().length===30,'desktop older-lean outline');await sleep(80);
+    check('desktop C ⤓ older lean: a cut reply with no textEnd shows its start and the ⋯, no end ['+dclip(dli('D02'))+']',dclip(dli('D02'))==='open'&&
+      dshows(dli('D02'),'.round-gap')&&!dshows(dli('D02'),'.round-end')&&dli('D02').querySelector('.round-line').textContent.startsWith('D02 answer.')&&
+      dli('D02').querySelector('.round-line').getBoundingClientRect().height<2.5*parseFloat(dw.getComputedStyle(dli('D02').querySelector('.round-line')).lineHeight));
+    de('history-rounds-close').click();await sleep(40);
     const DS=stub(true);dw.opcItemStars=DS;
     await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s2'));
     await until(()=>dapi.state.session?.sessionRef==='s2'&&!dapi.state.loading&&drow('D30 answer'),'desktop long again');await sleep(80);
-    badge.click();await until(()=>dlist.children.length===30&&dlist.querySelector('.round-star'),'desktop ☆ column');await sleep(40);
-    const dstar=word=>[...dlist.children].find(n=>n.querySelector('.round-line').textContent.startsWith(word))?.querySelector('.round-star');
+    badge.click();await until(()=>dreplies().length===30&&dlist.querySelector('.round-star'),'desktop ☆ column');await sleep(40);
+    const dstar=word=>dli(word)?.querySelector('.round-star'),dmyStar=word=>dmine(word)?.querySelector('.round-star');
     dstar('D04').click();await sleep(40);
-    check('desktop ☆: each round has its ☆; a click stars the final reply, shown at once',DS.calls.at(-1)?.[1]===true&&
-      DS.calls.at(-1)[0]===DL.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('D04 answer')).star.key&&dstar('D04').textContent==='★'&&!dpanel.hidden);
+    check('desktop ☆: every row has its own ☆; a click on a reply row\'s stars the final reply alone, shown at once',DS.calls.at(-1)?.[1]===true&&
+      [...dlist.children].every(n=>n.querySelector('.round-star'))&&DS.calls.at(-1)[0]===DL.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('D04 answer')).star.key&&
+      dstar('D04').textContent==='★'&&dmyStar('D04').textContent==='☆'&&!dpanel.hidden);
+    dmyStar('D05').click();await sleep(40);
+    check('desktop B: the ☆ on Dan\'s message row stars his message alone',DS.calls.at(-1)?.[1]===true&&
+      DS.calls.at(-1)[0]===DL.E.find(e=>e.kind==='user'&&String(e.text).startsWith('# D05\n')).star.key&&dmyStar('D05').textContent==='★'&&dstar('D05').textContent==='☆');
     de('history-rounds-starred').click();await sleep(40);
-    check('desktop ★: the filter lists the starred round alone ['+ditems()+']',!de('history-rounds-starred').hidden&&ditems()==='seen:D04');
+    check('desktop ★: the filter lists the rounds with either row starred, both rows of each ['+ditems()+']',!de('history-rounds-starred').hidden&&ditems()==='seen:D04,seen:D05'&&
+      dyours().length===2&&dlist.children.length===4);
     de('history-rounds-starred').click();de('history-rounds-close').click();await sleep(40);
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }

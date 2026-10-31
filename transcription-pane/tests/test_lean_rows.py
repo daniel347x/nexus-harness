@@ -81,6 +81,19 @@ class LeanProjectionTests(unittest.TestCase):
                     'deltaCursor', 'eventUpdates', 'summaryUpdates', 'targetRef', 'leafRef', 'branches', 'traces'):
             self.assertNotIn(key, lean)
 
+    def test_a_cut_text_keeps_its_end_for_the_preview_and_a_whole_one_has_none(self):
+        long = 'Start of the message. ' + 'x' * 3000 + ' The closing words.'
+        page = {**host_page(), 'events': [{**host_page()['events'][0], 'text': long},
+                                          {**host_page()['events'][0], 'seq': 44, 'text': 'S' * lean_rows.TEXT_CUT},
+                                          {**host_page()['events'][0], 'seq': 45, 'text': None}]}
+        cut, whole, none = lean_rows.lean_page(page)['events']
+        self.assertEqual(cut['text'], long[:lean_rows.TEXT_CUT])
+        self.assertEqual(cut['textEnd'], long[-lean_rows.TEXT_END:])
+        self.assertTrue(cut['textEnd'].endswith(' The closing words.'))
+        self.assertEqual(whole['text'], 'S' * lean_rows.TEXT_CUT)
+        self.assertNotIn('textEnd', whole, 'a text that fits is whole: no end piece')
+        self.assertNotIn('textEnd', none)
+
     def test_no_star_is_never_invented(self):
         lean = lean_rows.lean_page(host_page(stars=False))
         self.assertTrue(all('star' not in row for row in lean['events']))

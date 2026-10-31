@@ -158,9 +158,10 @@ A floating **↓ Latest** pill sits at the bottom right of the conversation at a
 nothing is new; the conversation ends in room for it, so at the newest turn it covers nothing), as on
 the phone (the same rounds, seen rule and states, below). Clicking it always opens the rounds panel
 just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.js`: every round of the
-conversation, the rounds above the loaded rows read from its lean outline while the panel is open,
-`historyOutline`; the first unseen round ringed and focused, else the list at its newest; ☆ and the ★
-filter as on the phone): a round jumps straight to it (`showTurn`, an instant scroll,
+conversation, each of your messages its own row above its round's reply row and every row previewing its
+message's start and end, the rounds above the loaded rows read from its lean outline while the panel is open,
+`historyOutline`; the first unseen round ringed and focused, else the list at its newest; a ☆ per row and the ★
+filter as on the phone): a row jumps straight to its message or round (`showTurn`, an instant scroll,
 so the rounds passed over stay unseen); its **↓ Latest** does what the toggle does (the newest turn,
 Following, which marks seen only what then comes on screen; ⟳ Reconnect on a view that stopped
 updating); **Mark all seen** counts this conversation's rounds as seen; ✕, Escape or a click outside
@@ -3013,12 +3014,15 @@ as it turns red. A reply just before a receipt stays final (red) whatever the ne
 a wake-up's tool calls never turn the unseen answer before it orange. The same on the desktop viewer, in ☀ glare mode, and with no layout shift.
 **A tap on the pill always opens the rounds sheet** (never a jump), a bottom sheet over the visible
 screen (`setRounds` in `m.js`; the list is `seen-latest.js` `paintRounds`): oldest first, every round of
-the conversation and the one under way, unseen ones shaded (a red bar on a red ground), a round your
-message opened with that message on your messages' green, each with what woke it (💬 your message;
-🔔 a doorbell, ⏱ a timer, 🤖 a subagent or ⚙ another background command, from OpenCode's notice or,
-on Claude, the receipt's origin joined by its run id to the task row, or to the pending task the page saw
-in the Manager's live state, else "Background task"; ⓘ a notice), its first line, its tool calls and
-its time. It opens on the first unseen (ringed), else on the newest; a round arriving while it is open
+the conversation and the one under way: each of your messages its own row on your messages' green (💬 You
+and its time), then the round's reply row, unseen ones shaded (a red bar on a red ground), with what woke it
+(↳ Reply after your message; 🔔 a doorbell, ⏱ a timer, 🤖 a subagent or ⚙ another background command, from
+OpenCode's notice or, on Claude, the receipt's origin joined by its run id to the task row, or to the pending
+task the page saw in the Manager's live state, else "Background task"; ⓘ a notice), its tool calls and its
+time. Every row previews its message's start and end: a short message whole; a longer one (more than four
+lines there) its first two lines, a very small ⋯ row and its last two (a message read from the outline past
+2000 characters carries its end as `textEnd`; from a pane server without it, its start and the ⋯ alone).
+It opens on the first unseen (ringed, from your message above it), else on the newest; a round arriving while it is open
 is added below, and rounds read into it above keep what is in view where it is. **The whole
 conversation:** while the sheet is open, the rows above the loaded window (and past it after ⤒ First or
 a round read around its position) are read as lean pages (`phoneOutline` in `m.js`: the conversation's
@@ -3028,14 +3032,13 @@ bodies), and `seen-latest.js` runs the same round code over them: those rounds a
 read is not an arrival: the outline never lights the pill, and a round already unseen stays unseen until
 really seen), and a tap on one reads the window around it. A pane server without lean pages (before its
 restart) answers 400 and the sheet quietly lists the loaded rounds, as before. With the item-stars store
-(`opcItemStars`) each finished round has a **☆** beside it (★ when its final reply or the message that
-opened it is starred: the same record as the ☆ on the message; a tap stars the final reply, else the
-opening message, and unstars every starred key of a starred round), and the sheet's head a **★** filter
-listing the starred rounds alone (one unstarred while it is open stays listed); with no store, neither
-shows. 📦 History keeps no end-of-turn receipts, so it has no rounds: its pill stays grey and its sheet
-says so. Seen-ness stays in this page's memory: a reload starts fresh. A tap on a round closes the sheet and jumps straight to it
-(`phoneShowTurn`): an instant scroll that puts its final reply (no final reply: its last row; the round
-under way: its first row) in the middle of what is on screen of the conversation, a reply taller than
+(`opcItemStars`) every row has its own **☆** (★ once starred: the same record as the ☆ on that message in
+the conversation): your message's row stars your message, a reply row the round's final reply; and the
+sheet's head a **★** filter listing the rounds with either row starred, both rows of each (one unstarred
+while it is open stays listed); with no store, neither shows. 📦 History keeps no end-of-turn receipts, so it has no rounds: its pill stays grey and its sheet
+says so. Seen-ness stays in this page's memory: a reload starts fresh. A tap on a row closes the sheet and jumps straight to it
+(`phoneShowTurn`): an instant scroll that puts that message of yours, or the round's final reply (no final reply: its last row; the round
+under way: its first reply row) in the middle of what is on screen of the conversation, a reply taller than
 that from its top, and flashes it, so the rounds passed over stay unseen; a maximized text box gives
 the conversation back first, and a round no longer loaded is read again from 20 rows before it, as
 View's Show in conversation does. The sheet's **↓ Latest** is the old jump to the newest, Following;
@@ -3644,14 +3647,19 @@ around its position. The maximized text box's own pill: grey "Rounds" with nothi
 "2 new" red in the editor's top right corner beside the thumb margin, its tap opening the sheet and a round tapped there
 giving the conversation back.
 `rounds-map` loads the same actual pages: the grey pill at the newest message, Following, covering nothing; every round
-listed, unseen ones shaded, the rounds Dan's message opened in his green, readable on 390 px in ☀ glare; a long
-conversation's rounds above the loaded rows read from its lean outline while the list is open (lean=1 pages by position
-up to the window), with no seen-ness or scroll changed and the list's view kept, and one older than the window jumped to;
-an old server's 400 quiet (the loaded rounds as before, asked once); ☆ and the ★ filter against a stub `opcItemStars`
-(set, rollback on a false answer, a star set on the message itself, unstar while filtered), none without a store or
-before it answers; 📦 History with no phantom round. `test_lean_rows.py` checks the projection (fields kept, text cut,
-bodies gone, star copied as is, host extras dropped) and both routes (`lean=1` projected after the read and never passed
-to the reader; any other value 400).
+listed, unseen ones shaded, each of Dan's messages its own row in his green right above its round's reply row (↳ Reply;
+a tap shows that message, one older than the window read around it; one opening a round under way before the ⋯ Under
+way row), readable on 390 px in ☀ glare; every row's preview (a short message whole with no ⋯; a longer one its first
+two lines, a small ⋯ row and its last two lines, Dan's as tall as a reply's; an outline row past 2000 characters with its
+true end from textEnd, and from a server without textEnd its start and the ⋯ alone); a long conversation's rounds above
+the loaded rows read from its lean outline while the list is open (lean=1 pages by position up to the window), with no
+seen-ness or scroll changed and the list's view kept, and one older than the window jumped to; an old server's 400 quiet
+(the loaded rounds as before, asked once); a ☆ per row against a stub `opcItemStars` (a reply row's stars the final
+reply alone, a message row's his message alone, rollback on a false answer, a star set on his message itself shown on
+his row, unstar while filtered) and the ★ filter listing the rounds with either row starred, both rows of each; none
+without a store or before it answers; 📦 History with no phantom round. `test_lean_rows.py` checks the projection
+(fields kept, text cut with its end as textEnd, bodies gone, star copied as is, host extras dropped) and both routes
+(`lean=1` projected after the read and never passed to the reader; any other value 400).
 `item-stars` loads the actual `/m` page and the actual desktop viewer (in a frame named as the editor's, so targeting is
 observable) with `item-stars.js` against inert readers whose rows carry stamped stars and a fake `/api/item-stars`: a
 ☆ only on settled heads and tool bars (none while streaming), thumb-sized without lifting a head; one tap posts that

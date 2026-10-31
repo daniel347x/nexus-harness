@@ -53,11 +53,21 @@
     const user = rows.find(row => row.kind === 'user' && said(row.text));
     return user ? {icon: '💬', kind: 'you', label: firstLine(user.text)} : null;
   }
+  // A message's start and end as its row in the rounds list previews them (paintRounds): its first and its last CLIP
+  // characters. An item whose text stops short of the message's end carries the end itself (a lean row's textEnd, a
+  // desktop row's facts), or end null when that end is unknown (a lean row from a server older than textEnd).
+  const CLIP = 600;
+  function clip(row) {
+    const text = typeof row?.text === 'string' ? row.text : '';
+    return {head: text.slice(0, CLIP), tail: row?.end === undefined ? text.slice(-CLIP) : typeof row.end === 'string' ? row.end.slice(-CLIP) : null};
+  }
   // One round's facts, from its rows in order (marks and displayed rows; a displayed row carries its node, or, read from
   // the conversation's outline and not on the page, says shown) and its receipt (null while it streams): its final reply
   // (the last settled assistant prose with no tool call, and no message of Dan's, after it), the row it is judged and
-  // jumped by (the final; without one, its last displayed row; a streaming round's first), what woke it, its first line,
-  // its tool calls and its times. The same judgement by position whether or not a row is on the page.
+  // jumped by (the final; without one, its last displayed row; a streaming round's first reply row, else its first row),
+  // Dan's messages in it (each its own row in the list, with its star and its start and end), the reply's start and end
+  // (the final, else the last assistant prose), what woke it, its tool calls and its times. The same judgement by
+  // position whether or not a row is on the page.
   function summarize(rows, end, whole, tasks) {
     const content = rows.filter(row => row.node || row.shown);
     let final = null;
@@ -66,9 +76,10 @@
       if (row.calls || row.kind === 'user') break;
       if (row.kind === 'assistant' && said(row.text) && !(row.partial && !end)) { final = row; break; }
     }
-    const times = rows.map(row => row.time).filter(Number.isFinite), spoke = [...content].reverse().find(row => said(row.text));
-    return {final, target: final || (end ? content.at(-1) : content[0]) || null, whole, opener: whole && rows[0]?.kind === 'user' ? rows[0] : null,
-      wake: wakeOf(whole ? rows[0] : null, rows, end, tasks), line: firstLine((final || spoke)?.text),
+    const times = rows.map(row => row.time).filter(Number.isFinite), spoke = final || [...content].reverse().find(row => row.kind === 'assistant' && said(row.text));
+    return {final, target: final || (end ? content.at(-1) : content.find(row => row.kind !== 'user') || content[0]) || null, whole,
+      you: content.filter(row => row.kind === 'user' && said(row.text)).map(row => ({seq: row.seq, uuid: row.uuid || null, time: row.time, star: row.star || null, ...clip(row)})),
+      reply: spoke ? clip(spoke) : null, wake: wakeOf(whole ? rows[0] : null, rows, end, tasks),
       tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
       end: Number.isFinite(end?.time) ? end.time : times.length ? Math.max(...times) : null,
       outcome: !end ? 'streaming' : final ? 'done' : end.receipt?.subtype || (end.receipt?.is_error ? 'error' : 'ended')};
@@ -177,7 +188,7 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The round ledger, recounted at every pill repaint: items are the page's window in conversation order (displayed rows with their node, plus marks: receipts, task and notice rows), split at each result row; the conversation's lean outline (rows not on the page, node-less, shown marking a displayed row) joins them once, when it reaches the window, so every round of the conversation enters the ledger through the same summarize. A NEW completed round takes its row's state (born seen by a load or the outline, unseen if it arrived live off screen); an UNSEEN one turns seen only when its row was really viewed, and a fresh row of it read again (born seen) is put back unseen; a round not on the page keeps its state. Not-loaded rounds count by position against the window (older epochs above). Claude task run ids (task rows' runId, the live background_tasks) label task wake-ups. Each round's info carries its final reply's and opening message's star. Answers counts, the streaming round (amber when its unseen rows are below), the first unseen round and the list.,
+    //   comment=The round ledger, recounted at every pill repaint: items are the page's window in conversation order (displayed rows with their node, plus marks: receipts, task and notice rows), split at each result row; the conversation's lean outline (rows not on the page, node-less, shown marking a displayed row) joins them once, when it reaches the window, so every round of the conversation enters the ledger through the same summarize. A NEW completed round takes its row's state (born seen by a load or the outline, unseen if it arrived live off screen); an UNSEEN one turns seen only when its row was really viewed, and a fresh row of it read again (born seen) is put back unseen; a round not on the page keeps its state. Not-loaded rounds count by position against the window (older epochs above). Claude task run ids (task rows' runId, the live background_tasks) label task wake-ups. Each round's info carries its final reply's star, the reply's start and end, and Dan's messages in it (each with its seq, uuid, star, start and end: their own rows in the list). Answers counts, the streaming round (amber when its unseen rows are below), the first unseen round and the list.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
@@ -209,7 +220,7 @@
         let entry = ledger.entries.get(id);
         if (!entry) ledger.entries.set(id, entry = {id, seen: null, info: null});
         if (!entry.info || group.whole || !entry.info.whole)
-          entry.info = {...facts, final: !!facts.final, target: undefined, opener: facts.opener?.star || null, star: facts.final?.star || null,
+          entry.info = {...facts, final: !!facts.final, target: undefined, star: facts.final?.star || null,
             seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
         entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
         const node = entry.node, record = node && records.get(node);
@@ -245,7 +256,7 @@
       const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
       const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
       return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list,
-        live: live && {...live, final: !!live.final, target: undefined, opener: null, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null}};
+        live: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null, epoch}};
     }
     return Object.freeze({enabled: true, track, seenAll, isSeen, below, tally, rounds});
   }
@@ -282,70 +293,114 @@
     const s = rounds || none, where = s.above && s.below ? ' · ↑' + s.above + ' ↓' + s.below : s.above ? ' above' : s.below ? ' below' : '';
     return [s.total ? s.total + ' unseen' + where : 'Nothing unseen', s.streaming && 'one under way'].filter(Boolean).join(' · ');
   }
+  // A message as its preview shows it: a line for each of its lines, blank lines, code fences and rules dropped, Markdown's
+  // heading and quote marks, bold, code ticks and link targets left out, a list bullet as •.
+  const RULE = /^[\s|:-]*-{3,}[\s|:-]*$|^\s*(?:[*_]\s*){3,}$/;
+  const plain = text => String(text || '').split('\n').filter(line => !/^\s*(?:```|~~~)/.test(line) && !RULE.test(line))
+    .map(line => line.replace(/^\s*(?:#{1,6}\s+|>\s?)+/, '').replace(/^\s*[-*+]\s+/, '• ').replace(/\[([^\]\n]*)\]\([^)\s]*\)/g, '$1').replace(/\*\*|__|`/g, '').trim())
+    .filter(Boolean).join('\n');
+  // A row's preview text with a note line before it (a round with no final reply: "⚠ interrupted").
+  const noted = (note, said) => !said ? {head: note, tail: note} : {head: note + '\n' + said.head, tail: said.tail === said.head ? note + '\n' + said.head : said.tail};
+  // One row's preview (box: .round-text): a short message whole; a longer one, or one taking more than four lines at this
+  // width (the measure pass, after layout), as its first two lines, a very small ⋯ row and its last two (data-clip split);
+  // an end not known (end null), its start and the ⋯ (open). Rewritten only when its text changed, measured again only
+  // when its text or the list's width did.
+  function fill(box, said, width, measure) {
+    const [line, , end] = box.children, known = said.tail !== null, short = said.tail === said.head, was = said.head + '\u0000' + (said.tail ?? '\u0001');
+    if (box.said !== was) {
+      box.said = was; box.width = null;
+      const head = plain(said.head);
+      if (line.textContent !== (head || '—')) line.textContent = head || '—';
+      const tail = !known ? '' : short ? head : plain(said.tail);
+      if (end.firstChild.textContent !== tail) end.firstChild.textContent = tail;
+    }
+    if (!known) box.dataset.clip = 'open';
+    else if (!short) box.dataset.clip = 'split';
+    else if (box.width !== width) { box.width = width; box.dataset.clip = 'whole'; measure.push(box); }
+  }
   // @beacon[
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike): one button per round of the whole conversation in conversation order (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, each saying what woke it (a round your message opened is data-wake="you", in your messages' colour), its first line, its tool calls and time; unseen rounds are shaded, the first unseen marked. While it stays open the set only grows and each button is updated in place under its round's id; rounds placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger; jump(id) is the page's ('live' for the streaming round). With an item-stars store (stars.store: opcItemStars, available) each finished round with a starrable final reply or opening message has a ☆ beside its button (★ when either is starred: the same record as the ☆ on the message; toggleStar), and stars.only lists the starred rounds alone (a round unstarred while the list is open stays in it); with none, neither. Display only: no request of its own, no scroll of the conversation.,
+  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike), in conversation order: for every round of the whole conversation (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, a row for each message of Dan's in it (data-wake="you", his messages' green, "💬 You" and its time; a tap jumps to that message: jump(id, {seq, uuid})) and then its reply row (what woke it, ↳ Reply after his message, ⋯ Under way, its tool calls and time; unseen rounds shaded, the first unseen marked; a tap jumps to the round: jump(id)). Every row previews its message's start and end (fill: a short one whole, else two lines, a small ⋯ row and the last two). While it stays open the set of rounds only grows and each row is updated in place under its key; rows placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger. With an item-stars store (stars.store: opcItemStars, available) each row with a starrable item (Dan's message; a finished round's final reply) has its own ☆ beside it, starring that item alone (toggleStar; ★ when starred: the same record as the ☆ on the message), and stars.only lists the rounds with any row starred, all their rows (a round unstarred while the list is open stays in it); with none, neither. Display only: no request of its own, no scroll of the conversation.,
   // ]
-  function paintRounds(list, rounds, {shown, jump, stars = null}) {
-    const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.round, li]));
+  function paintRounds(list, rounds, {shown, jump, stars = null, you = 'You'}) {
+    const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
     const store = stars?.store?.available ? stars.store : null, only = !!(store && stars.only);
     for (const entry of s.rounds) if (!only || starred(store, entry.info)) shown.add(entry.id);
-    const items = s.rounds.filter(entry => shown.has(entry.id)).map(entry => ({id: entry.id, info: entry.info,
+    const listed = s.rounds.filter(entry => shown.has(entry.id)).map(entry => ({id: entry.id, info: entry.info,
       state: entry.id === s.first ? 'first' : entry.seen === false ? 'unseen' : 'seen'}));
-    if (s.live && !only) items.push({id: 'live', info: s.live, state: 'live'});
-    // The first round in the list's view and where it sits, so rounds placed above it leave the list's reading position.
+    if (s.live && (!only || starred(store, s.live))) listed.push({id: 'live', info: s.live, state: 'live'});
+    // Each round's rows: Dan's messages in it, then its reply (for the round under way, what it is doing).
+    const rows = listed.flatMap(round => [...(round.info.you || []).map(message => ({round, message})), {round}]);
+    // The first row in the list's view and where it sits, so rows placed above it leave the list's reading position.
     const view = list.getBoundingClientRect?.(), anchor = view && [...list.children].find(li => li.getBoundingClientRect().bottom > view.top);
-    const at = anchor?.getBoundingClientRect().top;
-    const nodes = items.map(({id, info, state}) => {
-      let li = keep.get(id);
+    const at = anchor?.getBoundingClientRect().top, width = list.clientWidth, measure = [];
+    const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
+    const nodes = rows.map(({round: {id, info, state}, message}) => {
+      const key = message ? 'you:' + (message.uuid || info.epoch + ':' + message.seq) : id;
+      let li = keep.get(key);
       if (!li) {
-        li = doc.createElement('li'); li.dataset.round = id;
+        li = doc.createElement('li'); li.dataset.key = key;
         const button = doc.createElement('button'); button.type = 'button'; button.className = 'round-jump';
-        const head = doc.createElement('span'), wake = doc.createElement('span'), meta = doc.createElement('span'), line = doc.createElement('span');
-        head.className = 'round-head'; wake.className = 'round-wake'; meta.className = 'round-meta'; line.className = 'round-line';
-        head.append(wake, meta); button.append(head, line); li.append(button);
-        button.addEventListener('click', () => jump(li.dataset.round));
+        const head = doc.createElement('span'), wake = doc.createElement('span'), meta = doc.createElement('span');
+        const body = doc.createElement('span'), line = doc.createElement('span'), gap = doc.createElement('span'), end = doc.createElement('span');
+        head.className = 'round-head'; wake.className = 'round-wake'; meta.className = 'round-meta';
+        body.className = 'round-text'; line.className = 'round-line'; gap.className = 'round-gap'; end.className = 'round-end';
+        gap.textContent = '⋯'; gap.setAttribute('aria-hidden', 'true'); end.append(doc.createElement('span'));
+        head.append(wake, meta); body.append(line, gap, end); button.append(head, body); li.append(button);
+        button.addEventListener('click', () => jump(li.dataset.round, li.message || null));
       }
-      const button = li.querySelector('.round-jump'), [wake, meta] = button.firstChild.children, line = button.lastChild;
-      const what = info.wake ? info.wake.icon + ' ' + info.wake.label : state === 'live' ? '⋯ Under way' : info.whole ? '⚙ Round' : '⚙ Round (its start is earlier)';
-      const gist = info.final ? info.line : state === 'live' ? (info.line || 'working…') : '⚠ ' + info.outcome + (info.line ? ' · ' + info.line : '');
-      const tools = info.tools + (info.tools === 1 ? ' tool' : ' tools') + (info.whole ? '' : '+');
-      const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
-      text(wake, what); text(line, gist || '—');
-      text(meta, [tools, state === 'live' ? 'since ' + clock(info.start) : clock(info.end)].filter(Boolean).join(' · '));
-      li.dataset.state = state;
-      if (info.wake?.kind === 'you') li.dataset.wake = 'you'; else delete li.dataset.wake;
-      const called = {live: 'Round under way', seen: 'Seen round', first: 'First unseen round'}[state] || 'Unseen round';
-      button.setAttribute('aria-label', called + ': ' + what + '. ' + gist + '. ' + meta.textContent + '. Jump to it');
-      // The ☆ beside it (a sibling, never inside the jump): only with a store, and only for a settled final or opener.
+      li.dataset.round = id;
+      const button = li.firstChild, [wake, meta] = button.firstChild.children;
+      let what, said, called = '', item;
+      if (message) {
+        what = '💬 ' + you; said = message; item = message.star;
+        text(meta, clock(message.time));
+        li.dataset.wake = 'you'; delete li.dataset.state; li.message = {seq: message.seq, uuid: message.uuid};
+      } else {
+        const replying = info.wake?.kind === 'you' && !!info.you?.length;
+        what = info.wake && !replying ? info.wake.icon + ' ' + info.wake.label : state === 'live' ? '⋯ Under way' : replying ? '↳ Reply' :
+          info.whole ? '⚙ Round' : '⚙ Round (its start is earlier)';
+        said = state === 'live' ? info.reply || {head: 'working…', tail: 'working…'} : info.final ? info.reply : noted('⚠ ' + info.outcome, info.reply);
+        item = state !== 'live' ? info.star : null;
+        const tools = info.tools + (info.tools === 1 ? ' tool' : ' tools') + (info.whole ? '' : '+');
+        text(meta, [tools, state === 'live' ? 'since ' + clock(info.start) : clock(info.end)].filter(Boolean).join(' · '));
+        li.dataset.state = state; delete li.dataset.wake; li.message = null;
+        called = ({live: 'Round under way', seen: 'Seen round', first: 'First unseen round'}[state] || 'Unseen round') + ': ';
+      }
+      text(wake, what); fill(button.lastChild, said, width, measure);
+      button.setAttribute('aria-label', called + what + '. ' + (firstLine(said.head) || '—') + '. ' + meta.textContent + '. Jump to it');
+      // The row's own ☆ (a sibling, never inside the jump): only with a store, and only for a settled, starrable item.
       let star = li.querySelector('.round-star');
-      if (store && state !== 'live' && (info.star || info.opener)) {
+      if (store && item) {
         if (!star) {
           star = doc.createElement('button'); star.type = 'button'; star.className = 'round-star'; li.append(star);
-          star.addEventListener('click', () => toggleStar(li));
+          star.addEventListener('click', () => toggleStar(star));
         }
-        const on = starred(store, info);
-        text(star, on ? '★' : '☆'); star.setAttribute('aria-pressed', String(on)); star.setAttribute('aria-label', (on ? 'Unstar' : 'Star') + ' this round: ' + what);
+        const on = store.isStarred(item.key);
+        text(star, on ? '★' : '☆'); star.setAttribute('aria-pressed', String(on));
+        star.setAttribute('aria-label', (on ? 'Unstar' : 'Star') + (message ? ' this message: ' : ' this reply: ') + what);
+        star.item = item; star.store = store;
       } else star?.remove();
-      li.round = {info, store};
       return li;
     });
-    for (const [id, li] of keep) if (!nodes.includes(li)) li.remove();
+    const used = new Set(nodes);
+    for (const li of keep.values()) if (!used.has(li)) li.remove();
     nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
+    // A short message takes its start-and-end form only when more than four lines of it would show here (one layout read).
+    const over = measure.map(box => box.firstChild.scrollHeight > box.firstChild.clientHeight + 1);
+    measure.forEach((box, i) => { if (over[i]) box.dataset.clip = 'split'; });
     if (anchor?.isConnected) { const moved = anchor.getBoundingClientRect().top - at; if (Math.abs(moved) >= 1) list.scrollTop += Math.round(moved); }
-    return items.length;
+    return listed.length;
   }
-  // A round is starred when its final reply or the message that opened it is (opcItemStars keys, compared only).
-  const starred = (store, info) => !!store && [info?.star, info?.opener].some(star => star && store.isStarred(star.key));
-  // A round's ☆ tapped: starred, every starred key of the round is unstarred; otherwise its final reply is starred, else
-  // its opening message. The store answers at once (optimistic) and tells its subscribers, the page repaints.
-  function toggleStar(li) {
-    const {info, store} = li.round || {}; if (!info || !store?.available) return;
-    const keys = [info.star, info.opener].filter(Boolean), on = keys.filter(star => store.isStarred(star.key));
-    if (on.length) for (const star of on) void store.set(star, false);
-    else if (keys.length) void store.set(keys[0], true);
+  // A round is starred when any of its rows is: its final reply, or a message of Dan's in it (opcItemStars keys, compared only).
+  const starred = (store, info) => !!store && [info?.star, ...(info?.you || []).map(message => message.star)].some(star => star && store.isStarred(star.key));
+  // A row's ☆ tapped: its own item (Dan's message, or the round's final reply) is starred, or unstarred if it is. The store
+  // answers at once (optimistic) and tells its subscribers; the page repaints.
+  function toggleStar(button) {
+    const {item, store} = button; if (!item || !store?.available) return;
+    void store.set(item, !store.isStarred(item.key));
   }
   globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, summary, firstLine, PULSE_MS});
 })();
