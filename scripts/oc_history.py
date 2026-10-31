@@ -1141,13 +1141,17 @@ def finish_archive_run(con, settings, result, *, sources=None, backfill=False, w
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Daily child-process sweep: archive changed idle sessions, complete the one-time seal census, refresh ledger metadata and publish backups; only Dan's trim_enabled switch then calls the one prune executor. With the switch off no trim plan or extra host/Workflowy call runs; persist last_sweep counts and duration.,
+#   comment=Daily child-process sweep: archive changed idle sessions, complete the one-time seal census, refresh ledger metadata, publish backups and copy the small mark files into the Manager Library's marks/ (copy_marks: a failure is reported, never fails the archive work); only Dan's trim_enabled switch then calls the one prune executor. With the switch off no trim plan or extra host/Workflowy call runs; persist last_sweep counts and duration.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
     start = time.perf_counter()
     result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
     finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
+    try:
+        result['marks'] = copy_marks(settings)
+    except Exception as error:  # the backup copy is a convenience: the archive run stands
+        result['marks'] = {'copied': 0, 'failures': [{'file': '*', 'reason': str(error)}]}
     if settings.trim_enabled:
         result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
                                workflowy_factory=workflowy_factory, print_report=False)
@@ -1161,6 +1165,48 @@ def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory
         con.rollback()
         raise
     return result
+
+
+# The small mark files the Manager App keeps in WSL (stars, 📌 pins, names, View roots, cards, seals): an explicit
+# allowlist, never the folder (it also holds credentials, account-switch state, logs and SQLite stores).
+HOME_MARK_FILES = ('session-names.json', 'view-roots.json')   # claude_launch / view_roots: HOME-based defaults
+
+
+# @beacon[
+#   id=opc-history@copy_marks,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Copies the allowlisted mark files into settings.marks_dir (Manager Library marks/): session-pins.json and sidebar-showcase.json beside pins_path, session-names.json and view-roots.json under HOME's pane state, the program-cards JSON files (never a .lock) and the seal ledger; each by temp + fsync + replace; a missing file is skipped and a failed one reported. Never credentials, tokens, logs or databases.,
+# ]
+def copy_marks(settings, *, home=None):
+    """One copy of each mark file into marks/; returns {dir, copied, failures}."""
+    pins = Path(settings.pins_path)
+    state = pins.parent
+    pane = Path(home or Path.home()) / '.local/state/opencode-companion/transcription-pane'
+    sources = [(pins, pins.name), (state / 'sidebar-showcase.json', 'sidebar-showcase.json')]  # the ★ and 📌 stores
+    sources += [(pane / name, name) for name in HOME_MARK_FILES]
+    sources += [(path, 'program-cards/' + path.name) for path in sorted((state / 'program-cards').glob('*.json'))]
+    sources.append((Path(settings.seal_ledger_path), Path(settings.seal_ledger_path).name))
+    target, copied, failures = Path(settings.marks_dir), 0, []
+    for source, name in sources:
+        if not source.is_file():
+            continue
+        dest, temp = target / name, None
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, temp = tempfile.mkstemp(prefix='.' + dest.name + '-', suffix='.tmp', dir=dest.parent)
+            with os.fdopen(fd, 'wb') as out:
+                out.write(source.read_bytes())
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp, dest)
+            copied += 1
+        except OSError as error:
+            failures.append({'file': name, 'reason': str(error)})
+        finally:
+            if temp and os.path.exists(temp):
+                os.unlink(temp)
+    return {'dir': str(target), 'copied': copied, 'failures': failures}
 
 
 def period_for(created_at, grain='month'):
@@ -1194,13 +1240,35 @@ def _remember_export_periods(con, labels):
 #   id=opc-history@export_archive,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=One atomic month/year export writer from one read transaction: missing or stale whole-period images include source-clock relocations and remembered periods now empty. Header counts detect departures as well as through advances; gzip to same-folder temp then fsync/replace heals interrupted and overlapping publications.,
+#   comment=One atomic month/year export writer from one read transaction: missing or stale whole-period images include source-clock relocations and remembered periods now empty. Header counts detect departures as well as through advances; gzip to same-folder temp then fsync/replace heals interrupted and overlapping publications. A conversation in the image being replaced that the archive has never seen (no row at all) is carried over verbatim with its unit, never dropped; the header counts it as carried.,
 # ]
 def export_archive(con, settings=None, *, month=None):
     """Publish complete periods, including seals and clock moves out of an old period."""
     settings = settings or oc_history_settings.load()
     folder, exported, failures = Path(settings.export_dir), [], []
     folder.mkdir(parents=True, exist_ok=True)
+    known = None
+
+    def never_seen(path, emitted_units):
+        """Session lines (and their unit lines) in the old image whose key the archive has no row for."""
+        nonlocal known
+        if not path.exists():
+            return [], []
+        if known is None:
+            known = {row[0] for row in con.execute('SELECT key FROM sessions')}
+        sessions, units = [], {}
+        try:
+            with gzip.open(path, 'rt', encoding='utf-8') as source:
+                for line in source:
+                    value = json.loads(line)
+                    if value.get('type') == 'session' and value.get('key') not in known:
+                        sessions.append((value.get('unit_key'), line.rstrip('\n')))
+                    elif value.get('type') == 'unit':
+                        units[value.get('unit_key')] = line.rstrip('\n')
+        except (OSError, ValueError, EOFError, UnicodeError, AttributeError):
+            return [], []  # an unreadable old image holds nothing that can be carried
+        wanted = {unit for unit, _ in sessions if unit not in emitted_units and unit in units}
+        return [line for _, line in sessions], [units[unit] for unit in sorted(wanted)]
     grain_sql = '%Y' if settings.export_grain == 'year' else '%Y-%m'
     period_sql = f"strftime('{grain_sql}',s.created_at / 1000.0,'unixepoch')"
     con.execute('BEGIN')
@@ -1222,21 +1290,28 @@ def export_archive(con, settings=None, *, month=None):
                     old.get('sessions'), old.get('units')) == (period['sessions'], period['units']):
                 continue
             try:
+                emitted_units = {row[0] for row in con.execute(
+                    f'SELECT DISTINCT s.unit_key FROM sessions s WHERE {period_sql}=?', (label,))}
+                carried, carried_units = never_seen(path, emitted_units)
                 header = {'type': 'header', 'archive': {'format': 'session-history-archive', 'format_version': 1,
                           'name': f'Session history {label}',
                           'exported_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')},
                           'schema_version': SCHEMA_VERSION, 'archive_version': ARCHIVE_VERSION,
                           'month': label, 'sessions': period['sessions'], 'units': period['units'],
-                          'through': period['through']}
+                          'through': period['through'], **({'carried': len(carried)} if carried else {})}
                 fd, temp = tempfile.mkstemp(prefix=f'.session-history-{label}-', suffix='.tmp', dir=folder)
                 with os.fdopen(fd, 'wb') as raw:
                     with gzip.GzipFile(fileobj=raw, mode='wb', mtime=0) as output:
                         def emit(value):
                             output.write((compact(value) + '\n').encode('utf-8'))
                         emit(header)
+                        for line in carried_units:
+                            output.write((line + '\n').encode('utf-8'))
                         for unit in con.execute(f"""SELECT u.* FROM units u WHERE u.unit_key IN
                             (SELECT s.unit_key FROM sessions s WHERE {period_sql}=?) ORDER BY u.unit_key""", (label,)):
                             emit({'type': 'unit', **dict(unit)})
+                        for line in carried:  # never-seen conversations: kept exactly as the old image had them
+                            output.write((line + '\n').encode('utf-8'))
                         for session in con.execute(f"""SELECT s.*,b.body FROM sessions s JOIN bodies b ON b.key=s.key
                             WHERE {period_sql}=? ORDER BY s.key""", (label,)):
                             row = dict(session)
@@ -1921,6 +1996,8 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     pins = SessionPins(settings.pins_path) if pins is None else pins
     owned = con is None
     if owned:
+        if not dry_run:
+            seed_missing(settings)  # history prune and sessions --prune: never trim against an empty new archive
         con = open_archive(settings.archive_path, readonly=dry_run)
     try:
         exports = ExportIndex(settings)  # signatures rechecked by verified; never a cached ok
@@ -2050,10 +2127,13 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
 #   id=opc-history@rebuild,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Rebuild from backups alone: verify canonical body hashes, recover counts from turns arrays and retain newest session/unit images across periods; restore the period inventory including empty images so later exports still heal them. Required meta is initialized and a complete temporary database replaces the target.,
+#   comment=Rebuild from backups alone: verify canonical body hashes, recover counts from turns arrays and retain newest session/unit images across periods; restore the period inventory including empty images so later exports still heal them. Required meta is initialized and a complete temporary database replaces the target, or (replace=False, the missing-archive seed) is linked in only while no archive exists.,
 # ]
-def rebuild(folder, target):
-    """Restore rows and period inventory from exports alone, with no live source reads."""
+def rebuild(folder, target, *, replace=True):
+    """Restore rows and period inventory from exports alone, with no live source reads.
+
+    replace=False never overwrites: the finished database is linked in only if the target is still absent
+    (another writer that seeded it first wins, and this copy is discarded); the answer then says seeded False."""
     target = Path(target)
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, temp = tempfile.mkstemp(prefix='.history-rebuild-', suffix='.sqlite3', dir=target.parent)
@@ -2101,8 +2181,34 @@ def rebuild(folder, target):
         con.close()
     with open(temp, 'rb') as source:
         os.fsync(source.fileno())
-    os.replace(temp, target)
+    if replace:
+        os.replace(temp, target)
+    else:
+        try:
+            os.link(temp, target)
+        except FileExistsError:
+            return {'files': files, **counts, 'path': str(target), 'seeded': False}
+        finally:
+            os.unlink(temp)
     return {'files': files, **counts, 'path': str(target), 'bytes': target.stat().st_size}
+
+
+# @beacon[
+#   id=opc-history@seed_missing,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The missing-archive guard: before any writer opens (and so creates) the archive, a missing archive.sqlite3 is rebuilt from the monthly backups in export_dir through rebuild (linked in only while still absent), so a sweep never archives into an empty database and rewrites the backups from what is still live. No backups: nothing to seed (a first run). A bad backup raises, so the writer never starts empty over it.,
+# ]
+def seed_missing(settings):
+    """Seed a missing archive from its backups; None when it exists or there is nothing to seed."""
+    path = Path(settings.archive_path)
+    if str(settings.archive_path) == ':memory:' or path.exists():
+        return None
+    if not any(Path(settings.export_dir).glob('session-history-*.jsonl.gz')):
+        return None
+    result = rebuild(settings.export_dir, path, replace=False)
+    history_log('missing archive seeded from its backups before writing ' + compact(result), settings)
+    return result
 
 
 def status(settings):
@@ -2201,7 +2307,7 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status/prune/junk dispatch; one settings loader, sole V1-V3 verified gate and one trim plan/executor. Prune reports in plain words with complete JSON beside the archive; only the configured sweep switch or the Manager's explicit prune executes trimming. junk monitors the host's feature-detected empty-sid cleanup without opening the archive. Complete missing/stale backups healed after writer runs and first-backfill seals indexed.,
+#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status/prune/junk dispatch; one settings loader, sole V1-V3 verified gate and one trim plan/executor. Every writing verb first seeds a missing archive from its backups (seed_missing), so none starts empty over them. Prune reports in plain words with complete JSON beside the archive; only the configured sweep switch or the Manager's explicit prune executes trimming. junk monitors the host's feature-detected empty-sid cleanup without opening the archive. Complete missing/stale backups healed after writer runs and first-backfill seals indexed.,
 # ]
 def main(argv=None):
     args, settings = parser().parse_args(argv), oc_history_settings.load()
@@ -2215,6 +2321,8 @@ def main(argv=None):
     if args.verb == 'rebuild':
         print(compact(rebuild(args.from_exports, args.to)))
         return 0
+    if args.verb in ('sweep', 'seals', 'export') or (args.verb == 'archive' and not args.dry_run):
+        seed_missing(settings)  # a missing archive starts from its backups, never empty over them
     if args.verb in ('sweep', 'seals'):
         con = open_archive(settings.archive_path)
         try:

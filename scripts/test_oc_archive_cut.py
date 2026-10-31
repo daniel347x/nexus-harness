@@ -170,3 +170,18 @@ class ArchiveCut(unittest.TestCase):
         moves = [p for v, p in calls if v == "move"]
         self.assertEqual([(p["node_handle"], p["parent_handle"]) for p in moves],
                          [(row(1, "old")["uuid"], "dock"), ("root", "session")])
+
+
+class ExportFolderTests(unittest.TestCase):
+    def printed_export(self, library):
+        settings = argparse.Namespace(library_dir=library)
+        out = io.StringIO()
+        with patch.object(A.oc_history_settings, "load", return_value=settings), contextlib.redirect_stdout(out):
+            A.print_next_calls({"title": "Builder — stage 3", "ap_id": "[ap:ABC123]", "uuid": "u" * 36}, "dock", "name", 7)
+        line = next(l for l in out.getvalue().splitlines() if "verb='export'" in l)
+        return json.loads(line.split("params=", 1)[1].rstrip(")"))["output_file"]
+
+    def test_export_default_follows_the_manager_library_workflowy_folder(self):
+        self.assertEqual(self.printed_export("/mnt/e/__daniel347x/__Files/ManagerLibrary"),
+                         r"E:\__daniel347x\__Files\ManagerLibrary\workflowy\builder-ABC123-earlier-record-007.json")
+        self.assertEqual(self.printed_export("/mnt/d/Library"), r"D:\Library\workflowy\builder-ABC123-earlier-record-007.json")

@@ -25,7 +25,7 @@ DEFAULTS = {
     'sweep_start_delay_minutes': 10,
     'sweep_check_minutes': 15,
     'export_grain': 'month',
-    'export_dir': '/mnt/e/__daniel347x/__Files/SessionHistoryArchives',
+    'export_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary/history',
     'originals_dir': 'full-originals',
     'archive_path': '~/.local/state/opencode-companion/history/archive.sqlite3',
     'seal_ledger_path': '~/.local/state/opencode-companion/program-seals.jsonl',

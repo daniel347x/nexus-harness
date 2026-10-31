@@ -94,7 +94,7 @@ def isolated_settings(tmp_path, monkeypatch):
     config = tmp_path / 'config.json'
     config.write_text(json.dumps({key: str(tmp_path / name) for key, name in (
         ('archive_path', 'archive/archive.sqlite3'), ('export_dir', 'exports'),
-        ('seal_ledger_path', 'seals.jsonl'), ('pins_path', 'pins.json'))}))
+        ('seal_ledger_path', 'seals.jsonl'), ('pins_path', 'pins.json'), ('library_dir', 'library'))}))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     monkeypatch.setenv('OC_TELEMETRY_DIR', str(tmp_path / 'telemetry'))
     monkeypatch.setenv('OPENCODE_BASE', 'http://127.0.0.1:1')
@@ -625,6 +625,73 @@ def test_export_rebuild_equal_and_uses_exports_alone(archive_env, monkeypatch):
         assert all(h.meta_get(rebuilt, key) is not None for key in ('schema_version', 'archive_version', 'created_at'))
     finally:
         rebuilt.close()
+
+
+def test_missing_archive_is_seeded_from_backups_before_any_writer_runs(archive_env):
+    """Piece E (1): a writer verb never starts an empty archive over existing monthly backups."""
+    e = archive_env
+    archive_and_export(e)
+    expected = data_rows(e.con)
+    e.con.close()
+    settings = h.oc_history_settings.load()
+    for suffix in ('', '-wal', '-shm'):
+        Path(settings.archive_path + suffix).unlink(missing_ok=True)
+    image = next(Path(settings.export_dir).glob('session-history-*.jsonl.gz'))
+    before = export_lines(image)
+    assert h.main(['export']) == 0
+    seeded = h.open_archive(settings.archive_path, readonly=True)
+    try:
+        assert data_rows(seeded) == expected
+    finally:
+        seeded.close()
+    assert [line for line in export_lines(image) if line['type'] == 'session'] == [line for line in before if line['type'] == 'session']
+    assert h.seed_missing(settings) is None  # present now: nothing more to seed
+
+
+def test_backup_writer_keeps_a_conversation_the_archive_never_saw(archive_env):
+    """Piece E (2): republishing a month never drops a conversation that is in the old image but has no archive row."""
+    e = archive_env
+    archive_and_export(e)
+    gone = next(r['key'] for r in e.con.execute("SELECT key FROM sessions WHERE backend='opencode'"))
+    e.con.execute('BEGIN')
+    e.con.execute('DELETE FROM bodies WHERE key=?', (gone,))
+    e.con.execute('DELETE FROM sessions WHERE key=?', (gone,))
+    e.con.execute('UPDATE sessions SET archived_at=archived_at+5')  # the month is stale: it is written again
+    e.con.execute('COMMIT')
+    result = h.export_archive(e.con)
+    assert len(result['exported']) == 1 and not result['failures']
+    lines = export_lines(Path(result['exported'][0]['path']))
+    assert gone in [line['key'] for line in lines if line['type'] == 'session']
+    assert lines[0]['carried'] == 1 and lines[0]['sessions'] == 1
+    target = e.tmp / 'rebuilt.sqlite3'
+    assert h.rebuild(h.oc_history_settings.load().export_dir, target)['sessions'] == 2
+
+
+def test_sweep_copies_only_the_allowlisted_mark_files(archive_env, monkeypatch):
+    """Piece D: the daily sweep's marks/ copy is an explicit allowlist, never the state folder."""
+    e = archive_env
+    settings = h.oc_history_settings.load()
+    home = e.tmp / 'home'
+    pane = home / '.local/state/opencode-companion/transcription-pane'
+    pane.mkdir(parents=True)
+    state = Path(settings.pins_path).parent
+    (state / 'program-cards').mkdir()
+    files = {Path(settings.pins_path): 'pins', state / 'sidebar-showcase.json': 'pinned',
+             pane / 'session-names.json': 'names', pane / 'view-roots.json': 'roots',
+             state / 'program-cards' / 'ABC123.json': 'card', Path(settings.seal_ledger_path): 'seal'}
+    for path, text in files.items():
+        path.write_text(text)
+    for secret in (state / 'program-cards' / 'ABC123.json.lock', state / 'claude-account-switch.json',
+                   state / 'chatgpt-switch.sqlite3', pane / 'claude-account-switch.log'):
+        secret.write_text('never copied')
+    monkeypatch.setattr(h.Path, 'home', classmethod(lambda cls: home))
+    result = h.sweep(e.con, settings, sources=e.sources, telemetry=e.telemetry)
+    marks = Path(settings.marks_dir)
+    assert result['marks'] == {'dir': str(marks), 'copied': 6, 'failures': []}
+    copied = sorted(str(p.relative_to(marks)) for p in marks.rglob('*') if p.is_file())
+    assert copied == sorted(['pins.json', 'sidebar-showcase.json', 'session-names.json', 'view-roots.json',
+                             'program-cards/ABC123.json', 'seals.jsonl'])
+    assert (marks / 'program-cards' / 'ABC123.json').read_text() == 'card'
 
 
 def test_rebuild_unit_newest_archived_image_across_months(archive_env):

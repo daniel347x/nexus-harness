@@ -7,11 +7,12 @@ import asyncio
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
-from pathlib import PureWindowsPath
+from pathlib import PurePosixPath, PureWindowsPath
 import re
 import sys
 import tempfile
 
+import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
 
 
@@ -282,11 +283,18 @@ async def apply_cut(wf, root, parent, plan):
     print_next_calls(root, dock_id, name, plan["number"])
 
 
+def workflowy_folder():
+    """The Manager Library's workflowy/ folder (settings library_dir) as the Windows path the daemon writes to."""
+    parts = PurePosixPath(oc_history_settings.load().library_dir, "workflowy").parts
+    if len(parts) > 3 and parts[:2] == ("/", "mnt") and len(parts[2]) == 1:
+        return PureWindowsPath(parts[2].upper() + ":\\", *parts[3:])
+    return PureWindowsPath(*parts)
+
+
 def print_next_calls(root, dock_id, name, number):
     slug = re.sub(r"[^a-z0-9]+", "-", title(root).split(" — ", 1)[0].lower()).strip("-")
     ap = re.search(r"\[ap:([^\]]+)\]", root.get("ap_id") or "")
-    path = str(PureWindowsPath(r"E:\__daniel347x\__Files\ManagerSessionArchives") /
-               f"{slug}-{ap[1] if ap else root['uuid'][:8]}-earlier-record-{number:03d}.json")
+    path = str(workflowy_folder() / f"{slug}-{ap[1] if ap else root['uuid'][:8]}-earlier-record-{number:03d}.json")
     print("Next calls (export/delete are the Manager's, not this script's):")
     for family, verb, params in (
         ("system", "cache.refresh", {}),
@@ -322,7 +330,7 @@ async def run(args):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans a two-level whole-subtree earlier-record cut from ConductorState; open scopes stay; --apply moves sequentially and prints export steps without exporting or deleting; --move-root-to then moves the slimmed root (e.g. into the current Manager Session); --finished cuts a program no Conductor will run again as if an empty keep_writable were written now.,
+#   comment=Plans a two-level whole-subtree earlier-record cut from ConductorState; open scopes stay; --apply moves sequentially and prints export steps without exporting or deleting, the export's output_file in the Manager Library's workflowy/ folder (settings library_dir); --move-root-to then moves the slimmed root (e.g. into the current Manager Session); --finished cuts a program no Conductor will run again as if an empty keep_writable were written now.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
