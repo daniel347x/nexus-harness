@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: History guards live writes ignores live pins and shows read-only current cards plus qualified also-live markers from the last loaded list. Reading/folds stay available; live menus margin stars keys and controls stay unchanged with menu holds and independent detail lanes.,
+  //   comment=Shared viewer/sidebar owner: History shares canonical session stars and program bookmarks while guarding live-work writes and placement; current cards stay read-only with qualified also-live markers. Menus margin stars and independent detail lanes remain shared on desktop and phone.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -84,6 +84,7 @@
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       showcase:{}, showcaseBusy:false, showcaseRevision:0, showcaseVersions:new Map(), showcaseQueues:new Map(),
+      bookmarks:{}, bookmarksBusy:false, bookmarkRevision:0, bookmarkVersions:new Map(), bookmarkQueues:new Map(), marksNextPoll:Date.now()+10000,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -820,8 +821,9 @@
     }
     // The row whose conversation is on screen, also after a restart re-issued every handle.
     function isSelected(row) { return !!state.session && !!row && isOpenCode(state.session)===isOpenCode(row) && (state.session.sessionRef===row.sessionRef || identityOf(state.session)===identityOf(row)); }
-    // Stars are durable unit membership, never the selected Manager's "pinned" placement.
+    // One conversation, one find-again star: History's permanent key is the live key too.
     function starKey(row) {
+      if(archived(row) && HISTORY_KEY.test(row.archived?.key || ''))return 'session:'+row.archived.key;
       if(isOpenCode(row) && /^ses_[A-Za-z0-9]+$/.test(row.id || ''))return 'session:opencode:'+row.id;
       const uuid=role(row)==='subagent'?row.parentUuid:row.uuid;
       if(!CLAUDE_UUID.test(uuid || ''))return null;
@@ -889,18 +891,34 @@
       }
     }
     // @beacon[
+    //   id=opc-pane@loadBookmarks,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=Read independent program bookmarks on the existing sidebar cadence in live and History; revisions and per-key queues prevent a delayed read replacing a newer toggle. Failures keep the last display; no stars cards or live membership reads.,
+    // ]
+    async function loadBookmarks() {
+      if(state.bookmarksBusy)return;
+      state.bookmarksBusy=true;const revision=state.bookmarkRevision;
+      try {
+        const data=await json('/api/bookmarks',{},Infinity);
+        if(data?.schemaVersion!==1 || !data.bookmarks || typeof data.bookmarks!=='object' || Array.isArray(data.bookmarks))throw Error('invalid bookmarks schema');
+        if(revision===state.bookmarkRevision && !state.bookmarkQueues.size)state.bookmarks=data.bookmarks;
+      } catch(_) {/* Keep the last bookmarks while the server is unavailable. */}
+      finally {state.bookmarksBusy=false;inventory();}
+    }
+    // @beacon[
     //   id=opc-pane@starButton,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Live-list durable ★ control only, absent in History: session menus say Star or Unstar with unchanged keys; program controls retain labels and card-group colours (red needs you green forgettable grey unjudged gold running).,
+    //   comment=Shared live/History session Star or Unstar control with canonical keys and margin marks; program stars remain live-only with their existing card-group colours. History never offers a program-star write.,
     // ]
     function starButton(key,program=false) {
-      if(state.archive || !key || state.starsAvailable!==true)return null;
+      if(!key || state.archive && (program || !key.startsWith('session:')) || state.starsAvailable!==true)return null;
       const on=Object.hasOwn(state.stars,key),button=element('span',on?'★':'☆','session-star');
       button.classList.toggle('starred',on);button.dataset.star=key;
       if(!program)button.dataset.menuLabel=on?'Unstar':'Star';
       const card=program && state.cards.byCore.get(key.slice(8));if(on && card)button.dataset.cardGroup=card.group;
-      button.title=(on?'Unstar':'Star')+' this '+(program?'program · shown in Favorite programs when not running':'session')+' · a star keeps its whole unit in the live list';
+      button.title=(on?'Unstar':'Star')+' this '+(program?'program · shown in Favorite programs when not running · keeps its whole unit in the live list':'session · find this conversation again, live or in History');
       if(on && card)button.title+='\n'+CARD_GROUP_NAMES[card.group]+' · '+card.reason;
       button.setAttribute('aria-label',(on?'Unstar':'Star')+' '+(program?'program':'session'));button.setAttribute('aria-pressed',String(on));
       pressable(button,()=>void toggleStar(key));return button;
@@ -927,14 +945,14 @@
     //   id=opc-pane@toggleStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Toggle one live session/program/subagent star; History blocks stale controls and not-yet-dispatched queued writes. Per-key queues/revisions retain overlapping-read/write ordering and local card refresh. SessionPins owns persistence; an older pane's 404 hides stars without hiding the list.,
+    //   comment=Toggle the same canonical session/subagent star in live or History through SessionPins; program stars and queued program writes stay live-only. Per-key queues/revisions preserve local ordering and rollback without replacing other marks; an older pane's 404 hides stars only.,
     // ]
     async function toggleStar(key) {
-      if(state.archive)return;
+      if(state.archive && !key?.startsWith('session:'))return;
       const previous=state.stars[key],on=!Object.hasOwn(state.stars,key),revision=++state.starRevision;
       state.starVersions.set(key,revision);
       if(on)state.stars[key]={pinned_at:Date.now()/1000};else delete state.stars[key];inventory();
-      const write=(state.starQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>state.archive?null:json('/api/pins',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})}));
+      const write=(state.starQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>state.archive && !key.startsWith('session:')?null:json('/api/pins',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})}));
       state.starQueues.set(key,write);
       try {
         const data=await write;
@@ -3545,12 +3563,12 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads visual showcase pins, stars and program cards, never Workflowy, beside Manager-family placement. First-page host load, old-server fallback and deliberate native history retain their existing paths; failures retain rows.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads visual pins session stars program bookmarks and cards, never Workflowy, beside Manager-family placement. First-page host load old-server fallback and native history keep their existing paths.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
       state.inventoryBusy=true;
-      void loadShowcase();void loadStars();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
+      void loadShowcase();void loadStars();void loadBookmarks();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
       try {
@@ -3657,7 +3675,7 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE live/History source switch: freeze positive backend-qualified identities from both loaded live lists supersede reads clear row/detail caches and dismiss actions/cards. History hides live favorites Undo and Pinned-only but reads local cards; refresh keeps the snapshot. Conversation/Send unchanged.,
+    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars and bookmarks but keeps program stars Undo Pinned-only and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
     // ]
     function useSource(history) {
       closeActionMenu();closeProgramCards();
@@ -3678,7 +3696,7 @@
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();
-      if(history)void loadProgramCards();
+      if(history){state.marksNextPoll=Date.now()+10000;void loadStars();void loadBookmarks();void loadProgramCards();}
     }
     // @beacon[
     //   id=opc-pane@historyPage,
@@ -5472,13 +5490,14 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing poll clock keeps local cards on the sidebar's ten-second cadence including History; no Workflowy or extra timer. History otherwise reads no live sidebar data. Host/activity Manager glances and optional details retain independent lanes; conversation paging is unchanged.,
+    //   comment=The existing poll clock refreshes local cards and History's shared session stars/program bookmarks on the sidebar's ten-second cadence with no extra timer. History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
       if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
       // Card files are local and must not wait behind a minutes-long inventory or conversation page.
       if(Date.now()>=state.cards.nextPoll)void loadProgramCards();
+      if(state.archive && Date.now()>=state.marksNextPoll){state.marksNextPoll=Date.now()+10000;void loadStars();void loadBookmarks();}
       if(state.pollBusy)return;state.pollBusy=true;
       try {
         // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).
@@ -5750,7 +5769,7 @@
     }
     globalThis.opcItemStars?.setContext?.(starContext);
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
-      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,
       compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey};

@@ -107,21 +107,21 @@
     const queued=[api.toggleStar('program:HISTRY'),api.toggleShowcase('program:HISTRY'),api.changeProgramCards('clear',['CARDQQ'])];
     const readonly=async(api,doc,label,stale=[])=>{
       const at=fx.posts.length,stars=JSON.stringify(api.state.stars),pins=JSON.stringify(api.state.showcase);
-      check(label+': History hides live star/pin/rename and show-starred controls, including margin marks',
-        !doc.querySelector('.session-star,.session-star-mark,.session-showcase,.session-rename,.program-favorites')&&doc.getElementById('sessions-favorites').hidden&&
+      check(label+': History shares session stars and margin marks while hiding live program/pin/rename and show-starred controls',
+        !!doc.querySelector('.session-star[data-star^="session:"],.session-star-mark')&&!doc.querySelector('.session-star[data-star^="program:"],.session-showcase,.session-rename,.program-favorites')&&doc.getElementById('sessions-favorites').hidden&&
         [...doc.querySelectorAll('.program-cards-open')].every(n=>n.hidden));
       const menu=doc.querySelector('.global-menu .sidebar-menu-toggle');menu.click();
       check(label+': opening the global menu never exposes live favorite Cards or show-starred controls',
         !doc.querySelector('body > .sidebar-menu-panel .program-cards-open').checkVisibility()&&!doc.getElementById('sessions-favorites').checkVisibility());menu.click();
       for(const control of stale)control?.click();
-      for(const key of ['program:HISTRY','program:UNSTAR','session:claude:cc-00000002-0000-4000-8000-000000000000','session:opencode:ses_child00000001']){
-        await api.toggleStar(key);await api.toggleShowcase(key);
-      }
+      for(const key of ['program:HISTRY','program:UNSTAR'])await api.toggleStar(key);
+      for(const key of ['program:HISTRY','session:claude:cc-00000002-0000-4000-8000-000000000000','session:opencode:ses_child00000001'])await api.toggleShowcase(key);
       for(const action of ['keep','clear','restore'])await api.changeProgramCards(action,['HISTRY'],[{core:'HISTRY',pinned_at:1}]);
       api.foldFavorites();
       const row=doc.querySelector('.session-item .session-open');if(row)api.startRename(api.state.inventory[0],row);
       await sleep(20);
-      check(label+': stale controls and all star/pin/card/rename write entry points are inert in History',
+      check(label+': shared session stars coexist with inert stale program/pin/card/rename write entry points in History',
+        !!doc.querySelector('.session-star[data-star^="session:"]')&&
         fx.posts.length===at&&JSON.stringify(api.state.stars)===stars&&JSON.stringify(api.state.showcase)===pins&&!doc.querySelector('.session-rename-input'));
       const copy=doc.querySelector('.session-copy');copy?.click();
       check(label+': Copy stays available without any live write',!!copy&&fx.posts.length===at);
