@@ -180,6 +180,11 @@ def selected_account():
     return {**account, 'epoch': selector.get('epoch', 0)}
 
 
+def max_plan(name):
+    """auth status's plan name is a Max plan: ``max``, or ``ultra``, Anthropic's new name for Max."""
+    return str(name or '').lower() in ('max', 'ultra')
+
+
 def auth_status(config_dir=None):
     """Native status; return a whitelist only, never raw CLI diagnostics or credentials."""
     from .launch import CLI, sanitize_environment
@@ -213,7 +218,7 @@ def resolve_account(label):
     for directory in [None, *registry.get('directories', [])]:
         status = auth_status(directory)
         if (status.get('loggedIn') and str(status.get('email') or '').casefold() == expected.casefold()
-                and status.get('authMethod') == 'claude.ai' and status.get('subscriptionType') == 'max'):
+                and status.get('authMethod') == 'claude.ai' and max_plan(status.get('subscriptionType'))):
             return {**_folder_identity(directory, registry), 'label': label,
                     'epoch': _read(selector_path()).get('epoch', 0), 'email': status['email']}
     raise ValueError(f'no enrolled native Max login currently holds {label}; check claude_accounts status')
@@ -438,7 +443,7 @@ def enroll(label, email):
     if code:
         raise ValueError(f'native login exited {code}; selector unchanged')
     actual = auth_status(str(directory))
-    if str(actual.get('email') or '').casefold() != email or actual.get('subscriptionType') != 'max':
+    if str(actual.get('email') or '').casefold() != email or not max_plan(actual.get('subscriptionType')):
         raise ValueError('the approved login is not the requested Max email; registry/selector unchanged')
     links = prepare_shared_directory(directory)  # native login keeps its own identity; restore canonical preferences
     registry.setdefault('emails', {})[label] = email

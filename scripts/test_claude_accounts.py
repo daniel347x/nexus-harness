@@ -443,3 +443,10 @@ def test_status_lists_registry_labels_and_default_not_an_unmapped_extra(isolated
     assert [row['label'] for row in result['accounts']] == ['personal', 'third']
     assert result['accounts'][1]['auth']['loggedIn'] is False
     assert accounts.account_labels() == ['personal', 'third']
+
+
+@pytest.mark.parametrize('name,admitted', [('max', True), ('ultra', True), ('Ultra', True), ('pro', False), (None, False)])
+def test_max_plan_admits_the_renamed_ultra(name, admitted):
+    """Anthropic renamed Max to Ultra: auth status may say either for the same login."""
+    from claude_headless.accounts import max_plan
+    assert max_plan(name) is admitted

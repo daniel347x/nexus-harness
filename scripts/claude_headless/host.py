@@ -162,9 +162,9 @@ def subscription_problems(auth):
     """What stands between this native login and a Max-only launch (an empty list = admitted).
 
     The property is real: no API billing. So exactly what matters is checked: logged in, the
-    first-party provider, no API key in play, and a Max subscription (``'max' in subscriptionType``,
-    as initialize confirms it). Any other field, or a new spelling of one (a renamed auth method, a
-    ``max_20x`` tier), is not a refusal."""
+    first-party provider, no API key in play, and a Max subscription (``max`` or its new name
+    ``ultra`` in subscriptionType, as initialize confirms it). Any other field, or a new spelling of
+    one (a renamed auth method, a ``max_20x`` tier), is not a refusal."""
     problems = []
     if auth.get('loggedIn') is not True:
         problems.append('not logged in')
@@ -173,7 +173,7 @@ def subscription_problems(auth):
     method = str(auth.get('authMethod') or '').lower()
     if auth.get('apiKey') or ('api' in method and 'key' in method):
         problems.append('an API key is in play (API billing)')
-    if 'max' not in str(auth.get('subscriptionType') or '').lower():
+    if not any(word in str(auth.get('subscriptionType') or '').lower() for word in ('max', 'ultra')):
         problems.append('the subscription is not Max')
     return problems
 

@@ -22,6 +22,8 @@ NOW = 1_800_000_000
     {"loggedIn": True, "authMethod": "claude.ai-oauth2", "apiProvider": "firstParty", "subscriptionType": "max"},
     {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "Max_20x"},
     {"loggedIn": True, "authMethod": "oauth", "apiProvider": "firstParty", "subscriptionType": "max", "orgRole": "x"},
+    {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "ultra"},
+    {"loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "Claude Ultra"},
 ])
 def test_a_renamed_auth_value_still_admits_a_max_login(status):
     assert subscription_problems(safe_auth(status)) == []

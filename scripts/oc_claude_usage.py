@@ -97,11 +97,11 @@ def auth_kind(record):
     auth = record.get("auth") or {}
     if (auth.get("authMethod") == "claude.ai" and
             auth.get("apiProvider") == "firstParty" and
-            auth.get("subscriptionType") == "max" and
+            auth.get("subscriptionType") in ("max", "ultra") and
             auth.get("loggedIn") is True and auth.get("apiKey") is not True):
         return "confirmed_max"
     if (auth.get("apiKey") is True or
-            auth.get("subscriptionType") not in (None, "max") or
+            auth.get("subscriptionType") not in (None, "max", "ultra") or
             auth.get("apiProvider") not in (None, "firstParty") or
             auth.get("authMethod") not in (None, "claude.ai")):
         return "non_max"
