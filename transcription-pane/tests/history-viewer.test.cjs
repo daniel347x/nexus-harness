@@ -195,6 +195,28 @@ test('📦 an archived OpenCode row opens by its key, never through /api/opencod
   assert.ok(f.requests.some(u=>u.startsWith('/api/opencode/events?id=ses_helper0000001')),'a bare ses_ id (the editor’s browse-opencode) still opens the live conversation');
 });
 
+test('📦 archive version 3 rows draw as their kinds: a mid-turn message or steer is yours, a task row a task, an OpenCode notice no message of yours, an end marker changes nothing',async()=>{
+  const id='dddddddddddd',ocId='eeeeeeeeeeee',said=(seq,text,originKind,kind='user')=>({kind,originKind,text,model:null});
+  const claude=[turn(id,0),turn(id,1),turn(id,2,said(2,'while you were busy','queued')),
+    turn(id,3,said(3,'<task-notification>…</task-notification>','task-notification','task')),turn(id,4,said(4,'Dan rules: carry on','steer')),turn(id,5)];
+  const helper=[turn(ocId,0),turn(ocId,1,{turnEnd:'succeeded'}),
+    turn(ocId,2,{...said(2,'OpenCode · synthetic\n<shell id="sh_1" state="completed" command="make">','synthetic','synthetic'),isMeta:true}),turn(ocId,3)];
+  const info={id:'ses_helper0000001',title:'helper',agent:'quick-helper',model:'deepseek-v4.1-flash',directory:'/r',parentId:null};
+  const hist=histServer({[KEY]:{epoch:'h_e3',info:null,turns:claude},[HELPER]:{epoch:'h_e3',info,turns:helper}},{[KEY]:seat,[HELPER]:ocRow(HELPER)});
+  const drawn=f=>resident(f).map(r=>[r.seq,r.role?.textContent,['turn-user','turn-final','turn-mid'].find(c=>r.node.classList.contains(c)) || null]);
+  let f=fixture(hist);
+  await f.api.browse(clone(seat));await f.flush();
+  const rows=drawn(f);
+  assert.deepEqual(rows.filter(r=>[0,2,4].includes(r[0])).map(r=>r.slice(1)),[['You','turn-user'],['You','turn-user'],['You','turn-user']],'a message sent mid-turn reads as yours');
+  assert.deepEqual(rows.find(r=>r[0]===3).slice(1),['',null],'a queued task notification is the task flag, as one delivered at idle');
+  f=fixture(hist);
+  await f.api.openOpenCode(clone(hist.rows[HELPER]));await f.flush();
+  const oc=drawn(f);
+  assert.deepEqual(oc.find(r=>r[0]===1).slice(1),oc.find(r=>r[0]===3).slice(1),'the answer an end marker closes draws as any answer');
+  assert.notEqual(oc.find(r=>r[0]===2)[1],'You');assert.equal(oc.find(r=>r[0]===2)[2],null,'a notice is never one of your messages');
+  assert.deepEqual(f.live(),[]);
+});
+
 // ---- the phone: m.js's own rules, loaded with a null DOM and its start() never run (phone-opencode-managers' pattern).
 function phoneRules() {
   const SHARED=fs.readFileSync(path.join(__dirname,'../static/opencode-manager.js'),'utf8'),PHONE=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');

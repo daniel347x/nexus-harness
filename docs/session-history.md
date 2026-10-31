@@ -257,23 +257,47 @@ summary shape (which excludes a native fork's copied base from its own facts).
 If neither records nor host supply a clock, `created_at` and `last_at` use the source file's `st_mtime_ns // 1_000_000` at archive time, not a zero sentinel; a subagent never borrows its parent's host clock. A changed witness republishes both old and new periods, including an old period now empty.
 
 Bodies are dense source-order turns (`seq`, `role`, `ts`, `text`, then optional
-`id`, then assistant `tools`, `model`, `effort`, or user `origin`); each tool stub
-is `name`, `status`, `preview` (≤120 characters), `child`, then optional `id`.
+`id`, then assistant `tools`, `model`, `effort`, or user `origin`, then optional
+`end`); each tool stub is `name`, `status`, `preview` (≤120 characters), `child`,
+then optional `id`.
 Archive version 2 adds the two `id`s, the native identities the ☆ item keys are
 built from (`transcription-pane/item_keys.py`): a Claude assistant turn's provider
 message id (the one its split records are coalesced by), a Claude user turn's
 record uuid, an OpenCode turn's `msg_…` id; a stub's `toolu_…` or `prt_…` (an
 OpenCode part id only when unique in its message). An id is written only when the
 source has one, so History offers a ☆ only on turns and calls archived with ids.
-Version-1 bodies (no ids) stay valid: `valid_turns`, and so `verified` and
-`rebuild`, accept both shapes; the bump only makes the next archive run copy every
-still-readable conversation again, once, with ids (its cheap stat/clock pre-test
-matches the current version only), through the writer's usual protections. A
-conversation whose source is gone keeps its version-1 body, with no ☆ in History.
-Run that first copy deliberately, at a quiet time and before trimming is ever
-switched on (a trimmed conversation cannot be copied again): `oc.sh history
-archive --all` reads every Claude transcript and every OpenCode message list once,
-then publishes every month's backup again. The SHA-256 is of the
+
+Archive version 3 keeps what version 2 dropped:
+
+- **Claude messages delivered into a running turn** (a transcript's
+  `queued_command` attachments): Dan's message sent while the Manager was busy, a
+  Manager's steer to a busy Conductor, a coordinator's message to its subagent and
+  a queued task notification. Each is a user turn whose `id` is the input's own
+  uuid (`source_uuid`, the id the host's live rows star it by) and whose `origin`
+  says what the transcript tells: `queued` (a prompt sent mid-turn; on a Manager,
+  Dan's), `steer` (it opens with `oc_steer`'s `Dan rules:` / `Dan asks:`),
+  `relay` (the transcript names another origin, e.g. a coordinator) or
+  `task-notification`. Other attachments stay dropped. Every turn version 2 kept
+  keeps its `id`; later turns' `seq` moves on by the turns inserted before them.
+- **OpenCode's end-of-turn marker:** each `idle` message sets `end` (its outcome,
+  e.g. `succeeded`; `unknown` when it has none) on the last turn kept before it.
+- **OpenCode notices** (`synthetic` messages: a background command or a subagent
+  finished, a resumed interrupt): a user turn of `origin: synthetic` holding only
+  the notice's opening tag, at most 1,000 characters (`notice_label`), never its
+  output. `system`, `skill`, `compaction` and switch messages stay dropped.
+
+Older bodies stay valid: `valid_turns`, and so `verified` and `rebuild`, accept
+version 1 (no ids), 2 and 3; a bump only makes the next archive run copy every
+still-readable conversation again, once (its cheap stat/clock pre-test matches the
+current version only), through the writer's usual protections. A conversation
+whose source is gone keeps its older body. Run that copy deliberately, at a quiet
+time and before trimming is ever switched on (a trimmed conversation cannot be
+copied again): `oc.sh history archive --all` reads every Claude transcript and
+every OpenCode message list once, then publishes every month's backup again. The
+pane's History reader draws a mid-turn message as a user row (`originKind` its
+origin), a notice as the live OpenCode notice row (kind `synthetic`), and passes
+`end` on as the row's `turnEnd`, never as a receipt row; restart the pane's server
+before that copy, so its reader is the version-3 one. The SHA-256 is of the
 **uncompressed** compact UTF-8 JSON, not the compressed bytes. Unparsable lines
 and unknown record types are counted in `notes_json`; readable content is still
 archived. An incomplete last JSONL record waits until a later run.

@@ -622,5 +622,41 @@ class StoredTelemetry(Pane):
         self.assertTrue(all(r['turnFacts']['status'] == 'complete' for r in rows.values()))
 
 
+class Version3(Pane):
+    """Archive version 3's new turns read as the live rows do; its end-of-turn marker rides along, never a receipt."""
+
+    def test_mid_turn_messages_notices_and_the_end_marker_read_as_the_live_rows(self):
+        mid = lambda seq, text, ident, origin: {'seq': seq, 'role': 'user', 'ts': T0 + seq, 'text': text, 'id': ident,  # noqa: E731
+                                                'origin': origin}
+        archive = Archive(self.path)
+        archive.add('claude:cc-' + MANAGER, archive_version=3, source=host_record(MANAGER, role='Manager'), turns=[
+            {**user(0, T0, 'prompt'), 'id': 'u-0'}, {**assistant(1, T0 + 1, 'working'), 'id': 'msg_1'},
+            mid(2, 'while you were busy', 'in-dan', 'queued'), mid(3, 'Dan rules: carry on', 'in-steer', 'steer'),
+            mid(4, '<task-notification>…</task-notification>', 'in-task', 'task-notification'),
+            mid(5, 'from the coordinator', 'in-relay', 'relay')])
+        notice = '<shell id="sh_1" state="completed" command="make">'
+        archive.add('opencode:' + HELPER, archive_version=3, source=opencode_info(HELPER, title='helper'), turns=[
+            {**user(0, T0, 'go'), 'id': 'msg_u'}, {**assistant(1, T0 + 1, 'waiting'), 'id': 'msg_a', 'end': 'succeeded'},
+            mid(2, notice, 'msg_n', 'synthetic'), {**assistant(3, T0 + 3, 'done'), 'id': 'msg_b'}])
+        archive.close()
+        rows = self.ok('/api/history/events?key=claude:cc-' + MANAGER)['events']
+        session = 'claude:cc-' + MANAGER
+        self.assertEqual([(r['kind'], r['originKind'], r['isMeta'], (r.get('star') or {}).get('key')) for r in rows[2:]], [
+            ('user', 'queued', False, f'item:{session}@in-dan'), ('user', 'steer', False, f'item:{session}@in-steer'),
+            ('task', 'task-notification', False, None), ('user', 'relay', False, f'item:{session}@in-relay')])
+        self.assertEqual(rows[2]['text'], 'while you were busy')
+        self.assertTrue(all('turnEnd' not in r for r in rows), 'no end marker, no turnEnd')
+        rows = self.ok('/api/history/events?key=opencode:' + HELPER)['events']
+        self.assertEqual([(r['kind'], r.get('turnEnd'), r['receipt']) for r in rows],
+                         [('user', None, None), ('assistant', 'succeeded', None), ('synthetic', None, None),
+                          ('assistant', None, None)])
+        n = rows[2]
+        self.assertEqual((n['text'], n['originKind'], n['isMeta'], 'star' in n),
+                         ('OpenCode · synthetic\n' + notice, 'synthetic', True, False), 'the live OpenCode notice row')
+        self.assertEqual(rows[1]['star']['key'], 'item:opencode:' + HELPER + '@msg_a')
+        glance = self.ok('/api/history/glance?key=opencode:' + HELPER)['messages']
+        self.assertEqual([m['role'] for m in glance], ['user', 'assistant', 'synthetic', 'assistant'])
+
+
 if __name__ == '__main__':
     unittest.main()

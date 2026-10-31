@@ -47,9 +47,13 @@ if str(PANE) not in sys.path:
 from claude_reader import TurnLedger
 from opencode_programs import opencode_row, _core, SEAT_TITLE, SESSION_ID
 
-# ARCHIVE_VERSION 2: turns and tool stubs carry their native `id` (the ☆ item keys' message and call); a V1 row is
-# copied again once (cheap_match), and valid_turns accepts both shapes, so V1 bodies stay valid where no source is left.
-SCHEMA_VERSION, ARCHIVE_VERSION = 1, 2
+# ARCHIVE_VERSION 2: turns and tool stubs carry their native `id` (the ☆ item keys' message and call). ARCHIVE_VERSION 3
+# keeps what V2 dropped: Claude messages delivered into a running turn (queued_command attachments) and OpenCode's
+# end-of-turn marker (`end`) and notices (origin synthetic). An older row is copied again once (cheap_match), and
+# valid_turns accepts every shape, so V1 and V2 bodies stay valid where no source is left.
+SCHEMA_VERSION, ARCHIVE_VERSION = 1, 3
+STEER_PREFIXES = ('Dan rules: ', 'Dan asks: ')   # oc_steer.compose's relay prefixes
+NOTICE_LABEL = 1000                              # characters of an OpenCode notice History keeps: its wake label
 SESSION_TYPES = (
     ('key', 'TEXT PRIMARY KEY NOT NULL'), ('unit_key', 'TEXT NOT NULL'),
     ('backend', 'TEXT NOT NULL'), ('id', 'TEXT NOT NULL'), ('native_uuid', 'TEXT'),
@@ -258,11 +262,35 @@ def note_unknown(reduced, kind):
     counts[key] = counts.get(key, 0) + 1
 
 
+def queued_origin(queued, text):
+    """Who sent a Claude message delivered into a running turn, as far as the transcript tells: a queued task
+    notification; a relay (an origin the transcript names, e.g. a coordinating agent's message to its subagent); an
+    oc_steer steer (its `Dan rules:` / `Dan asks:` prefix); else `queued`, a prompt sent while the agent was busy (on a
+    Manager, Dan's own message)."""
+    origin = queued.get('origin') if isinstance(queued.get('origin'), dict) else {}
+    if queued.get('commandMode') == 'task-notification' or origin.get('kind') == 'task-notification':
+        return 'task-notification'
+    if origin.get('kind'):
+        return 'relay'
+    return 'steer' if text.startswith(STEER_PREFIXES) else 'queued'
+
+
+def notice_label(text):
+    """An OpenCode notice's wake label, never its output: the opening tag (`<shell … command="…">`, `<subagent …
+    description="…">`, which may span lines) through the `>` that ends a line, else the first line; at most
+    NOTICE_LABEL characters."""
+    if not isinstance(text, str):
+        return ''
+    end = text.find('>\n') if text.startswith('<') else -1
+    label = text[:end + 1] if end >= 0 else text.split('\n', 1)[0]
+    return label if len(label) <= NOTICE_LABEL else label[:NOTICE_LABEL - 1] + '…'
+
+
 # @beacon[
 #   id=opc-history@reduce_claude,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one archive Claude reducer: file-order prompts and answers, coalesced split assistant message IDs, ordered input previews with tool-result status and subagent links; no thinking or outputs. V2 keeps each turn's native id (an assistant turn's provider message id, a user turn's record uuid) and each stub's toolu_ id, the ☆ item keys' parts. Parse failures and unknown types are counted, native fork copies retained, live TurnLedger supplies the facts shape.,
+#   comment=The one archive Claude reducer: file-order prompts and answers, coalesced split assistant message IDs, ordered input previews with tool-result status and subagent links; no thinking or outputs. V2 keeps each turn's native id (an assistant turn's provider message id, a user turn's record uuid) and each stub's toolu_ id, the ☆ item keys' parts. V3 keeps every message delivered into a running turn (a queued_command attachment: Dan's while the agent was busy, a steer, a relay, a queued task notification) as a user turn with its queued_origin and the input's own uuid (source_uuid, the id the host's live rows star it by); other attachments stay dropped. Parse failures and unknown types are counted, native fork copies retained, live TurnLedger supplies the facts shape.,
 # ]
 def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
     """Reduce one JSONL transcript; TurnLedger is used only for its existing display facts."""
@@ -366,6 +394,20 @@ def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
                 elif '[Request interrupted by user]' in value['text']:
                     value['origin'] = 'interrupt'
                 add_turn(reduced, value)
+        elif kind == 'attachment' and isinstance(record.get('attachment'), dict) and (
+                record['attachment'].get('type') == 'queued_command'):
+            # V3: a message delivered into the running turn; its id is the input's own uuid (the host's live row's),
+            # else the record's should a turn here already carry it.
+            queued, prompt = record['attachment'], record['attachment'].get('prompt')
+            text = prompt if isinstance(prompt, str) else '\n'.join(
+                b['text'] for b in prompt if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str)
+            ) if isinstance(prompt, list) else ''
+            if text:
+                source = queued.get('source_uuid')
+                ident = source if native_id(source) and all(t.get('id') != source for t in reduced.turns) else record.get('uuid')
+                value = turn('user', stamp, text, ident)
+                value['origin'] = queued_origin(queued, text)
+                add_turn(reduced, value)
         elif kind == 'cost-state':
             cost = record.get('totalCostUSD')
             reduced.cost = cost if type(cost) in (int, float) else None
@@ -385,13 +427,13 @@ def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
 #   id=opc-history@reduce_opencode,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one archive OpenCode reducer over unfiltered API messages: prompts shell commands answers compact input previews child links model/effort costs and tokens, never reasoning or outputs. V2 keeps each turn's msg_ id and each stub's prt_ part id (only when unique in its message, the live reader's rule), the ☆ item keys' parts. Raw-size accounting uses JSON escapes for lone UTF-16 output code units; canonical reduced-body UTF-8 is unchanged.,
+#   comment=The one archive OpenCode reducer over unfiltered API messages: prompts shell commands answers compact input previews child links model/effort costs and tokens, never reasoning or outputs. V2 keeps each turn's msg_ id and each stub's prt_ part id (only when unique in its message, the live reader's rule), the ☆ item keys' parts. V3 keeps each idle end-of-turn marker as `end` (its outcome) on the last kept turn, and each synthetic notice (a background command or subagent finished) as a user turn of origin synthetic holding only its notice_label; system, skill, compaction and switch messages stay dropped. Raw-size accounting uses JSON escapes for lone UTF-16 output code units; canonical reduced-body UTF-8 is unchanged.,
 # ]
 def reduce_opencode(info, messages):
     reduced = Reduced(created_at=int((info.get('time') or {}).get('created') or 0),
                       last_at=max(int((info.get('time') or {}).get(k) or 0) for k in ('updated', 'idle')))
     costs, tokens = [], {'input': 0, 'output': 0, 'reasoning': 0, 'cache': {'read': 0, 'write': 0}}
-    dropped = {'synthetic', 'system', 'skill', 'compaction', 'idle'}
+    dropped = {'system', 'skill', 'compaction'}
     for message in messages:
         # JSON's wire form escapes lone UTF-16 code units in cropped tool output.
         # Those outputs are discarded below; do not require them to be UTF-8 text
@@ -436,6 +478,18 @@ def reduce_opencode(info, messages):
                 tokens[key] += counts[key]
             for key in ('read', 'write'):
                 tokens['cache'][key] += counts['cache'][key]
+        elif kind == 'synthetic':
+            # V3: what woke the agent (a background command or subagent finished), as its label, never its output.
+            label = notice_label(message.get('text'))
+            if label:
+                value = turn('user', stamp, label, message.get('id'))
+                value['origin'] = 'synthetic'
+                add_turn(reduced, value)
+        elif kind == 'idle':
+            # V3: the end of a turn, on the turn that closes it (the live receipt's place), with its outcome.
+            if reduced.turns:
+                outcome = message.get('outcome')
+                reduced.turns[-1]['end'] = outcome if isinstance(outcome, str) and outcome else 'unknown'
         elif kind not in dropped and not kind.endswith('-switched'):
             note_unknown(reduced, kind)
     reduced.cost, reduced.tokens = sum(costs) if costs else None, tokens
@@ -1391,10 +1445,11 @@ class ExportIndex:
 #   id=opc-history@valid_turns,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The exact §3.4 body shape, V1 and V2 alike (not a second reducer): dense ordered turns and tool stubs; V2 adds an optional native `id` right after a turn's text and after a stub's child. Used by verified (trim rule R7) and rebuild, so an id-carrying body is never body-corrupt and a V1 body stays valid.,
+#   comment=The exact §3.4 body shape, V1 to V3 alike (not a second reducer): dense ordered turns and tool stubs; V2 adds an optional native `id` right after a turn's text and after a stub's child; V3 adds the user origins queued steer relay synthetic and an optional last key `end` (an OpenCode turn's end-of-turn outcome). Used by verified (trim rule R7) and rebuild, so a V3 body is never body-corrupt and V1 and V2 bodies stay valid.,
 # ]
 def valid_turns(turns):
-    """The §3.4 shape of V1 and V2 bodies, not a second reducer: dense ordered turns and tool entries (V2: optional ids)."""
+    """The §3.4 shape of V1-V3 bodies, not a second reducer: dense ordered turns and tool entries (V2: optional ids;
+    V3: the mid-turn and notice origins, and `end`)."""
     if not isinstance(turns, list):
         return False
     for seq, value in enumerate(turns):
@@ -1404,12 +1459,15 @@ def valid_turns(turns):
             return False
         if value['ts'] is not None and type(value['ts']) is not int or not isinstance(value['text'], str):
             return False
-        optional = ('id', 'tools', 'model', 'effort') if value['role'] == 'assistant' else ('id', 'origin')
+        optional = ('id', 'tools', 'model', 'effort', 'end') if value['role'] == 'assistant' else ('id', 'origin', 'end')
         if list(value)[4:] != [key for key in optional if key in value]:
             return False
         if 'id' in value and not native_id(value['id']):
             return False
-        if 'origin' in value and value['origin'] not in ('task-notification', 'interrupt', 'shell'):
+        if 'origin' in value and value['origin'] not in (
+                'task-notification', 'interrupt', 'shell', 'queued', 'steer', 'relay', 'synthetic'):
+            return False
+        if 'end' in value and not (isinstance(value['end'], str) and value['end']):
             return False
         if any(key in value and not isinstance(value[key], str) for key in ('model', 'effort')):
             return False

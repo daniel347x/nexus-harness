@@ -346,6 +346,12 @@ def _call(ref, index, tool) -> dict:
             'childKey': child}
 
 
+# @beacon[
+#   id=opc-history@_event,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=One archived turn as a schema-1 conversation row: a task notification is a task row and an OpenCode notice (origin synthetic, V3) the live notice row (kind synthetic, OpenCode · synthetic text, meta, never starred); every other turn keeps its role, a mid-turn message (queued/steer/relay) a user row with that originKind. A stored end-of-turn marker (V3 `end`) rides along as turnEnd, never a receipt row, so no viewer or rounds list changes; tools are preview-only calls.,
+# ]
 def _event(identity, seq, turn) -> dict:
     """One turn as a schema-1 conversation row (§3.8): read-only, its tools as preview-only calls."""
     ref = f'h_{identity}_{seq}'
@@ -353,13 +359,20 @@ def _event(identity, seq, turn) -> dict:
     origin = turn.get('origin') if isinstance(turn.get('origin'), str) else None
     text = turn.get('text') if isinstance(turn.get('text'), str) else ''
     tools = turn.get('tools') if isinstance(turn.get('tools'), list) else []
-    return {'recordRef': ref, 'uuid': ref, 'seq': seq, 'kind': 'task' if origin == 'task-notification' else role,
-            'scope': 'main', 'status': 'stored', 'text': text, 'textBytes': text_bytes(text), 'partial': False,
-            'time': _seconds(turn.get('ts')), 'thinking': [], 'calls': [_call(ref, i, t) for i, t in enumerate(tools)],
-            'orphanResults': [], 'toolResults': 0, 'isMeta': False, 'originKind': origin or role,
-            'model': turn.get('model') if isinstance(turn.get('model'), str) else None,
-            'effort': turn.get('effort') if isinstance(turn.get('effort'), str) else None,
-            'agent': None, 'receipt': None}
+    notice = origin == 'synthetic'
+    if notice:
+        text = 'OpenCode · synthetic\n' + text   # as the live OpenCode row (opencode_conversation.message_rows)
+    row = {'recordRef': ref, 'uuid': ref, 'seq': seq,
+           'kind': 'task' if origin == 'task-notification' else 'synthetic' if notice else role,
+           'scope': 'main', 'status': 'stored', 'text': text, 'textBytes': text_bytes(text), 'partial': False,
+           'time': _seconds(turn.get('ts')), 'thinking': [], 'calls': [_call(ref, i, t) for i, t in enumerate(tools)],
+           'orphanResults': [], 'toolResults': 0, 'isMeta': notice, 'originKind': origin or role,
+           'model': turn.get('model') if isinstance(turn.get('model'), str) else None,
+           'effort': turn.get('effort') if isinstance(turn.get('effort'), str) else None,
+           'agent': None, 'receipt': None}
+    if isinstance(turn.get('end'), str):
+        row['turnEnd'] = turn['end']    # V3: an OpenCode turn ended here (its idle outcome)
+    return row
 
 
 def _opencode_info(member) -> dict:
@@ -736,7 +749,7 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.glance,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/glance?key=: the /api/claude/glance shape from one archived body: the newest five turns with text (glance_messages, the live rule, 1,200 characters each), the last tool of the newest assistant turn that made calls (status stored/error/pending-or-missing, archived previewData), the newest model; 404 missing for an unknown key.,
+    #   comment=GET /api/history/glance?key=: the /api/claude/glance shape from one archived body: the newest five turns with text, an OpenCode notice as the live glance's synthetic message (glance_messages, the live rule, 1,200 characters each), the last tool of the newest assistant turn that made calls (status stored/error/pending-or-missing, archived previewData), the newest model; 404 missing for an unknown key.,
     # ]
     def glance(self, key) -> dict:
         with self._read() as db:
@@ -747,7 +760,8 @@ class HistoryArchive:
         for turn in self._turns(blob, codec).newest_first():
             text, role = turn.get('text'), turn.get('role')
             if len(texts) < GLANCE_MESSAGES and isinstance(text, str) and text.strip():
-                texts.append((role, _seconds(turn.get('ts')), text))
+                # An OpenCode notice (V3) is the live glance's synthetic message, not one of Dan's.
+                texts.append(('synthetic' if turn.get('origin') == 'synthetic' else role, _seconds(turn.get('ts')), text))
             if role == 'assistant':
                 if model is None and isinstance(turn.get('model'), str):
                     model = turn['model']

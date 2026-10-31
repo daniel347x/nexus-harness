@@ -212,7 +212,7 @@ def test_schema_permissions_and_pragmas(tmp_path):
     assert con.execute('PRAGMA busy_timeout').fetchone()[0] == 10000
     assert {r[1] for r in con.execute('PRAGMA table_info(sessions)')} == set(h.SESSION_COLUMNS)
     assert {r[1] for r in con.execute('PRAGMA table_info(units)')} == set(h.UNIT_COLUMNS)
-    assert dict(con.execute('SELECT * FROM meta')) == {'schema_version': '1', 'archive_version': '2',
+    assert dict(con.execute('SELECT * FROM meta')) == {'schema_version': '1', 'archive_version': '3',
                                                       'created_at': h.meta_get(con, 'created_at')}
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
@@ -322,8 +322,8 @@ def test_opencode_reduction_shell_tools_models_and_dropped_types():
                              {'type': 'tool', 'name': 'pending', 'state': {'status': 'running', 'input': {}}}],
                  'time': {'created': MS + 2}},
                 {'type': 'assistant', 'cost': 0.5, 'tokens': {'output': 3}, 'content': []}]
-    messages += [{'type': kind, 'text': 'SECRET DROPPED'} for kind in (
-        'synthetic', 'system', 'skill', 'compaction', 'idle', 'model-switched', 'agent-switched', 'location-switched')]
+    messages += [{'type': kind, 'text': 'SECRET DROPPED'} for kind in (  # V3 keeps idle and synthetic: tested below
+        'system', 'skill', 'compaction', 'model-switched', 'agent-switched', 'location-switched')]
     r = h.reduce_opencode(oc_info(), messages)
     assert len(r.turns) == 3 and r.turns[1]['origin'] == 'shell' and r.turns[1]['text'] == 'pwd'
     a = r.turns[2]
@@ -365,7 +365,7 @@ def test_v2_bodies_carry_the_native_ids_history_stars_are_keyed_by(archive_env):
     assert [t['id'] for t in oc] == ['msg_u1', 'msg_a1']
     assert [s.get('id') for s in oc[1]['tools']] == ['prt_t1', None, None]  # a part id used twice is never kept
     assert h.valid_turns(claude) and h.valid_turns(oc)
-    assert {r['archive_version'] for r in e.con.execute('SELECT archive_version FROM sessions')} == {2}
+    assert {r['archive_version'] for r in e.con.execute('SELECT archive_version FROM sessions')} == {h.ARCHIVE_VERSION}
     reader = HistoryArchive(settings=lambda: SimpleNamespace(archive_path=h.oc_history_settings.load().archive_path))
     rows = reader.route('/api/history/events', urlencode({'key': CC, 'fromSeq': 0}))['events']
     session = item_keys.claude_session(UUID)  # the live readers' own session key
@@ -377,58 +377,154 @@ def test_v2_bodies_carry_the_native_ids_history_stars_are_keyed_by(archive_env):
     assert [c.get('star', {}).get('key') for c in rows[1]['calls']] == [item_keys.call_key(session, 'msg_a1', 'prt_t1'), None, None]
 
 
-def test_valid_turns_accepts_v1_and_v2_bodies_and_nothing_else():
+def queued(uuid, prompt, source, **attachment):
+    """A Claude queued_command attachment record: a message delivered into the running turn."""
+    return record('attachment', uuid=uuid, attachment={'type': 'queued_command', 'prompt': prompt, 'source_uuid': source,
+                                                       'delivery_id': 'd-' + uuid, 'timestamp': TS, **attachment})
+
+
+def notice(ident, text, **extra):
+    """An OpenCode synthetic notice message (a background shell finished)."""
+    return {'id': ident, 'type': 'synthetic', 'text': text, 'description': 'the command', 'time': {'created': MS + 3},
+            'metadata': {'source': 'shell', 'shellID': 'sh_1', 'state': 'completed', 'exit': 0}, **extra}
+
+
+def test_v3_claude_keeps_messages_delivered_mid_turn_with_their_origin_and_input_id(tmp_path):
+    """Dan's message sent while the agent was busy, a steer, a relay and a queued task notification are all History
+    turns now, each keyed by its input's own uuid; every turn the V2 reducer kept keeps its id."""
+    task = '<task-notification>\n<task-id>b1</task-id>\n<summary>Background command "Doorbell" completed</summary>\n</task-notification>'
+    rows = [record('user', 'prompt', uuid='u-prompt'),
+            assistant('msg_1', [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'Bash', 'input': {}}]),
+            record('user', [{'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': 'SECRET OUTPUT'}], uuid='u-result'),
+            queued('a-dan', '# Holding Visibility Plans\n\nslow down, please', 'in-dan', commandMode='prompt'),
+            queued('a-steer', 'Dan rules: carry on (relayed by Manager-Session-238)', 'in-steer', commandMode='prompt'),
+            queued('a-task', task, 'in-task', commandMode='task-notification',
+                   origin={'kind': 'task-notification', 'producer': 'session-task'}, runId='r1'),
+            queued('a-relay', 'URGENT from the Manager: stop now.', 'in-relay', origin={'kind': 'coordinator'}, isMeta=True),
+            queued('a-reused', 'sent again', 'u-prompt', commandMode='prompt'),   # an input uuid a turn already carries
+            queued('a-empty', '', 'in-empty', commandMode='prompt'),
+            record('attachment', uuid='a-reminder', attachment={'type': 'total_tokens_reminder', 'text': 'SECRET REMINDER'}),
+            assistant('msg_2', [{'type': 'text', 'text': 'done'}])]
+    path = jsonl(tmp_path / (UUID + '.jsonl'), rows)
+    r = h.reduce_claude(path, native_uuid=UUID)
+    assert [(t['role'], t.get('origin'), t.get('id')) for t in r.turns] == [
+        ('user', None, 'u-prompt'), ('assistant', None, 'msg_1'),
+        ('user', 'queued', 'in-dan'), ('user', 'steer', 'in-steer'), ('user', 'task-notification', 'in-task'),
+        ('user', 'relay', 'in-relay'), ('user', 'queued', 'a-reused'), ('assistant', None, 'msg_2')]
+    assert r.turns[2]['text'] == '# Holding Visibility Plans\n\nslow down, please' and r.turns[4]['text'] == task
+    assert r.turns[2]['ts'] == MS and h.valid_turns(r.turns) and 'SECRET' not in h.compact(r.turns)
+    assert r.notes == {'unparsable_lines': 0, 'unknown_record_types': {}}
+    # The V2 reducer's turns are exactly the non-queued ones, with the same ids: no existing ☆ key moves.
+    v2 = h.reduce_claude(jsonl(tmp_path / 'v2.jsonl', [row for row in rows if row['type'] != 'attachment']), native_uuid=UUID)
+    assert [(t['role'], t['id'], t['text']) for t in v2.turns] == [
+        (t['role'], t['id'], t['text']) for t in r.turns if t.get('origin') not in ('queued', 'steer', 'relay', 'task-notification')]
+
+
+def test_v3_opencode_keeps_the_end_of_turn_marker_and_notice_labels():
+    multiline = '<shell id="sh_1" state="completed" command="cd /x && bash -c \'\nline two\n\'">\nSECRET OUTPUT\n</shell>'
+    messages = [{'id': 'msg_u1', 'type': 'user', 'text': 'go', 'time': {'created': MS}},
+                {'id': 'msg_a1', 'type': 'assistant', 'content': [{'type': 'tool', 'id': 'prt_1', 'name': 'shell',
+                 'state': {'status': 'completed', 'input': {'command': 'sleep 1'}}}], 'time': {'created': MS + 1}},
+                {'id': 'msg_a2', 'type': 'assistant', 'content': [{'type': 'text', 'text': 'waiting'}], 'time': {'created': MS + 2}},
+                {'id': 'msg_i1', 'type': 'idle', 'outcome': 'succeeded', 'time': {'created': MS + 2}},
+                notice('msg_n1', multiline),
+                notice('msg_n2', 'The previous response was interrupted. Continue from where you left off.\nSECRET MORE'),
+                notice('msg_n3', '<shell id="sh_2" state="completed" command="' + 'x' * 2000 + '">\nSECRET OUTPUT\n</shell>'),
+                notice('msg_n4', ''),
+                {'id': 'msg_a3', 'type': 'assistant', 'content': [{'type': 'text', 'text': 'done'}], 'time': {'created': MS + 4}},
+                {'id': 'msg_i2', 'type': 'idle', 'time': {'created': MS + 5}},
+                {'id': 'msg_s1', 'type': 'system', 'text': 'SECRET instructions changed'}]
+    r = h.reduce_opencode(oc_info(), messages)
+    assert [(t['id'], t.get('origin'), t.get('end')) for t in r.turns] == [
+        ('msg_u1', None, None), ('msg_a1', None, None), ('msg_a2', None, 'succeeded'), ('msg_n1', 'synthetic', None),
+        ('msg_n2', 'synthetic', None), ('msg_n3', 'synthetic', None), ('msg_a3', None, 'unknown')]
+    assert r.turns[3]['text'] == '<shell id="sh_1" state="completed" command="cd /x && bash -c \'\nline two\n\'">'
+    assert r.turns[4]['text'] == 'The previous response was interrupted. Continue from where you left off.'
+    assert len(r.turns[5]['text']) == h.NOTICE_LABEL and r.turns[5]['text'].endswith('…')
+    assert all(t['role'] == 'user' for t in r.turns[3:6]) and list(r.turns[2])[-1] == 'end'
+    assert h.valid_turns(r.turns) and 'SECRET' not in h.compact(r.turns)
+    assert r.notes == {'unparsable_lines': 0, 'unknown_record_types': {}}
+
+
+def test_valid_turns_accepts_v1_v2_and_v3_bodies_and_nothing_else():
     user = {'seq': 0, 'role': 'user', 'ts': MS, 'text': 'prompt'}
     answer = {'seq': 1, 'role': 'assistant', 'ts': None, 'text': 'answer',
               'tools': [{'name': 'Read', 'status': 'ok', 'preview': '{}', 'child': None}], 'model': 'm'}
-    assert h.valid_turns([user, answer])  # V1, as every body before the bump
+    assert h.valid_turns([user, answer])  # V1, as every body before the first bump
     v2 = [{**{k: user[k] for k in ('seq', 'role', 'ts', 'text')}, 'id': 'uuid-1', 'origin': 'interrupt'},
           {'seq': 1, 'role': 'assistant', 'ts': None, 'text': 'answer', 'id': 'msg_1',
            'tools': [{'name': 'Read', 'status': 'ok', 'preview': '{}', 'child': None, 'id': 'toolu_1'},
                      {'name': 'Bash', 'status': 'ok', 'preview': '{}', 'child': None}], 'model': 'm'}]
     assert h.valid_turns(v2) and h.valid_turns(v1(v2))
+    v3 = [*v2, *({'seq': 2 + i, 'role': 'user', 'ts': MS, 'text': origin, 'id': 'in-' + origin, 'origin': origin}
+                 for i, origin in enumerate(('queued', 'steer', 'relay', 'synthetic')))]
+    v3[1] = {**v3[1], 'end': 'succeeded'}
+    v3[-1] = {**v3[-1], 'end': 'unknown'}
+    assert h.valid_turns(v3)
     misplaced = {'seq': 1, 'role': 'assistant', 'ts': None, 'text': 'answer', 'model': 'm', 'id': 'msg_1'}
     tool_first = [user, {**answer, 'tools': [{'id': 'toolu_1', 'name': 'Read', 'status': 'ok', 'preview': '{}', 'child': None}]}]
+    end_first = [{'seq': 0, 'role': 'user', 'ts': MS, 'text': 'x', 'end': 'succeeded', 'origin': 'queued'}]
     for bad in ([user, misplaced], tool_first, [{**user, 'id': ''}], [{**user, 'id': 7}], [{**user, 'id': 'x' * 257}],
-                [user, {**answer, 'tools': [{**answer['tools'][0], 'id': None}]}]):
+                [user, {**answer, 'tools': [{**answer['tools'][0], 'id': None}]}], end_first,
+                [{**user, 'end': ''}], [{**user, 'end': 1}], [{**user, 'origin': 'idle'}], [{**user, 'origin': 'notice'}]):
         assert not h.valid_turns(bad)
 
 
-def test_the_version_bump_copies_every_readable_conversation_again_once(archive_env):
+@pytest.mark.parametrize('old_version', [1, 2])
+def test_the_version_bump_copies_every_readable_conversation_again_once(archive_env, old_version):
     e = archive_env
     first = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
     assert first['archived'] == 2
-    for key in (CC, 'opencode:' + SID):  # as the version-1 archiver left them: no ids, version 1
-        old = v1(body(e.con, key))
+    for key in (CC, 'opencode:' + SID):  # as an older archiver left them (V1: no ids)
+        old = v1(body(e.con, key)) if old_version == 1 else body(e.con, key)
         raw = h.compact(old).encode('utf-8')
         e.con.execute('UPDATE bodies SET body=? WHERE key=?', (zlib.compress(raw, 6), key))
-        e.con.execute('UPDATE sessions SET archive_version=1,body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), key))
-        assert h.valid_turns(old) and 'id' not in old[0]
+        e.con.execute('UPDATE sessions SET archive_version=?,body_sha256=? WHERE key=?',
+                      (old_version, hashlib.sha256(raw).hexdigest(), key))
+        assert h.valid_turns(old)
     again = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
-    assert again['archived'] == 2 and again['unchanged'] == 0  # the same witnesses, copied again for their ids
+    assert again['archived'] == 2 and again['unchanged'] == 0  # the same witnesses, copied again by the current reducers
     assert body(e.con, CC)[0]['id'] == 'record-user' and body(e.con, 'opencode:' + SID)[0]['id'] == 'u1'
-    assert {r[0] for r in e.con.execute('SELECT archive_version FROM sessions')} == {2}
+    assert {r[0] for r in e.con.execute('SELECT archive_version FROM sessions')} == {3}
     third = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
     assert third['archived'] == 0 and third['unchanged'] == 2  # once only
 
 
-def test_rebuild_restores_backups_holding_v1_and_v2_bodies(archive_env):
+def test_export_then_rebuild_round_trips_v3_bodies_beside_v1_and_v2_ones(archive_env):
+    """A V3 row (mid-turn messages, an OpenCode notice and end marker) survives the backup file and a rebuild from the
+    backups alone byte for byte, beside conversations last copied by the V1 and V2 archivers."""
     e = archive_env
+    jsonl(e.path, [record('user', 'prompt'), assistant('msg_1', [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'Bash', 'input': {}}]),
+                   queued('a-dan', 'while you were busy', 'in-dan', commandMode='prompt'),
+                   assistant('msg_2', [{'type': 'text', 'text': 'answered'}])])
+    e.sources.messages[SID] += [{'id': 'i1', 'type': 'idle', 'outcome': 'succeeded', 'time': {'created': MS + 1001}},
+                                notice('n1', '<shell id="sh_1" state="completed" command="make">\nSECRET\n</shell>')]
+    second = 'opencode:ses_second12345678'
+    e.sources.infos.append(oc_info('ses_second12345678'))
+    e.sources.messages['ses_second12345678'] = copy.deepcopy(e.sources.messages[SID][:2])
     archive_and_export(e)
+    stored = {key: body(e.con, key) for key in (CC, OC, second)}
+    assert stored[CC][2]['origin'] == 'queued' and stored[OC][1]['end'] == 'succeeded' and stored[OC][2]['origin'] == 'synthetic'
     path = h.export_path(h.oc_history_settings.load(), MS)
     lines = export_lines(path)
+    assert lines[0]['archive_version'] == 3
     for line in lines:
-        if line.get('key') == CC:  # this conversation was last copied by the version-1 archiver
-            line['turns'] = v1(line['turns'])
+        if line.get('key') == second:  # last copied by the version-1 archiver
+            line['turns'], line['archive_version'] = v1(line['turns']), 1
             line['body_sha256'] = hashlib.sha256(h.compact(line['turns']).encode('utf-8')).hexdigest()
-            line['archive_version'] = 1
+        elif line.get('key') == CC:    # V2 had no mid-turn turns: as the version-2 archiver copied it
+            line['turns'] = [t for t in line['turns'] if 'origin' not in t]
+            for seq, t in enumerate(line['turns']):
+                t['seq'] = seq
+            line['archive_version'] = 2
+            line['body_sha256'] = hashlib.sha256(h.compact(line['turns']).encode('utf-8')).hexdigest()
     write_export(path, lines)
     result = h.rebuild(h.oc_history_settings.load().export_dir, e.tmp / 'rebuilt.sqlite3')
     rebuilt = h.open_archive(result['path'], readonly=True)
     try:
-        versions = dict(rebuilt.execute('SELECT key,archive_version FROM sessions'))
-        assert versions == {CC: 1, 'opencode:' + SID: 2}
-        assert 'id' not in body(rebuilt, CC)[0] and body(rebuilt, 'opencode:' + SID)[0]['id'] == 'u1'
+        assert dict(rebuilt.execute('SELECT key,archive_version FROM sessions')) == {CC: 2, OC: 3, second: 1}
+        assert body(rebuilt, OC) == stored[OC] and h.valid_turns(body(rebuilt, OC))
+        assert [t['id'] for t in body(rebuilt, CC)] == ['record-user', 'msg_1', 'msg_2'] and 'id' not in body(rebuilt, second)[0]
     finally:
         rebuilt.close()
 
@@ -821,7 +917,7 @@ def test_verified_every_fixed_reason(archive_env, reason):
     elif reason == 'body-incomplete':
         e.con.execute('UPDATE sessions SET notes_json=? WHERE key=?', ('{"unparsable_lines":1}', key))
     elif reason == 'version-unknown':
-        e.con.execute('UPDATE sessions SET archive_version=3 WHERE key=?', (key,))  # newer than this archiver
+        e.con.execute('UPDATE sessions SET archive_version=? WHERE key=?', (h.ARCHIVE_VERSION + 1, key))  # newer than this archiver
     elif reason == 'witness-changed':
         with e.path.open('ab') as f:
             f.write((json.dumps(record('user', 'changed')) + '\n').encode())
