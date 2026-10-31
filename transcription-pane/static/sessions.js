@@ -1668,12 +1668,15 @@
       if(!ref(callRef))return null;
       return [...state.rows.values()].flatMap(r=>r.calls).find(c=>c.callRef===callRef)?.star || null;
     }
-    // ☆ display hints a star made on this page carries (item-stars.js setContext): the conversation's name and role,
-    // its program core and Manager-Session, for the ★ list's labels and its This program view. Never part of a key.
+    // ☆ display hints a star made on this page carries (item-stars.js setContext; this page's one provider): the conversation's
+    // name and role (Manager for a Manager), its program core (sessionProgram, as the ★ list's This program compares it) and
+    // Manager-Session (a Manager's own number from its name, else the Manager-Session the row was launched for), for the
+    // ★ list's labels and its This program view. Never part of a key.
     function starContext() {
       const s=state.session;if(!s)return null;
-      const program=[s.lineage?.program,s.program].find(v=>/^[A-Z0-9]{6}$/.test(v || '')) || null;
-      return {title:displayName(s),role:roleLabel(s) || null,program,managerSession:typeof s.managerSession==='string'?s.managerSession:null};
+      const manager=isOpenCode(s)?!!s.manager:realRole(s)==='manager' && role(s)!=='subagent';
+      const managerSession=[manager?globalThis.opcManagerOrder?.index?.(...managerNames(s)):null,s.managerSession,s.lineage?.managerSession].find(v=>typeof v==='string' && v) || null;
+      return {title:displayName(s),role:manager?'Manager':roleLabel(s) || null,program:sessionProgram(s),managerSession};
     }
     // @beacon[
     //   id=opc-pane@sidebarOpenInView,
@@ -5647,15 +5650,9 @@
       // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
       if($('history-follow'))$('history-follow').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(!state.follow);
       if($('ribbon-reconnect'))$('ribbon-reconnect').onclick=()=>void reconnect();
-      // ★ Starred, at This conversation; Escape closes it first. A star carries this conversation's display hints.
+      // ★ Starred, at This conversation; Escape closes it first. (A star's display hints come from starContext.)
       if($('ribbon-stars'))$('ribbon-stars').onclick=()=>openStars('conversation');
       doc.addEventListener?.('keydown',event=>{if(event.key==='Escape' && globalThis.opcItemStars?.listOpen?.()){event.preventDefault?.();event.stopPropagation?.();opcItemStars.closeList();}},true);
-      globalThis.opcItemStars?.setContext(()=>{
-        const s=state.session;if(!s)return null;
-        const manager=isOpenCode(s)?!!s.manager:realRole(s)==='manager' && role(s)!=='subagent';
-        return {title:sessionName(s),role:manager?'Manager':roleLabel(s) || undefined,program:sessionProgram(s) || undefined,
-          managerSession:(manager?globalThis.opcManagerOrder?.index?.(...managerNames(s)):typeof s.lineage?.managerSession==='string'?s.lineage.managerSession:null) || undefined};
-      });
       if($('ribbon-subagents'))$('ribbon-subagents').onclick=()=>setActivityHidden(!state.activityHidden);
       if($('ribbon-tools'))$('ribbon-tools').onclick=()=>{$('history-tools').checked=!$('history-tools').checked;$('history-tools').onchange();};
       if($('ribbon-thinking'))$('ribbon-thinking').onclick=()=>{

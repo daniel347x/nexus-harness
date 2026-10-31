@@ -916,6 +916,3 @@ body.embedded > header { display: none; }
 #item-stars .opc-stars-saved-note { margin:0; color:var(--running-text,#f0d39a); font-size:var(--fs-small,12px); }
 #item-stars .opc-stars-empty { margin:2px; color:var(--text-dim); }
 #history-ribbon #ribbon-stars { color:#ffd75e; }
-/* The module's short note (Starred · saved, or why not), over the viewer's top; never under the pointer. */
-.opc-star-note { position:fixed; z-index:95; left:50%; top:12px; transform:translateX(-50%); max-width:90vw; padding:5px 14px; border:1px solid #91baff; border-radius:999px; background:#283d5b; color:#fff; font-size:13px; pointer-events:none; box-shadow:0 2px 10px #0008; }
-.opc-star-note[data-error=true] { border-color:#ff8080; background:#4a1c1c; color:#ffd6d0; }
