@@ -68,9 +68,10 @@
       return r&&{node:r.node,y:r.node.getBoundingClientRect().top-c.top};};
     const held=m=>m&&Math.abs(m.node.getBoundingClientRect().top-el('conversation').getBoundingClientRect().top-m.y)<2;
     await load();
-    check('default ON: compact 🧠 in the chat row beside First; both modes named accessibly',el('thinking-mode').getAttribute('aria-pressed')==='true'&&
-      el('thinking-mode').nextElementSibling===el('first')&&/current round.*keep open/i.test(el('thinking-mode').getAttribute('aria-label'))&&
-      el('thinking-mode').getBoundingClientRect().width<=38&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    check('default ON: 🧠 in the chat row\'s closed ⋯ menu beside ↕ (default scroll box); both modes named accessibly',el('thinking-mode').getAttribute('aria-pressed')==='true'&&
+      el('chat-menu').hidden&&el('thinking-mode').parentElement===el('chat-menu')&&el('thinking-mode').nextElementSibling===el('thinking-height')&&
+      /current round.*keep open/i.test(el('thinking-mode').getAttribute('aria-label'))&&el('thinking-height').getAttribute('aria-pressed')==='false'&&
+      d.body.dataset.thinkingHeight==='box'&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
     check('cold: every earlier-round block closed, every current assistant/tool/final block open (including streaming)',
       !open(1)&&!open(1,4)&&!open(2)&&!open(4,3)&&open(6)&&open(7)&&open(7,1)&&open(9));
     check('tool-result user carriers do not start rounds; thinking is safe text and Following remains at the end',!row(8)&&open(7,1)&&
@@ -130,6 +131,61 @@
     check('viewed Claude sessions use the same keep-open manual memory',!open(13)&&open(1));
     await load();
     check('reload keeps the saved OFF mode but resets per-block choices',el('thinking-mode').getAttribute('aria-pressed')==='false'&&open(13)&&open(1));
+    // ↕ Thinking height, from the ⋯ menu, and the gap under a block scrolled mid-way.
+    const lines=Array.from({length:90},(_,i)=>'Long thinking line '+i).join('\n');
+    fx.events.push(ev(14,'user','Long question'),ev(15,'assistant','Long final answer. '.repeat(120),{thinking:[{blockIndex:0,availability:'stored',streaming:false,text:lines}]}),
+      ev(16,'user','A later question'),ev(17,'assistant','A later answer. '.repeat(150)));
+    await api.readChat();await until(()=>settled()&&block(15)&&row(17),'long block');
+    const pre=()=>block(15).querySelector('pre'),summary=()=>block(15).querySelector('summary'),box=()=>el('conversation').getBoundingClientRect(),cv=()=>el('conversation');  // the frame reloads: never the stale conv
+    const cs=(n,k)=>w.getComputedStyle(n)[k],gap=()=>block(15).getBoundingClientRect().bottom-1-pre().getBoundingClientRect().bottom;
+    pre().scrollTop=200;await sleep(20);
+    check('a block scrolled mid-way keeps an 8px gap under its last visible line, outside the scroller; border, background, margins and summary unchanged ['+
+      JSON.stringify({gap:gap(),scroll:pre().scrollTop,margin:cs(pre(),'marginBottom'),pad:cs(pre(),'paddingBottom')})+']',
+      pre().scrollHeight>pre().clientHeight+200&&pre().scrollTop===200&&Math.abs(gap()-8)<0.6&&cs(pre(),'paddingBottom')==='0px'&&
+      cs(block(15),'borderTopColor')==='rgb(47, 55, 69)'&&cs(block(15),'backgroundColor')==='rgb(26, 30, 39)'&&cs(block(15),'marginBottom')==='4px'&&
+      cs(summary(),'paddingTop')==='3px'&&cs(summary(),'paddingLeft')==='8px'&&cs(summary(),'position')==='static');
+    el('chat-more').click();
+    check('⋯ opens the menu, 🧠 and ↕ each showing their state',!el('chat-menu').hidden&&el('chat-more').getAttribute('aria-expanded')==='true'&&
+      el('thinking-mode').getAttribute('aria-pressed')==='false'&&el('thinking-mode').textContent.includes('keep open')&&el('thinking-height').textContent.includes('scroll box'));
+    // Read inside the block: the conversation's top 50px into it, its box scrolled 120px; the line there must stay put.
+    cv().scrollTop+=pre().getBoundingClientRect().top-box().top+50;pre().scrollTop=120;await sleep(30);api.state.follow=false;
+    const at=pre().scrollTop+box().top-pre().getBoundingClientRect().top;
+    el('thinking-height').click();await sleep(20);
+    const lineY=()=>pre().getBoundingClientRect().top+at-pre().scrollTop-box().top;
+    check('↕ full height: no inner scroller, the line being read stays at the top, the menu stays open showing ON, saved on the device ['+
+      JSON.stringify({at,lineY:lineY(),max:cs(pre(),'maxHeight')})+']',d.body.dataset.thinkingHeight==='full'&&cs(pre(),'maxHeight')==='none'&&
+      pre().scrollHeight<=pre().clientHeight+1&&Math.abs(lineY())<2&&!el('chat-menu').hidden&&el('thinking-height').getAttribute('aria-pressed')==='true'&&
+      el('thinking-height').textContent.includes('full height')&&fx.store.get('pane_m_v1:thinking_full_height')==='true'&&!api.state.follow);
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
+    check('Escape closes the ⋯ menu',el('chat-menu').hidden&&el('chat-more').getAttribute('aria-expanded')==='false');
+    cv().scrollTop+=pre().getBoundingClientRect().top-box().top+600;await sleep(30);api.state.follow=false;
+    const stuck=summary().getBoundingClientRect().top-box().top-cv().clientTop;
+    summary().click();await sleep(20);
+    check('full height: the Thinking row sticks at the top inside a long block, and folding from there leaves the block at the top ['+
+      JSON.stringify({stuck,after:block(15).getBoundingClientRect().top-box().top})+']',Math.abs(stuck)<2&&!open(15)&&Math.abs(block(15).getBoundingClientRect().top-box().top)<2);
+    summary().click();await sleep(20);
+    await load();
+    check('reload keeps full height (and the saved keep-open mode); an open block shows all its text',d.body.dataset.thinkingHeight==='full'&&
+      el('thinking-height').getAttribute('aria-pressed')==='true'&&open(15)&&cs(pre(),'maxHeight')==='none'&&pre().scrollHeight<=pre().clientHeight+1);
+    // Real touches (the device runner's trusted touchStart/touchEnd at the element's centre), as on an iPhone.
+    const touchAt=async(x,y,fallback)=>{if(!window.nativeTouchDriver){fallback();return;}const f=frame.getBoundingClientRect();
+      window.tapped=false;window.tapAt={x:f.left+x,y:f.top+y,kind:'touch'};await until(()=>window.tapped,'touch');await sleep(80);};
+    const touch=node=>{const r=node.getBoundingClientRect();return touchAt(r.left+r.width/2,r.top+r.height/2,()=>node.click());};
+    await touch(el('chat-more'));
+    check('a touch on ⋯ opens the menu ['+!!window.nativeTouchDriver+']',!el('chat-menu').hidden&&el('chat-more').getAttribute('aria-expanded')==='true');
+    await touch(el('thinking-height'));
+    check('a touch on ↕ flips it with the menu still open; Following stays at the end',d.body.dataset.thinkingHeight==='box'&&!el('chat-menu').hidden&&
+      el('thinking-height').getAttribute('aria-pressed')==='false'&&api.state.follow&&bottom());
+    await touch(el('thinking-height'));
+    await touchAt(box().left+40,box().bottom-70,()=>el('conversation').dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true})));
+    check('a touch outside, on the conversation, closes the ⋯ menu',el('chat-menu').hidden&&el('chat-more').getAttribute('aria-expanded')==='false'&&d.body.dataset.thinkingHeight==='full');
+    // Back to the scroll box while reading 300px into the block: its box opens at that line, which stays put.
+    cv().scrollTop+=pre().getBoundingClientRect().top-box().top+300;await sleep(30);api.state.follow=false;
+    const at2=box().top-pre().getBoundingClientRect().top,lineY2=()=>pre().getBoundingClientRect().top+at2-pre().scrollTop-box().top;
+    el('chat-more').click();el('thinking-height').click();await sleep(20);el('chat-more').click();
+    check('↕ back to the scroll box: the box opens scrolled to the line being read, which stays where it was ['+
+      JSON.stringify({at2,scroll:pre().scrollTop,lineY:lineY2()})+']',d.body.dataset.thinkingHeight==='box'&&cs(pre(),'maxHeight')!=='none'&&
+      pre().scrollTop>250&&Math.abs(lineY2())<2&&el('chat-menu').hidden&&fx.store.get('pane_m_v1:thinking_full_height')==='false');
     check('all transports stayed inert and scripts had no uncaught errors ['+fx.errors.join('; ')+']',fx.errors.length===0&&
       fx.requests.every(u=>!u.includes('/send')&&!u.includes('/tool-record')));
   } catch(e) { checks.push({name:e.message,passed:false}); }

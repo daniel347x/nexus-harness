@@ -3,7 +3,7 @@
 const phoneManager = (() => {
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
-  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round'};
+  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const OC_SID = /^ses_[A-Za-z0-9]{8,64}$/;
   // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
@@ -1294,12 +1294,51 @@ const phoneManager = (() => {
       state.thinkingMemory={conversation,latestUser:null,choices:new Map()};
     return state.thinkingMemory;
   }
-  function thinkingButton() {
-    const button=$('thinking-mode'), on=currentRoundThinking();
+  // A ⋯ menu switch: lit while on, its row naming the mode in force and what a tap changes.
+  function menuSwitch(button, on, label, caption, title) {
     button.setAttribute('aria-pressed',String(on));
-    button.title=on ? 'Thinking: current round (ON). Opens this round and folds earlier rounds. Tap for keep open (OFF).' :
-      'Thinking: keep open (OFF). Opens every block; your collapses stay. Tap for current round (ON).';
-    button.setAttribute('aria-label',button.title);
+    text(button.querySelector('.m-menu-label'),label); text(button.querySelector('small'),caption);
+    button.title=title; button.setAttribute('aria-label',title);
+  }
+  function thinkingButton() {
+    const on=currentRoundThinking();
+    menuSwitch($('thinking-mode'),on,on ? 'Thinking: current round' : 'Thinking: keep open',
+      on ? 'This round open, earlier ones folded · tap for keep open' : 'Every block open, your collapses kept · tap for current round',
+      on ? 'Thinking: current round (ON). Opens this round and folds earlier rounds. Tap for keep open (OFF).' :
+        'Thinking: keep open (OFF). Opens every block; your collapses stay. Tap for current round (ON).');
+  }
+  function fullThinking() { return setting(KEYS.thinkingFull,'false') === 'true'; }
+  // ↕ full height (m.css body[data-thinking-height]): how tall an open block is, beside 🧠's which blocks are open.
+  function thinkingHeightButton() {
+    const on=fullThinking();
+    document.body.dataset.thinkingHeight=on ? 'full' : 'box';
+    menuSwitch($('thinking-height'),on,on ? 'Thinking: full height' : 'Thinking: scroll box',
+      on ? 'Open blocks show all their text · tap for a scroll box' : 'Open blocks scroll inside 40% of the screen · tap for full height',
+      on ? 'Thinking height: full height (ON). An open block shows all its text. Tap for a scroll box (OFF).' :
+        'Thinking height: scroll box (OFF). An open block scrolls inside 40% of the screen. Tap for full height (ON).');
+  }
+  // @beacon[
+  //   id=opc-pane@phoneThinkingHeight,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=⋯ → ↕ Thinking height: flips the saved full-height switch (an open block shows all its text with no inner scroller, its Thinking row sticky; OFF is the 40% scroll box) without opening or folding anything. The text being read stays put on screen: the first visible line of the thinking block at the view's top (or of a box scrolled by hand) keeps its place, else the reading anchor; Following stays at the end.,
+  // ]
+  function toggleThinkingHeight() {
+    const chat=shown(), follow=state.follow, anchor=readingAnchor(), box=$('conversation'), view=box.getBoundingClientRect();
+    const inView=n=>{ const r=n.getBoundingClientRect(); return r.bottom > view.top && r.top < view.bottom; };
+    const pre=(anchor?.node.matches('details.m-thinking[open]') ? anchor.node.querySelector(':scope > pre') : null) ||
+      [...$('messages').querySelectorAll('details.m-thinking[open] > pre')].find(p=>p.scrollTop > 0 && inView(p)) || null;
+    // The block's first line in view: its offset in the text and its place on screen.
+    const held=pre && (r=>({at:pre.scrollTop+Math.max(0,view.top-r.top),y:Math.max(r.top,view.top)}))(pre.getBoundingClientRect());
+    saveSetting(KEYS.thinkingFull,fullThinking() ? 'false' : 'true'); thinkingHeightButton();
+    if (!chat) return;
+    if (follow) box.scrollTop=box.scrollHeight;
+    else if (held) {
+      if (!fullThinking()) pre.scrollTop=held.at;  // back in its box, the box opens at that line
+      const to=Math.round(box.scrollTop+pre.getBoundingClientRect().top+held.at-pre.scrollTop-held.y);
+      if (Math.abs(to-box.scrollTop) >= 1) box.scrollTop=to;
+    } else keepAnchor(anchor);
+    offerLatest(chat);
   }
   // @beacon[
   //   id=opc-pane@phoneThinkingMode,
@@ -1345,9 +1384,13 @@ const phoneManager = (() => {
         summary.addEventListener('click',event=>{
           event.preventDefault();
           if (shown() !== chat) return;
-          const follow=state.follow, anchor=readingAnchor(), open=!node.open;
+          const follow=state.follow, anchor=readingAnchor(), open=!node.open, box=$('conversation');
+          // Folded from its sticky Thinking row (full height), a block begun above the view comes to rest at its top.
+          const above=!open && node.getBoundingClientRect().top < box.getBoundingClientRect().top;
           thinkingMemory(chat).choices.set(key,open); node.open=open;
-          if (follow) $('conversation').scrollTop=$('conversation').scrollHeight; else keepAnchor(anchor);
+          if (follow) box.scrollTop=box.scrollHeight;
+          else if (above) box.scrollTop=Math.round(box.scrollTop+node.getBoundingClientRect().top-box.getBoundingClientRect().top);
+          else keepAnchor(anchor);
           offerLatest(chat);
         });
       }
@@ -1611,18 +1654,26 @@ const phoneManager = (() => {
     offerLatest(chat);
     return touched.length;
   }
-  // The row at the top of the conversation and where it sits, so rows placed above it leave the reading position.
+  // The row at the top of the conversation and where it sits, so rows placed above it leave the reading position; and
+  // within it, the row's first part still in view (head, a thinking block, the prose, a tool), so a thinking block
+  // folding or growing above that part in the same row (a full-height one can be screens tall) moves nothing either.
   function readingAnchor() {
     const top=$('conversation').getBoundingClientRect().top;
-    for (const node of $('messages').children) { const r=node.getBoundingClientRect(); if (r.bottom > top) return {node,y:r.top-top}; }
+    for (const row of $('messages').children) {
+      const r=row.getBoundingClientRect(); if (r.bottom <= top) continue;
+      const part=[...row.children].find(n=>{ const p=n.getBoundingClientRect(); return p.height > 0 && p.bottom > top; });
+      return {node:part || row,y:(part || row).getBoundingClientRect().top-top,row,rowY:r.top-top};
+    }
     return null;
   }
   // Writes only when the row actually moved: on iOS even a same-place write is computed from the page's late copy of the
-  // position, so mid-scroll it would pull the view back.
+  // position, so mid-scroll it would pull the view back. A part gone from its row falls back to the row.
   function keepAnchor(anchor) {
-    if (!anchor?.node.isConnected) return;
+    if (!anchor) return;
+    const [node,y]=anchor.node.isConnected && anchor.node.parentNode === anchor.row ? [anchor.node,anchor.y] : [anchor.row,anchor.rowY];
+    if (!node.isConnected) return;
     const box=$('conversation');  // whole pixels: WebKit drops a scroll position's fraction
-    const to=Math.round(box.scrollTop+anchor.node.getBoundingClientRect().top-box.getBoundingClientRect().top-anchor.y);
+    const to=Math.round(box.scrollTop+node.getBoundingClientRect().top-box.getBoundingClientRect().top-y);
     if (Math.abs(to-box.scrollTop) >= 1) box.scrollTop=to;
   }
   // While Dan's own scroll is moving (a finger dragging, a fling gliding on, the wheel), iOS WebKit owns the scroll position
@@ -2969,7 +3020,7 @@ const phoneManager = (() => {
   }
   function phoneOpenTune(executionId) {
     const row=state.managers.find(t=>mid(t) === executionId); if (!row) return;
-    setMoreMenu(false); setNewForm(false); $('draft').blur();
+    setMoreMenu(false); setChatMenu(false); setNewForm(false); $('draft').blur();
     const backend=backendOf(row);
     if (state.tune?.executionId !== executionId || state.tune?.backend !== backend)
       state.tune={executionId,backend,data:null,error:false,readError:null,
@@ -3119,6 +3170,15 @@ const phoneManager = (() => {
     $('ras-menu').hidden=true; $('refine-send').setAttribute('aria-expanded','false');
   }
   // @beacon[
+  //   id=opc-pane@setChatMenu,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The chat row's ⋯ (between ⤒ First and maximize, which stay in the row): a drop-down holding ＋ New Manager, ↳ new sub-session, the 🧠 current-round/keep-open switch and the ↕ full-height switch, each with its own id and handler. A launch item closes it as its form opens; a switch keeps it open, lit or not, showing the new mode. A tap outside, Escape, ⋯ again, a view change or the model sheet closes it.,
+  // ]
+  function setChatMenu(open) {
+    $('chat-menu').hidden=!open; $('chat-more').setAttribute('aria-expanded',String(open));
+  }
+  // @beacon[
   //   id=opc-pane@setRasMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
@@ -3215,11 +3275,11 @@ const phoneManager = (() => {
     // holds Start only while the OpenCode runtime is the one shown; switching to Claude is never held by it.
     const ocHeld=state.launch?.runtime === 'opencode' && newRuntime() === 'opencode';
     $('new-start').disabled=launching || ocHeld; text($('new-start'),launching ? 'Starting…' : 'Start');
-    $('new').dataset.busy=String(!!state.launch);
+    $('new').dataset.busy=String(!!state.launch); $('chat-more').dataset.busy=String(!!state.launch);  // ＋ pulses inside ⋯, so ⋯ does too
     if ($('sub-send')) { $('sub-send').disabled=state.launch?.phase === 'launching'; text($('sub-send'),state.launch?.phase === 'launching' ? 'Starting…' : 'Send'); }
   }
   async function phoneOpenNewManager() {
-    setMoreMenu(false); setSubForm(false); placeChoices('new-choices-slot'); setNewForm(true); showRuntimePanels();
+    setMoreMenu(false); setChatMenu(false); setSubForm(false); placeChoices('new-choices-slot'); setNewForm(true); showRuntimePanels();
     subStatus('');
     void loadFirstMessages(true).catch(e=>newStatus('Default first messages unavailable ('+e.message+'); a launch now sends none.',true));
     if (state.launch) return; // its own status line is already saying how the launch goes
@@ -3472,7 +3532,7 @@ const phoneManager = (() => {
   //   comment=Phone ↳ names the newest primary's next letter (also remembered Claude names when its host is down), opens the saved first-message draft with New Manager's shared runtime/model/thinking controls and clears the other box's external status. Send uses New Manager's launch and this text as its first message; the crisis route can be OpenCode/GPT.,
   // ]
   async function phoneOpenNewSub() {
-    setMoreMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
+    setMoreMenu(false); setChatMenu(false); setNewForm(false); placeChoices('sub-choices-slot'); setSubForm(true); subStatus(''); showRuntimePanels();
     notice('',false,'new-status');
     // Claude host down and no Claude chip listed: number from the Claude Managers this phone last saw as well.
     const remembered=state.claudeListError && !state.managers.some(t=>backendOf(t) === 'claude') ? rememberedClaudeNames() : [];
@@ -3885,7 +3945,7 @@ const phoneManager = (() => {
   const PHONE_VIEWS=['chat','programs','context','glimpse'];
   function showPhoneView(view) {
     stripLog?.record('view-request:'+view);
-    setMaximized(null); setMoreMenu(false); closeTune(); setRounds(false);
+    setMaximized(null); setMoreMenu(false); setChatMenu(false); closeTune(); setRounds(false);
     state.view=view;
     $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
     $('glimpse').hidden=view !== 'glimpse';
@@ -4534,9 +4594,11 @@ const phoneManager = (() => {
       $(group).addEventListener('click',event=>pickTune(key,event.target.closest?.('button')?.dataset.value));
     $('tune-oc-model').addEventListener('change',()=>pickOcModel($('tune-oc-model').value));
     $('tune-oc-variants').addEventListener('click',event=>pickOcVariant(event.target.closest?.('button')?.dataset.value));
-    $('new').addEventListener('click',()=>$('new-form').hidden ? void phoneOpenNewManager() : setNewForm(false));
+    // ⋯ in the chat row (setChatMenu): its launch items close it as they open (or close) their forms.
+    $('chat-more').addEventListener('click',()=>setChatMenu($('chat-menu').hidden));
+    $('new').addEventListener('click',()=>{ setChatMenu(false); return $('new-form').hidden ? void phoneOpenNewManager() : setNewForm(false); });
     $('new-close').addEventListener('click',()=>setNewForm(false));
-    $('new-sub').addEventListener('click',()=>$('sub-form').hidden ? void phoneOpenNewSub() : setSubForm(false));
+    $('new-sub').addEventListener('click',()=>{ setChatMenu(false); return $('sub-form').hidden ? void phoneOpenNewSub() : setSubForm(false); });
     $('sub-close').addEventListener('click',()=>setSubForm(false));
     $('sub-form').addEventListener('submit',event=>{event.preventDefault(); void paneActivity('launch',phoneLaunchNewSub)();});
     $('first-save').addEventListener('click',()=>void saveFirstMessages(false));
@@ -4551,9 +4613,10 @@ const phoneManager = (() => {
     // The menu closes on any tap outside it; Escape closes the menu, then the View, then New Manager.
     document.addEventListener('pointerdown',event=>{if (!$('more-menu').hidden && !event.target.closest?.('#m-more-menu, #m-more')) setMoreMenu(false);},true);
     document.addEventListener('pointerdown',event=>{if (!$('ras-menu').hidden && !event.target.closest?.('#m-ras-menu, #m-refine-send')) setRasMenu(false);},true);
+    document.addEventListener('pointerdown',event=>{if (!$('chat-menu').hidden && !event.target.closest?.('#m-chat-menu, #m-chat-more')) setChatMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
-      if (starsOpen()) opcItemStars.closeList(); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      if (starsOpen()) opcItemStars.closeList(); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
       else if (!$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
@@ -4593,6 +4656,7 @@ const phoneManager = (() => {
     $('rounds-starred')?.addEventListener('click',starredRounds);
     $('first').addEventListener('click',()=>void phoneFirst());
     thinkingButton(); $('thinking-mode').addEventListener('click',toggleThinkingMode);
+    thinkingHeightButton(); $('thinking-height').addEventListener('click',toggleThinkingHeight);
     // Only the Programs view (the same-origin sidebar frame) opens a session here.
     window.addEventListener('message',event=>{
       if (event.source !== $('programs-frame').contentWindow || event.origin !== window.origin) return;

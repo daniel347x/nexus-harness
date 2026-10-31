@@ -1481,7 +1481,7 @@ current behavior only.
   /api/claude/first-messages`, the Library's `app-marks/first-messages.json`, with its lock in WSL `lock_dir`; an empty box or
   **Restore defaults** returns to the built-in text): `{N}` is the Manager-Session number as written,
   `{letter}` the sub-session letter, `{name}` the whole name.
-* **↳ Sub-session** (beside ＋ New Manager; on the phone the green ↳ beside ＋) starts the next
+* **↳ Sub-session** (beside ＋ New Manager; on the phone ⋯ → ↳ New sub-session, under ＋) starts the next
   sub-session of the newest primary in Manager Sessions: its number is the highest listed, its
   letter the one after the highest letter that number already has (`a` when none; a skipped letter
   stays skipped; `static/manager-order.js` `nextSub`). It opens a box with the sub-session default
@@ -3014,7 +3014,7 @@ then the call's date and time and, when stored, how long it took, exactly as the
 (`✅ 2026-10-18 23:52:07 ET · took 1m 23s`). A live call's view rereads about once a second and its emoji flips
 📖 ↔ ⏳ while the time beside it stays, so the line never rewraps and the panes under it never jump.
 **Refresh** rereads the call; an open live call updates until settled; closing it stops reads. Thinking summaries with stored text are quiet
-**Thinking** disclosures; blocks with no stored text are not shown. **🧠**, beside ⤒ First in the chat's chip row,
+**Thinking** disclosures; blocks with no stored text are not shown. **🧠** (in the chat row's **⋯** menu, below)
 switches between **current round** (lit, ON by default) and **keep open** (OFF), saved per device.
 A round runs from your message through every assistant/tool step and the final answer, until your next message.
 Current round opens all its thinking, streaming or finished, and folds all earlier rounds when your next message appears.
@@ -3023,6 +3023,14 @@ never folds it automatically, and remembers your hand collapses across updates, 
 Both modes retain choices while this conversation is open (including same-conversation reconnects); another conversation
 or a page reload starts fresh. Switching modes reapplies its defaults. Paging back keeps the newest known round boundary,
 so earlier history does not reopen itself. The rule is shared by Manager chats and viewed sessions on both backends.
+🧠 decides which blocks are open; **↕** beside it in ⋯ decides how tall an open block is, saved per device
+(`pane_m_v1:thinking_full_height`): **scroll box** (OFF, the default) keeps it inside 40% of the screen with its own
+scroll, **full height** (ON) shows all its text with no inner scroller, its *Thinking* row staying at the top of the
+conversation while the block runs past, so a tap there folds it from anywhere and leaves it at the top. Either way the
+line being read stays where it is when ↕ flips (in a box, the box opens scrolled to it); Following stays at the end.
+The 8px under a block's last line sits outside its scroller, so a box scrolled mid-way still ends in a small gap
+above the reply. The reading anchor is the first part of the top row still in view (its head, a thinking block, the
+prose, a tool), so a block folding or growing above it in the same row moves nothing.
 This browser-only change activates with a `/m` reload, no server restart. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; the **↓ Latest** pill is always
 on screen at the bottom right of the conversation (grey while nothing is new; the conversation ends in
@@ -3092,7 +3100,7 @@ as a small pill over the editor's top right corner beside the thumb margin, coun
 **2 new** (red) for finished rounds not yet seen, **⋯** while one is under way (amber while its rows are
 unseen), a grey **Rounds** otherwise (it is always there); it pulses as material arrives, and its tap opens the same sheet, keyboard and caret kept. Only a
 window that reaches the conversation's end has a round under way (after ⤒ First or a round read around
-its position, the last rows' receipt lies beyond it). **⤒ First** (just left of ＋) is the desktop's ⤒ First: it reads the
+its position, the last rows' receipt lies beyond it). **⤒ First** (just left of ⋯) is the desktop's ⤒ First: it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page) and holds it
 still at the top, so the startup prompt can be copied with its ⧉; **↓ Latest** reopens the live
 newest window. **Scrolling past either end of what is loaded reads the next batch that way**, as
@@ -3144,7 +3152,14 @@ is polled through `control-receipt` by its `requestId` (after a reload too), nev
 refusal keeps the choice and says why. A sleeping or still-starting Manager's sheet explains and
 offers no Apply. Close, Escape or a touch outside closes it; the draft and Sends are untouched.
 
-**＋ New Manager** (the green ＋ at the right end of the Manager chips, beside maximize) is the
+**The chat row's ⋯.** Beside the Manager chips the row keeps only **⤒ First**, **⋯** and maximize, always in view.
+⋯ drops a small menu over the conversation: **＋ New Manager**, **↳ New sub-session**, **🧠 Thinking** (current round /
+keep open) and **↕ Thinking** (scroll box / full height), each row lit while its switch is on and naming the mode in
+force. A launch item closes the menu as its box opens; a switch keeps it open, showing its new state. A tap outside
+(touch or mouse), Escape, ⋯ again, another view or the model sheet closes it. While a launch is under way ⋯ pulses
+with ＋ inside it (`setChatMenu` in `m.js`).
+
+**＋ New Manager** (⋯ → New Manager) is the
 desktop's New Manager at phone size, with **Native Claude | OpenCode** runtime choice. OpenCode
 offers catalog model/thinking/persona, entirely from `/m`. Native Claude's form
 is pre-filled from the same
@@ -3155,7 +3170,7 @@ controls and honest refusals*). Both routes already sat behind the same origin p
 and its Send. The current Manager keeps running and the draft is untouched.
 The new Manager is selected in the chip row as soon as the host lists it, before it has any
 message, and its first message (the desktop's, above) goes out as soon as it is ready; if you chose
-another Manager meanwhile, your choice wins and nothing is sent. **↳** beside ＋ is the desktop's
+another Manager meanwhile, your choice wins and nothing is sent. **↳** (⋯, under ＋) is the desktop's
 ↳ Sub-session: the next letter of the newest primary chip, its first-message box with room for
 the reason, ＋'s own Runtime and *Model and thinking* under it (Claude by default), then **Send**.
 A page loaded while the Claude host is down lists no Claude chip, so ↳ also counts the Claude
@@ -3629,7 +3644,7 @@ cancelled touch or a touch elsewhere letting go); ⋯ → Strip diagnostics reco
 and copying its log), the View tab (lazy, unsandboxed, loaded once,
 Chat and draft kept, only receipts/controls polled while shown) and the Context view (the sliding four-tab row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
-last-known context rule), and ＋ New Manager (its place beside maximize, the defaults form, a
+last-known context rule), and ＋ New Manager (the row's ⤒ First · ⋯ · maximize, ⋯'s menu, the defaults form, a
 refused launch, the exact launch request, the new Manager selected before any message, a first
 Send waiting for it to be ready, another Manager chosen mid-launch winning), and the press-and-hold
 model/thinking sheet (the desktop's option lists, a moved finger cancelling, the swallowed tap,
@@ -3657,7 +3672,10 @@ and one opened from the Programs frame open the View tab (first load by `?handle
 (`run_phone_device_browser.cjs`): default current-round expansion, every assistant/tool/final block, streaming and
 hand collapses, folding prior rounds on the next user message, First/Latest and same-conversation resync, keep-open
 memory across repaint and re-created disclosures/rows, conversation isolation, saved mode after reload, paused anchors
-and Following at the end. `phone-paging.html` loads the actual `/m` page against a positional reader (a 450-row conversation, ≤100-row pages, deltas):
+and Following at the end; and the chat row's ⋯ menu with ↕ Thinking height: the 8px gap under a box scrolled mid-way
+(the block's look otherwise unchanged), full height and back with the line being read held in place, the sticky
+Thinking row folding a long block to the top, the saved choice after reload, and real touches opening the menu,
+flipping ↕ with it still open and closing it from the conversation (Escape too). `phone-paging.html` loads the actual `/m` page against a positional reader (a 450-row conversation, ≤100-row pages, deltas):
 the cold tail; a scroll the page made itself reading nothing; a touch near the top reading the 100 rows above, the row being
 read kept in place; pushing on to the very first message with every row on screen and nothing read past it; a live row
 arriving meanwhile (earlier pages kept, the badge new); ↓ Latest letting them go and scrolling up reading them again; a

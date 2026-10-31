@@ -546,9 +546,10 @@
     edit('Draft survives a stale read.');phoneFixture.eventQueue.push({status:'reload-required'});await api.readChat();await api.readChat();
     check('stale read re-lists/reloads same execution without dropping draft or choosing successor',api.state.target.executionId===A.executionId&&box.value==='Draft survives a stale read.'&&!!el('messages').querySelector('table'));
     // ⤒ First: the desktop's fromStart, one opening page from fromSeq 0, held still until ↓ Latest.
-    const firstButton=el('first'),plusButton=el('new');
-    check('⤒ First sits immediately left of ＋ New Manager in the Manager row',firstButton.nextElementSibling===plusButton&&firstButton.parentElement===plusButton.parentElement&&
-      firstButton.getBoundingClientRect().right<=plusButton.getBoundingClientRect().left+1&&Math.abs(firstButton.getBoundingClientRect().top-plusButton.getBoundingClientRect().top)<2&&
+    const firstButton=el('first'),moreButton=el('chat-more');
+    check('⤒ First sits in the Manager row just left of ⋯ and maximize, always in view',firstButton.nextElementSibling===moreButton&&moreButton.nextElementSibling===el('chat-max')&&
+      firstButton.parentElement===moreButton.parentElement&&!firstButton.closest('#m-chat-menu')&&!el('chat-max').closest('#m-chat-menu')&&
+      firstButton.getBoundingClientRect().right<=moreButton.getBoundingClientRect().left+1&&Math.abs(firstButton.getBoundingClientRect().top-moreButton.getBoundingClientRect().top)<2&&
       firstButton.getAttribute('aria-pressed')==='false');
     phoneFixture.firstPage={events:[event(0,'user','FIRST_PROMPT: you are the **Manager**.'),event(1,'assistant','First reply.')],hasMore:true,nextCursor:'after-first-page'};
     const beforeFirst=phoneFixture.requests.length;firstButton.click();await until(()=>el('messages').textContent.includes('FIRST_PROMPT'));
@@ -1493,15 +1494,20 @@
     const reconnectsBefore=phoneFixture.reconnects.length,defaultsReads=()=>phoneFixture.requests.filter(([u])=>u==='/api/claude/launch-defaults').length;
     // A launch adopted while a list read was already running is picked up by the next read.
     const settleLaunch=async()=>{await until(()=>api.state.launch?.phase!=='launching'&&!api.state.listBusy);if(api.state.launch)await api.loadManagers();};
-    // ↳ stays between ＋ and maximize; the chips keep the old half-row budget minus only the compact 🧠 and its gap.
-    check('＋ and ↳ sit at the right end of the Manager row beside maximize, the chips keeping the space to their left ['+[rect(nav).width,rect(plus).width,rect(el('new-sub')).width,rect(bar).width].join('; ')+']',
-      [...bar.children].map(n=>n.id||n.tagName).join('|')==='NAV|m-thinking-mode|m-first|m-new|m-new-sub|m-chat-max|m-new-form|m-sub-form'&&rect(plus).width>=34&&rect(el('new-sub')).width>=34&&
-      rect(nav).right<=rect(el('thinking-mode')).left&&rect(el('thinking-mode')).right<=rect(el('first')).left&&rect(plus).right<=rect(el('new-sub')).left&&rect(el('new-sub')).right<=rect(el('chat-max')).left&&
-      rect(nav).width>rect(bar).width*.5-rect(el('thinking-mode')).width-6&&form.hidden&&el('sub-form').hidden&&plus.getAttribute('aria-label')==='New Manager'&&el('new-sub').getAttribute('aria-label')==='New sub-session');
+    // The row keeps only ⤒ First, ⋯ and maximize beside the chips; ＋, ↳ and the two thinking switches are in ⋯'s menu.
+    check('the Manager row holds the chips, ⤒ First, ⋯ and maximize; ＋ and ↳ wait in the closed ⋯ menu ['+[rect(nav).width,rect(el('chat-more')).width,rect(bar).width].join('; ')+']',
+      [...bar.children].map(n=>n.id||n.tagName).join('|')==='NAV|m-first|m-chat-more|m-chat-max|m-chat-menu|m-new-form|m-sub-form'&&
+      [...el('chat-menu').children].map(n=>n.id).join('|')==='m-new|m-new-sub|m-thinking-mode|m-thinking-height'&&el('chat-menu').hidden&&
+      rect(nav).right<=rect(el('first')).left&&rect(el('first')).right<=rect(el('chat-more')).left&&rect(el('chat-more')).right<=rect(el('chat-max')).left&&rect(el('chat-more')).width>=34&&
+      rect(nav).width>rect(bar).width*.5&&form.hidden&&el('sub-form').hidden&&plus.getAttribute('aria-label')==='New Manager'&&el('new-sub').getAttribute('aria-label')==='New sub-session');
     edit('My first message for the new Manager.');box.blur();
+    await click('chat-more',()=>!el('chat-menu').hidden);
+    const menuRows=[...el('chat-menu').children].map(rect);
+    check('⋯ opens its menu under the row, on screen, with thumb-sized rows ['+menuRows.map(r=>Math.round(r.height)).join(',')+']',el('chat-more').getAttribute('aria-expanded')==='true'&&
+      rect(el('chat-menu')).top>=rect(bar).bottom&&rect(el('chat-menu')).left>=0&&rect(el('chat-menu')).right<=w.innerWidth+0.5&&menuRows.every(r=>r.height>=40)&&form.hidden);
     await click('new',()=>el('new-name').value==='Manager-Session-186');
-    check('tapping ＋ opens the phone form pre-filled from the desktop’s launch defaults, model and thinking folded away, no keyboard',
-      !form.hidden&&defaultsReads()===1&&el('new-model').value==='claude-opus-5-5'&&el('new-effort').value==='xhigh'&&!el('new-options').open&&
+    check('tapping ⋯ → New Manager closes the menu and opens the phone form pre-filled from the desktop’s launch defaults, model and thinking folded away, no keyboard',
+      el('chat-menu').hidden&&el('chat-more').getAttribute('aria-expanded')==='false'&&!form.hidden&&defaultsReads()===1&&el('new-model').value==='claude-opus-5-5'&&el('new-effort').value==='xhigh'&&!el('new-options').open&&
       el('new-choice').textContent==='claude-opus-5-5 · xhigh'&&d.activeElement!==el('new-name')&&plus.getAttribute('aria-expanded')==='true'&&
       rect(form).top>=rect(bar).bottom&&rect(form).left>=0&&rect(form).right<=w.innerWidth+0.5&&el('new-start').textContent==='Start');
     d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));

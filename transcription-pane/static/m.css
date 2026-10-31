@@ -102,18 +102,28 @@ button:disabled { opacity: .5; cursor: default; }
   background-image: linear-gradient(to bottom,
     color-mix(in srgb, var(--quota-week-color) calc(var(--quota-week, 0) * 60%), transparent) 0 38%,
     color-mix(in srgb, var(--quota-five-color) calc(var(--quota-five, 0) * 60%), transparent) 62% 100%); }
-/* ＋ New Manager, at the right end of the chip row in the desktop's New Manager green; its form
-   drops down over the conversation, so nothing below it moves. */
+/* The chip row's right end: ⤒ First, ⋯ and maximize, always in view. ⋯ holds ＋ New Manager, ↳ new sub-session and the
+   two thinking switches; the menu and the launch forms drop down over the conversation, so nothing below them moves. */
 #m-chat > .m-bar { position: relative; }
-/* ⤒ First, just left of ＋: the desktop's ⤒ First (the conversation's opening page). */
-#m-thinking-mode { flex: 0 0 34px; height: 34px; padding: 0; border-radius: 9px; font-size: 18px; line-height: 1; color: var(--dim); }
-#m-thinking-mode[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
+/* ⤒ First: the desktop's ⤒ First (the conversation's opening page). */
 #m-first { flex: 0 0 auto; width: 38px; height: 34px; padding: 0; border-radius: 9px; font-size: 19px; line-height: 1; color: var(--dim); }
 #m-first[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
-#m-new { flex: 0 0 auto; width: 38px; height: 34px; padding: 0; display: grid; place-items: center; border-radius: 9px;
-  background: #173326; border-color: #3f9e6a; color: #9fe3bb; }
-#m-new svg { width: 19px; height: 19px; }
-#m-new[aria-expanded="true"] { background: #1f4d37; color: #fff; }
+#m-chat-more { flex: 0 0 auto; width: 38px; height: 34px; padding: 0; display: grid; place-items: center; border-radius: 9px; color: var(--dim); }
+#m-chat-more svg { width: 19px; height: 19px; }
+#m-chat-more[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
+#m-chat-more[data-busy="true"] svg { animation: m-pulse 1.4s ease-in-out infinite; }
+/* The ⋯ menu: the composer ⋯ menu's look, one thumb-sized row per item; a switch's row is lit while it is on. */
+#m-chat-menu { position: absolute; z-index: 13; top: calc(100% + 6px); right: 0; width: min(310px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
+  border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
+#m-chat-menu button { display: grid; grid-template-columns: 26px 1fr; column-gap: 8px; align-items: center; width: 100%; padding: 8px 12px 8px 6px;
+  text-align: left; font-size: 16px; font-weight: 600; line-height: 1.3; border: 1px solid transparent; border-radius: 8px; background: transparent; }
+#m-chat-menu button:active { background: #283d5b; }
+#m-chat-menu button[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
+#m-chat-menu button[aria-expanded="true"] { color: #fff; background: #1f4d37; }
+.m-menu-icon { grid-row: 1 / span 2; display: grid; place-items: center; font-size: 19px; line-height: 1; }
+.m-menu-icon svg { width: 19px; height: 19px; }
+.m-menu-icon.m-launch { color: #9fe3bb; }
+#m-chat-menu small { grid-column: 2; display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
 #m-new[data-busy="true"] svg { animation: m-pulse 1.4s ease-in-out infinite; }
 #m-new-form { position: absolute; z-index: 12; top: calc(100% + 6px); right: 0; width: min(420px, 100%); display: flex; flex-direction: column; gap: 6px;
   padding: 10px 12px 12px; border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
@@ -127,10 +137,7 @@ button:disabled { opacity: .5; cursor: default; }
 #m-new-status { font-size: 13px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
 #m-new-status:empty { display: none; }
 #m-new-status[data-error="true"] { color: #ffbdad; }
-/* ↳ New sub-session, beside ＋: the same green; its first-message box drops down like New Manager's form. */
-#m-new-sub { flex: 0 0 auto; width: 34px; height: 34px; padding: 0; border-radius: 9px; font-size: 19px; line-height: 1;
-  background: #173326; border-color: #3f9e6a; color: #9fe3bb; }
-#m-new-sub[aria-expanded="true"] { background: #1f4d37; color: #fff; }
+/* ↳ New sub-session (⋯, under ＋): its first-message box drops down like New Manager's form. */
 #m-sub-form { position: absolute; z-index: 12; top: calc(100% + 6px); right: 0; width: min(420px, 100%); display: flex; flex-direction: column; gap: 6px;
   padding: 10px 12px 12px; border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
 #m-sub-text, #m-first-messages textarea { resize: vertical; font-size: 15px; line-height: 1.35; }
@@ -295,10 +302,16 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 .m-diff .opc-diff input { padding: 0; }
 .m-diff-note { margin: 0; padding: 7px 8px; border: 1px solid var(--line); border-radius: 5px; font-size: 12.5px; color: var(--faint); }
 
-/* Thinking: quiet, collapsed */
+/* Thinking: quiet, collapsed. The 8px under the text's last line is the pre's margin, outside its scroller, so a block
+   scrolled mid-way still ends in that gap rather than running into the reply below. */
 .m-thinking { margin: 2px 0 4px; border: 1px solid var(--thinking-border); border-radius: 4px; background: var(--thinking-bg); }
 .m-thinking > summary { padding: 3px 8px; font-size: 12.5px; font-weight: 600; color: var(--thinking-header); cursor: pointer; }
-.m-thinking pre { margin: 0; max-height: 40vh; max-height: 40svh; overflow: auto; padding: 0 8px 8px; font: 13.5px/1.45 system-ui, sans-serif; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--thinking-text); }
+.m-thinking pre { margin: 0 0 8px; max-height: 40vh; max-height: 40svh; overflow: auto; padding: 0 8px; font: 13.5px/1.45 system-ui, sans-serif; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--thinking-text); }
+/* ⋯ → ↕ full height (m.js thinkingHeightButton): an open block shows all its text, no inner scroller. Its Thinking row
+   stays at the top of the conversation while the block runs past it, so a long block folds from anywhere in it; its top
+   is less #m-conversation's 8px top padding, which a sticky offset counts from, so it sits flush at the visible edge. */
+body[data-thinking-height="full"] .m-thinking pre { max-height: none; overflow: visible; }
+body[data-thinking-height="full"] .m-thinking[open] > summary { position: sticky; top: -8px; z-index: 1; border-radius: 3px 3px 0 0; background: var(--thinking-bg); }
 
 /* Composer */
 #m-composer { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; }
