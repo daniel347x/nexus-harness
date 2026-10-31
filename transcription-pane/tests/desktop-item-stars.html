@@ -202,9 +202,14 @@
       inert.requests.slice(jumpStart).some(([url])=>url.startsWith('/api/history/events?')&&new URL(url,'http://x').searchParams.get('fromSeq')==='210')&&
       inert.stars[hkey].seq===443&&inert.posts.length===writes&&!inert.requests.slice(jumpStart).some(([url])=>/send|inspect|claude\/events/.test(url)));
     const callJump=await api.showStar(hcall,inert.stars[hcall]);await sleep(80);
-    record('desktop: already on screen in the other reader, a starred call flashes its exact History bar '+JSON.stringify({callJump,key:api.state.session?.key,flash:he('history-events').querySelector('.reveal-flash')?.className,notice:he('sessions-notice')?.textContent}),callJump&&api.state.session?.key===hs&&
-      he('history-events').querySelector('.reveal-flash')?.matches('.tool-bar')&&he('history-events').querySelector('.reveal-flash .tool-title')?.textContent==='Read'&&
+    record('desktop: already on screen in the other reader, a starred call flashes its exact History bar '+JSON.stringify({callJump,key:api.state.session?.key,flash:he('history-events').querySelector('.tool-bar.reveal-flash')?.className,notice:he('sessions-notice')?.textContent}),callJump&&api.state.session?.key===hs&&
+      he('history-events').querySelector('.tool-bar.reveal-flash .tool-title')?.textContent==='Read'&&
       inert.stars[hcall].seq===455&&inert.posts.length===writes);
+    // View and rounds pass a position and UUID, no item key. This control must also pass against the old code.
+    await api.browse({...hr,backend:'history',key:hs},null,null,{readOnly:true});
+    const plainJump=await api.showTurn({session:{title:hr.title,descriptor:{identity:'history:'+hs}},seq:5,uuid:'history-u5'});
+    record('desktop: the non-key View/rounds jump keeps its position-and-UUID path unchanged',plainJump&&
+      he('history-events').querySelector('.reveal-flash .event-prose')?.textContent.trim()==='History message 5'&&inert.posts.length===writes);
     check('actual scripts ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
   }catch(e){checks.push({name:e.message,passed:false});}
   window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,
