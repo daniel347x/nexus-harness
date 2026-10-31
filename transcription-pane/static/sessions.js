@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: History guards live writes ignores live pins and shows read-only current cards plus qualified also-live markers from the last loaded list. Reading/folds stay available; live menus margin stars keys and controls stay unchanged with menu holds and independent detail lanes.,
+  //   comment=Shared viewer/sidebar owner: History shares canonical session stars and program bookmarks while guarding live-work writes and placement; current cards stay read-only with qualified also-live markers. Menus margin stars and independent detail lanes remain shared on desktop and phone.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -84,6 +84,7 @@
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       showcase:{}, showcaseBusy:false, showcaseRevision:0, showcaseVersions:new Map(), showcaseQueues:new Map(),
+      bookmarks:{}, bookmarksBusy:false, bookmarkRevision:0, bookmarkVersions:new Map(), bookmarkQueues:new Map(), marksNextPoll:Date.now()+10000,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -820,8 +821,9 @@
     }
     // The row whose conversation is on screen, also after a restart re-issued every handle.
     function isSelected(row) { return !!state.session && !!row && isOpenCode(state.session)===isOpenCode(row) && (state.session.sessionRef===row.sessionRef || identityOf(state.session)===identityOf(row)); }
-    // Stars are durable unit membership, never the selected Manager's "pinned" placement.
+    // One conversation, one find-again star: History's permanent key is the live key too.
     function starKey(row) {
+      if(archived(row) && HISTORY_KEY.test(row.archived?.key || ''))return 'session:'+row.archived.key;
       if(isOpenCode(row) && /^ses_[A-Za-z0-9]+$/.test(row.id || ''))return 'session:opencode:'+row.id;
       const uuid=role(row)==='subagent'?row.parentUuid:row.uuid;
       if(!CLAUDE_UUID.test(uuid || ''))return null;
@@ -889,18 +891,66 @@
       }
     }
     // @beacon[
+    //   id=opc-pane@loadBookmarks,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=Read independent program bookmarks on the existing sidebar cadence in live and History; revisions and per-key queues prevent a delayed read replacing a newer toggle. Failures keep the last display; no stars cards or live membership reads.,
+    // ]
+    async function loadBookmarks() {
+      if(state.bookmarksBusy)return;
+      state.bookmarksBusy=true;const revision=state.bookmarkRevision;
+      try {
+        const data=await json('/api/bookmarks',{},Infinity);
+        if(data?.schemaVersion!==1 || !data.bookmarks || typeof data.bookmarks!=='object' || Array.isArray(data.bookmarks))throw Error('invalid bookmarks schema');
+        if(revision===state.bookmarkRevision && !state.bookmarkQueues.size)state.bookmarks=data.bookmarks;
+      } catch(_) {/* Keep the last bookmarks while the server is unavailable. */}
+      finally {state.bookmarksBusy=false;inventory();}
+    }
+    function bookmarkButton(key) {
+      const on=Object.hasOwn(state.bookmarks,key),button=element('span','🔖','program-bookmark');
+      button.dataset.bookmark=key;button.dataset.menuLabel=on?'Remove bookmark':'Bookmark';
+      button.title=(on?'Remove bookmark':'Bookmark this program')+' · find it again, live or in History; no Cards, live-list or trimming effect';
+      button.setAttribute('aria-label',button.dataset.menuLabel);button.setAttribute('aria-pressed',String(on));
+      pressable(button,()=>void toggleBookmark(key));return button;
+    }
+    // @beacon[
+    //   id=opc-pane@toggleBookmark,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=Shared live/History program bookmark toggle through /api/bookmarks alone. Per-key optimistic queues/revisions preserve newer toggles against late reads/replies and roll back failed writes; source switches never cancel a find-again mark. No stars cards showcase membership or trim writes.,
+    // ]
+    async function toggleBookmark(key) {
+      const previous=state.bookmarks[key],on=!Object.hasOwn(state.bookmarks,key),revision=++state.bookmarkRevision;
+      state.bookmarkVersions.set(key,revision);
+      if(on)state.bookmarks[key]={pinned_at:Date.now()/1000};else delete state.bookmarks[key];inventory(true);
+      const write=(state.bookmarkQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>json('/api/bookmarks',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})},Infinity));
+      state.bookmarkQueues.set(key,write);
+      try {
+        const data=await write;
+        if(data?.schemaVersion!==1 || !data.bookmarks || typeof data.bookmarks!=='object' || Array.isArray(data.bookmarks))throw Error('invalid bookmarks schema');
+        if(state.bookmarkVersions.get(key)===revision){if(Object.hasOwn(data.bookmarks,key))state.bookmarks[key]=data.bookmarks[key];else delete state.bookmarks[key];}
+      } catch(e) {
+        if(state.bookmarkVersions.get(key)===revision){if(previous)state.bookmarks[key]=previous;else delete state.bookmarks[key];}
+        notice('Bookmark was not saved: '+e.message,true);
+      } finally {
+        if(state.bookmarkQueues.get(key)===write)state.bookmarkQueues.delete(key);
+        inventory(true);
+      }
+    }
+    // @beacon[
     //   id=opc-pane@starButton,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Live-list durable ★ control only, absent in History: session menus say Star or Unstar with unchanged keys; program controls retain labels and card-group colours (red needs you green forgettable grey unjudged gold running).,
+    //   comment=Shared live/History session Star or Unstar control with canonical keys and margin marks; program stars remain live-only with their existing card-group colours. History never offers a program-star write.,
     // ]
     function starButton(key,program=false) {
-      if(state.archive || !key || state.starsAvailable!==true)return null;
+      if(!key || state.archive && (program || !key.startsWith('session:')) || state.starsAvailable!==true)return null;
       const on=Object.hasOwn(state.stars,key),button=element('span',on?'★':'☆','session-star');
       button.classList.toggle('starred',on);button.dataset.star=key;
       if(!program)button.dataset.menuLabel=on?'Unstar':'Star';
       const card=program && state.cards.byCore.get(key.slice(8));if(on && card)button.dataset.cardGroup=card.group;
-      button.title=(on?'Unstar':'Star')+' this '+(program?'program · shown in Favorite programs when not running':'session')+' · a star keeps its whole unit in the live list';
+      button.title=(on?'Unstar':'Star')+' this '+(program?'program · shown in Favorite programs when not running · keeps its whole unit in the live list':'session · find this conversation again, live or in History');
       if(on && card)button.title+='\n'+CARD_GROUP_NAMES[card.group]+' · '+card.reason;
       button.setAttribute('aria-label',(on?'Unstar':'Star')+' '+(program?'program':'session'));button.setAttribute('aria-pressed',String(on));
       pressable(button,()=>void toggleStar(key));return button;
@@ -927,14 +977,14 @@
     //   id=opc-pane@toggleStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Toggle one live session/program/subagent star; History blocks stale controls and not-yet-dispatched queued writes. Per-key queues/revisions retain overlapping-read/write ordering and local card refresh. SessionPins owns persistence; an older pane's 404 hides stars without hiding the list.,
+    //   comment=Toggle the same canonical session/subagent star in live or History through SessionPins; program stars and queued program writes stay live-only. Per-key queues/revisions preserve local ordering and rollback without replacing other marks; an older pane's 404 hides stars only.,
     // ]
     async function toggleStar(key) {
-      if(state.archive)return;
+      if(state.archive && !key?.startsWith('session:'))return;
       const previous=state.stars[key],on=!Object.hasOwn(state.stars,key),revision=++state.starRevision;
       state.starVersions.set(key,revision);
       if(on)state.stars[key]={pinned_at:Date.now()/1000};else delete state.stars[key];inventory();
-      const write=(state.starQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>state.archive?null:json('/api/pins',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})}));
+      const write=(state.starQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>state.archive && !key.startsWith('session:')?null:json('/api/pins',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})}));
       state.starQueues.set(key,write);
       try {
         const data=await write;
@@ -1907,9 +1957,9 @@
     //   id=opc-pane@favoritePaths,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Derives a transient leaf index from existing SessionPins session keys and the sidebar's own launch ancestors, including native-subagent stars by their parent key. No new store or poll; deliberately revealed native lists use the existing paged detail lane.,
+    //   comment=Derives transient session-star paths from canonical SessionPins keys and existing launch ancestors, including native subagents through their parent. The global fold alone adds bookmarked program roots as shown but collapsed; per-program paths ignore bookmarks. Native lists retain the existing detail lane.,
     // ]
-    function favoritePaths() {
+    function favoritePaths(includeBookmarks=false) {
       const leaves={shown:new Set(),open:new Set(),native:new Set()},tree=state.tree;
       const take=(key,row,parents,star=starKey(row))=>{
         const native=nativeFavorites(row);if(!Object.hasOwn(state.stars,star) && !native)return;
@@ -1918,21 +1968,57 @@
       };
       if(tree)for(const it of tree.byId.values())take(it.key,it.row,tree.ancestors.get(it.key) || [],it.backend==='opencode'?'session:opencode:'+it.id:starKey(it.row));
       for(const row of state.sidebarRoots || [])take('r:'+identityOf(row),row,[]);
+      if(includeBookmarks && tree)for(const p of tree.programs)if(Object.hasOwn(state.bookmarks,'program:'+p.core))leaves.shown.add(p.key);
       return leaves;
     }
     // @beacon[
     //   id=opc-pane@foldFavorites,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Live program/global ★ paths through foldSubtree and minimalOpen using session stars only; History does nothing. Collapse open trees first otherwise reveal minimal paths through bars folds paging and active-only overlays. Global resets narrower Show filters; no star or target mutation.,
+    //   comment=Shared program/global ★ paths through foldSubtree and minimalOpen: collapse first otherwise reveal starred sessions; global also shows bookmarked roots collapsed. History reads marked keys/ancestors and whole units through existing routes before folding, including unpaged bookmarks. Source switches discard late reads; no mark or target mutation.,
     // ]
-    function foldFavorites(root=null,entry=root) {
-      if(state.archive || !state.tree)return;
+    async function foldFavorites(root=null,entry=root) {
+      if(!state.tree)return;
       const reset=!root && ($('sessions-role').value || 'all')!=='all';
       if(reset){$('sessions-role').value='all';inventory(true);}
       const collapse=!reset && (root?viewOpen(root.key,root.live || root.active,entry):treeExpanded());
       if(collapse){if(root)foldSubtree(root,entry,false);else foldTree(true,sidebarOnly);return;}
-      const leaves=favoritePaths(),open=key=>minimalOpen(key,leaves),groups=new Set();
+      const h=state.archive;
+      if(h) {
+        // A page holds only the newest units. Read the marked conversations and then their units,
+        // not the whole archive. Transient sets are one click's work, never a cache or mark cleanup.
+        const units=new Set(root?['program:'+root.core]:[]),requested=new Set(),pending=[];
+        const enqueue=key=>{if(HISTORY_KEY.test(key || '') && !requested.has(key)){requested.add(key);pending.push(key);}};
+        const read=async query=>{
+          const data=await json('/api/history/sessions?'+new URLSearchParams(query),{signal:h.abort.signal},Infinity);
+          if(state.archive!==h)return null;
+          historyRows(data,query.unit?[{unit:query.unit}]:[]);return data;
+        };
+        if(!root)for(const key of Object.keys(state.stars))if(key.startsWith('session:'))enqueue(key.slice(8));
+        if(!root)for(const key of Object.keys(state.bookmarks))if(/^program:[A-Z0-9]{6}$/.test(key))units.add(key);
+        try {
+          while(pending.length) {
+            // Both existing route bounds apply: 80 keys and 4096 decoded query characters.
+            const batch=[];let length=0;
+            while(pending.length && batch.length<80 && length+pending[0].length+(batch.length?1:0)<=4096){const key=pending.shift();length+=key.length+(batch.length?1:0);batch.push(key);}
+            const data=await read({keys:batch.join(',')});if(!data)return;
+            for(const row of [...data.claude,...data.opencode]) {
+              const lin=row.lineage || row,core=lin.program;
+              if(/^[A-Z0-9]{6}$/.test(core || '')){units.add('program:'+core);continue;}
+              const parent=role(row)==='subagent'?'cc-'+row.parentUuid:lin.parentSeat || lin.parentId;
+              if(parent){const key=parent.startsWith('cc-')?'claude:'+parent:'opencode:'+parent;enqueue(key);}
+              else units.add('session:'+row.archived.key);
+            }
+            // An archived child can name an absent root; its whole unit is still addressable by that key.
+            for(const key of data.missing || [])units.add('session:'+key);
+          }
+          for(const unit of units)if(!await read({unit}))return;
+          if(state.archive!==h)return;
+          inventory(true);
+          if(root){root=state.tree.programs.find(p=>p.key===root.key);if(!root)return;entry={...root,groupKey:entry.groupKey};}
+        } catch(e) {if(state.archive===h)notice('Cannot show starred sessions: '+e.message,true);return;}
+      }
+      const leaves=favoritePaths(!root),open=key=>minimalOpen(key,leaves),groups=new Set();
       const apply=(scope,where)=>{foldSubtree(scope,where,open,{leaves,render:false});
         if(leaves.shown.has(scope.key)){groups.add(where.groupKey);activeOverlay(where)?.shown.add(scope.key);}};
       if(root)apply(root,entry);
@@ -2171,10 +2257,10 @@
     }
     function favoritesLabel() {
       const button=$('sessions-favorites');if(!button)return;
-      button.hidden=!!state.archive;
+      button.hidden=false;
       const collapse=($('sessions-role').value || 'all')==='all' && treeExpanded();
-      button.title=collapse?'Starred sessions: collapse open trees first; press again to open only the paths to starred sessions':
-        'Show starred sessions: open only their minimal paths across every program and freestanding tree (program stars do not count)';
+      button.title=collapse?'Starred sessions: collapse open trees first; press again for starred-session paths and bookmarked program roots':
+        'Show starred sessions and bookmarked programs: minimal session paths and collapsed bookmarked roots, including unpaged History units (program stars do not count)';
       button.setAttribute('aria-label',collapse?'Starred sessions: collapse trees first':'Show starred sessions');button.dataset.next=collapse?'collapse':'favorites';
     }
     // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click);
@@ -3199,7 +3285,12 @@
           if(expanded)for(const member of run.members)container.append(treeNode(member,entry));i+=n-1;
         }
       }
-      // A program row: its newest Conductor's stored label, core, Manager Session and size; open while live.
+      // @beacon[
+      //   id=opc-pane@programBlock,
+      //   slice_labels=opc-pane,opc-history,
+      //   kind=ast,
+      //   comment=One desktop/phone program row: stored title meters shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources. History retains read-only cards and hides program stars/showcase; live placement and program lifecycle stay unchanged.,
+      // ]
       function programBlock(p,groupKey) {
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
         state.treeDefaults.set(p.key,p.live || p.active);
@@ -3209,6 +3300,8 @@
         const facts=p.facts,name=element('span',p.title,'name-text');
         if(facts.nameFade!==null){name.classList.add('program-name-age');name.setAttribute('style','--program-name-fade:'+facts.nameFade*100+'%');}
         title.append(name);
+        if(Object.hasOwn(state.bookmarks,'program:'+p.core)){const mark=element('span','🔖','program-bookmark-mark');
+          mark.title='Bookmarked program · Remove bookmark in ⋯';mark.setAttribute('aria-label','Bookmarked program');title.append(mark);}
         const badge=rollupBadge(activityOf(p.key),{treeHidden:!open,agentsHidden:false});if(badge)title.append(badge);
         // The same scoped owner as the session controls: ◉ is always minimal, ⊟ closes everything,
         // and ⊞ explicitly opens every descendant and quiet bar. Auto remains program-only.
@@ -3233,8 +3326,8 @@
           const kept=[...state.auto].slice(-PROGRAM_AUTO_MAX);state.auto=new Set(kept);storeList(PROGRAM_AUTO,kept);
           if(autoOn)inventory();else foldTo(minimalOpen);
         });
-        title.append(fold);if(!state.archive)title.append(favorites);
-        const rare=[shut,expand,auto,programHeading(p,head,name),starButton('program:'+p.core,true),showcaseButton('program:'+p.core)];
+        title.append(fold,favorites);
+        const rare=[shut,expand,auto,programHeading(p,head,name),starButton('program:'+p.core,true),showcaseButton('program:'+p.core),bookmarkButton('program:'+p.core)];
         if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
           card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';rare.push(card);}
         const meters=element('span',undefined,'program-meters');
@@ -3545,12 +3638,12 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads visual showcase pins, stars and program cards, never Workflowy, beside Manager-family placement. First-page host load, old-server fallback and deliberate native history retain their existing paths; failures retain rows.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads visual pins session stars program bookmarks and cards, never Workflowy, beside Manager-family placement. First-page host load old-server fallback and native history keep their existing paths.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
       state.inventoryBusy=true;
-      void loadShowcase();void loadStars();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
+      void loadShowcase();void loadStars();void loadBookmarks();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
       try {
@@ -3657,7 +3750,7 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE live/History source switch: freeze positive backend-qualified identities from both loaded live lists supersede reads clear row/detail caches and dismiss actions/cards. History hides live favorites Undo and Pinned-only but reads local cards; refresh keeps the snapshot. Conversation/Send unchanged.,
+    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars and bookmarks but keeps program stars Undo Pinned-only and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
     // ]
     function useSource(history) {
       closeActionMenu();closeProgramCards();
@@ -3678,13 +3771,33 @@
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();
-      if(history)void loadProgramCards();
+      if(history){state.marksNextPoll=Date.now()+10000;void loadStars();void loadBookmarks();void loadProgramCards();}
+    }
+    // @beacon[
+    //   id=opc-pane@historyRows,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=The one archived-row ingestion for paged units and show-starred key/unit reads: validate the History envelope deduplicate canonical keys and fill the existing telemetry/turn caches. Full-unit identities join the existing page inventory without moving its cursor; no live reads or mark writes.,
+    // ]
+    function historyRows(data,units=data?.units || []) {
+      const h=state.archive;
+      if(!h || data?.schemaVersion!==1 || data.backend!=='history' || !['complete','empty'].includes(data.status) ||
+          !Array.isArray(data.claude) || !Array.isArray(data.opencode))throw Error('invalid History rows');
+      const now=Date.now(),have=new Set([...state.inventory,...state.oc.rows].map(r=>r.archived?.key));
+      const fresh=units.filter(u=>typeof u?.unit==='string' && !h.seen.has(u.unit));for(const u of fresh)h.seen.add(u.unit);
+      const claude=data.claude.filter(r=>archived(r) && ref(r.sessionRef) && Array.isArray(r.scopes) && !have.has(r.archived?.key));
+      const opencode=data.opencode.filter(r=>archived(r) && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id || '') && !have.has(r.archived?.key));
+      for(const r of [...claude,...opencode]){const sid=r.executionId || r.id;if(typeof sid==='string' && Array.isArray(r.telemetry?.segments))state.tele.set(sid,r.telemetry);}
+      for(const r of opencode){const f=r.turnFacts;if(f?.status==='complete')state.ocTurns.set(r.id,{data:{firstAt:f.firstAt,lastAt:f.lastAt},sig:ocTurnSig(r),at:now});}
+      if(data.claude.length || data.opencode.length)h.units.push(...fresh);
+      state.inventory=[...state.inventory,...claude];state.oc={rows:[...state.oc.rows,...opencode],status:'complete',error:null,stale:false,observedAt:now};
+      state.inventoryAt=now;state.listWindowDays=null;
     }
     // @beacon[
     //   id=opc-pane@historyPage,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=Reads the next /api/history/programs page (before = the last nextBefore) while 📦 History is the source: whole units newest first, each unit exactly once, no byte cap (a unit is never split); its rows join state.inventory/state.oc, their stored telemetry and OpenCode turn facts fill the renderers' detail caches, so nothing live is read; a stale answer after a switch is dropped.,
+    //   comment=Reads the next whole-unit History page newest first and joins it through historyRows, deduplicating units or rows already reached by show-starred without skipping unmarked members or moving the page cursor. Stored detail caches only; no live reads and a source switch drops late answers.,
     // ]
     async function historyPage() {
       const h=state.archive;if(!h || h.busy || (h.status && !h.more))return false;
@@ -3694,16 +3807,8 @@
         if(state.archive!==h)return false;
         if(!data || data.schemaVersion!==1 || data.backend!=='history' || !['complete','empty'].includes(data.status) || !Array.isArray(data.units) ||
           !Array.isArray(data.claude) || !Array.isArray(data.opencode) || (data.hasMore && !ref(data.nextBefore)))throw new Error('invalid History page');
-        const now=Date.now(),have=new Set([...state.inventory,...state.oc.rows].map(r=>r.archived?.key));
-        const fresh=data.units.filter(u=>typeof u?.unit==='string' && !h.seen.has(u.unit));for(const u of fresh)h.seen.add(u.unit);
-        const claude=data.claude.filter(r=>archived(r) && ref(r.sessionRef) && Array.isArray(r.scopes) && !have.has(r.archived?.key));
-        const opencode=data.opencode.filter(r=>archived(r) && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id || '') && !have.has(r.archived?.key));
-        for(const r of [...claude,...opencode]){const sid=r.executionId || r.id;if(typeof sid==='string' && Array.isArray(r.telemetry?.segments))state.tele.set(sid,r.telemetry);}
-        for(const r of opencode){const f=r.turnFacts;if(f?.status==='complete')state.ocTurns.set(r.id,{data:{firstAt:f.firstAt,lastAt:f.lastAt},sig:ocTurnSig(r),at:now});}
-        h.units.push(...fresh);state.inventory=[...state.inventory,...claude];
-        state.oc={rows:[...state.oc.rows,...opencode],status:'complete',error:null,stale:false,observedAt:now};
+        historyRows(data);
         Object.assign(h,{next:data.hasMore?data.nextBefore:null,more:!!data.hasMore,status:data.status,total:data.total || null,lastSweepAt:data.archive?.lastSweepAt ?? null});
-        state.inventoryAt=now;state.listWindowDays=null;
         message('sessions-status','📦 History · '+data.status+' · '+h.units.length+' of '+(data.total?.units ?? '?')+' units loaded · '+(data.total?.sessions ?? '?')+' sessions archived · newest first');
         return true;
       } catch(e) {if(state.archive===h)h.error=String(e.message || e).slice(0,200);return false;}
@@ -5472,13 +5577,14 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing poll clock keeps local cards on the sidebar's ten-second cadence including History; no Workflowy or extra timer. History otherwise reads no live sidebar data. Host/activity Manager glances and optional details retain independent lanes; conversation paging is unchanged.,
+    //   comment=The existing poll clock refreshes local cards and History's shared session stars/program bookmarks on the sidebar's ten-second cadence with no extra timer. History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
       if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
       // Card files are local and must not wait behind a minutes-long inventory or conversation page.
       if(Date.now()>=state.cards.nextPoll)void loadProgramCards();
+      if(state.archive && Date.now()>=state.marksNextPoll){state.marksNextPoll=Date.now()+10000;void loadStars();void loadBookmarks();}
       if(state.pollBusy)return;state.pollBusy=true;
       try {
         // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).
@@ -5750,7 +5856,7 @@
     }
     globalThis.opcItemStars?.setContext?.(starContext);
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
-      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,
       compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey};

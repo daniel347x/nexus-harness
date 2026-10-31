@@ -41,6 +41,30 @@ serializes their transactions. There is no lock file, source cache, retry loop,
 retention cap or TTL. Telemetry uses `oc_telemetry`'s own existing read-only
 sources and incremental cache.
 
+## Reading and marking History
+
+The Manager App's **📦 History** draws archived conversations through the same
+desktop sidebar and phone Programs tree. Conversation content stays read-only.
+**⋯ → Star / Unstar** and the lit margin **★** share the live conversation's
+one `SessionPins` entry: `session:` + `archived.key`, including Claude subagents
+and OpenCode children. A session ★ means “find this again”, trimmed or not.
+Reads, lists, sweeps and live-universe selection never prune stars or bookmarks
+because a conversation or program is no longer live.
+
+A program's **⋯ → Bookmark / Remove bookmark** sets the separate **🔖** in
+both sources; its row carries a small 🔖. `Bookmarks` and `/api/bookmarks` use
+only `program-bookmarks.json`, keys `program:CORE`, with no effect on Cards,
+live-list inclusion or trimming. History keeps program ★, 📌, Keep/Clear, Undo
+and card editing live-only; a current local card can be read without editing.
+
+The per-program and global **★ Starred sessions** first collapse open trees,
+then reveal the minimal paths to starred sessions across the whole archive,
+including units not yet paged in. Existing `sessions?keys=` batches and whole-unit
+reads bring in those paths without advancing Show more. Globally, bookmarked
+programs also appear as collapsed roots, even without a starred session; the
+per-program fold is unchanged by a bookmark. Shared ★/🔖 reads follow the
+ordinary ten-second sidebar cadence, so another view needs no reload.
+
 ## Commands
 
 Run commands through the launcher, from the checkout you want to use:
@@ -243,7 +267,7 @@ select these files and WSL locks (lock paths are relative to `lock_dir`):
 |---|---|---|
 | ★, Keep and retained entries | `session-pins.json` | `session-pins.json.lock` |
 | 📌 visual pins | `sidebar-showcase.json` | `sidebar-showcase.json.lock` |
-| 🔖 program bookmarks (written from U5 on) | `program-bookmarks.json` | `program-bookmarks.json.lock` |
+| 🔖 program bookmarks | `program-bookmarks.json` | `program-bookmarks.json.lock` |
 | Display names | `session-names.json` | `session-names.json.lock` |
 | Saved first messages | `first-messages.json` | `first-messages.json.lock` |
 | View's recent roots | `view-roots.json` | `view-roots.json.lock` |

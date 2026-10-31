@@ -352,7 +352,8 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 ### History page and API
 
 `sessions.html`/`sessions.js` are same-origin, no-store, shared by the
-embedded and standalone views. Browsing is read-only; stars, Keep, Clear and Undo change only the local pin store.
+embedded and standalone views. Conversation browsing is read-only; stars, Keep, Clear and Undo change only the shared
+★ store, and program bookmarks change only the separate 🔖 store.
 **Sidebar:** opening reads the bounded **host summary** inventory, not native transcripts.
 The server's one universe keeps whole programs (both backends) and freestanding sessions with
 their children: live/waiting, starred, active within the view window, or an unsealed program
@@ -429,6 +430,11 @@ the selection without changing saved folds. Desktop and phone Programs use this 
 `showcase.py` store is `app-marks/sidebar-showcase.json` in the Manager Library, with its lock in WSL `lock_dir`, shared by both devices
 and retained across pane restarts. It keeps pinned whole units available outside the live age window,
 without starring them or changing lifecycle. Other devices pick up changes on the list's usual cycle.
+**🔖 Program bookmarks mean “find this again”.** Every program's **⋯ → Bookmark / Remove bookmark** works in
+the live list and 📦 History, desktop and phone Programs; a bookmarked row carries a small 🔖. The independent
+`Bookmarks` store writes only the Library's `app-marks/program-bookmarks.json`, keys `program:CORE`, with its
+WSL lock. It never changes program ★, 📇 Cards, live-list inclusion (`universe`) or trimming. No confirmation,
+cap or expiry; a second tap removes the bookmark. Both sources read this same store on the ordinary sidebar cycle.
 **Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
 forgettable**, grey for **Not yet judged**, and ordinary gold for **Running**. A program heading
 with a local card has **📇** in its **⋯** menu: one click opens its short **Purpose · Result · Owed**
@@ -468,14 +474,23 @@ entry (or a reload) returns to the live list. An archived conversation opens rea
 or in Chat through Read › (phone): its prompts, answers and a one-line preview of each tool call (no thinking), its
 older turns as Dan scrolls, a call's **↳ Open child conversation** opening the archived child; it is never a Send,
 Refine, Inspect or context target. Before the first sweep the list says the archive is empty.
-History hides live program/session stars, 📌 pins, Rename and the per-program/global ★ show-starred controls;
-their write paths are inert there too. Read ›, glances, Copy, folds, filters and Show more remain available.
+History session rows show the same lit **★** margin mark and **⋯ → Star / Unstar** as their live counterparts,
+trimmed or not: one conversation, one `session:` + `archived.key` in `SessionPins` through `/api/pins`.
+The per-program **★ Starred sessions** and global button work across the whole archive, not just loaded pages:
+after collapsing open trees, they reveal the minimal paths to every starred session. The existing
+`/api/history/sessions?keys=` reads (at most 80 keys and 4096 query characters per batch), then whole-unit reads,
+bring unpaged units and ancestors in first without moving the ordinary Show more cursor. A key not archived yet
+is quietly absent. Globally, bookmarked programs also appear as collapsed roots with their small 🔖, even with no
+starred session; a bookmark does not change its own program's session-star fold.
+History keeps program **☆/★**, **📌**, Rename, Keep/Clear, Undo and card editing unpressable; their write paths
+stay inert there too. Read ›, glances, Copy, folds, filters and Show more remain available.
 Live 📌 pins never place archived copies in Pinned; Pinned-only is hidden in History (a prior selection returns to every session).
 Each program with a local 📇 card can open its current Purpose, Result and Owed read-only (not an archived snapshot),
 using the same pop-over/phone sheet, with no Keep, Clear, Undo, editing or fresh Workflowy heal. Local card metadata
-refreshes on the existing ten-second cadence. A quiet **also live** marks an archived unit seen in this browser's last
+and shared ★/🔖 marks refresh on the existing ten-second sidebar cadence, so a mark set in the other view appears
+without reloading. No mark is pruned because its conversation or program is no longer live. A quiet **also live** marks an archived unit seen in this browser's last
 loaded live list, frozen when entering History; it makes no extra live read. An absent mark does not mean trimmed.
-These History controls/cards/markers activate with a desktop and phone page reload only; no pane restart.
+The bookmark route needs the guarded pane-server restart; then reload desktop and phone pages for these controls.
 Activate with the Manager's guarded host restart (`program_activity` in health `implemented`),
 `transcription-pane/start.sh restart` (view/pins routes and independent caches), then a desktop
 and phone page reload. Before the host restart, a slow settings-window list supplies idle
@@ -630,7 +645,7 @@ Claude and OpenCode rows, with a common left gutter; every line of the entry und
 twin, glance) starts `--row-cont-indent` (16px) further right, just past a child session's name, so an entry's details
 read as its own. The second line is one point larger and a little brighter
 (phone Programs and glare follow). Only starred sessions show a lit **★**, hung in the left margin so names still line up;
-**⋯ → Star / Unstar** uses the same session star on desktop and phone. Program stars and Favorites controls are unchanged.
+**⋯ → Star / Unstar** uses the same session star on desktop and phone, in the live list and 📦 History.
 The desktop **▤** conversation opener stays exposed; on phone, use **⋯ → Read ›**. The right-hand **⋯** also holds **✎ Rename** (desktop Claude only),
 **⧉ Copy**, **💬 Glance**, and **◉ · ⊞** on every row with sessions beneath it (both backends,
 programs and freestanding trees). The row's **◉** first
@@ -790,7 +805,7 @@ paths and the sections drawing them. The phone steps by tap count; desktop reads
 Global **⋯** holds **⟳ Refresh** and **📇 Cards**; there is no global expand-all.
 Each program keeps **◉** exposed: close everything, then open only the paths to busy or waiting sessions.
 Its right-side **⋯** holds **⊟ Collapse everything**, **⊞ Expand everything**, **auto**, its durable program
-**☆/★**, **📌**, the one-line heading toggle and **📇** where a card exists. The same menus work on desktop
+**☆/★**, **📌**, **🔖 Bookmark / Remove bookmark**, the one-line heading toggle and **📇** where a card exists. The same menus work on desktop
 and phone; phone targets are at least 44 px high. Choices close the menu; Escape or a tap outside dismisses
 it, arrow keys move between its actions, and background list replacement waits while it is open.
 **⊟** closes every expander and quiet bar; reopening shows only the first level. **⊞** opens every descendant
@@ -994,6 +1009,11 @@ handling; no cross-origin OPTIONS grant; no-store):
   `{schemaVersion:1,key,pinned:<Boolean>}` and returns the same envelope. Same canonical
   program/session keys and `/m` origin policy as stars, but never the ★ file or card API.
   No cap, expiry or confirmation. Missing file means empty; repeated pin keeps its timestamp.
+- `GET /api/bookmarks` — `{schemaVersion:1,bookmarks:{"program:CORE":{pinned_at:<epoch seconds>}}}` from
+  `Bookmarks` in the Library's `app-marks/program-bookmarks.json`, with its WSL lock. `POST /api/bookmarks`
+  takes exactly `{schemaVersion:1,key,pinned:<Boolean>}`; only `program:CORE` keys are valid. Same `/m`
+  origin policy as stars; no query, cap, expiry or confirmation. A repeat set keeps its timestamp; unset deletes
+  outright. Both views use this one store, with no Cards, live-universe or trim effect and no liveness pruning.
 - `GET /api/item-stars` — `{schemaVersion:1,revision,stars:{key:entry}}`, the active ☆ item favorites (single
   messages and tool calls) from `item-favorites/index.json` in the Manager Library (settings `library_dir`; the
   lock file stays in WSL `lock_dir`). `?rev=R` answers `{unchanged:true}` while the index is the same;
@@ -1153,6 +1173,8 @@ null, `lifecycle: "ended"`, history-only `capabilities` (`subagents` when archiv
 `archived: {key, archivedAt, prunedAt}` and `telemetry` (stored at archive time). `sessionLabel`/`nameSource` come
 from the stored chosen name, `turnFacts` from `turn_facts_json`. `programs` and `sessions` never decode a
 conversation body; `glance` and `events` parse only the turns they show.
+Session ★ keys remain `session:` + `archived.key` for Claude main/subagent and OpenCode main/child rows alike;
+the archive stores no second star or bookmark state. Reading any source never prunes either mark store by liveness.
 
 ### Reader and index limits
 
@@ -3154,7 +3176,8 @@ the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js`
 mode, not a copied program renderer: no targeting, rename, launch or CodeNomad focus actions are
 wired there, and a conversation opens only in the phone's own Chat (**Read ›**, below). Fold/filter
 choices stay local display preferences; ★, Keep, Clear and Undo write only the shared pin store
-through `/api/pins` and `/api/program-cards/{clear,restore}`. The coloured stars, 📇 single card and
+through `/api/pins` and `/api/program-cards/{clear,restore}`; 🔖 program bookmarks use only `/api/bookmarks`.
+History shares session ★ and 🔖 while keeping the live-work controls unavailable, as above. The coloured stars, 📇 single card and
 📇 Cards list work as on desktop (above), with thumb-sized Keep/Clear buttons and a sheet that
 covers the whole screen, not just the Programs frame. On the phone a tap
 anywhere on a row with sessions under it (a program-name row or any session row) opens or closes
@@ -3172,16 +3195,17 @@ home sections, keeping Running now open; **Show running** then opens only what i
 or waiting, by the desktop's own per-program fold-to-active rule, applied to every program and
 freestanding tree, with only the sections that draw that work left open.
 Program and session **⋯** menus share **⊞** expand-all and the existing scoped folds on both devices.
-The star and **Read ›** stay exposed on session rows; the other actions are touch-sized in the menu.
+Session rows show a lit ★ in the margin; **Star / Unstar** and **Read ›** are touch-sized actions in **⋯**.
 **★ Starred sessions** stays exposed globally and beside **◉** on every program root. It reads the
-existing session stars only (Conductors, workers, lead seats, helpers and native subagents), never
+existing session stars (Conductors, workers, lead seats, helpers and native subagents), never
 the program's own favorite star. Like the row ◉ toggle: with trees open, the first press collapses;
 press again to open only the minimal paths to the starred sessions, leaving quiet subtrees collapsed.
 The global button works across programs and freestanding trees, unfolding their sections and reaching
-older paged entries; from any narrower Show filter it returns to Show: every session and reveals
-the paths immediately. Active-only uses its existing page-only overlay. Quiet bars never swallow a
+older paged entries, including archived units not yet read in 📦 History; from any narrower Show filter it returns
+to Show: every session and reveals the paths. Globally it also shows bookmarked program roots collapsed, even
+without a starred member; per-program folds still select session stars only. Active-only uses its existing page-only overlay. Quiet bars never swallow a
 revealed target. Native child lists use the existing paged discovery queue. This is a fold action,
-not a favorites mode or another store; ◉ and auto still use busy/waiting alone, and starring is unchanged.
+not a favorites mode or another star store; ◉ and auto still use busy/waiting alone.
 On a phone-sized frame (either dimension under 500 CSS px, the compact draft's breakpoint; an iPhone
 upright or sideways, maximized or not) the pinned Manager family folds into **one thin line** above the
 list, so the programs get the screen: *▸ 3 Managers: Manager-Session-230, Manager-Session-230-a, …*
