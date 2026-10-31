@@ -2,10 +2,11 @@
 
 // What is NEW to the reader of a conversation view: which rows have been seen, and which ROUNDS (the run of rows that
 // ends in one end-of-turn receipt) are still unseen above or below the reading position, for the ↓ Latest pill of the
-// phone (m.js) and the desktop viewer (sessions.js) and the rounds pop-up it opens. See createSeenTracker.
+// phone (m.js) and the desktop viewer (sessions.js) and the rounds pop-up it opens, which lists every round of the
+// conversation. See createSeenTracker.
 (() => {
-  const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, RECENT = 3, pulses = new WeakMap(), ledgers = new Map();
-  const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], recent: [], live: null});
+  const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, pulses = new WeakMap(), ledgers = new Map();
+  const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], live: null});
   const inert = Object.freeze({enabled: false, track: () => false, seenAll() {}, isSeen: () => true, below: () => 0,
     tally: () => ({count: 0, final: 0}), rounds: () => none});
   const said = text => typeof text === 'string' && !!text.trim();
@@ -52,12 +53,13 @@
     const user = rows.find(row => row.kind === 'user' && said(row.text));
     return user ? {icon: '💬', kind: 'you', label: firstLine(user.text)} : null;
   }
-  // One round's facts, from its rows in order (marks and displayed rows; a displayed row carries its node) and its
-  // receipt (null while it streams): its final reply (the last settled assistant prose with no tool call, and no
-  // message of Dan's, after it), the row it is judged and jumped by (the final; without one, its last displayed row; a
-  // streaming round's first), what woke it, its first line, its tool calls and its times.
+  // One round's facts, from its rows in order (marks and displayed rows; a displayed row carries its node, or, read from
+  // the conversation's outline and not on the page, says shown) and its receipt (null while it streams): its final reply
+  // (the last settled assistant prose with no tool call, and no message of Dan's, after it), the row it is judged and
+  // jumped by (the final; without one, its last displayed row; a streaming round's first), what woke it, its first line,
+  // its tool calls and its times. The same judgement by position whether or not a row is on the page.
   function summarize(rows, end, whole, tasks) {
-    const content = rows.filter(row => row.node);
+    const content = rows.filter(row => row.node || row.shown);
     let final = null;
     for (let i = content.length - 1; i >= 0; i--) {
       const row = content[i];
@@ -65,7 +67,7 @@
       if (row.kind === 'assistant' && said(row.text) && !(row.partial && !end)) { final = row; break; }
     }
     const times = rows.map(row => row.time).filter(Number.isFinite), spoke = [...content].reverse().find(row => said(row.text));
-    return {final, target: final || (end ? content.at(-1) : content[0]) || null, whole,
+    return {final, target: final || (end ? content.at(-1) : content[0]) || null, whole, opener: whole && rows[0]?.kind === 'user' ? rows[0] : null,
       wake: wakeOf(whole ? rows[0] : null, rows, end, tasks), line: firstLine((final || spoke)?.text),
       tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
       end: Number.isFinite(end?.time) ? end.time : times.length ? Math.max(...times) : null,
@@ -84,7 +86,7 @@
   //   id=opc-pane@createSeenTracker,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Seen-ness for the Latest pill: per ROW, seen once its END (a zero-height .seen-end sentinel kept as the row's last child) has been inside the scroll viewport of a DISPLAYED conversation (never while the page is hidden, the conversation/frame not rendered, or the page's own displayed() says no: the phone's rounds sheet over it), watched by ONE IntersectionObserver plus each recount; rows read by a page load are born seen, live arrivals (Following or not) are unseen unless their end is in view. Per ROUND (rounds(): a receipt-delimited run, kept by the receipt row's uuid in a per-conversation ledger that survives re-reads, resync and trimming): a round is seen once its final reply's end has been seen (no final: its last displayed row); a round re-read born seen stays unseen until it is really seen; a seen round's rows stop being new. rounds() answers unseen completed rounds above and below (by its row's end, else by position when not loaded), the streaming round and whether its unseen rows are below (amber) or anywhere (fresh: the maximized text box's pill), the first unseen round and the pop-up's list. seenAll(key) is the pop-up's Mark all seen. No jump or Follow clears anything. Without IntersectionObserver it is inert.,
+  //   comment=Seen-ness for the Latest pill: per ROW, seen once its END (a zero-height .seen-end sentinel kept as the row's last child) has been inside the scroll viewport of a DISPLAYED conversation (never while the page is hidden, the conversation/frame not rendered, or the page's own displayed() says no: the phone's rounds sheet over it), watched by ONE IntersectionObserver plus each recount; rows read by a page load are born seen, live arrivals (Following or not) are unseen unless their end is in view. Per ROUND (rounds(): a receipt-delimited run, kept by the receipt row's uuid in a per-conversation ledger that survives re-reads, resync and trimming): a round is seen once its final reply's end has been seen (no final: its last displayed row); a round re-read born seen stays unseen until it is really seen; a seen round's rows stop being new. rounds() answers unseen completed rounds above and below (by its row's end, else by position when not loaded), the streaming round and whether its unseen rows are below (amber) or anywhere (fresh: the maximized text box's pill), the first unseen round and the pop-up's list: every round of the conversation, the rows not on the page joining from its lean outline (node-less, judged by position; reading them changes no seen-ness). seenAll(key) is the pop-up's Mark all seen. No jump or Follow clears anything. Without IntersectionObserver it is inert.,
   // ]
   function createSeenTracker(viewport, {onChange, isFinal, displayed} = {}) {
     const IO = viewport?.ownerDocument?.defaultView?.IntersectionObserver;
@@ -175,20 +177,29 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The round ledger, recounted at every pill repaint: items are the page's window in conversation order (displayed rows with their node, plus marks: receipts, task and notice rows), split at each result row. A NEW completed round takes its row's state (born seen by a load, unseen if it arrived live off screen); an UNSEEN one turns seen only when its row was really viewed, and a fresh row of it read again (born seen) is put back unseen. Not-loaded rounds count by position (older epochs above). Claude task run ids (task rows' runId, the live background_tasks) label task wake-ups. Answers counts, the streaming round (amber when its unseen rows are below), the first unseen round and the list.,
+    //   comment=The round ledger, recounted at every pill repaint: items are the page's window in conversation order (displayed rows with their node, plus marks: receipts, task and notice rows), split at each result row; the conversation's lean outline (rows not on the page, node-less, shown marking a displayed row) joins them once, when it reaches the window, so every round of the conversation enters the ledger through the same summarize. A NEW completed round takes its row's state (born seen by a load or the outline, unseen if it arrived live off screen); an UNSEEN one turns seen only when its row was really viewed, and a fresh row of it read again (born seen) is put back unseen; a round not on the page keeps its state. Not-loaded rounds count by position against the window (older epochs above). Claude task run ids (task rows' runId, the live background_tasks) label task wake-ups. Each round's info carries its final reply's and opening message's star. Answers counts, the streaming round (amber when its unseen rows are below), the first unseen round and the list.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
-    // its position) has no round under way, its last rows' receipt being beyond it.
-    function rounds(key, items, {epoch = null, tasks = [], end = true} = {}) {
+    // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
+    // conversation's rows from its first up to end (exclusive) as node-less items (the page's own item shape, shown on a
+    // displayed row), read from lean pages; taken ONCE per outline object, and only when it reaches the window (no gap),
+    // its rows outside the window joining the window's in order, so the ledger learns every round through this same code.
+    function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null} = {}) {
       tally();  // whatever is on screen now is seen first
       const ledger = ledgerOf(key), on = shown(), groups = [];
       if (epoch !== null && !ledger.epochs.includes(epoch)) ledger.epochs.push(epoch);
       for (const task of tasks) if (typeof task?.run_id === 'string' && task.run_id)
         ledger.tasks.set(task.run_id, {description: task.description || task.tool_input?.description || '', command: task.tool_input?.command || '', type: task.task_type});
-      for (const item of items) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
+      const seqs = items.map(item => item.seq).filter(Number.isSafeInteger), lo = seqs.length ? Math.min(...seqs) : Infinity, hi = seqs.length ? Math.max(...seqs) : -Infinity;
+      let all = items;
+      if (outline && outline !== ledger.outline && outline.epoch === epoch && outline.end >= lo) {
+        ledger.outline = outline;
+        all = [...outline.items.filter(item => item.seq < lo || item.seq > hi), ...items].sort((a, b) => a.seq - b.seq);
+      }
+      for (const item of all) if (item.kind === 'task' && typeof item.runId === 'string' && item.runId && !ledger.tasks.has(item.runId))
         ledger.tasks.set(item.runId, {description: taskLabel(item.text), command: '', type: null});
-      let rows = [], whole = items[0]?.seq === 0;
-      for (const item of items) {
+      let rows = [], whole = all[0]?.seq === 0;
+      for (const item of all) {
         if (item.kind !== 'result') { rows.push(item); continue; }
         groups.push({rows, end: item, whole}); rows = []; whole = true;
       }
@@ -198,11 +209,14 @@
         let entry = ledger.entries.get(id);
         if (!entry) ledger.entries.set(id, entry = {id, seen: null, info: null});
         if (!entry.info || group.whole || !entry.info.whole)
-          entry.info = {...facts, final: !!facts.final, target: undefined, seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
+          entry.info = {...facts, final: !!facts.final, target: undefined, opener: facts.opener?.star || null, star: facts.final?.star || null,
+            seq: facts.target?.seq ?? group.end.seq, uuid: facts.target?.uuid || null, receipt: group.end.seq, epoch};
         entry.node = facts.target?.node || null; entry.nodes = group.rows.map(row => row.node).filter(Boolean); loaded.add(entry);
         const node = entry.node, record = node && records.get(node);
         if (entry.seen === true || node && !record) continue;  // decided; or its row is not tracked yet (the next repaint)
-        if (!node) entry.seen = true;                          // nothing to read in it
+        // Not on the page (only the outline holds it): a read is not an arrival, so a new one is born seen and an unseen
+        // one stays unseen until really seen; a whole round with nothing to read in it is seen.
+        if (!node) { if (entry.seen === null || group.whole && !facts.target) entry.seen = true; }
         else if (entry.seen === null) entry.seen = !unseen.has(node);
         else if (record.viewed) entry.seen = true;
         else if (!unseen.has(node)) { if (on && endInView(record)) entry.seen = markSeen(node) || true; else unseen.add(node); }
@@ -213,7 +227,6 @@
       const list = [...ledger.entries.values()].filter(entry => entry.info).sort((a, b) => {
         const [x, y] = [order(a), order(b)]; return x[0] - y[0] || x[1] - y[1];
       });
-      const seqs = items.map(item => item.seq).filter(Number.isSafeInteger), lo = seqs.length ? Math.min(...seqs) : Infinity;
       let above = 0, below = 0, total = 0, first = null; const loose = [];
       for (const entry of list) {
         if (entry.seen !== false) continue;
@@ -231,14 +244,14 @@
       const tail = end && rows.length ? summarize(rows, null, whole, ledger.tasks) : null, live = tail?.target ? tail : null;
       const fresh = !!live && rows.some(row => row.node && unseen.has(row.node));
       const working = fresh && rows.some(row => row.node && unseen.has(row.node) && where(row.node) === 'below');
-      const recent = list.filter(entry => entry.seen).slice(-RECENT).map(entry => entry.id);
-      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list, recent,
-        live: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null}};
+      return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list,
+        live: live && {...live, final: !!live.final, target: undefined, opener: null, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null}};
     }
     return Object.freeze({enabled: true, track, seenAll, isSeen, below, tally, rounds});
   }
   // The pill's lit states, per ROUND: red (data-unseen="final") while any completed round is unseen, the accent amber
-  // (data-unseen="true") while only the streaming round has unseen rows below, else plain. Its label counts unseen
+  // (data-unseen="true") while only the streaming round has unseen rows below, else plain (the pages' grey: nothing new;
+  // the pill stays on screen to open the rounds list). Its label counts unseen
   // completed rounds above (↑N) and below (↓N), and ⋯ while a round streams in; compact (no layout: the phone's
   // maximized text box, the conversation not on screen) counts them all as "N new", ⋯ while one streams in, amber while
   // only that round has unseen rows. Turning red pulses on its own. The click (opening the rounds list) is the page's.
@@ -273,14 +286,18 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike): one button per round in conversation order, the unseen ones, the last few seen and the streaming one, each saying what woke it, its first line, its tool calls and time; the first unseen is marked. While it stays open the set only grows and each button is updated in place under its round's id (nothing moves under a finger); jump(id) is the page's ('live' for the streaming round). Display only: no request, no scroll of the conversation.,
+  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike): one button per round of the whole conversation in conversation order (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, each saying what woke it (a round your message opened is data-wake="you", in your messages' colour), its first line, its tool calls and time; unseen rounds are shaded, the first unseen marked. While it stays open the set only grows and each button is updated in place under its round's id; rounds placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger; jump(id) is the page's ('live' for the streaming round). With an item-stars store (stars.store: opcItemStars, available) each finished round with a starrable final reply or opening message has a ☆ beside its button (★ when either is starred: the same record as the ☆ on the message; toggleStar), and stars.only lists the starred rounds alone (a round unstarred while the list is open stays in it); with none, neither. Display only: no request of its own, no scroll of the conversation.,
   // ]
-  function paintRounds(list, rounds, {shown, jump}) {
+  function paintRounds(list, rounds, {shown, jump, stars = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.round, li]));
-    for (const entry of s.rounds) if (entry.seen === false || s.recent.includes(entry.id)) shown.add(entry.id);
+    const store = stars?.store?.available ? stars.store : null, only = !!(store && stars.only);
+    for (const entry of s.rounds) if (!only || starred(store, entry.info)) shown.add(entry.id);
     const items = s.rounds.filter(entry => shown.has(entry.id)).map(entry => ({id: entry.id, info: entry.info,
       state: entry.id === s.first ? 'first' : entry.seen === false ? 'unseen' : 'seen'}));
-    if (s.live) items.push({id: 'live', info: s.live, state: 'live'});
+    if (s.live && !only) items.push({id: 'live', info: s.live, state: 'live'});
+    // The first round in the list's view and where it sits, so rounds placed above it leave the list's reading position.
+    const view = list.getBoundingClientRect?.(), anchor = view && [...list.children].find(li => li.getBoundingClientRect().bottom > view.top);
+    const at = anchor?.getBoundingClientRect().top;
     const nodes = items.map(({id, info, state}) => {
       let li = keep.get(id);
       if (!li) {
@@ -291,7 +308,7 @@
         head.append(wake, meta); button.append(head, line); li.append(button);
         button.addEventListener('click', () => jump(li.dataset.round));
       }
-      const [wake, meta] = li.firstChild.firstChild.children, line = li.firstChild.lastChild;
+      const button = li.querySelector('.round-jump'), [wake, meta] = button.firstChild.children, line = button.lastChild;
       const what = info.wake ? info.wake.icon + ' ' + info.wake.label : state === 'live' ? '⋯ Under way' : info.whole ? '⚙ Round' : '⚙ Round (its start is earlier)';
       const gist = info.final ? info.line : state === 'live' ? (info.line || 'working…') : '⚠ ' + info.outcome + (info.line ? ' · ' + info.line : '');
       const tools = info.tools + (info.tools === 1 ? ' tool' : ' tools') + (info.whole ? '' : '+');
@@ -299,13 +316,36 @@
       text(wake, what); text(line, gist || '—');
       text(meta, [tools, state === 'live' ? 'since ' + clock(info.start) : clock(info.end)].filter(Boolean).join(' · '));
       li.dataset.state = state;
+      if (info.wake?.kind === 'you') li.dataset.wake = 'you'; else delete li.dataset.wake;
       const called = {live: 'Round under way', seen: 'Seen round', first: 'First unseen round'}[state] || 'Unseen round';
-      li.firstChild.setAttribute('aria-label', called + ': ' + what + '. ' + gist + '. ' + meta.textContent + '. Jump to it');
+      button.setAttribute('aria-label', called + ': ' + what + '. ' + gist + '. ' + meta.textContent + '. Jump to it');
+      // The ☆ beside it (a sibling, never inside the jump): only with a store, and only for a settled final or opener.
+      let star = li.querySelector('.round-star');
+      if (store && state !== 'live' && (info.star || info.opener)) {
+        if (!star) {
+          star = doc.createElement('button'); star.type = 'button'; star.className = 'round-star'; li.append(star);
+          star.addEventListener('click', () => toggleStar(li));
+        }
+        const on = starred(store, info);
+        text(star, on ? '★' : '☆'); star.setAttribute('aria-pressed', String(on)); star.setAttribute('aria-label', (on ? 'Unstar' : 'Star') + ' this round: ' + what);
+      } else star?.remove();
+      li.round = {info, store};
       return li;
     });
     for (const [id, li] of keep) if (!nodes.includes(li)) li.remove();
     nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
+    if (anchor?.isConnected) { const moved = anchor.getBoundingClientRect().top - at; if (Math.abs(moved) >= 1) list.scrollTop += Math.round(moved); }
     return items.length;
+  }
+  // A round is starred when its final reply or the message that opened it is (opcItemStars keys, compared only).
+  const starred = (store, info) => !!store && [info?.star, info?.opener].some(star => star && store.isStarred(star.key));
+  // A round's ☆ tapped: starred, every starred key of the round is unstarred; otherwise its final reply is starred, else
+  // its opening message. The store answers at once (optimistic) and tells its subscribers, the page repaints.
+  function toggleStar(li) {
+    const {info, store} = li.round || {}; if (!info || !store?.available) return;
+    const keys = [info.star, info.opener].filter(Boolean), on = keys.filter(star => store.isStarred(star.key));
+    if (on.length) for (const star of on) void store.set(star, false);
+    else if (keys.length) void store.set(keys[0], true);
   }
   globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, summary, firstLine, PULSE_MS});
 })();

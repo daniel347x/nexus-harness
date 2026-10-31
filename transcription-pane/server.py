@@ -1955,7 +1955,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent.,
+    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read; summary updates and targetInfo skipped).,
     # ]
     def _claude_route(self, path, query):
         """Route independent default choice, Manager controls and viewer reads; skip only departed observation."""
@@ -2010,7 +2010,7 @@ class Handler(BaseHTTPRequestHandler):
             schemas = {
                 "/api/claude/sessions": {"cursor", "storeRef", "workspace", "role", "details", "native", "live", "view"},
                 "/api/claude/subagents": {"sessionRef", "cursor"},
-                "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq"},
+                "/api/claude/events": {"targetRef", "sessionRef", "scopeRef", "leafRef", "fileEpoch", "cursor", "fromSeq", "lean"},
                 "/api/claude/target": {"targetRef", "sessionRef", "scopeRef"},
                 "/api/claude/context": {"targetRef", "targetRevision", "budgetBytes", "historyMode"},
                 "/api/claude/artifact": {"artifactRef", "callRef", "fileEpoch"},
@@ -2023,6 +2023,10 @@ class Handler(BaseHTTPRequestHandler):
                 if set(q) - schemas[path] or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
                     raise ValueError("unknown/duplicate/empty field")
                 args = {k: v[0] for k, v in q.items()}
+                # lean=1 (events only): the page's lean outline for the rounds pop-up (lean_rows), projected after the read.
+                lean = args.pop("lean", None)
+                if lean not in (None, "1"):
+                    raise ValueError("lean must be 1")
                 details = args.pop("details", "1")
                 if details not in ("0", "1"):
                     raise ValueError("details must be 0 or 1")
@@ -2092,9 +2096,9 @@ class Handler(BaseHTTPRequestHandler):
                                 if details != "0" or r.get("source") != "host"])
                     except Exception:  # noqa: BLE001
                         pass
-                if path == "/api/claude/events":
+                if path == "/api/claude/events" and not lean:
                     self._claude_summary_updates(reader, args, result)
-                if path == "/api/claude/events" and result.get("targetRef"):
+                if path == "/api/claude/events" and result.get("targetRef") and not lean:
                     # Labels are reader-owned metadata, never supplied by the
                     # history channel. Recheck the target under the reader lock
                     # after paging; a replaced source must not yield an ACK.
@@ -2123,6 +2127,9 @@ class Handler(BaseHTTPRequestHandler):
                             }
             except TypeError as e:
                 raise ReaderError(400, "schema", "required Claude query fields missing") from e
+            if lean:
+                from lean_rows import lean_page
+                result = lean_page(result)
             body = json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             # Same selected-snapshot wire allowance as the desktop /api/tool-record:
             # JSON escaping can expand the reader's existing 8 MiB stored-text bound.
@@ -2597,7 +2604,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and returns stored session titles without Workflowy reads. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials.,
+    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and returns stored session titles without Workflowy reads. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read).,
     # ]
     def _opencode_route(self, path, query):
         """One guarded OpenCode funnel with stored-label inventory, no Workflowy reads or legacy Manager Send bridge."""
@@ -2663,10 +2670,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/opencode/events":
                 try:
                     q = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=8)
-                    if (set(q) - {"id", "fileEpoch", "cursor", "fromSeq"} or "id" not in q or
+                    if (set(q) - {"id", "fileEpoch", "cursor", "fromSeq", "lean"} or "id" not in q or
                             any(len(v) != 1 or not v[0] for v in q.values())):
                         raise ValueError()
                     args = {k: v[0] for k, v in q.items()}
+                    # lean=1: the page's lean outline for the rounds pop-up (lean_rows), projected after the read.
+                    lean = args.pop("lean", None)
+                    if lean not in (None, "1"):
+                        raise ValueError()
                     if "fromSeq" in args:
                         if re.fullmatch(r"[0-9]{1,16}", args["fromSeq"]) is None:
                             raise ValueError()
@@ -2674,6 +2685,9 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     raise ReaderError(400, "schema", "invalid OpenCode events query schema") from None
                 result = reader.events(**args)
+                if lean:
+                    from lean_rows import lean_page
+                    result = lean_page(result)
                 from opencode_conversation import encoded
                 body = encoded(result)
                 if len(body) > TOOL_PART_LIMIT:

@@ -81,8 +81,9 @@
     await until(()=>api&&el('managers').children.length===1,'Managers');
     el('managers').children[0].click();
     await until(()=>chat()?.loaded&&settled()&&has('Fourth answer'),'cold read');await sleep(40);
-    check('phone: the opening page is born seen: four completed rounds, none unseen, Following, the pill hidden '+say(),
-      api.state.follow&&pill.hidden&&rounds().total===0&&!rounds().streaming&&rounds().rounds.length===4);
+    check('phone: the opening page is born seen: four completed rounds, none unseen, Following, the pill on screen in grey '+say(),
+      api.state.follow&&!pill.hidden&&!pill.dataset.unseen&&pill.textContent==='↓ Latest'&&w.getComputedStyle(pill).backgroundColor==='rgb(42, 49, 61)'&&
+      rounds().total===0&&!rounds().streaming&&rounds().rounds.length===4);
 
     // Scrolled up, two rounds finish below: a wake-up (no message of Dan's) and one of Dan's. The wake-up's task was seen
     // pending in the Manager's live state (an old server's task rows carry no run id): a doorbell, by its command.
@@ -101,7 +102,7 @@
     const olderSeen=rounds().rounds.length;
     check('phone: rows already read above are counted as seen rounds, never new '+say(),olderSeen===6&&rounds().total===2);
 
-    // The pill's tap ALWAYS opens the rounds sheet (no jump): the last few seen rounds, the unseen ones (the first one ringed)
+    // The pill's tap ALWAYS opens the rounds sheet (no jump): every round, the unseen ones shaded (the first one ringed)
     // and the one under way, oldest first, each saying what woke it, its first line, its tool calls and time. Close leaves
     // everything exactly as it was, and nothing under the sheet counts as seen.
     const sheet=el('rounds'),list=el('rounds-list'),panel=el('rounds-panel');
@@ -110,8 +111,8 @@
     const wake=word=>li(word)?.querySelector('.round-wake').textContent;
     const place=()=>JSON.stringify({top:conv.scrollTop,follow:api.state.follow,pill:pill.textContent,lit:pill.dataset.unseen||'',total:rounds().total});
     let before=place();pill.click();await sleep(40);
-    check('phone: the pill\'s tap opens the rounds sheet: three seen, the first unseen ringed, the next, oldest first ['+items()+'] '+el('rounds-summary').textContent,
-      !sheet.hidden&&items()==='seen:Second,seen:Third,seen:Fourth,first:Fifth,unseen:Sixth'&&el('rounds-summary').textContent==='2 unseen below'&&
+    check('phone: the pill\'s tap opens the rounds sheet: every round, the first unseen ringed, the next, oldest first ['+items()+'] '+el('rounds-summary').textContent,
+      !sheet.hidden&&items()==='seen:Opening,seen:Second,seen:Third,seen:Fourth,first:Fifth,unseen:Sixth'&&el('rounds-summary').textContent==='2 unseen below'&&
       li('Fifth').querySelector('.round-jump').getAttribute('aria-label').startsWith('First unseen round:'));
     check('phone: each round says what woke it: the doorbell by its pending task\'s run id and command (old server, live state), your own message ['+wake('Fifth')+' | '+wake('Sixth')+']',
       wake('Fifth')==='🔔 Doorbell for the audit worker'&&wake('Sixth')==='💬 Sixth'&&/^2 tools · \d/.test(li('Sixth').querySelector('.round-meta').textContent));
@@ -140,7 +141,7 @@
     check('phone: the streaming round ends in its receipt: "↓2", no ⋯ '+say(),pill.textContent==='↓2'&&!rounds().streaming&&rounds().total===2);
     before=place();pill.click();await sleep(40);
     check('phone: reopened, the timer that woke the newest round is named by its task row\'s run id ['+items()+' | '+wake('Seventh')+']',
-      items()==='seen:Third,seen:Fourth,seen:Fifth,first:Sixth,unseen:Seventh'&&wake('Seventh')==='⚙ Coffee timer');
+      items()==='seen:Opening,seen:Second,seen:Third,seen:Fourth,seen:Fifth,first:Sixth,unseen:Seventh'&&wake('Seventh')==='⚙ Coffee timer');
     d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(40);
     check('phone: Escape closes it, exactly as it was '+place(),sheet.hidden&&place()===before);
 
@@ -183,7 +184,8 @@
     // "N new", ⋯ while one is under way; its tap opens the same sheet, and a round tapped gives the conversation back.
     const mpill=el('rounds-pill');
     api.maximize('draft');await sleep(40);
-    check('phone: the maximized text box with nothing unseen or under way shows no pill '+say(),mpill.hidden&&w.getComputedStyle(mpill).display==='none');
+    check('phone: the maximized text box with nothing unseen or under way shows its pill in grey, "Rounds" '+say(),
+      !mpill.hidden&&mpill.textContent==='Rounds'&&!mpill.dataset.unseen&&w.getComputedStyle(mpill).display!=='none'&&w.getComputedStyle(mpill).backgroundColor==='rgb(42, 49, 61)');
     await arrive(()=>P.add('user',{text:'# Interlude\nDan asks once more.'}),'Interlude');
     check('phone: a round under way while maximized: "⋯", amber (its rows unseen) ['+mpill.textContent+']',!mpill.hidden&&mpill.textContent==='⋯'&&mpill.dataset.unseen==='true');
     await arrive(()=>{P.add('assistant',{text:P.reply('Interlude')});P.add('result',{text:P.reply('Interlude'),receipt:{subtype:'success'}});P.round('Coda',{by:'run-bell'});},'Coda answer');
@@ -222,8 +224,9 @@
     // At the bottom, Following, a round unseen above: the sheet. A round finishing while it is open is listed, and stays
     // unseen although Following pins it on screen (the sheet covers it); the sheet keeps its height, so nothing in it moves.
     pill.click();await sleep(40);
-    check('phone: at the bottom the pill\'s tap opens the sheet too: the unseen round above ringed among the last seen ['+items()+'] '+el('rounds-summary').textContent,
-      !sheet.hidden&&items()==='seen:Coda,seen:Eleventh,first:Twelfth,seen:Thirteenth'&&el('rounds-summary').textContent==='1 unseen above');
+    check('phone: at the bottom the pill\'s tap opens the sheet too: the unseen round above ringed among all the others ['+items()+'] '+el('rounds-summary').textContent,
+      !sheet.hidden&&items().endsWith(',seen:Coda,seen:Eleventh,first:Twelfth,seen:Thirteenth')&&list.children.length===16&&rounds().rounds.length===16&&
+      el('rounds-summary').textContent==='1 unseen above');
     const firstTop=list.firstElementChild.getBoundingClientRect().top,sheetHeight=panel.getBoundingClientRect().height;
     await arrive(()=>P.round('Fourteenth',{by:'run-gone'}),'Fourteenth answer');
     check('phone: a round finishing while the sheet is open: listed unseen (its task unknown: "Background task"), not seen though pinned on screen, nothing in the sheet moved '+say(),
@@ -253,19 +256,20 @@
 
     // Mark all seen: the deliberate act that clears this conversation's rounds.
     pill.click();await sleep(40);el('rounds-seen').click();await sleep(40);
-    check('phone: Mark all seen clears every unseen round and closes the sheet; the last reply on screen, the pill withdraws '+say(),
-      sheet.hidden&&rounds().total===0&&pill.hidden&&!pill.dataset.unseen&&!api.state.follow);
+    check('phone: Mark all seen clears every unseen round and closes the sheet; the last reply on screen, the pill grey '+say(),
+      sheet.hidden&&rounds().total===0&&!pill.hidden&&!pill.dataset.unseen&&pill.textContent==='↓ Latest'&&!api.state.follow);
 
     // A round no longer loaded (⤒ First's opening page stops before it): the jump reads the window around it.
     const sixteenth=P.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('Sixteenth answer'));
     el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&!has('Sixteenth answer'),'First without the newest round');
     pill.click();await sleep(40);
-    check('phone: after ⤒ First the sheet still lists the newest rounds, read or not ['+items()+']',items()==='seen:Fourteenth,seen:Fifteenth,seen:Sixteenth');
+    check('phone: after ⤒ First the sheet still lists every round, the newest included, read or not ['+items()+']',
+      items().endsWith(',seen:Fourteenth,seen:Fifteenth,seen:Sixteenth')&&list.children.length===rounds().rounds.length&&rounds().rounds.length===19);
     li('Sixteenth').querySelector('button').click();await until(()=>has('Sixteenth answer')&&settled(),'jump to a round not loaded');await sleep(60);
     check('phone: tapping a round not loaded reads the window from 20 rows before it and shows it flashed '+JSON.stringify({from:chat().from,seq:sixteenth.seq}),
       sheet.hidden&&chat().start&&chat().from===sixteenth.seq-20&&rowOf('Sixteenth answer').classList.contains('m-flash')&&!api.state.follow);
     pill.click();await sleep(40);el('rounds-latest').click();await until(()=>!chat().start&&chat().loaded&&settled(),'Latest from the sheet');await sleep(60);
-    check('phone: the sheet\'s ↓ Latest returns to the live newest, Following, the pill gone '+say(),sheet.hidden&&api.state.follow&&pill.hidden&&rounds().total===0);
+    check('phone: the sheet\'s ↓ Latest returns to the live newest, Following, the pill grey '+say(),sheet.hidden&&api.state.follow&&!pill.hidden&&!pill.dataset.unseen&&rounds().total===0);
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
 
     // ---------------------------------------------------------------- the desktop viewer
@@ -304,7 +308,8 @@
     await until(()=>dapi.state.inventory?.length,'desktop inventory').catch(e=>{throw new Error(e.message+' ['+deskFixture.errors.join(' | ')+']');});
     await dapi.browse(dapi.state.inventory[0]);
     await until(()=>dapi.state.session&&!dapi.state.loading&&drow('Gamma answer'),'desktop open');await sleep(80);
-    check('desktop: the opening page is born seen: no unseen round, Following, the pill hidden '+dsay(),drounds().total===0&&badge.hidden);
+    check('desktop: the opening page is born seen: no unseen round, Following, the pill on screen in grey '+dsay(),drounds().total===0&&!badge.hidden&&
+      !badge.dataset.unseen&&dw.getComputedStyle(badge).backgroundColor==='rgb(42, 49, 61)');
     await dscroll(0);
     D.round('Delta',{by:'run-bell'});D.round('Epsilon');await dpoll('Epsilon answer');
     check('desktop: two rounds finished below while paused: red "↓2", the Paused label says it '+dsay(),
@@ -326,7 +331,7 @@
     const dplace=()=>JSON.stringify({top:v.scrollTop,follow:dapi.state.follow,pill:badge.textContent,total:drounds().total});
     const dbefore=dplace();badge.click();await sleep(60);
     check('desktop: the pill\'s click opens the rounds panel above it, the unseen round ringed and focused ['+ditems()+'] '+de('history-rounds-summary').textContent,
-      !dpanel.hidden&&ditems()==='seen:Gamma,first:Delta,seen:Epsilon,seen:Zeta'&&de('history-rounds-summary').textContent==='1 unseen above'&&
+      !dpanel.hidden&&ditems()==='seen:Alpha,seen:Beta,seen:Gamma,first:Delta,seen:Epsilon,seen:Zeta'&&de('history-rounds-summary').textContent==='1 unseen above'&&
       dd.activeElement===dli('Delta').querySelector('button')&&dli('Delta').querySelector('.round-wake').textContent==='⚙ Background task'&&
       dpanel.getBoundingClientRect().bottom<=badge.getBoundingClientRect().top&&dplace()===dbefore);
     dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(60);
@@ -339,7 +344,7 @@
     await dscroll(0);
     D.round('Eta');D.round('Theta',{by:'run-bell',final:D.reply('Theta')+D.reply('and more')});await dpoll('Theta answer');
     badge.click();await sleep(60);
-    check('desktop: three unseen rounds below, listed in order ['+ditems()+'] '+dsay(),ditems()==='seen:Gamma,first:Delta,seen:Epsilon,seen:Zeta,unseen:Eta,unseen:Theta'&&
+    check('desktop: three unseen rounds below, listed in order ['+ditems()+'] '+dsay(),ditems()==='seen:Alpha,seen:Beta,seen:Gamma,first:Delta,seen:Epsilon,seen:Zeta,unseen:Eta,unseen:Theta'&&
       drounds().total===3&&drounds().below===3);
     dli('Theta').querySelector('button').click();await sleep(80);v.dispatchEvent(new dw.Event('scroll'));await sleep(60);
     const theta=drow('Theta answer'),landedAt=Math.round(theta.getBoundingClientRect().top-v.getBoundingClientRect().top);
@@ -349,8 +354,8 @@
     badge.click();await sleep(60);de('history-rounds-seen').click();await sleep(60);
     check('desktop: Mark all seen clears them all and closes the panel '+dsay(),dpanel.hidden&&drounds().total===0&&!badge.dataset.unseen);
     badge.click();await sleep(60);de('history-rounds-latest').click();await sleep(400);
-    check('desktop: the panel\'s ↓ Latest returns to the newest, Following, the pill gone '+dsay(),dpanel.hidden&&dapi.state.follow&&
-      v.scrollHeight-v.scrollTop-v.clientHeight<=1&&badge.hidden);
+    check('desktop: the panel\'s ↓ Latest returns to the newest, Following, the pill grey '+dsay(),dpanel.hidden&&dapi.state.follow&&
+      v.scrollHeight-v.scrollTop-v.clientHeight<=1&&!badge.hidden&&!badge.dataset.unseen);
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
