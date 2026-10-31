@@ -151,6 +151,12 @@ def oc_session(sid: str) -> dict:
     return oc_get(f"/api/session/{sid}")
 
 
+def oc_import_session(info: dict, messages: list[dict], directory: str) -> tuple[int, Any]:
+    """Native import, retaining ids; return HTTP errors intact (409 means verify the winner)."""
+    return oc_request('POST', '/api/experimental/session/import', {
+        'info': info, 'messages': messages, 'location': {'directory': directory}})
+
+
 def oc_children(parent_sid: str) -> list[dict]:
     """Direct children (workers) of a session, newest updated first."""
     kids = oc_list("/api/session", {"parentID": parent_sid})

@@ -2063,6 +2063,447 @@ def _mark_pruned(con, keys):
 
 
 # @beacon[
+#   id=opc-history@_mark_restored,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Clear only verified restored keys in one transaction and advance archived_at beyond the existing export clock; unchanged live rows stay untouched and the next export heals an interrupted publication.,
+# ]
+def _mark_restored(con, keys):
+    """Release the trim guard only for keys the restore has verified live."""
+    changed = []
+    con.execute('BEGIN IMMEDIATE')
+    try:
+        # Keep the clock expression identical to _mark_pruned; lowering through
+        # would otherwise leave an image saying trimmed after a successful restore.
+        latest = con.execute('''SELECT max(max(s.archived_at,coalesce(s.pruned_at,0),coalesce(u.archived_at,0)))
+            FROM sessions s LEFT JOIN units u ON u.unit_key=s.unit_key''').fetchone()[0]
+        at = max(now_ms(), (latest or 0) + 1)
+        for key in keys:
+            if con.execute('UPDATE sessions SET pruned_at=NULL,archived_at=? '
+                           'WHERE key=? AND pruned_at IS NOT NULL', (at, key)).rowcount:
+                changed.append(key)
+        con.commit()
+    except BaseException:
+        con.rollback()
+        raise
+    return changed
+
+
+class OriginalUnusable(ValueError):
+    """An original is damaged, or lacks material a restore needs (a HALT)."""
+
+    def __init__(self, kind, reason):
+        self.kind, self.reason = kind, reason
+        super().__init__(kind + ': ' + reason)
+
+
+# @beacon[
+#   id=opc-history@read_original,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Read a format-1 full original in r:gz only: unique regular members, exact manifest sizes/hashes and backend paths, then the fields/transcripts/prompt needed for native restore; damaged and missing stay distinct HALT reasons.,
+# ]
+def read_original(path):
+    """Return manifest, member bytes/mtimes and parsed native data; never extract or write."""
+    path = Path(path)
+
+    def damaged(reason):
+        raise OriginalUnusable('damaged', str(path) + ': ' + reason)
+
+    def missing(reason):
+        raise OriginalUnusable('missing', str(path) + ': ' + reason)
+
+    try:
+        members, mtimes = {}, {}
+        with tarfile.open(path, 'r:gz') as tar:
+            for member in tar:
+                if not member.isfile() or member.name in members:
+                    damaged('non-regular or duplicate member ' + member.name)
+                parts = member.name.split('/')
+                if member.name.startswith('/') or any(p in ('', '.', '..') for p in parts):
+                    damaged('invalid member path ' + member.name)
+                members[member.name] = tar.extractfile(member).read()
+                mtimes[member.name] = member.mtime
+        manifest = json.loads(members.get('manifest.json', b'null'))
+        if not isinstance(manifest, dict) or manifest.get('format') != 'session-history-original' or (
+                type(manifest.get('format_version')) is not int or manifest['format_version'] != 1):
+            damaged('not a format-1 session-history-original')
+        key, backend, ident = (manifest.get(k) for k in ('key', 'backend', 'id'))
+        if backend not in ('opencode', 'claude') or not isinstance(ident, str) or (
+                '/' in ident or ident in ('', '.', '..') or key != backend + ':' + ident or
+                path.name != key.replace(':', '-') + '.tar.gz'):
+            damaged('key, backend, id and filename disagree')
+        if backend == 'opencode' and not ident.startswith('ses_') or backend == 'claude' and not ident.startswith('cc-'):
+            damaged('id does not belong to its backend')
+        files = manifest.get('files')
+        if not isinstance(files, list) or not all(isinstance(f, dict) and isinstance(f.get('name'), str) for f in files):
+            damaged('invalid files manifest')
+        names = [f['name'] for f in files]
+        if len(set(names)) != len(names) or 'manifest.json' in names or set(members) != set(names) | {'manifest.json'}:
+            damaged('member set differs from files manifest')
+        for f in files:
+            data = members[f['name']]
+            if len(data) != f.get('bytes') or hashlib.sha256(data).hexdigest() != f.get('sha256'):
+                damaged('size or SHA-256 mismatch: ' + f['name'])
+        if backend == 'opencode':
+            if set(names) != {'session.json', 'messages.json'}:
+                damaged('OpenCode needs exactly session.json and messages.json')
+            info, messages = json.loads(members['session.json']), json.loads(members['messages.json'])
+            if not isinstance(info, dict) or info.get('id') != ident:
+                missing('session.json id equal to manifest id')
+            if not isinstance(info.get('location'), dict) or not info['location'].get('directory'):
+                missing('session.json location.directory')
+            if not isinstance(messages, list) or any(not isinstance(m, dict) or not m.get('id') or not m.get('type') for m in messages):
+                missing('messages.json list with id and type on every message')
+            return {'manifest': manifest, 'members': members, 'mtimes': mtimes, 'info': info, 'messages': messages}
+        native = ident.removeprefix('cc-')
+        for name in names:
+            parts = name.split('/')
+            allowed = name == 'host-record.json' or (
+                len(parts) >= 3 and parts[0] == 'run' and parts[1] == native) or (
+                parts[0] == 'projects' and len(parts) >= 3 and (
+                    len(parts) == 3 and parts[2] == native + '.jsonl' or
+                    len(parts) >= 4 and parts[2] == native))
+            if not allowed:
+                damaged('invalid Claude member ' + name)
+        record = json.loads(members.get('host-record.json', b'null'))
+        if not isinstance(record, dict):
+            missing('host-record.json')
+        for field in ('native_uuid', 'execution_id', 'generation', 'cwd'):
+            if field not in record or record[field] is None:
+                missing('host-record.json ' + field)
+        if record['native_uuid'] != native or record['execution_id'] != ident:
+            missing('host-record.json native_uuid/execution_id equal to manifest id')
+        witnesses = manifest.get('witnesses')
+        if not isinstance(witnesses, dict) or key not in witnesses:
+            missing('manifest witnesses for the main key')
+        transcripts = {}
+        for witness_key, witness in witnesses.items():
+            if witness_key != key and not witness_key.startswith(key + '/agent-'):
+                damaged('witness belongs to another conversation: ' + witness_key)
+            if witness.get('kind') != 'claude-transcript':
+                continue
+            suffix = (native + '.jsonl' if witness_key == key else
+                      native + '/subagents/' + witness_key.split('/')[-1] + '.jsonl')
+            matches = [n for n in names if n.startswith('projects/') and '/'.join(n.split('/')[2:]) == suffix]
+            if len(matches) != 1:
+                missing('transcript for ' + witness_key)
+            transcripts[matches[0]] = witness
+        if record.get('run_dir'):
+            prompt = 'run/' + native + '/' + Path(record['run_dir']).name + '/prompt.md'
+            if prompt not in members:
+                missing(prompt)
+        return {'manifest': manifest, 'members': members, 'mtimes': mtimes, 'record': record,
+                'transcripts': transcripts}
+    except OriginalUnusable:
+        raise
+    except (OSError, EOFError, tarfile.TarError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        damaged(str(error))
+
+
+def _restore_key(key):
+    """The command accepts native ids or archive keys; a Claude agent names its main original."""
+    if key.startswith('ses_'):
+        key = 'opencode:' + key
+    elif key.startswith('cc-'):
+        key = 'claude:' + key
+    if key.startswith('claude:cc-'):
+        return key.split('/')[0]
+    if key.startswith('opencode:ses_') and '/' not in key:
+        return key
+    raise ValueError('KEY must be opencode:ses_… or claude:cc-… (native ids also work)')
+
+
+def _restore_rows(con, key, sources):
+    """Missing OpenCode ancestors first, then the selected row and its History descendants."""
+    rows = {r['key']: dict(r) for r in con.execute('SELECT * FROM sessions')}
+    if key not in rows:
+        raise ValueError('History has no row for ' + key)
+    if rows[key]['backend'] == 'claude':
+        return [rows[key]]
+    ancestors, current = [], rows[key].get('parent_key')
+    while current:
+        row = rows.get(current)
+        if row is None:
+            raise ValueError('History has no row for ' + current)
+        try:
+            sources.opencode_session(row['id'])
+        except oc_client.OpenCodeError as error:
+            if error.status != 404:
+                raise
+            ancestors.append(row)
+        current = row.get('parent_key')
+    ordered = list(reversed(ancestors))
+
+    def visit(parent):
+        ordered.append(rows[parent])
+        for child in sorted(r['key'] for r in rows.values() if r.get('parent_key') == parent):
+            visit(child)
+    visit(key)
+    return ordered
+
+
+def _original_message_settled(message):
+    """OpenCode 2.0.24 transfer.ts isSettled, for reporting omissions, not dropping stored bytes."""
+    if message['type'] == 'assistant':
+        return 'completed' in (message.get('time') or {})
+    return message['type'] not in ('shell', 'compaction') or message.get('status') != 'running'
+
+
+def _restore_json_differences(original, live, path='$'):
+    """All JSON paths, separating live-only fields from changed/missing original material."""
+    if isinstance(original, dict) and isinstance(live, dict):
+        differences = []
+        for key in original.keys() | live.keys():
+            child = path + '.' + key
+            if key not in original:
+                differences.append({'path': child, 'kind': 'live-only', 'live': live[key]})
+            elif key not in live:
+                differences.append({'path': child, 'kind': 'missing', 'original': original[key]})
+            else:
+                differences.extend(_restore_json_differences(original[key], live[key], child))
+        return sorted(differences, key=lambda d: d['path'])
+    if isinstance(original, list) and isinstance(live, list):
+        differences = []
+        if len(original) != len(live):
+            differences.append({'path': path + '.length', 'kind': 'changed', 'original': len(original), 'live': len(live)})
+        for index, (before, after) in enumerate(zip(original, live)):
+            differences.extend(_restore_json_differences(before, after, f'{path}[{index}]'))
+        return differences
+    if type(original) is not type(live) or original != live:
+        return [{'path': path, 'kind': 'changed', 'original': original, 'live': live}]
+    return []
+
+
+def _restore_opencode(original, sources, item):
+    """One import route, then the same field-by-field verification for imports and existing ids."""
+    info, messages = original['info'], original['messages']
+    imported = False
+    try:
+        live = sources.opencode_session(info['id'])
+    except oc_client.OpenCodeError as error:
+        if error.status != 404:
+            raise
+        status, answer = oc_client.oc_import_session(info, messages, info['location']['directory'])
+        if status >= 400 and status != 409:
+            item['detail'] = f'OpenCode import HTTP {status}: ' + json.dumps(answer, ensure_ascii=True, separators=(',', ':'))
+            item['import_error'] = {'status': status, 'body': answer}
+            return []
+        imported = status != 409
+        live = sources.opencode_session(info['id'])
+    live_messages = sources.opencode_messages(info['id'])
+    expected = [m for m in messages if _original_message_settled(m)]
+    item['not_imported'] = [m['id'] for m in messages if not _original_message_settled(m)]
+    differences = _restore_json_differences(info, live, '$.info')
+    item['differences'].extend(differences)
+    conflicts = [{'path': '$.info.' + field, 'kind': 'changed', 'original': info.get(field), 'live': live.get(field)}
+                 for field in ('id', 'parentID') if info.get(field) != live.get(field)]
+    original_ids, live_ids = [m['id'] for m in expected], [m['id'] for m in live_messages]
+    if live_ids[:len(original_ids)] != original_ids:
+        conflicts.append({'path': '$.messages.ids', 'kind': 'changed', 'original': original_ids,
+                          'live': live_ids[:len(original_ids)]})
+    by_id = {m['id']: m for m in live_messages}
+    for index, message in enumerate(expected):
+        if message['id'] in by_id:
+            delta = _restore_json_differences(message, by_id[message['id']], f'$.messages[{index}]')
+            item['differences'].extend(delta)
+            conflicts.extend(d for d in delta if d['kind'] != 'live-only')
+    if conflicts:
+        item['outcome'] = 'conflict'
+        item['detail'] = 'live conversation differs from the original; existing data was not changed'
+        item['conflicts'] = conflicts
+        return []
+    item['outcome'] = 'restored' if imported else 'already-restored'
+    return [item['key']]
+
+
+def _restore_file_matches(path, data, transcript):
+    """Absent, equal/grown or conflict; planning never changes a target."""
+    try:
+        current = path.read_bytes()
+    except FileNotFoundError:
+        return 'absent'
+    except IsADirectoryError:
+        return 'conflict'
+    if hashlib.sha256(current).digest() == hashlib.sha256(data).digest() or transcript and current.startswith(data):
+        return 'equal'
+    return 'conflict'
+
+
+def _restore_private_dirs(folder):
+    """Every newly created directory is 0700; existing directories are never chmodded."""
+    absent, current = [], folder
+    while not current.exists():
+        absent.append(current)
+        current = current.parent
+    for path in reversed(absent):
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            if not path.is_dir():
+                raise
+
+
+def _restore_link_file(path, data, mtime_ns, transcript):
+    """Publish one complete 0600 file by no-replace link; a second run's winner is re-planned."""
+    _restore_private_dirs(path.parent)
+    fd, temp = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+            out.flush()
+            os.fchmod(out.fileno(), 0o600)
+            os.utime(out.fileno(), ns=(mtime_ns, mtime_ns))
+            os.fsync(out.fileno())
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            if _restore_file_matches(path, data, transcript) != 'equal':
+                return 'conflict'
+            return 'equal'
+        return 'written'
+    finally:
+        os.unlink(temp)
+
+
+def _restore_claude(original, sources, host, item):
+    """Plan all targets before writing; host reactivation precedes History's trim-guard release."""
+    if host is None:
+        from oc_backend import HostConnection, host_socket
+        host = HostConnection(host_socket())
+    health = host.call('health')
+    manifest, record = original['manifest'], original['record']
+    try:
+        state = host.call('state', execution_id=manifest['id'])
+    except Exception as error:
+        if 'unknown exact execution ID' not in str(error):
+            raise
+        state = None
+    if state and state.get('archived') and state.get('forget_pending'):
+        item.update(outcome='forget-pending', detail="forget is still removing this conversation's files; restore again when it is done")
+        return []
+    plans, transcript_path = [], None
+    for name, data in original['members'].items():
+        if name in ('manifest.json', 'host-record.json'):
+            continue
+        parts = name.split('/')
+        target = (sources.projects.joinpath(*parts[1:]) if parts[0] == 'projects' else
+                  Path(health['state_root']).joinpath(*parts[1:]))
+        witness = original['transcripts'].get(name)
+        transcript = name.startswith('projects/') and name.endswith('.jsonl')
+        mtime = witness['mtime_ns'] if witness is not None else int(original['mtimes'][name] * 1000000000)
+        plans.append((target, data, mtime, transcript))
+        if parts[0] == 'projects' and len(parts) == 3 and parts[2] == record['native_uuid'] + '.jsonl':
+            transcript_path = str(target)
+    for target, data, _, transcript in plans:
+        if _restore_file_matches(target, data, transcript) == 'conflict':
+            item.update(outcome='conflict', detail='existing target differs; nothing written: ' + str(target))
+            return []
+    written = []
+    for target, data, mtime, transcript in plans:
+        if _restore_file_matches(target, data, transcript) == 'equal':
+            continue
+        status = _restore_link_file(target, data, mtime, transcript)
+        if status == 'conflict':
+            item.update(outcome='conflict', detail='a target appeared with differing bytes: ' + str(target), files_written=written)
+            return []
+        if status == 'written':
+            written.append(str(target))
+    for target, data, _, transcript in plans:
+        if _restore_file_matches(target, data, transcript) != 'equal':
+            item.update(outcome='conflict', detail='target changed after writing: ' + str(target), files_written=written)
+            return []
+    item['files_written'] = written
+    item['cwd'] = record['cwd']
+    if 'reinstate' not in health.get('implemented', []):
+        item.update(outcome='waiting-for-host-restart', detail=(
+            f"files are back; claude --resume {record['native_uuid']} from {record['cwd']} works natively now; "
+            "the Claude host needs the Manager's guarded restart; then run the same command again"))
+        return []
+    answer = None
+    if state is None or state.get('archived'):
+        answer = host.call('reinstate', execution_id=manifest['id'], record=record, transcript_path=transcript_path)
+        item['host'] = answer
+    state = host.call('state', execution_id=manifest['id'])
+    expected_run = str(Path(health['state_root']) / record['native_uuid'] / Path(record['run_dir']).name) if record.get('run_dir') else None
+    if state.get('archived') or state.get('forget_pending') or state.get('run_dir') != expected_run or (
+            transcript_path is not None and state.get('native_transcript_path_expected') != transcript_path):
+        item['detail'] = 'files are back; host state did not verify the lifted record and restored paths; run the same command again'
+        return []
+    item['outcome'] = 'restored' if written or answer and answer.get('reinstated') else 'already-restored'
+    return list(manifest['witnesses'])
+
+
+# @beacon[
+#   id=opc-history@restore,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Restore by permanent History key from a verified read-only full original; backend-native restoration verifies each conversation before the sole trim-guard reconcile and existing export writer. A recovered publication of a verified key's own period reports restored; a completed no-op reports already-restored. One result/log line, no replacement or rollback.,
+# ]
+def restore(con, settings, key, *, sources=None, host=None):
+    """Parent-first native restore; reconcile or healing its image is restored, a completed re-run is not.
+
+    Publication recovery changes only the outcome label, never the writer rule or native data.
+    """
+    sources = sources or Sources()
+    result = {'key': key, 'conversations': [], 'history_cleared': [], 'exports': {'exported': [], 'failures': []}}
+    try:
+        key = result['key'] = _restore_key(key)
+        rows = _restore_rows(con, key, sources)
+    except Exception as error:
+        rows = []
+        result['conversations'].append({'key': key, 'backend': key.split(':')[0], 'outcome': 'failed',
+            'original': None, 'detail': str(error), 'differences': [], 'not_imported': []})
+    verified_keys = []
+    for row in rows:
+        path = Path(settings.originals_dir) / period_for(row['created_at']) / (row['key'].replace(':', '-') + '.tar.gz')
+        item = {'key': row['key'], 'backend': row['backend'], 'outcome': 'failed', 'original': str(path),
+                'detail': '', 'differences': [], 'not_imported': []}
+        result['conversations'].append(item)
+        try:
+            original = read_original(path)
+            if row['backend'] == 'opencode':
+                verified_keys.extend(_restore_opencode(original, sources, item))
+            else:
+                verified_keys.extend(_restore_claude(original, sources, host, item))
+        except Exception as error:
+            item['detail'] = str(error) + '; any completed native writes remain; run the same command again'
+            if isinstance(error, OriginalUnusable):
+                item['original_verdict'] = error.kind
+        if item['outcome'] not in ('restored', 'already-restored'):
+            break
+    if verified_keys:
+        try:
+            result['history_cleared'] = _mark_restored(con, verified_keys)
+            completed = set(result['history_cleared'])
+            # Also heals H-1, a previous run stopped after reconcile but before export.
+            result['exports'] = export_archive(con, settings)
+            published = {image['period'] for image in result['exports']['exported']}
+            if published:
+                for verified_key in verified_keys:
+                    row = con.execute('SELECT created_at FROM sessions WHERE key=?', (verified_key,)).fetchone()
+                    if row is not None and period_for(row['created_at'], settings.export_grain) in published:
+                        completed.add(verified_key)
+            for item in result['conversations']:
+                if item['outcome'] == 'already-restored' and (item['key'] in completed or (
+                        item['backend'] == 'claude' and any(key.startswith(item['key'] + '/') for key in completed))):
+                    item['outcome'] = 'restored'
+        except Exception as error:
+            result['conversations'][-1].update(outcome='failed', detail='native data is back; History reconcile/publication: ' + str(error))
+    for item in result['conversations']:
+        history_log('restore ' + compact(item), settings)
+    return result
+
+
+def _print_restore(result):
+    for item in result['conversations']:
+        label = {'already-restored': 'already restored',
+                 'waiting-for-host-restart': "waiting for the Claude host's restart:"}.get(item['outcome'], item['outcome'])
+        print(label + ' ' + item['key'] + (': ' + item['detail'] if item['detail'] else ''))
+    print(compact(result))
+
+
+# @beacon[
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
@@ -2381,6 +2822,8 @@ def parser():
     restore = verbs.add_parser('rebuild', help='rebuild from the backup files alone')
     restore.add_argument('--from-exports', required=True)
     restore.add_argument('--to', required=True)
+    native = verbs.add_parser('restore', help='restore a full original as a live conversation with its native ids')
+    native.add_argument('key', type=_restore_key, metavar='KEY')
     verbs.add_parser('status', help='counts, sizes, last runs and settings problems; no source reads')
     verbs.add_parser('sweep', help='archive changed idle conversations and publish backups in the background')
     verbs.add_parser('junk', help='remove the Claude host empty-sid row residue; monitor background progress')
@@ -2395,7 +2838,7 @@ def parser():
 #   id=opc-history@main,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history archive/sweep/seals/export/rebuild/verify/status/prune/junk dispatch; one settings loader, sole V1-V3 verified gate and one trim plan/executor. Every writing verb first seeds a missing archive from its backups (seed_missing), so none starts empty over them. Prune reports in plain words with complete JSON beside the archive; only the configured sweep switch or the Manager's explicit prune executes trimming. junk monitors the host's feature-detected empty-sid cleanup without opening the archive. Complete missing/stale backups healed after writer runs and first-backfill seals indexed.,
+#   comment=oc.sh history archive/sweep/seals/export/rebuild/restore/verify/status/prune/junk dispatch; one settings loader, sole V1-V3 verified gate and one trim plan/executor. Every writing verb first seeds a missing archive from its backups (seed_missing), so none starts empty over them. Restore verifies native data before releasing History's trim guard and publishing; prune alone executes trimming. junk monitors the host's feature-detected empty-sid cleanup without opening the archive. Complete missing/stale backups healed after writer runs and first-backfill seals indexed.,
 # ]
 def main(argv=None):
     args, settings = parser().parse_args(argv), oc_history_settings.load()
@@ -2409,6 +2852,25 @@ def main(argv=None):
     if args.verb == 'rebuild':
         print(compact(rebuild(args.from_exports, args.to)))
         return 0
+    if args.verb == 'restore':
+        con = None
+        try:
+            seed_missing(settings)
+            con = open_archive(settings.archive_path)
+            result = restore(con, settings, args.key)
+        except Exception as error:
+            item = {'key': args.key, 'backend': args.key.split(':')[0], 'outcome': 'failed', 'original': None,
+                    'detail': 'History preparation: ' + str(error) + '; run the same command again',
+                    'differences': [], 'not_imported': []}
+            result = {'key': args.key, 'conversations': [item], 'history_cleared': [],
+                      'exports': {'exported': [], 'failures': []}}
+            history_log('restore ' + compact(item), settings)
+        finally:
+            if con is not None:
+                con.close()
+        _print_restore(result)
+        return int(bool(result['exports']['failures']) or any(
+            item['outcome'] not in ('restored', 'already-restored') for item in result['conversations']))
     if args.verb in ('sweep', 'seals', 'export') or (args.verb == 'archive' and not args.dry_run):
         seed_missing(settings)  # a missing archive starts from its backups, never empty over them
     if args.verb in ('sweep', 'seals'):
