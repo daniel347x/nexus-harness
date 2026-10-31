@@ -95,3 +95,15 @@ test('Live: receipts alone still decide rounds; turnEnd and text-only intermedia
   const unmanaged=fixture().read(items.slice(0,4),{history:null,end:true});
   assert.equal(unmanaged.rounds.length,0,'unmanaged live Claude transcripts remain outside History heuristics');assert.equal(unmanaged.streaming,true);
 });
+
+for(const backend of ['claude','opencode'])test('History '+backend+': round stars are exactly the native message/final-reply payloads, never tools or notices',()=>{
+  const user=Object.freeze({key:backend+':native-user-id',ref:'history-user-ref'}),reply=Object.freeze({key:backend+':native-assistant-id',ref:'history-reply-ref'});
+  const tool=Object.freeze({key:backend+':native-tool-id',ref:'history-tool-ref'}),notice=Object.freeze({key:'not-a-message',ref:'not-a-message-ref'});
+  const s=fixture().read(rows([
+    {kind:'user',text:'Dan’s message',star:user}, {kind:'synthetic',text:'OpenCode · synthetic\nnotice',star:notice,shown:false},
+    {text:'Work with calls',calls:1,star:tool}, {text:'Final reply',star:reply,...(backend==='opencode'?{turnEnd:'succeeded'}:{})}
+  ]),{history:backend});
+  assert.equal(s.rounds.length,1);const info=s.rounds[0].info;
+  assert.equal(info.star,reply);assert.equal(info.you.length,1);assert.equal(info.you[0].star,user);
+  assert.deepEqual(plain([info.star,...info.you.map(m=>m.star)]),[reply,user]);quiet(s);
+});
