@@ -103,6 +103,8 @@
           const body=options.method==='POST'&&options.body?JSON.parse(options.body):null;
           if(body){const pins={...fixture.pins};if(body.pinned)pins[body.key]={pinned_at:Date.now()/1000};else delete pins[body.key];fixture.pins=pins;fixture.pinPosts.push(body);}
           data={schemaVersion:1,pins:fixture.pins};
+        }else if(u.pathname==='/api/bookmarks'){
+          data={schemaVersion:1,bookmarks:{}};
         }else if(u.pathname==='/api/opencode/programs'){
           fixture.ocReads++;data=ocv({status:'complete',error:null,observedAt:Date.now()/1000,sessions:[ocHelper,ocFreeWorker,ocFreeHelper]});
         }else if(u.pathname==='/api/claude/turns'){
@@ -629,9 +631,9 @@
     check('back on the phone it is the folded line again',onScreen(pinFold)&&!onScreen(pinBox)&&$('sessions-scroll').clientHeight===listFolded);
 
     await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
-    const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance','/api/pins','/api/showcase','/api/program-cards']);
-    check('every request was a shared read-only GET (cards local too) — no events, context, mailbox, send, rename, control, target or focus work',
-      fx.requests.length>=6&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
+    const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance','/api/pins','/api/showcase','/api/bookmarks','/api/program-cards']);
+    check('shared bookmark and card reads join only read-only GETs — no events, context, mailbox, send, rename, control, target or focus work',
+      fx.requests.some(([url])=>url==='/api/bookmarks')&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
       !fx.requests.some(([url])=>/events|context|mailbox|tool-selection|inspect|rename|send|control|reconnect|focus|launch/.test(url))&&
       fx.channels.length===0&&fx.channelPosts.length===0);
 

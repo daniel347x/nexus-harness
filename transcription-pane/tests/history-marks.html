@@ -35,7 +35,10 @@
           if(!store)throw Error('unexpected write '+u.pathname);if(fx.failWrite){fx.failWrite=false;return response({error:'fixture write failed'},502);}
           if(body.pinned)store[body.key] ||= {pinned_at:now};else delete store[body.key];}
         if(u.pathname==='/api/pins')return response({schemaVersion:1,pins:fx.stars});
-        if(u.pathname==='/api/bookmarks')return response({schemaVersion:1,bookmarks:fx.bookmarks});
+        if(u.pathname==='/api/bookmarks'){
+          if(method==='GET'&&side==='archive'&&fx.holdBookmarkRead){const snapshot=JSON.parse(JSON.stringify(fx.bookmarks));fx.bookmarkReadStarted=true;await fx.holdBookmarkRead;
+            return response({schemaVersion:1,bookmarks:snapshot});}
+          return response({schemaVersion:1,bookmarks:fx.bookmarks});}
         if(u.pathname==='/api/showcase')return response({schemaVersion:1,showcase:{}});
         if(u.pathname==='/api/program-cards')return response({schemaVersion:1,groups:[],card_cores:[]});
         if(u.pathname==='/api/claude/sessions')return response({schemaVersion:1,backend:'claude',status:'complete',sessions:[main],hasMore:false});
@@ -89,6 +92,39 @@
         await api.toggleStar(key);assert(fx.posts.length===at+1&&fx.stars[key],'session write allowed');
         fx.failWrite=true;await api.toggleStar(key);assert(api.state.stars[key]&&fx.stars[key],'failed unstar rolled back');
         await api.toggleStar(key);
+      });
+      await test(prefix+': program Bookmark and Remove bookmark menus share a small mark across live and History without star or card changes',async()=>{
+        const key='program:MARK01',beforeStars=JSON.stringify(fx.stars),beforePins=JSON.stringify(api.state.showcase),beforePosts=fx.posts.length;
+        const ld=live.document,head=doc=>doc.querySelector('.program-head[data-anchor="p:MARK01"]'),control=doc=>head(doc)?.querySelector('[data-bookmark="'+key+'"]');
+        assert(control(ld)?.dataset.menuLabel==='Bookmark'&&control(d)?.dataset.menuLabel==='Bookmark','Bookmark in both menus');
+        control(ld).closest('.sidebar-overflow').querySelector('.sidebar-menu-toggle').click();
+        ld.querySelector('body > .sidebar-menu-panel [data-bookmark="'+key+'"]').click();
+        await until(()=>!live.api.state.bookmarkQueues?.size);api.state.marksNextPoll=0;await api.poll();await sleep(30);
+        assert(fx.bookmarks[key]&&head(ld).querySelector('.program-bookmark-mark')&&head(d).querySelector('.program-bookmark-mark'),'same row mark on both views');
+        assert(!head(d).querySelector('.program-bookmark-mark').hasAttribute('role'),'row mark is small and inert');
+        assert(control(d).dataset.menuLabel==='Remove bookmark'&&control(d).getAttribute('aria-pressed')==='true','remove label');
+        control(d).closest('.sidebar-overflow').querySelector('.sidebar-menu-toggle').click();
+        const remove=d.querySelector('body > .sidebar-menu-panel [data-bookmark="'+key+'"]');
+        if(mobile)assert(remove.getBoundingClientRect().height>=44,'phone menu thumb target');remove.click();
+        await until(()=>!api.state.bookmarkQueues.size);live.api.state.inventoryNextPoll=0;await live.api.poll();await sleep(30);
+        assert(!fx.bookmarks[key]&&!head(ld).querySelector('.program-bookmark-mark')&&!head(d).querySelector('.program-bookmark-mark'),'shared removal on ordinary live cadence');
+        assert(fx.posts.slice(beforePosts).length===2&&fx.posts.slice(beforePosts).every(p=>p.path==='/api/bookmarks'),'only bookmark writes');
+        assert(JSON.stringify(fx.stars)===beforeStars&&JSON.stringify(api.state.showcase)===beforePins,'stars and visual pins unchanged');
+      });
+      await test(prefix+': bookmark queues, stale reads, failed writes and source switches preserve the newest mark and unrelated marks',async()=>{
+        const key='program:MARK01',other='program:DANSET';fx.bookmarks[other]={pinned_at:22};await api.loadBookmarks?.();
+        fx.bookmarkReadStarted=false;fx.holdBookmarkRead=new Promise(resolve=>fx.releaseBookmarkRead=resolve);
+        const read=api.loadBookmarks?.();await sleep(10);assert(fx.bookmarkReadStarted,'bookmark read began');
+        await api.toggleBookmark(key);fx.releaseBookmarkRead();await read;fx.holdBookmarkRead=null;
+        assert(api.state.bookmarks[key]&&fx.bookmarks[key]&&fx.bookmarks[other].pinned_at===22,'late read cannot replace new toggle or other mark');
+        await Promise.all([api.toggleBookmark(key),api.toggleBookmark(key)]);
+        assert(api.state.bookmarks[key]&&fx.bookmarks[key],'per-key writes keep click order');
+        fx.failWrite=true;await api.toggleBookmark(key);assert(api.state.bookmarks[key]&&fx.bookmarks[key],'failed unbookmark rolls back');
+        await api.toggleBookmark(key);
+        let release;const held=new Promise(resolve=>release=resolve);api.state.bookmarkQueues.set(key,held);
+        const queued=api.toggleBookmark(key);await api.setView('week');await api.setView('history');release();await queued;
+        assert(api.state.bookmarks[key]&&fx.bookmarks[key]&&fx.bookmarks[other].pinned_at===22,'source switches do not cancel find-again marks');
+        await api.toggleBookmark(key);delete fx.bookmarks[other];await api.loadBookmarks();
       });
     }
     assert(!marksFixture.errors.length,marksFixture.errors.join(' | '));

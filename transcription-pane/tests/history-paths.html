@@ -81,6 +81,16 @@
         assert(rows.length===before&&new Set(rows.map(r=>r.archived.key)).size===rows.length,'no duplicate rows from page 2');
         assert(d.querySelectorAll('.program-head[data-anchor="p:PATH02"]').length===1&&api.state.archive.next===null,'one program and ordinary cursor');
       });
+      await test(prefix+': global show-starred loads an unpaged bookmark-only program as a collapsed root; its own fold still uses session stars only',async()=>{
+        fx.bookmarks['program:BOOK01']={pinned_at:101};await api.loadBookmarks?.();
+        d.getElementById('sessions-role').value='helper';api.inventory(true);await api.foldFavorites();
+        const head=program('BOOK01');assert(head&&head.querySelector('.program-bookmark-mark'),'unpaged bookmarked root and small mark');
+        assert(head.getAttribute('aria-expanded')==='false'&&!row('BOOKMARK_ONLY_PROGRAM'),'bookmark alone opens no session path');
+        assert(fx.calls.some(u=>u.includes('/api/history/sessions?unit=program%3ABOOK01')),'uses the existing unit route');
+        assert(!fx.stars['program:BOOK01']&&!api.starButton('program:BOOK01',true),'no program star or live-only control');
+        await api.foldFavorites(api.state.tree.programs.find(p=>p.core==='BOOK01'));
+        assert(program('BOOK01').getAttribute('aria-expanded')==='false','bookmark never changes per-program session-star fold');
+      });
       await test(prefix+': leaving History during a show-starred read discards late archived rows and folds',async()=>{
         d.getElementById('sessions-role').value='helper';api.inventory(true);
         fx.holdKeys=new Promise(resolve=>fx.release=resolve);const before=fx.calls.length,read=api.foldFavorites();await sleep(20);
