@@ -9,6 +9,10 @@
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
+  // A flashed row's computed background as [r,g,b,a]. Mid-flash an answer stays its own red (255,107,97), only brighter
+  // than its resting .085: never the old pale blue, never the bare page.
+  const tint=(w,node)=>{const n=(w.getComputedStyle(node).backgroundColor.match(/[\d.]+/g)||[]).map(Number);return [n[0],n[1],n[2],n[3]??1];};
+  const brighterRed=([r,g,b,a])=>r>g+80&&r>b+80&&a>.12;
   // A Claude-shaped conversation: your message (or none: a wake-up), tool calls with their result carriers, the final
   // reply (tall, so one can be off screen), then the receipt; a wake-up's receipt names its task by run id.
   const conversation=()=>{const E=[];
@@ -248,6 +252,7 @@
     check('phone: tapping the first unseen round closes the sheet and lands its tall final reply at the top, flashed, paused; still unseen (its end below) '+say()+' at '+landed(),
       sheet.hidden&&Math.abs(landed()-8)<=2&&twelfth.getBoundingClientRect().height>conv.clientHeight&&twelfth.classList.contains('m-flash')&&!api.state.follow&&
       rounds().total===1&&rounds().below===1&&pill.textContent==='↓1');
+    check('phone: the landed answer flashes a brighter red of its own '+JSON.stringify(tint(w,twelfth)),twelfth.classList.contains('m-final')&&brighterRed(tint(w,twelfth)));
     await endInView('Twelfth answer');
     check('phone: read to its end, nothing is unseen '+say(),rounds().total===0);
 
@@ -356,6 +361,7 @@
     check('desktop: the jump lands the tall reply at the top, passing over two unseen rounds that stay unseen above; it stays unseen until its end: "↑2 ↓1", flashed, Paused '+dsay()+' at '+landedAt,
       dpanel.hidden&&theta.classList.contains('reveal-flash')&&!dapi.state.follow&&theta.getBoundingClientRect().height>v.clientHeight&&Math.abs(landedAt-8)<=2&&
       drounds().above===2&&drounds().below===1&&badge.textContent==='↑2 ↓1');
+    check('desktop: the landed answer flashes a brighter red of its own '+JSON.stringify(tint(dw,theta)),theta.classList.contains('turn-final')&&brighterRed(tint(dw,theta)));
     badge.click();await sleep(60);de('history-rounds-seen').click();await sleep(60);
     check('desktop: Mark all seen clears them all and closes the panel '+dsay(),dpanel.hidden&&drounds().total===0&&!badge.dataset.unseen);
     badge.click();await sleep(60);de('history-rounds-latest').click();await sleep(400);

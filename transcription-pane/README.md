@@ -3686,13 +3686,13 @@ The pill's tap opens the rounds sheet (phone) or panel (desktop): every round, t
 ringed; what woke each (a doorbell by its pending task's command from the live state, a timer by its task row's run id,
 an unknown task as "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was;
 a round finishing while it is open stays unseen under it and moves nothing in it; a round tapped lands at the top (a tall
-reply) and flashes, the rounds passed over staying unseen; Mark all seen; ↓ Latest; a round no longer loaded is read
+reply) and flashes a brighter red of its own (never a colour that hides its red), the rounds passed over staying unseen; Mark all seen; ↓ Latest; a round no longer loaded is read
 around its position. The maximized text box's own pill: grey "Rounds" with nothing new, ⋯ amber for a round under way,
 "2 new" red in the editor's top right corner beside the thumb margin, its tap opening the sheet and a round tapped there
 giving the conversation back.
 `rounds-map` loads the same actual pages: the grey pill at the newest message, Following, covering nothing; every round
 listed, unseen ones shaded, each of Dan's messages its own row in his green right above its round's reply row (↳ Reply;
-a tap shows that message, one older than the window read around it; one opening a round under way before the ⋯ Under
+a tap shows that message, flashing a brighter green of its own, one older than the window read around it; one opening a round under way before the ⋯ Under
 way row), readable on 390 px in ☀ glare; every row's preview (a short message whole with no ⋯; a longer one its first
 two lines, a small ⋯ row and its last two lines, Dan's as tall as a reply's; an outline row past 2000 characters with its
 true end from textEnd, and from a server without textEnd its start and the ⋯ alone); a long conversation's rounds above

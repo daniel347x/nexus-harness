@@ -25,6 +25,10 @@
     };
     return {E,add,tools,reply,round};};
   const rgb=(w,node,prop)=>w.getComputedStyle(node)[prop];
+  // A flashed row's computed background as [r,g,b,a]. Mid-flash Dan's message stays his own green (63,207,122), only
+  // brighter than its resting .11: never the old pale blue, never the bare page.
+  const tint=(w,node)=>{const n=(rgb(w,node,'backgroundColor').match(/[\d.]+/g)||[]).map(Number);return [n[0],n[1],n[2],n[3]??1];};
+  const brighterGreen=([r,g,b,a])=>g>r+80&&g>b+40&&a>.15;
   // A fixture opcItemStars with exactly its five members (interface §2): optimistic set, rollback on a false answer,
   // subscribers told of every change; external(key,on) is a star set elsewhere (the ☆ on the message itself).
   const stub=(available=true)=>{const keys=new Set(),subs=new Set(),calls=[];let fail=false;
@@ -240,6 +244,7 @@
       Math.abs(longOwn.querySelector('.round-text').getBoundingClientRect().height-midReply.querySelector('.round-text').getBoundingClientRect().height)<1);
     own.querySelector('.round-jump').click();await sleep(60);
     check('phone A: tapping Dan\'s message row closes the sheet and shows that message, flashed, paused',sheet.hidden&&youRow('Second')?.classList.contains('m-flash')&&!api.state.follow);
+    check('phone A: the landed message flashes a brighter green of its own '+JSON.stringify(tint(w,youRow('Second'))),brighterGreen(tint(w,youRow('Second'))));
 
     // Scrolled up, two rounds finish below: red as before, and in the list the two unseen are shaded apart from the seen.
     await touchTo(0);
@@ -479,6 +484,7 @@
     dmine('Beta').querySelector('.round-jump').click();await sleep(120);
     const dask=[...de('history-events').children].find(n=>n.classList.contains('turn-user')&&n.textContent.includes('Dan asks about Beta.'));
     check('desktop A: clicking Dan\'s message row closes the panel and shows that message, flashed',dpanel.hidden&&!!dask&&dask.classList.contains('reveal-flash'));
+    check('desktop A: the landed message flashes a brighter green of its own '+JSON.stringify(tint(dw,dask)),brighterGreen(tint(dw,dask)));
     // 📦 History on the desktop: the same inferred/stored boundaries and ordinary full-conversation outline.
     await dapi.browse({storeRef:'history',backend:'history',key:hkey,archivedBackend:'claude',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
       title:'Archived conversation',source:'host',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}});
