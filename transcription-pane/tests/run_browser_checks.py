@@ -26,7 +26,7 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
           'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
           'pane-toggles', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
-          'refine-and-send', 'rounds-pill')
+          'refine-and-send', 'rounds-pill', 'desktop-item-stars')
 # Suites that need a real-time / trusted-event browser run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 CDP_SUITES = ('phone-caret', 'desktop-toast')
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw).

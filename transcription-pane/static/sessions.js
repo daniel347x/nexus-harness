@@ -1660,6 +1660,19 @@
       while(state.callTurns.size>CALL_TURNS)state.callTurns.delete(state.callTurns.keys().next().value);
       return state.callTurns.get(callRef);
     }
+    // The server-stamped star {key, ref} of the call on screen with this callRef (the inspector's held call), or null:
+    // the editor's tool column paints its head-row ☆ from it through this page's own item-stars client.
+    function callStar(callRef) {
+      if(!ref(callRef))return null;
+      return [...state.rows.values()].flatMap(r=>r.calls).find(c=>c.callRef===callRef)?.star || null;
+    }
+    // ☆ display hints a star made on this page carries (item-stars.js setContext): the conversation's name and role,
+    // its program core and Manager-Session, for the ★ list's labels and its This program view. Never part of a key.
+    function starContext() {
+      const s=state.session;if(!s)return null;
+      const program=[s.lineage?.program,s.program].find(v=>/^[A-Z0-9]{6}$/.test(v || '')) || null;
+      return {title:displayName(s),role:roleLabel(s) || null,program,managerSession:typeof s.managerSession==='string'?s.managerSession:null};
+    }
     // @beacon[
     //   id=opc-pane@sidebarOpenInView,
     //   slice_labels=opc-pane,
@@ -4326,6 +4339,9 @@
       row.copy.hidden=row.copySource===null;
       // Read aloud the same message the copy button copies, once it is final.
       row.speakEvent=event;row.speak.hidden=row.copySource===null || event.partial===true || !speakable(event);
+      // ☆ the row's own server-stamped star (none while it streams, on a receipt, a flag or thinking alone): repainted
+      // here because a row gains its star, and fresh refs, in place.
+      row.starData=!result && event.star?event.star:null;if(row.star)globalThis.opcItemStars?.paint?.(row.star,row.starData);
       const thinking=[];
       for(const b of result?[]:listField(event.thinking,'thinking')) {
         let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
@@ -4371,10 +4387,15 @@
           const time=element('span',undefined,'tool-time');
           sizes.append(time,element('span',undefined,'tool-size'),element('span',undefined,'tool-size'));
           button.append(element('span',undefined,'tool-title'),element('span',undefined,'tool-preview'),sizes);
-          call={node:button,time};
+          const made={node:button,time,star:null};call=made;
+          // ☆ beside the bar, never inside it: the whole bar is the Inspect target, so bar and ☆ share one line
+          // (call.line); without item-stars.js the bar stands alone, as it always did.
+          const starNode=globalThis.opcItemStars?.button?.(()=>made.star,'opc-star tool-star');
+          if(starNode){made.starNode=starNode;made.line=element('div',undefined,'tool-line');made.line.append(button,starNode);}
         }
         const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,callRef:c.callRef,name:c.name,status:c.status,
-          startMs:Number.isFinite(c.time)&&c.time>0?c.time*1000:null,endMs:Number.isFinite(c.resultTime)?c.resultTime*1000:null});
+          startMs:Number.isFinite(c.time)&&c.time>0?c.time*1000:null,endMs:Number.isFinite(c.resultTime)?c.resultTime*1000:null,star:c.star || null});
+        if(call.starNode)globalThis.opcItemStars?.paint?.(call.starNode,call.star);
         const status=callStatus(c.status);
         button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
         text(button.children[0],`${c.name} · ${status}`);
@@ -4415,8 +4436,8 @@
       }
       // Keep existing tools in place. New/removed tools are the only structural edits;
       // host partial/final reconciliation retains block order and call identity.
-      for(const call of row.calls)if(!calls.includes(call)){call.node.remove();call.child?.remove();}
-      const callNodes=calls.flatMap(call=>call.child?[call.node,call.child]:[call.node]);
+      for(const call of row.calls)if(!calls.includes(call)){(call.line || call.node).remove();call.child?.remove();}
+      const callNodes=calls.flatMap(call=>call.child?[call.line || call.node,call.child]:[call.line || call.node]);
       for(let i=0;i<callNodes.length;i++)if(callNodes[i].parentNode!==node) {
         const next=callNodes.slice(i+1).find(n=>n.parentNode===node) || row.orphan || null;
         if(node.insertBefore)node.insertBefore(callNodes[i],next);else node.append(callNodes[i]);
@@ -4477,14 +4498,22 @@
         pre.replaceWith(wrap);wrap.append(pre,button);
       }
     }
+    // @beacon[
+    //   id=opc-pane@desktopMakeRow,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One conversation block's shell: its label row (role, model, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always), its prose; updateRow fills and repaints it. No ☆ when item-stars.js is absent.,
+    // ]
     function makeRow(event,epoch) {
-      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0};
+      const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0,starData:null};
       row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
       row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
       pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
       row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
       row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>readAloud(row.speakEvent,'text',row.copySource));
       row.label.append(row.role,row.model,row.speak,row.copy,row.meta);
+      // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation.
+      row.star=globalThis.opcItemStars?.button?.(()=>row.starData,'opc-star event-star') || null;if(row.star)row.label.append(row.star);
       row.node.append(row.label,row.prose);updateRow(row,event,epoch);return row;
     }
     // OpenCode display facts for classify: what an unusual row is (labelled, never hidden), and the quiet
@@ -5563,10 +5592,11 @@
         if(marks!==state.sidebarMarks){state.sidebarMarks=marks;inventory();renderChildren();}
       },2000);
     }
+    globalThis.opcItemStars?.setContext?.(starContext);
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,showPane,openView,showTurn,viewChanged,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,
       compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
@@ -5581,13 +5611,13 @@
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again; the editor around this frame
     // opens handles in View here, tells it when its 📄 View pane toggle changed (changed), and asks for the inspector's
-    // held call's turn (turnOf).
+    // held call's turn (turnOf) and ☆ star (starOf).
     if(document.body?.dataset?.view!=='programs') {
       globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
       globalThis.opcRevealSession=key=>history.revealInList(key);
       globalThis.opcShowTurn=turn=>history.showTurn(turn);
       globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
-        changed:()=>history.viewChanged(),turnOf:callRef=>history.callTurn(callRef)});
+        changed:()=>history.viewChanged(),turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef)});
     }
   }
 })();

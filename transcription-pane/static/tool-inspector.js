@@ -19,6 +19,8 @@
   let recordController = null, artifactController = null, artifactSnapshot = null;
   // The held call's ONE shared recorded-diff reader (diff-view.js) and the snapshot diff it was last given.
   let diffReader = null, diffValue = null;
+  // The conversation frame's item-stars client the head row's ☆ listens to (paintStar), and how to stop listening.
+  let starClient = null, starUnsubscribe = null;
 
   async function json(url, options = {}) {
     const response = await fetch(url, { cache: 'no-store', ...options,
@@ -216,6 +218,35 @@
     $('inspector-outer-divider').hidden = true;
     $('inspector-origin').textContent = ''; note('');
     $('inspector-clear').disabled = true;
+    paintStar();
+  }
+
+  // The held call's server-stamped star and the client that sets it, both from the conversation frame beside this pane
+  // (the frame that stamped it on the call's bar), or null: a call that frame does not show has no ☆ here.
+  function heldStar() {
+    if (!selected?.callRef) return null;
+    try {
+      const frame = $('claude-sessions-frame')?.contentWindow;
+      const star = frame?.opcDesktopView?.starOf?.(selected.callRef) || null, stars = frame?.opcItemStars || null;
+      return star && typeof stars?.paint === 'function' && typeof stars.set === 'function' ? { star, stars } : null;
+    } catch { return null; }
+  }
+  // @beacon[
+  //   id=opc-pane@inspectorStar,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The head row's ☆ for the held call, left of ✕ clear: its star {key, ref} is the one the conversation frame stamped on that call's bar (sessions.js opcDesktopView.starOf, by the held callRef), set and painted through that frame's own item-stars client, so this ☆ and the bar's are one state. Repainted on every selection poll and on the client's changes; a call held from CodeNomad or another tab that the frame does not show has no ☆.,
+  // ]
+  function paintStar() {
+    const button = $('inspector-star'), held = heldStar();
+    if ((held?.stars || null) !== starClient) {
+      try { starUnsubscribe?.(); } catch { /* the old frame is gone */ }
+      starClient = held?.stars || null;
+      starUnsubscribe = starClient?.subscribe?.(() => paintStar()) || null;
+    }
+    if (!button) return;
+    if (!held) { button.hidden = true; return; }
+    held.stars.paint(button, held.star);
   }
 
   // @beacon[
@@ -315,6 +346,7 @@
       if (typeof mail.epoch !== 'string' || !Number.isInteger(mail.revision)) throw new Error('Invalid selection relay');
       selectInspection(mail);
       render();
+      paintStar(); // the held call's ☆ follows its bar in the conversation (a star gained, a fresh ref, another call)
       await readInspection();
     } catch (error) {
       if (selected) note(`Selection relay unavailable: ${error.message} · held call retained`, true);
@@ -362,6 +394,10 @@
   };
   $('inspector-retry').onclick = () => { terminal = false; nextRead = 0; failures = 0; void pollInspection(); };
   $('inspector-clear').onclick = () => { void clearInspection(); };
+  // One tap stars or unstars the held call, with no confirmation; the frame's client is optimistic and rolls back itself.
+  if ($('inspector-star')) $('inspector-star').onclick = () => {
+    const held = heldStar(); if (held) void held.stars.set(held.star, !held.stars.isStarred(held.star.key));
+  };
   for (const kind of ['input', 'output']) {
     const wrapToggle = $('inspector-wrap-' + kind), region = kind === 'input' ? input : output;
     wrapToggle.checked = true;

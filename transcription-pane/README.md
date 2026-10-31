@@ -135,7 +135,14 @@ Selecting text in the conversation pauses it visibly (**Paused · text selected*
 selection or leaving the conversation frame resumes it (a selection used to hold the view
 silently behind a lit Following). Opening a different conversation lands Following. Hovering
 a chat block shows a small **⧉** left of its date that copies only that message's own
-Markdown source (no thinking or tools); rendered code blocks have their own ⧉. A small
+Markdown source (no thinking or tools); rendered code blocks have their own ⧉. **☆ item stars
+(desktop):** after the date, at the far right of every settled user and assistant message (both
+backends, Managers and viewed sessions), and beside every tool bar whose input is final (a sibling of
+the bar, never inside its Inspect target), so the stars stand in one column at the right. One click
+saves that exact item whole in the ★ Starred store (`/api/item-stars`, `static/item-stars.js`), with no
+confirmation and nothing else moving; the ☆ shows on hover, a lit ★ always. A row still streaming has
+none until its id settles; a failed save puts the ☆ back and says why in a short toast. A star made here
+carries the conversation's name, role, program and Manager-Session as display labels. A small
 **context pie** at the left of the status bar shows the share of the window used by the
 session's last completed call — for Managers, every subagent (its own sidechain calls from
 its own transcript) and ended sessions — green, then orange, then red by the thresholds in
@@ -1673,7 +1680,10 @@ The pane shows the latest deliberately selected call while CodeNomad's live hist
 available stored input is above output, with two independent scrollers and a movable internal divider.
 Drag the separators, or focus one and use Up/Down (5% steps), Home/End. The outer separator shares height with
 dictation. The inspector appears with the first deliberate click and is never collapsed (round 9a):
-the next click replaces the call; **✕ clear**, or opening a different conversation, empties it (Claude mode keeps the empty column). Its thin head row names the tool and the call's start time in Eastern time,
+the next click replaces the call; **✕ clear**, or opening a different conversation, empties it (Claude mode keeps the empty column). Left of
+✕ clear, a **☆** stars the held call: the same star as its bar's ☆ in the conversation beside it (the frame's
+`opcDesktopView.starOf` by the held callRef, set through that frame's item-stars client), so the two light together;
+a call held from CodeNomad or another tab that the conversation does not show has none. Its thin head row names the tool and the call's start time in Eastern time,
 `2026-10-18 23:52:07 ET` (OpenCode `state.time.start`, Claude record time), then `· took 1m 23s` when the
 stored records carry its end too (OpenCode `state.time.end`; Claude: its result's record time, on the host
 feed the arrival of the frame carrying its result, so measured from the call's shown time, which on the host is
@@ -3553,6 +3563,13 @@ fling reads one batch, never cascading toward the start: under a momentum that c
 way), one that keeps its own position (iOS's UI process; a mid-fling write is lost), slow flicks with pauses, the paging notice,
 trusted wheel events and, in Chrome, a real touch fling (`run_phone_device_browser.cjs` answers `wheelAt` / `gestureAt`).
 Desktop engines have no iOS momentum: the modelled flings are evidence for the mechanism, not iPhone acceptance.
+`desktop-item-stars` loads the actual editor page with the actual conversation frame inside it (inert transport,
+headless): the ☆ after the date on settled messages and beside each tool bar with final input (a sibling, one column at
+the right; none while a row streams or a call's input is not final; transparent until hover, a lit ★ always), one click
+posting exactly `{schemaVersion:1,key,ref,starred:true}` with the conversation's labels, never moving the conversation,
+never Inspecting or sending; the tool column's head-row ☆ for the held call, one state with its bar in both directions,
+gone on ✕ clear and for a call with no star; a failed save rolled back with a toast; a row that settles gains its ☆ in
+place.
 `rounds-pill` loads the actual `/m` page and the actual desktop viewer against inert readers whose rounds each end in
 their receipt: rounds read at load are seen; finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no
 layout shift); a wake-up round's tools never turn the unseen reply before it orange; only a final reply's END counts; a

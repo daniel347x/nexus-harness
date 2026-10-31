@@ -1,0 +1,172 @@
+<!doctype html><meta charset="utf-8"><title>Desktop ☆ item stars: message heads, tool bars, the tool column's head row (actual markup, inert transport)</title>
+<style>body{margin:0}#pane{width:1400px;height:1000px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual pane markup with the conversation frame inside it, inert transport"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  try{
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,inspector,reading,historyHTML,historyJS,historyCSS,stars]=await Promise.all(
+      ['index.html','tool-inspector.js','tool-reading.js','sessions.html','sessions.js','sessions.css','item-stars.js'].map(read));
+    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
+    const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
+    const UUID='11111111-1111-4111-8111-111111111111',SK='claude:cc-'+UUID;
+    // Server-stamped stars, exactly as the readers give them (the page never builds a key).
+    const star=(message,call)=>({key:'item:'+SK+'@'+message+(call?'/'+call:''),ref:'r1.'+message+(call?'.'+call:'')});
+    window.inert={requests:[],posts:[],mail:{epoch:'mail',revision:0,selection:null},stars:{},revision:0,fail:null,unknown:[]};
+    const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
+      scope:'main',source:'host',uuid:UUID,leafUuid:null,title:'Fixture Manager',role:'Manager',generation:1,
+      executionId:'cc-'+UUID,contextIdentity:ref('C'),capabilities:{history:true,nativeInput:false,controls:false}};
+    const session={...t,cwd:'fixture only',status:'ready',scopes:[{scopeRef:t.scopeRef,label:'main'}],lineage:{program:'ABC123',kind:'manager'},managerSession:'237'};
+    const call=(n,extra)=>({block:0,id:'toolu_'+n,callRef:'call'+n,name:'Read',status:'stored',inputBytes:12,outputBytes:24,
+      previewData:{schemaVersion:1,status:'unavailable',reason:'fixture'},...extra});
+    // Earlier turns first, so the conversation scrolls and a tap can be seen not to move it.
+    const filler=Array.from({length:24},(_,n)=>({recordRef:'f'+n,uuid:'uuid-f'+n,kind:n%2?'assistant':'user',status:'stored',text:'earlier turn '+n+'\n'+'line\n'.repeat(4),calls:[],time:1761860000+n}));
+    const events=[...filler,
+      {recordRef:'r0',uuid:'uuid-0',kind:'user',status:'stored',text:'Please check the tool output',calls:[],star:star('uuid-0'),time:1761868800},
+      {recordRef:'r1',uuid:'uuid-1',kind:'assistant',status:'stored',text:'Here is what I found',calls:[call(1,{star:star('msg_1','toolu_1')})],star:star('msg_1'),time:1761868801},
+      {recordRef:'r2',uuid:'uuid-2',kind:'assistant',status:'stored',text:'',calls:[call(2,{name:'Bash',status:'not-final-fragment',outputBytes:null})],time:1761868802},
+      {recordRef:'r3',uuid:null,kind:'assistant',status:'streaming',partial:true,text:'still writing',calls:[],time:1761868803}];
+    const page=list=>env({...t,events:list,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('D'),targetInfo:t,
+      liveState:{status:'ready',owner:'live'},incidents:[]});
+    inert.page=page(events);
+    const input='{"file_path":"/tmp/fixture.txt"}',output='fixture output';
+    inert.transport=async(url,opts)=>{
+      const method=opts?.method || 'GET';inert.requests.push([url,method]);let d,status=200;
+      if(url.startsWith('/api/claude/sessions'))d=env({sessions:[session],status:'complete',hasMore:false});
+      else if(url==='/api/pins')d={schemaVersion:1,pins:{}};
+      else if(url==='/api/showcase')d={schemaVersion:1,showcase:{}};
+      else if(url.startsWith('/api/claude/events')||url.startsWith('/api/claude/target'))d=inert.page;
+      else if(url==='/api/claude/inspect'){
+        const q=JSON.parse(opts.body),n=Number(q.callRef.slice(4)),identity={storeRef:t.storeRef,sessionRef:t.sessionRef,scopeRef:t.scopeRef,leafRef:t.leafRef,recordRef:'r'+n,
+          sessionUuid:t.uuid,scope:'main',leafUuid:null,recordUuid:'uuid-'+n,recordHash:'hash'+n,blockIndex:0,callId:'toolu_'+n,callRef:q.callRef,fileEpoch:t.fileEpoch};
+        inert.mail={epoch:'mail',revision:inert.mail.revision+1,selection:{...q,source:'host',identity,toolName:'Read',sessionTitle:t.title,workspaceName:'fixture only'}};d=inert.mail;
+      }else if(url==='/api/tool-selection')d=inert.mail;
+      else if(url.startsWith('/api/tool-record'))d=env({...inert.mail,identity:inert.mail.selection.identity,provenance:'host-durable-feed',snapshot:env({callRef:inert.mail.selection.callRef,
+        fileEpoch:t.fileEpoch,provenance:'host-durable-feed',input,output,inputBytes:new TextEncoder().encode(input).length,outputBytes:new TextEncoder().encode(output).length,
+        inputAvailability:'stored',outputAvailability:'stored',inputFinal:true,live:true,terminal:true,status:'stored',artifactRef:null})});
+      else if(url==='/api/tool-selection/clear'){inert.mail={epoch:'mail',revision:inert.mail.revision+1,selection:null};d=inert.mail;}
+      else if(url==='/api/item-stars' || url.startsWith('/api/item-stars?')) {
+        if(method==='GET'){const rev=new URL(url,'http://inert').searchParams.get('rev');
+          d=rev===String(inert.revision)?{schemaVersion:1,revision:String(inert.revision),unchanged:true}:{schemaVersion:1,revision:String(inert.revision),stars:inert.stars};}
+        else {
+          const q=JSON.parse(opts.body);inert.posts.push(q);
+          if(inert.fail){status=502;d={error:inert.fail,status:'read-failure'};}
+          else {
+            if(q.starred===true)inert.stars[q.key]=inert.stars[q.key] || {pinned_at:1761868900,kind:q.key.split('@')[1].includes('/')?'call':'message',excerpt:'fixture'};
+            else if(q.starred===false)delete inert.stars[q.key];
+            inert.revision++;d={schemaVersion:1,key:q.key,entry:inert.stars[q.key] || null,revision:String(inert.revision),stars:inert.stars};
+          }
+        }
+      }
+      else if(url.startsWith('/api/opencode/'))d={schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]};
+      else {inert.unknown.push(url);throw new Error('No live route allowed '+url);}
+      return new Response(JSON.stringify(d),{status});
+    };
+    const mock=owner=>`
+      window.fixture={errors:[],owner:${JSON.stringify(owner)}};addEventListener('error',e=>fixture.errors.push(e.message));
+      const inert=top.inert;window.fetch=(...args)=>inert.transport(...args);
+      Object.defineProperty(window,'localStorage',{value:{getItem:k=>fixture.store?.get(k)??null,setItem:(k,v)=>(fixture.store||=new Map()).set(k,String(v)),removeItem:k=>fixture.store?.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}}});
+      window.BroadcastChannel=class{postMessage(){}close(){}};
+    `;
+    // The editor page (index.html: dictation and the tool column), its conversation frame inside it, as the pane runs them.
+    const frame=document.getElementById('pane');
+    frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(shared)}<\/script><script>${safe(reading)}<\/script><script>${safe(inspector)}<\/script></body>`);
+    await new Promise(r=>frame.onload=r);await sleep(80);
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
+    d.body.classList.add('claude-mode');el('claude-viewer').hidden=false;
+    const inner=el('claude-sessions-frame');
+    inner.srcdoc=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(stars)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+    await new Promise(r=>inner.onload=r);await sleep(150);
+    const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api;
+    // Open the Manager's conversation as the sidebar does (browse its listed row; the row sits inside its program there).
+    for(let i=0;i<20 && !api.state.inventory?.some(r=>r.executionId===t.executionId);i++)await sleep(50);
+    await api.browse(api.state.inventory.find(r=>r.executionId===t.executionId));await sleep(250);
+    const articles=()=>[...he('history-events').querySelectorAll('article.history-event')];
+    const article=text=>articles().find(a=>a.textContent.includes(text));
+    const a0=article('Please check'),a1=article('Here is what I found'),a3=article('still writing');
+    const a2=articles().find(a=>/^Bash/.test(a.querySelector('.tool-title')?.textContent || ''));
+    window.diagnostics={articles:articles().map(a=>a.textContent.slice(0,60)),available:hw.opcItemStars?.available,unknown:inert.unknown,
+      errors:[...w.fixture.errors,...hw.fixture.errors],requests:inert.requests.map(([u,m])=>m+' '+u).slice(0,30)};
+    check('the item-stars client answered',hw.opcItemStars?.available===true);
+    check('the actual conversation renders the fixture rows',a0&&a1&&a2&&a3);
+
+    // Message heads: a ☆ after the date at the far right; none while a row streams.
+    const s0=a0.querySelector('.event-label > .event-star'),s1=a1.querySelector('.event-label > .event-star'),s3=a3.querySelector('.event-label > .event-star');
+    check('☆ on a settled user and assistant message head, after the date at the far right',
+      s0&&!s0.hidden&&s1&&!s1.hidden&&s0.tagName==='BUTTON'&&s0.previousElementSibling?.classList.contains('event-meta')&&s0===s0.parentNode.lastElementChild&&s0.textContent==='☆');
+    check('no ☆ on a row still streaming (no settled id yet)',s3&&s3.hidden);
+    check('an unstarred ☆ waits for hover: transparent until then',hw.getComputedStyle(s1).opacity==='0');
+
+    // Tool bars: the ☆ is the bar's sibling in one line, outside the Inspect target.
+    const bar1=a1.querySelector('.tool-bar'),line1=bar1.parentNode,t1=line1.querySelector(':scope > .tool-star');
+    check('tool bar ☆ sits beside the Inspect bar in one line, never inside it',
+      line1.classList.contains('tool-line')&&line1.parentNode===a1&&line1.firstElementChild===bar1&&t1&&!t1.hidden&&!bar1.contains(t1)&&t1.tagName==='BUTTON');
+    const t2=a2.querySelector('.tool-star'),bar2=a2.querySelector('.tool-bar');
+    check('a call whose input is not final has no ☆ and its bar keeps the whole line',
+      t2&&t2.hidden&&Math.abs(bar2.getBoundingClientRect().right-bar2.parentNode.getBoundingClientRect().right)<=1);
+    check('message ☆ and tool ☆ stand in one column at the right',Math.abs(s1.getBoundingClientRect().right-t1.getBoundingClientRect().right)<=2);
+
+    // One tap stars a message: no confirmation, nothing moves, nothing else happens (read off the bottom, Paused).
+    const viewport=he('history-viewport');api.setFollow(false,{byScroll:true});viewport.scrollTop=Math.max(0,viewport.scrollTop-60);await sleep(250);
+    const top0=viewport.scrollTop,follow0=api.state.follow,mark=inert.requests.length;
+    window.diagnostics.scroll={scrollHeight:viewport.scrollHeight,clientHeight:viewport.clientHeight,top0,star:s1.getBoundingClientRect().bottom,
+      viewport:viewport.getBoundingClientRect().bottom,frame:inner.getBoundingClientRect().height,follow:follow0};
+    check('the conversation scrolls and is read above its bottom',viewport.scrollHeight>viewport.clientHeight+100&&top0>0&&
+      top0<viewport.scrollHeight-viewport.clientHeight-20&&s1.getBoundingClientRect().bottom<=viewport.getBoundingClientRect().bottom);
+    s1.click();await sleep(40);
+    let post=inert.posts.at(-1);
+    check('one tap on a message ☆ saves it: {schemaVersion 1, key, ref, starred:true} with the conversation’s labels',
+      post&&post.schemaVersion===1&&post.key===star('msg_1').key&&post.ref===star('msg_1').ref&&post.starred===true&&
+      post.label?.program==='ABC123'&&post.label?.managerSession==='237'&&post.label?.title==='Fixture Manager');
+    check('the ★ lights at once and stays lit without hover',s1.textContent==='★'&&s1.getAttribute('aria-pressed')==='true'&&hw.getComputedStyle(s1).opacity==='1');
+    check('starring never moves the conversation, never Inspects, never sends',
+      viewport.scrollTop===top0&&api.state.follow===follow0&&!inert.requests.slice(mark).some(([u])=>u==='/api/claude/inspect'||/send/.test(u)));
+
+    // One tap stars a call; its Inspect bar is untouched.
+    const pressed=bar1.getAttribute('aria-pressed');
+    t1.click();await sleep(40);post=inert.posts.at(-1);
+    check('one tap on a tool bar ☆ saves that call (its message + call key) and never presses the bar',
+      post.key===star('msg_1','toolu_1').key&&post.ref===star('msg_1','toolu_1').ref&&post.starred===true&&
+      !inert.requests.some(([u])=>u==='/api/claude/inspect')&&bar1.getAttribute('aria-pressed')===pressed&&!bar1.classList.contains('pending'));
+    check('the tool ★ lights',t1.textContent==='★'&&t1.classList.contains('opc-starred')&&hw.getComputedStyle(t1).opacity==='1');
+
+    // The tool column's head row: the held call's ☆, one state with its bar.
+    check('nothing held: no ☆ in the tool column',el('inspector-star').hidden);
+    bar1.click();await sleep(1100);
+    check('Inspect a starred call: the tool column’s head row shows its ★, left of ✕ clear',
+      !el('inspector-star').hidden&&el('inspector-star').textContent==='★'&&el('inspector-star').getAttribute('aria-pressed')==='true'&&el('inspector-star').nextElementSibling===el('inspector-clear'));
+    el('inspector-star').click();await sleep(40);post=inert.posts.at(-1);
+    check('one tap in the head row unstars it, and the bar’s ☆ follows at once (one client)',
+      post.key===star('msg_1','toolu_1').key&&post.starred===false&&el('inspector-star').textContent==='☆'&&t1.textContent==='☆'&&t1.getAttribute('aria-pressed')==='false');
+    el('inspector-star').click();await sleep(40);
+    check('a second tap stars it again from the head row; the bar lights too',inert.posts.at(-1).starred===true&&t1.textContent==='★'&&el('inspector-star').textContent==='★');
+    bar2.click();await sleep(1100);
+    check('a held call with no star (input not final) shows no ☆ in the head row',el('inspector-star').hidden&&inert.mail.selection?.callRef==='call2');
+    bar1.click();await sleep(1100);
+    check('back on the starred call, its ★ shows again',!el('inspector-star').hidden&&el('inspector-star').textContent==='★');
+    el('inspector-clear').click();await sleep(60);
+    check('✕ clear takes the head-row ☆ away with the call',el('inspector-star').hidden);
+
+    // A failed save rolls back and says so; the note is a toast, never in the way.
+    inert.fail='disk full';s0.click();await sleep(60);
+    const note=hd.querySelector('.opc-star-note');
+    check('a failed save rolls the ☆ back and says why, in a toast that takes no taps',
+      s0.textContent==='☆'&&s0.getAttribute('aria-pressed')==='false'&&note&&!note.hidden&&/Star not saved: disk full/.test(note.textContent)&&
+      note.dataset.error==='true'&&hw.getComputedStyle(note).position==='fixed'&&hw.getComputedStyle(note).pointerEvents==='none');
+    inert.fail=null;
+
+    // A row that settles gains its ☆ in place (same node, no rebuild).
+    inert.page=page(events.map(e=>e.recordRef==='r3'?{...e,uuid:'uuid-3',status:'stored',partial:false,text:'finished writing',star:star('msg_3')}:e));
+    await api.poll?.();await sleep(800);
+    check('a row that settles gains its ☆ in place',a3.isConnected&&!s3.hidden&&a3.querySelector('.event-star')===s3&&/finished writing/.test(a3.textContent));
+    check('actual scripts ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
+  }catch(e){checks.push({name:e.message,passed:false});}
+  window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,
+    ...(checks.some(x=>!x.passed)?{diagnostics:window.diagnostics || null}:{})};document.body.dataset.testPassed=String(testResults.failed===0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+})();
+</script>
