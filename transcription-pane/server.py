@@ -1955,7 +1955,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._claude_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent.,
+    #   comment=Guarded Claude funnel routes independent default-only selection beside Manager controls and viewer reads; departed queued readers skip their history start without cancelling native work, and inventory/target authority remain independent. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read; summary updates and targetInfo skipped).,
     # ]
     def _claude_route(self, path, query):
         """Route independent default choice, Manager controls and viewer reads; skip only departed observation."""
@@ -2604,7 +2604,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._opencode_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and returns stored session titles without Workflowy reads. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials.,
+    #   comment=The /m origin funnel for OpenCode reads and finite root-Manager intents: durable launch/Send/control, query-only receipts and paged Refine. Programs takes view week/month/all (no view keeps the full Manager picker) and returns stored session titles without Workflowy reads. Activity/Inspect retain their own lanes and witnesses; no generic proxy or browser credentials. Events take lean=1: the page's lean outline for the rounds map (lean_rows.lean_page after the read).,
     # ]
     def _opencode_route(self, path, query):
         """One guarded OpenCode funnel with stored-label inventory, no Workflowy reads or legacy Manager Send bridge."""
