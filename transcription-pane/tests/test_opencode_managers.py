@@ -12,6 +12,7 @@ fixture also models an already-admitted id whose body differs: the owner must re
 conflict instead of an acknowledgement.
 """
 from __future__ import annotations
+import scratch_settings
 
 import copy
 import hashlib

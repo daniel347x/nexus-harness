@@ -1,4 +1,5 @@
 """HistorySweep: the start delay, the check cadence, the due rule and the child argv; no real child process."""
+import scratch_settings
 from pathlib import Path
 import json
 import os
@@ -48,8 +49,8 @@ class HistorySweepTests(unittest.TestCase):
         values = {
             "archive_path": str(self.root / "history" / "archive.sqlite3"),
             "export_dir": str(self.root / "exports"),
-            "seal_ledger_path": str(self.root / "program-seals.jsonl"),
-            "pins_path": str(self.root / "session-pins.json"),
+            "library_dir": str(self.root / "library"),
+            "lock_dir": str(self.root / "locks"),
             "sweep_start_delay_minutes": 10,
             "sweep_check_minutes": 15,
             "sweep_every_hours": 24,

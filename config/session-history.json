@@ -14,6 +14,7 @@
   "seal_ledger_path": "~/.local/state/opencode-companion/program-seals.jsonl",
   "pins_path": "~/.local/state/opencode-companion/transcription-pane/session-pins.json",
   "library_dir": "/mnt/e/__daniel347x/__Files/ManagerLibrary",
+  "lock_dir": "~/.local/state/opencode-companion/transcription-pane",
   "trim_sealed_days": 7,
   "trim_enabled": true
 }

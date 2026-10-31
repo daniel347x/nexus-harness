@@ -1,5 +1,6 @@
 """View's recent roots (the outer history): the ViewRoots store's rules on a scratch file, and GET/POST /api/view/roots
 through the shared Handler guard on an ephemeral loopback port."""
+import scratch_settings
 import http.client
 import json
 import os

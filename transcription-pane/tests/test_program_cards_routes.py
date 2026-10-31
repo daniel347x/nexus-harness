@@ -1,4 +1,5 @@
 """Actual-wire cards API, isolated stores and inert Workflowy; never the live pane."""
+import scratch_settings
 import fcntl
 import http.client
 from http.server import ThreadingHTTPServer

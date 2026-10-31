@@ -3,6 +3,7 @@
 Everything runs in scratch folders (a scratch settings file for the server's import, an injected ItemStars and fake
 readers), so the real Manager Library on E:, the real pin store and every live reader are never touched.
 """
+import scratch_settings
 import http.client
 import json
 import os
@@ -18,8 +19,10 @@ from urllib.parse import parse_qs, urlencode
 _SCRATCH = tempfile.mkdtemp(prefix='item-stars-')
 _PREVIOUS_CONFIG = os.environ.get('OC_SESSION_HISTORY_CONFIG')
 _CONFIG = Path(_SCRATCH) / 'history.json'
-_CONFIG.write_text(json.dumps({'pins_path': str(Path(_SCRATCH) / 'session-pins.json'),
-                               'library_dir': str(Path(_SCRATCH) / 'library')}), encoding='utf-8')
+_CONFIG.write_text(json.dumps({'library_dir': str(Path(_SCRATCH) / 'library'),
+                               'lock_dir': str(Path(_SCRATCH) / 'locks'),
+                               'archive_path': str(Path(_SCRATCH) / 'archive.sqlite3'),
+                               'export_dir': str(Path(_SCRATCH) / 'exports')}), encoding='utf-8')
 os.environ['OC_SESSION_HISTORY_CONFIG'] = str(_CONFIG)
 try:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

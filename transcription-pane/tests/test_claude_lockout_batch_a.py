@@ -3,6 +3,7 @@ archived Refine/revalidation authority for an ended session (never Send/control)
 diagnostics no longer removing a fresh live target, and observation authority while a
 Manager is still initializing. Inert transport only: no production socket, process,
 path or inference."""
+import scratch_settings
 import base64
 import copy
 import http.client

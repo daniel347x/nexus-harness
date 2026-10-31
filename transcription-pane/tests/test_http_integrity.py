@@ -1,4 +1,5 @@
 """Real ephemeral loopback HTTP pane handler -> offline OpenCode stub. Never live ports/auth."""
+import scratch_settings
 import importlib.util
 import json
 import pathlib

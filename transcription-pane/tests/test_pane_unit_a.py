@@ -1,6 +1,7 @@
 """Fix round Unit A (audit [ap:T01P1N]): the pane and host read path never refuse on an ordinary,
 expected condition. Each test names the finding it proves: an unknown or unexpected value warns,
 or is left out and listed, never switches a feature off; the real limits stay and say why."""
+import scratch_settings
 import json
 import sys
 import tempfile

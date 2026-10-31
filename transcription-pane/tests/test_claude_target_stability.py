@@ -2,6 +2,7 @@
 per-block partial->final swaps and a replaced leaf record — with a separately frozen
 Refine read. Native/windows-history strictness is guarded here too. Inert transport
 only: no production socket, process or inference."""
+import scratch_settings
 import json
 import sys
 import tempfile

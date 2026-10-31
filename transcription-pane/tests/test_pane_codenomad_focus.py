@@ -2,6 +2,7 @@
 compare-and-claim with a visible-page head start, no-tab without claiming, outcomes only from the claimer, expiry
 with an honest reason) and its routes (pane-only JSON post and poll; CodeNomad-origin text/plain poll, claim and
 report with CORS to that exact origin; no preflight)."""
+import scratch_settings
 import http.client
 import json
 import sys

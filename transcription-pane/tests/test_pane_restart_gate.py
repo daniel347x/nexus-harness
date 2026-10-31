@@ -5,6 +5,7 @@ settings-unverified observations, and tools/pane_quiet.py.
 Real `server.Handler` on an ephemeral loopback port with an inert host; no production socket,
 process, network or restart.
 """
+import scratch_settings
 import contextlib
 import copy
 import http.client

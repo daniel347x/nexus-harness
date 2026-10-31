@@ -1,4 +1,5 @@
 """S1: one explicit row-set damage fact, unchanged raw fallback, no cross-conversation state."""
+import scratch_settings
 import copy
 import http.client
 import json

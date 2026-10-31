@@ -1,4 +1,5 @@
 """Host-role Manager selection before paging, through real facade and ephemeral HTTP."""
+import scratch_settings
 import http.client
 import json
 from pathlib import Path

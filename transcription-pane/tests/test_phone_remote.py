@@ -1,4 +1,5 @@
 """Actual-wire Serve headers through the shared Handler guard; only inert host writes."""
+import scratch_settings
 import contextlib
 from email.header import Header
 import http.client

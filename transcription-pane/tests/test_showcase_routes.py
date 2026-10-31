@@ -5,6 +5,7 @@ Showcase/SessionPins under a scratch parent, so the real star store and the real
 showcase file are never read or written. No live host, Workflowy, cards or pane
 process is involved.
 """
+import scratch_settings
 import http.client
 import json
 import os
@@ -21,10 +22,13 @@ from http.server import ThreadingHTTPServer
 _SCRATCH = tempfile.mkdtemp(prefix='showcase-routes-')
 _PREVIOUS_CONFIG = os.environ.get('OC_SESSION_HISTORY_CONFIG')
 # server builds its ONE UniverseEvidence and its showcase singleton at import: hand it a
-# scratch settings file naming a scratch pins_path, then put the environment back so no
+# scratch settings file naming scratch output homes, then put the environment back so no
 # other module inherits this test's file.
 _CONFIG = Path(_SCRATCH) / 'history.json'
-_CONFIG.write_text(json.dumps({'pins_path': str(Path(_SCRATCH) / 'session-pins.json')}), encoding='utf-8')
+_CONFIG.write_text(json.dumps({'library_dir': str(Path(_SCRATCH) / 'library'),
+                               'lock_dir': str(Path(_SCRATCH) / 'locks'),
+                               'archive_path': str(Path(_SCRATCH) / 'archive.sqlite3'),
+                               'export_dir': str(Path(_SCRATCH) / 'exports')}), encoding='utf-8')
 os.environ['OC_SESSION_HISTORY_CONFIG'] = str(_CONFIG)
 try:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

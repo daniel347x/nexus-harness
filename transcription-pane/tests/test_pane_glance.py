@@ -2,6 +2,7 @@
 incremental, never the history reader's lock), the shared message rule (opencode_programs.glance_messages) and the
 running-or-latest tool call of both backends (the Claude transcript's calls, opencode_conversation.glance_call), plus
 the read-only GET /api/claude/glance route."""
+import scratch_settings
 import http.client
 import json
 import sys

@@ -1,4 +1,5 @@
 """Offline model/prompt mocks only: never connects to the live OpenCode service."""
+import scratch_settings
 import copy
 from email.message import Message
 import importlib.util

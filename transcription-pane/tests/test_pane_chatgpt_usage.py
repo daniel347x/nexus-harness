@@ -1,4 +1,5 @@
 """Offline GPT binding caches and fixed usage route. All native/provider IO is injected."""
+import scratch_settings
 import copy
 import http.client
 import json

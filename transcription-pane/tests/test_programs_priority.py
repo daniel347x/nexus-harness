@@ -1,4 +1,5 @@
 """Current Programs reads never walk native history or scan hidden host transcripts."""
+import scratch_settings
 import http.client
 import json
 from pathlib import Path

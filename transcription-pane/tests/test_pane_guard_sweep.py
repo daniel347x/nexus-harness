@@ -1,6 +1,7 @@
 """Guard sweep, pane side: the pane offers reconnect exactly when the answering host would accept
 it, says the host's reason in plain words when not, and a background subagent's permission
 prompt never makes an idle Manager look busy. Inert host doubles only."""
+import scratch_settings
 import json
 import sys
 import tempfile

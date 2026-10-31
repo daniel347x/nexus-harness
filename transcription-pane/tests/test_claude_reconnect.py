@@ -5,6 +5,7 @@ a live generation is reused, at most one replacement generation is launched, own
 uncertainty and every other role/authority refuse. Inert transport only: no production
 socket, process, path or inference.
 """
+import scratch_settings
 import copy
 import http.client
 import json

@@ -1,6 +1,7 @@
 """Round 7 sidebar: the program tree's edge data from the host's immutable launch labels (ClaudeFacade._lineage),
 OpenCode's program rows and glance (opencode_programs, a scripted fake OpenCode: no live service), and the two
 read-only /api/opencode routes (same-origin GET, bounded, OpenCode down = an honest `unavailable`)."""
+import scratch_settings
 import http.client
 import json
 import sys

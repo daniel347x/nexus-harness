@@ -1,4 +1,5 @@
 """Display-only reads behind the Claude-mode pane UI: sidebar session names and record facts."""
+import scratch_settings
 import json
 import tempfile
 import unittest

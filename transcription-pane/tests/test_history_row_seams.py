@@ -1,4 +1,5 @@
 """The shared pure row builders retain live display fields without live augmentation."""
+import scratch_settings
 import copy
 import sys
 import tempfile

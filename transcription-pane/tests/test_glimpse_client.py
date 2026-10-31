@@ -1,4 +1,5 @@
 """Offline Streamable HTTP contract; the only HTTP destination is our ephemeral stub."""
+import scratch_settings
 import json
 import pathlib
 import sys

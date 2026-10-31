@@ -1,3 +1,4 @@
+import scratch_settings
 import json
 import os
 import sys

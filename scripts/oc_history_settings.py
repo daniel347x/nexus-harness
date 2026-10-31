@@ -4,8 +4,8 @@ The repository file overrides DEFAULTS; OC_SESSION_HISTORY_CONFIG selects a file
 instead. Bad files/values never block work. Problems are retained for history status
 to report, not printed by readers. Paths expand against HOME at each load.
 `library_dir` is the Manager Library on E: (Dan's one backup folder): its fixed
-`item-favorites/` (☆ items) and `marks/` (the sweep's copy of the small mark files)
-are derived here, never configured twice.
+`item-favorites/` (☆ items) and `app-marks/` (every other mark) are derived here,
+never configured twice. Every mark lock lives under the WSL `lock_dir`.
 """
 from __future__ import annotations
 
@@ -31,11 +31,22 @@ DEFAULTS = {
     'seal_ledger_path': '~/.local/state/opencode-companion/program-seals.jsonl',
     'pins_path': '~/.local/state/opencode-companion/transcription-pane/session-pins.json',
     'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
+    'lock_dir': '~/.local/state/opencode-companion/transcription-pane',
     'trim_sealed_days': 7,
     'trim_enabled': False,
 }
 CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config' / 'session-history.json'
-_PATH_KEYS = ('export_dir', 'originals_dir', 'archive_path', 'seal_ledger_path', 'pins_path', 'library_dir')
+_PATH_KEYS = ('export_dir', 'originals_dir', 'archive_path', 'seal_ledger_path', 'pins_path', 'library_dir', 'lock_dir')
+MARK_FILES = {
+    'stars': 'session-pins.json',
+    'showcase': 'sidebar-showcase.json',
+    'bookmarks': 'program-bookmarks.json',
+    'names': 'session-names.json',
+    'first_messages': 'first-messages.json',
+    'view_roots': 'view-roots.json',
+    'cards': 'program-cards',
+    'seals': 'program-seals.jsonl',
+}
 
 
 @dataclass(frozen=True)
@@ -57,14 +68,35 @@ class Settings:
     seal_ledger_path: str
     pins_path: str
     library_dir: str
+    lock_dir: str
     trim_sealed_days: int | float
     trim_enabled: bool
     problems: tuple[str, ...] = ()
 
     @property
     def item_favorites_dir(self) -> str:
-        """The ☆ item store (index.json + bodies/) in the Manager Library; its lock stays in WSL beside pins_path."""
+        """The ☆ item store (index.json + bodies/) in the Manager Library."""
         return os.path.join(self.library_dir, 'item-favorites')
+
+    @property
+    def app_marks_dir(self) -> str:
+        """The home of every non-item mark of record in the Manager Library."""
+        return os.path.join(self.library_dir, 'app-marks')
+
+    def mark_path(self, name: str) -> str:
+        return os.path.join(self.app_marks_dir, MARK_FILES[name])
+
+    def mark_lock(self, name: str) -> str:
+        filename = MARK_FILES[name]
+        return os.path.join(self.lock_dir, filename if name == 'cards' else filename + '.lock')
+
+    @property
+    def item_favorites_lock(self) -> str:
+        return os.path.join(self.lock_dir, 'item-favorites.lock')
+
+    @property
+    def cutover_dir(self) -> str:
+        return os.path.join(self.lock_dir, 'marks-cutover')
 
     @property
     def marks_dir(self) -> str:
@@ -76,7 +108,7 @@ class Settings:
 #   id=opc-history@oc_history_settings.load,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one flat history-settings reader: DEFAULTS plus the repository or env-selected JSON file; unknown keys ignored and wrong types defaulted with retained status diagnostics; paths expand against the current HOME, a relative originals_dir lands under export_dir (so it follows the backup folder), library_dir names the Manager Library whose item-favorites/ and marks/ are derived, and no value range blocks work.,
+#   comment=The one flat settings reader: repository or env-selected JSON over DEFAULTS with retained diagnostics and no range gates; paths expand at each load. library_dir holds item-favorites/ and app-marks/; every mark lock is under WSL lock_dir; relative originals_dir follows export_dir.,
 # ]
 def load() -> Settings:
     """Load settings without caching, printing, range gates or startup failures.
@@ -84,6 +116,7 @@ def load() -> Settings:
     Durations accept JSON numbers (not Booleans); switches and strings retain their
     own types. An alternate file replaces the repository override, not DEFAULTS.
     A relative originals_dir is a folder under export_dir; an absolute one stands alone.
+    library_dir holds item-favorites/ and app-marks/; all mark locks use lock_dir.
     """
     values, problems = dict(DEFAULTS), []
     path = Path(os.path.expanduser(os.environ.get('OC_SESSION_HISTORY_CONFIG', str(CONFIG_PATH))))

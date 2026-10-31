@@ -1,4 +1,5 @@
 """Independent stored-history layouts, never controller promotion or live readiness."""
+import scratch_settings
 import hashlib
 import json
 import sys

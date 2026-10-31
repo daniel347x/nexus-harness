@@ -1,5 +1,6 @@
 """View's local files: GET|HEAD /files/…, POST /api/files/meta and POST /api/files/list (live gallery folders and globs)
 through the shared Handler guard, on scratch files."""
+import scratch_settings
 from email.utils import formatdate
 import http.client
 import json

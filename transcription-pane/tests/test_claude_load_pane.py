@@ -1,4 +1,5 @@
 """Optional sidebar load facts reuse inventory health, never a Send/history dependency."""
+import scratch_settings
 import copy
 from dataclasses import replace
 from pathlib import Path

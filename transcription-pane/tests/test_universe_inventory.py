@@ -1,4 +1,5 @@
 """Bounded source reads, independent evidence, old services and uncapped catch-up."""
+import scratch_settings
 import copy
 from dataclasses import replace
 from pathlib import Path

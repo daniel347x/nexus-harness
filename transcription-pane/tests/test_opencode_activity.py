@@ -1,4 +1,5 @@
 """Fast busy/call AND location-owned shell observations, including idle owners, without histories or outputs."""
+import scratch_settings
 import http.client
 import json
 import sys

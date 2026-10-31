@@ -9,6 +9,10 @@ import pytest
 import oc_history_settings as settings
 
 
+def scratch_config(tmp_path, **values):
+    return {'library_dir': str(tmp_path / 'library'), 'lock_dir': str(tmp_path / 'locks'), **values}
+
+
 def expanded_defaults(home):
     values = {key: value.replace('~/', str(home) + '/') if isinstance(value, str) else value
               for key, value in settings.DEFAULTS.items()}
@@ -19,11 +23,16 @@ def expanded_defaults(home):
 def test_defaults_and_repository_file(tmp_path, monkeypatch):
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.delenv('OC_SESSION_HISTORY_CONFIG', raising=False)
-    assert json.loads(settings.CONFIG_PATH.read_text()) == settings.DEFAULTS
+    repository = json.loads(settings.CONFIG_PATH.read_text())
+    assert repository == {**settings.DEFAULTS, 'trim_enabled': True,
+                          'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
+                          'lock_dir': '~/.local/state/opencode-companion/transcription-pane'}
     loaded = asdict(settings.load())
     assert loaded.pop('problems') == ()
-    assert loaded == expanded_defaults(tmp_path)
-    assert len(loaded) == 17
+    assert loaded == {**expanded_defaults(tmp_path), 'trim_enabled': True,
+                      'library_dir': repository['library_dir'],
+                      'lock_dir': str(tmp_path / '.local/state/opencode-companion/transcription-pane')}
+    assert len(loaded) == 18
     library = settings.load()
     assert library.item_favorites_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/item-favorites'
     assert library.marks_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/marks'
@@ -34,7 +43,8 @@ def test_defaults_and_repository_file(tmp_path, monkeypatch):
                                             ('~/elsewhere', '{home}/elsewhere'), ('/absolute/originals', '/absolute/originals')])
 def test_originals_follow_export_dir_unless_absolute(tmp_path, monkeypatch, value, expected):
     config = tmp_path / 'settings.json'
-    config.write_text(json.dumps({'export_dir': '~/exports', **({'originals_dir': value} if value else {})}))
+    config.write_text(json.dumps(scratch_config(tmp_path, export_dir='~/exports',
+                                               **({'originals_dir': value} if value else {}))))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     monkeypatch.setenv('HOME', str(tmp_path))
     loaded = settings.load()
@@ -44,7 +54,7 @@ def test_originals_follow_export_dir_unless_absolute(tmp_path, monkeypatch, valu
 
 def test_repository_override(tmp_path, monkeypatch):
     config = tmp_path / 'repository.json'
-    config.write_text(json.dumps({'view_window_days': 12, 'trim_enabled': True}))
+    config.write_text(json.dumps(scratch_config(tmp_path, view_window_days=12, trim_enabled=True)))
     monkeypatch.delenv('OC_SESSION_HISTORY_CONFIG', raising=False)
     monkeypatch.setattr(settings, 'CONFIG_PATH', config)
     assert settings.load().view_window_days == 12
@@ -54,8 +64,8 @@ def test_repository_override(tmp_path, monkeypatch):
 
 def test_env_file_replaces_repository_override(tmp_path, monkeypatch):
     repository, alternate = tmp_path / 'repository.json', tmp_path / 'alternate.json'
-    repository.write_text(json.dumps({'view_window_days': 25}))
-    alternate.write_text(json.dumps({'sweep_every_hours': 3, 'archive_path': '~/archive.sqlite3'}))
+    repository.write_text(json.dumps(scratch_config(tmp_path, view_window_days=25)))
+    alternate.write_text(json.dumps(scratch_config(tmp_path, sweep_every_hours=3, archive_path='~/archive.sqlite3')))
     monkeypatch.setattr(settings, 'CONFIG_PATH', repository)
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(alternate))
     monkeypatch.setenv('HOME', str(tmp_path))
@@ -67,8 +77,8 @@ def test_env_file_replaces_repository_override(tmp_path, monkeypatch):
 
 def test_unknown_key_ignored_and_no_range_gate(tmp_path, monkeypatch):
     config = tmp_path / 'settings.json'
-    config.write_text(json.dumps({'view_window_dayz': 100, 'view_window_days': -1,
-                                  'sweep_every_hours': 0.25, 'export_grain': 'custom'}))
+    config.write_text(json.dumps(scratch_config(tmp_path, view_window_dayz=100, view_window_days=-1,
+                                               sweep_every_hours=0.25, export_grain='custom')))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     loaded = settings.load()
     assert loaded.view_window_days == -1
@@ -79,10 +89,10 @@ def test_unknown_key_ignored_and_no_range_gate(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('key,value', [('view_window_days', '7'), ('sweep_idle_hours', True),
-                                     ('trim_enabled', 1), ('pins_path', None), ('export_grain', [])])
+                                     ('trim_enabled', 1), ('lock_dir', None), ('export_grain', [])])
 def test_wrong_type_defaults_and_records_problem(tmp_path, monkeypatch, capsys, key, value):
     config = tmp_path / 'settings.json'
-    config.write_text(json.dumps({key: value}))
+    config.write_text(json.dumps(scratch_config(tmp_path, **{key: value})))
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
     monkeypatch.setenv('HOME', str(tmp_path))
     loaded = settings.load()
@@ -113,6 +123,39 @@ def test_unreadable_file_means_defaults(tmp_path, monkeypatch):
 
 def test_home_expands_at_load_not_import(tmp_path, monkeypatch):
     monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(tmp_path / 'absent.json'))
+    monkeypatch.setitem(settings.DEFAULTS, 'lock_dir', '~/.local/state/opencode-companion/transcription-pane')
     for home in (tmp_path / 'one', tmp_path / 'two'):
         monkeypatch.setenv('HOME', str(home))
-        assert settings.load().pins_path.startswith(str(home) + '/')
+        assert settings.load().lock_dir.startswith(str(home) + '/')
+
+
+def test_mark_paths_and_locks(tmp_path):
+    loaded = settings.load()
+    assert settings.MARK_FILES == {
+        'stars': 'session-pins.json', 'showcase': 'sidebar-showcase.json',
+        'bookmarks': 'program-bookmarks.json', 'names': 'session-names.json',
+        'first_messages': 'first-messages.json', 'view_roots': 'view-roots.json',
+        'cards': 'program-cards', 'seals': 'program-seals.jsonl',
+    }
+    assert loaded.app_marks_dir == str(tmp_path / 'library/app-marks')
+    for name, filename in settings.MARK_FILES.items():
+        assert loaded.mark_path(name) == str(tmp_path / 'library/app-marks' / filename)
+        assert loaded.mark_lock(name) == str(tmp_path / 'locks' / (filename if name == 'cards' else filename + '.lock'))
+    assert loaded.item_favorites_lock == str(tmp_path / 'locks/item-favorites.lock')
+    assert loaded.cutover_dir == str(tmp_path / 'locks/marks-cutover')
+    assert not (tmp_path / 'library').exists()  # loading has no write side effect
+    assert not (tmp_path / 'locks').exists()
+
+
+@pytest.mark.parametrize('method', ['mark_path', 'mark_lock'])
+def test_unknown_mark_name(method):
+    with pytest.raises(KeyError):
+        getattr(settings.load(), method)('unknown')
+
+
+def test_lock_dir_expands_from_config(tmp_path, monkeypatch):
+    config = tmp_path / 'history.json'
+    config.write_text(json.dumps(scratch_config(tmp_path, lock_dir='~/locks')))
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    assert settings.load().lock_dir == str(tmp_path / 'locks')

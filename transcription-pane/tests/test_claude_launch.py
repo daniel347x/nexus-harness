@@ -4,6 +4,7 @@ Inert transport only: a recording fake host client, a fake launcher built on the
 launcher's exact request builder, temporary name stores. No production socket, process, prompt
 publication or inference.
 """
+import scratch_settings
 import argparse
 import http.client
 import json

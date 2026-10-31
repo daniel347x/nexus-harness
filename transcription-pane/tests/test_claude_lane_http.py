@@ -39,6 +39,7 @@ Offline only: no PaneHostClient, no live host socket, no process, no live store,
 port 9911.  The server is this process's own 127.0.0.1:0 and teardown closes only that server and
 the threads this harness started.
 """
+import scratch_settings
 import http.client
 import json
 import os

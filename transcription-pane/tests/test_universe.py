@@ -1,4 +1,5 @@
 """The one backend-neutral live-unit rule; no live stores or services."""
+import scratch_settings
 from dataclasses import replace
 from pathlib import Path
 import sys

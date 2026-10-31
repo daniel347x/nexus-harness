@@ -5,6 +5,7 @@ Every test injects its own scratch SessionPins, and the settings loader points a
 config before `server` is imported, so the real pins file is never read or written. No live
 host, OpenCode service or pane process is involved: the readers are recording stand-ins.
 """
+import scratch_settings
 import http.client
 import json
 import os
@@ -22,7 +23,12 @@ _PREVIOUS_CONFIG = os.environ.get('OC_SESSION_HISTORY_CONFIG')
 # server builds its ONE UniverseEvidence (and its SessionPins) at import: hand it a scratch
 # settings file so the singleton's pin store can never name the real one, then put the
 # process environment back so no other module inherits this test's file.
-os.environ['OC_SESSION_HISTORY_CONFIG'] = str(Path(_SCRATCH) / 'history.json')
+_CONFIG = Path(_SCRATCH) / 'history.json'
+_CONFIG.write_text(json.dumps({'library_dir': str(Path(_SCRATCH) / 'library'),
+                               'lock_dir': str(Path(_SCRATCH) / 'locks'),
+                               'archive_path': str(Path(_SCRATCH) / 'archive.sqlite3'),
+                               'export_dir': str(Path(_SCRATCH) / 'exports')}), encoding='utf-8')
+os.environ['OC_SESSION_HISTORY_CONFIG'] = str(_CONFIG)
 try:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
