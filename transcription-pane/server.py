@@ -135,7 +135,7 @@ import pane_program_cards  # noqa: E402
 from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots, _description as view_root_description  # noqa: E402
 from showcase import Showcase  # noqa: E402  (the visual-only 📌 store beside the one ★ store)
 import item_keys  # noqa: E402  (the one ☆ item-key grammar the readers stamp)
-from item_stars import CaptureError, ItemStars, capture_item  # noqa: E402  (☆ items in the Manager Library)
+from item_stars import CaptureError, ItemStars, capture_item, locate_item  # noqa: E402  (☆ items in the Manager Library)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -2379,7 +2379,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_stars_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/item-stars and GET /api/item-stars/resolve behind the /m origin guard, with /api/pins' envelopes: the active index (rev answers unchanged), one saved copy by key, star (the item read again through its own reader by its stamped ref, saved whole and read back before the ACK), star with no ref (the ★ list's Star again: restores a retained star exactly, never captures), unstar (kept under retained), the one-line note, and where the item's conversation is now. No cap, expiry, rate limit or confirmation.,
+    #   comment=GET/POST /api/item-stars and GET /api/item-stars/resolve behind the /m origin guard, with /api/pins' envelopes: the active index, one saved copy, capture by stamped ref, lossless restore/unstar and note; resolve discovers the conversation or locates the exact key in an explicitly addressed destination reader. No cap, expiry, rate limit or confirmation.,
     # ]
     def _item_stars_route(self, path, query):
         """☆ items: active index, one saved copy, star/unstar/note, and the read-only Show-in-conversation lookup."""
@@ -2389,15 +2389,25 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET':
                 try:
                     q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
-                    allowed = ({'key'},) if path.endswith('/resolve') else ({'key'}, {'rev'}, set())
+                    allowed = ({'key'}, {'key', 'reader'}) if path.endswith('/resolve') else ({'key'}, {'rev'}, set())
                     if set(q) not in allowed or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
                         raise ValueError()
                     if 'key' in q:
                         item_keys.parse(q['key'][0])
-                except ValueError:
-                    raise ReaderError(400, 'schema', 'item stars take one key=, one rev= or no query') from None
+                    reader = json.loads(q['reader'][0]) if 'reader' in q else None
+                    if reader is not None:
+                        if not isinstance(reader, dict) or set(reader) != {'backend', 'address'}:
+                            raise ValueError()
+                        backend, address = reader['backend'], reader['address']
+                        if not isinstance(address, list):
+                            raise ValueError()
+                        item_keys.read_ref(item_keys.make_ref(backend, address, 0))
+                        if len(address) != (2 if backend == 'claude' else 1):
+                            raise ValueError()
+                except (ValueError, TypeError):
+                    raise ReaderError(400, 'schema', 'item stars take one key=, one rev= or no query; resolve also takes a destination reader') from None
                 if path.endswith('/resolve'):
-                    return self._json(200, self._item_resolve(store, q['key'][0]))
+                    return self._json(200, self._item_resolve(store, q['key'][0], reader))
                 if 'key' in q:
                     entry, state = store.get(q['key'][0])
                     if entry is None:
@@ -2452,18 +2462,21 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'item store write failed'})
 
+    def _item_read_page(self, backend, address, start=None, *, cursor=None, file_epoch=None):
+        """The same addressed events readers for star capture and read-only key location; no snapshots or writes."""
+        params = {'cursor': cursor, 'fileEpoch': file_epoch} if cursor else {'fromSeq': start}
+        if backend == 'claude':
+            claude = getattr(self.server, 'claude_reader', _claude_reader)
+            return self._claude_history_read(claude, claude.events, sessionRef=address[0], scopeRef=address[1], **params)
+        if backend == 'opencode':
+            return getattr(self.server, 'opencode_conversation', _opencode_conversation).events(id=address[0], **params)
+        return getattr(self.server, 'history_archive', _history_archive).route(
+            '/api/history/events', urlencode({'key': address[0], **params}))
+
     def _item_capture(self, key, ref, label):
         """Read one starred item again through the reader its ref names (capture_item does the matching)."""
         claude = getattr(self.server, 'claude_reader', _claude_reader)
         opencode = getattr(self.server, 'opencode_conversation', _opencode_conversation)
-        archive = getattr(self.server, 'history_archive', _history_archive)
-
-        def read_page(backend, address, start):
-            if backend == 'claude':
-                return self._claude_history_read(claude, claude.events, sessionRef=address[0], scopeRef=address[1], fromSeq=start)
-            if backend == 'opencode':
-                return opencode.events(id=address[0], fromSeq=start)
-            return archive.route('/api/history/events', urlencode({'key': address[0], 'fromSeq': start}))
 
         def read_snapshot(backend, address, page, call):
             if backend == 'history':
@@ -2478,7 +2491,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise
 
         try:
-            return capture_item(key, ref, read_page, read_snapshot, label=label)
+            return capture_item(key, ref, self._item_read_page, read_snapshot, label=label)
         except ValueError as error:
             raise CaptureError(400, 'schema', str(error)) from error
         except HistoryRequestGone:
@@ -2487,13 +2500,42 @@ class Handler(BaseHTTPRequestHandler):
             raise CaptureError(409 if error.code in (404, 409) else error.code, error.status,
                                'the item could not be read again (' + str(error) + '); reopen its conversation and star it there') from error
 
-    def _item_resolve(self, store, key):
-        """Where a starred item's conversation is now: live (OpenCode checked; Claude found by the page's own list),
-        its 📦 History copy, or neither (the saved copy stays). Read-only: never a target or a draft change."""
+    # @beacon[
+    #   id=opc-pane@Handler._item_resolve,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Read-only Show-in-conversation resolver: discover live and History copies (a Claude forget tombstone is not live), or locate the stamped key through every page of the exact destination reader and return its own seq and epoch. Saved positions are never transferred between reader addresses; stars and stores stay untouched.,
+    # ]
+    def _item_resolve(self, store, key, reader=None):
+        """Discover the conversation's copies, or find its exact item in the page's chosen destination reader.
+
+        A key-only request retains the existing discovery envelope; its seq is historical evidence only.
+        With reader={backend,address}, seq is freshly located in that reader, never borrowed from the star.
+        """
         session, _, _ = item_keys.parse(key)
+        claude = getattr(self.server, 'claude_reader', _claude_reader)
+        trimmed = False
+        if session.startswith('claude:') and (reader is None or reader['backend'] == 'claude'):
+            execution = session[len('claude:'):].split('/agent-', 1)[0]
+            try:
+                records = claude._inventory_call('list', execution_ids=[execution], summary=True)
+                trimmed = any(r.get('execution_id') == execution and (r.get('archived') or {}).get('by') == 'forget'
+                              for r in records)
+            except ReaderError:
+                pass  # A host outage does not make an independently readable native transcript unavailable.
+        if reader is not None:
+            answer = {'schemaVersion': 1, 'key': key, 'session': session, 'reader': reader, 'seq': None,
+                      'available': False, 'complete': False, 'trimmed': trimmed}
+            if trimmed and reader['backend'] == 'claude':
+                return answer  # The host retains this row for 14 days, after deleting its transcript and run folder.
+            try:
+                answer.update(locate_item(key, reader['backend'], reader['address'], self._item_read_page), available=True)
+            except ReaderError as error:
+                answer.update(status=error.status, error=str(error))
+            return answer
         entry, _ = store.get(key)
         answer = {'schemaVersion': 1, 'key': key, 'session': session, 'seq': entry.get('seq') if entry else None,
-                  'live': None, 'history': None}
+                  'live': None, 'history': None, 'trimmed': trimmed}
         if session.startswith('opencode:'):
             sid = session.split(':', 1)[1]
             try:
@@ -2501,7 +2543,7 @@ class Handler(BaseHTTPRequestHandler):
                 answer['live'] = {'backend': 'opencode', 'id': sid}
             except ReaderError:
                 pass
-        else:
+        elif not trimmed:
             uuid, _, agent = session[len('claude:cc-'):].partition('/agent-')
             answer['live'] = {'backend': 'claude', 'executionId': 'cc-' + uuid, 'uuid': uuid, 'agentId': agent or None,
                               'verified': False}

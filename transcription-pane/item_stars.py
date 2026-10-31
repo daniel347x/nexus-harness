@@ -54,6 +54,39 @@ def _label(value):
 
 
 # @beacon[
+#   id=opc-pane@locate_item,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Read-only whole-conversation lookup in one destination reader: scan its stamped message and call keys from the first page through every continuation, including cold indexing; return that reader's position and epoch, never a saved position or a neighbour. No page or elapsed-time cutoff.,
+# ]
+def locate_item(key, backend, address, read_page):
+    """Find a stamped key in this exact reader. Saved seq lacks an address witness, so is not a usable hint.
+
+    `read_page` is capture_item's reader, with optional cursor/file_epoch for forward and indexing continuations.
+    A native reader's existing index limit is reported as incomplete, not as proof that an item is absent.
+    """
+    item_keys.parse(key)
+    page = read_page(backend, address, 0)
+    while True:
+        matches = [row['seq'] for row in [*(page.get('events') or []), *(page.get('eventUpdates') or [])]
+                   if type(row.get('seq')) is int and
+                   ((row.get('star') or {}).get('key') == key or
+                    any((call.get('star') or {}).get('key') == key for call in row.get('calls') or []))]
+        if matches:
+            return {'seq': min(matches), 'fileEpoch': page.get('fileEpoch'), 'complete': True}
+        cursor = page.get('nextCursor') if page.get('hasMore') else None
+        cursor = cursor or page.get('indexingContinuation')
+        if cursor:
+            page = read_page(backend, address, None, cursor=cursor, file_epoch=page.get('fileEpoch'))
+        elif page.get('status') in ('indexing', 'validating'):
+            # Native transcripts may be still indexing before they can issue any path/cursor at all.
+            page = read_page(backend, address, 0)
+        else:
+            complete = page.get('status') in (None, 'complete', 'incomplete-tail', 'empty') and not page.get('indexLimit')
+            return {'seq': None, 'fileEpoch': page.get('fileEpoch'), 'complete': bool(complete)}
+
+
+# @beacon[
 #   id=opc-pane@capture_item,
 #   slice_labels=opc-pane,
 #   kind=ast,
