@@ -12,7 +12,9 @@
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what,n=240)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw Error(what+' did not settle');};
-  const section=async(name,fn)=>{try{await fn();}catch(e){record(name+' · stopped: '+(e.message||e),false);}};
+  // A section that stops leaves no Refine running into the next one (on older code a tap on RA&S starts one at once).
+  const section=async(name,fn)=>{try{await fn();}catch(e){record(name+' · stopped: '+(e.message||e),false);
+    const s=window.rsFixture?.api?.state;if(s?.refineAbort){s.refineAbort.abort();await until(()=>!s.refineAbort&&!s.sending,'the stopped section’s Refine').catch(()=>{});}}};
   try{
     if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'rs'};await until(()=>window.deviceApplied==='rs','phone metrics');}
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
