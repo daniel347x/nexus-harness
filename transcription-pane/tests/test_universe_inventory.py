@@ -89,9 +89,10 @@ class Inventory(unittest.TestCase):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
         self.now = [NOW]
-        settings = replace(load(), pins_path=str(Path(self.scratch.name) / 'pins.json'))
+        settings = replace(load(), library_dir=str(Path(self.scratch.name) / 'library'),
+                           lock_dir=str(Path(self.scratch.name) / 'locks'))
         self.seals = {}
-        self.evidence = UniverseEvidence(settings=settings, pins=SessionPins(settings.pins_path), ledger=lambda: self.seals)
+        self.evidence = UniverseEvidence(settings=settings, ledger=lambda: self.seals)
 
     def facade(self, host, *, spawn=lambda work: work()):
         return ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.scratch.name}]), host,

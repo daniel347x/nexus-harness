@@ -120,8 +120,8 @@ class UniverseEvidence:
     """
     def __init__(self, *, settings=None, pins=None, ledger=None, showcase=None):
         self.settings = settings if settings is not None else oc_history_settings.load()
-        self.pins = pins if pins is not None else SessionPins(self.settings.pins_path)
-        self.showcase = showcase if showcase is not None else Showcase(Path(self.settings.pins_path).with_name('sidebar-showcase.json'))
+        self.pins = pins if pins is not None else SessionPins(self.settings.mark_path('stars'), self.settings.mark_lock('stars'))
+        self.showcase = showcase if showcase is not None else Showcase(self.settings.mark_path('showcase'), self.settings.mark_lock('showcase'))
         self.ledger = ledger if ledger is not None else oc_seal_ledger.read
         self.lock = threading.Lock()
         self._rows = {'claude': (), 'opencode': ()}

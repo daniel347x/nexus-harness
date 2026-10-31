@@ -1775,7 +1775,7 @@ def write_originals(con, settings, row, removed, *, sources, host, state_root=No
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule, optionally scoped to named programs: live membership and deletion subtrees join the archive; ledger age precedes the two root/seal reads, then liveness/pins and Manager/persist/whole verified checks. First exclusions propagate to ancestors; last-moment R3/R4/R7 reuses only root/seal observations and the signature-checked export index, never a verified result. Reports where the full originals go and how many the run would write.,
+#   comment=The ONE R1-R7 trim rule, optionally program-scoped: live membership/deletion subtrees join the archive; ledger age precedes root/seal reads then liveness and Library stars from the one loader. First exclusions propagate to ancestors; last-moment R3/R4/R7 reuses root/seal observations and the signature-checked export index, never a verified result. Reports full-originals output.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -1787,13 +1787,14 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     the executor's projection: R3/R4 still see the whole program, while R7 reads
     only the conversations that this deletion would remove. program_facts holds
     only the original two Workflowy observations, never a cached verified result.
+    The default star store and WSL lock come together from this plan's settings.
     """
     from oc_backend import HostConnection, host_socket, seat_busy
     start = time.perf_counter()
     now, settings, sources = now if now is not None else now_ms(), settings or oc_history_settings.load(), sources or Sources()
     days = settings.trim_sealed_days if older_than_days is None else older_than_days
     ledger = oc_seal_ledger.read() if ledger is None else ledger
-    pins = SessionPins(settings.pins_path) if pins is None else pins
+    pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
     pinned = pins.all() if hasattr(pins, 'all') else pins
     owned = con is None
     if owned:
@@ -2065,7 +2066,7 @@ def _mark_pruned(con, keys):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for history prune, sweep and sessions --prune, with an optional explicit program scope: dry run writes only JSON/report; children-first execution uses the existing OpenCode deleter or feature-detected forget. Each action gets fresh trim_plan R3/R4/R7, no cached ok, then write_originals' verified full original; a changed source or failed original skips the action, never deleting. Skips keep ancestors; pruned_at follows DELETE or observed completed tombstone, then existing exports republish.,
+#   comment=The ONE trim executor for prune/sweep/sessions with optional program scope and the settings' Library stars plus WSL lock: dry run writes only JSON/report. Children-first actions get fresh trim_plan R3/R4/R7 then verified full originals; changes/failures skip and keep ancestors. pruned_at follows DELETE or an observed completed tombstone, then exports republish.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None):
@@ -2074,12 +2075,13 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     Claude completion is observed once through state after forget; an unfinished
     background job stays pending and the next run observes its tombstone again.
     Accepting a job is never recorded as a completed deletion (L-04).
+    The same Library star store is passed to every per-action recheck.
     """
     from oc_backend import HostConnection, host_socket
     from oc_sessions import _delete
     settings = settings or oc_history_settings.load()
     sources, host = sources or Sources(), host or HostConnection(host_socket())
-    pins = SessionPins(settings.pins_path) if pins is None else pins
+    pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars')) if pins is None else pins
     owned = con is None
     if owned:
         if not dry_run:

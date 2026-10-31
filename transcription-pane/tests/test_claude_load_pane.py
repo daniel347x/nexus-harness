@@ -36,8 +36,9 @@ class SidebarLoad(unittest.TestCase):
     def setUp(self):
         self.scratch = tempfile.TemporaryDirectory()
         self.addCleanup(self.scratch.cleanup)
-        settings = replace(load(), pins_path=str(Path(self.scratch.name) / 'pins.json'))
-        self.universe = UniverseEvidence(settings=settings, pins=SessionPins(settings.pins_path), ledger=lambda: {})
+        settings = replace(load(), library_dir=str(Path(self.scratch.name) / 'library'),
+                           lock_dir=str(Path(self.scratch.name) / 'locks'))
+        self.universe = UniverseEvidence(settings=settings, ledger=lambda: {})
 
     def facade(self, host):
         return ClaudeFacade(ClaudeReader([{'id': 'fixture', 'root': self.scratch.name}]), host,

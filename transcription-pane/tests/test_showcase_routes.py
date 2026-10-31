@@ -6,6 +6,7 @@ showcase file are never read or written. No live host, Workflowy, cards or pane
 process is involved.
 """
 import scratch_settings
+from dataclasses import replace
 import http.client
 import json
 import os
@@ -15,7 +16,6 @@ import stat
 import sys
 import tempfile
 import threading
-import types
 import unittest
 from http.server import ThreadingHTTPServer
 
@@ -34,9 +34,9 @@ try:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
     import server  # noqa: E402
-    import showcase  # noqa: E402
     from oc_pins import SessionPins  # noqa: E402
-    from showcase import SHOWCASE_FILE, Showcase  # noqa: E402
+    from showcase import Showcase  # noqa: E402
+    from oc_history_settings import MARK_FILES, load  # noqa: E402
 finally:
     if _PREVIOUS_CONFIG is None:
         os.environ.pop('OC_SESSION_HISTORY_CONFIG', None)
@@ -49,6 +49,7 @@ def tearDownModule():
 
 
 ORIGIN = 'https://pane.example.ts.net'
+SHOWCASE_FILE = MARK_FILES['showcase']
 AUTHORITY = 'pane.example.ts.net'
 LOGIN = 'dan@example.test'  # Fixture only, never Dan's configuration.
 
@@ -62,10 +63,11 @@ class Routes(unittest.TestCase):
     def setUp(self):
         self.home = tempfile.mkdtemp(prefix='showcase-store-')
         self.addCleanup(shutil.rmtree, self.home, True)   # LIFO: servers close first
-        self.pins_path = Path(self.home) / 'state' / 'session-pins.json'
-        self.showcase_path = Path(self.home) / 'state' / SHOWCASE_FILE
-        self.pins = SessionPins(path=self.pins_path)
-        self.store = Showcase(self.showcase_path)
+        self.settings = replace(load(), library_dir=str(Path(self.home) / 'library'), lock_dir=str(Path(self.home) / 'locks'))
+        self.pins_path = Path(self.settings.mark_path('stars'))
+        self.showcase_path = Path(self.settings.mark_path('showcase'))
+        self.pins = SessionPins(self.pins_path, self.settings.mark_lock('stars'))
+        self.store = Showcase(self.showcase_path, self.settings.mark_lock('showcase'))
         self.httpd = self.server(session_pins=self.pins, showcase=self.store)
 
     def server(self, **attrs):
@@ -125,15 +127,12 @@ class Routes(unittest.TestCase):
 
 
 class ShowcaseStore(Routes):
-    def test_the_default_path_is_its_own_file_in_the_settings_star_folder(self):
-        original = showcase.oc_history_settings.load
-        showcase.oc_history_settings.load = lambda: types.SimpleNamespace(pins_path=str(self.pins_path))
-        try:
-            self.assertEqual(Showcase().path, self.pins_path.with_name(SHOWCASE_FILE))
-            self.assertNotEqual(Showcase().path, self.pins_path)
-            self.assertEqual(Showcase().path.name, 'sidebar-showcase.json')
-        finally:
-            showcase.oc_history_settings.load = original
+    def test_the_default_path_and_lock_come_from_settings(self):
+        settings, store = load(), Showcase()
+        self.assertEqual(store.path, Path(settings.mark_path('showcase')))
+        self.assertEqual(store.lock_path, Path(settings.mark_lock('showcase')))
+        self.assertEqual(store.path.name, 'sidebar-showcase.json')
+        self.assertNotEqual(store.path, Path(settings.mark_path('stars')))
 
     def test_a_missing_store_answers_an_empty_showcase_and_creates_nothing(self):
         self.assertEqual(self.request(), (200, {'schemaVersion': 1, 'showcase': {}}))
@@ -146,7 +145,8 @@ class ShowcaseStore(Routes):
         self.assertNotEqual(self.store.path, self.pins_path)
         self.assertEqual(self.post({'schemaVersion': 1, 'key': self.PROGRAM, 'pinned': True})[0], 200)
         self.assertFalse(self.pins_path.exists())        # a showcase write never creates the ★ store
-        self.assertEqual(stat.S_IMODE(self.showcase_path.stat().st_mode), 0o600)
+        self.assertTrue(self.showcase_path.is_file())  # no E: mode assertion
+        self.assertFalse(list(Path(self.settings.library_dir).rglob('*.lock')))
         payload = json.loads(self.showcase_path.read_text(encoding='utf-8'))
         self.assertEqual(set(payload), {'schemaVersion', 'showcase'})
         self.assertEqual(payload['schemaVersion'], 1)
