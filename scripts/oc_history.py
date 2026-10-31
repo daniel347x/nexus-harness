@@ -47,7 +47,9 @@ if str(PANE) not in sys.path:
 from claude_reader import TurnLedger
 from opencode_programs import opencode_row, _core, SEAT_TITLE, SESSION_ID
 
-SCHEMA_VERSION = ARCHIVE_VERSION = 1
+# ARCHIVE_VERSION 2: turns and tool stubs carry their native `id` (the ☆ item keys' message and call); a V1 row is
+# copied again once (cheap_match), and valid_turns accepts both shapes, so V1 bodies stay valid where no source is left.
+SCHEMA_VERSION, ARCHIVE_VERSION = 1, 2
 SESSION_TYPES = (
     ('key', 'TEXT PRIMARY KEY NOT NULL'), ('unit_key', 'TEXT NOT NULL'),
     ('backend', 'TEXT NOT NULL'), ('id', 'TEXT NOT NULL'), ('native_uuid', 'TEXT'),
@@ -225,8 +227,12 @@ class Reduced:
     fork: bool = False
 
 
-def turn(role, ts, text):
-    return {'seq': 0, 'role': role, 'ts': ts, 'text': text}
+def turn(role, ts, text, ident=None):
+    """One archived turn; `id` (V2) is its native message identity when the source has one."""
+    value = {'seq': 0, 'role': role, 'ts': ts, 'text': text}
+    if native_id(ident):
+        value['id'] = ident
+    return value
 
 
 def add_turn(reduced, value):
@@ -234,8 +240,16 @@ def add_turn(reduced, value):
     reduced.turns.append(value)
 
 
-def tool_entry(name, status, value, child=None):
-    return {'name': name, 'status': status, 'preview': compact(value)[:120], 'child': child}
+def native_id(value):
+    """A native message or call id the archive keeps: a non-empty string of at most 256 characters."""
+    return isinstance(value, str) and 0 < len(value) <= 256
+
+
+def tool_entry(name, status, value, child=None, ident=None):
+    entry = {'name': name, 'status': status, 'preview': compact(value)[:120], 'child': child}
+    if native_id(ident):
+        entry['id'] = ident
+    return entry
 
 
 def note_unknown(reduced, kind):
@@ -248,7 +262,7 @@ def note_unknown(reduced, kind):
 #   id=opc-history@reduce_claude,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one archive Claude reducer: file-order prompts and answers, coalesced split assistant message IDs, ordered input previews with tool-result status and subagent links; no thinking or outputs. Parse failures and unknown types are counted, native fork copies retained, live TurnLedger supplies the facts shape.,
+#   comment=The one archive Claude reducer: file-order prompts and answers, coalesced split assistant message IDs, ordered input previews with tool-result status and subagent links; no thinking or outputs. V2 keeps each turn's native id (an assistant turn's provider message id, a user turn's record uuid) and each stub's toolu_ id, the ☆ item keys' parts. Parse failures and unknown types are counted, native fork copies retained, live TurnLedger supplies the facts shape.,
 # ]
 def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
     """Reduce one JSONL transcript; TurnLedger is used only for its existing display facts."""
@@ -279,12 +293,13 @@ def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
                 elif block.get('type') == 'tool_use':
                     ident = block.get('id')
                     entry = tool_entry(str(block.get('name') or '?'), results.get(ident, 'unknown'),
-                                       block.get('input'), children.get(ident))
+                                       block.get('input'), children.get(ident), ident)
                     tools.append(entry)
                     if isinstance(ident, str):
                         calls.setdefault(ident, []).append(entry)
         if any(text) or tools:
-            value = turn('assistant', stamp_ms(first.get('timestamp')), '\n'.join(text))
+            # V2 id: the provider message id these records were coalesced by (the ☆ key of an assistant message).
+            value = turn('assistant', stamp_ms(first.get('timestamp')), '\n'.join(text), pending_id)
             if tools:
                 value['tools'] = tools
             model = (first.get('message') or {}).get('model')
@@ -344,7 +359,7 @@ def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
                     if not block['text'].strip().startswith('<system-reminder>'):
                         text.append(block['text'])
             if any(text):
-                value = turn('user', stamp, '\n'.join(text))
+                value = turn('user', stamp, '\n'.join(text), record.get('uuid'))  # V2 id: the record uuid
                 origin = record.get('origin') if isinstance(record.get('origin'), dict) else {}
                 if record.get('turnOrigin') == 'task_notification' or origin.get('kind') == 'task-notification':
                     value['origin'] = 'task-notification'
@@ -370,7 +385,7 @@ def reduce_claude(path, *, subagent=False, children=None, native_uuid=None):
 #   id=opc-history@reduce_opencode,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one archive OpenCode reducer over unfiltered API messages: prompts shell commands answers compact input previews child links model/effort costs and tokens, never reasoning or outputs. Raw-size accounting uses JSON escapes for lone UTF-16 output code units; canonical reduced-body UTF-8 is unchanged.,
+#   comment=The one archive OpenCode reducer over unfiltered API messages: prompts shell commands answers compact input previews child links model/effort costs and tokens, never reasoning or outputs. V2 keeps each turn's msg_ id and each stub's prt_ part id (only when unique in its message, the live reader's rule), the ☆ item keys' parts. Raw-size accounting uses JSON escapes for lone UTF-16 output code units; canonical reduced-body UTF-8 is unchanged.,
 # ]
 def reduce_opencode(info, messages):
     reduced = Reduced(created_at=int((info.get('time') or {}).get('created') or 0),
@@ -390,20 +405,22 @@ def reduce_opencode(info, messages):
         if kind in ('user', 'shell'):
             text = message.get('command') if kind == 'shell' else oc_client.msg_text(message)
             if isinstance(text, str) and text:
-                value = turn('user', stamp, text)
+                value = turn('user', stamp, text, message.get('id'))  # V2 id: the msg_… id
                 if kind == 'shell':
                     value['origin'] = 'shell'
                 add_turn(reduced, value)
         elif kind == 'assistant':
             text = oc_client.msg_text(message)
-            tools = []
-            for tool in oc_client.msg_tools(message):
+            tools, found = [], oc_client.msg_tools(message)
+            # V2 tool id: the prt_… part id, kept only when unique in its message (the live reader's own rule).
+            unique = Counter(tool['id'] for tool in found if isinstance(tool['id'], str))
+            for tool in found:
                 child = tool['metadata'].get('sessionID') if tool['name'] == 'subagent' else None
                 child = 'opencode:' + child if isinstance(child, str) and SESSION_ID.fullmatch(child) else None
                 tools.append(tool_entry(tool['name'], {'completed': 'ok', 'error': 'error'}.get(
-                    tool['status'], 'unknown'), tool['input'], child))
+                    tool['status'], 'unknown'), tool['input'], child, tool['id'] if unique[tool['id']] == 1 else None))
             if text or tools:
-                value = turn('assistant', stamp, text)
+                value = turn('assistant', stamp, text, message.get('id'))
                 if tools:
                     value['tools'] = tools
                 model = message.get('model') if isinstance(message.get('model'), dict) else {}
@@ -1370,8 +1387,14 @@ class ExportIndex:
         return 'export-stale', self.images[path][1].get(row['key'])
 
 
+# @beacon[
+#   id=opc-history@valid_turns,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=The exact §3.4 body shape, V1 and V2 alike (not a second reducer): dense ordered turns and tool stubs; V2 adds an optional native `id` right after a turn's text and after a stub's child. Used by verified (trim rule R7) and rebuild, so an id-carrying body is never body-corrupt and a V1 body stays valid.,
+# ]
 def valid_turns(turns):
-    """V1's §3.4 shape, not a second reducer: dense ordered turns and tool entries."""
+    """The §3.4 shape of V1 and V2 bodies, not a second reducer: dense ordered turns and tool entries (V2: optional ids)."""
     if not isinstance(turns, list):
         return False
     for seq, value in enumerate(turns):
@@ -1381,8 +1404,10 @@ def valid_turns(turns):
             return False
         if value['ts'] is not None and type(value['ts']) is not int or not isinstance(value['text'], str):
             return False
-        optional = ('tools', 'model', 'effort') if value['role'] == 'assistant' else ('origin',)
+        optional = ('id', 'tools', 'model', 'effort') if value['role'] == 'assistant' else ('id', 'origin')
         if list(value)[4:] != [key for key in optional if key in value]:
+            return False
+        if 'id' in value and not native_id(value['id']):
             return False
         if 'origin' in value and value['origin'] not in ('task-notification', 'interrupt', 'shell'):
             return False
@@ -1392,7 +1417,10 @@ def valid_turns(turns):
             if not isinstance(value['tools'], list) or not value['tools']:
                 return False
             for tool in value['tools']:
-                if not isinstance(tool, dict) or list(tool) != ['name', 'status', 'preview', 'child']:
+                if not isinstance(tool, dict) or list(tool) not in (['name', 'status', 'preview', 'child'],
+                                                                    ['name', 'status', 'preview', 'child', 'id']):
+                    return False
+                if 'id' in tool and not native_id(tool['id']):
                     return False
                 if not isinstance(tool['name'], str) or tool['status'] not in ('ok', 'error', 'unknown'):
                     return False

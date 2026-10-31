@@ -212,7 +212,7 @@ def test_schema_permissions_and_pragmas(tmp_path):
     assert con.execute('PRAGMA busy_timeout').fetchone()[0] == 10000
     assert {r[1] for r in con.execute('PRAGMA table_info(sessions)')} == set(h.SESSION_COLUMNS)
     assert {r[1] for r in con.execute('PRAGMA table_info(units)')} == set(h.UNIT_COLUMNS)
-    assert dict(con.execute('SELECT * FROM meta')) == {'schema_version': '1', 'archive_version': '1',
+    assert dict(con.execute('SELECT * FROM meta')) == {'schema_version': '1', 'archive_version': '2',
                                                       'created_at': h.meta_get(con, 'created_at')}
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
@@ -247,7 +247,7 @@ def test_claude_reduction_split_blocks_tools_and_filters(tmp_path):
     assert a['text'] == 'first\nsecond'
     assert a['ts'] == MS and a['model'] == 'claude-fixture' and a['effort'] == 'high'
     tool = a['tools'][0]
-    assert list(tool) == ['name', 'status', 'preview', 'child']
+    assert list(tool) == ['name', 'status', 'preview', 'child', 'id'] and tool['id'] == 'call1'  # V2: the native call id
     assert tool['status'] == 'error' and tool['child'] == CC + '/agent-child'
     assert tool['preview'] == h.compact({'b': '雪' * 140, 'a': 1})[:120]
     assert len(tool['preview']) == 120 and '雪' in tool['preview']
@@ -256,7 +256,9 @@ def test_claude_reduction_split_blocks_tools_and_filters(tmp_path):
     assert r.cost == 2.5 and r.tokens == {'fixture': {'inputTokens': 20}}
     assert r.created_at == r.last_at == MS and r.facts['firstAt'] == MS / 1000
     assert 'SECRET' not in h.compact(r.turns)
-    assert list(a) == ['seq', 'role', 'ts', 'text', 'tools', 'model', 'effort']
+    # V2: the coalesced provider message id after the text; a user turn's id is its record uuid.
+    assert list(a) == ['seq', 'role', 'ts', 'text', 'id', 'tools', 'model', 'effort'] and a['id'] == 'one'
+    assert r.turns[0]['id'] == 'record-user' and h.valid_turns(r.turns)
     assert [t['seq'] for t in r.turns] == list(range(len(r.turns)))
 
 
@@ -335,6 +337,100 @@ def test_opencode_reduction_shell_tools_models_and_dropped_types():
     assert r.facts['firstAt'] == MS / 1000 and r.facts['lastAt'] == (MS + 2) / 1000
     assert json.loads(r.witness) == {'kind': 'opencode-session', 'messages': len(messages),
                                    'time_idle': MS + 2000, 'time_updated': MS + 1000}
+
+
+def v1(turns):
+    """The same body as archive version 1 wrote it: no turn or tool ids."""
+    return [{**{k: v for k, v in t.items() if k != 'id'},
+             **({'tools': [{k: v for k, v in s.items() if k != 'id'} for s in t['tools']]} if 'tools' in t else {})}
+            for t in turns]
+
+
+def test_v2_bodies_carry_the_native_ids_history_stars_are_keyed_by(archive_env):
+    """Design piece B end to end: the reducers keep the ids the live readers key ☆ by, and History stars exactly those."""
+    import item_keys
+    from history_archive import HistoryArchive
+    from urllib.parse import urlencode
+    e = archive_env
+    jsonl(e.path, [record('user', 'prompt'), assistant('msg_one', [{'type': 'text', 'text': 'first'}]),
+                   assistant('msg_one', [{'type': 'tool_use', 'id': 'toolu_1', 'name': 'Read', 'input': {}}])])
+    tool = lambda pid, name: {'id': pid, 'type': 'tool', 'name': name, 'state': {'status': 'completed', 'input': {}}}
+    e.sources.messages[SID] = [
+        {'id': 'msg_u1', 'type': 'user', 'text': 'OC prompt', 'time': {'created': MS}},
+        {'id': 'msg_a1', 'type': 'assistant', 'time': {'created': MS + 1000}, 'content': [
+            {'type': 'text', 'text': 'OC answer'}, tool('prt_t1', 'read'), tool('prt_dup', 'a'), tool('prt_dup', 'b')]}]
+    h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    claude, oc = body(e.con, CC), body(e.con, 'opencode:' + SID)
+    assert [t['id'] for t in claude] == ['record-user', 'msg_one'] and [s['id'] for s in claude[1]['tools']] == ['toolu_1']
+    assert [t['id'] for t in oc] == ['msg_u1', 'msg_a1']
+    assert [s.get('id') for s in oc[1]['tools']] == ['prt_t1', None, None]  # a part id used twice is never kept
+    assert h.valid_turns(claude) and h.valid_turns(oc)
+    assert {r['archive_version'] for r in e.con.execute('SELECT archive_version FROM sessions')} == {2}
+    reader = HistoryArchive(settings=lambda: SimpleNamespace(archive_path=h.oc_history_settings.load().archive_path))
+    rows = reader.route('/api/history/events', urlencode({'key': CC, 'fromSeq': 0}))['events']
+    session = item_keys.claude_session(UUID)  # the live readers' own session key
+    assert [r['star']['key'] for r in rows] == [item_keys.message_key(session, 'record-user'),
+                                                item_keys.message_key(session, 'msg_one')]
+    assert rows[1]['calls'][0]['star']['key'] == item_keys.call_key(session, 'msg_one', 'toolu_1')
+    rows = reader.route('/api/history/events', urlencode({'key': 'opencode:' + SID, 'fromSeq': 0}))['events']
+    session = item_keys.opencode_session(SID)
+    assert [c.get('star', {}).get('key') for c in rows[1]['calls']] == [item_keys.call_key(session, 'msg_a1', 'prt_t1'), None, None]
+
+
+def test_valid_turns_accepts_v1_and_v2_bodies_and_nothing_else():
+    user = {'seq': 0, 'role': 'user', 'ts': MS, 'text': 'prompt'}
+    answer = {'seq': 1, 'role': 'assistant', 'ts': None, 'text': 'answer',
+              'tools': [{'name': 'Read', 'status': 'ok', 'preview': '{}', 'child': None}], 'model': 'm'}
+    assert h.valid_turns([user, answer])  # V1, as every body before the bump
+    v2 = [{**{k: user[k] for k in ('seq', 'role', 'ts', 'text')}, 'id': 'uuid-1', 'origin': 'interrupt'},
+          {'seq': 1, 'role': 'assistant', 'ts': None, 'text': 'answer', 'id': 'msg_1',
+           'tools': [{'name': 'Read', 'status': 'ok', 'preview': '{}', 'child': None, 'id': 'toolu_1'},
+                     {'name': 'Bash', 'status': 'ok', 'preview': '{}', 'child': None}], 'model': 'm'}]
+    assert h.valid_turns(v2) and h.valid_turns(v1(v2))
+    misplaced = {'seq': 1, 'role': 'assistant', 'ts': None, 'text': 'answer', 'model': 'm', 'id': 'msg_1'}
+    tool_first = [user, {**answer, 'tools': [{'id': 'toolu_1', 'name': 'Read', 'status': 'ok', 'preview': '{}', 'child': None}]}]
+    for bad in ([user, misplaced], tool_first, [{**user, 'id': ''}], [{**user, 'id': 7}], [{**user, 'id': 'x' * 257}],
+                [user, {**answer, 'tools': [{**answer['tools'][0], 'id': None}]}]):
+        assert not h.valid_turns(bad)
+
+
+def test_the_version_bump_copies_every_readable_conversation_again_once(archive_env):
+    e = archive_env
+    first = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert first['archived'] == 2
+    for key in (CC, 'opencode:' + SID):  # as the version-1 archiver left them: no ids, version 1
+        old = v1(body(e.con, key))
+        raw = h.compact(old).encode('utf-8')
+        e.con.execute('UPDATE bodies SET body=? WHERE key=?', (zlib.compress(raw, 6), key))
+        e.con.execute('UPDATE sessions SET archive_version=1,body_sha256=? WHERE key=?', (hashlib.sha256(raw).hexdigest(), key))
+        assert h.valid_turns(old) and 'id' not in old[0]
+    again = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert again['archived'] == 2 and again['unchanged'] == 0  # the same witnesses, copied again for their ids
+    assert body(e.con, CC)[0]['id'] == 'record-user' and body(e.con, 'opencode:' + SID)[0]['id'] == 'u1'
+    assert {r[0] for r in e.con.execute('SELECT archive_version FROM sessions')} == {2}
+    third = h.archive(e.con, h.Selection(all=True), sources=e.sources, telemetry=e.telemetry)
+    assert third['archived'] == 0 and third['unchanged'] == 2  # once only
+
+
+def test_rebuild_restores_backups_holding_v1_and_v2_bodies(archive_env):
+    e = archive_env
+    archive_and_export(e)
+    path = h.export_path(h.oc_history_settings.load(), MS)
+    lines = export_lines(path)
+    for line in lines:
+        if line.get('key') == CC:  # this conversation was last copied by the version-1 archiver
+            line['turns'] = v1(line['turns'])
+            line['body_sha256'] = hashlib.sha256(h.compact(line['turns']).encode('utf-8')).hexdigest()
+            line['archive_version'] = 1
+    write_export(path, lines)
+    result = h.rebuild(h.oc_history_settings.load().export_dir, e.tmp / 'rebuilt.sqlite3')
+    rebuilt = h.open_archive(result['path'], readonly=True)
+    try:
+        versions = dict(rebuilt.execute('SELECT key,archive_version FROM sessions'))
+        assert versions == {CC: 1, 'opencode:' + SID: 2}
+        assert 'id' not in body(rebuilt, CC)[0] and body(rebuilt, 'opencode:' + SID)[0]['id'] == 'u1'
+    finally:
+        rebuilt.close()
 
 
 def test_whole_transcript_witness_and_host_seconds(archive_env):
@@ -725,7 +821,7 @@ def test_verified_every_fixed_reason(archive_env, reason):
     elif reason == 'body-incomplete':
         e.con.execute('UPDATE sessions SET notes_json=? WHERE key=?', ('{"unparsable_lines":1}', key))
     elif reason == 'version-unknown':
-        e.con.execute('UPDATE sessions SET archive_version=2 WHERE key=?', (key,))
+        e.con.execute('UPDATE sessions SET archive_version=3 WHERE key=?', (key,))  # newer than this archiver
     elif reason == 'witness-changed':
         with e.path.open('ab') as f:
             f.write((json.dumps(record('user', 'changed')) + '\n').encode())

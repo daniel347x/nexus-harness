@@ -406,7 +406,8 @@ def tool_output_text(state: dict) -> str:
 
 
 def msg_tools(m: dict) -> list[dict]:
-    """An assistant message's tool calls: [{name, status, input, output, error, metadata}]."""
+    """An assistant message's tool calls: [{id, name, status, input, output, error, metadata}]; id is the part's prt_…
+    id (None when absent)."""
     out = []
     for c in (m.get("content") or []):
         if c.get("type") != "tool":
@@ -414,6 +415,7 @@ def msg_tools(m: dict) -> list[dict]:
         st = c.get("state") or {}
         err = st.get("error")
         out.append({
+            "id": c.get("id") if isinstance(c.get("id"), str) else None,
             "name": c.get("name") or "?",
             "status": st.get("status") or "?",
             "input": st.get("input"),

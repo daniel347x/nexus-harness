@@ -1126,7 +1126,9 @@ most once, non-empty, ≤ 4096 characters; an unknown or malformed one is 400 `b
   continues forward from where the previous page ended. A `fileEpoch` other than the body's is 409 `stale-epoch`.
   Rows are read-only: `thinking: []`, no Inspect; each call carries `previewData` built from the archived
   120-character preview (a cut preview shows its whole members and the cut string ending in `…`) and `childKey`, the
-  archived key of the conversation it started.
+  archived key of the conversation it started. A turn and a call archived with their native `id` (archive version 2,
+  `docs/session-history.md`) carry `star:{key,ref}` with the same key the live readers stamp, so the desktop ☆ shows on
+  them; one archived before ids has none.
 
 Member rows keep the live shapes, so the sidebar's renderers draw them unchanged: a host session through
 `host_row_fields` (`/api/claude/sessions`' row), an unmanaged transcript as a native row, a subagent as a

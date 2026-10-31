@@ -257,7 +257,23 @@ summary shape (which excludes a native fork's copied base from its own facts).
 If neither records nor host supply a clock, `created_at` and `last_at` use the source file's `st_mtime_ns // 1_000_000` at archive time, not a zero sentinel; a subagent never borrows its parent's host clock. A changed witness republishes both old and new periods, including an old period now empty.
 
 Bodies are dense source-order turns (`seq`, `role`, `ts`, `text`, then optional
-assistant `tools`, `model`, `effort`, or user `origin`). The SHA-256 is of the
+`id`, then assistant `tools`, `model`, `effort`, or user `origin`); each tool stub
+is `name`, `status`, `preview` (≤120 characters), `child`, then optional `id`.
+Archive version 2 adds the two `id`s, the native identities the ☆ item keys are
+built from (`transcription-pane/item_keys.py`): a Claude assistant turn's provider
+message id (the one its split records are coalesced by), a Claude user turn's
+record uuid, an OpenCode turn's `msg_…` id; a stub's `toolu_…` or `prt_…` (an
+OpenCode part id only when unique in its message). An id is written only when the
+source has one, so History offers a ☆ only on turns and calls archived with ids.
+Version-1 bodies (no ids) stay valid: `valid_turns`, and so `verified` and
+`rebuild`, accept both shapes; the bump only makes the next archive run copy every
+still-readable conversation again, once, with ids (its cheap stat/clock pre-test
+matches the current version only), through the writer's usual protections. A
+conversation whose source is gone keeps its version-1 body, with no ☆ in History.
+Run that first copy deliberately, at a quiet time and before trimming is ever
+switched on (a trimmed conversation cannot be copied again): `oc.sh history
+archive --all` reads every Claude transcript and every OpenCode message list once,
+then publishes every month's backup again. The SHA-256 is of the
 **uncompressed** compact UTF-8 JSON, not the compressed bytes. Unparsable lines
 and unknown record types are counted in `notes_json`; readable content is still
 archived. An incomplete last JSONL record waits until a later run.
