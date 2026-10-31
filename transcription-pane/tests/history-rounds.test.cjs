@@ -107,3 +107,32 @@ for(const backend of ['claude','opencode'])test('History '+backend+': round star
   assert.equal(info.star,reply);assert.equal(info.you.length,1);assert.equal(info.you[0].star,user);
   assert.deepEqual(plain([info.star,...info.you.map(m=>m.star)]),[reply,user]);quiet(s);
 });
+
+test('History Claude: raw task-notification summaries label the wake without a receipt or a second task store',()=>{
+  const items=rows([
+    {kind:'task',text:'<task-notification>\n<task-id>task-1</task-id>\n<summary>Background command &quot;archive check&quot; completed (exit code 0)</summary>\n</task-notification>',shown:false},
+    {text:'Task reply'}
+  ]);
+  const s=fixture().read(items);
+  assert.equal(s.rounds.length,1);assert.deepEqual(plain(s.rounds[0].info.wake),{icon:'⚙',kind:'task',label:'archive check'});
+  assert.equal(s.rounds[0].info.you.length,0);quiet(s);
+});
+
+test('History OpenCode: stored notice labels reuse the existing shell/timer and subagent wake labels',()=>{
+  const s=fixture().read(rows([
+    {kind:'synthetic',text:'OpenCode · synthetic\n<shell command="bash /work/oc.sh timer --label &quot;year end&quot;">',shown:false},
+    {text:'Timer reply',turnEnd:'succeeded'},
+    {kind:'synthetic',text:'OpenCode · synthetic\n<subagent description="Archive &amp; review">',shown:false},
+    {text:'Worker reply',turnEnd:'succeeded'}
+  ]),{history:'opencode'});
+  assert.deepEqual(plain(s.rounds.map(e=>e.info.wake)),[{icon:'⏱',kind:'shell',label:'year end'},{icon:'🤖',kind:'subagent',label:'Archive & review'}]);quiet(s);
+});
+
+test('Live: task wake labels still use receipt origins and the live labelled task rows, not History XML',()=>{
+  const make=text=>fixture().read(rows([
+    {kind:'task',runId:'task-1',text,shown:false}, {text:'Task reply'},
+    {kind:'result',receipt:{origin:{kind:'task-notification',runId:'task-1'},subtype:'success'},shown:false}
+  ]),{history:null});
+  assert.deepEqual(plain(make('description: Live task\nsummary: completed').rounds[0].info.wake),{icon:'⚙',kind:'task',label:'Live task'});
+  assert.deepEqual(plain(make('<summary>Background command &quot;archive check&quot; completed</summary>').rounds[0].info.wake),{icon:'⚙',kind:'task',label:'Background command'});
+});

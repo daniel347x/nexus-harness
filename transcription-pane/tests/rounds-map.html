@@ -44,14 +44,14 @@
     const question=word=>E.find(e=>e.kind==='user'&&e.text.startsWith('# '+word+'\n'));
     const final=answer(finalWord).star,message=question(messageWord).star,prior=question(priorWord).star;
     S.external(prior.key,true);S.external('another-conversation-native-mark',true);w.opcItemStars=S;
-    pill.click();await until(()=>list.querySelector('.round-star')&&rounds().rounds.length===(oc?4:74),prefix+' list');await sleep(40);
+    pill.click();await until(()=>list.querySelector('.round-star')&&rounds().rounds.length===(oc?4:75),prefix+' list');await sleep(40);
     const replies=()=>[...list.children].filter(n=>n.dataset.wake!=='you'),mine=word=>[...list.children].find(n=>n.dataset.wake==='you'&&n.querySelector('.round-line').textContent.startsWith(word+'\n'));
     const reply=word=>replies().find(n=>n.querySelector('.round-line').textContent.startsWith(word+' answer'));
     const star=word=>reply(word)?.querySelector('.round-star'),own=word=>mine(word)?.querySelector('.round-star');
     const words=()=>replies().map(n=>n.querySelector('.round-line').textContent.split(' ')[0]).join();
     const still=scroll.scrollTop;
     check(prefix+': opening and outlining only read; an existing native message star is already lit, unrelated marks retained',
-      S.calls.length===0&&own(priorWord).textContent==='★'&&S.isStarred('another-conversation-native-mark')&&!filter.hidden&&list.querySelectorAll('.round-star').length===(oc?6:147));
+      S.calls.length===0&&own(priorWord).textContent==='★'&&S.isStarred('another-conversation-native-mark')&&!filter.hidden&&list.querySelectorAll('.round-star').length===(oc?6:148));
     star(finalWord).click();await sleep(40);
     check(prefix+': a reply row saves only its final reply, same key and ref, no jump or confirmation',
       JSON.stringify(S.calls.at(-1))===JSON.stringify([final.key,true,final.ref])&&star(finalWord).textContent==='★'&&!panel.hidden&&scroll.scrollTop===still);
@@ -108,6 +108,8 @@
       H.add('assistant',{text:i===1?'H01 answer. '+'Archived words past the old lean cut. '.repeat(70)+'H01 closing words.':H.reply(label)});
     }
     H.add('user',{text:'# Interrupted\nDan asks before an interrupt.'});H.add('assistant',{text:'Interrupted work',calls:[archivedCall('hi')]});
+    H.add('task',{text:'<task-notification>\n<task-id>history-task</task-id>\n<summary>Background command &quot;archive check&quot; completed (exit code 0)</summary>\n</task-notification>'});
+    H.add('assistant',{text:H.reply('Historytask')});
     H.add('user',{text:'# Recovery\nDan asks again.'});H.add('assistant',{text:H.reply('Recovery')});
     const hkey='claude:cc-66666666-6666-4666-8666-666666666666',ockey='opencode:ses_archived00001',O=conversation();
     O.add('user',{text:'# OCone\nFirst OpenCode question.'});O.add('assistant',{text:'OC intermediate text is not an end.'});
@@ -275,11 +277,12 @@
     check('phone 📦: a History conversation: the pill grey "↓ Latest", no round under way, no unseen '+say(),
       !pill.hidden&&pill.textContent==='↓ Latest'&&!pill.dataset.unseen&&!rounds().streaming&&!rounds().live&&rounds().total===0);
     const hplace=JSON.stringify({scroll:conv.scrollTop,follow:api.state.follow});
-    pill.click();await until(()=>replies().length===74,'phone History outline');await sleep(60);
+    pill.click();await until(()=>replies().length===75,'phone History outline');await sleep(60);
     const hreads=()=>phoneFixture.requests.filter(u=>u.startsWith('/api/history/events')&&new URL(u,location.href).searchParams.get('key')===hkey);
     check('phone 📦 Claude: every inferred round listed, including the interrupted run closed by the next user; all seen, none under way',
-      !sheet.hidden&&el('rounds-empty').hidden&&replies().length===74&&yours().length===74&&rounds().rounds.filter(e=>!e.info.final).length===1&&
+      !sheet.hidden&&el('rounds-empty').hidden&&replies().length===75&&yours().length===74&&rounds().rounds.filter(e=>!e.info.final).length===1&&
       replies().every(n=>n.dataset.state==='seen')&&!list.querySelector('[data-state="first"],[data-state="unseen"],[data-state="live"]')&&el('rounds-summary').textContent==='Nothing unseen');
+    check('phone 📦 wake: a raw Claude task summary labels its reply without a receipt',li('Historytask').querySelector('.round-wake').textContent==='⚙ archive check');
     check('phone 📦 outline: five ordinary History pages by position, no lean, no scroll or seen-ness changed '+hreads().join(' | '),
       hreads().filter(u=>u.includes('fromSeq=')).map(u=>new URL(u,location.href).searchParams.get('fromSeq')).join()==='0,100,200,300,400'&&hreads().every(u=>!u.includes('lean='))&&
       JSON.stringify({scroll:conv.scrollTop,follow:api.state.follow})===hplace&&!pill.dataset.unseen&&rgb(w,pill,'backgroundColor')===GREY);
@@ -288,13 +291,14 @@
     const h01=H.E.find(e=>e.kind==='assistant'&&e.text.startsWith('H01 answer'));
     li('H01').querySelector('.round-jump').click();await until(()=>has('H01 answer')&&settled(),'phone History round jump');await sleep(60);
     check('phone 📦 jump: an outline round uses its own History position and uuid, read around it and flashed',sheet.hidden&&chat().start&&chat().from===Math.max(0,h01.seq-20)&&rowOf('H01 answer').classList.contains('m-flash'));
-    pill.click();await until(()=>replies().length===74,'phone History map retained');await sleep(30);el('rounds-close').click();await sleep(30);
+    pill.click();await until(()=>replies().length===75,'phone History map retained');await sleep(30);el('rounds-close').click();await sleep(30);
     api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:ockey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived OpenCode'}});
     await until(()=>chat()?.key===ockey&&chat().loaded&&settled()&&has('OClast answer'),'phone OpenCode History');await sleep(40);
     pill.click();await until(()=>replies().length===4,'phone OpenCode History rounds');await sleep(40);
     check('phone 📦 OpenCode: exactly four turnEnd rounds, not the intermediate text or steer; the invisible cancelled end survives',
       rounds().rounds.map(e=>e.info.receipt).join()==='4,7,10,12'&&yours().length===3&&rounds().rounds[0].info.you.length===2&&rounds().rounds[2].info.outcome==='cancelled'&&
-      replies().every(n=>n.dataset.state==='seen')&&!rounds().streaming&&!rounds().live&&!pill.dataset.unseen&&pill.textContent==='↓ Latest'&&rgb(w,pill,'backgroundColor')===GREY);
+      replies().every(n=>n.dataset.state==='seen')&&!rounds().streaming&&!rounds().live&&!pill.dataset.unseen&&pill.textContent==='↓ Latest'&&rgb(w,pill,'backgroundColor')===GREY&&
+      li('OCwake').querySelector('.round-wake').textContent==='⚙ make'&&replies()[2].querySelector('.round-wake').textContent==='🤖 Review');
     el('rounds-close').click();await sleep(40);
 
     // ---- the whole conversation: a Manager with more rows than the opening read loads; the rounds above the window
@@ -482,10 +486,11 @@
     check('desktop 📦: a History conversation: the pill grey "↓ Latest", no round under way '+dsay(),!badge.hidden&&badge.textContent==='↓ Latest'&&
       !badge.dataset.unseen&&!drounds().streaming&&!drounds().live);
     const dhplace=JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow});
-    badge.click();await until(()=>dreplies().length===74,'desktop History outline');await sleep(60);
+    badge.click();await until(()=>dreplies().length===75,'desktop History outline');await sleep(60);
     const dhreads=()=>deskFixture.requests.filter(u=>u.startsWith('/api/history/events')&&new URL(u,location.href).searchParams.get('key')===hkey);
-    check('desktop 📦 Claude: every inferred round listed including an interrupt, all seen and none under way',!dpanel.hidden&&de('history-rounds-empty').hidden&&dreplies().length===74&&dyours().length===74&&
+    check('desktop 📦 Claude: every inferred round listed including an interrupt, all seen and none under way',!dpanel.hidden&&de('history-rounds-empty').hidden&&dreplies().length===75&&dyours().length===74&&
       drounds().rounds.filter(e=>!e.info.final).length===1&&dreplies().every(n=>n.dataset.state==='seen')&&de('history-rounds-summary').textContent==='Nothing unseen'&&!drounds().streaming);
+    check('desktop 📦 wake: a raw Claude task summary labels its reply without a receipt',dli('Historytask').querySelector('.round-wake').textContent==='⚙ archive check');
     check('desktop 📦 outline: accepts History envelopes and reads five ordinary pages, no lean, scroll or seen-ness changed',
       dhreads().filter(u=>u.includes('fromSeq=')).map(u=>new URL(u,location.href).searchParams.get('fromSeq')).join()==='0,100,200,300,400'&&dhreads().every(u=>!u.includes('lean='))&&
       JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow})===dhplace&&!badge.dataset.unseen&&rgb(dw,badge,'backgroundColor')===GREY);
@@ -500,7 +505,8 @@
     badge.click();await until(()=>dreplies().length===4,'desktop OpenCode History rounds');await sleep(40);
     check('desktop 📦 OpenCode: exactly four turnEnd rounds, no intermediate or user cuts, the cancelled end retained',drounds().rounds.map(e=>e.info.receipt).join()==='4,7,10,12'&&
       dyours().length===3&&drounds().rounds[0].info.you.length===2&&drounds().rounds[2].info.outcome==='cancelled'&&dreplies().every(n=>n.dataset.state==='seen')&&
-      !drounds().streaming&&!drounds().live&&!badge.dataset.unseen&&badge.textContent==='↓ Latest'&&rgb(dw,badge,'backgroundColor')===GREY);
+      !drounds().streaming&&!drounds().live&&!badge.dataset.unseen&&badge.textContent==='↓ Latest'&&rgb(dw,badge,'backgroundColor')===GREY&&
+      dli('OCwake').querySelector('.round-wake').textContent==='⚙ make'&&dreplies()[2].querySelector('.round-wake').textContent==='🤖 Review');
     de('history-rounds-close').click();await sleep(40);
 
     // ---- the whole conversation on the desktop: the newest rows loaded, the rest from the lean outline while the panel is open.

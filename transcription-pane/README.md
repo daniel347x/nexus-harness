@@ -3026,7 +3026,8 @@ the conversation and the one under way: each of your messages its own row on you
 and its time), then the round's reply row, unseen ones shaded (a red bar on a red ground), with what woke it
 (↳ Reply after your message; 🔔 a doorbell, ⏱ a timer, 🤖 a subagent or ⚙ another background command, from
 OpenCode's notice or, on Claude, the receipt's origin joined by its run id to the task row, or to the pending
-task the page saw in the Manager's live state, else "Background task"; ⓘ a notice), its tool calls and its
+task the page saw in the Manager's live state, else "Background task"; a Claude History task's own notification
+summary; ⓘ a notice), its tool calls and its
 time. Every row previews its message's start and end: a short message whole; a longer one (more than four
 lines there) its first two lines, a very small ⋯ row and its last two (a message read from the outline past
 2000 characters carries its end as `textEnd`; from a pane server without it, its start and the ⋯ alone).
@@ -3669,7 +3670,7 @@ reply alone, a message row's his message alone, rollback on a false answer, a st
 his row, unstar while filtered) and the ★ filter listing the rounds with either row starred, both rows of each; none
 without a store or before it answers. 📦 History cases on both devices cover Claude's heuristic including an interrupt,
 OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordinary outline pages with no `lean`,
-all rounds seen and none under way, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
+all rounds seen and none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
 and unrelated/concurrent marks retained. `history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
 an earlier outline marker replacing provisional cuts, re-archiving, unchanged live receipts and exact item-star payloads.
 `test_lean_rows.py` checks the projection

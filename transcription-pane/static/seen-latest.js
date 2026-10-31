@@ -28,16 +28,19 @@
     const label = description || (timer && /--label[= ]+(?:"([^"]+)"|'([^']+)'|(\S+))/.exec(c)?.slice(1).find(Boolean)) || c;
     return {icon: type === 'local_agent' ? '🤖' : bell ? '🔔' : timer ? '⏱' : '⚙', label: firstLine(label) || 'Background command'};
   }
-  // A Claude task row's own label: its description line, else the quoted command its summary names.
-  function taskLabel(text) {
+  // A Claude task row's own label: its description line, else the quoted command its summary names. History keeps
+  // the raw notification XML instead of the live reader's labelled lines; only History asks for that form.
+  function taskLabel(text, history = false) {
     const lines = String(text || '').split('\n'), field = key => lines.find(l => l.startsWith(key + ': '))?.slice(key.length + 2);
-    return field('description') || /"([^"]+)"/.exec(field('summary') || '')?.[1] || field('summary') || '';
+    const summary = field('summary') || (history ? decode(/<summary>([\s\S]*?)<\/summary>/.exec(String(text || ''))?.[1] || '').trim() : '');
+    return field('description') || /"([^"]+)"/.exec(summary)?.[1] || summary || '';
   }
   // What woke a round, from rows alone: Dan's message, an OpenCode notice (a background shell's command, a subagent's
-  // description, a system line) or, on Claude (no row at a wake-up's start), the receipt's origin joined to the waking
-  // task by its run id; null when nothing says.
-  function wakeOf(first, rows, end, tasks) {
+  // description, a system line) or, on live Claude, the receipt's origin joined to the waking task by its run id.
+  // History Claude has the raw task notification at the start instead; null when nothing says.
+  function wakeOf(first, rows, end, tasks, history = false) {
     if (first?.kind === 'user' && said(first.text)) return {icon: '💬', kind: 'you', label: firstLine(first.text)};
+    if (history && first?.kind === 'task') return {icon: '⚙', kind: 'task', label: firstLine(taskLabel(first.text, true)) || 'Background task'};
     if (first?.kind === 'synthetic' || first?.kind === 'system') {
       const text = String(first.text || '').replace(/^OpenCode · \w+\n/, '');
       const agent = /<subagent\b[^>]*\bdescription="([^"]*)"/.exec(text), shell = /<shell\b[^>]*\bcommand="([^"]*)"/.exec(text);
@@ -68,7 +71,7 @@
   // Dan's messages in it (each its own row in the list, with its star and its start and end), the reply's start and end
   // (the final, else the last assistant prose), what woke it, its tool calls and its times. The same judgement by
   // position whether or not a row is on the page.
-  function summarize(rows, end, whole, tasks) {
+  function summarize(rows, end, whole, tasks, history = false) {
     const content = rows.filter(row => row.node || row.shown);
     let final = null;
     for (let i = content.length - 1; i >= 0; i--) {
@@ -79,7 +82,7 @@
     const times = rows.map(row => row.time).filter(Number.isFinite), spoke = final || [...content].reverse().find(row => row.kind === 'assistant' && said(row.text));
     return {final, target: final || (end ? content.at(-1) : content.find(row => row.kind !== 'user') || content[0]) || null, whole,
       you: content.filter(row => row.kind === 'user' && said(row.text)).map(row => ({seq: row.seq, uuid: row.uuid || null, time: row.time, star: row.star || null, ...clip(row)})),
-      reply: spoke ? clip(spoke) : null, wake: wakeOf(whole ? rows[0] : null, rows, end, tasks),
+      reply: spoke ? clip(spoke) : null, wake: wakeOf(whole ? rows[0] : null, rows, end, tasks, history),
       tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
       end: Number.isFinite(end?.time) ? end.time : times.length ? Math.max(...times) : null,
       outcome: !end ? 'streaming' : final ? 'done' : end.turnEnd || end.receipt?.subtype || (end.receipt?.is_error ? 'error' : 'ended')};
@@ -188,13 +191,13 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The shared round ledger for both devices: live rows split only at result receipts with unchanged seen-ness; History splits at OpenCode turnEnd markers when present, otherwise settled replies without calls (Claude also closes an unfinished run at the next user/task). History rounds are always seen and never under way. The node-less outline joins the resident window through the same summarize; History keeps using its whole outline so an earlier stored marker rules out provisional heuristic cuts. Each round carries its final reply's existing item star and every user message's own star plus their positions and start/end previews. No separate History painter or favorite store.,
+    //   comment=The shared round ledger for both devices: live rows split only at result receipts with unchanged seen-ness; History splits at OpenCode turnEnd markers when present, otherwise settled replies without calls (Claude also closes an unfinished run at the next user/task). History rounds are always seen and never under way. The node-less outline joins the resident window through the same summarize; History keeps using its whole outline so an earlier stored marker rules out provisional heuristic cuts. Each round carries its final reply's existing item star and every user message's own star plus their positions and start/end previews. History Claude task summaries and OpenCode notices label wakes. No separate History painter or favorite store.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
     // conversation's rows from its first up to end (exclusive) as node-less items (the page's own item shape, shown on a
-    // displayed row), read from lean pages; taken ONCE per outline object, and only when it reaches the window (no gap),
-    // its rows outside the window joining the window's in order, so the ledger learns every round through this same code.
+    // displayed row), read from lean pages (History: ordinary pages); once per live outline object, on every History
+    // recount, and only when it reaches the window (no gap). Its rows outside the window join the window's in order.
     // history: null for live readers, otherwise the archived backend (claude/opencode). A body with OpenCode end
     // markers uses those alone; marker-less older bodies use the reply heuristic, never OpenCode user-turn cuts.
     function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null, history = null} = {}) {
@@ -228,7 +231,7 @@
       }
       const loaded = new Set();
       for (const group of groups) {
-        const id = group.end.uuid || 'seq:' + epoch + ':' + group.end.seq, facts = summarize(group.rows, group.end, group.whole, ledger.tasks);
+        const id = group.end.uuid || 'seq:' + epoch + ':' + group.end.seq, facts = summarize(group.rows, group.end, group.whole, ledger.tasks, history);
         let entry = ledger.entries.get(id);
         if (!entry) ledger.entries.set(id, entry = {id, seen: null, info: null});
         if (!entry.info || group.whole || !entry.info.whole)
