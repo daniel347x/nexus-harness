@@ -309,12 +309,13 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft, #m-composer.m-maximized-panel 
 .m-compose-footer { position: relative; display: flex; gap: 6px; }
 #m-actions { flex: 1; min-width: 0; display: flex; gap: 6px; }
 /* Each button is its label's width plus an equal share of the rest, so five fit an iPhone with the keyboard up and every
-   label stays whole (After --- needs the most; R&S and Send the least). */
+   label stays whole (After --- needs the most; RA&S and Send the least). */
 #m-actions button { flex: 1 1 auto; min-width: 0; height: 42px; padding: 0 3px; font-size: 15px; font-weight: 600; border-radius: 9px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 #m-refine, #m-refine-break { border-color: #4a6ea8; background: #23375a; }
 :is(#m-refine, #m-refine-break, #m-refine-send)[data-busy="true"] { border-color: var(--running-border); background: var(--running-bg); color: var(--running-text); }
-/* R&S is a Send (green) that refines first (Refine's blue edge). */
+/* RA&S is a Send (green) that refines first (Refine's blue edge); lit like ⋯ while its two choices are open. */
 #m-refine-send { border-color: #4a6ea8; background: #1f4d37; }
+#m-refine-send[aria-expanded="true"]:not([data-busy="true"]) { color: #fff; border-color: #91baff; background: #283d5b; }
 /* After --- only looks unavailable under a selection (a tap then refines the selection, as Refine does): never disabled. */
 #m-refine-break[aria-disabled="true"]:not([data-busy="true"]) { opacity: .45; }
 #m-send { border-color: #3f9e6a; background: #1f4d37; }
@@ -323,11 +324,12 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft, #m-composer.m-maximized-panel 
 #m-actions #m-more { flex: 0 0 46px; padding: 0; display: grid; place-items: center; color: var(--dim); }
 #m-more svg { width: 20px; height: 20px; }
 #m-more[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
-#m-more-menu { position: absolute; z-index: 15; right: 0; bottom: calc(100% + 6px); width: min(290px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
+/* RA&S's two choices are the same kind of menu, in the same place: over the text box, moving nothing. */
+:is(#m-more-menu, #m-ras-menu) { position: absolute; z-index: 15; right: 0; bottom: calc(100% + 6px); width: min(290px, 100%); display: flex; flex-direction: column; gap: 2px; padding: 4px;
   border: 1px solid var(--control-border); border-radius: 12px; background: #1d2431; box-shadow: 0 8px 28px rgba(0,0,0,.55); }
-#m-more-menu button { display: block; width: 100%; padding: 9px 12px; text-align: left; font-size: 16px; font-weight: 600; border: 0; border-radius: 8px; background: transparent; }
-#m-more-menu button:active { background: #283d5b; }
-#m-more-menu small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
+:is(#m-more-menu, #m-ras-menu) button { display: block; width: 100%; padding: 9px 12px; text-align: left; font-size: 16px; font-weight: 600; border: 0; border-radius: 8px; background: transparent; }
+:is(#m-more-menu, #m-ras-menu) button:active { background: #283d5b; }
+:is(#m-more-menu, #m-ras-menu) small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
 #m-status, #m-release { font-size: 13.5px; line-height: 1.35; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--dim); }
 #m-status:empty, #m-release:empty { display: none; }
 /* Beneath a Refine completed at xhigh or max: the red reminder (refine-core thinkingReminder), gone with its line. */

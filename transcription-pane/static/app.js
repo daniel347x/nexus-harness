@@ -1095,6 +1095,24 @@ function refineSelection(box) {
   if (!usingSel) { a = 0; b = full.length; }
   return { full, a, b, usingSel, target: full.substring(a, b) };
 }
+// RA&S's After --- passage, the phone's breakPassage rule (m.js): the text after the last line that is only --- (outside
+// ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so everything above goes as
+// draft-before context. A selection wins, and no --- means the whole box: exactly refineSelection.
+function breakSelection(box) {
+  const passage = refineSelection(box), { full } = passage;
+  if (passage.usingSel) return passage;
+  let at = -1, offset = 0, fence = null;
+  for (const line of full.split('\n')) {
+    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence) { if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length)) fence = null; }
+    else if (mark) fence = mark;
+    else if (/^[ \t]*---[ \t]*\r?$/.test(line)) at = Math.min(offset + line.length + 1, full.length);
+    offset += line.length + 1;
+  }
+  if (at < 0) return passage;
+  const rest = full.slice(at), a = at + rest.length - rest.trimStart().length, b = Math.max(a, full.trimEnd().length);
+  return { full, a, b, usingSel: true, sinceBreak: true, target: full.substring(a, b) };
+}
 // @beacon[
 //   id=opc-pane@refineRequest,
 //   slice_labels=opc-pane,
@@ -1208,20 +1226,20 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so Refine and Send (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent.,
+//   comment=PC Refine adapter assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything.,
 // ]
-async function refine(mode) {
-  // Refine and Send passes 'send' (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
-  const unsent = mode === 'send' ? ' · Refine & Send: nothing sent' : '';
+async function refine(mode, passage) {
+  // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
+  const chained = mode === 'send', unsent = chained ? ' · Refine & Send: nothing sent' : '';
   if (state.refineAbort) { state.refineAbort.reason_ = 'user'; state.refineAbort.abort(); return 'cancelled'; }
   if (state.sending) return status('a Send is running', 'err');
   if (state.backend === 'claude' && (state.targetValidationAbort || state.claudePendingSelection) && ls.get(K.nativeNoContext,'false') !== 'true') return status('Connecting to the selected Manager · original retained','info');
   const frozen = freezeRefineTarget(), targetRevision = frozen.targetRevision;
   if (frozen.backend === 'claude' && !frozen.target && !frozen.noContext) return status('Claude Refine unavailable: select a main history target or explicitly omit context; text retained', 'err');
   const box = $('transcript');
-  const { full, a, b, usingSel, target } = refineSelection(box);
-  if (!full.trim()) return status('nothing to refine', 'err');
-  if (!target.trim()) return status('the selection is empty', 'err');
+  const { full, a, b, usingSel, target, sinceBreak } = chained && passage === 'break' ? breakSelection(box) : refineSelection(box);
+  if (!full.trim()) return status('nothing to refine' + unsent, 'err');
+  if (!target.trim()) return status((sinceBreak ? 'nothing after the last ---' : 'the selection is empty') + unsent, 'err');
   const p = getProvider(), model = getModel(p);
   const apiKey = ensureKey(p);
   if (!apiKey) return;
@@ -1247,7 +1265,7 @@ async function refine(mode) {
     if (ctrl.signal.aborted) { const e = new Error('Refine canceled.'); e.userCanceled = true; throw e; }
     const request = refineRequest(full, a, b, usingSel, ctx);
     const { history, draftBefore, draftAfter } = request;
-    status('✨ refining ' + (usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
+    status('✨ refining ' + (sinceBreak ? 'after the last ---' : usingSel ? 'selection' : 'everything') + ' via ' + PROVIDERS[p].label + ' · ' + model
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
@@ -1273,7 +1291,7 @@ async function refine(mode) {
       status('✨ refined ✓ · original in recovery' + (copied ? '' : ' · clipboard unavailable')
         + (draftSaved ? '' : ' · refined draft NOT saved; keep page open/save externally'), draftSaved ? 'ok' : 'err');
       remindThinking(think);
-      doneLabel = usingSel ? '✓ Replaced selection' : '✓ Refined'; outcome = 'applied';
+      doneLabel = sinceBreak ? '✓ Refined after ---' : usingSel ? '✓ Replaced selection' : '✓ Refined'; outcome = 'applied';
     }
   } catch (err) {
     if (err.userCanceled) { status('refine canceled' + unsent, 'info'); doneLabel = '✓ Canceled'; outcome = 'cancelled'; }
@@ -2701,10 +2719,16 @@ async function send() {
 //   id=opc-pane@refineAndSend,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Desktop Refine and Send (✨📤 beside Send): one refine('send') of the selection or everything and, only when it applied its result, the ordinary send() of the whole box, dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget).,
+//   comment=Desktop RA&S (✨📤 beside Send; its menu, setRasMenu, picks the passage): one refine('send', passage) of 'refine' (the selection or everything) or 'break' (After ---'s: the selection, else the text after the last --- line, else everything) and, only when it applied its result, the ordinary send() of the whole box, dispatched as Send always is (native Claude, an OpenCode Manager, or the legacy adapter with its own existing prompts). Refine's own checks are the only stops, its status then adding that nothing was sent; no confirmation of its own. One send lease spans both steps; the button follows Send's availability (renderTarget).,
 // ]
-async function refineAndSend() {
-  if (await refine('send') === 'applied') await send();
+async function refineAndSend(passage) {
+  if (await refine('send', passage) === 'applied') await send();
+}
+// RA&S's pop-up, the phone's kind: a click on RA&S opens its two choices (while a Refine runs that click cancels it, as
+// before); a choice runs refineAndSend at once if RA&S is available, as the button itself would. A click outside, Escape
+// or RA&S again closes it.
+function setRasMenu(open) {
+  $('ras-menu').hidden = !open; $('refine-send-btn').setAttribute?.('aria-expanded', String(open));
 }
 
 // ---------------------------------------------------------------- settings UI
@@ -2893,7 +2917,12 @@ function wire() {
   box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;
-  if ($('refine-send-btn')) $('refine-send-btn').onclick = () => refineAndSend();
+  if ($('refine-send-btn')) {
+    $('refine-send-btn').onclick = () => state.refineAbort ? refineAndSend() : setRasMenu($('ras-menu').hidden);
+    for (const [id, passage] of [['ras-refine', 'refine'], ['ras-break', 'break']])
+      $(id).onclick = () => { setRasMenu(false); if (!$('refine-send-btn').disabled) return refineAndSend(passage); };
+    document.addEventListener('pointerdown', (e) => { if ($('ras-menu').hidden === false && !e.target?.closest?.('#ras-menu, #refine-send-btn')) setRasMenu(false); }, true);
+  }
   $('restore-btn').onclick = () => {
     if (state.refineAbort || state.sending) return status('wait for Refine/Send before restoring', 'err');
     const last = ls.get(K.lastSent); if (!last) return status('nothing sent yet', 'err');
@@ -2946,6 +2975,7 @@ function wire() {
   if ($('view-sheet-close')) $('view-sheet-close').onclick = closeViewSheet;
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && $('view-sheet')?.hidden === false) { e.preventDefault(); closeViewSheet(); return; }
+    if (e.key === 'Escape' && $('ras-menu')?.hidden === false) { e.preventDefault(); setRasMenu(false); return; }
     const sendKey = (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey)          // Ctrl+Enter
       || (e.key === 'Enter' && e.ctrlKey && e.altKey && e.shiftKey)                       // Ctrl+Alt+Shift+Enter (ULTIMATE ULTIMATE)
       || (e.key === 'F11' && e.shiftKey) || (e.key === 'F4' && !e.ctrlKey && !e.altKey);  // Shift+F11 (AHK) / F4
