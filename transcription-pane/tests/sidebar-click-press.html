@@ -8,7 +8,8 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 // the pressed row/head/action never acts. This loads the actual shared sidebar and drives REAL mouse presses through
 // run_sidebar_click_browser.cjs: a press is held, a background inventory() runs, then the release. The click must
 // reach the pressed node before the deferred redraw, a release outside the list must still lift the hold and settle
-// it, and keyboard activation must be unaffected. All reads are inert; no real pane or transport.
+// it, and keyboard activation must be unaffected. First, nothing may lie over the sidebar: no [hidden] element of the
+// actual markup displayed, each control hit-testing to itself. All reads are inert; no real pane or transport.
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw Error(name);},record=(name,ok)=>{checks.push({name,passed:!!ok});};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -69,6 +70,16 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
 
     // The selected Manager family is also replaced by inventory(), but lives ABOVE #sessions-scroll.
     const managerChip=d.querySelector('#sessions-pinned .session-glance-chip');check('the sticky Manager family has an action above the scroller',!!managerChip);
+
+    // 0 · Nothing lies over the sidebar. A closed overlay whose CSS display overrides [hidden] (the ★ Starred pop-over's
+    // full-frame backdrop did, 2026-10-31) dims the whole frame and takes every mouse click, while the keyboard still works.
+    const shownHidden=[...d.querySelectorAll('[hidden]')].filter(n=>w.getComputedStyle(n).display!=='none').map(n=>n.id || String(n.className) || n.tagName);
+    record('nothing the actual markup hides with [hidden] is displayed ['+shownHidden.join(', ')+']',shownHidden.length===0);
+    const covered=[['the sticky Manager action',managerChip],['the program header',headNow()],['the Conductor row',rowOf('-002').querySelector('.session-open')]]
+      .map(([what,n])=>{const r=n.getBoundingClientRect(),hit=d.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+        return n.contains(hit) ? null : what+' → '+(hit ? hit.id || String(hit.className) || hit.tagName : 'nothing');}).filter(Boolean);
+    record('a point on each sidebar control hit-tests to that control ['+covered.join('; ')+']',covered.length===0);
+
     managerChip.__pressMark='manager';const mp=center(managerChip);
     await mouse('move',mp);await mouse('press',mp);clickLog.length=0;api.inventory();
     record('a real press above the scroller holds the sticky Manager action through a background redraw',api.state.listPress===true&&managerChip.isConnected);

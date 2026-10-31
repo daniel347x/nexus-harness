@@ -911,8 +911,11 @@ body.embedded > header { display: none; }
 .reveal-flash.turn-user { animation-name: opc-you-flash; } .reveal-flash.turn-final { animation-name: opc-final-flash; } .reveal-flash.turn-mid { animation-name: opc-mid-flash; }
 .tool-bar.reveal-flash { animation-name: opc-tool-flash; } .tool-bar.running.reveal-flash { animation-name: opc-running-flash; }
 /* ★ Starred (the ribbon's ★, the global ⋯): the shared list (item-stars.js openList) as a pop-over over the viewer; a click
-   on the backdrop closes it. Gold marks a star; an entry unstarred here stays, dimmed, until the list closes. */
+   on the backdrop closes it. Gold marks a star; an entry unstarred here stays, dimmed, until the list closes. Closed, the
+   host is [hidden]: its display:flex would otherwise override that, and the backdrop would dim the whole frame and take
+   every click (the Programs pane, the conversation). */
 #item-stars { position:fixed; inset:0; z-index:85; display:flex; align-items:flex-start; justify-content:center; padding:6vh 20px 20px; background:rgba(0,0,0,.45); }
+#item-stars[hidden] { display:none; }
 #item-stars .opc-stars-panel { display:flex; flex-direction:column; gap:8px; width:min(760px,100%); max-height:86vh; min-height:0; padding:10px 14px 12px; border:1px solid var(--line-strong); border-radius:10px; background:var(--surface-1,#151922); color:var(--text); box-shadow:0 12px 60px #0009; }
 #item-stars .opc-stars-top { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
 #item-stars .opc-stars-title { font-size:16px; }
