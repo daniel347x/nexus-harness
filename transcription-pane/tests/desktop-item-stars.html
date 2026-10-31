@@ -185,7 +185,7 @@
     // Dan's report case: live row 443 is History row 230, well before the newest History page. Use the actual
     // ★ list with the actual editor/viewer, then a call in the already-open copy (a different saved coordinate).
     const hu='99999999-9999-4999-8999-999999999999',hs='claude:cc-'+hu,hkey='item:'+hs+'@msg_report',hcall='item:'+hs+'@msg_report/toolu_report';
-    const hr={...session,uuid:hu,executionId:'cc-'+hu,title:'Annual report conversation',sessionRef:ref('H'),targetRef:null,
+    const hr={...session,storeRef:'history',uuid:hu,executionId:'cc-'+hu,title:'Annual report conversation',sessionRef:ref('H'),targetRef:null,
       scopes:[{scopeRef:ref('I'),label:'main'}],archived:{key:hs,prunedAt:null},lifecycle:'ended',capabilities:{history:true}};
     const hevents=Array.from({length:550},(_,n)=>({seq:n,uuid:'history-u'+n,recordRef:'history-r'+n,kind:n%2?'assistant':'user',status:'stored',
       text:n===230?'Annual report: the exact saved item':'History message '+n,calls:[],time:1761860000+n}));
