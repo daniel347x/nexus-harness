@@ -1,0 +1,314 @@
+"""☆ item favorites: one record per starred message or tool call, kept in the Manager Library on E:.
+
+    <library_dir>/item-favorites/index.json          {schemaVersion, stars: {key: entry}, retained: {key: entry}}
+    <library_dir>/item-favorites/bodies/<sha256(key)>.json   the saved copy, whole, as the readers returned it
+
+The folder comes from the one settings loader (`library_dir`); the lock file stays in WSL state beside the pin
+store (only WSL processes write, and E: is DrvFs). Every write takes the lock, reads fresh, writes temp + fsync +
+atomic replace and reads the bytes back. Star is idempotent (an active key keeps its first evidence); unstar moves
+the entry to `retained` with its body, and starring again restores it exactly. No cap, expiry or confirmation; the
+store grows with the stars, never with the sessions. Unknown files in bodies/ (Syncthing) are never enumerated.
+"""
+from __future__ import annotations
+
+from contextlib import contextmanager
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+import time
+
+import item_keys
+import oc_history_settings
+
+SCHEMA = 1
+NOTE_LIMIT = 500
+EXCERPT = 200
+LOOK_BACK = 50          # rows read before a message's position, so a message spanning several rows is saved whole
+LABEL_FIELDS = {'title': 400, 'role': 40, 'program': 6, 'managerSession': 80}
+
+
+class CaptureError(Exception):
+    """A star that could not be saved: the page rolls its ★ back and says why."""
+
+    def __init__(self, code, status, message):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def _label(value):
+    """Display hints only (title, role, program core, Manager-Session): strings within bounds, anything else dropped."""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for name, limit in LABEL_FIELDS.items():
+        text = value.get(name)
+        if isinstance(text, str) and text.strip() and len(text) <= limit and text.isprintable():
+            if name != 'program' or re.fullmatch(r'[A-Z0-9]{6}', text):
+                out[name] = text
+    return out
+
+
+# @beacon[
+#   id=opc-pane@capture_item,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=Reads one starred item again through its own reader (the ref's conversation address and position) and returns its index fields plus the whole saved copy: a message is every row carrying its key (its text parts joined, never cropped; oversize stays labelled); a call is its reader snapshot (input, output, recorded diff, sizes), an archived or oversize call its row facts labelled. A key not found where the ref points fails the star, never a neighbour.,
+# ]
+def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.time):
+    """(entry fields, body) for one item read fresh. `read_page(backend, address, from_seq)` is the reader's events
+    page; `read_snapshot(backend, address, page, call)` its whole tool record (None where the reader has none)."""
+    session, message, call_id = item_keys.parse(key)
+    backend, address, seq = item_keys.read_ref(ref)
+    rows, pages = {}, {}
+
+    def read(start):
+        page = read_page(backend, address, start)
+        for row in page.get('events') or []:
+            if type(row.get('seq')) is int:
+                rows.setdefault(row['seq'], row)
+                pages.setdefault(row['seq'], page)
+        return page
+
+    # A call is in its own row; a message's earlier text parts (OpenCode, native transcripts) sit just before it.
+    read(seq if call_id or backend == 'history' else max(0, seq - LOOK_BACK))
+    if seq not in rows:
+        read(seq)
+    ordered = [rows[n] for n in sorted(rows)]
+    now = clock()
+    common = {'session': session, 'backend': backend, 'seq': seq, 'label': _label(label)}
+    if call_id is None:
+        parts = [row for row in ordered if (row.get('star') or {}).get('key') == key]
+        if not parts:
+            raise CaptureError(409, 'changed', 'that message is no longer where it was; open the conversation and star it again')
+        texts = [row['text'] for row in parts if isinstance(row.get('text'), str)]
+        oversize = len(texts) != len(parts)
+        text = '\n\n'.join(texts)
+        first_part = parts[0]
+        body = {'schemaVersion': SCHEMA, 'key': key, 'kind': 'message', 'role': first_part.get('kind'),
+                'text': text, 'textBytes': sum(r.get('textBytes') or 0 for r in parts), 'parts': len(parts),
+                'time': first_part.get('time'), 'model': first_part.get('model'), 'effort': first_part.get('effort'),
+                'savedAt': now, 'source': {'backend': backend, 'session': session, 'seq': first_part['seq']}}
+        fields = {'kind': 'message', 'role': first_part.get('kind'), 'time': first_part.get('time'),
+                  'excerpt': text[:EXCERPT], 'availability': 'oversize' if oversize else 'full', **common}
+        return fields, body
+    found = [(row, call) for row in ordered for call in row.get('calls') or []
+             if (call.get('star') or {}).get('key') == key]
+    if len(found) != 1:
+        raise CaptureError(409, 'changed', 'that tool call is no longer where it was; open the conversation and star it again')
+    row, call = found[0]
+    facts = {key_: call.get(key_) for key_ in ('name', 'status', 'previewData', 'inputBytes', 'outputBytes', 'time', 'resultTime')}
+    try:
+        snapshot = read_snapshot(backend, address, pages[row['seq']], call)
+    except CaptureError as error:
+        if error.status != 'body-limit':
+            raise
+        snapshot, availability = None, 'oversize'
+    else:
+        availability = 'preview' if snapshot is None else 'full'
+    body = {'schemaVersion': SCHEMA, 'key': key, 'kind': 'call', **facts, 'message': message,
+            'savedAt': now, 'source': {'backend': backend, 'session': session, 'seq': row['seq']}}
+    if snapshot is not None:
+        for name in ('input', 'output', 'diff', 'inputBytes', 'outputBytes', 'status', 'inputAvailability',
+                     'outputAvailability', 'inputFinal', 'time', 'resultTime', 'provenance'):
+            if name in snapshot:
+                body[name] = snapshot[name]
+        if not isinstance(snapshot.get('output'), str) or snapshot.get('inputFinal') is False:
+            availability = 'partial'  # starred while it ran: saved as it stood, labelled, never substituted later
+    excerpt = body.get('input') if isinstance(body.get('input'), str) else ''
+    fields = {'kind': 'call', 'role': 'assistant', 'tool': call.get('name'), 'status': body.get('status'),
+              'time': call.get('time'), 'excerpt': excerpt[:EXCERPT], 'availability': availability, **common}
+    return fields, body
+
+
+# @beacon[
+#   id=opc-pane@ItemStars,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The ☆ item store in the Manager Library: index.json plus one body per star, lock in WSL. Star captures only when the key is neither active (idempotent: first evidence kept) nor retained (restored exactly); the body is written and read back before the index entry is published. Unstar keeps entry and body under retained; note edits an active star. No cap, expiry or confirmation.,
+# ]
+class ItemStars:
+    """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
+    body: {file, sha256, bytes}[, note]}; shared by every pane tab and device through the one server."""
+
+    def __init__(self, folder=None, lock_path=None, clock=time.time):
+        settings = oc_history_settings.load() if folder is None or lock_path is None else None
+        self.folder = Path(folder if folder is not None else settings.item_favorites_dir)
+        self.lock_path = Path(lock_path if lock_path is not None else
+                              Path(settings.pins_path).with_name('item-favorites.lock'))
+        self.index_path = self.folder / 'index.json'
+        self.bodies = self.folder / 'bodies'
+        self.clock = clock
+        self.lock = threading.Lock()
+        self._cache, self._stamp = {'stars': {}, 'retained': {}}, None
+
+    # ---- reading
+    def _read(self):
+        try:
+            stat = self.index_path.stat()
+        except OSError:
+            self._cache, self._stamp = {'stars': {}, 'retained': {}}, None
+            return self._cache
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if stamp != self._stamp:
+            try:
+                data = json.loads(self.index_path.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                data = {}
+            data = data if isinstance(data, dict) else {}
+            self._cache = {name: {key: dict(entry) for key, entry in (data.get(name) or {}).items()
+                                  if item_keys.valid(key) and isinstance(entry, dict)
+                                  and type(entry.get('pinned_at')) in (int, float)}
+                           for name in ('stars', 'retained')}
+            self._stamp = stamp
+        return self._cache
+
+    def revision(self):
+        """The index file's own change witness (mtime + size); '0' while there is no index."""
+        try:
+            stat = self.index_path.stat()
+            return f'{stat.st_mtime_ns}-{stat.st_size}'
+        except OSError:
+            return '0'
+
+    def all(self):
+        with self.lock:
+            return {key: dict(entry) for key, entry in self._read()['stars'].items()}
+
+    def get(self, key):
+        """(entry, 'active' | 'retained') or (None, None)."""
+        with self.lock:
+            index = self._read()
+            for state, name in (('active', 'stars'), ('retained', 'retained')):
+                if key in index[name]:
+                    return dict(index[name][key]), state
+        return None, None
+
+    def body(self, key):
+        """The saved copy of an active or retained star, checked against its recorded hash; None when absent."""
+        entry, _ = self.get(key)
+        if entry is None:
+            return None
+        meta = entry.get('body') or {}
+        try:
+            raw = (self.bodies / meta['file']).read_bytes()
+        except (OSError, KeyError, TypeError):
+            raise CaptureError(502, 'read-failure', 'the saved copy cannot be read') from None
+        if hashlib.sha256(raw).hexdigest() != meta.get('sha256'):
+            raise CaptureError(502, 'read-failure', 'the saved copy does not match its recorded hash')
+        return json.loads(raw)
+
+    # ---- writing
+    @contextmanager
+    def _sidecar(self):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+    @staticmethod
+    def _publish(path, data):
+        """Temp in the same folder, fsync, atomic replace, then read the bytes back (E: mode bits are not asserted)."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp = tempfile.mkstemp(prefix='.' + path.stem + '-', suffix='.tmp', dir=str(path.parent))
+        try:
+            with os.fdopen(fd, 'wb') as target:
+                try:
+                    os.fchmod(target.fileno(), 0o600)
+                except OSError:
+                    pass
+                target.write(data)
+                target.flush()
+                os.fsync(target.fileno())
+            os.replace(temp, path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+        if path.read_bytes() != data:
+            raise OSError(f'{path.name} did not read back as written')
+
+    def _change(self, change):
+        """One mutation: both locks, a FRESH read, then the index written (and read back) only if it changed."""
+        with self.lock:
+            with self._sidecar():
+                self._stamp = None
+                index = {name: dict(entries) for name, entries in self._read().items()}
+                result, changed = change(index)
+                if changed:
+                    data = json.dumps({'schemaVersion': SCHEMA, **index}, ensure_ascii=False, indent=1).encode('utf-8')
+                    self._publish(self.index_path, data)
+                    self._stamp = None
+                return result
+
+    def star(self, key, capture):
+        """Star `key`: (entry, how) with how 'existing', 'restored' or 'captured'. `capture()` -> (fields, body) runs
+        only for a key never starred, outside the lock; its body is published and read back before the entry."""
+        item_keys.parse(key)
+        entry, state = self.get(key)
+        if state == 'active':
+            return entry, 'existing'
+        captured = capture() if state is None else None
+
+        def change(index):
+            if key in index['stars']:
+                return (dict(index['stars'][key]), 'existing'), False
+            if key in index['retained']:
+                index['stars'][key] = index['retained'].pop(key)  # the exact entry: time, body and note
+                return (dict(index['stars'][key]), 'restored'), True
+            if captured is None:
+                raise CaptureError(409, 'changed', 'this star changed while it was saved; tap ☆ again')
+            fields, body = captured
+            name = hashlib.sha256(key.encode('utf-8')).hexdigest() + '.json'
+            data = json.dumps(body, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+            self._publish(self.bodies / name, data)
+            index['stars'][key] = {**fields, 'pinned_at': self.clock(),
+                                   'body': {'file': name, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}}
+            return (dict(index['stars'][key]), 'captured'), True
+
+        return self._change(change)
+
+    def unstar(self, key):
+        """Move an active star to retained, entry and body kept; True when it was active."""
+        item_keys.parse(key)
+
+        def change(index):
+            entry = index['stars'].pop(key, None)
+            if entry is None:
+                return False, False
+            index['retained'][key] = entry
+            return True, True
+
+        return self._change(change)
+
+    def note(self, key, note):
+        """Set ('' clears) the one-line note of an active star; False for a key that is not starred."""
+        item_keys.parse(key)
+        if not isinstance(note, str) or len(note) > NOTE_LIMIT or '\n' in note or '\r' in note:
+            raise ValueError(f'a note is one line of at most {NOTE_LIMIT} characters')
+        note = note.strip()
+
+        def change(index):
+            entry = index['stars'].get(key)
+            if entry is None:
+                return False, False
+            if (entry.get('note') or '') == note:
+                return True, False
+            updated = dict(entry)
+            if note:
+                updated['note'] = note
+            else:
+                updated.pop('note', None)
+            index['stars'][key] = updated
+            return True, True
+
+        return self._change(change)

@@ -36,6 +36,7 @@ if _SCRIPTS not in sys.path:
 import oc_history_settings  # noqa: E402  (the one settings loader: archive_path)
 
 import claude_launch  # noqa: E402  (apply_names: the one chosen-name rule)
+import item_keys  # noqa: E402  (the one ☆ item-key grammar)
 from claude_live import host_row_fields  # noqa: E402
 from claude_reader import ReaderError, folder_role, parse_record, preview_data  # noqa: E402
 from opencode_conversation import encoded, text_bytes  # noqa: E402
@@ -764,7 +765,7 @@ class HistoryArchive:
     #   id=opc-history@HistoryArchive.events,
     #   slice_labels=opc-history,
     #   kind=ast,
-    #   comment=GET /api/history/events?key=[&fileEpoch=][&fromSeq=|&cursor=]: a schema-1 conversation page shaped like /api/opencode/events: one row per turn, dense seq, ≤ 100 rows and 8 MiB (413, never cropped); no parameter = the newest page, fromSeq/cursor read forward from a position; a fileEpoch other than the body's is 409 stale-epoch.,
+    #   comment=GET /api/history/events?key=[&fileEpoch=][&fromSeq=|&cursor=]: a schema-1 conversation page shaped like /api/opencode/events: one row per turn, dense seq, ≤ 100 rows and 8 MiB (413, never cropped); no parameter = the newest page, fromSeq/cursor read forward from a position; a fileEpoch other than the body's is 409 stale-epoch. Rows and calls carry ☆ star {key, ref} only where the turn was archived with native ids.,
     # ]
     def events(self, key, fileEpoch=None, fromSeq=None, cursor=None) -> dict:
         handles = refs(key, '')
@@ -796,6 +797,11 @@ class HistoryArchive:
         start = max(0, total - PAGE_ROWS) if position is None else min(position, total)
         window = turns.window(start, min(total, start + PAGE_ROWS))
         rows = [_event(identity, start + i, turn) for i, turn in enumerate(window)]
+        for row, turn in zip(rows, window):
+            # ☆ keys only from archived native ids (a turn's and each tool's `id`); a turn archived without them has none.
+            tools = turn.get('tools') if isinstance(turn.get('tools'), list) else []
+            item_keys.stamp_row(row, key, turn.get('id') if isinstance(turn.get('id'), str) else None,
+                                call_ids=[t.get('id') if isinstance(t, dict) else None for t in tools])
         selected = []
         for row in (reversed(rows) if position is None else rows):
             size = len(encoded(row)) + (1 if selected else 0)
@@ -811,7 +817,8 @@ class HistoryArchive:
         else:
             boundary = start + len(selected)
         more = boundary < total
-        return self._envelope(handles, info, selected, more, self._cursor(identity, epoch, boundary) if more else None)
+        page = self._envelope(handles, info, selected, more, self._cursor(identity, epoch, boundary) if more else None)
+        return item_keys.stamp_refs(page, 'history', [key])
 
     @staticmethod
     def _cursor(identity, epoch, position):

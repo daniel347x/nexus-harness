@@ -35,6 +35,12 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                    the ★ pin store (never favorites, cards or Workflowy); same origin policy as /m
   POST /api/showcase             {schemaVersion 1, key, pinned}: set/clear one showcase pin and answer the
                                    store's showcase; same origin policy as /m, no cap or confirmation
+  GET  /api/item-stars[?rev=R]    every active ☆ item favorite (message or tool call) from the Manager Library's
+                                  item-favorites/index.json; ?key=K one saved copy; same origin policy as /m
+  POST /api/item-stars            {schemaVersion 1, key, ref, starred true[, label]} reads the item again and saves it
+                                  whole (body read back first); {…, key, starred false} unstars (kept, restorable);
+                                  {…, key, note} sets the one-line note. No cap, expiry or confirmation
+  GET  /api/item-stars/resolve?key=K  where a starred item's conversation is now: live, 📦 History, or neither
   GET  /api/program-cards          every favorite grouped from local cards, pins and existing live/seal evidence
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
                                   failing soft to the local copy; same origin policy as /m on every card route
@@ -128,6 +134,8 @@ from program_cards import ProgramCards, core_of as program_card_core  # noqa: E4
 import pane_program_cards  # noqa: E402
 from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots, _description as view_root_description  # noqa: E402
 from showcase import Showcase  # noqa: E402  (the visual-only 📌 store beside the one ★ store)
+import item_keys  # noqa: E402  (the one ☆ item-key grammar the readers stamp)
+from item_stars import CaptureError, ItemStars, capture_item  # noqa: E402  (☆ items in the Manager Library)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -136,6 +144,8 @@ _program_cards = ProgramCards(_session_universe.pins.path)
 # The visual-only 📌 showcase keeps its own file beside the ★ store; it is never fed
 # into favorites, cards or program records, and a ★ pin never reaches it.
 _showcase = Showcase()  # its own sidebar-showcase.json beside the settings ★ store
+# ☆ single messages and tool calls: index + saved bodies in the Manager Library (E:), the lock in WSL state.
+_item_stars = ItemStars()
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -2359,6 +2369,142 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'showcase store write failed'})
 
     # @beacon[
+    #   id=opc-pane@Handler._item_stars_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET/POST /api/item-stars and GET /api/item-stars/resolve behind the /m origin guard, with /api/pins' envelopes: the active index (rev answers unchanged), one saved copy by key, star (the item read again through its own reader by its stamped ref, saved whole and read back before the ACK), unstar (kept under retained), the one-line note, and where the item's conversation is now. No cap, expiry, rate limit or confirmation.,
+    # ]
+    def _item_stars_route(self, path, query):
+        """☆ items: active index, one saved copy, star/unstar/note, and the read-only Show-in-conversation lookup."""
+        store = getattr(self.server, 'item_stars', None) or _item_stars
+        try:
+            self._claude_origin()
+            if self.command == 'GET':
+                try:
+                    q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
+                    allowed = ({'key'},) if path.endswith('/resolve') else ({'key'}, {'rev'}, set())
+                    if set(q) not in allowed or any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
+                        raise ValueError()
+                    if 'key' in q:
+                        item_keys.parse(q['key'][0])
+                except ValueError:
+                    raise ReaderError(400, 'schema', 'item stars take one key=, one rev= or no query') from None
+                if path.endswith('/resolve'):
+                    return self._json(200, self._item_resolve(store, q['key'][0]))
+                if 'key' in q:
+                    entry, state = store.get(q['key'][0])
+                    if entry is None:
+                        raise ReaderError(404, 'missing', 'no saved item for that key')
+                    return self._json(200, {'schemaVersion': 1, 'key': q['key'][0], 'starred': state == 'active',
+                                            'entry': entry, 'body': store.body(q['key'][0])})
+                revision = store.revision()
+                if q.get('rev') == [revision]:
+                    return self._json(200, {'schemaVersion': 1, 'revision': revision, 'unchanged': True})
+                return self._json(200, {'schemaVersion': 1, 'revision': revision, 'stars': store.all()})
+            if self.command != 'POST' or path.endswith('/resolve'):
+                raise ReaderError(405, 'method', 'item stars is GET or POST only; resolve is GET only')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON item-star request only')
+            args = self._bounded_json(64 * 1024)
+            if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1
+                    or not isinstance(args.get('key'), str)):
+                raise ReaderError(400, 'schema', 'an item star needs schemaVersion 1 and key')
+            fields = set(args) - {'schemaVersion', 'key'}
+            try:
+                if fields in ({'ref', 'starred'}, {'ref', 'starred', 'label'}) and args['starred'] is True and isinstance(args['ref'], str):
+                    entry, saved = store.star(args['key'], lambda: self._item_capture(args['key'], args['ref'], args.get('label')))
+                    reply = {'entry': entry, 'saved': saved}
+                elif fields in ({'starred'}, {'ref', 'starred'}) and args['starred'] is False:
+                    store.unstar(args['key'])
+                    reply = {'entry': None}
+                elif fields == {'note'}:
+                    if not store.note(args['key'], args['note']):
+                        raise ReaderError(404, 'missing', 'that item is not starred')
+                    reply = {'entry': store.get(args['key'])[0]}
+                else:
+                    raise ValueError('an item star is {key, ref, starred: true[, label]}, {key, starred: false} or {key, note}')
+            except ValueError as error:
+                raise ReaderError(400, 'schema', str(error)) from error
+            return self._json(200, {'schemaVersion': 1, 'key': args['key'], **reply,
+                                    'revision': store.revision(), 'stars': store.all()})
+        except CaptureError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1,
+                                           'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
+                                           'error': str(error)})
+        except (OSError, UnicodeError):
+            return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'item store write failed'})
+
+    def _item_capture(self, key, ref, label):
+        """Read one starred item again through the reader its ref names (capture_item does the matching)."""
+        claude = getattr(self.server, 'claude_reader', _claude_reader)
+        opencode = getattr(self.server, 'opencode_conversation', _opencode_conversation)
+        archive = getattr(self.server, 'history_archive', _history_archive)
+
+        def read_page(backend, address, start):
+            if backend == 'claude':
+                return self._claude_history_read(claude, claude.events, sessionRef=address[0], scopeRef=address[1], fromSeq=start)
+            if backend == 'opencode':
+                return opencode.events(id=address[0], fromSeq=start)
+            return archive.route('/api/history/events', urlencode({'key': address[0], 'fromSeq': start}))
+
+        def read_snapshot(backend, address, page, call):
+            if backend == 'history':
+                return None  # an archived call is its one-line preview: saved as the row has it
+            try:
+                if backend == 'claude':
+                    return self._claude_history_read(claude, claude.snapshot, call['callRef'], page['fileEpoch'])
+                return opencode.snapshot(id=address[0], callRef=call['callRef'], fileEpoch=page['fileEpoch'])
+            except ReaderError as error:
+                if error.code == 413:
+                    raise CaptureError(413, 'body-limit', str(error)) from error
+                raise
+
+        try:
+            return capture_item(key, ref, read_page, read_snapshot, label=label)
+        except ValueError as error:
+            raise CaptureError(400, 'schema', str(error)) from error
+        except HistoryRequestGone:
+            raise CaptureError(409, 'stale', 'the request ended before the item was read') from None
+        except ReaderError as error:
+            raise CaptureError(409 if error.code in (404, 409) else error.code, error.status,
+                               'the item could not be read again (' + str(error) + '); reopen its conversation and star it there') from error
+
+    def _item_resolve(self, store, key):
+        """Where a starred item's conversation is now: live (OpenCode checked; Claude found by the page's own list),
+        its 📦 History copy, or neither (the saved copy stays). Read-only: never a target or a draft change."""
+        session, _, _ = item_keys.parse(key)
+        entry, _ = store.get(key)
+        answer = {'schemaVersion': 1, 'key': key, 'session': session, 'seq': entry.get('seq') if entry else None,
+                  'live': None, 'history': None}
+        if session.startswith('opencode:'):
+            sid = session.split(':', 1)[1]
+            try:
+                getattr(self.server, 'opencode_conversation', _opencode_conversation)._metadata(sid)
+                answer['live'] = {'backend': 'opencode', 'id': sid}
+            except ReaderError:
+                pass
+        else:
+            uuid, _, agent = session[len('claude:cc-'):].partition('/agent-')
+            answer['live'] = {'backend': 'claude', 'executionId': 'cc-' + uuid, 'uuid': uuid, 'agentId': agent or None,
+                              'verified': False}
+        try:
+            found = getattr(self.server, 'history_archive', _history_archive).route(
+                '/api/history/sessions', urlencode({'keys': session}))
+            rows = [r for r in (found.get('claude') or []) + (found.get('opencode') or [])
+                    if isinstance(r, dict) and (r.get('archived') or {}).get('key') == session]
+            if rows:
+                answer['history'] = {'key': session, 'sessionRef': rows[0].get('sessionRef'),
+                                     'scopeRef': ((rows[0].get('scopes') or [{}])[0]).get('scopeRef'),
+                                     'title': rows[0].get('title')}
+        except ReaderError:
+            pass
+        return answer
+
+    # @beacon[
     #   id=opc-pane@Handler._program_cards_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
@@ -3381,6 +3527,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._pins_route(parsed.query)
         if parsed.path == "/api/showcase":
             return self._showcase_route(parsed.query)
+        if parsed.path in ("/api/item-stars", "/api/item-stars/resolve"):
+            return self._item_stars_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == "/api/view/roots":
@@ -3500,6 +3648,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/showcase":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "showcase grants no cross-origin preflight"})
+        if path in ("/api/item-stars", "/api/item-stars/resolve"):
+            return self._json(403, {"schemaVersion": 1, "status": "origin",
+                                    "error": "item stars grant no cross-origin preflight"})
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})

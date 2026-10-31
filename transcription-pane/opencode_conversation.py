@@ -20,6 +20,7 @@ from collections import Counter, OrderedDict
 from dataclasses import dataclass
 from urllib.parse import quote, urlencode
 
+import item_keys
 from opencode_programs import SESSION_ID, Unavailable, default_request
 from tool_diff import opencode_diff
 
@@ -326,6 +327,9 @@ def message_rows(session_id, source):
             text = "OpenCode · assistant state\n" + detail({k: m[k] for k in ("error", "retry") if k in m})
             rows.append(event(m, "state", "task", "description: OpenCode · assistant state\n" + text,
                               originKind="assistant-state"))
+        # ☆ keys: every text part of one message is that message's one star; a tool part is its own (prt_…).
+        for row in rows:
+            item_keys.stamp_row(row, item_keys.opencode_session(session_id), mid)
         return rows
     if kind == "idle":
         return [event(m, "m", "result", originKind="idle")]
@@ -339,7 +343,8 @@ def message_rows(session_id, source):
             text += ("\n\n" if text else "") + "OpenCode · recorded facts\n" + detail(extras)
         if kind != "user":
             text = "OpenCode · " + kind + "\n" + text
-        return [event(m, "m", kind, text, originKind=None if kind == "user" else kind)]
+        row = event(m, "m", kind, text, originKind=None if kind == "user" else kind)
+        return [item_keys.stamp_row(row, item_keys.opencode_session(session_id), mid)]
     if kind == "shell":
         lines = ["OpenCode · shell"]
         for key in ("command", "status", "exit"):
@@ -440,7 +445,7 @@ def receipt(steps, outcome):
 #   id=opc-pane@build_rows,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Pure complete V2 message/part mapping: stable slots, visible unknowns and encrypted/empty blocks, exact tool snapshots, idle/legacy receipts and dense positions.,
+#   comment=Pure complete V2 message/part mapping: stable slots, visible unknowns and encrypted/empty blocks, exact tool snapshots, idle/legacy receipts and dense positions; message_rows stamps each settled user/assistant text row and each final-input tool call with its ☆ star key (item_keys).,
 # ]
 def build_rows(session_id, messages):
     """Every message and assistant slot is represented; no glance/valuable-text filter."""
@@ -460,6 +465,8 @@ def build_rows(session_id, messages):
         rows.extend(mapped)
     for seq, row in enumerate(rows):
         row["seq"] = seq
+    # An OpenCode ☆ ref is the ses_ id and the row's position alone, so the cached rows carry it as every page does.
+    item_keys.stamp_refs({"events": rows}, "opencode", [session_id])
     return rows
 
 

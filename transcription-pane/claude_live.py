@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import sys
+import item_keys
 from tool_diff import claude_diff, recorded_value
 
 _SCRIPTS = str(Path(__file__).resolve().parent.parent / 'scripts')
@@ -2133,7 +2134,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade._event,
     #   slice_labels=opc-pane,opc-rounds,
     #   kind=ast,
-    #   comment=One host row as a conversation event: prose, thinking, calls and turn facts; a result row's fixed receipt fields (origin, subtype, usage, cost); a native task row's labelled observation text plus its run id as its own runId field (a wake-up receipt's origin.runId names that task, so the rounds pop-up says what woke a round from the rows alone, across reloads).,
+    #   comment=One host row as a conversation event: prose, thinking, calls and turn facts; a result row's fixed receipt fields (origin, subtype, usage, cost); a native task row's labelled observation text plus its run id as its own runId field (a wake-up receipt's origin.runId names that task, so the rounds pop-up says what woke a round from the rows alone, across reloads). A settled main-scope prose row and each call with final input carry star {key} (item_keys: an assistant message by its provider message id, a user message by its record uuid); events adds the page's ref.,
     # ]
     def _event(self, idx, row, cache, turns=None):
         receipt = run_id = None
@@ -2187,16 +2188,21 @@ class ClaudeFacade:
             prose, size, status = None, None, error.status
         thinking = self._thinking(row, cache, max(0, BODY_LIMIT - (size or 0)))
         facts = self._turn_facts(idx, row, turns) if row['kind'] == 'assistant' else {}
-        return {**facts, 'recordRef': self._record_ref(idx, row), 'uuid': row['uuid'],
-                'kind': row['kind'], 'scope': row['scope'], 'status': status,
-                'text': prose if size is None or size <= BODY_LIMIT else None,
-                'textBytes': size, 'calls': self._calls(idx, row, times=True), 'orphanResults': [],
-                'thinking': thinking, 'partial': row['status'] == 'partial',
-                'replays': row.get('replays', 0), 'source': 'host', 'time': row.get('time'),
-                'generation': row['generation'], 'provenance': 'host-durable-feed',
-                'replayGenerations': row.get('replay_generations', []),
-                **({'receipt': receipt} if receipt is not None else {}),
-                **({'runId': run_id} if run_id is not None else {})}
+        event = {**facts, 'recordRef': self._record_ref(idx, row), 'uuid': row['uuid'],
+                 'kind': row['kind'], 'scope': row['scope'], 'status': status,
+                 'text': prose if size is None or size <= BODY_LIMIT else None,
+                 'textBytes': size, 'calls': self._calls(idx, row, times=True), 'orphanResults': [],
+                 'thinking': thinking, 'partial': row['status'] == 'partial',
+                 'replays': row.get('replays', 0), 'source': 'host', 'time': row.get('time'),
+                 'generation': row['generation'], 'provenance': 'host-durable-feed',
+                 'replayGenerations': row.get('replay_generations', []),
+                 **({'receipt': receipt} if receipt is not None else {}),
+                 **({'runId': run_id} if run_id is not None else {})}
+        # ☆ keys: only the main scope's session is a canonical session key (a host agent scope is its Agent call's id).
+        session = item_keys.claude_session(idx.execution) if row['scope'] == 'main' else None
+        message_id = row.get('message_id')
+        return item_keys.stamp_row(event, session, message_id if row['kind'] == 'assistant' else row['uuid'],
+                                   call_message=message_id)
 
     @staticmethod
     def _host_raw_bytes(state):
@@ -2366,7 +2372,7 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.events,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Identical in-flight pages share this history-lane witnessed renderer and operation-local raw batches; explicit unreadable rows carry one per-conversation notice on the unchanged raw path, while frozen paths and Refine checks never gate Manager selection or Send.,
+    #   comment=Identical in-flight pages share this history-lane witnessed renderer and operation-local raw batches; explicit unreadable rows carry one per-conversation notice on the unchanged raw path, while frozen paths and Refine checks never gate Manager selection or Send. Every stamped ☆ star on the page gets its ref (this session/scope + the row's seq).,
     # ]
     @shared_history_read
     @reader_operation
@@ -2596,7 +2602,7 @@ class ClaudeFacade:
                 result['targetInfo'] = self.target_info(result, state)
             if stale_epoch:
                 raise ReaderError(409, 'stale-epoch', 'host mode/epoch changed; reselect')
-            return result
+            return item_keys.stamp_refs(result, 'claude', [result['sessionRef'], result['scopeRef']])
 
     def _late_facts(self, idx, rows, start, scope, turns, cache, updates, used):
         """Re-send earlier rows whose transcript record (their thinking level) landed after they were sent.

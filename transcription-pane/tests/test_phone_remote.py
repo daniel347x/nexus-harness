@@ -240,6 +240,34 @@ class PhoneRemoteTests(unittest.TestCase):
         self.assertEqual(pins.all(), {})
         self.assertEqual(self.host.writes, [])
 
+    def test_item_star_reads_and_writes_share_the_phone_policy(self):
+        from item_stars import ItemStars
+        store = ItemStars(Path(self.temp.name) / 'library' / 'item-favorites', Path(self.temp.name) / 'item-favorites.lock')
+        self.httpd.item_stars = store
+
+        class Archive:
+            def route(self, path, query):
+                return {'claude': [], 'opencode': [], 'missing': []}
+        self.httpd.history_archive = Archive()
+        key = 'item:claude:cc-11111111-2222-4333-8444-555555555555@msg_0123'
+        routes = [('/api/item-stars', 'GET', None), ('/api/item-stars?rev=0', 'GET', None),
+                  ('/api/item-stars/resolve?key=' + key, 'GET', None),
+                  ('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': key, 'starred': False})]
+        for route, method, data in routes:
+            self.assertEqual(self.request(route, self.headers(), method, data)[0], 403)
+        self.enable()
+        for route, method, data in routes:
+            code, headers, reply = self.request(route, self.headers(), method, data)
+            self.assertEqual(code, 200, reply)
+            self.assertNotIn('Access-Control-Allow-Origin', headers)
+            for fields in (self.headers(login=None), self.headers(login='wrong'), self.headers(site='cross-site'),
+                           self.headers(origin='https://foreign.invalid'), self.headers() + [('Origin', ORIGIN)]):
+                self.assertEqual(self.request(route, fields, method, data)[0], 403)
+            self.assertEqual(self.request(route, self.headers(), 'OPTIONS')[0], 403)
+        self.assertEqual(store.all(), {})
+        self.assertFalse(store.index_path.exists())
+        self.assertEqual(self.host.writes, [])
+
     def test_phone_reuses_existing_read_only_opencode_sidebar_routes_with_no_policy_change(self):
         calls = []
 

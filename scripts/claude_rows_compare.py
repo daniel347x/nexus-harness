@@ -9,6 +9,7 @@ witnesses, and the main scope's per-page subagent activity/registry.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import importlib
 import json
@@ -31,6 +32,14 @@ class Normalizer:
         self.main_positions = main_positions or {}
 
     def value(self, value, key=None):
+        if key == 'star' and isinstance(value, dict):
+            # A ☆ star: its key is canonical (kept as is); its ref wraps this page's handles, numbered like any other.
+            star = {'key': value.get('key')}
+            if isinstance(value.get('ref'), str) and value['ref'].startswith('r1.'):
+                token = value['ref'][3:]
+                backend, address, seq = json.loads(base64.urlsafe_b64decode(token + '=' * (-len(token) % 4)))
+                star['ref'] = [backend, [self.refs.setdefault(a, len(self.refs)) for a in address], seq]
+            return star
         if key == 'key' and isinstance(value, str):
             # Activity keys are a recordRef with an optional :text or :block:id suffix.
             record, separator, suffix = value.partition(':')

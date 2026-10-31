@@ -1,8 +1,11 @@
-"""The one settings loader for session history, the live universe and trimming.
+"""The one settings loader for session history, the live universe, trimming and the Manager Library.
 
 The repository file overrides DEFAULTS; OC_SESSION_HISTORY_CONFIG selects a file
 instead. Bad files/values never block work. Problems are retained for history status
 to report, not printed by readers. Paths expand against HOME at each load.
+`library_dir` is the Manager Library on E: (Dan's one backup folder): its fixed
+`item-favorites/` (☆ items) and `marks/` (the sweep's copy of the small mark files)
+are derived here, never configured twice.
 """
 from __future__ import annotations
 
@@ -27,11 +30,12 @@ DEFAULTS = {
     'archive_path': '~/.local/state/opencode-companion/history/archive.sqlite3',
     'seal_ledger_path': '~/.local/state/opencode-companion/program-seals.jsonl',
     'pins_path': '~/.local/state/opencode-companion/transcription-pane/session-pins.json',
+    'library_dir': '/mnt/e/__daniel347x/__Files/ManagerLibrary',
     'trim_sealed_days': 7,
     'trim_enabled': False,
 }
 CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config' / 'session-history.json'
-_PATH_KEYS = ('export_dir', 'originals_dir', 'archive_path', 'seal_ledger_path', 'pins_path')
+_PATH_KEYS = ('export_dir', 'originals_dir', 'archive_path', 'seal_ledger_path', 'pins_path', 'library_dir')
 
 
 @dataclass(frozen=True)
@@ -52,16 +56,27 @@ class Settings:
     archive_path: str
     seal_ledger_path: str
     pins_path: str
+    library_dir: str
     trim_sealed_days: int | float
     trim_enabled: bool
     problems: tuple[str, ...] = ()
+
+    @property
+    def item_favorites_dir(self) -> str:
+        """The ☆ item store (index.json + bodies/) in the Manager Library; its lock stays in WSL beside pins_path."""
+        return os.path.join(self.library_dir, 'item-favorites')
+
+    @property
+    def marks_dir(self) -> str:
+        """Where the daily sweep copies the small mark files (stars, pins, names, roots, cards, seals)."""
+        return os.path.join(self.library_dir, 'marks')
 
 
 # @beacon[
 #   id=opc-history@oc_history_settings.load,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one flat history-settings reader: DEFAULTS plus the repository or env-selected JSON file; unknown keys ignored and wrong types defaulted with retained status diagnostics; paths expand against the current HOME, a relative originals_dir lands under export_dir (so it follows the backup folder), and no value range blocks work.,
+#   comment=The one flat history-settings reader: DEFAULTS plus the repository or env-selected JSON file; unknown keys ignored and wrong types defaulted with retained status diagnostics; paths expand against the current HOME, a relative originals_dir lands under export_dir (so it follows the backup folder), library_dir names the Manager Library whose item-favorites/ and marks/ are derived, and no value range blocks work.,
 # ]
 def load() -> Settings:
     """Load settings without caching, printing, range gates or startup failures.

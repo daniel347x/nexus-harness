@@ -983,6 +983,22 @@ handling; no cross-origin OPTIONS grant; no-store):
   `{schemaVersion:1,key,pinned:<Boolean>}` and returns the same envelope. Same canonical
   program/session keys and `/m` origin policy as stars, but never the ★ file or card API.
   No cap, expiry or confirmation. Missing file means empty; repeated pin keeps its timestamp.
+- `GET /api/item-stars` — `{schemaVersion:1,revision,stars:{key:entry}}`, the active ☆ item favorites (single
+  messages and tool calls) from `item-favorites/index.json` in the Manager Library (settings `library_dir`; the
+  lock file stays in WSL beside `pins_path`). `?rev=R` answers `{unchanged:true}` while the index is the same;
+  `?key=K` answers one star's `entry` and its saved `body`. An entry holds `pinned_at`, `kind` (message|call),
+  `session`, `role`, `tool`, `status`, `time`, a 200-character `excerpt`, `availability`
+  (full|partial|preview|oversize), `seq`, `backend`, the display `label` (title, role, program, managerSession),
+  `body` `{file,sha256,bytes}` and an optional `note`. `POST` takes exactly `{schemaVersion:1,key,ref,starred:true}`
+  (optional `label`): the server reads the item again through its own reader at the stamped `ref` (a key not found
+  there is 409 `changed`, never a neighbour), saves it whole (`bodies/<sha256 of key>.json`, read back before the
+  ACK) and answers the index; an already starred key keeps its first copy, a retained one is restored exactly.
+  `{schemaVersion:1,key,starred:false}` moves the entry and body to `retained`; `{schemaVersion:1,key,note}` sets the
+  one-line note (`""` clears). `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
+  (`live`: an OpenCode session that still answers, or a Claude identity for the page's own list; `history`: its
+  📦 archived copy; neither: only the saved copy remains). Same `/m` origin policy as stars; no cap, expiry,
+  rate limit or confirmation. Keys come only from the readers: every events page stamps `star:{key,ref}` on each
+  settled prose row and each call with final input (`item_keys.py`); see ☆ Starred items below.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.

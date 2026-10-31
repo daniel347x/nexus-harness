@@ -23,7 +23,10 @@ def test_defaults_and_repository_file(tmp_path, monkeypatch):
     loaded = asdict(settings.load())
     assert loaded.pop('problems') == ()
     assert loaded == expanded_defaults(tmp_path)
-    assert len(loaded) == 16
+    assert len(loaded) == 17
+    library = settings.load()
+    assert library.item_favorites_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/item-favorites'
+    assert library.marks_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/marks'
     assert loaded['originals_dir'] == '/mnt/e/__daniel347x/__Files/SessionHistoryArchives/full-originals'
 
 
