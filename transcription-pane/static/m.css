@@ -198,6 +198,17 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 /* 🔊 Read aloud, just before the copy button: its own class, never .m-copy, which means Copy to code and tests. */
 .m-head .m-speak { margin-right: -10px; padding: 1px 6px; }
 .m-head .m-speak[hidden] { display: none; }
+/* ☆ star this message or call (item-stars.js): thumb-sized, its extra height lent by negative margins so no head or bar
+   grows; gold once starred. Hidden where the reader stamped no star (still streaming, thinking, notices). */
+.m-star { padding: 4px 10px; font-size: 17px; line-height: 1.25; border-color: transparent; background: transparent; color: var(--faint); }
+.m-star.opc-starred { color: #ffd75e; }
+.m-head .m-star { margin: -5px -8px -5px 0; }
+.m-tool-sizes .m-star { align-self: center; margin: -7px -6px -7px 0; padding: 3px 9px; font-size: 16px; }
+.m-tool-top .m-star { padding: 3px 10px; font-size: 16px; }
+/* The module's short note (Starred · saved, or why not), over the top of the screen; never under a finger. */
+.opc-star-note { position: fixed; z-index: 60; left: 50%; top: calc(var(--m-viewport-top, 0px) + 54px); transform: translateX(-50%); max-width: 92vw;
+  padding: 7px 14px; border: 1px solid #91baff; border-radius: 999px; background: #283d5b; color: #fff; font-size: 14px; pointer-events: none; box-shadow: 0 2px 10px rgba(0,0,0,.45); }
+.opc-star-note[data-error="true"] { border-color: #ff8080; background: #4a1c1c; color: #ffd6d0; }
 
 /* Message Markdown: the desktop's prose rules at phone size; tool Markdown blocks share them */
 .m-prose { min-width: 0; margin-top: 2px; font-size: 15.5px; white-space: normal; }
@@ -577,7 +588,38 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-latest { border-color: #91baff; background: #283d5b; }
 /* A turn View's conversation-turn root jumps back to (phoneShowTurn): a short flash on the row. */
 @keyframes m-turn-flash { 0%, 40% { box-shadow: inset 0 0 0 2px #9ac3ff; background: rgba(154,195,255,.16); } 100% { box-shadow: inset 0 0 0 0 transparent; background: transparent; } }
-.m-row.m-flash { animation: m-turn-flash 1.2s ease-out 2; border-radius: 10px; }
+.m-row.m-flash, .m-tool.m-flash { animation: m-turn-flash 1.2s ease-out 2; border-radius: 10px; }
+/* ★ Starred (⋯, or Programs' global ⋯): the shared list as a full-screen sheet over every view (m.js phoneStarred). */
+body.m-stars-open { overflow: hidden; }
+#m-stars { position: fixed; z-index: 45; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh); display: flex; flex-direction: column; background: #151922;
+  padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+#m-stars .opc-stars-panel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
+#m-stars .opc-stars-top { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#m-stars .opc-stars-title { font-size: 17px; font-weight: 650; }
+#m-stars .opc-stars-count { flex: 1; min-width: 0; font-size: 13px; color: var(--dim); }
+#m-stars .opc-stars-close { flex: none; padding: 7px 14px; font-size: 15px; }
+#m-stars .opc-stars-scopes { flex: 1 1 100%; display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
+#m-stars .opc-stars-scopes button { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 5px 4px; font-size: 14.5px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
+#m-stars .opc-stars-scopes button[aria-checked="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
+#m-stars .opc-stars-items { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0 0 40px; list-style: none; display: flex; flex-direction: column; gap: 8px;
+  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+#m-stars .opc-stars-item { flex: none; padding: 8px 10px 10px; border: 1px solid var(--line); border-left: 4px solid #ffd75e; border-radius: 0 10px 10px 0; background: #1b212c; }
+#m-stars .opc-stars-item[data-unstarred="true"] { border-left-color: var(--line); opacity: .72; }
+#m-stars .opc-stars-head { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 0; text-align: left; border: 0; background: transparent; }
+#m-stars .opc-stars-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+#m-stars .opc-stars-what { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#m-stars :is(.opc-stars-when, .opc-stars-where) { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; }
+#m-stars .opc-stars-when { flex: none; font-variant-numeric: tabular-nums; }
+#m-stars .opc-stars-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: 14.5px; line-height: 1.35; overflow-wrap: anywhere; }
+#m-stars .opc-stars-note { font-size: 14px; color: #ffe3a3; overflow-wrap: anywhere; }
+#m-stars .opc-stars-actions, #m-stars .opc-stars-noteedit { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+#m-stars .opc-stars-noteedit input { flex: 1 1 12em; }
+#m-stars .opc-stars-action { min-height: 40px; padding: 6px 10px; font-size: 14px; border-radius: 8px; }
+#m-stars .opc-stars-saved { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 8px; }
+#m-stars .opc-stars-saved-text { align-self: stretch; margin: 0; max-height: 45vh; max-height: 45svh; overflow: auto; overscroll-behavior: contain; padding: 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: #0e1219; font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+#m-stars .opc-stars-saved-note { margin: 0; font-size: 13px; color: var(--running-text); }
+#m-stars .opc-stars-empty { margin: 4px 2px; font-size: 14.5px; color: var(--dim); }
 
 /* Claude viewing and switching: the green active ring is independent of the blue viewed selection. */
 .m-account { display: flex; flex-direction: column; gap: 9px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #12161e; }

@@ -599,31 +599,33 @@ const phoneManager = (() => {
     const s=d?.session, str=(v,max=4096)=>typeof v === 'string' && !!v && v.length <= max, opt=k=>str(s[k]) ? s[k] : null;
     if (d?.type !== 'open-session' || d.schemaVersion !== 1 || !s || typeof s !== 'object') return null;
     const title=str(s.title,400) ? s.title : null, label=str(s.label,40) ? s.label : null;
+    // Its program core, when the sender knows it: a display hint for the ★ list's This program (setContext), never identity.
+    const program=/^[A-Z0-9]{6}$/.test(s.program || '') ? s.program : null;
     if (s.backend === 'opencode') return /^ses_[A-Za-z0-9]{8,64}$/.test(s.id || '') ?
-      {backend:'opencode',sessionRef:s.id,scopeRef:'main',executionId:null,title:title || s.id,label:label || 'OpenCode'} : null;
+      {backend:'opencode',sessionRef:s.id,scopeRef:'main',executionId:null,title:title || s.id,label:label || 'OpenCode',program} : null;
     // 📦 History: an archived conversation by its key and the handles its row carries; never a Manager, never promoted.
     if (s.backend === 'history') return HISTORY_KEY.test(s.key || '') && str(s.sessionRef) && str(s.scopeRef) ?
-      {backend:'history',key:s.key,sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:null,title:title || s.key,label:label || 'History'} : null;
+      {backend:'history',key:s.key,sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:null,title:title || s.key,label:label || 'History',program} : null;
     if (s.backend !== 'claude' || !str(s.sessionRef) || !str(s.scopeRef)) return null;
     return {backend:'claude',sessionRef:s.sessionRef,scopeRef:s.scopeRef,executionId:opt('executionId'),uuid:opt('uuid'),source:opt('source'),
-      parentUuid:opt('parentUuid'),agentId:opt('agentId'),title:title || 'Session '+String(s.uuid || '').slice(0,8),label:label || 'Session'};
+      parentUuid:opt('parentUuid'),agentId:opt('agentId'),title:title || 'Session '+String(s.uuid || '').slice(0,8),label:label || 'Session',program};
   }
   // @beacon[
   //   id=opc-pane@phoneOpenSession,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Programs' Read › (a Claude row or native subagent) or Read conversation › (an OpenCode glance) opens that session read-only in Chat: a listed Manager opens as itself (Claude by executionId, OpenCode by ses_ id); an OpenCode session not in the inventory is validated through GET /api/opencode/manager and becomes the writable Manager only on a genuine manager/manager-gpt answer, else it stays the viewed session with its own chip and reader (READERS), never through state.selected, so the Manager's draft, Send journals, Refine and Re-check stay untouched; a 📦 History row opens read-only by its archived key (READERS.history), never matched to a Manager or validated; ✕ or any Manager chip leaves it.,
+  //   comment=Programs' Read › (a Claude row or native subagent) or Read conversation › (an OpenCode glance) opens that session read-only in Chat: a listed Manager opens as itself (Claude by executionId, OpenCode by ses_ id); an OpenCode session not in the inventory is validated through GET /api/opencode/manager and becomes the writable Manager only on a genuine manager/manager-gpt answer, else it stays the viewed session with its own chip and reader (READERS), never through state.selected, so the Manager's draft, Send journals, Refine and Re-check stay untouched; a 📦 History row opens read-only by its archived key (READERS.history), never matched to a Manager or validated; ✕ or any Manager chip leaves it. readOnly (the ★ list's Show in conversation) always opens the viewed session, a Manager included, and never selects or promotes one: the Send target and the draft stay as they are.,
   // ]
-  function phoneOpenSession(message) {
+  function phoneOpenSession(message, {readOnly=false}={}) {
     const s=viewerSession(message); if (!s) return;
-    const manager=s.backend === 'opencode' ? state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === s.sessionRef) :
+    const manager=readOnly ? null : s.backend === 'opencode' ? state.managers.find(t=>backendOf(t) === 'opencode' && mid(t) === s.sessionRef) :
       s.executionId && state.managers.find(t=>backendOf(t) === 'claude' && mid(t) === s.executionId);
     showPhoneView('chat');
     if (manager) { if (state.viewing || mid(manager) !== state.selected) void selectManager(mid(manager)); return; }
     state.viewing=s; bindViewer(); renderList(); renderState();
     $('managers').querySelector('.m-viewer')?.scrollIntoView?.({block:'nearest',inline:'nearest'});
     void phoneReadChat();
-    if (s.backend === 'opencode') void promoteOpenCodeViewer(s);
+    if (s.backend === 'opencode' && !readOnly) void promoteOpenCodeViewer(s);
   }
   // Read › on an OpenCode session the inventory did not list: one GET-only validation decides. A real Manager replaces
   // the read-only view with the selected target (the user's own tap is the selection); a worker, Conductor or subagent
@@ -701,18 +703,22 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneShowTurn,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's conversation-turn root (Show in conversation) and the rounds sheet's jump (phoneJumpRound): Chat shows that session again (its Manager chip, or the viewed session reopened read-only; already in Chat only a maximized text box gives the conversation back, the keyboard shell left at home), the window around the turn is read from its position when it is not on screen (⤒ First's one held page, from 20 rows before it; ↓ Latest returns to the newest), then the turn is scrolled, instantly, into the middle of the part of the conversation on the screen (with the keyboard up, above the text box) and flashed, and the reading line the shell keeps through the keyboard's coming and going is taken there; a tool turn opens, and the input or output it came from is scrolled into view.,
+  //   comment=View's conversation-turn root (Show in conversation), the rounds sheet's jump (phoneJumpRound) and the ★ list's Show in conversation (readOnly, by its key): Chat shows that session again (its Manager chip, or the viewed session reopened read-only; already in Chat only a maximized text box gives the conversation back, the keyboard shell left at home), the window around the turn is read from its position when it is not on screen (⤒ First's one held page, from 20 rows before it; ↓ Latest returns to the newest), then the turn is scrolled, instantly, into the middle of the part of the conversation on the screen (with the keyboard up, above the text box) and flashed, and the reading line the shell keeps through the keyboard's coming and going is taken there; a tool turn opens, and the input or output it came from is scrolled into view. readOnly never selects a Manager (another one opens as a viewed session; the selected one comes back as it was left), so the Send target and the draft stay put; a key finds only the row or call its reader stamped with that key (a few pages on from its position at most) and otherwise says the item is not there, never a neighbour.,
   // ]
   async function phoneShowTurn(turn) {
     if (!turn?.session || !Number.isSafeInteger(turn.seq)) return false;
     if (state.view !== 'chat') showPhoneView('chat'); else if (state.maximized === 'draft') setMaximized(null);
-    const s=turn.session, find=chat=>[...(chat?.rows.values() || [])].find(r=>turn.uuid ? r.event.uuid === turn.uuid : r.event.seq === turn.seq);
+    const s=turn.session, key=typeof turn.key === 'string' ? turn.key : null;
+    const keyed=r=>r.event.star?.key === key || (r.event.calls || []).some(c=>c.star?.key === key);
+    const find=chat=>[...(chat?.rows.values() || [])].find(r=>key ? keyed(r) : turn.uuid ? r.event.uuid === turn.uuid : r.event.seq === turn.seq);
     if (s.kind === 'manager') {
-      const id=s.executionId || s.opencodeSessionId;
-      if (!id || !state.managers.some(t=>mid(t) === id)) { notice('That Manager is no longer listed.',true,'read-status'); return false; }
-      if (state.viewing || state.selected !== id) await selectManager(id);
+      const id=s.executionId || s.opencodeSessionId, row=id && state.managers.find(t=>mid(t) === id);
+      if (!row) { notice('That Manager is no longer listed.',true,'read-status'); return false; }
+      if (!turn.readOnly) { if (state.viewing || state.selected !== id) await selectManager(id); }
+      else if (state.selected === id) { if (state.viewing) await leaveViewer(); }
+      else if (!(state.viewing && (state.viewing.executionId === id || state.viewing.sessionRef === id))) phoneOpenSession(managerView(row),{readOnly:true});
     } else if (!(state.viewing && state.viewing.sessionRef === s.descriptor?.sessionRef)) {
-      phoneOpenSession({type:'open-session',schemaVersion:1,session:s.descriptor});
+      phoneOpenSession({type:'open-session',schemaVersion:1,session:s.descriptor},{readOnly:!!turn.readOnly});
       if (!state.viewing) { notice('That conversation cannot be opened from here.',true,'read-status'); return false; }
     }
     let chat=shown();
@@ -720,18 +726,71 @@ const phoneManager = (() => {
       if (!rebindShown()) return false;
       chat=shown(); chat.start=true; chat.from=Math.max(0,turn.seq-20); chat.seek=false; state.follow=false;
       await phoneReadChat();
+      // A starred item may sit a little after the place it was starred at: a few pages on, never another row.
+      for (let i=0; key && !find(shown()) && shown() === chat && chat.start && i<4; i++) if (!await phonePage(1)) break;
     }
-    const row=find(shown()); if (!row) { notice('That turn is not in this conversation any more.',true,'read-status'); return false; }
-    const call=turn.call ? row.calls.get(turn.call) : null;
-    if (call && !call.node.open) { call.node.open=true; call.node.dispatchEvent(new Event('toggle')); }
+    const row=find(shown());
+    if (!row) { notice(key ? 'That starred item is not in this conversation any more; its saved copy stays in the ★ list.' : 'That turn is not in this conversation any more.',true,'read-status'); return false; }
+    const call=key ? [...row.calls.values()].find(c=>c.data?.star?.key === key) || null : turn.call ? row.calls.get(turn.call) : null;
+    if (call && !call.node.open && (!key || shown()?.reader.tool)) { call.node.open=true; call.node.dispatchEvent(new Event('toggle')); }
     const target=call ? (turn.part ? call.node.querySelector('pre.m-io[aria-label="Tool '+turn.part+'"]') || call.node : call.node) : row.node;
     const box=$('conversation'), r=target.getBoundingClientRect(), c=box.getBoundingClientRect(), on=thumbStrip?.part();
     const part=on && on.bottom-on.top > 40 ? on : {top:c.top+box.clientTop,bottom:c.top+box.clientTop+box.clientHeight}, room=part.bottom-part.top;
     box.scrollTop+=Math.round(r.top-part.top-Math.max(8,(room-Math.min(r.height,room))/2));
     state.follow=false; thumbStrip?.reading(); offerLatest(shown());
-    row.node.classList.remove('m-flash'); void row.node.offsetWidth; row.node.classList.add('m-flash');
-    setTimeout(()=>row.node.classList.remove('m-flash'),2600);
+    const lit=key && call ? call.node : row.node;  // a starred call flashes its own bar
+    lit.classList.remove('m-flash'); void lit.offsetWidth; lit.classList.add('m-flash');
+    setTimeout(()=>lit.classList.remove('m-flash'),2600);
     return true;
+  }
+  // A listed Manager as Read ›'s open-session message, so the ★ list can show it read-only (never selected).
+  function managerView(row) {
+    const session=backendOf(row) === 'opencode' ? {backend:'opencode',id:mid(row),title:row.title || mid(row),label:'Manager'} :
+      {backend:'claude',sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.executionId,uuid:row.uuid,source:'host',title:row.title || mid(row),label:'Manager'};
+    return {type:'open-session',schemaVersion:1,session};
+  }
+  // The shown conversation's canonical session key, as the ☆ keys carry it (the desktop's starKey grammar, without
+  // 'session:'): the ★ list's This conversation compares it with each entry's session. Never sent or used as identity.
+  function conversationKey() {
+    const chat=shown(), v=state.viewing; if (!chat) return null;
+    if (chat.reader.backend === 'history') return HISTORY_KEY.test(chat.key || '') ? chat.key : null;
+    if (chat.reader.backend === 'opencode') return OC_SID.test(chat.sessionRef || '') ? 'opencode:'+chat.sessionRef : null;
+    const uuid=v ? (v.agentId ? v.parentUuid : v.uuid) : state.target?.uuid;
+    if (!UUID.test(uuid || '') || (v?.agentId && !/^[A-Za-z0-9_-]{1,256}$/.test(v.agentId))) return null;
+    return 'claude:cc-'+uuid+(v?.agentId ? '/agent-'+v.agentId : '');
+  }
+  // @beacon[
+  //   id=opc-pane@phoneShowItem,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The ★ list's Show in conversation on the phone: asks where the starred item's conversation is now (GET /api/item-stars/resolve), then shows it read-only through phoneShowTurn by its key: the conversation on screen as it is; a listed Manager (the selected one as it was left, another as a viewed session); an OpenCode session by its ses_ id; a Claude session found by its uuid (host first) or a subagent under its parent; else its 📦 History copy. Never selects a Manager, changes the Send target or touches the draft; a conversation found nowhere says so.,
+  // ]
+  async function phoneShowItem(key, entry) {
+    let where;
+    try { where=await opcItemStars.resolve(key); }
+    catch (e) { showPhoneView('chat'); notice('Cannot find that starred item: '+e.message,true,'read-status'); return false; }
+    const seq=Number.isSafeInteger(where.seq) ? where.seq : 0, title=entry?.label?.title || null, label=entry?.label?.role || null;
+    const show=session=>phoneShowTurn({session,seq,key,readOnly:true});
+    const view=descriptor=>show({kind:'viewer',descriptor});
+    if (where.session && where.session === conversationKey())  // already on screen: no reopening at all
+      return state.viewing ? view(state.viewing) : show({kind:'manager',executionId:backendOf(state.target) === 'claude' ? state.selected : null,
+        opencodeSessionId:backendOf(state.target) === 'opencode' ? state.selected : null});
+    const live=where.live;
+    if (live?.backend === 'opencode') {
+      if (state.managers.some(t=>backendOf(t) === 'opencode' && mid(t) === live.id)) return show({kind:'manager',opencodeSessionId:live.id});
+      return view({backend:'opencode',id:live.id,sessionRef:live.id,title:title || live.id,label:label || 'OpenCode'});
+    }
+    if (live?.backend === 'claude') {
+      if (!live.agentId && state.managers.some(t=>backendOf(t) === 'claude' && mid(t) === live.executionId)) return show({kind:'manager',executionId:live.executionId});
+      let row=null;
+      try { row=await findClaudeSession(live.agentId ? {agentId:live.agentId,parentUuid:live.uuid} : {uuid:live.uuid,anySource:true}); } catch (_) { /* its History copy, below */ }
+      if (row) return view({backend:'claude',sessionRef:row.sessionRef,scopeRef:mainScope(row),executionId:row.source === 'host' ? row.executionId : null,
+        uuid:row.uuid,source:row.source,parentUuid:live.agentId ? live.uuid : null,agentId:live.agentId || null,title:title || row.title || live.uuid,label:label || 'Session'});
+    }
+    if (where.history) return view({backend:'history',key:where.history.key,sessionRef:where.history.sessionRef,scopeRef:where.history.scopeRef,
+      title:title || where.history.title || where.history.key,label:'History'});
+    showPhoneView('chat'); notice('That conversation is not available any more; its saved copy stays in the ★ list.',true,'read-status');
+    return false;
   }
   function bindViewer() {
     const v=state.viewing;
@@ -778,8 +837,9 @@ const phoneManager = (() => {
       rows.push(...data.sessions); cursor=data.hasMore ? data.nextCursor : null;
     } while (cursor && ++pages < 40);
     const primary=rows.filter(r=>r?.role !== 'subagent' && Array.isArray(r.scopes));
-    if (!v.agentId) return primary.filter(r=>v.executionId ? r.executionId === v.executionId : r.source === v.source && r.uuid === v.uuid)
-      .sort((a,b)=>(b.generation || 0)-(a.generation || 0))[0] || null;
+    // anySource (a ★ item's conversation, known by its uuid alone): the host execution first, else its transcript.
+    if (!v.agentId) return primary.filter(r=>v.executionId ? r.executionId === v.executionId : r.uuid === v.uuid && (v.anySource || r.source === v.source))
+      .sort((a,b)=>Number(b.source === 'host')-Number(a.source === 'host') || (b.generation || 0)-(a.generation || 0))[0] || null;
     const parent=primary.filter(r=>r.uuid === v.parentUuid).sort((a,b)=>Number(b.source === 'host')-Number(a.source === 'host'))[0];
     for (let next=null, i=0; parent && i<64; i++) {
       const data=await request('/api/claude/subagents?'+new URLSearchParams({sessionRef:parent.sessionRef,...(next ? {cursor:next} : {})}));
@@ -917,20 +977,28 @@ const phoneManager = (() => {
     text(node,Number.isSafeInteger(value) ? prefix+' '+opcToolText.size(value) : '');
     opcToolText.emphasizeToolSize(node,Number.isSafeInteger(value) ? value : null);
   }
+  // @beacon[
+  //   id=opc-pane@phoneToolNode,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One phone tool bar: a details whose summary (name, flag, time and sizes, preview, the call's ☆) opens it onto its top row (status, ☆, Wrap, Refresh), the recorded diff and input/output. Both ☆ are the same call's stamped star (item-stars.js button: its tap is preventDefault + stopPropagation, so it never opens or closes the bar); an archived bar never opens.,
+  // ]
   function toolNode(chat, call) {
     const node=element('details',undefined,'m-tool'), summary=element('summary'), line=element('span',undefined,'m-tool-line');
     const name=element('span',undefined,'m-tool-name'), flag=element('span',undefined,'m-tool-flag'), sizes=element('span',undefined,'m-tool-sizes');
     const preview=element('span',undefined,'m-tool-preview'), inSize=element('span',undefined,'m-size'), outSize=element('span',undefined,'m-size');
-    // How long it took, then its stored input and output sizes.
+    // How long it took, then its stored input and output sizes, then ☆ this call (its tap never toggles the bar).
     const took=element('span',undefined,'m-took'); took.hidden=true;
-    line.append(name,flag); sizes.append(took,inSize,outSize); summary.append(line,sizes,preview);
+    const stars=globalThis.opcItemStars ? [opcItemStars.button(()=>call.data?.star,'m-star m-tool-star'),opcItemStars.button(()=>call.data?.star,'m-star m-tool-star')] : [];
+    line.append(name,flag); sizes.append(took,inSize,outSize,...stars.slice(0,1)); summary.append(line,sizes,preview);
     const body=element('div',undefined,'m-tool-body'), top=element('div',undefined,'m-tool-top'), status=element('span',undefined,'m-tool-status');
     // Its state as one emoji in a fixed-width slot, then the call's time (toolStatus).
     const mark=element('span',undefined,'m-tool-mark'), when=element('span',undefined,'m-tool-when'); mark.setAttribute('role','img'); status.append(mark,when);
     const wrap=element('button','Wrap','m-small m-wrap'); wrap.type='button'; wrap.setAttribute('aria-pressed',String(state.wrap));
     wrap.title='Wrap long lines in every tool view. Off keeps each line whole and scrolls sideways; Copy is unchanged.';
     wrap.addEventListener('click',()=>setToolWrap(!state.wrap));
-    const refresh=element('button','Refresh','m-small'); refresh.type='button'; top.append(status,wrap,refresh); body.append(top);
+    const refresh=element('button','Refresh','m-small'); refresh.type='button'; top.append(status,...stars.slice(1),wrap,refresh); body.append(top);
+    call.stars=stars;
     // The recorded diff's place, above Input and Output: paintDiff mounts the shared reader here once a snapshot carries one.
     const diffHost=element('div',undefined,'m-diff'); diffHost.hidden=true; body.append(diffHost);
     const io={};
@@ -1088,6 +1156,7 @@ const phoneManager = (() => {
       if (call.data?.callRef !== data.callRef || call.data?.status !== data.status || call.data?.outputBytes !== data.outputBytes) call.refresh=true;
       if (call.data && call.data.callRef !== data.callRef) call.timeText=undefined;
       call.data=data;
+      for (const star of call.stars || []) opcItemStars.paint(star,data.star);
       call.startMs=Number.isFinite(data.time) && data.time > 0 ? data.time*1000 : null;
       call.endMs=Number.isFinite(data.resultTime) ? data.resultTime*1000 : null;
       text(call.name,data.name || 'Tool');
@@ -1270,13 +1339,21 @@ const phoneManager = (() => {
   function hasThinking(event) {
     return (event.thinking || []).some(b=>b.availability === 'stored' && typeof b.text === 'string' && !!b.text);
   }
+  // @beacon[
+  //   id=opc-pane@phoneMakeRow,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One phone message row: its head (role, time, ☆ star, 🔊 read aloud, ⧉ copy) and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything (applyEvents repaints it with the row).,
+  // ]
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
       time:element('span',undefined,'m-time'),body:element('div',undefined,'m-prose'),calls:new Map(),thinking:new Map()};
     row.speak=element('button','🔊','m-speak'); row.speak.type='button';
     row.speak.title='Read this message aloud (rewritten for listening; a second tap replays it)'; row.speak.setAttribute('aria-label','Read this message aloud');
     row.speak.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReadAloud(chat,row.event); });
-    row.head.append(row.role,row.time,row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
+    // ☆ this message: the stamped star (none while it streams), one tap.
+    row.star=globalThis.opcItemStars?.button(()=>row.event?.star,'m-star') || null;
+    row.head.append(row.role,row.time,...(row.star ? [row.star] : []),row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
     chat.rows.set(key,row); return row;
   }
   function speakable(event) { return !!globalThis.opcReadAloud && prose(event) && !event.partial && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid || ''); }
@@ -1351,6 +1428,7 @@ const phoneManager = (() => {
       chat.marks?.delete(key);
       row=row || makeRow(chat,key);
       row.event=event; row.body.hidden=!prose(event); row.speak.hidden=!speakable(event);
+      if (row.star) opcItemStars.paint(row.star,event.star);
       if (row.text !== event.text || row.partial !== !!event.partial) {
         row.body.dataset.partial=String(!!event.partial);
         const source=typeof event.text === 'string' ? event.text : '';
@@ -3817,7 +3895,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the phone keyboard shell and strip: focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
+  //   comment=Owns the phone keyboard shell and strip: focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ and the ★ sheet's keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -3976,12 +4054,12 @@ const phoneManager = (() => {
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
-      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-rounds')) {
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-rounds, #m-messages .m-star, #m-stars')) {
         press=press || {blurred:false}; stripLog?.record('press-start');
       } else letGo(event);
     },true);
     document.addEventListener('click',letGo);
-    for (const node of [$('composer'),$('views'),$('latest'),$('rounds')]) node.addEventListener('pointercancel',letGo);
+    for (const node of [$('composer'),$('views'),$('latest'),$('rounds'),$('messages'),$('stars')]) node.addEventListener('pointercancel',letGo);
     // One continuous scroll through the combined view read as one document (+ toward the text box, − toward the oldest
     // message): the shell first brings the chat to fill the screen, then the conversation scrolls to its end, then the
     // shell goes on. Each part hands on exactly what it did not move (scrollers snap to whole pixels, WebKit's always);
@@ -4267,6 +4345,20 @@ const phoneManager = (() => {
     else if (state.maximized === 'view') setMaximized(null);
     return state.maximized === 'view';
   }
+  const starsOpen=()=>!!globalThis.opcItemStars?.listOpen?.();
+  // @beacon[
+  //   id=opc-pane@phoneStarred,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=★ Starred on the phone (Chat ⋯, or Programs' global ⋯ through its parent's opcStarredList): the shared list (item-stars.js openList) as a full-screen sheet over every view, opening at This conversation from Chat and at All from Programs; This conversation is the conversation in Chat (conversationKey), This program a viewed session's program; Show in conversation is phoneShowItem's read-only reveal. Hidden while the pane server has no item stars.,
+  // ]
+  function phoneStarred(scope='conversation') {
+    setMoreMenu(false);
+    if (!globalThis.opcItemStars?.available) return false;
+    document.body.classList.add('m-stars-open');
+    return opcItemStars.openList({host:$('stars'),scope,here:()=>({session:conversationKey(),program:state.viewing?.program || null}),
+      show:(key,entry)=>phoneShowItem(key,entry),onClose:()=>document.body.classList.remove('m-stars-open')});
+  }
   // Programs' own 📇 sheet, not View: lend the frame the full viewport and restore only our own maximize.
   let cardsMaximized=false;
   function phoneProgramCards(on) {
@@ -4329,11 +4421,17 @@ const phoneManager = (() => {
     // At measured full height leave the control's native focus default alone; preventing it can revive that old draft
     // focus on iOS. This owner never calls draft.focus(), and wireTapOnLift still owns action-row lift activation.
     // The maximized text box's rounds pill and the rounds sheet too: opened mid-dictation, any tap in it (a round, Close,
-    // the backdrop) keeps the text box as it was. RA&S's two choices as well: the range they refine is the box's.
-    for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds']) $(action).addEventListener('pointerdown',event=>{
+    // the backdrop) keeps the text box as it was. RA&S's two choices as well: the range they refine is the box's. So do
+    // ⋯ → ★ Starred, a ☆ in the conversation (a message head, a tool bar) and the ★ sheet's buttons; a tap into the
+    // sheet's filter or note field still takes the keyboard there.
+    const keepKeyboard=event=>{
       const viewport=window.visualViewport;
+      if (event.target.closest?.('input, textarea, select')) return;
       if (document.activeElement === box && (!viewport || viewport.height < window.innerHeight)) event.preventDefault();
-    });
+    };
+    for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars'])
+      $(action).addEventListener('pointerdown',keepKeyboard);
+    $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star')) keepKeyboard(event); });
     // After --- follows the selection through the events the box and the document already fire; no polling.
     for (const kind of ['input','select','focus','blur']) box.addEventListener(kind,markBreakButton);
     document.addEventListener('selectionchange',markBreakButton);
@@ -4343,7 +4441,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus, First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup, restores recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4387,6 +4485,13 @@ const phoneManager = (() => {
     for (const [id,mode] of [['ras-refine','refine'],['ras-break','break']])
       $(id).addEventListener('click',()=>{ setRasMenu(false); if (!$('refine-send').disabled) return rasChain(mode); });
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
+    // ⋯ → ★ Starred, shown once the pane server has item stars; a star carries this conversation's display hints.
+    $('stars-open').addEventListener('click',()=>phoneStarred('conversation'));
+    void globalThis.opcItemStars?.ready.then(ok=>{ $('stars-open').hidden=!ok; });
+    globalThis.opcItemStars?.setContext(()=>{
+      const v=state.viewing, t=state.target, index=t ? globalThis.opcManagerOrder?.index?.(...managerNames(t)) : null;
+      return v ? {title:v.title,role:v.label,program:v.program || undefined} : t ? {title:t.title || mid(t),role:'Manager',managerSession:index || undefined} : null;
+    });
     $('interrupt').addEventListener('click',paneActivity('control',phoneInterrupt));
     $('status-history').addEventListener('click',()=>setMoreMenu(false)); // status-toast.js opens the log without changing the draft
     $('recheck').addEventListener('click',()=>{setMoreMenu(false); void phoneRecheck();});
@@ -4420,7 +4525,7 @@ const phoneManager = (() => {
     document.addEventListener('pointerdown',event=>{if (!$('ras-menu').hidden && !event.target.closest?.('#m-ras-menu, #m-refine-send')) setRasMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
-      if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      if (starsOpen()) opcItemStars.closeList(); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
       else if (!$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
@@ -4476,6 +4581,7 @@ const phoneManager = (() => {
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
+    starred:phoneStarred,showItem:phoneShowItem,conversationKey,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
     rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};
 })();
@@ -4492,5 +4598,7 @@ globalThis.opcViewImmersive=on=>phoneManager.viewImmersive(!!on);
 globalThis.opcViewMaximized=on=>phoneManager.viewMaximized(!!on);
 globalThis.opcProgramsMaximized=on=>phoneManager.maximize(on?'programs':null);
 globalThis.opcProgramCards=on=>phoneManager.programCards(!!on);
+// Programs' global ⋯ → ★ Starred (its frame): the ★ sheet here, over every view, at All.
+globalThis.opcStarredList=scope=>phoneManager.starred(scope || 'all');
 
 phoneManager.start();

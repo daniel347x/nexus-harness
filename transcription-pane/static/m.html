@@ -123,6 +123,7 @@
                   <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
                   <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
                   <button id="m-strip-log" type="button" role="menuitem" title="Strip diagnostics: record what the thumb strip and the screen do, then copy it for the Manager">Strip diagnostics<small>Record the thumb strip for the Manager</small></button>
+                  <button id="m-stars-open" type="button" role="menuitem" hidden title="★ Starred: the messages and tool calls you starred, here and in every conversation">★ Starred<small>Your starred messages and tool calls</small></button>
                   <button id="m-status-history" type="button" role="menuitem">Status messages<small>Full Send, Refine and other notes from this page</small></button>
                 </div>
                 <!-- RA&S's two choices, each refining and then sending the whole box (m.js setRasMenu, phoneRefineAndSend). -->
@@ -267,6 +268,9 @@
         </div>
       </div>
     </section>
+    <!-- ⋯ → ★ Starred (or Programs' global ⋯): the ★ list (item-stars.js openList) as a full-screen sheet over every view;
+         Show in conversation opens its conversation read-only (m.js phoneShowItem); Close or Escape leaves everything as it was. -->
+    <section id="m-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="Starred messages and tool calls" hidden></section>
   </main>
   <script src="/vendor/marked.umd.js"></script>
   <script src="/vendor/purify.min.js"></script>

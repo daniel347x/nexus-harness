@@ -70,6 +70,8 @@
 /* The always-visible ↓ Latest and rounds pills when nothing is new: still grey, their print and rim bright. */
 :root[data-glare="on"] :is(#m-latest, #m-rounds-pill):not([data-unseen]) { color: #fff; border-color: #a3afc2; }
 :root[data-glare="on"] .m-viewer-role { font-size: 13px; }
+:root[data-glare="on"] .m-star:not(.opc-starred) { color: #e3e8ef; }
+:root[data-glare="on"] #m-stars :is(.opc-stars-count, .opc-stars-when, .opc-stars-where, .opc-stars-saved-note) { font-size: 14.5px; color: #e3e8ef; }
 :root[data-glare="on"] :is(#m-status, #m-release, #m-tune-note, #m-tune-status) { font-size: 14.5px; }
 :root[data-glare="on"] :is(#m-readonly, #m-extras p, #m-setup-status) { font-size: 15px; }
 

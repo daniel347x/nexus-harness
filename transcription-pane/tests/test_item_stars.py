@@ -337,12 +337,18 @@ class Routes(unittest.TestCase):
         code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False})
         self.assertEqual((code, reply['stars'], reply['entry']), (200, {}, None))
         self.assertEqual(self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})[1]['saved'], 'restored')
+        # The ★ list's Star again carries no ref: a retained star comes back exactly (note and first evidence), never re-read.
+        pinned = self.store.get(star['key'])[0]['pinned_at']
+        self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False})
+        code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': True})
+        self.assertEqual((code, reply['saved'], reply['entry']['pinned_at'], reply['entry']['note']), (200, 'restored', pinned, 'later'))
         code, where = self.request('/api/item-stars/resolve?key=' + star['key'])
         self.assertEqual((code, where['live'], where['history'], where['session']), (200, {'backend': 'opencode', 'id': SID}, None, OC))
 
     def test_refusals_keep_the_store_untouched(self):
         star = self.star_of('Please check the build')
-        cases = [('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': True}, 400),
+        # A star with no ref restores only: a key never saved is 404, and nothing is read or written.
+        cases = [('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': True}, 404),
                  ('/api/item-stars', 'POST', {'schemaVersion': 2, **star, 'starred': True}, 400),
                  ('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': 'session:' + OC, 'ref': star['ref'], 'starred': True}, 400),
                  ('/api/item-stars?x=1', 'GET', None, 400), ('/api/item-stars?key=nope', 'GET', None, 400),
