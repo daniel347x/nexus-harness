@@ -78,6 +78,96 @@ def counts(store):
     return {table: dict(store.db.execute(f'SELECT sid, count(*) FROM {table} GROUP BY sid')) for table in tables}
 
 
+def test_reinstate_lifts_real_forget_and_seeds_streams_before_reconstruction(tmp_path):
+    async def scenario():
+        with offline_host(tmp_path) as host:
+            record = ended(host, program='[ap:FIXTURE]', labels={'title': 'original'}, socket='[ap:SOCKET]')
+            sid, eid = record['native_uuid'], record['execution_id']
+            transcript = tmp_path / 'projects' / 'slug' / (sid + '.jsonl')
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text('fixture transcript')
+            record['native_transcript_path_expected'] = str(transcript)
+            host.store.put('sessions', sid, record)
+            await call(host, 'forget', execution_ids=[eid])
+            await host.forget_task
+            assert not transcript.exists() and not (host.root / sid).exists()
+            run = private_dir(host.root / sid / 'g000001')
+            (run / 'prompt.md').write_text('fixture')
+            (run / 'stdout.bin').write_bytes(b'restored stdout\n')
+            (run / 'stdin.bin').write_bytes(b'restored stdin\n')
+            transcript.write_text('fixture transcript')
+            answer = await call(host, 'reinstate', execution_id=eid, record=record, transcript_path=str(transcript))
+            assert answer == {'reinstated': True, 'from': 'tombstone', 'run_dir': str(run),
+                              'native_transcript_path_expected': str(transcript)}
+            from claude_headless.host import refuse_archived
+            state = await call(host, 'state', execution_id=eid)
+            refuse_archived(state)
+            assert not state.get('archived') and not state.get('forget_pending')
+            assert state['state'] == 'exited' and state['owner'] == 'gone'
+            assert state['program'] == record['program'] and state['labels'] == record['labels'] and state['socket'] == record['socket']
+            ends = {r['stream']: r['end'] for r in host.store.db.execute('SELECT * FROM stream_ends WHERE sid=?', (sid,))}
+            assert ends == {'stdout': len(b'restored stdout\n'), 'stdin': len(b'restored stdin\n'), 'stderr': 0}
+            assert not host.store.db.execute('SELECT 1 FROM events WHERE sid=?', (sid,)).fetchone()
+        # A new Host reconstructs the same on-disk record, not just this object's cache.
+        with offline_host(tmp_path) as rebuilt:
+            state = rebuilt.state(eid)
+            assert not state.get('protocol_attention') and not state.get('session_directory_missing')
+            assert not rebuilt.store.db.execute("SELECT 1 FROM events WHERE sid=? AND kind='raw_reconciliation_gap'", (sid,)).fetchone()
+    asyncio.run(scenario())
+
+
+def test_reinstate_insert_strips_only_state_overlay_keys(tmp_path):
+    from claude_headless.host import STATE_OVERLAY_KEYS
+    with offline_host(tmp_path) as host:
+        sid = str(uuid.uuid4())
+        record = {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 4, 'cwd': '/original',
+                  'run_dir': '/original/' + sid + '/g000004', 'program': '[ap:PROGRAM]',
+                  'labels': {'exact': True}, 'socket': '[ap:SOCKET]', **{k: 'overlay' for k in STATE_OVERLAY_KEYS}}
+        expected = {k: v for k, v in record.items() if k not in STATE_OVERLAY_KEYS}
+        expected.update(run_dir=str(host.root / sid / 'g000004'), state='exited', owner='gone',
+                        native_transcript_path_expected='/scratch/transcript.jsonl')
+        answer = host.reinstate({'execution_id': 'cc-' + sid, 'record': record, 'transcript_path': '/scratch/transcript.jsonl'})
+        assert answer['from'] == 'record' and host.store.get('sessions', sid) == expected
+        assert {r['end'] for r in host.store.db.execute('SELECT * FROM stream_ends')} == {0}
+
+
+@pytest.mark.parametrize('fault', ['pending', 'identity', 'extra', 'missing', 'live-process', 'transcript'])
+def test_reinstate_refusals_write_nothing(tmp_path, fault):
+    with offline_host(tmp_path) as host:
+        rec = ended(host, archived={'at': 1}, forget_pending=fault == 'pending')
+        params = {'execution_id': rec['execution_id'], 'record': rec, 'transcript_path': None}
+        if fault == 'identity':
+            params['record'] = {**rec, 'native_uuid': str(uuid.uuid4())}
+        elif fault == 'extra':
+            params['force'] = True
+        elif fault == 'missing':
+            params.pop('transcript_path')
+        elif fault == 'live-process':
+            host.sessions[rec['native_uuid']] = object()
+        elif fault == 'transcript':
+            params['transcript_path'] = 'relative.jsonl'
+        before = host.store.db.total_changes
+        with pytest.raises(ValueError):
+            host.reinstate(params)
+        assert host.store.db.total_changes == before and host.store.get('sessions', rec['native_uuid']) == rec
+
+
+def test_reinstate_live_is_read_only_and_overlay_pin_health(tmp_path):
+    async def scenario():
+        from claude_headless.host import STATE_OVERLAY_KEYS
+        with offline_host(tmp_path) as host:
+            rec = ended(host)
+            before = host.store.db.total_changes
+            answer = await call(host, 'reinstate', execution_id=rec['execution_id'], record=rec, transcript_path=None)
+            assert answer['from'] == 'live' and answer['reinstated'] is False
+            assert host.store.db.total_changes == before
+            state = await call(host, 'state', execution_id=rec['execution_id'])
+            assert set(state) - set(rec) == STATE_OVERLAY_KEYS == {
+                'reconnect_policy', 'supervision_attention', 'quota_recovery_check', 'last_synthetic_result'}
+            assert 'reinstate' in (await call(host, 'health'))['implemented']
+    asyncio.run(scenario())
+
+
 async def call(host, method, **params):
     return await host.dispatch({'method': method, 'params': params})
 

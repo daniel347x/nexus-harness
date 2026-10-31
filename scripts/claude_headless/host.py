@@ -29,6 +29,9 @@ from .root_search import judge as judge_root_search
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
+# Stored-record state/dispatch overlays only (not the extra live-process fields).
+STATE_OVERLAY_KEYS = frozenset({'reconnect_policy', 'supervision_attention',
+                                'quota_recovery_check', 'last_synthetic_result'})
 ROW_SLICE_MS = 20
 ROW_COMMIT_HEADROOM_MS = 10  # FULL-sync commits/checkpoints are part of the measured page, not free work.
 ROW_YIELD_TURNS = 8  # Let socket accept/read/dispatch/write finish before another projection slice.
@@ -2009,6 +2012,51 @@ class Host:
             self.forget_admitting -= 1
         return {'job': job, 'accepted': accepted, 'skipped': skipped}
 
+    # @beacon[
+    #   id=opc@Host.reinstate,
+    #   slice_labels=opc-basic,opc-history,
+    #   kind=ast,
+    #   comment=Lift a completed forget tombstone or insert the original host record without state overlays; preserve ids/labels/cwd and rebase only run/transcript paths, seeding raw stream ends in the same batch so reconstruction never treats restored bytes as gaps. No file writes or derived-row rebuild.,
+    # ]
+    def reinstate(self, params):
+        """The host alone reinstates its record, after the caller has restored native files."""
+        if set(params) != {'execution_id', 'record', 'transcript_path'}:
+            raise ValueError('reinstate requires exactly execution_id, record and transcript_path')
+        record, transcript = params['record'], params['transcript_path']
+        try:
+            sid = native_id(params['execution_id'])
+        except (ValueError, AttributeError, TypeError):
+            raise ValueError('reinstate requires an exact execution ID') from None
+        if not isinstance(record, dict) or record.get('native_uuid') != sid or record.get('execution_id') != 'cc-' + sid:
+            raise ValueError('reinstate record identity must match execution_id')
+        if transcript is not None and (not isinstance(transcript, str) or not Path(transcript).is_absolute()):
+            raise ValueError('transcript_path must be an absolute path or null')
+        stored = self.store.get('sessions', sid)
+        if stored and stored.get('archived') and stored.get('forget_pending'):
+            raise ValueError("forget is still removing this conversation's files; restore again when it is done")
+        if stored and not stored.get('archived'):
+            return {'reinstated': False, 'from': 'live', 'run_dir': stored.get('run_dir'),
+                    'native_transcript_path_expected': stored.get('native_transcript_path_expected')}
+        if sid in self.sessions:
+            raise ValueError('a live process still holds this execution ID')
+        base = dict(stored) if stored is not None else {k: v for k, v in record.items() if k not in STATE_OVERLAY_KEYS}
+        base.pop('archived', None)
+        base.pop('forget_pending', None)
+        base.update(state='exited', owner='gone')
+        if base.get('run_dir'):
+            base['run_dir'] = str(self.root / sid / Path(base['run_dir']).name)
+        if transcript is not None:
+            base['native_transcript_path_expected'] = transcript
+        with self.store.batch():
+            self.store.put('sessions', sid, base)
+            for stream in ('stdout', 'stderr', 'stdin'):
+                path = self.store.path(sid, base['generation'], stream)
+                size = path.stat().st_size if path.exists() else 0
+                self.store.db.execute('INSERT OR REPLACE INTO stream_ends(sid,generation,stream,end) VALUES (?,?,?,?)',
+                                      (sid, base['generation'], stream, size))
+        return {'reinstated': True, 'from': 'tombstone' if stored is not None else 'record',
+                'run_dir': base.get('run_dir'), 'native_transcript_path_expected': base.get('native_transcript_path_expected')}
+
     def queue_forget(self, sid):
         """One worker, with further calls joining its queue; tombstones are its durable work list."""
         if self.forget_task is None or self.forget_task.done():
@@ -3415,7 +3463,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One local verb per capability: retain launch/control/recovery and default-account admission; advertise opt-in list paging on the same selection path with host-incarnation cursors. Health and row observations remain independent of native work.,
+    #   comment=One local verb per capability: retain launch/control/recovery and default-account admission, with native restore's reinstate owning tombstone lifts; advertise opt-in list paging on the same selection path with host-incarnation cursors. Health and row observations remain independent of native work.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
@@ -3434,7 +3482,7 @@ class Host:
                          'get_context_usage', 'context_status',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                            'quota_pause', 'quota_checks', 'quota_check_control', 'forget',
+                            'quota_pause', 'quota_checks', 'quota_check_control', 'forget', 'reinstate',
                             'use_account', 'account_status', 'admit_account', 'release_account_admission'],
                     'account_admission': 1, 'default_account_switch': 1,
                     'forget': self.forget_health(),
@@ -3501,6 +3549,8 @@ class Host:
             return {'released': True}
         if method == 'forget':
             return await self.forget(params)
+        if method == 'reinstate':
+            return self.reinstate(params)
         if method == 'quota_pause':
             return self.supervisor.quota_wake.arm(**params)
         if method == 'quota_checks':

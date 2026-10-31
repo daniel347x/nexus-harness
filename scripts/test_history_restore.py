@@ -1,5 +1,7 @@
 """Restore contract: synthetic originals and endpoints only, never a live store."""
 import copy
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import hashlib
 import io
@@ -8,6 +10,8 @@ import os
 from pathlib import Path
 import tarfile
 import time
+import shutil
+import threading
 
 # oc_client reads its endpoint/password on import, before pytest fixtures run.
 os.environ['OPENCODE_BASE'] = 'http://127.0.0.1:1'
@@ -17,6 +21,7 @@ import pytest
 import oc_history as h
 from test_oc_history import (isolated_settings, archive_env, trim_env, archive_and_export,
     fake_oc_delete, jsonl, record, CC, OC, UUID, SID, MS, oc_info, oc_error)
+from test_claude_forget import offline_host
 
 
 @pytest.fixture(autouse=True)
@@ -381,3 +386,230 @@ def test_oc_import_session_wire_shape(monkeypatch):
     assert h.oc_client.oc_import_session({'id': SID}, [{'id': 'msg-1'}], '/synthetic') == (409, {'message': 'exists'})
     assert calls == [('POST', '/api/experimental/session/import', {
         'info': {'id': SID}, 'messages': [{'id': 'msg-1'}], 'location': {'directory': '/synthetic'}})]
+
+
+@pytest.fixture
+def claude_restore(trimmed):
+    e = trimmed
+    # Holding the deleted inode makes the re-capture assertion deterministic even
+    # on a filesystem which immediately recycles an unlinked fixture's inode.
+    old = e.path.open('rb')
+    e.path.unlink()
+    shutil.rmtree(e.path.with_suffix(''))
+    shutil.rmtree(e.tmp / 'state' / UUID)
+    with offline_host(e.tmp / 'restore-host') as host:
+        e.native_host = host
+
+        class Connection:
+            def __init__(self):
+                self.calls = []
+
+            def call(self, method, **params):
+                self.calls.append((method, copy.deepcopy(params)))
+                answer = asyncio.run(host.dispatch({'method': method, 'params': params}))
+                if method == 'state':
+                    e.sources.records = [copy.deepcopy(answer)]
+                return answer
+        e.restore_host = Connection()
+        yield e
+    old.close()
+
+
+def test_restore_claude_bytes_modes_mtimes_rebased_paths_and_subagent_key(claude_restore):
+    e = claude_restore
+    path = Path(e.settings.originals_dir) / '2026-10' / (CC.replace(':', '-') + '.tar.gz')
+    original = h.read_original(path)
+    original_hash = hashlib.sha256(path.read_bytes()).hexdigest()
+    result = h.restore(e.con, e.settings, CC + '/agent-child', sources=e.sources, host=e.restore_host)
+    assert result['key'] == CC and result['conversations'][0]['outcome'] == 'restored'
+    assert set(result['history_cleared']) == {CC, CC + '/agent-child'}
+    for name, data in original['members'].items():
+        if name in ('manifest.json', 'host-record.json'):
+            continue
+        parts = name.split('/')
+        target = (e.sources.projects if parts[0] == 'projects' else e.native_host.root).joinpath(*parts[1:])
+        assert target.read_bytes() == data and target.stat().st_mode & 0o777 == 0o600
+        if name in original['transcripts']:
+            assert target.stat().st_mtime_ns == original['transcripts'][name]['mtime_ns']
+    state = e.restore_host.call('state', execution_id='cc-' + UUID)
+    assert not state.get('archived') and not state.get('forget_pending')
+    assert state['state'] == 'exited' and state['owner'] == 'gone'
+    assert state['run_dir'] == str(e.native_host.root / UUID / 'g000001')
+    assert state['native_transcript_path_expected'] == str(e.path)
+    for field in ('program', 'labels', 'socket', 'cwd', 'generation'):
+        assert state.get(field) == original['record'].get(field)
+    assert all(p.stat().st_mode & 0o777 == 0o700 for p in (e.native_host.root / UUID).rglob('*') if p.is_dir())
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == original_hash
+
+
+@pytest.mark.parametrize('backend', ['opencode', 'claude'])
+def test_restore_recapture_equal_body_then_rerun_noop(claude_restore, monkeypatch, backend):
+    e = claude_restore
+    fake_import(e, monkeypatch)
+    key = OC if backend == 'opencode' else CC
+    keys = {OC, CHILD_KEY} if backend == 'opencode' else {CC, CC + '/agent-child'}
+    assert all(r['outcome'] == 'restored' for r in h.restore(
+        e.con, e.settings, key, sources=e.sources, host=e.restore_host)['conversations'])
+    e.sources._transcripts = None
+    result = h.archive(e.con, h.Selection(sessions=keys), sources=e.sources, telemetry=e.telemetry)
+    assert set(result['written']) == keys
+    for member in keys:
+        row = e.con.execute('SELECT * FROM sessions WHERE key=?', (member,)).fetchone()
+        assert row['body_sha256'] == e.before_rows[member]['body_sha256']
+        assert row['archive_version'] == e.before_rows[member]['archive_version']
+    h.export_archive(e.con, e.settings)
+    before, changes, host_changes = restore_snapshot(e), e.con.total_changes, e.native_host.store.db.total_changes
+    again = h.restore(e.con, e.settings, key, sources=e.sources, host=e.restore_host)
+    assert all(r['outcome'] == 'already-restored' for r in again['conversations'])
+    assert not again['exports']['exported'] and not again['history_cleared']
+    assert restore_snapshot(e) == before and e.con.total_changes == changes
+    assert e.native_host.store.db.total_changes == host_changes
+
+
+def test_restore_claude_conflict_plans_every_file_before_writing(claude_restore):
+    e = claude_restore
+    e.path.parent.mkdir(parents=True, exist_ok=True)
+    e.path.write_bytes(b'other conversation')
+    before = restore_snapshot(e)
+    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    assert result['conversations'][0]['outcome'] == 'conflict'
+    assert restore_snapshot(e) == before and e.native_host.store.get('sessions', UUID) is None
+    assert not (e.native_host.root / UUID).exists()
+
+
+def test_restore_claude_grown_transcript_is_not_overwritten(claude_restore):
+    e = claude_restore
+    original = h.read_original(Path(e.settings.originals_dir) / '2026-10' / (CC.replace(':', '-') + '.tar.gz'))
+    data = original['members'][f'projects/{e.path.parent.name}/{UUID}.jsonl'] + b'new turn\n'
+    e.path.write_bytes(data)
+    before = (e.path.stat().st_ino, e.path.stat().st_mtime_ns, e.path.stat().st_mode)
+    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
+    assert e.path.read_bytes() == data and (e.path.stat().st_ino, e.path.stat().st_mtime_ns, e.path.stat().st_mode) == before
+
+
+def test_restore_claude_forget_pending_and_unreachable_host_write_nothing(claude_restore, monkeypatch):
+    e = claude_restore
+    rec = copy.deepcopy(e.sources.records[0])
+    rec['forget_pending'] = True
+    e.native_host.store.put('sessions', UUID, rec)
+    before = restore_snapshot(e)
+    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    assert result['conversations'][0]['outcome'] == 'forget-pending' and restore_snapshot(e) == before
+
+    def unreachable(*args, **kwargs):
+        raise OSError('scratch host unreachable')
+    monkeypatch.setattr(e.restore_host, 'call', unreachable)
+    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    assert result['conversations'][0]['outcome'] == 'failed' and restore_snapshot(e) == before
+
+
+def test_restore_claude_old_host_files_then_same_command_finishes(claude_restore, monkeypatch):
+    e = claude_restore
+    real = e.restore_host.call
+
+    def old(method, **params):
+        answer = real(method, **params)
+        if method == 'health':
+            answer['implemented'].remove('reinstate')
+        return answer
+    monkeypatch.setattr(e.restore_host, 'call', old)
+    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    item = result['conversations'][0]
+    assert item['outcome'] == 'waiting-for-host-restart' and item['files_written']
+    assert all(text in item['detail'] for text in ('claude --resume', '/synthetic', "Manager's guarded restart", 'same command again'))
+    assert not result['history_cleared'] and e.native_host.store.get('sessions', UUID) is None
+    monkeypatch.setattr(e.restore_host, 'call', real)
+    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
+
+
+def test_restore_claude_history_waits_for_non_archived_state(claude_restore, monkeypatch):
+    e = claude_restore
+    real = e.restore_host.call
+    reinstated = []
+
+    def pending(method, **params):
+        answer = real(method, **params)
+        if method == 'reinstate':
+            reinstated.append(True)
+        if method == 'state' and reinstated:
+            answer['archived'] = {'by': 'test'}
+        return answer
+    monkeypatch.setattr(e.restore_host, 'call', pending)
+    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    assert result['conversations'][0]['outcome'] == 'failed' and not result['history_cleared']
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (CC,)).fetchone()[0] is not None
+    monkeypatch.setattr(e.restore_host, 'call', real)
+    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
+
+
+@pytest.mark.parametrize('point', ['first-file', 'all-files', 'reinstate'])
+def test_restore_claude_kill_points_complete_on_rerun(claude_restore, monkeypatch, point):
+    e = claude_restore
+    if point == 'first-file':
+        real = h._restore_link_file
+
+        def interrupted(*args):
+            real(*args)
+            raise RestoreInterrupted()
+        monkeypatch.setattr(h, '_restore_link_file', interrupted)
+    else:
+        real = e.restore_host.call
+
+        def interrupted(method, **params):
+            if method == 'reinstate':
+                if point == 'reinstate':
+                    real(method, **params)
+                raise RestoreInterrupted()
+            return real(method, **params)
+        monkeypatch.setattr(e.restore_host, 'call', interrupted)
+    with pytest.raises(RestoreInterrupted):
+        h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    if point == 'first-file':
+        monkeypatch.setattr(h, '_restore_link_file', real)
+    else:
+        monkeypatch.setattr(e.restore_host, 'call', real)
+    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'restored'
+    assert h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)['conversations'][0]['outcome'] == 'already-restored'
+
+
+def test_restore_two_terminals_link_race_and_sqlite_reconcile(trimmed, monkeypatch):
+    e = trimmed
+    e.path.unlink()
+    shutil.rmtree(e.path.with_suffix(''))
+    shutil.rmtree(e.tmp / 'state' / UUID)
+    root = e.tmp / 'concurrent-host'
+    records = {}
+
+    class Host:
+        def call(self, method, **params):
+            if method == 'health':
+                return {'state_root': str(root), 'implemented': ['reinstate']}
+            if method == 'state':
+                if not records:
+                    raise ValueError('unknown exact execution ID')
+                return copy.deepcopy(records[UUID])
+            assert method == 'reinstate'
+            new = {**params['record'], 'run_dir': str(root / UUID / 'g000001'),
+                   'native_transcript_path_expected': str(e.path), 'state': 'exited', 'owner': 'gone'}
+            records.setdefault(UUID, new)
+            return {'reinstated': True, 'from': 'record'}
+    barrier, real_link = threading.Barrier(2), os.link
+    local = threading.local()
+
+    def simultaneous_link(source, target):
+        if not getattr(local, 'linked', False):
+            local.linked = True
+            barrier.wait(10)
+        return real_link(source, target)
+    monkeypatch.setattr(h.os, 'link', simultaneous_link)
+
+    def terminal():
+        con = h.open_archive(e.settings.archive_path)
+        try:
+            return h.restore(con, e.settings, CC, sources=e.sources, host=Host())
+        finally:
+            con.close()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: terminal(), range(2)))
+    assert all(result['conversations'][0]['outcome'] in ('restored', 'already-restored') for result in results)
+    assert not [p for p in e.tmp.rglob('*.tmp')]

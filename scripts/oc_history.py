@@ -2295,7 +2295,8 @@ def _restore_opencode(original, sources, item):
     item['not_imported'] = [m['id'] for m in messages if not _original_message_settled(m)]
     differences = _restore_json_differences(info, live, '$.info')
     item['differences'].extend(differences)
-    conflicts = [d for d in differences if d['path'] in ('$.info.id', '$.info.parentID')]
+    conflicts = [{'path': '$.info.' + field, 'kind': 'changed', 'original': info.get(field), 'live': live.get(field)}
+                 for field in ('id', 'parentID') if info.get(field) != live.get(field)]
     original_ids, live_ids = [m['id'] for m in expected], [m['id'] for m in live_messages]
     if live_ids[:len(original_ids)] != original_ids:
         conflicts.append({'path': '$.messages.ids', 'kind': 'changed', 'original': original_ids,
@@ -2313,6 +2314,123 @@ def _restore_opencode(original, sources, item):
         return []
     item['outcome'] = 'restored' if imported else 'already-restored'
     return [item['key']]
+
+
+def _restore_file_matches(path, data, transcript):
+    """Absent, equal/grown or conflict; planning never changes a target."""
+    try:
+        current = path.read_bytes()
+    except FileNotFoundError:
+        return 'absent'
+    except IsADirectoryError:
+        return 'conflict'
+    if hashlib.sha256(current).digest() == hashlib.sha256(data).digest() or transcript and current.startswith(data):
+        return 'equal'
+    return 'conflict'
+
+
+def _restore_private_dirs(folder):
+    """Every newly created directory is 0700; existing directories are never chmodded."""
+    absent, current = [], folder
+    while not current.exists():
+        absent.append(current)
+        current = current.parent
+    for path in reversed(absent):
+        try:
+            path.mkdir(mode=0o700)
+        except FileExistsError:
+            if not path.is_dir():
+                raise
+
+
+def _restore_link_file(path, data, mtime_ns, transcript):
+    """Publish one complete 0600 file by no-replace link; a second run's winner is re-planned."""
+    _restore_private_dirs(path.parent)
+    fd, temp = tempfile.mkstemp(prefix='.' + path.name + '-', suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+            out.flush()
+            os.fchmod(out.fileno(), 0o600)
+            os.utime(out.fileno(), ns=(mtime_ns, mtime_ns))
+            os.fsync(out.fileno())
+        try:
+            os.link(temp, path)
+        except FileExistsError:
+            if _restore_file_matches(path, data, transcript) != 'equal':
+                return 'conflict'
+            return 'equal'
+        return 'written'
+    finally:
+        os.unlink(temp)
+
+
+def _restore_claude(original, sources, host, item):
+    """Plan all targets before writing; host reactivation precedes History's trim-guard release."""
+    if host is None:
+        from oc_backend import HostConnection, host_socket
+        host = HostConnection(host_socket())
+    health = host.call('health')
+    manifest, record = original['manifest'], original['record']
+    try:
+        state = host.call('state', execution_id=manifest['id'])
+    except Exception as error:
+        if 'unknown exact execution ID' not in str(error):
+            raise
+        state = None
+    if state and state.get('archived') and state.get('forget_pending'):
+        item.update(outcome='forget-pending', detail="forget is still removing this conversation's files; restore again when it is done")
+        return []
+    plans, transcript_path = [], None
+    for name, data in original['members'].items():
+        if name in ('manifest.json', 'host-record.json'):
+            continue
+        parts = name.split('/')
+        target = (sources.projects.joinpath(*parts[1:]) if parts[0] == 'projects' else
+                  Path(health['state_root']).joinpath(*parts[1:]))
+        witness = original['transcripts'].get(name)
+        transcript = name.startswith('projects/') and name.endswith('.jsonl')
+        mtime = witness['mtime_ns'] if witness is not None else int(original['mtimes'][name] * 1000000000)
+        plans.append((target, data, mtime, transcript))
+        if parts[0] == 'projects' and len(parts) == 3 and parts[2] == record['native_uuid'] + '.jsonl':
+            transcript_path = str(target)
+    for target, data, _, transcript in plans:
+        if _restore_file_matches(target, data, transcript) == 'conflict':
+            item.update(outcome='conflict', detail='existing target differs; nothing written: ' + str(target))
+            return []
+    written = []
+    for target, data, mtime, transcript in plans:
+        if _restore_file_matches(target, data, transcript) == 'equal':
+            continue
+        status = _restore_link_file(target, data, mtime, transcript)
+        if status == 'conflict':
+            item.update(outcome='conflict', detail='a target appeared with differing bytes: ' + str(target), files_written=written)
+            return []
+        if status == 'written':
+            written.append(str(target))
+    for target, data, _, transcript in plans:
+        if _restore_file_matches(target, data, transcript) != 'equal':
+            item.update(outcome='conflict', detail='target changed after writing: ' + str(target), files_written=written)
+            return []
+    item['files_written'] = written
+    item['cwd'] = record['cwd']
+    if 'reinstate' not in health.get('implemented', []):
+        item.update(outcome='waiting-for-host-restart', detail=(
+            f"files are back; claude --resume {record['native_uuid']} from {record['cwd']} works natively now; "
+            "the Claude host needs the Manager's guarded restart; then run the same command again"))
+        return []
+    answer = None
+    if state is None or state.get('archived'):
+        answer = host.call('reinstate', execution_id=manifest['id'], record=record, transcript_path=transcript_path)
+        item['host'] = answer
+    state = host.call('state', execution_id=manifest['id'])
+    expected_run = str(Path(health['state_root']) / record['native_uuid'] / Path(record['run_dir']).name) if record.get('run_dir') else None
+    if state.get('archived') or state.get('forget_pending') or state.get('run_dir') != expected_run or (
+            transcript_path is not None and state.get('native_transcript_path_expected') != transcript_path):
+        item['detail'] = 'files are back; host state did not verify the lifted record and restored paths; run the same command again'
+        return []
+    item['outcome'] = 'restored' if written or answer and answer.get('reinstated') else 'already-restored'
+    return list(manifest['witnesses'])
 
 
 # @beacon[
@@ -2343,7 +2461,7 @@ def restore(con, settings, key, *, sources=None, host=None):
             if row['backend'] == 'opencode':
                 verified_keys.extend(_restore_opencode(original, sources, item))
             else:
-                item['detail'] = 'claude restore is not implemented yet'
+                verified_keys.extend(_restore_claude(original, sources, host, item))
         except Exception as error:
             item['detail'] = str(error)
             if isinstance(error, OriginalUnusable):
@@ -2355,7 +2473,8 @@ def restore(con, settings, key, *, sources=None, host=None):
             result['history_cleared'] = _mark_restored(con, verified_keys)
             cleared = set(result['history_cleared'])
             for item in result['conversations']:
-                if item['key'] in cleared and item['outcome'] == 'already-restored':
+                if item['outcome'] == 'already-restored' and (item['key'] in cleared or (
+                        item['backend'] == 'claude' and any(key.startswith(item['key'] + '/') for key in cleared))):
                     item['outcome'] = 'restored'
             # Also heals H-1, a previous run stopped after reconcile but before export.
             result['exports'] = export_archive(con, settings)
