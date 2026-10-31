@@ -1473,7 +1473,7 @@ def test_trim_each_rule_is_the_first_exclusion(trim_env, rule):
     elif rule == 'R3':
         e.sources.status[SID] = 'busy'
     elif rule == 'R4':
-        e.pins.set('session:' + OC)
+        e.pins.set('program:ABC123')
     elif rule == 'R5':
         e.sources.records[0]['role'] = 'Manager'
         key = CC
@@ -1507,17 +1507,94 @@ def test_trim_plan_eligible_rows_bytes_checks_and_two_workflowy_reads(trim_env):
     assert plan['host']['forget'] is False
 
 
-@pytest.mark.parametrize('pin', ['program:ABC123', 'session:' + CC, 'session:' + OC])
-def test_trim_pin_on_any_member_or_program_keeps_whole_program(trim_env, pin):
+def test_trim_program_star_keeps_whole_program(trim_env):
     e = trim_env
-    e.pins.set(pin)
+    e.pins.set('program:ABC123')
     plan = e.plan()
     assert plan['eligible'] == []
-    assert {r['rule'] for r in trim_rows(plan).values()} == {'R4'}
+    expected = {'rule': 'R4', 'reason': 'program is starred', 'blocked_by': 'program:ABC123'}
+    assert plan['programs'][0]['exclusion'] == expected
+    assert all({key: row[key] for key in expected} == expected for row in trim_rows(plan).values())
+
+
+@pytest.mark.parametrize('member', ['claude-main', 'claude-subagent', 'opencode-session', 'opencode-child'])
+def test_trim_session_star_does_not_hold_program_or_change_marks(trim_env, monkeypatch, member):
+    e = trim_env
+    child, grandchild = add_oc_family(e)
+    agent = e.path.with_suffix('') / 'subagents/agent-child.jsonl'
+    jsonl(agent, [record('user', 'starred child remains in History')])
+    e.sources._transcripts = None
+    archive_and_export(e)
+    keys = {CC, CC + '/agent-child', OC, 'opencode:' + child, 'opencode:' + grandchild}
+    key = {'claude-main': CC, 'claude-subagent': CC + '/agent-child',
+           'opencode-session': OC, 'opencode-child': 'opencode:' + child}[member]
+    pin = 'session:' + key
+    e.pins.restore({pin: {'pinned_at': 123.5, 'note': 'find this again'}})
+    settings = h.oc_history_settings.load()
+    marks = {e.pins.path, Path(settings.mark_path('bookmarks')),
+             Path(settings.item_favorites_dir) / 'index.json'}
+    for path in marks - {e.pins.path}:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b'{"saved":"unchanged"}\n')
+    before = {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in marks}
+    bodies = {key: body(e.con, key) for key in keys}
+    plan = e.plan()
+    assert set(plan['eligible']) == keys and plan['programs'][0]['exclusion'] is None
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in marks} == before
+    e.host.implemented = ['forget']
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert calls == [grandchild, child, SID] and set(result['deleted']) == keys
+    assert not result['skipped'] and not result['failures'] and not result['pending']
+    assert {item['key'] for item in result['originals']} == keys - {CC + '/agent-child'}
+    for item in result['originals']:
+        with h.tarfile.open(item['path'], 'r:gz') as original:
+            manifest = json.load(original.extractfile('manifest.json'))
+            assert manifest['key'] == item['key']
+            for file in manifest['files']:
+                assert hashlib.sha256(original.extractfile(file['name']).read()).hexdigest() == file['sha256']
+            if item['key'] == CC:
+                assert CC + '/agent-child' in manifest['witnesses']
+    assert all(row['pruned_at'] is not None for row in e.con.execute('SELECT pruned_at FROM sessions'))
+    assert {key: body(e.con, key) for key in keys} == bodies
+    assert {path: (path.read_bytes(), path.stat().st_mtime_ns) for path in marks} == before
+    assert e.pins.get(pin) == {'pinned_at': 123.5, 'note': 'find this again'}
+
+
+@pytest.mark.parametrize('state', ['absent', 'no-lineage'])
+def test_trim_star_store_standing_holds_every_program_without_session_stars(trim_env, state):
+    e = trim_env
+    other = 'ses_other123456'
+    e.sources.infos.append(oc_info(other, metadata={'program': '[ap:DEF456]', 'kind': 'worker'}))
+    e.sources.messages[other] = []
+    archive_and_export(e)
+    h.oc_seal_ledger.append('DEF456', MS - 8 * 86400000, '[ap:SEALED]', 'oc_seal')
+    e.wf.notes['DEF456'] = ('[ap:DEF456] PROGRAM: Other program', root_note('[ap:SEALED]'))
+    assert e.pins.all() == {}
+    assert set(e.plan()['eligible']) == {CC, OC, 'opencode:' + other}
+    if state == 'absent':
+        e.pins.path.unlink()
+    else:
+        e.pins.path.write_text('{"schemaVersion":1,"pins":{}}')
+    plan = e.plan()
+    assert plan['eligible'] == [] and len(plan['programs']) == 2
+    assert plan['stars'] == {'state': state, 'path': str(e.pins.path)}
+    expected = {'rule': 'R4', 'reason': f'★ store {state}: {e.pins.path}', 'blocked_by': 'star-store'}
+    assert all(group['exclusion'] == expected for group in plan['programs'])
+    assert all({key: row[key] for key in expected} == expected for row in trim_rows(plan).values())
+
+
+def test_trim_report_names_only_program_star_hold(trim_env, capsys):
+    e = trim_env
+    e.pins.set('session:' + CC)
+    h.print_trim_plan(e.plan())
+    output = capsys.readouterr().out
+    assert 'no program ★' in output and 'Session stars do not hold trimming.' in output
+    assert 'nothing live, waiting or starred' not in output
 
 
 @pytest.mark.parametrize('clear', [False, True])
-def test_trim_pin_on_any_member_retained_program_is_not_protected(trim_env, clear):
+def test_trim_retained_program_star_does_not_hold_program(trim_env, clear):
     e = trim_env
     e.pins.set('program:ABC123')
     e.pins.mark('program:ABC123', 'keep')
@@ -1578,7 +1655,7 @@ def test_trim_ledger_null_seal_uses_root_registry_not_seal_creation_clock(trim_e
     assert e.wf.calls == [('read_note', '[ap:ABC123]'), ('read_note', '[ap:SEALED]')]
 
 
-@pytest.mark.parametrize('fault', ['unarchived', 'unverified', 'pinned', 'manager'])
+@pytest.mark.parametrize('fault', ['unarchived', 'unverified', 'program-star', 'manager'])
 def test_trim_opencode_descendant_keeps_parent_and_grandparent(trim_env, fault):
     e = trim_env
     child = 'ses_child123456'
@@ -1592,18 +1669,19 @@ def test_trim_opencode_descendant_keeps_parent_and_grandparent(trim_env, fault):
         e.con.execute('DELETE FROM sessions WHERE key=?', (key,))
     elif fault == 'unverified':
         e.sources.messages[grandchild].append({'type': 'user', 'text': 'not archived'})
-    elif fault == 'pinned':
-        e.pins.set('session:' + key)
+    elif fault == 'program-star':
+        e.pins.set('program:ABC123')
     else:
         e.con.execute("UPDATE sessions SET role='manager' WHERE key=?", (key,))
     plan = e.plan()
     rows = trim_rows(plan)
     assert not set((OC, 'opencode:' + child, key)) & set(plan['eligible'])
-    if fault != 'pinned':
+    if fault != 'program-star':
         assert rows[OC]['rule'] == rows['opencode:' + child]['rule'] == 'R7'
         assert rows[OC]['blocked_by'] == rows['opencode:' + child]['blocked_by'] == key
     else:
         assert rows[OC]['rule'] == 'R4' and plan['eligible'] == []
+        assert rows[OC]['blocked_by'] == 'program:ABC123' and rows[OC]['reason'] == 'program is starred'
 
 
 def test_trim_unarchived_incomplete_subagent_keeps_claude_main(trim_env):
@@ -1715,7 +1793,7 @@ def test_prune_children_first_marks_only_after_delete_and_republishes_month(trim
     assert body(e.con, OC) == before_body
 
 
-@pytest.mark.parametrize('change', ['witness', 'new-child', 'pin', 'manager', 'export'])
+@pytest.mark.parametrize('change', ['witness', 'new-child', 'program-star', 'manager', 'export'])
 def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatch, change):
     e = trim_env
     actual = h.trim_plan
@@ -1730,8 +1808,8 @@ def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatc
             elif change == 'new-child':
                 e.sources.infos.append(oc_info('ses_new12345678', parentID=SID, metadata={}))
                 e.sources.messages['ses_new12345678'] = []
-            elif change == 'pin':
-                e.pins.set('session:' + OC)
+            elif change == 'program-star':
+                e.pins.set('program:ABC123')
             elif change == 'export':
                 path = h.export_path(h.oc_history_settings.load(), MS)
                 lines = export_lines(path)
@@ -1748,8 +1826,31 @@ def test_prune_last_moment_rechecks_current_removal_closure(trim_env, monkeypatc
     result = e.run()
     assert changed and calls == [] and result['deleted'] == [] and not result['failures']
     assert result['skipped'][0]['key'] == OC
+    if change == 'program-star':
+        assert result['skipped'][0]['reason'] == 'program is starred'
+        assert result['skipped'][0]['blocked_by'] == 'program:ABC123'
     assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (OC,)).fetchone()[0] is None
     assert len(e.wf.calls) == 2  # no extra Workflowy pass in last-moment checks
+
+
+def test_prune_last_moment_session_star_does_not_hold_or_change_mark(trim_env, monkeypatch):
+    e = trim_env
+    actual = h.trim_plan
+    marked = []
+
+    def plan(*args, **kw):
+        if kw.get('recheck_key') == OC and not marked:
+            e.pins.set('session:' + OC)
+            marked.append(e.pins.path.read_bytes())
+        return actual(*args, **kw)
+
+    monkeypatch.setattr(h, 'trim_plan', plan)
+    calls = fake_oc_delete(e, monkeypatch)
+    result = e.run()
+    assert calls == [SID] and result['deleted'] == [OC] and not result['skipped'] and not result['failures']
+    assert marked == [e.pins.path.read_bytes()] and e.pins.get('session:' + OC) is not None
+    assert e.con.execute('SELECT pruned_at FROM sessions WHERE key=?', (OC,)).fetchone()[0] is not None
+    assert len(e.wf.calls) == 2
 
 
 def test_prune_failed_descendant_keeps_both_ancestors_with_its_key(trim_env, monkeypatch):
@@ -1786,6 +1887,24 @@ def test_prune_honours_mid_run_star_or_live_work(trim_env, monkeypatch, change):
     assert calls == [grandchild] and result['deleted'] == ['opencode:' + grandchild]
     assert {r['key'] for r in result['skipped']} == {OC, 'opencode:' + child}
     assert not result['failures']
+
+
+def test_prune_mid_run_session_star_does_not_hold_remaining_actions(trim_env, monkeypatch):
+    e = trim_env
+    child, grandchild = add_oc_family(e)
+    marked = []
+
+    def after(sid):
+        if sid == grandchild:
+            e.pins.set('session:' + OC)
+            marked.append(e.pins.path.read_bytes())
+
+    calls = fake_oc_delete(e, monkeypatch, after)
+    result = e.run()
+    assert calls == [grandchild, child, SID]
+    assert set(result['deleted']) == {'opencode:' + sid for sid in calls}
+    assert not result['skipped'] and not result['failures']
+    assert marked == [e.pins.path.read_bytes()] and e.pins.get('session:' + OC) is not None
 
 
 def test_prune_forget_absent_reports_waiting_without_other_host_verbs(trim_env, monkeypatch):
