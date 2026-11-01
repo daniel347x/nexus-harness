@@ -161,7 +161,7 @@ def _used(root):
 #   id=opc-pane@ViewRoots,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Library Recent-roots store with a WSL flock and strict verified mutations; inner histories/cursors/notes/use order and limits stay intact. describe resolves bounded cache-only metadata outside the locks then strictly rereads and merges current identities, never resurrecting removals. GET stays display-only and never waits for the daemon.,
+#   comment=One Library Recent-roots store with a WSL flock and strict verified mutations; inner histories/cursors/notes/use order and limits stay intact. describe resolves bounded cache-only metadata outside the locks then strictly rereads and merges current identities, never resurrecting removals. GET stays display-only (with a key, also that root's whole inner history, changing nothing: what a saved view's ★ copies) and never waits for the daemon.,
 # ]
 class ViewRoots:
     """Library roots and limit; thread + WSL locks protect strict verified mutations."""

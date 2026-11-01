@@ -1101,6 +1101,14 @@ handling; no cross-origin OPTIONS grant; no-store):
   request (a round whose reply is older counts as read); locks in WSL `lock_dir/round-reads/`. An unreadable or
   unparseable file answers a GET 502 (the page keeps its state); a write fails on unreadable bytes and copies
   unparseable ones aside. No cap, expiry or confirmation; never read by trimming, Cards or the universe.
+  The second shape, **single-document kinds** (`marks.DocumentKind` over `mark_document.MarkDocument`; contract in the
+  marks spec's §16): one permanent Library document per kind, `GET [?rev=R]` answering
+  `{schemaVersion:1,kind,revision,entries:{"<entity key>":<value>}}` (or `unchanged`), `POST {schemaVersion:1,set:{"<entity
+  key>":<value>|null}}` (1–100 keys; a value replaces its entry whole, `null` removes it) answering the same; keys from
+  the one entity grammar (`marks.ENTITY`: `program:`, `session:`, `item:`, `view:<root key>`). The first is
+  **`view-saved`**, View's saved views (`app-marks/view-saved.json`, lock `view-saved.json.lock`): `view:<root key>` →
+  `{entries, cursor, note, device, saved, noted}`, the trail checked as Recent roots checks one, the note ≤ 16,000
+  characters, `saved`/`noted` stamped by the server when the trail or the note changes (see *View history* below).
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -2827,7 +2835,8 @@ The **inner history**, browser-style:
 
 **Recent roots** (the outer history): the roots View showed lately, each kept with its own inner history and a note.
 - **One list for the phone and the desktop**, on the pane server (`view_roots.py`, `GET|POST /api/view/roots`, the file
-  `app-marks/view-roots.json` in the Manager Library, with its lock in WSL `lock_dir`), most recently used first (shown, or dug into):
+  `app-marks/view-roots.json` in the Manager Library, with its lock in WSL `lock_dir`; `GET ?key=<root key>` also answers
+  that root's whole inner history without a visit, for a saved view's ★), most recently used first (shown, or dug into):
   the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); a root with a note stays past that (up to
   100 more). Each change is one op (visit, open, save, note, remove, limit, or metadata-only describe) answered with the list.
 - **Every fresh root is listed.** Opening a listed root again (a chat link, a pick) shows the root with its earlier digging
@@ -2861,6 +2870,28 @@ The **inner history**, browser-style:
 - A pane server from before the list says *Recent roots need the pane server restarted once*; the inner history works as
   before. A conversation-turn root opened on the other device keeps its card; its *Show in conversation* says so when that
   page cannot show the turn.
+
+**Saved views** (2026-11-01): a ★ on each Recent-roots card, and **★ Save this view** first in ⋯ for the root on screen,
+save a **frozen copy** of that root's whole inner history and cursor: the root on screen from this page's own inner
+history (what its card shows), any other card from Recent roots' copy (`GET ?key=`, read without a visit or reorder).
+Later digging from the same root (a handle tapped from an earlier point cuts the entries ahead) never changes it.
+- **Stored on the marks layer** (`view-saved`, `/api/marks/view-saved` through `opcMarks.kind('view-saved')`), in the
+  Library's `app-marks/view-saved.json`, so the phone and the desktop show the same saved views (within the 10 s
+  cadence). Never trimmed, never counted in *Keep the last*; one saved view per root (keyed `view:<root key>`).
+- **The ★ is a join**, never a second copy of Recent roots' state: lit while a saved copy of that root exists. Tapping a
+  lit ★ unstars it, with **Undo** above the list for ten seconds (the copy written back whole).
+- **All ⇄ ★ Saved** in the list's head (shown while the server serves the kind) lists the saved views only, the most
+  recently saved first, with no ✕ and no *Keep the last*; the choice is kept per device
+  (`pane_view_roots_show_v1:‹embed›`). A saved card shows its own frozen depth, *↳ at n/N* and when it was saved; picking
+  it puts that trail back at its cursor (and makes it that root's Recent-roots place). **↻ Save again** (on the saved
+  card of the root on screen, or ⋯ once saved) replaces the copy with where you are now.
+- **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
+  `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
+  the desktop sidebar page load it), else the card's note box. A ★ copies the card's note once; after that the two are
+  independent.
+- Code: `starRoot`, `saveView`, `unstarSaved`, `openSaved`, `noteSaved`, `savedCards` (`view-history.js`); `marks.js`
+  `opcMarks.kind` / `documentKind`; `marks.py` `ViewSavedKind`; `mark_document.py`. A pane server without the kind (404)
+  shows no ★, no switch and no ⋯ item. Activation: the guarded pane restart, then a page reload.
 
 **The strip** sits at the very top of View, above the Controls bar, and never folds:
 - **row 1** is the root widget, with where and ⤢ (the whole inner history, near full screen);
@@ -3901,7 +3932,14 @@ sidebar fixtures load no Markdown renderer, so a session note shows there as its
 shared `renderNote`, checked in `conversation-notes` and `item-stars`.)
 `test_round_reads.py` holds the `round-reads` store (absent, unreadable and unparseable shards and `since`, shard naming,
 foreign keys, Undo's `null`, a 2000-key batch, revisions, locks only under `lock_dir`); `test_marks_route.py` the
-`/api/marks/<kind>` route (origin and Serve policy, schemas, `of=`, `rev`, unknown kind, body limit, the 502 envelope).
+`/api/marks/<kind>` route (origin and Serve policy, schemas, `of=`, `rev`, unknown kind, body limit, the 502 envelope), and
+`view-saved` through it (saved/noted stamping, Undo's whole write-back, the key grammar, schemas, 413, 502 then copy-aside);
+`test_mark_document.py` the single-document store (absent, unreadable, unparseable or another kind's document, publish only a
+change, a refused value writing nothing, locks only under `lock_dir`) and the entity-key grammar; `marks.test.cjs` both client
+shapes. The browser suite `view-saved` loads the actual View page twice (the phone's frame and the desktop's) over one fake pane
+server: ★ saving the root on screen and a card not on screen (no visit), the copy surviving a dig from an earlier point, *Keep
+the last* and ✕, All ⇄ ★ Saved kept per device, opening a saved view, ↻ Save again, its own note in the actual Edit Note window
+(detached from the Recent-roots note), unstar and Undo, the desktop reading what the phone saved, and a 404 server.
 `sidebar-favorites` also holds the Edit Note window on session rows, desktop and phone (✎ and ⋯ → 📝 Note, the window in the
 editor page or around the Programs frame over the whole visible screen, redraws while it is open, Save end to end with a
 read started before the save unable to bring the old note back, an empty note clearing it). `note-editor` checks the window
