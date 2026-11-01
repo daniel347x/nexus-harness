@@ -110,7 +110,7 @@
     // Third: a long message of Dan's (its start and end previewed); Fourth: a short reply (shown whole).
     const longAsk='# Third\nDan begins his third question here. '+'And he goes on explaining the details at some length. '.repeat(14)+'Dan ends the third question with these words.';
     P.round('Opening');P.round('Bellone',{by:'run-bell'});P.round('Second');P.round('Third',{ask:longAsk});P.round('Belltwo',{by:'run-bell'});
-    P.round('Fourth',{answer:'Fourth answer. Short and whole.'});
+    P.round('Fourth',{answer:'Fourth answer. Short and whole.',ask:'# Fourth\nDan asks about Fourth.\nHe adds a third line.\nThen a fourth line.\nAnd ends on a fifth.'});
     // 📦 History: five ordinary pages, no receipts. A settled reply without calls ends a Claude round; the next
     // user closes an interrupted run. Full History text has a known end, including an exactly-2000-character message.
     const archivedCall=id=>({block:0,id,callRef:'h_'+id,name:'Bash',status:'stored',previewData:null,inputBytes:null,outputBytes:null});
@@ -213,6 +213,12 @@
     const endText=n=>n.querySelector('.round-end').textContent;
     // The end box shows its text's LAST lines: the text's bottom on the box's bottom, what does not fit cut at the top.
     const atEnd=n=>{const e=n.querySelector('.round-end'),b=e.getBoundingClientRect(),t=e.firstElementChild.getBoundingClientRect();return b.height>0&&Math.abs(t.bottom-b.bottom)<=1&&t.top<=b.top+1;};
+    // A row wholly in the list's view; a row placed near the list's top (seen-latest.js placeRounds: a sliver of the row above).
+    const inList=n=>{if(!n)return false;const r=n.getBoundingClientRect(),l=list.getBoundingClientRect();return r.top>=l.top-1&&r.bottom<=l.bottom+1;};
+    const nearTop=n=>{if(!n)return false;const r=n.getBoundingClientRect(),l=list.getBoundingClientRect();return r.top>=l.top-1&&r.top-l.top<=40;};
+    const listAt=()=>[...list.children].filter(inList).map(n=>(n.dataset.wake==='you'?'you:':'')+n.querySelector('.round-line').textContent.split(/[ \n]/)[0]).join();
+    // The conversation scrolled by Dan so that a round's final reply lies across the middle of what he reads.
+    const readAt=async label=>{const n=rowOf(label+' answer'),c=conv.getBoundingClientRect();await touchTo(Math.round(conv.scrollTop+n.getBoundingClientRect().top-c.top-conv.clientHeight/2+20));};
 
     await until(()=>api&&el('managers').children.length===4,'Managers');
     el('managers').children[0].click();
@@ -238,19 +244,22 @@
       ownWake.textContent==='💬 You'&&rgb(w,own.querySelector('.round-jump'),'backgroundColor')==='rgba(63, 207, 122, 0.11)'&&rgb(w,ownWake,'color')==='rgb(126, 226, 166)'&&
       reply2.querySelector('.round-wake').textContent==='↳ Reply'&&!reply2.dataset.wake&&plainWake.textContent==='⚙ Background task'&&!li('Bellone').dataset.wake&&
       rgb(w,li('Bellone').querySelector('.round-jump'),'backgroundColor')==='rgb(21, 26, 36)'&&/^💬 You\. Second\. /.test(own.querySelector('.round-jump').getAttribute('aria-label')));
-    // C · every row previews its message's start and end, about two lines each on a 390 px phone with a very small ⋯ row
-    // between; a short message shows whole, with no ⋯.
-    const shortAsk=mine('Second'),shortReply=li('Fourth'),midReply=li('Opening'),longOwn=mine('Third');
+    // C · every row previews its message's start and end, about three lines each on a 390 px phone with a very small ⋯ row
+    // between; a short message shows whole (up to six lines), with no ⋯.
+    const shortAsk=mine('Second'),shortReply=li('Fourth'),midReply=li('Opening'),longOwn=mine('Third'),fiveLines=mine('Fourth');
     check('phone C: a short message shows whole, no ⋯ and no end ['+[clipOf(shortAsk),clipOf(shortReply),lines(shortAsk,'.round-line'),lines(shortReply,'.round-line')]+']',
       clipOf(shortAsk)==='whole'&&clipOf(shortReply)==='whole'&&!shows(shortAsk,'.round-gap')&&!shows(shortAsk,'.round-end')&&!shows(shortReply,'.round-gap')&&
       shortAsk.querySelector('.round-line').textContent==='Second\nDan asks about Second.'&&shortReply.querySelector('.round-line').textContent==='Fourth answer. Short and whole.'&&
       lines(shortAsk,'.round-line')===2&&lines(shortReply,'.round-line')===1);
-    check('phone C: a reply taller than four lines here shows its first two lines, a very small ⋯ row and its last two ['+
+    check('phone C: a message of five lines still shows whole (six at most), no ⋯ ['+[clipOf(fiveLines),lines(fiveLines,'.round-line')]+']',
+      clipOf(fiveLines)==='whole'&&lines(fiveLines,'.round-line')===5&&!shows(fiveLines,'.round-gap')&&!shows(fiveLines,'.round-end')&&
+      fiveLines.querySelector('.round-line').textContent.endsWith('And ends on a fifth.'));
+    check('phone C: a reply taller than six lines here shows its first three lines, a very small ⋯ row and its last three ['+
       [clipOf(midReply),lines(midReply,'.round-line'),lines(midReply,'.round-end'),midReply.querySelector('.round-gap').getBoundingClientRect().height]+']',
-      clipOf(midReply)==='split'&&lines(midReply,'.round-line')===2&&shows(midReply,'.round-gap')&&midReply.querySelector('.round-gap').getBoundingClientRect().height<=10&&
-      lines(midReply,'.round-end')===2&&atEnd(midReply)&&endText(midReply).endsWith('some height on a phone screen.')&&midReply.querySelector('.round-line').textContent.startsWith('Opening answer. Words'));
-    check('phone C: Dan\'s long message the same: its start, ⋯ and its own last words, as tall as a reply\'s ['+[clipOf(longOwn),lines(longOwn,'.round-line'),lines(longOwn,'.round-end')]+']',
-      clipOf(longOwn)==='split'&&lines(longOwn,'.round-line')===2&&lines(longOwn,'.round-end')===2&&atEnd(longOwn)&&endText(longOwn).endsWith('with these words.')&&
+      clipOf(midReply)==='split'&&lines(midReply,'.round-line')===3&&shows(midReply,'.round-gap')&&midReply.querySelector('.round-gap').getBoundingClientRect().height<=10&&
+      lines(midReply,'.round-end')===3&&atEnd(midReply)&&endText(midReply).endsWith('some height on a phone screen.')&&midReply.querySelector('.round-line').textContent.startsWith('Opening answer. Words'));
+    check('phone C: Dan\'s long message the same: its start in three lines, ⋯ and its own last three, as tall as a reply\'s ['+[clipOf(longOwn),lines(longOwn,'.round-line'),lines(longOwn,'.round-end')]+']',
+      clipOf(longOwn)==='split'&&lines(longOwn,'.round-line')===3&&lines(longOwn,'.round-end')===3&&atEnd(longOwn)&&endText(longOwn).endsWith('with these words.')&&
       longOwn.querySelector('.round-line').textContent.startsWith('Third\nDan begins his third question here.')&&
       Math.abs(longOwn.querySelector('.round-text').getBoundingClientRect().height-midReply.querySelector('.round-text').getBoundingClientRect().height)<1);
     own.querySelector('.round-jump').click();await sleep(60);
@@ -287,6 +296,13 @@
       el('rounds-summary').textContent+' | '+rgb(w,el('rounds-summary'),'color')+']',
       replies().filter(tagShown).length===2&&rounds().total===2&&pill.textContent==='↓2'&&el('rounds-summary').textContent==='2 unseen below'&&
       el('rounds-summary').dataset.unseen==='true'&&rgb(w,el('rounds-summary'),'color')==='rgb(255, 154, 146)');
+    // Where Dan is wins at opening: scrolled to the conversation's top, the list opens there, not on the first unseen round;
+    // the head's red count is the way to it.
+    check('phone ◎: opened where Dan is (the conversation\'s top), not on the first unseen round: Opening\'s reply in view, Fifth below the list\'s view ['+listAt()+']',
+      inList(li('Opening'))&&!inList(mine('Fifth'))&&!inList(li('Fifth'))&&w.getComputedStyle(el('rounds-summary')).cursor==='pointer');
+    el('rounds-summary').click();await sleep(30);
+    check('phone ◎: a tap on the head\'s red "2 unseen below" brings the first unseen round into view from Dan\'s message that opened it ['+listAt()+']',
+      inList(mine('Fifth'))&&inList(li('Fifth'))&&!inList(li('Opening'))&&!sheet.hidden);
     // ☀ glare mode: the same list readable in the sun: the meta grows, the green stripe brightens, the New tag grows.
     d.documentElement.dataset.glare='on';await sleep(30);
     check('phone ☀: in glare the rounds list stays readable on 390 px: brighter stripe text, the meta at 14 px, the New tag larger, the marking kept '+
@@ -469,11 +485,45 @@
     el('rounds-starred').click();pill.click();
     const opened=height(),r29=li('R29')?.getBoundingClientRect().top;
     await until(()=>list.children.length===4,'the outline\'s starred rows');await sleep(200);
-    check('phone ★ height: opened ★-only before the outline, its starred rows arriving above grow the sheet to fit them all, the row in view unmoved '+
+    check('phone ★ height: opened ★-only before the outline, its starred rows arriving above grow the sheet to fit them all (up to its cap), the row in view unmoved '+
       JSON.stringify({opened,now:height(),r29,at:li('R29').getBoundingClientRect().top,list:[list.scrollHeight,list.clientHeight]}),
-      items()==='seen:R02,seen:R03,seen:R29'&&mine('R04')&&height()>opened+oneRow&&height()<=cap()+1&&list.scrollHeight<=list.clientHeight+1&&
+      items()==='seen:R02,seen:R03,seen:R29'&&mine('R04')&&height()>opened+oneRow&&height()<=cap()+1&&(list.scrollHeight<=list.clientHeight+1 || height()>=cap()-2)&&
       Math.abs(li('R29').getBoundingClientRect().top-r29)<=1);
     el('rounds-starred').click();el('rounds-close').click();await sleep(40);
+    // ◎ Dan's place: the sheet opens on the row of where he is in the conversation (the row across the middle of what he
+    // reads; the listed row nearest at or above it, else the first below), near the list's top with the next rows in
+    // view, never on the newest or the first unseen; a ★ tap places it by the same rule.
+    const hereAt=()=>JSON.stringify({conv:conv.scrollTop,list:list.scrollTop,at:listAt()});
+    await readAt('R22');pill.click();await sleep(60);
+    check('phone ◎ (a): opened with the conversation on a middle round (R22): its row near the list\'s top, the next round\'s rows in view below, not the newest '+hereAt(),
+      !sheet.hidden&&replies().length===30&&nearTop(li('R22'))&&inList(mine('R23'))&&inList(li('R23'))&&!inList(li('R30'))&&inList(list.children[[...list.children].indexOf(li('R22'))-1])===false);
+    li('R25').querySelector('.round-jump').click();await until(()=>sheet.hidden&&settled(),'jump to R25');await sleep(60);
+    pill.click();await sleep(60);
+    check('phone ◎ (a): Dan\'s round trip: a round tapped (R25), read, the sheet reopened: that round\'s row near the top again, the next round (R26) in view below '+hereAt(),
+      nearTop(li('R25'))&&inList(mine('R26'))&&inList(li('R26')));
+    el('rounds-close').click();await sleep(30);
+    // (b) ★ on, Dan on R22, which is unstarred: the nearest starred row at or above (R21's reply) near the top.
+    const answerKey=i=>keyIn('assistant','R'+String(i).padStart(2,'0')+' answer');
+    for(let i=5;i<=30;i++)if(i!==22)S.external(answerKey(i),true);
+    await readAt('R22');el('rounds-starred').click();pill.click();await sleep(60);
+    check('phone ◎ (b): ★-only with Dan on an unstarred round (R22): the nearest starred row above it (R21) near the list\'s top, the next starred row (R23) below it, not the newest '+hereAt(),
+      el('rounds-starred').getAttribute('aria-pressed')==='true'&&!li('R22')&&!mine('R22')&&nearTop(li('R21'))&&inList(li('R23'))&&!inList(li('R30')));
+    el('rounds-close').click();await sleep(30);
+    // (b) no starred row at or above him (R18): a ★ tap places the first starred row below it (R19) near the top.
+    for(const key of [answerKey(2),answerKey(3),keyIn('user','# R04\n')])S.external(key,false);
+    for(let i=5;i<=18;i++)S.external(answerKey(i),false);
+    el('rounds-starred').click();await readAt('R18');pill.click();await sleep(60);
+    check('phone ◎ (a): ★ off, opened on R18: its row near the top '+hereAt(),el('rounds-starred').getAttribute('aria-pressed')==='false'&&nearTop(li('R18')));
+    el('rounds-starred').click();await sleep(60);
+    check('phone ◎ (b): a ★ tap with no starred row at or above Dan\'s place (R18): the first starred row below it (R19) near the top, R20 below it '+hereAt(),
+      el('rounds-starred').getAttribute('aria-pressed')==='true'&&!li('R18')&&nearTop(li('R19'))&&inList(li('R20'))&&!inList(li('R30')));
+    el('rounds-starred').click();el('rounds-close').click();await sleep(30);
+    for(let i=19;i<=30;i++)S.external(answerKey(i),false);
+    // The maximized text box's pill (the conversation not displayed): the sheet opens where Dan was as he maximized it.
+    await readAt('R24');api.maximize('draft');await sleep(40);el('rounds-pill').click();await sleep(60);
+    check('phone ◎: from the maximized text box\'s pill, opened where Dan was as he maximized it (R24), the next round (R25) below '+hereAt(),
+      !sheet.hidden&&api.state.maximized==='draft'&&w.getComputedStyle(el('chat')).display==='none'&&nearTop(li('R24'))&&inList(mine('R25')));
+    el('rounds-close').click();api.maximize(null);await sleep(80);
     for(const [key,E,last] of [[hkey,H.E,'Recovery'],[ockey,O.E,'OClast']])await historyStars({device:'phone',w,key,E,
       open:()=>api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived '+key}}),
       ready:()=>chat()?.key===key&&chat().loaded&&settled()&&has(last+' answer'),pill,list,panel:sheet,filter:el('rounds-starred'),close:el('rounds-close'),scroll:conv,rounds,empty:el('rounds-empty')});
@@ -483,7 +533,7 @@
     const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
       read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
     // Gamma's reply is past 2000 characters on the page; D02's in the outlines (s2 a server with textEnd, s4 one without).
-    const D=conversation();D.round('Alpha');D.round('Bellone',{by:'run-bell'});D.round('Beta');
+    const D=conversation();D.round('Alpha',{ask:'# Alpha\nDan asks about Alpha.\nHe adds a third line.\nThen a fourth line.\nAnd ends on a fifth.'});D.round('Bellone',{by:'run-bell'});D.round('Beta');
     D.round('Gamma',{answer:'Gamma answer. '+'Desktop words that make this reply long enough. '.repeat(50)+'Gamma closing words.'});
     const longD=i=>i===2?{answer:'D02 answer. '+'Desktop outline words past the lean cut. '.repeat(55)+'D02 closing words.'}:{};
     const DL=conversation(),DO=conversation(),DN=conversation();
@@ -538,6 +588,10 @@
     const dmine=word=>dyours().find(n=>n.querySelector('.round-line').textContent.startsWith(word+'\n'));
     const dclip=n=>n.querySelector('.round-text').dataset.clip,dshows=(n,cls)=>dw.getComputedStyle(n.querySelector(cls)).display!=='none',dend=n=>n.querySelector('.round-end').textContent;
     const datEnd=n=>{const e=n.querySelector('.round-end'),b=e.getBoundingClientRect(),t=e.firstElementChild.getBoundingClientRect();return b.height>0&&Math.abs(t.bottom-b.bottom)<=1&&t.top<=b.top+1;};
+    const dlines=(n,cls)=>{const x=n.querySelector(cls);return Math.round(x.getBoundingClientRect().height/parseFloat(dw.getComputedStyle(x).lineHeight));};
+    const dinList=n=>{if(!n)return false;const r=n.getBoundingClientRect(),l=dlist.getBoundingClientRect();return r.top>=l.top-1&&r.bottom<=l.bottom+1;};
+    const dnearTop=n=>{if(!n)return false;const r=n.getBoundingClientRect(),l=dlist.getBoundingClientRect();return r.top>=l.top-1&&r.top-l.top<=40;};
+    const dscroll=async top=>{dapi.state.scrollIntent=Date.now();v.scrollTop=top;v.dispatchEvent(new dw.Event('scroll'));await sleep(60);};
     await until(()=>dapi.state.inventory?.length,'desktop inventory').catch(e=>{throw new Error(e.message+' ['+deskFixture.errors.join(' | ')+']');});
     await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s1'));
     await until(()=>dapi.state.session&&!dapi.state.loading&&drow('Gamma answer'),'desktop open');await sleep(80);
@@ -554,6 +608,10 @@
     check('desktop C: a reply on the page past 2000 characters previews its start, ⋯ and its true end; a short message shows whole ['+[dclip(dli('Gamma')),dclip(dmine('Beta'))]+']',
       dclip(dli('Gamma'))==='split'&&datEnd(dli('Gamma'))&&dend(dli('Gamma')).endsWith('Gamma closing words.')&&dli('Gamma').querySelector('.round-line').textContent.startsWith('Gamma answer.')&&
       dshows(dli('Gamma'),'.round-gap')&&dclip(dmine('Beta'))==='whole'&&!dshows(dmine('Beta'),'.round-gap')&&dmine('Beta').querySelector('.round-line').textContent==='Beta\nDan asks about Beta.');
+    check('desktop C: the long reply shows three lines at its start and three at its end; a message of five lines shows whole ['+
+      [dlines(dli('Gamma'),'.round-line'),dlines(dli('Gamma'),'.round-end'),dclip(dmine('Alpha')),dlines(dmine('Alpha'),'.round-line')]+']',
+      dlines(dli('Gamma'),'.round-line')===3&&dlines(dli('Gamma'),'.round-end')===3&&dclip(dmine('Alpha'))==='whole'&&dlines(dmine('Alpha'),'.round-line')===5&&
+      !dshows(dmine('Alpha'),'.round-gap'));
     dmine('Beta').querySelector('.round-jump').click();await sleep(120);
     const dask=[...de('history-events').children].find(n=>n.classList.contains('turn-user')&&n.textContent.includes('Dan asks about Beta.'));
     check('desktop A: clicking Dan\'s message row closes the panel and shows that message, flashed',dpanel.hidden&&!!dask&&dask.classList.contains('reveal-flash'));
@@ -601,6 +659,14 @@
     check('desktop ⤓: the outline changes no seen-ness and no scroll '+dbefore+' → '+dplace(),dplace()===dbefore&&drounds().total===0);
     check('desktop C ⤓: an outline reply cut at 2000 characters previews its start and its true end (textEnd) ['+dclip(dli('D02'))+']',
       dclip(dli('D02'))==='split'&&datEnd(dli('D02'))&&dend(dli('D02')).endsWith('D02 closing words.')&&dli('D02').querySelector('.round-line').textContent.startsWith('D02 answer.'));
+    // ◎ Your place: the conversation scrolled to a middle round (D22's reply across the middle of the viewport) and the panel
+    // opened again: that round's row near the list's top and focused, the next round's rows in view, not the newest.
+    de('history-rounds-close').click();await sleep(40);
+    const d22=drow('D22 answer');await dscroll(Math.round(v.scrollTop+d22.getBoundingClientRect().top-v.getBoundingClientRect().top-v.clientHeight/2+20));
+    badge.click();await sleep(80);
+    check('desktop ◎ (a): opened with the conversation on a middle round (D22): its row near the list\'s top and focused, the next round (D23) in view, not the newest '+
+      JSON.stringify({list:dlist.scrollTop,focus:dd.activeElement?.closest?.('li')?.querySelector('.round-line')?.textContent.slice(0,12)}),
+      !dpanel.hidden&&dnearTop(dli('D22'))&&dinList(dmine('D23'))&&!dinList(dli('D30'))&&dd.activeElement===dli('D22').querySelector('.round-jump'));
     const d02=DL.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('D02 answer'));
     dli('D02').querySelector('.round-jump').click();
     await until(()=>drow('D02 answer')&&!dapi.state.loading,'desktop jump to an outline round');await sleep(120);
@@ -622,7 +688,7 @@
     badge.click();await until(()=>dreplies().length===30,'desktop older-lean outline');await sleep(80);
     check('desktop C ⤓ older lean: a cut reply with no textEnd shows its start and the ⋯, no end ['+dclip(dli('D02'))+']',dclip(dli('D02'))==='open'&&
       dshows(dli('D02'),'.round-gap')&&!dshows(dli('D02'),'.round-end')&&dli('D02').querySelector('.round-line').textContent.startsWith('D02 answer.')&&
-      dli('D02').querySelector('.round-line').getBoundingClientRect().height<2.5*parseFloat(dw.getComputedStyle(dli('D02').querySelector('.round-line')).lineHeight));
+      dli('D02').querySelector('.round-line').getBoundingClientRect().height<3.5*parseFloat(dw.getComputedStyle(dli('D02').querySelector('.round-line')).lineHeight));
     de('history-rounds-close').click();await sleep(40);
     const DS=stub(true);dw.opcItemStars=DS;
     await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s2'));

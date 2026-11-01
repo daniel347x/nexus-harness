@@ -5,7 +5,7 @@
 // phone (m.js) and the desktop viewer (sessions.js) and the rounds pop-up it opens, which lists every round of the
 // conversation. See createSeenTracker.
 (() => {
-  const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, pulses = new WeakMap(), ledgers = new Map();
+  const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, PEEK = 28, pulses = new WeakMap(), ledgers = new Map();
   const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], live: null});
   const inert = Object.freeze({enabled: false, track: () => false, seenAll() {}, isSeen: () => true, below: () => 0,
     tally: () => ({count: 0, final: 0}), rounds: () => none});
@@ -321,10 +321,10 @@
     .filter(Boolean).join('\n');
   // A row's preview text with a note line before it (a round with no final reply: "⚠ interrupted").
   const noted = (note, said) => !said ? {head: note, tail: note} : {head: note + '\n' + said.head, tail: said.tail === said.head ? note + '\n' + said.head : said.tail};
-  // One row's preview (box: .round-text): a short message whole; a longer one, or one taking more than four lines at this
-  // width (the measure pass, after layout), as its first two lines, a very small ⋯ row and its last two (data-clip split);
-  // an end not known (end null), its start and the ⋯ (open). Rewritten only when its text changed, measured again only
-  // when its text or the list's width did.
+  // One row's preview (box: .round-text): a short message whole; a longer one, or one taking more than six lines at this
+  // width (the measure pass, after layout), as its first three lines, a very small ⋯ row and its last three (data-clip
+  // split); an end not known (end null), its start and the ⋯ (open). Rewritten only when its text changed, measured again
+  // only when its text or the list's width did.
   function fill(box, said, width, measure) {
     const [line, , end] = box.children, known = said.tail !== null, short = said.tail === said.head, was = said.head + '\u0000' + (said.tail ?? '\u0001');
     if (box.said !== was) {
@@ -342,7 +342,7 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike), in conversation order: for every round of the whole conversation (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, a row for each message of Dan's in it (data-wake="you", his messages' green, "💬 You" and its time; a tap jumps to that message: jump(id, {seq, uuid})) and then its reply row (what woke it, ↳ Reply after his message, ⋯ Under way, its tool calls and time; a tap jumps to the round: jump(id)). An unseen round reads as one unit: its reply row data-state unseen (the first one first) with a "● New" tag in its head, each of its message rows data-unseen (true or first) with a "●" tag, and the pages' CSS rings them red over a deeper red ground (the first unseen's ring thicker). Every row previews its message's start and end (fill: a short one whole, else two lines, a small ⋯ row and the last two). While it stays open the set of rows only grows and each row is updated in place under its key; rows placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger. With an item-stars store (stars.store: opcItemStars, available) each row with a starrable item (Dan's message; a finished round's final reply) has its own ☆ beside it, starring that item alone (toggleStar; ★ when starred: the same record as the ☆ on the message), and stars.only admits each row by its own item star, never its question's or reply's, except that an unseen round's rows are always listed, so the ★ view never hides a round the pill counts (an unstarred row stays only until the list is re-read); with none, neither. Display only: no request of its own, no scroll of the conversation.,
+  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike), in conversation order: for every round of the whole conversation (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, a row for each message of Dan's in it (data-wake="you", his messages' green, "💬 You" and its time; a tap jumps to that message: jump(id, {seq, uuid})) and then its reply row (what woke it, ↳ Reply after his message, ⋯ Under way, its tool calls and time; a tap jumps to the round: jump(id)). An unseen round reads as one unit: its reply row data-state unseen (the first one first) with a "● New" tag in its head, each of its message rows data-unseen (true or first) with a "●" tag, and the pages' CSS rings them red over a deeper red ground (the first unseen's ring thicker). Every row previews its message's start and end (fill: a short one whole, up to six lines, else three lines, a small ⋯ row and the last three) and keeps its position in the conversation (li.at: {seq, epoch}), by which placeRounds finds Dan's place in the list. While it stays open the set of rows only grows and each row is updated in place under its key; rows placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger. With an item-stars store (stars.store: opcItemStars, available) each row with a starrable item (Dan's message; a finished round's final reply) has its own ☆ beside it, starring that item alone (toggleStar; ★ when starred: the same record as the ☆ on the message), and stars.only admits each row by its own item star, never its question's or reply's, except that an unseen round's rows are always listed, so the ★ view never hides a round the pill counts (an unstarred row stays only until the list is re-read); with none, neither. Display only: no request of its own, no scroll of the conversation.,
   // ]
   function paintRounds(list, rounds, {shown, jump, stars = null, you = 'You'}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
@@ -378,7 +378,7 @@
         head.append(tag, wake, meta); body.append(line, gap, end); button.append(head, body); li.append(button);
         button.addEventListener('click', () => jump(li.dataset.round, li.message || null));
       }
-      li.dataset.round = id;
+      li.dataset.round = id; li.at = {seq: message ? message.seq : info.seq, epoch: info.epoch ?? null};
       const button = li.firstChild, [tag, wake, meta] = button.firstChild.children, unseen = fresh(state);
       // An unseen round's tag: "● New" on its reply row, a "●" on each message of Dan's in it (the round as one unit).
       tag.hidden = !unseen; if (unseen) text(tag, message ? '●' : '● New');
@@ -417,7 +417,7 @@
     const used = new Set(nodes);
     for (const li of keep.values()) if (!used.has(li)) li.remove();
     nodes.forEach((li, i) => { if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null); });
-    // A short message takes its start-and-end form only when more than four lines of it would show here (one layout read).
+    // A short message takes its start-and-end form only when more than six lines of it would show here (one layout read).
     const over = measure.map(box => box.firstChild.scrollHeight > box.firstChild.clientHeight + 1);
     measure.forEach((box, i) => { if (over[i]) box.dataset.clip = 'split'; });
     if (anchor?.isConnected) { const moved = anchor.getBoundingClientRect().top - at; if (Math.abs(moved) >= 1) list.scrollTop += Math.round(moved); }
@@ -429,5 +429,27 @@
     const {item, store} = button; if (!item || !store?.available) return;
     void store.set(item, !store.isStarred(item.key));
   }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, summary, firstLine, PULSE_MS});
+  // @beacon[
+  //   id=opc-pane@placeRounds,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=Where the rounds list is placed (its own scroll, never the conversation's), phone sheet and desktop panel alike, at its opening and at a ★ tap: at Dan's place in the conversation (at: {seq, epoch} of the row he is reading), the listed row nearest at or above it by position (paintRounds' li.at; a row of another epoch counts as above), else the first listed row below it; at 'first' (the head's "N unseen" tapped), the first unseen round from its first row. That row goes near the list's top with a sliver of the row above it showing, so the rows after it (the next tap) are in view; no place known, the newest. Answers the row placed.,
+  // ]
+  function placeRounds(list, at) {
+    const rows = [...list.children];
+    let row = null;
+    if (at === 'first') {
+      const first = list.querySelector('[data-state="first"]');
+      row = first && (rows.find(li => li.dataset.round === first.dataset.round) || first);
+    } else if (at && Number.isSafeInteger(at.seq)) {
+      const below = rows.findIndex(li => li.at?.epoch === at.epoch && li.at.seq > at.seq);
+      row = below < 0 ? rows.at(-1) : rows[Math.max(0, below - 1)];
+    }
+    if (!row) { list.scrollTop = list.scrollHeight; return null; }
+    const peek = Math.min(PEEK, list.clientHeight / 8);
+    const to = Math.max(0, Math.round(list.scrollTop + row.getBoundingClientRect().top - list.getBoundingClientRect().top - peek));
+    if (Math.abs(list.scrollTop - to) >= 1) list.scrollTop = to;
+    return row;
+  }
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, placeRounds, summary, firstLine, PULSE_MS});
 })();

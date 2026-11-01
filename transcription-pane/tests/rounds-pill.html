@@ -355,11 +355,20 @@
     const ditems=()=>dreplies().map(li=>li.dataset.state+':'+li.querySelector('.round-line').textContent.split(' ')[0]).join();
     const dli=word=>dreplies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
     const dplace=()=>JSON.stringify({top:v.scrollTop,follow:dapi.state.follow,pill:badge.textContent,total:drounds().total});
+    const dinList=n=>{if(!n)return false;const r=n.getBoundingClientRect(),l=dlist.getBoundingClientRect();return r.top>=l.top-1&&r.bottom<=l.bottom+1;};
     const dbefore=dplace();badge.click();await sleep(60);
-    check('desktop: the pill\'s click opens the rounds panel above it, the unseen round ringed and focused ['+ditems()+'] '+de('history-rounds-summary').textContent,
+    // It opens where you are (the newest here, Following): a row of the last two rounds focused and in view, not the unseen one.
+    const focusedRow=dd.activeElement?.closest?.('#history-rounds-list > li');
+    check('desktop: the pill\'s click opens the rounds panel above it at your place (the newest: a row of its last rounds focused), the unseen round ringed ['+ditems()+'] '+
+      de('history-rounds-summary').textContent+' '+(focusedRow?.querySelector('.round-line')?.textContent.slice(0,14) || 'no row focused'),
       !dpanel.hidden&&ditems()==='seen:Alpha,seen:Beta,seen:Gamma,first:Delta,seen:Epsilon,seen:Zeta'&&de('history-rounds-summary').textContent==='1 unseen above'&&
-      dd.activeElement===dli('Delta').querySelector('button')&&dli('Delta').querySelector('.round-wake').textContent==='⚙ Background task'&&
+      !!focusedRow&&dinList(focusedRow)&&[dli('Epsilon').dataset.round,dli('Zeta').dataset.round].includes(focusedRow.dataset.round)&&
+      dd.activeElement===focusedRow.querySelector('.round-jump')&&dli('Delta').querySelector('.round-wake').textContent==='⚙ Background task'&&
       dpanel.getBoundingClientRect().bottom<=badge.getBoundingClientRect().top&&dplace()===dbefore);
+    de('history-rounds-summary').click();await sleep(40);
+    check('desktop ◎: a click on the head\'s red "1 unseen above" (a click target: pointer, focusable) brings the first unseen round (Delta) into the list\'s view, nothing else moved '+dplace(),
+      dinList(dli('Delta'))&&!dinList(dli('Alpha'))&&!dpanel.hidden&&dplace()===dbefore&&dw.getComputedStyle(de('history-rounds-summary')).cursor==='pointer'&&
+      de('history-rounds-summary').tabIndex===0);
     const dtag=n=>n.querySelector('.round-new'),dring=n=>dw.getComputedStyle(n.querySelector('.round-jump')).boxShadow;
     check('desktop: the unseen round is marked New: a solid red "● New" tag, a thicker red ring on a deep red ground; the seen rows neither, the head in red ['+
       [dtag(dli('Delta')).textContent,dring(dli('Delta')),dw.getComputedStyle(dli('Delta').querySelector('.round-jump')).backgroundColor,dring(dli('Gamma'))].join(' | ')+']',

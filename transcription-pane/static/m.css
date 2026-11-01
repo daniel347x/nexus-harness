@@ -573,7 +573,8 @@ body.m-tune-open { overflow: hidden; }
 .m-rounds-head > div { flex: 1; min-width: 0; }
 #m-rounds-title { margin: 0; font-size: 17px; font-weight: 650; }
 #m-rounds-summary { display: block; font-size: 13px; color: var(--dim); }
-#m-rounds-summary[data-unseen="true"] { color: #ff9a92; font-weight: 650; }
+/* Red while any round is unseen, and then a tap target: it brings the first unseen round into the list's view. */
+#m-rounds-summary[data-unseen="true"] { color: #ff9a92; font-weight: 650; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
 #m-rounds-close { flex: none; padding: 7px 14px; font-size: 15px; }
 #m-rounds-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px;
   overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
@@ -585,14 +586,14 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-list .round-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 #m-rounds-list .round-wake { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #m-rounds-list .round-meta { flex: none; font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
-/* A row's preview (seen-latest.js fill): a short message whole (four lines at most), else its first two lines, a very
-   small ⋯ row and its last two (the end box bottom-aligned, so what does not fit is cut at its top). */
+/* A row's preview (seen-latest.js fill): a short message whole (six lines at most), else its first three lines, a very
+   small ⋯ row and its last three (the end box bottom-aligned, so what does not fit is cut at its top). */
 #m-rounds-list .round-text { display: block; margin-top: 2px; font-size: 14px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; white-space: pre-line; }
-#m-rounds-list .round-line { display: block; max-height: calc(4 * 1.35em); overflow: hidden; }
-#m-rounds-list .round-text:is([data-clip="split"], [data-clip="open"]) .round-line { max-height: calc(2 * 1.35em); }
+#m-rounds-list .round-line { display: block; max-height: calc(6 * 1.35em); overflow: hidden; }
+#m-rounds-list .round-text:is([data-clip="split"], [data-clip="open"]) .round-line { max-height: calc(3 * 1.35em); }
 #m-rounds-list .round-gap { display: none; height: 10px; font-size: 13px; line-height: 8px; color: var(--faint); }
 #m-rounds-list .round-text:is([data-clip="split"], [data-clip="open"]) .round-gap { display: block; }
-#m-rounds-list .round-end { display: none; max-height: calc(2 * 1.35em); overflow: hidden; flex-direction: column; justify-content: flex-end; }
+#m-rounds-list .round-end { display: none; max-height: calc(3 * 1.35em); overflow: hidden; flex-direction: column; justify-content: flex-end; }
 #m-rounds-list .round-text[data-clip="split"] .round-end { display: flex; }
 /* An UNSEEN round (seen-latest.js paintRounds) must stand out at arm's length and never read as an answer's faint red:
    its reply row a solid red "● New" tag, a full red ring and a deep red ground (the first unseen: a thicker, brighter

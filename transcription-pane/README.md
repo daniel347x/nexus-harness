@@ -161,7 +161,9 @@ just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.j
 conversation, each of your messages its own row above its round's reply row and every row previewing its
 message's start and end, the rounds above the loaded rows read from its lean outline while the panel is open
 (📦 History uses ordinary archive pages, all its rounds seen and none under way),
-`historyOutline`; an unseen round marked **● New** as on the phone, the first one focused, else the list at its
+`historyOutline`; an unseen round marked **● New** as on the phone, the head's red count a click target bringing
+the first one into view; opened, and placed again at a ★ click, where you are in the conversation as on the phone (the
+row nearest at or above the one across the middle of the viewport, else the first below, focused), else at its
 newest; a ☆ per row and the ★ filter as on the phone, which never hides an unseen round): a row jumps straight to its message or round (`showTurn`, an instant scroll,
 so the rounds passed over stay unseen); its **↓ Latest** does what the toggle does (the newest turn,
 Following, which marks seen only what then comes on screen; ⟳ Reconnect on a view that stopped
@@ -3099,15 +3101,20 @@ and its time), then the round's reply row, with what woke it
 OpenCode's notice or, on Claude, the receipt's origin joined by its run id to the task row, or to the pending
 task the page saw in the Manager's live state, else "Background task"; a Claude History task's own notification
 summary; ⓘ a notice), its tool calls and its
-time. Every row previews its message's start and end: a short message whole; a longer one (more than four
-lines there) its first two lines, a very small ⋯ row and its last two (a message read from the outline past
+time. Every row previews its message's start and end: a short message whole; a longer one (more than six
+lines there) its first three lines, a very small ⋯ row and its last three (a message read from the outline past
 2000 characters carries its end as `textEnd`; from a pane server without it, its start and the ⋯ alone).
 **An unseen round is marked as one unit:** its reply row carries a solid red **● New** tag at the start of its
 head, a full red ring and a deep red ground (the first unseen's ring thicker and brighter), and your message row
 in that round keeps its green but wears a red **●** and the same red ring; seen rows have neither, and the head
 says how many in red (*1 unseen above*). So it never reads as an ordinary answer's faint red bar.
-It opens on the first unseen (from your message above it), else on the newest; a round arriving while it is open
-is added below, and rounds read into it above keep what is in view where it is. **The whole
+**It opens where you are** (`seen-latest.js` `placeRounds`, at `m.js` `readingPlace`): on the listed row nearest
+at or above the conversation row across the middle of what you read (where a round tapped in the sheet lands), else
+the first listed row below it, placed near the list's top with the rows after it in view; so a round tapped, read
+and the sheet reopened finds you on that round, the next one below. A ★ tap places the list by the same rule; from the
+maximized text box's pill, the place is where the conversation was as the box was maximized. The first unseen round
+no longer decides it: a tap on the head's red count brings it into view (from your message above it). A round
+arriving while it is open is added below, and rounds read into it above keep what is in view where it is. **The whole
 conversation:** while the sheet is open, the rows above the loaded window (and past it after ⤒ First or
 a round read around its position) are read as lean pages for live conversations (`phoneOutline` in `m.js`: the conversation's
 `/api/claude/events` or `/api/opencode/events` with `lean=1`, by position, a few small requests for a few
@@ -3745,7 +3752,8 @@ round under way is amber ⋯ ↓ until its receipt; ↓ Latest leaves the round 
 bottom); an interrupted round counts until its last row is seen; nothing is seen under the maximized text box or while
 the page is hidden; ⤒ First then ↓ Latest keeps an unseen round unseen; on the desktop, Follow on and a hidden 💬 the same.
 The pill's tap opens the rounds sheet (phone) or panel (desktop): every round, the first unseen
-ringed, exactly the rounds the pill counts marked ● New; at the end with "↑1" and the ★ filter left on, the unseen round
+ringed, exactly the rounds the pill counts marked ● New; on the desktop at your place (a row of the last rounds focused
+at the newest, not the unseen one), the head's red "1 unseen above" a click target bringing it into view; at the end with "↑1" and the ★ filter left on, the unseen round
 still listed whole (its message row and its New reply row), on both devices; what woke each (a doorbell by its pending task's command from the live state, a timer by its task row's run id,
 an unknown task as "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was;
 a round finishing while it is open stays unseen under it and moves nothing in it; a round tapped lands at the top (a tall
@@ -3758,9 +3766,14 @@ listed, an unseen round marked as one unit (its reply row's solid red ● New ta
 unseen's ring thicker; his message row in it green with a red ● and the same ring; none on a seen row; the head's count
 in red, as many as the pill counts; the tags larger in ☀ glare), each of Dan's messages its own row in his green right above its round's reply row (↳ Reply;
 a tap shows that message, flashing a brighter green of its own, one older than the window read around it; one opening a round under way before the ⋯ Under
-way row), readable on 390 px in ☀ glare; every row's preview (a short message whole with no ⋯; a longer one its first
-two lines, a small ⋯ row and its last two lines, Dan's as tall as a reply's; an outline row past 2000 characters with its
-true end from textEnd, and from a server without textEnd its start and the ⋯ alone); a long conversation's rounds above
+way row), readable on 390 px in ☀ glare; every row's preview (a short message whole with no ⋯, five lines included; a
+longer one its first three lines, a small ⋯ row and its last three lines, Dan's as tall as a reply's; an outline row past 2000 characters with its
+true end from textEnd, and from a server without textEnd its start and the ⋯ alone); the list opening where Dan is (◎:
+scrolled to the conversation's top, it opens there, not on the first unseen round, and a tap on the head's red count
+brings that round into view; scrolled to a middle round, its row near the list's top with the next round's rows below,
+on both devices, the desktop's focused; a round tapped, read and the sheet reopened on that round again; ★-only with
+him on an unstarred round, the nearest starred row above it, and a ★ tap with none above, the first starred row below;
+the maximized text box's pill at the place the conversation had as the box was maximized); a long conversation's rounds above
 the loaded rows read from its lean outline while the list is open (lean=1 pages by position up to the window), with no
 seen-ness or scroll changed and the list's view kept, and one older than the window jumped to; an old server's 400 quiet
 (the loaded rounds as before, asked once); a ☆ per row against a stub `opcItemStars` (a reply row's stars the final
@@ -3769,7 +3782,7 @@ his row, unstar while filtered) and the ★ filter listing only individually sta
 absent after toggling or reopening even when its reply remains starred (and the inverse); none
 without a store or before it answers. The phone sheet's height follows the ★ filter (opened ★-only on one starred row it
 fits that row; ★ off grows it to its cap with the newest in view; ★ on fits the row again), and a sheet opened ★-only
-before the outline grows to fit the starred rows the outline brings in above, the row in view unmoved. 📦 History cases on both devices cover Claude's heuristic including an interrupt,
+before the outline grows to fit the starred rows the outline brings in above (up to its cap), the row in view unmoved. 📦 History cases on both devices cover Claude's heuristic including an interrupt,
 OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordinary outline pages with no `lean`,
 all rounds seen and none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
 and unrelated/concurrent marks retained. `history-rounds.test.cjs` checks the shared rules, marker-less older bodies,

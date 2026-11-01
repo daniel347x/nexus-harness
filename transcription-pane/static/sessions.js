@@ -4405,10 +4405,11 @@
     //   id=opc-pane@historyRoundsPanel,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row, and the one under way, every row previewing its message's start and end; an unseen round marked as one unit (its reply row "● New", ringed red on a deep red ground; your message rows in it a red ● and the same ring) and the head's "N unseen" red while any is; the first unseen (its ring thicker) focused and in the list's view from your message above it, else the list at its newest. A row jumps to its message or round (jumpRound through showTurn); with an item-stars store (opcItemStars) each row has its own ☆ (your message, or the final reply) and the head a ★-only filter (only individually starred rows, never their unstarred question or reply, but every unseen round's rows stay listed), repainted on the store's notices; ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
+    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row, and the one under way, every row previewing its message's start and end; an unseen round marked as one unit (its reply row "● New", ringed red on a deep red ground; your message rows in it a red ● and the same ring) and the head's "N unseen" red while any is, a click on it (or Enter) bringing the first unseen round (its ring thicker) into view from your message above it; opened where you are in the conversation (placeRounds at readingPlace: the listed row nearest at or above the row across the middle of the viewport, else the first below, near the top with the next rows in view, and focused), else at its newest with ↓ Latest focused; a ★ tap places it there again. A row jumps to its message or round (jumpRound through showTurn); with an item-stars store (opcItemStars) each row has its own ☆ (your message, or the final reply) and the head a ★-only filter (only individually starred rows, never their unstarred question or reply, but every unseen round's rows stay listed), repainted on the store's notices; ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all seen marks this conversation's rows and rounds seen; ✕, Escape or a press outside only close it. The conversation stays visible beside it, so seen-ness is unchanged while it is open. Closed by any reset (another conversation, a reconnect).,
     // ]
     function roundsPanel(open,back=false) {
       const panel=$('history-rounds');if(!panel?.setAttribute || open===!!state.roundsShown)return;
+      state.roundsPlace=open?readingPlace():null;  // where you are in the conversation: the list opens there
       panel.hidden=!open;state.roundsShown=open?new Set():null;
       const list=$('history-rounds-list');if(open)list.replaceChildren();
       // A ☆ set anywhere (here, on the message, a rollback) repaints the open list (opcItemStars, when there is one).
@@ -4416,22 +4417,35 @@
       latestBadge();  // paints the open panel
       if(open)void historyOutline();  // the rounds not on the page join the list as their outline arrives
       if(open) {
-        const first=panel.querySelector('[data-state=first] button');
-        // The list's own scroll, never the conversation's: the first unseen round in view from its first row (your message
-        // that opened it), else the newest.
-        if(!first)list.scrollTop=list.scrollHeight;
-        else{const lead=list.querySelector('[data-round="'+CSS.escape(first.parentElement.dataset.round)+'"]') || first,r=first.getBoundingClientRect(),l=list.getBoundingClientRect(),top=lead.getBoundingClientRect().top;
-          if(top<l.top || r.bottom>l.bottom)list.scrollTop+=Math.round(top-l.top);}
-        (first || $('history-rounds-latest')).focus?.({preventScroll:true});
+        // The list's own scroll, never the conversation's: at your place (the row nearest at or above it, else the first
+        // below), that row focused; no place known, the newest and ↓ Latest focused.
+        const placed=globalThis.opcSeenLatest?.placeRounds?.(list,state.roundsPlace);
+        (placed?.querySelector('.round-jump') || $('history-rounds-latest')).focus?.({preventScroll:true});
       }
       else if(back && !$('history-latest-badge').hidden)$('history-latest-badge').focus?.({preventScroll:true});
+    }
+    // Your place in the conversation, where the rounds panel opens (seen-latest.js placeRounds): the row across the middle
+    // of the viewport (where showTurn centres a row it shows, so a round just clicked is the place), else the last row
+    // above that line, else the first; {seq, epoch}, or null with no row on screen (💬 hidden, no layout).
+    function readingPlace() {
+      const v=$('history-viewport');if(!state.session || typeof v?.getClientRects!=='function' || !v.getClientRects().length)return null;
+      const line=v.getBoundingClientRect().top+v.clientTop+v.clientHeight/2;
+      let above=null,below=null;
+      for(const row of state.rows.values()) {
+        if(!row.node?.isConnected || !Number.isSafeInteger(row.seq))continue;
+        const r=row.node.getBoundingClientRect();if(!r.height)continue;  // a row not displayed
+        if(r.top<=line){if(!above || row.seq>above.seq)above=row;}else if(!below || row.seq<below.seq)below=row;
+      }
+      const row=above || below;return row?{seq:row.seq,epoch:state.epoch ?? null}:null;
     }
     function paintRoundsPanel() {
       const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
       const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
       const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},you:role(state.session || {})==='subagent'?'Prompt':'You'}):0;
       $('history-rounds-empty').hidden=shown>0;text($('history-rounds-summary'),lib?lib.summary(s):'');
-      const sum=$('history-rounds-summary');if(sum?.dataset){if(s.total)sum.dataset.unseen='true';else delete sum.dataset.unseen;}  // red while any round is unseen
+      // Red while any round is unseen, and then a click target (Enter too) that brings the first unseen round into view.
+      const sum=$('history-rounds-summary');if(sum?.dataset){if(s.total)sum.dataset.unseen='true';else delete sum.dataset.unseen;
+        if(typeof sum.removeAttribute==='function'){if(s.total){sum.tabIndex=0;sum.title='Show the first unseen round';}else{sum.removeAttribute('tabindex');sum.removeAttribute('title');}}}
       text($('history-rounds-empty'),only?'No starred round here.':archived(state.session)?'No finished round in this conversation.':'No finished round here yet.');
       const filter=$('history-rounds-starred');if(filter?.setAttribute){filter.hidden=!store;filter.setAttribute('aria-pressed',String(only));}
       text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
@@ -5782,9 +5796,14 @@
         $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
         $('history-rounds-seen').onclick=()=>{if(state.session)seen().seenAll(roundsKey());roundsPanel(false,true);};
         // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds (and
-        // every unseen round, which the filter never hides), or all.
+        // every unseen round, which the filter never hides), or all, placed again at your place (seen-latest.js placeRounds).
         if($('history-rounds-starred'))$('history-rounds-starred').onclick=()=>{state.roundsStarred=!state.roundsStarred;
-          if(state.roundsShown){state.roundsShown=new Set();$('history-rounds-list').replaceChildren();paintRoundsPanel();}};
+          if(state.roundsShown){state.roundsShown=new Set();$('history-rounds-list').replaceChildren();paintRoundsPanel();
+            globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),state.roundsPlace);}};
+        // The head's red "N unseen": a click (or Enter / Space on it) brings the first unseen round into the list's view.
+        const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total)globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');};
+        if($('history-rounds-summary')){$('history-rounds-summary').onclick=firstUnseen;
+          $('history-rounds-summary').onkeydown=event=>{if(event.key==='Enter' || event.key===' '){event.preventDefault?.();firstUnseen();}};}
         doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target))roundsPanel(false);},true);
         doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape'){event.preventDefault?.();roundsPanel(false,true);}});
       }
