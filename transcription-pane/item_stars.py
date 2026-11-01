@@ -29,7 +29,7 @@ import oc_history_settings
 import mark_files
 
 SCHEMA = 1
-NOTE_LIMIT = 500
+NOTE_LIMIT = 16000
 EXCERPT = 200
 LOOK_BACK = 50          # rows read before a message's position, so a message spanning several rows is saved whole
 LABEL_FIELDS = {'title': 400, 'role': 40, 'program': 6, 'managerSession': 80}
@@ -184,7 +184,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The ☆ Library item store with the loader's WSL lock: strict index reads fail I/O mutations and preserve unparseable bytes before starting empty. Star keeps first evidence or restores retained entries exactly; verified bodies precede index publication. Unstar retains entry/body and note edits active entries; no cap/expiry/confirmation.,
+#   comment=The ☆ Library item store with the loader's WSL lock: strict index reads fail I/O mutations and preserve unparseable bytes before starting empty. Star keeps first evidence or restores retained entries exactly; verified bodies precede index publication. Unstar retains entry/body; a note (multi-line, up to 16,000 characters) is edited on an active or a retained entry, so it outlives the star; no cap/expiry/confirmation.,
 # ]
 class ItemStars:
     """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
@@ -232,6 +232,12 @@ class ItemStars:
     def all(self):
         with self.lock:
             return {key: dict(entry) for key, entry in self._read()['stars'].items()}
+
+    def retained_notes(self):
+        """{key: note} for the unstarred (retained) entries that carry a note, so a note outlives its star in the page."""
+        with self.lock:
+            return {key: entry['note'] for key, entry in self._read()['retained'].items()
+                    if isinstance(entry.get('note'), str) and entry['note']}
 
     def get(self, key):
         """(entry, 'active' | 'retained') or (None, None)."""
@@ -354,16 +360,20 @@ class ItemStars:
         return self._change(change)
 
     def note(self, key, note):
-        """Set ('' clears) the one-line note of an active star; False for a key that is not starred."""
+        """Set ('' clears) the note of an active or a retained (unstarred) entry, line breaks kept as \\n; False for a
+        key never saved. A retained entry's note comes back with it on re-star."""
         item_keys.parse(key)
-        if not isinstance(note, str) or len(note) > NOTE_LIMIT or '\n' in note or '\r' in note:
-            raise ValueError(f'a note is one line of at most {NOTE_LIMIT} characters')
-        note = note.strip()
+        if not isinstance(note, str):
+            raise ValueError('a note is text')
+        note = note.replace('\r\n', '\n').replace('\r', '\n').strip()
+        if len(note) > NOTE_LIMIT:
+            raise ValueError(f'a note is at most {NOTE_LIMIT} characters')
 
         def change(index):
-            entry = index['stars'].get(key)
-            if entry is None:
+            name = 'stars' if key in index['stars'] else 'retained' if key in index['retained'] else None
+            if name is None:
                 return False, False
+            entry = index[name][key]
             if (entry.get('note') or '') == note:
                 return True, False
             updated = dict(entry)
@@ -371,7 +381,7 @@ class ItemStars:
                 updated['note'] = note
             else:
                 updated.pop('note', None)
-            index['stars'][key] = updated
+            index[name][key] = updated
             return True, True
 
         return self._change(change)

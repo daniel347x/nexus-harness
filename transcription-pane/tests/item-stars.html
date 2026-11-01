@@ -30,7 +30,8 @@
   const route=(S,url,init)=>{
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),of=key=>key.slice(5,key.indexOf('@'));
     const ok=data=>({status:200,data}),err=(status,code,error)=>({status,data:{schemaVersion:1,status:code,error:error || code}});
-    const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || null,revision:String(S.rev),stars:S.stars});
+    const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
+    const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || S.retained[key] || null,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});
     if(u.pathname==='/api/item-stars/resolve'){const session=of(q.key),uuid=session.slice('claude:cc-'.length),a=S.archives[session];
       if(q.reader){const reader=JSON.parse(q.reader);S.readerCalls.push(reader);
         const E=reader.backend==='history'?S.archives[reader.address[0]]?.events:S.trimmed[session]?null:S.readers[JSON.stringify(reader)];
@@ -42,11 +43,11 @@
         history:a?{key:session,sessionRef:a.sessionRef,scopeRef:a.scopeRef,title:a.title}:null});}
     if(!init?.method || init.method==='GET'){
       if(q.key){const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
-      return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars});
+      return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});
     }
     const body=JSON.parse(init.body);S.posts.push(body);
     if(S.fail){S.fail--;return err(409,'changed','that message is no longer where it was');}
-    if('note' in body){const e=S.stars[body.key];if(!e)return err(404,'missing');if(body.note)e.note=body.note;else delete e.note;S.rev++;return ok(reply(body.key));}
+    if('note' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return err(404,'missing');if(body.note)e.note=body.note;else delete e.note;S.rev++;return ok(reply(body.key));}
     if(body.starred===false){if(S.stars[body.key]){S.retained[body.key]=S.stars[body.key];delete S.stars[body.key];S.rev++;}return ok(reply(body.key));}
     if(S.stars[body.key])return ok({...reply(body.key),saved:'existing'});
     if(S.retained[body.key]){S.stars[body.key]=S.retained[body.key];delete S.retained[body.key];S.rev++;return ok({...reply(body.key),saved:'restored'});}
@@ -69,10 +70,10 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','item-stars.js'].map(read));
+      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css'].map(read));
     // ---------------------------------------------------------------- the phone (/m): Managers A (selected) and B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -124,8 +125,8 @@
       };
     `;
     const frame=document.getElementById('phone');
-    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style></head>')
-      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,itemStars,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+'</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,noteEditor,itemStars,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
     const chat=()=>api.shown?.() || (api.state.viewing?api.state.viewing.chat:api.state.chat),settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
@@ -229,20 +230,51 @@
     check('phone: ⧉ For a Manager copies what was flagged, where, when and the key ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',
       phoneFixture.clip.startsWith("**★ Starred message** · Dan's")&&phoneFixture.clip.includes('session `cc-'+ua+'`')&&phoneFixture.clip.includes('`'+userKey+'`')&&
       phoneFixture.clip.includes('> Please check the build'));
-    // Note: one line of his own, shown in the list.
+    // Note: the Edit Note window over the whole sheet (note-editor.js), several lines of his own, shown whole on the entry.
+    const editor=()=>d.querySelector('.opc-note-editor');
     item(userKey).querySelector('.opc-stars-note-edit').click();await sleep(20);
-    const noteInput=item(userKey).querySelector('.opc-stars-noteedit input');noteInput.value='ask about flaky tests';
-    item(userKey).querySelector('.opc-stars-noteedit').requestSubmit();await until(()=>item(userKey)?.querySelector('.opc-stars-note'),'note');
-    check('phone: a note is saved (one POST) and shown on the entry',PS.posts.at(-1).note==='ask about flaky tests'&&item(userKey).querySelector('.opc-stars-note').textContent==='📝 ask about flaky tests');
+    const eb=editor()?.getBoundingClientRect();
+    check('phone: Note opens the Edit Note window over the whole screen, on the page body (not inside the list), focused '+JSON.stringify(eb&&[eb.top,eb.height,editor().dataset.layout]),
+      !!editor()&&editor().parentNode===d.body&&!sheet.contains(editor())&&editor().dataset.layout==='sheet'&&eb.top<=1&&eb.height>=w.innerHeight-2&&
+      d.activeElement===editor().querySelector('textarea')&&!sheet.querySelector('input:not(.opc-stars-filter), textarea'));
+    // The keyboard coming up: m.js's own visual-viewport values shrink the window with the screen, Save above the keyboard.
+    w.visualViewport.height=w.innerHeight-320;w.visualViewport.dispatchEvent(new w.Event('resize'));await sleep(10);
+    const kb=editor().getBoundingClientRect(),kbSave=editor().querySelector('.opc-note-save').getBoundingClientRect();
+    check('phone: with the keyboard up the window is the visible screen above it (m.js --m-viewport-height), Save on screen '+JSON.stringify([kb.top,kb.height,Math.round(kbSave.bottom),w.innerHeight-320]),
+      kb.top<=1&&Math.abs(kb.height-(w.innerHeight-320))<=1&&kbSave.bottom<=w.innerHeight-320&&kbSave.top>kb.top);
+    w.visualViewport.height=w.innerHeight;w.visualViewport.dispatchEvent(new w.Event('resize'));await sleep(10);
+    const noteBox=editor().querySelector('textarea');noteBox.value='ask about flaky tests\nand the retry count';noteBox.dispatchEvent(new w.Event('input',{bubbles:true}));
+    // A background index change repaints the list under the window (another entry's note arrives): the text is untouched.
+    PS.stars[bKey].note='background edit';PS.rev++;await w.opcItemStars.refresh();await sleep(30);
+    check('phone: the list repainting under the window leaves its text alone',item(bKey)?.querySelector('.opc-stars-note')?.textContent==='📝 background edit'&&
+      w.opcNoteEditor.text()==='ask about flaky tests\nand the retry count'&&d.activeElement===editor()?.querySelector('textarea'));
+    delete PS.stars[bKey].note;PS.rev++;await w.opcItemStars.refresh();await sleep(10);
+    const notePosts=PS.posts.length;editor().querySelector('.opc-note-save').click();await until(()=>!editor()&&item(userKey)?.querySelector('.opc-stars-note'),'note');
+    const shownNote=item(userKey).querySelector('.opc-stars-note');
+    check('phone: Save posts the note once, multi-line, and the entry shows it whole on two lines ['+JSON.stringify(shownNote.textContent)+']',PS.posts.length===notePosts+1&&
+      PS.posts.at(-1).note==='ask about flaky tests\nand the retry count'&&shownNote.textContent==='📝 ask about flaky tests\nand the retry count'&&
+      w.getComputedStyle(shownNote).whiteSpace==='pre-wrap'&&shownNote.getBoundingClientRect().height>25);
+    phoneFixture.clip='';item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
+    check('phone: ⧉ Manager indents a multi-line note under its bullet ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',phoneFixture.clip.includes('\n- Note: ask about flaky tests\n  and the retry count\n- Key:'));
+    phoneFixture.clip='';
     // Unstar keeps the entry listed until close; Star again restores it exactly (no ref sent: never read again).
     item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>!w.opcItemStars.isStarred(userKey),'unstar');await sleep(20);
     const after=item(userKey);
     check('phone: Unstar keeps the entry listed, dimmed; the head ☆ goes back to ☆',after?.dataset.unstarred==='true'&&
       starOf('Please check the build').textContent==='☆'&&PS.posts.at(-1).starred===false);
     record('phone: an unstarred entry offers the short ☆ Star ['+after?.querySelector('.opc-stars-toggle')?.textContent+']',after?.querySelector('.opc-stars-toggle')?.textContent==='☆ Star');
-    after.querySelector('.opc-stars-toggle').click();await until(()=>w.opcItemStars.isStarred(userKey),'star again');await sleep(20);
-    check('phone: Star again restores it exactly (no ref sent), note kept ',PS.posts.at(-1).starred===true&&!('ref' in PS.posts.at(-1))&&
-      item(userKey)?.dataset.unstarred!=='true'&&PS.stars[userKey].note==='ask about flaky tests'&&starOf('Please check the build').textContent==='★');
+    // Unstarred, the note stays on the entry and its Note still edits it (the store's retained entry).
+    check('phone: an unstarred entry keeps its note and its Note button ['+texts(after,'.opc-stars-actions button').join('|')+']',
+      after.querySelector('.opc-stars-note')?.textContent==='📝 ask about flaky tests\nand the retry count'&&texts(after,'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|☆ Star');
+    after.querySelector('.opc-stars-note-edit').click();await sleep(20);
+    editor().querySelector('textarea').value='ask about flaky tests\nand the retry count\n\nstill open';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
+    editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'retained note saved');await sleep(20);
+    check('phone: an unstarred entry\'s note is saved (the retained entry\'s) and shown on it',PS.posts.at(-1).note==='ask about flaky tests\nand the retry count\n\nstill open'&&
+      PS.retained[userKey]?.note==='ask about flaky tests\nand the retry count\n\nstill open'&&item(userKey)?.dataset.unstarred==='true'&&
+      item(userKey).querySelector('.opc-stars-note')?.textContent==='📝 ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);
+    item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>w.opcItemStars.isStarred(userKey),'star again');await sleep(20);
+    check('phone: Star again restores it exactly (no ref sent), with the note as last edited',PS.posts.at(-1).starred===true&&!('ref' in PS.posts.at(-1))&&
+      item(userKey)?.dataset.unstarred!=='true'&&PS.stars[userKey].note==='ask about flaky tests\nand the retry count\n\nstill open'&&starOf('Please check the build').textContent==='★');
 
     // The reader: a message's Markdown rendered (Source shows it exactly); a call's JSON prettified with a multi-line
     // string as a readable document block; the choices and the reader's scroll kept through the list's repaints.
@@ -402,8 +434,8 @@
         return new Response(JSON.stringify(data));};
     `;
     const desk=document.getElementById('claude-sessions-frame');
-    desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+    desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,noteEditor,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('item-stars');

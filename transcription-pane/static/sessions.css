@@ -489,7 +489,12 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-rename-input { display:block; grid-column:1; grid-row:1; width:auto; margin:3px 4px 3px var(--row-gutter); font:inherit; font-weight:600; background:var(--surface-3); color:var(--text); border:1px solid var(--focus); border-radius:4px; padding:2px 6px; }
 /* A session's note: part of the row, under its tap target, whole and with its line breaks. Selectable, for copying. */
 .session-note-block { margin:0 4px 4px calc(var(--row-gutter) - 2px + var(--row-cont-indent)); color:#ffe3a3; font-size:var(--side-meta-fs); line-height:1.35; cursor:text; -webkit-user-select:text; user-select:text; -webkit-touch-callout:default; }
-.session-note-text { white-space:pre-wrap; overflow-wrap:anywhere; }
+.session-note-text { flex:1 1 auto; min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+/* The note's ✎ opens the Edit Note window (note-editor.js); it sits beside the text, never selected with it. */
+.session-note-block { display:flex; align-items:flex-start; gap:6px; }
+.session-note-pencil { flex:none; min-width:22px; min-height:22px; display:inline-flex; align-items:center; justify-content:center; border-radius:5px; color:var(--text-dim); cursor:pointer; -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
+.session-note-pencil::before { content:'✎'; }
+.session-note-pencil:hover, .session-note-pencil:focus-visible { color:#ffe3a3; background:var(--surface-hi); outline:none; }
 .child-list > .session-note-block { margin:0 6px 3px; }
 .session-twin { display:block; margin:0 0 3px calc(var(--row-gutter) - 2px + var(--row-cont-indent)); width:max-content; max-width:calc(100% - var(--row-gutter) + 2px - var(--row-cont-indent)); cursor:pointer; font-size:var(--fs-micro); color:var(--link); opacity:.75; border-radius:3px; padding:0 4px; }
 .session-twin:hover,.session-twin:focus-visible { opacity:1; background:var(--surface-3); }
@@ -952,9 +957,9 @@ body.embedded > header { display: none; }
 #item-stars .opc-stars-what { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #item-stars :is(.opc-stars-when, .opc-stars-where) { font-size:var(--fs-small,12px); color:var(--text-dim); overflow-wrap:anywhere; }
 #item-stars .opc-stars-excerpt { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere; color:var(--text-2); }
-#item-stars .opc-stars-note { color:#ffe3a3; overflow-wrap:anywhere; }
-#item-stars :is(.opc-stars-actions, .opc-stars-noteedit) { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
-#item-stars .opc-stars-noteedit input { flex:1 1 16em; cursor:text; }
+/* A note: whole, multi-line, always shown (the Edit Note window, note-editor.js, edits it). */
+#item-stars .opc-stars-note { color:#ffe3a3; white-space:pre-wrap; overflow-wrap:anywhere; }
+#item-stars .opc-stars-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, through the tool inspector's tool-reading.js), the
    toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
 #item-stars .opc-stars-reading { display:flex; flex-direction:column; gap:5px; min-width:0; margin-top:6px; }

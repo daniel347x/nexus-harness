@@ -446,8 +446,10 @@ under it; a closed parent still hides what is under it, as does a closed section
 not keep a session in the live list the way a star does. The independent `SessionNotes` store writes only the Library's
 `app-marks/session-notes.json`, keyed by the same permanent `session:` key as the star, with its WSL lock, so a note
 outlives an unstar and needs no star; trimming, archiving and rebuilding never touch it, and the key lines up again
-after a restore. Both sources read it on the ordinary sidebar cycle. A note is written only through the route so far;
-the editor comes with the Edit Note window.
+after a restore. Both sources read it on the ordinary sidebar cycle. **⋯ → 📝 Note** (beside Star, on every row with a
+permanent key, live and History) and the note's **✎** open the Edit Note window (*The Edit Note window* below); Save posts
+`/api/session-notes` (`saveSessionNote`, an empty note clears it), shown on the row at once, and a read already under
+way cannot bring the old note back.
 **Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
 forgettable**, grey for **Not yet judged**, and ordinary gold for **Running**. A program heading
 with a local card has **📇** in its **⋯** menu: one click opens its short **Purpose · Result · Owed**
@@ -1033,8 +1035,9 @@ handling; no cross-origin OPTIONS grant; no-store):
   kept (CRLF stored as LF), outer whitespace trimmed. An edit keeps the first `pinned_at`; an empty note deletes the
   entry. Same `/m` origin policy as stars; no query or confirmation. No star, Cards, live-universe or trim effect and
   no liveness pruning.
-- `GET /api/item-stars` — `{schemaVersion:1,revision,stars:{key:entry}}`, the active ☆ item favorites (single
-  messages and tool calls) from `item-favorites/index.json` in the Manager Library (settings `library_dir`; the
+- `GET /api/item-stars` — `{schemaVersion:1,revision,stars:{key:entry},retainedNotes:{key:note}}`, the active ☆ item
+  favorites (single messages and tool calls), plus the notes of unstarred (retained) entries, from
+  `item-favorites/index.json` in the Manager Library (settings `library_dir`; the
   lock file stays in WSL `lock_dir`). `?rev=R` answers `{unchanged:true}` while the index is the same;
   `?key=K` answers one star's `entry` and its saved `body`. An entry holds `pinned_at`, `kind` (message|call),
   `session`, `role`, `tool`, `status`, `time`, a 200-character `excerpt`, `availability`
@@ -1045,8 +1048,9 @@ handling; no cross-origin OPTIONS grant; no-store):
   ACK) and answers the index; an already starred key keeps its first copy, a retained one is restored exactly.
   `{schemaVersion:1,key,starred:true}` with no `ref` (the ★ list's Star again) only restores a retained star (404
   `missing` for a key never saved; nothing is read). `{schemaVersion:1,key,starred:false}` moves the entry and body to
-  `retained`; `{schemaVersion:1,key,note}` sets the
-  one-line note (`""` clears). `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
+  `retained`; `{schemaVersion:1,key,note}` sets the note of an active or a retained entry (multi-line, CRLF stored as LF,
+  outer whitespace trimmed, at most 16,000 characters; `""` clears; 404 `missing` for a key never starred). Every POST
+  reply carries `stars` and `retainedNotes`. `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
   (`live`: an OpenCode session that still answers, or a Claude identity for the page's own list; `history`: its
   📦 archived copy; neither: only the saved copy remains). A Claude host's `forget` tombstone is not live, even
   before History records `prunedAt`. With `reader=` (JSON `{backend,address}`, where `address` is
@@ -2211,7 +2215,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   /m's sheet), the desktop ribbon's ★ Starred (This conversation) and its global ⋯ (All): a full-screen sheet on the
   phone, a pop-over on the desktop (`item-stars.js` `openList`, one renderer). This conversation / This program / All
   (This program only where the conversation's program is known), a text filter, newest star first. Each entry: 🔧 tool ·
-  status or 💬 who, the excerpt, where and when, its note; collapsed, that is all it shows. Tapping it opens the saved
+  status or 💬 who, the excerpt, where and when, its note (whole, multi-line, yellow); collapsed, that is all it shows. Tapping it opens the saved
   copy in the tool inspector's reader (`tool-reading.js`, as the phone's tool view uses it; `item-stars.js`
   `savedReader`): a call's Input and Output as two regions (size, caption and an exact Copy each), a message's text with
   its Markdown rendered. On top: **Readable · Pretty · Raw** (a call, where they change something) or **Rendered ·
@@ -2219,8 +2223,10 @@ program ★ and trimming: a starred item never keeps its program or conversation
   screen in the phone's sheet, a large panel over the desktop pop-over; Close, Escape or a press outside returns to the
   list). The choices are the entry's while the list is open: a repaint keeps them and each reader's scroll, and waits for
   a text selection in the list to end. Below: **Show** (in conversation); **⧉ Manager** copies a Markdown block (what,
-  where with its session id and program, when, the note, the key, the excerpt); **Note** sets one line; **★ Unstar**
-  keeps the entry listed, dimmed, until the list closes, and **☆ Star** restores it exactly (saved copy and note).
+  where with its session id and program, when, the note (a multi-line note indented under its bullet), the key, the
+  excerpt); **Note** opens the Edit Note window (`editNote`, below); **★ Unstar** keeps the entry listed, dimmed, until the
+  list closes, its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
+  edited). A never-starred call still needs its ☆ first; re-starring brings its note back.
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   without ever changing the Send target or the draft: on `/m` another Manager opens as a viewed session (✕ returns; its
   own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
@@ -2233,6 +2239,28 @@ program ★ and trimming: a starred item never keeps its program or conversation
   has no page or elapsed-time cutoff. If the item is truly absent, it says so; a conversation no longer live (including
   a still-listed Claude trim tombstone) opens its 📦 History copy. Found nowhere, the saved copy remains.
 - **Activation:** server routes and stamping need the pane-server restart; the page parts need a reload.
+
+### The Edit Note window (session notes and starred items)
+
+One window edits every note (`static/note-editor.js` and `.css`, `opcNoteEditor.open`): a session's (⋯ → 📝 Note or the
+note's ✎ in Programs) and a starred or unstarred item's (Note in the ★ list). It is created on the page's body when it
+opens and removed when it closes, so it is never left hidden over the page and no redraw of the Programs tree or the ★ list
+touches its text. **Phone:** the whole visible screen, on the same `--m-viewport-top` / `--m-viewport-height` that keep the
+★ sheet and the maximized text box above the keyboard; the Programs frame asks `/m` to open it (as it does for ★ Starred),
+and focus goes into the box at once so the keyboard comes up. **Desktop:** a large panel over the page. Notes are
+multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
+why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the ★ list's own Escape) and closes it
+keeping unsaved text; Ctrl/⌘+Enter saves. Unsaved text stays on that device (localStorage, per note) until Save or Cancel,
+and the next open offers it back, saying so.
+
+**Refine** in the window cleans the selection, or the whole note; **After ---** only the part after the last `---` line
+(the shared passage rule, `opcRefineCore.passage`, also behind the phone's and desktop's own Refine). It is browser-only:
+`opcRefineCore.buildRequest` with this browser's saved Refine prompts and dictionary and **no conversation context** (the
+rest of the note goes as draft before/after), then `callWithRetry` with the saved provider, model, key and thinking (the
+desktop editor's own settings when the page has them, `opcRefineSettings`). The box is read-only while it runs and the
+pressed button reads **Cancel Refine**; one **Undo** (then Redo) swaps back. Nothing is saved until Save, and there is no
+Send. With no key it says plainly that Refine is not set up and where the key goes (phone: Chat → Refine setup; desktop:
+the editor's ⚙ Refine settings).
 
 ## Read Aloud (🔊 on a conversation turn)
 
@@ -3676,6 +3704,13 @@ History/live-scope selector after restoring the header (no scope shortcuts in th
 note on the row (yellow, whole, outside the tap target, surviving Unstar and Star) and the selection hold on redraws;
 `sidebar-folds` and `phone-programs` check a noted row against quiet bars, and `phone-programs` the reading position around a
 tall note. `test_session_notes.py` and `test_session_note_routes.py` hold the store, the route and its life cycle.
+`sidebar-favorites` also holds the Edit Note window on session rows, desktop and phone (✎ and ⋯ → 📝 Note, the window in the
+editor page or around the Programs frame over the whole visible screen, redraws while it is open, Save end to end with a
+read started before the save unable to bring the old note back, an empty note clearing it). `note-editor` checks the window
+alone: open, Save, a failed save, Cancel, Escape heard first, unsaved text kept and offered back, removed on close, the
+phone's viewport values, and Refine on the selection, the whole note and After --- (the exact request, no conversation),
+Cancel, Undo/Redo and the no-key warning, with the model call stubbed. `item-stars` adds Note in the ★ list (multi-line,
+the list repainting under the window, an unstarred entry's note, ⧉ Manager's indented note, the keyboard-up viewport).
 `sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.
 `sidebar-folds` checks program ⊞, both states of the desktop row ◉, row ⊞ and compact action-rail
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in

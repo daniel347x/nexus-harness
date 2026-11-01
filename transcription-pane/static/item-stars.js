@@ -3,12 +3,14 @@
 // refresh(). Pages pass a row's or call's server-stamped star {key, ref} and never build or parse a key. The module owns
 // its refresh cadence (every 10 s while the page is visible, and on becoming visible) and its own short note; a 404
 // (an older pane server) hides every ☆ for good. One tap, no confirmation; a failed save rolls the ★ back and says why.
-// It also draws the ★ Starred list (openList) for both pages; each page supplies its own read-only reveal.
+// It also draws the ★ Starred list (openList) for both pages; each page supplies its own read-only reveal. A note
+// (noteOf) belongs to a starred or an unstarred (retained) item alike, and is edited in the Edit Note window (editNote).
 (function () {
   'use strict';
   const ROUTE = '/api/item-stars', CADENCE_MS = 10000;
-  const stars = new Map(), listeners = new Set(), buttons = new Set(), queues = new Map();
+  const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), queues = new Map();
   let revision = null, loaded = false, gone = false, timer = null, contextOf = null, noteNode = null, noteTimer = null, ready = null;
+  let retainedKnown = false;  // an older pane server sends no retainedNotes: an unstarred entry then keeps the note it had
   const readyOnce = new Promise(resolve => { ready = resolve; });
 
   function validStar(star) { return !!star && typeof star.key === 'string' && star.key.startsWith('item:'); }
@@ -25,16 +27,33 @@
     if (!response.ok) { const e = new Error(data.error || 'HTTP ' + response.status); e.status = response.status; e.code = data.status; throw e; }
     return data;
   }
-  // Adopt the server's active index; answers the keys whose starred state or entry changed.
-  function adopt(next) {
-    const changed = new Set();
+  // Adopt the server's active index and its retained entries' notes (data.stars, data.retainedNotes); answers the keys
+  // whose starred state, entry or note changed.
+  function adopt(data) {
+    const next = data?.stars && typeof data.stars === 'object' ? data.stars : {}, changed = new Set();
     for (const key of stars.keys()) if (!(key in next)) changed.add(key);
     for (const [key, entry] of Object.entries(next)) {
       if (JSON.stringify(stars.get(key)) !== JSON.stringify(entry)) changed.add(key);
     }
     stars.clear();
     for (const [key, entry] of Object.entries(next)) stars.set(key, entry);
+    const notes = data?.retainedNotes && typeof data.retainedNotes === 'object' ? data.retainedNotes : null;
+    if (notes) {
+      retainedKnown = true;
+      for (const key of retainedNotes.keys()) if (!(key in notes)) changed.add(key);
+      for (const [key, note] of Object.entries(notes)) if (typeof note === 'string' && retainedNotes.get(key) !== note) changed.add(key);
+      retainedNotes.clear();
+      for (const [key, note] of Object.entries(notes)) if (typeof note === 'string') retainedNotes.set(key, note);
+    }
     return changed;
+  }
+  // An item's note, starred or not ('' for none); fallback is what an unstarred entry had when an older server sends no
+  // retained notes.
+  function noteOf(key, fallback = '') {
+    const entry = stars.get(key);
+    if (entry && !entry.pending) return typeof entry.note === 'string' ? entry.note : '';
+    if (retainedNotes.has(key)) return retainedNotes.get(key);
+    return retainedKnown ? '' : (typeof fallback === 'string' ? fallback : '');
   }
   async function refresh() {
     if (gone) return;
@@ -43,7 +62,7 @@
       const first = !loaded; loaded = true; api.available = true;
       if (data.unchanged) { if (first) paintAll(); ready(true); return; }
       revision = typeof data.revision === 'string' ? data.revision : null;
-      const changed = adopt(data.stars && typeof data.stars === 'object' ? data.stars : {});
+      const changed = adopt(data);
       if (first) paintAll();
       emit(changed); ready(true);
     } catch (e) {
@@ -63,8 +82,9 @@
     const key = star.key, before = queues.get(key) || Promise.resolve();
     const run = before.then(async () => {
       if (isStarred(key) === on) return true;
-      const previous = stars.get(key);
-      if (on) stars.set(key, {pending: true, kind: key.includes('/', key.indexOf('@')) ? 'call' : 'message'}); else stars.delete(key);
+      const previous = stars.get(key), keptNote = retainedNotes.get(key);
+      if (on) stars.set(key, {pending: true, kind: key.includes('/', key.indexOf('@')) ? 'call' : 'message'});
+      else { stars.delete(key); if (previous?.note) retainedNotes.set(key, previous.note); }  // its note stays on screen
       emit(new Set([key]));
       try {
         // A row's star carries its ref (read again and saved); the ★ list's Star again has none (a retained star restored).
@@ -74,11 +94,12 @@
         if (label) body.label = label;
         const data = await call(ROUTE, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
         revision = typeof data.revision === 'string' ? data.revision : null;
-        emit(adopt(data.stars || {}));
+        emit(adopt(data));
         showNote(on ? 'Starred · saved' : 'Unstarred · kept in the ★ list’s history', false);
         return true;
       } catch (e) {
         if (previous) stars.set(key, previous); else stars.delete(key);
+        if (keptNote === undefined) retainedNotes.delete(key); else retainedNotes.set(key, keptNote);
         emit(new Set([key]));
         showNote((on ? 'Star not saved: ' : 'Unstar not saved: ') + (e.message || 'unknown error'), true);
         return false;
@@ -142,14 +163,34 @@
     noteNode.textContent = text; noteNode.dataset.error = String(!!error); noteNode.hidden = false;
     clearTimeout(noteTimer); noteTimer = setTimeout(() => { noteNode.hidden = true; }, error ? 6000 : 2200);
   }
+  // Saves a starred or an unstarred (retained) item's note, multi-line ('' clears it); rejects with the server's reason.
+  async function saveNote(key, text) {
+    const data = await call(ROUTE, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({schemaVersion: 1, key, note: String(text || '')})});
+    revision = typeof data.revision === 'string' ? data.revision : null;
+    emit(adopt(data));
+    return true;
+  }
   async function note(key, text) {
-    try {
-      const data = await call(ROUTE, {method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({schemaVersion: 1, key, note: String(text || '')})});
-      revision = typeof data.revision === 'string' ? data.revision : null;
-      emit(adopt(data.stars || {}));
-      return true;
-    } catch (e) { showNote('Note not saved: ' + e.message, true); return false; }
+    try { return await saveNote(key, text); } catch (e) { showNote('Note not saved: ' + e.message, true); return false; }
+  }
+  // The Edit Note window (note-editor.js): this page's own, else the page around it (the phone's Programs frame).
+  function noteEditor() {
+    if (globalThis.opcNoteEditor?.open) return globalThis.opcNoteEditor;
+    try { return globalThis.parent !== globalThis && globalThis.parent?.opcNoteEditor?.open ? globalThis.parent.opcNoteEditor : null; } catch (_) { return null; }
+  }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.editNote,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note: the current note, multi-line; Save posts it (saveNote; empty clears) and the list and every subscriber repaint from the store's reply. A failed save keeps the window open with the text and says why. False where the page has no editor or no item store.,
+  // ]
+  function editNote(key, entry = null) {
+    const editor = noteEditor();
+    if (!editor || !api.available || typeof key !== 'string' || !key.startsWith('item:')) return false;
+    const e = entry || stars.get(key) || {};
+    return editor.open({title: '📝 Note · ' + what(e), subtitle: place(e), text: noteOf(key, e.note), key,
+      save: text => saveNote(key, text)});
   }
   function body(key) { return call(ROUTE + '?' + new URLSearchParams({key})); }
   function resolve(key, reader = null) {
@@ -183,14 +224,16 @@
     const l = entry.label || {};
     return [l.title, l.role && l.role !== l.title ? l.role : null, l.program ? '[ap:' + l.program + ']' : null].filter(Boolean).join(' · ') || entry.session;
   }
-  // ⧉ For a Manager: what was flagged, where (its session id, program), when, the note, the key and the excerpt.
+  // ⧉ For a Manager: what was flagged, where (its session id, program), when, the note (a multi-line note indented under
+  // its bullet), the key and the excerpt.
   function forManager(key, entry) {
     const l = entry.label || {}, sid = String(entry.session || '').replace(/^(claude|opencode):/, '');
     const lines = [entry.kind === 'call' ? '**★ Starred tool call** · ' + (entry.tool || 'tool') + (entry.status ? ' · ' + entry.status : '') :
       '**★ Starred message** · ' + (entry.role === 'user' ? "Dan's" : (l.role || 'the answer')),
       '- Where: ' + [l.title, l.role && l.role !== l.title ? l.role : null, 'session `' + sid + '`', l.program ? 'program [ap:' + l.program + ']' : null].filter(Boolean).join(' · '),
       '- When: ' + (clock(entry.time) || 'time not recorded') + ' (starred ' + clock(entry.pinned_at) + ')'];
-    if (entry.note) lines.push('- Note: ' + entry.note);
+    const note = noteOf(key, entry.note);
+    if (note) lines.push('- Note: ' + note.split('\n').join('\n  '));
     lines.push('- Key: `' + key + '`');
     const excerpt = String(entry.excerpt || '').trim();
     if (excerpt) lines.push('', ...excerpt.split('\n').map(line => '> ' + line));
@@ -390,8 +433,8 @@
   }
   function scoped(here) {
     const filter = list.filter.trim().toLowerCase(), rows = new Map([...list.gone, ...entries()]);
-    return [...rows].filter(([, e]) => (list.scope === 'all' || (list.scope === 'conversation' ? e.session === here.session :
-      !!here.program && e.label?.program === here.program)) && (!filter || [what(e), e.excerpt, e.note, e.label?.title, e.label?.role,
+    return [...rows].filter(([key, e]) => (list.scope === 'all' || (list.scope === 'conversation' ? e.session === here.session :
+      !!here.program && e.label?.program === here.program)) && (!filter || [what(e), e.excerpt, noteOf(key, e.note), e.label?.title, e.label?.role,
       e.label?.program, e.session].filter(Boolean).join(' ').toLowerCase().includes(filter))).sort((a, b) => (b[1].pinned_at || 0) - (a[1].pinned_at || 0));
   }
   function loadBody(key) {
@@ -402,11 +445,11 @@
   }
   function paintList(force = false) {
     if (!list) return;
-    const host = list.host, doc = host.ownerDocument, typing = doc.activeElement?.closest?.('.opc-stars-noteedit');
-    // Never rebuilt under a finger or a note being typed: the press's lift (or the note losing focus) repaints. Nor under
-    // a text selection in the list, which the rebuild would drop: its end (selectionchange) repaints. A deliberate tap
-    // (open an entry, Note, a scope) forces it.
-    if (!force && (list.pressed || (typing && host.contains(typing)) || selecting(list.items))) { list.dirty = true; return; }
+    const host = list.host, doc = host.ownerDocument;
+    // Never rebuilt under a finger: the press's lift repaints. Nor under a text selection in the list, which the rebuild
+    // would drop: its end (selectionchange) repaints. A deliberate tap (open an entry, a scope) forces it. A note is edited
+    // in the Edit Note window on the page's body, outside the list, so no repaint can touch it.
+    if (!force && (list.pressed || selecting(list.items))) { list.dirty = true; return; }
     list.dirty = false;
     const here = list.here?.() || {}, el = maker(doc);
     for (const button of list.scopes.children) {
@@ -437,9 +480,11 @@
     head.title = open ? 'Close this entry' : 'Open it: the saved copy, kept whole when you starred it, and its buttons';
     const line = el('span', undefined, 'opc-stars-line'); line.append(el('span', what(entry), 'opc-stars-what'), el('span', clock(entry.time), 'opc-stars-when'));
     head.append(line, el('span', entry.excerpt || '(no text)', 'opc-stars-excerpt'), el('span', place(entry) + (off ? ' · unstarred' : ''), 'opc-stars-where'));
-    if (entry.note) head.append(el('span', '📝 ' + entry.note, 'opc-stars-note'));
+    // The note, whole and multi-line, on every entry, opened or not (a starred one's, or an unstarred one's kept note).
+    const note = noteOf(key, entry.note);
+    if (note) head.append(el('span', '📝 ' + note, 'opc-stars-note'));
     head.addEventListener('click', () => {
-      if (list.open.has(key)) { list.open.delete(key); if (list.editing === key) list.editing = null; } else { list.open.add(key); loadBody(key); }
+      if (list.open.has(key)) list.open.delete(key); else { list.open.add(key); loadBody(key); }
       paintList(true);
     });
     li.append(head);
@@ -461,39 +506,28 @@
       'Show in conversation: open its conversation read-only at exactly this item; Send and your draft stay as they are');
     const copy = act('⧉ Manager', 'opc-stars-copy', async () => { copy.textContent = await copyText(forManager(key, entry), doc) ? '✓ Copied' : 'Copy failed'; },
       'Copy for a Manager: a Markdown block with what was flagged, where, when, the note and the key');
-    if (!off) act('Note', 'opc-stars-note-edit', () => {
-      list.editing = list.editing === key ? null : key; paintList(true);
-      list.items.querySelector('.opc-stars-noteedit input')?.focus();
-    }, (entry.note ? 'Edit your note' : 'Add a note') + ': one line of your own, shown in this list');
+    // Note opens the Edit Note window, starred or unstarred alike: a note outlives its star and stays editable here.
+    if (noteEditor()) act('Note', 'opc-stars-note-edit', () => { editNote(key, entry); },
+      (note ? 'Edit your note' : 'Add a note') + ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
     act(off ? '☆ Star' : '★ Unstar', 'opc-stars-toggle', () => {
       if (off) void set({key}, true).then(ok => { if (ok && list) { list.gone.delete(key); paintList(); } });
       else { list.gone.set(key, entry); void set({key}, false); }
     }, off ? 'Star it again: its saved copy and note come back exactly' : 'Unstar: it stays here until you close the list, and its saved copy is kept');
     li.append(actions);
-    if (list.editing === key && !off) {
-      const edit = el('form', undefined, 'opc-stars-noteedit'), input = el('input'), save = el('button', 'Save', 'opc-stars-action');
-      input.type = 'text'; input.maxLength = 500; input.value = entry.note || ''; input.placeholder = 'A note for this star'; input.setAttribute('aria-label', 'Note');
-      input.enterKeyHint = 'done'; save.type = 'submit';
-      edit.addEventListener('submit', async event => {
-        event.preventDefault();
-        if (await note(key, input.value.replace(/[\r\n]+/g, ' ')) && list) { list.editing = null; input.blur(); paintList(); }
-      });
-      edit.append(input, save); li.append(edit);
-    }
     return li;
   }
   // @beacon[
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first; each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note. A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (one line), ★ Unstar (kept listed until close; ☆ Star restores it exactly). Reads the index only; repaints on index changes, never under a press, a note being typed or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
+  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first; each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and multi-line. A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
   // ]
   function openList({host, scope = 'all', here = null, show = null, onClose = null} = {}) {
     if (!host) return false;
     closeList(false);
     const doc = host.ownerDocument, el = maker(doc);
     list = {host, scope, filter: '', here, show, onClose, open: new Set(), bodies: new Map(), reading: new Map(), boxes: new Map(), expanded: null,
-      gone: new Map(), editing: null, dirty: false, pressed: false};
+      gone: new Map(), dirty: false, pressed: false};
     const panel = el('div', undefined, 'opc-stars-panel'), top = el('div', undefined, 'opc-stars-top'), close = el('button', 'Close', 'opc-stars-close');
     close.type = 'button'; close.title = 'Close the ★ list'; close.addEventListener('click', () => closeList());
     const scopes = el('div', undefined, 'opc-stars-scopes'), filter = el('input', undefined, 'opc-stars-filter');
@@ -514,10 +548,6 @@
     host.onpointerdown = () => { if (list) list.pressed = true; };
     list.release = () => { if (list) { list.pressed = false; if (list.dirty) paintList(); } };
     for (const type of ['pointerup', 'pointercancel']) doc.addEventListener(type, list.release, true);
-    // A note losing focus repaints (focus moving between readers and buttons waits for the lift or the selection's end).
-    host.onfocusout = event => {
-      if (list?.dirty && event.target.closest?.('.opc-stars-noteedit') && !event.relatedTarget?.closest?.('.opc-stars-noteedit')) paintList(true);
-    };
     // A selection's end lets a held reader, then a held list, catch up.
     list.selection = () => {
       if (!list) return;
@@ -534,7 +564,7 @@
     const {host, onClose, release, selection} = list; list = null;
     for (const type of ['pointerup', 'pointercancel']) host.ownerDocument.removeEventListener(type, release, true);
     host.ownerDocument.removeEventListener('selectionchange', selection);
-    host.hidden = true; host.replaceChildren(); host.onclick = host.onpointerdown = host.onfocusout = null;
+    host.hidden = true; host.replaceChildren(); host.onclick = host.onpointerdown = null;
     if (notify) onClose?.();
   }
   function stopCadence() { clearInterval(timer); timer = null; }
@@ -545,7 +575,7 @@
   const api = {available: false, isStarred, set, subscribe, refresh,
     // A's own members (not the A ↔ B interface): the painter, the ★ list and its reads. ready settles with `available`
     // once the store first answers (true) or an older server's 404 (false).
-    button, paint, entries, entry: key => stars.get(key) || null, body, note, resolve, showNote, ready: readyOnce,
+    button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, editNote, resolve, showNote, ready: readyOnce,
     openList, closeList: () => closeList(), listOpen: () => !!list,
     setContext(fn) { contextOf = typeof fn === 'function' ? fn : null; }};
   globalThis.opcItemStars = api;

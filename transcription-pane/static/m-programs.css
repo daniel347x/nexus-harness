@@ -127,3 +127,5 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
 .phone-programs :is(.program-card-actions,.program-cards-top,.program-card-undo) button { min-width:48px; min-height:44px; font-size:15px; }
 .phone-programs .program-card.collapsed .program-card-actions button { min-width:48px; min-height:44px; font-size:14px; }
 .phone-programs .program-card-undo { bottom:max(10px,env(safe-area-inset-bottom)); }
+/* The note's ✎ (sessions.css): thumb-sized on the phone. */
+.phone-programs .session-note-pencil { min-width: 34px; min-height: 30px; margin: -4px -4px -4px 0; font-size: 15px; }

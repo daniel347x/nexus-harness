@@ -2544,33 +2544,15 @@ const phoneManager = (() => {
   function remindThinking(level) {
     const text=opcRefineCore.thinkingReminder(level); if (text) $('status').append(element('span',text,'m-think-warn'));
   }
-  // The passage Refine cleans: the selection, or the whole box when nothing is selected.
-  function refinePassage(box) {
-    const original=box.value, usingSelection=box.selectionEnd > box.selectionStart;
-    const start=usingSelection ? box.selectionStart : 0, end=usingSelection ? box.selectionEnd : original.length;
-    return {original,usingSelection,start,end,transcription:original.slice(start,end)};
-  }
+  // The passage Refine cleans: the selection, or the whole box when nothing is selected (opcRefineCore.passage).
+  function refinePassage(box) { return opcRefineCore.passage(box.value,box.selectionStart,box.selectionEnd); }
   // @beacon[
   //   id=opc-pane@breakPassage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The After --- button's passage: the text after the last line that is only --- (outside ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so everything above goes as draft-before context. A non-empty selection wins and no --- means the whole box: exactly refinePassage.,
+  //   comment=The After --- button's passage through the shared rule (opcRefineCore.passage with afterBreak): the text after the last line that is only --- (outside ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so everything above goes as draft-before context. A non-empty selection wins and no --- means the whole box: exactly refinePassage.,
   // ]
-  function breakPassage(box) {
-    const passage=refinePassage(box), {original}=passage;
-    if (passage.usingSelection) return passage;
-    let at=-1, offset=0, fence=null;
-    for (const line of original.split('\n')) {
-      const mark=/^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-      if (fence) { if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length)) fence=null; }
-      else if (mark) fence=mark;
-      else if (/^[ \t]*---[ \t]*\r?$/.test(line)) at=Math.min(offset+line.length+1,original.length);
-      offset+=line.length+1;
-    }
-    if (at < 0) return passage;
-    const rest=original.slice(at), start=at+rest.length-rest.trimStart().length, end=Math.max(start,original.trimEnd().length);
-    return {original,usingSelection:true,sinceBreak:true,start,end,transcription:original.slice(start,end)};
-  }
+  function breakPassage(box) { return opcRefineCore.passage(box.value,box.selectionStart,box.selectionEnd,true); }
   // After --- only looks unavailable while the box holds a selection (aria-disabled, never disabled): a missed iOS
   // selection event can then never lock it, and its tap keeps the pointerdown guard that preserves the range.
   function markBreakButton() {
@@ -4701,7 +4683,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup, restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4760,6 +4742,8 @@ const phoneManager = (() => {
     // ⋯ → ★ Starred, shown once the pane server has item stars; a star carries this conversation's display hints.
     $('stars-open').addEventListener('click',()=>phoneStarred('conversation'));
     void globalThis.opcItemStars?.ready.then(ok=>{ $('stars-open').hidden=!ok; });
+    // The Edit Note window (note-editor.js; the Programs frame opens it here): the whole visible screen above the keyboard.
+    globalThis.opcNoteEditor?.configure({sheet:true,setup:'Chat → Refine setup (under the text box)'});
     globalThis.opcItemStars?.setContext(()=>{
       const v=state.viewing, t=state.target, index=t ? globalThis.opcManagerOrder?.index?.(...managerNames(t)) : null;
       return v ? {title:v.title,role:v.label,program:v.program || undefined} : t ? {title:t.title || mid(t),role:'Manager',managerSession:index || undefined} : null;

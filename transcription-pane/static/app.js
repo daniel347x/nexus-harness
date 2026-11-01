@@ -1184,32 +1184,17 @@ function refineSelectionContext(full, start, end) {
   if (utf8len(draftAfter) > REFINE_DRAFT_LIMIT) draftAfter = utf8Head(draftAfter, REFINE_DRAFT_LIMIT - utf8len('…')) + '…';
   return { draftBefore, draftAfter };
 }
+// The shared passage rule (opcRefineCore.passage) in this page's shape.
+function passageOf(box, afterBreak) {
+  const p = opcRefineCore.passage(box.value, box.selectionStart, box.selectionEnd, afterBreak);
+  return { full: p.original, a: p.start, b: p.end, usingSel: p.usingSelection, ...(p.sinceBreak ? { sinceBreak: true } : {}), target: p.transcription };
+}
 // The passage Refine cleans: the box's selection, or the whole box when nothing is selected.
-function refineSelection(box) {
-  const full = box.value;
-  let a = box.selectionStart, b = box.selectionEnd;
-  const usingSel = a != null && b != null && b > a;
-  if (!usingSel) { a = 0; b = full.length; }
-  return { full, a, b, usingSel, target: full.substring(a, b) };
-}
-// RA&S's After --- passage, the phone's breakPassage rule (m.js): the text after the last line that is only --- (outside
-// ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so everything above goes as
-// draft-before context. A selection wins, and no --- means the whole box: exactly refineSelection.
-function breakSelection(box) {
-  const passage = refineSelection(box), { full } = passage;
-  if (passage.usingSel) return passage;
-  let at = -1, offset = 0, fence = null;
-  for (const line of full.split('\n')) {
-    const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (fence) { if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length)) fence = null; }
-    else if (mark) fence = mark;
-    else if (/^[ \t]*---[ \t]*\r?$/.test(line)) at = Math.min(offset + line.length + 1, full.length);
-    offset += line.length + 1;
-  }
-  if (at < 0) return passage;
-  const rest = full.slice(at), a = at + rest.length - rest.trimStart().length, b = Math.max(a, full.trimEnd().length);
-  return { full, a, b, usingSel: true, sinceBreak: true, target: full.substring(a, b) };
-}
+function refineSelection(box) { return passageOf(box, false); }
+// RA&S's After --- passage, the phone's breakPassage rule (both opcRefineCore.passage): the text after the last line
+// that is only --- (outside ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so
+// everything above goes as draft-before context. A selection wins, and no --- means the whole box: exactly refineSelection.
+function breakSelection(box) { return passageOf(box, true); }
 // @beacon[
 //   id=opc-pane@refineRequest,
 //   slice_labels=opc-pane,

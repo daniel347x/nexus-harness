@@ -45,7 +45,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   item-favorites/index.json; ?key=K one saved copy; same origin policy as /m
   POST /api/item-stars            {schemaVersion 1, key, ref, starred true[, label]} reads the item again and saves it
                                   whole (body read back first); {…, key, starred false} unstars (kept, restorable);
-                                  {…, key, note} sets the one-line note. No cap, expiry or confirmation
+                                  {…, key, note} sets the note (multi-line; also an unstarred, retained entry's).
+                                  The index replies carry retainedNotes too. No cap, expiry or confirmation
   GET  /api/item-stars/resolve?key=K  where a starred item's conversation is now: live, 📦 History, or neither
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
                                     mark locks stay in WSL lock_dir
@@ -2497,7 +2498,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_stars_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/item-stars and GET /api/item-stars/resolve behind the /m origin guard, with /api/pins' envelopes: the active index, one saved copy, capture by stamped ref, lossless restore/unstar and note; resolve discovers the conversation or locates the exact key in an explicitly addressed destination reader. No cap, expiry, rate limit or confirmation.,
+    #   comment=GET/POST /api/item-stars and GET /api/item-stars/resolve behind the /m origin guard, with /api/pins' envelopes: the active index plus the retained entries' notes (retainedNotes), one saved copy, capture by stamped ref, lossless restore/unstar and a multi-line note on an active or retained entry; resolve discovers the conversation or locates the exact key in an explicitly addressed destination reader. No cap, expiry, rate limit or confirmation.,
     # ]
     def _item_stars_route(self, path, query):
         """☆ items: active index, one saved copy, star/unstar/note, and the read-only Show-in-conversation lookup."""
@@ -2535,12 +2536,13 @@ class Handler(BaseHTTPRequestHandler):
                 revision = store.revision()
                 if q.get('rev') == [revision]:
                     return self._json(200, {'schemaVersion': 1, 'revision': revision, 'unchanged': True})
-                return self._json(200, {'schemaVersion': 1, 'revision': revision, 'stars': store.all()})
+                return self._json(200, {'schemaVersion': 1, 'revision': revision, 'stars': store.all(),
+                                        'retainedNotes': store.retained_notes()})
             if self.command != 'POST' or path.endswith('/resolve'):
                 raise ReaderError(405, 'method', 'item stars is GET or POST only; resolve is GET only')
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
                 raise ReaderError(403, 'origin', 'same-origin JSON item-star request only')
-            args = self._bounded_json(64 * 1024)
+            args = self._bounded_json(128 * 1024)  # a 16,000-character note, whatever its script
             if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1
                     or not isinstance(args.get('key'), str)):
                 raise ReaderError(400, 'schema', 'an item star needs schemaVersion 1 and key')
@@ -2559,8 +2561,9 @@ class Handler(BaseHTTPRequestHandler):
                     store.unstar(args['key'])
                     reply = {'entry': None}
                 elif fields == {'note'}:
+                    # An active or a retained (unstarred) entry; a key never saved needs its star first.
                     if not store.note(args['key'], args['note']):
-                        raise ReaderError(404, 'missing', 'that item is not starred')
+                        raise ReaderError(404, 'missing', 'that item was never starred')
                     reply = {'entry': store.get(args['key'])[0]}
                 else:
                     raise ValueError('an item star is {key, ref, starred: true[, label]}, {key, starred: true} (restore), '
@@ -2568,7 +2571,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 raise ReaderError(400, 'schema', str(error)) from error
             return self._json(200, {'schemaVersion': 1, 'key': args['key'], **reply,
-                                    'revision': store.revision(), 'stars': store.all()})
+                                    'revision': store.revision(), 'stars': store.all(),
+                                    'retainedNotes': store.retained_notes()})
         except CaptureError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
         except ReaderError as error:

@@ -1,0 +1,165 @@
+<!doctype html><meta charset="utf-8"><title>The Edit Note window: open, save, cancel, Escape, unsaved text, the phone's whole screen, Refine (model call stubbed)</title>
+<link rel="stylesheet" href="../static/note-editor.css">
+<style>body{margin:0;font:14px system-ui}pre{white-space:pre-wrap}</style>
+<div id="list"><p>a list the page redraws</p></div><button id="opener" type="button">Note</button><pre id="results">running…</pre>
+<script src="../static/refine-defaults.js"></script>
+<script src="../static/refine-core.js"></script>
+<script src="../static/note-editor.js"></script>
+<script>
+// note-editor.js alone, on a page standing in for both hosts (the desktop panel, then the phone's whole-screen sheet). The
+// provider call is stubbed (opcRefineCore.callWithRetry); everything else is the real refine-core.js and refine-defaults.js.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const E=globalThis.opcNoteEditor,editor=()=>document.querySelector('.opc-note-editor'),box=()=>editor()?.querySelector('textarea');
+  const $=sel=>editor()?.querySelector(sel),status=()=>$('.opc-note-status')?.textContent || '',type=text=>{box().value=text;box().dispatchEvent(new Event('input',{bubbles:true}));};
+  const press=node=>{const e=new PointerEvent('pointerdown',{bubbles:true,cancelable:true});node.dispatchEvent(e);return e.defaultPrevented;};
+  const tap=node=>{press(node);node.click();};
+  // The exact request Refine must send: the saved prompts (defaults here), the dictionary, NO conversation, the rest of the note as draft.
+  const expected=(transcription,draftBefore='',draftAfter='')=>globalThis.opcRefineCore.buildRequest({transcription,history:'',dictionaryTerms:['NEXUS'],draftBefore,draftAfter,
+    parts:{system:REFINE_DEFAULT_SYSTEM_PROMPT,context:REFINE_DEFAULT_CONTEXT_PREAMBLE,transcription:REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE,finalfence:REFINE_DEFAULT_FINAL_FENCE}}).user;
+  const realCore=globalThis.opcRefineCore,calls=[];
+  // The stubbed model call: each call waits for the check to answer it; an abort (Cancel Refine, closing) rejects it as Refine's own cancel does.
+  globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push({options,resolve,reject});
+    options.signal?.addEventListener('abort',()=>reject(Object.assign(new Error('Refine canceled.'),{userCanceled:true})),{once:true});})};
+  try {
+    localStorage.clear();
+    // ---- open, multi-line, focus, on the page's body (the desktop's large panel)
+    const saves=[];let answer=()=>true;
+    const saver=text=>{saves.push(text);return Promise.resolve().then(()=>answer(text));};
+    document.getElementById('opener').focus();
+    check('open: the window is created on the page body, a large panel, titled, with the whole multi-line note, focused with the caret at the end',
+      E.open({title:'📝 Note · build session',subtitle:'where it shows',text:'first line\n\nthird line',key:'session:test:1',save:saver})&&
+      editor()?.parentNode===document.body&&editor().dataset.layout==='panel'&&$('.opc-note-title').textContent==='📝 Note · build session'&&
+      box().value==='first line\n\nthird line'&&document.activeElement===box()&&box().selectionStart===box().value.length&&
+      document.body.classList.contains('opc-note-open')&&editor().getAttribute('role')==='dialog'&&$('.opc-note-where').textContent==='where it shows');
+    const pr=$('.opc-note-panel').getBoundingClientRect();
+    record('open: the desktop panel is large: '+JSON.stringify([Math.round(pr.width),Math.round(pr.height),innerWidth,innerHeight]),pr.width>=Math.min(900,innerWidth*.8)&&pr.height>=innerHeight*.6);
+    // A redraw of the page's own lists while it is open never touches it.
+    type('first line\nsecond line\n\nthird line');
+    document.getElementById('list').replaceChildren(Object.assign(document.createElement('p'),{textContent:'redrawn'}));
+    check('a background redraw of the page leaves the window and its text alone',box()?.value==='first line\nsecond line\n\nthird line'&&document.activeElement===box());
+    // ---- Save: the caller's save gets the exact text; the window goes; the draft is dropped
+    tap($('.opc-note-save'));await sleep(10);
+    check('Save hands the exact multi-line text to save() once, closes, removes the window and gives focus back to its button',
+      saves.length===1&&saves[0]==='first line\nsecond line\n\nthird line'&&!editor()&&!document.querySelector('.opc-note-editor')&&
+      !document.body.classList.contains('opc-note-open')&&document.activeElement===document.getElementById('opener')&&!localStorage.getItem('opc_note_draft_v1:session:test:1'));
+    // The saved text reopens exactly (a round trip through the caller's store).
+    E.open({title:'t',text:saves[0],key:'session:test:1',save:saver});
+    check('a multi-line note round-trips exactly: reopened with what was saved, no unsaved-text line',box().value==='first line\nsecond line\n\nthird line'&&!$('.opc-note-restored'));
+    // ---- a failed save keeps the window open with the text and says why; while saving the box is read-only
+    let finish;answer=()=>new Promise((resolve,reject)=>{finish={resolve,reject};});
+    type('kept after a failure');tap($('.opc-note-save'));await sleep(5);
+    check('while saving, the box is read-only and Save is disabled',box().readOnly&&$('.opc-note-save').disabled&&/Saving/.test(status()));
+    finish.reject(new Error('disk full'));await sleep(10);
+    check('a failed save keeps the window open with the text and says why',!!editor()&&box().value==='kept after a failure'&&/Not saved: disk full/.test(status())&&
+      $('.opc-note-status').dataset.error==='true'&&!box().readOnly&&!$('.opc-note-save').disabled);
+    answer=()=>false;tap($('.opc-note-save'));await sleep(10);
+    check('a save that answers false is not saved either',!!editor()&&/Not saved/.test(status()));
+    answer=()=>true;
+    // ---- Escape: heard first (the page's own Escape never sees it), closes, and the unsaved text stays on this device
+    let pageEscape=0;const onPage=e=>{if(e.key==='Escape')pageEscape++;};document.addEventListener('keydown',onPage,true);
+    type('unsaved words\nline two');const savedCount=saves.length;
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
+    check('Escape is heard first (no page Escape) and closes the window, removed',!editor()&&pageEscape===0);
+    document.removeEventListener('keydown',onPage,true);
+    const kept=JSON.parse(localStorage.getItem('opc_note_draft_v1:session:test:1') || 'null');
+    check('the unsaved text stays on this device after Escape',kept?.text==='unsaved words\nline two'&&kept.base==='first line\nsecond line\n\nthird line');
+    E.open({title:'t',text:'first line\nsecond line\n\nthird line',key:'session:test:1',save:saver});
+    check('reopening the same note offers the unsaved text back, and says so',box().value==='unsaved words\nline two'&&/Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent || ''));
+    tap($('.opc-note-cancel'));
+    check('Cancel closes without saving and drops the unsaved text',!editor()&&saves.length===savedCount&&!localStorage.getItem('opc_note_draft_v1:session:test:1'));
+    E.open({title:'t',text:'first line',key:'session:test:1',save:saver});
+    check('after Cancel the saved note opens as it is',box().value==='first line'&&!$('.opc-note-restored'));
+    // A newer saved note than the one the unsaved text started from is named.
+    type('typed over');E.close();E.open({title:'t',text:'changed elsewhere',key:'session:test:1',save:saver});
+    check('unsaved text over a note changed elsewhere says Save replaces it',box().value==='typed over'&&/changed since; Save replaces it/.test($('.opc-note-restored')?.textContent || ''));
+    tap($('.opc-note-cancel'));
+    // Opening another note while one is open closes the first (its unsaved text kept), never stacking two windows.
+    E.open({title:'one',text:'a',key:'item:one',save:saver});type('a edited');E.open({title:'two',text:'b',key:'item:two',save:saver});
+    check('a second open replaces the first window (one at a time), keeping the first one\'s unsaved text',document.querySelectorAll('.opc-note-editor').length===1&&
+      $('.opc-note-title').textContent==='two'&&JSON.parse(localStorage.getItem('opc_note_draft_v1:item:one')).text==='a edited');
+    tap($('.opc-note-cancel'));localStorage.removeItem('opc_note_draft_v1:item:one');
+    // ---- the phone: the whole visible screen, on the values m.js keeps on the keyboard's edge
+    E.configure({sheet:true,setup:'Chat → Refine setup'});
+    const root=document.documentElement.style;root.setProperty('--m-viewport-top','30px');root.setProperty('--m-viewport-height','400px');
+    E.open({title:'📝 Note · phone',text:'on the phone',key:'session:test:2',save:saver});
+    let r=editor().getBoundingClientRect();
+    check('phone: the window covers the whole visible screen (--m-viewport-top / --m-viewport-height), edge to edge '+JSON.stringify([r.top,r.height,r.left,r.width]),
+      editor().dataset.layout==='sheet'&&r.top===30&&r.height===400&&r.left===0&&Math.round(r.width)===document.documentElement.clientWidth);
+    root.setProperty('--m-viewport-top','0px');root.setProperty('--m-viewport-height','250px');await sleep(5);r=editor().getBoundingClientRect();
+    const sb=$('.opc-note-save').getBoundingClientRect();
+    check('phone: the keyboard coming up (a shorter visible screen) shrinks it with the screen, Save still on screen '+JSON.stringify([r.top,r.height,Math.round(sb.bottom)]),
+      r.top===0&&r.height===250&&sb.bottom<=250&&sb.top>=0&&parseFloat(getComputedStyle(box()).fontSize)>=16);
+    // ---- Refine: no key says so plainly, and changes nothing
+    type('um so this is the note');calls.length=0;
+    tap($('.opc-note-refine'));await sleep(5);
+    check('Refine with no key says plainly that it is not set up and where the key goes; nothing changes, no call',calls.length===0&&box().value==='um so this is the note'&&
+      /Refine isn’t set up on this device yet: enter your Refine key in Chat → Refine setup/.test(status())&&$('.opc-note-status').dataset.error==='true');
+    localStorage.setItem('refine_provider','anthropic');localStorage.setItem('refine_anthropic_api_key','sk-test');localStorage.setItem('refine_think_level','max');
+    localStorage.setItem('refine_dictionary','["NEXUS"]');
+    // The buttons never take the box's focus (the text box's guard: the iOS keyboard and the selection stay).
+    check('Refine, After --- and Save presses keep the box\'s focus (their pointerdown is held)',press($('.opc-note-refine'))&&press($('.opc-note-after'))&&press($('.opc-note-save')));
+    // ---- the whole note
+    tap($('.opc-note-refine'));await sleep(5);
+    const whole=calls[0]?.options;
+    check('Refine on the whole note: one call with this browser\'s provider, key and thinking, the note as the passage, no conversation and no draft blocks',
+      calls.length===1&&whole.provider==='anthropic'&&whole.apiKey==='sk-test'&&whole.thinking==='max'&&whole.model==='claude-opus-5-5'&&whole.cacheKey==='note'&&
+      whole.user===expected('um so this is the note')&&!whole.user.includes('The protected terms')&&whole.system===REFINE_DEFAULT_SYSTEM_PROMPT);
+    check('while it runs the box is read-only, its button reads Cancel Refine, After --- and Save wait',box().readOnly&&$('.opc-note-refine').textContent==='Cancel Refine'&&
+      $('.opc-note-after').disabled&&$('.opc-note-save').disabled&&/Refining the whole note/.test(status()));
+    calls[0].resolve({text:'So this is the note.\n'});await sleep(5);
+    check('the result replaces the note, Undo appears, the max-thinking reminder shows in red',box().value==='So this is the note.'&&!box().readOnly&&
+      !$('.opc-note-undo').hidden&&$('.opc-note-undo').textContent==='Undo'&&/Refined the whole note/.test(status())&&$('.opc-note-warn')?.textContent==='Reminder: you are currently set to max');
+    tap($('.opc-note-undo'));
+    check('Undo puts back the text from before; the button becomes Redo',box().value==='um so this is the note'&&$('.opc-note-undo').textContent==='Redo');
+    tap($('.opc-note-undo'));
+    check('Redo brings the refined text back (one level, nothing saved yet)',box().value==='So this is the note.'&&$('.opc-note-undo').textContent==='Undo'&&saves.length===savedCount);
+    // ---- the selection: only it is cleaned, the rest goes as draft before/after
+    localStorage.setItem('refine_think_level','medium');
+    type('First line.\nsecond line um\nThird line.');box().focus();box().setSelectionRange(12,26);
+    tap($('.opc-note-refine'));await sleep(5);
+    const sel=calls[1]?.options;
+    check('Refine on a selection: the selection is the passage, the rest of the note goes as draft before and after',calls.length===2&&
+      sel.user===expected('second line um','First line.\n','\nThird line.')&&sel.user!==expected('second line um')&&/Refining the selection/.test(status()));
+    calls[1].resolve({text:'Second line.'});await sleep(5);
+    check('only the selection is replaced, and the refined part stays selected',box().value==='First line.\nSecond line.\nThird line.'&&
+      box().value.slice(box().selectionStart,box().selectionEnd)==='Second line.'&&!$('.opc-note-warn'));
+    // A selection the box lost before the tap (iOS can drop it as the button is pressed) is still the one refined.
+    box().focus();box().setSelectionRange(0,11);await sleep(5);document.getElementById('opener').focus();
+    tap($('.opc-note-refine'));await sleep(5);
+    check('a selection the box lost before the tap is still the passage',calls.length===3&&calls[2].options.user===expected('First line.','','\nSecond line.\nThird line.'));
+    calls[2].resolve({text:'First line!'});await sleep(5);
+    check('…and only it is replaced',box().value==='First line!\nSecond line.\nThird line.');
+    // ---- After ---: only the part after the last --- line
+    type('Old part, kept.\n---\nnew part um');box().focus();box().setSelectionRange(box().value.length,box().value.length);
+    tap($('.opc-note-after'));await sleep(5);
+    const after=calls[3]?.options;
+    check('After ---: the part after the last --- line is the passage, everything above goes as draft before',calls.length===4&&after.user===expected('new part um','Old part, kept.\n---\n')&&
+      /after the last ---/.test(status())&&$('.opc-note-after').textContent==='Cancel Refine');
+    calls[3].resolve({text:'New part.'});await sleep(5);
+    check('…and only that part is replaced',box().value==='Old part, kept.\n---\nNew part.');
+    // ---- Cancel while it runs, a failure, and closing mid-Refine
+    tap($('.opc-note-refine'));await sleep(5);const cancelled=calls[4];
+    tap($('.opc-note-refine'));await sleep(5);
+    check('Cancel Refine stops the call and leaves the note as it was',cancelled.options.signal.aborted&&box().value==='Old part, kept.\n---\nNew part.'&&
+      /Refine cancelled; your note is unchanged/.test(status())&&!box().readOnly&&$('.opc-note-refine').textContent==='Refine');
+    tap($('.opc-note-refine'));await sleep(5);calls[5].reject(Object.assign(new Error('HTTP 500'),{status:500}));await sleep(5);
+    check('a failed Refine says why and leaves the note as it was',/Refine failed: HTTP 500 · your note is unchanged/.test(status())&&$('.opc-note-status').dataset.error==='true'&&
+      box().value==='Old part, kept.\n---\nNew part.');
+    // The desktop editor's own Refine settings win when the page has them (app.js opcRefineSettings), as Read Aloud uses them.
+    globalThis.opcRefineSettings=()=>({provider:'openrouter',model:'anthropic/claude-opus-5.5',apiKey:'or-key',thinking:'low',outputTokens:5000});
+    tap($('.opc-note-refine'));await sleep(5);
+    check('the desktop editor\'s Refine settings are used when the page has them',calls[6]?.options.provider==='openrouter'&&calls[6].options.apiKey==='or-key'&&
+      calls[6].options.outputTokens===5000&&calls[6].options.thinking==='low');
+    delete globalThis.opcRefineSettings;
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
+    check('closing mid-Refine stops the call and removes the window; the unsaved text is kept',calls[6].options.signal.aborted&&!editor()&&
+      JSON.parse(localStorage.getItem('opc_note_draft_v1:session:test:2') || '{}').text==='Old part, kept.\n---\nNew part.');
+    localStorage.clear();
+    check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
+  } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

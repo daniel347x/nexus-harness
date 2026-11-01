@@ -1,0 +1,42 @@
+/* The Edit Note window (note-editor.js): created on document.body when it opens, removed when it closes, so it never sits
+   hidden over the page. Desktop: a large panel over a dim backdrop. Phone (/m, data-layout="sheet"): the whole visible
+   screen, on the same --m-viewport-top / --m-viewport-height m.js keeps above the keyboard for the ★ sheet and the
+   maximized text box, so the box and its buttons stay above the keyboard while it is up. */
+body.opc-note-open { overflow: hidden; }
+.opc-note-editor { position: fixed; inset: 0; z-index: 92; display: flex; align-items: flex-start; justify-content: center; padding: 5vh 24px 24px;
+  background: rgba(0,0,0,.55); color: var(--text, #e4e8ef); font: 15px/1.45 system-ui, -apple-system, sans-serif; }
+.opc-note-panel { display: flex; flex-direction: column; gap: 8px; width: min(980px, 100%); height: min(82vh, 900px); min-height: 0; box-sizing: border-box;
+  padding: 12px 14px; border: 1px solid var(--line-strong, #627083); border-radius: 10px; background: var(--surface-1, #151922); box-shadow: 0 12px 60px #0009; }
+.opc-note-top { flex: none; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.opc-note-title { flex: 1; min-width: 0; margin: 0; font-size: 16px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.opc-note-count { flex: none; font-size: 12.5px; color: var(--text-dim, #8b93a1); font-variant-numeric: tabular-nums; }
+.opc-note-where, .opc-note-restored { flex: none; margin: 0; font-size: 12.5px; color: var(--text-dim, #8b93a1); overflow-wrap: anywhere; }
+.opc-note-restored { color: #e9c479; }
+/* The note's own yellow, as it reads on the row and in the ★ list. 16px or more, so iOS never zooms into it. */
+.opc-note-text { flex: 1 1 auto; min-height: 6em; width: 100%; box-sizing: border-box; margin: 0; padding: 10px 12px; resize: none;
+  border: 1px solid var(--line, #3a4352); border-radius: 8px; background: #0e1219; color: #ffe3a3; font: 16px/1.5 system-ui, -apple-system, sans-serif;
+  white-space: pre-wrap; overflow-wrap: anywhere; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.opc-note-text:focus { outline: 2px solid #9ac3ff66; outline-offset: 0; }
+.opc-note-text[readonly] { opacity: .7; }
+.opc-note-status { flex: none; min-height: 1.2em; font-size: 13px; color: var(--text-dim, #b8c2d4); overflow-wrap: anywhere; }
+.opc-note-status:empty { display: none; }
+.opc-note-status[data-error="true"] { color: #ffb4ab; }
+.opc-note-warn { display: block; color: #ff6b61; }
+.opc-note-actions { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.opc-note-tools, .opc-note-end { display: flex; flex-wrap: wrap; gap: 6px; }
+.opc-note-end { margin-left: auto; }
+.opc-note-button { min-height: 34px; padding: 6px 12px; border: 1px solid var(--control-border, #59667d); border-radius: 8px; background: var(--control, #202837);
+  color: inherit; font: inherit; font-size: 14px; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.opc-note-button[hidden] { display: none; }
+.opc-note-button:disabled { opacity: .5; cursor: default; }
+.opc-note-save { border-color: #6f9a5c; background: #24412a; font-weight: 650; }
+
+/* The phone: the whole visible screen, no backdrop, buttons thumb-sized. */
+.opc-note-editor[data-layout="sheet"] { inset: auto; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh); z-index: 55;
+  padding: 0; background: #151922; font-size: 16px; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel { width: 100%; height: 100%; border: 0; border-radius: 0; box-shadow: none;
+  padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+.opc-note-editor[data-layout="sheet"] .opc-note-title { font-size: 17px; }
+.opc-note-editor[data-layout="sheet"] .opc-note-text { font-size: 17px; }
+.opc-note-editor[data-layout="sheet"] .opc-note-button { min-height: 40px; padding: 6px 12px; font-size: 15px; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel { padding-bottom: 6px; }

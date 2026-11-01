@@ -245,10 +245,34 @@ class Store(unittest.TestCase):
             self.store.star(self.key, boom)
         self.assertFalse((self.root / 'library' / 'item-favorites' / 'index.json').exists())
         self.assertFalse(self.store.note(self.key, 'x'))
-        with self.assertRaises(ValueError):
-            self.store.note(self.key, 'two\nlines')
+        self.assertFalse(self.store.note(self.key, 'two\nlines'))  # a key never saved still needs its star first
+        self.assertFalse((self.root / 'library' / 'item-favorites' / 'index.json').exists())
         with self.assertRaises(ValueError):
             self.store.star('session:' + OC, self.capture())
+
+    def test_a_note_is_multi_line_and_outlives_the_star(self):
+        self.store.star(self.key, self.capture())
+        self.assertTrue(self.store.note(self.key, '  first line\r\nsecond line\rthird  \n'))
+        self.assertEqual(self.store.all()[self.key]['note'], 'first line\nsecond line\nthird')
+        self.assertEqual(self.store.retained_notes(), {})
+        self.assertTrue(self.store.unstar(self.key))
+        # A retained entry's note stays editable and is listed for the page; re-star brings back the latest one.
+        self.assertEqual(self.store.retained_notes(), {self.key: 'first line\nsecond line\nthird'})
+        self.assertTrue(self.store.note(self.key, 'why it mattered\n\nlater thoughts'))
+        self.assertEqual(self.store.get(self.key)[1], 'retained')
+        self.assertEqual(self.store.retained_notes(), {self.key: 'why it mattered\n\nlater thoughts'})
+        restored, how = self.store.star(self.key, self.capture('never read'))
+        self.assertEqual((how, restored['note']), ('restored', 'why it mattered\n\nlater thoughts'))
+        self.assertEqual(self.captures, 1)
+        self.store.unstar(self.key)
+        self.assertTrue(self.store.note(self.key, '   '))  # clearing a retained note
+        self.assertNotIn('note', self.store.get(self.key)[0])
+        self.assertEqual(self.store.retained_notes(), {})
+        self.assertTrue(self.store.note(self.key, 'x' * 16000))
+        with self.assertRaises(ValueError):
+            self.store.note(self.key, 'x' * 16001)
+        with self.assertRaises(ValueError):
+            self.store.note(self.key, None)
 
     def test_unknown_files_are_ignored_and_a_changed_body_is_refused(self):
         entry, _ = self.store.star(self.key, self.capture())
@@ -494,7 +518,7 @@ class Routes(unittest.TestCase):
         self.assertEqual((code, where['available'], where['seq'], where['status']), (200, False, None, 'missing'))
 
     def test_star_unstar_note_and_reads(self):
-        self.assertEqual(self.request('/api/item-stars'), (200, {'schemaVersion': 1, 'revision': '0', 'stars': {}}))
+        self.assertEqual(self.request('/api/item-stars'), (200, {'schemaVersion': 1, 'revision': '0', 'stars': {}, 'retainedNotes': {}}))
         star = self.star_of('Please check the build')
         code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True,
                                                                'label': {'title': 'Worker', 'role': 'Quick worker'}})
@@ -514,6 +538,17 @@ class Routes(unittest.TestCase):
         self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False})
         code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': True})
         self.assertEqual((code, reply['saved'], reply['entry']['pinned_at'], reply['entry']['note']), (200, 'restored', pinned, 'later'))
+        # Unstarred, its note is still edited (multi-line) and the index replies list it, so the page can show it.
+        self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False})
+        code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'note': 'line one\nline two'})
+        self.assertEqual((code, reply['stars'], reply['retainedNotes'], reply['entry']['note']),
+                         (200, {}, {star['key']: 'line one\nline two'}, 'line one\nline two'))
+        self.assertEqual(self.request('/api/item-stars')[1]['retainedNotes'], {star['key']: 'line one\nline two'})
+        long_note = 'é' * 16000  # the whole limit in a two-byte script fits the body bound
+        self.assertEqual(self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'note': long_note})[0], 200)
+        code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': 'item:' + OC + '@msg_never', 'note': 'x'})
+        self.assertEqual((code, reply['status']), (404, 'missing'))
+        self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': True})
         code, where = self.request('/api/item-stars/resolve?key=' + star['key'])
         self.assertEqual((code, where['live'], where['history'], where['session']), (200, {'backend': 'opencode', 'id': SID}, None, OC))
 

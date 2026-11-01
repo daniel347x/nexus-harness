@@ -84,7 +84,7 @@
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       showcase:{}, showcaseBusy:false, showcaseRevision:0, showcaseVersions:new Map(), showcaseQueues:new Map(),
-      bookmarks:{}, bookmarksBusy:false, bookmarkRevision:0, bookmarkVersions:new Map(), bookmarkQueues:new Map(), sessionNotes:{}, sessionNotesBusy:false, marksNextPoll:Date.now()+10000,
+      bookmarks:{}, bookmarksBusy:false, bookmarkRevision:0, bookmarkVersions:new Map(), bookmarkQueues:new Map(), sessionNotes:{}, sessionNotesBusy:false, sessionNotesAvailable:null, sessionNoteRevision:0, sessionNoteVersions:new Map(), sessionNoteQueues:new Map(), marksNextPoll:Date.now()+10000,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -942,16 +942,17 @@
     //   id=opc-pane@loadSessionNotes,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=Read session notes on the existing sidebar cadence in live and History, from their own store by permanent session: key. Failures keep the last display; no stars cards or live membership reads.,
+    //   comment=Read session notes on the existing sidebar cadence in live and History, from their own store by permanent session: key. A revision and the per-key write queues (saveSessionNote) keep a read that started before a save from bringing the old note back. Failures keep the last display; an older server's 404 hides the note controls; no stars cards or live membership reads.,
     // ]
     async function loadSessionNotes() {
       if(state.sessionNotesBusy)return;
-      state.sessionNotesBusy=true;
+      state.sessionNotesBusy=true;const revision=state.sessionNoteRevision;
       try {
         const data=await json('/api/session-notes',{},Infinity);
         if(data?.schemaVersion!==1 || !data.notes || typeof data.notes!=='object' || Array.isArray(data.notes))throw Error('invalid session notes schema');
-        state.sessionNotes=data.notes;
-      } catch(_) {/* Keep the last notes while the server is unavailable. */}
+        state.sessionNotesAvailable=true;
+        if(revision===state.sessionNoteRevision && !state.sessionNoteQueues.size)state.sessionNotes=data.notes;
+      } catch(e) {if(e.code===404)state.sessionNotesAvailable=false;/* Otherwise keep the last notes while the server is unavailable. */}
       finally {state.sessionNotesBusy=false;inventory();}
     }
     function sessionNote(key) {
@@ -959,15 +960,71 @@
       return typeof note==='string'?note:'';
     }
     // @beacon[
+    //   id=opc-pane@saveSessionNote,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=The Edit Note window's Save for a session note, live and History alike: POST /api/session-notes {key, note} ('' clears it), shown on the row at once, then the store's reply for that key. Per-key queues and revisions (as toggleBookmark) keep a later edit and a read already under way from undoing it; a failure restores the row and rejects with why, so the window stays open with the text. No star, Cards or live-list effect.,
+    // ]
+    async function saveSessionNote(key,text) {
+      if(typeof key!=='string' || !key.startsWith('session:'))throw Error('this row has no permanent session key');
+      const note=String(text ?? '').replace(/\r\n?/g,'\n').trim(),previous=state.sessionNotes[key],revision=++state.sessionNoteRevision;
+      state.sessionNoteVersions.set(key,revision);
+      if(note)state.sessionNotes[key]={...(previous || {pinned_at:Date.now()/1000}),note};else delete state.sessionNotes[key];inventory(true);
+      const write=(state.sessionNoteQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>json('/api/session-notes',{
+        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,note})},Infinity));
+      state.sessionNoteQueues.set(key,write);
+      try {
+        const data=await write;
+        if(data?.schemaVersion!==1 || !data.notes || typeof data.notes!=='object' || Array.isArray(data.notes))throw Error('invalid session notes schema');
+        if(state.sessionNoteVersions.get(key)===revision){if(Object.hasOwn(data.notes,key))state.sessionNotes[key]=data.notes[key];else delete state.sessionNotes[key];}
+        return true;
+      } catch(e) {
+        if(state.sessionNoteVersions.get(key)===revision){if(previous)state.sessionNotes[key]=previous;else delete state.sessionNotes[key];}
+        throw e;
+      } finally {
+        if(state.sessionNoteQueues.get(key)===write)state.sessionNoteQueues.delete(key);
+        inventory(true);
+      }
+    }
+    // The Edit Note window (note-editor.js): this page's own; the phone's Programs frame asks /m around it, as for ★ Starred.
+    function noteEditor() {
+      if(!sidebarOnly && globalThis.opcNoteEditor?.open)return globalThis.opcNoteEditor;
+      try{return view?.parent && view.parent!==view && view.parent.opcNoteEditor?.open?view.parent.opcNoteEditor:globalThis.opcNoteEditor || null;}catch(_){return globalThis.opcNoteEditor || null;}
+    }
+    // @beacon[
+    //   id=opc-pane@openSessionNote,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=⋯ → 📝 Note and the note's ✎, on every row with a permanent session: key (all three builders, live and 📦 History): opens the Edit Note window on the session's note (empty for a new one); its Save is saveSessionNote. On the phone the window opens in /m over the whole screen, outside this frame, so a background redraw of the tree never touches it.,
+    // ]
+    function openSessionNote(key,title) {
+      const editor=noteEditor();if(!editor || !key)return false;
+      return editor.open({title:'📝 Note · '+(title || 'session'),subtitle:'Shown on this session in Programs, desktop and phone, live and in 📦 History; an empty note removes it.',
+        text:sessionNote(key),key,save:text=>saveSessionNote(key,text)});
+    }
+    // ⋯ → 📝 Note (Edit note when there is one), beside Star: the only way in for a row with no note yet.
+    function noteButton(key,title) {
+      if(!key || !key.startsWith('session:') || state.sessionNotesAvailable!==true || !noteEditor())return null;
+      const has=!!sessionNote(key),button=element('span','📝','session-note-edit');
+      button.dataset.noteEdit=key;button.dataset.menuLabel=has?'📝 Edit note':'📝 Note';
+      button.title=(has?'Edit this session’s note':'Add a note to this session')+' · shown on its row, desktop and phone; independent of the star';
+      button.setAttribute('aria-label',button.dataset.menuLabel);
+      pressable(button,()=>openSessionNote(key,title));return button;
+    }
+    // @beacon[
     //   id=opc-pane@noteBlock,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one drawing of a session's note, for all three row builders on desktop and phone, live and History: yellow, whole, line breaks kept, selectable, a sibling of the row's tap target so a tap on it opens nothing. Null when the session has no note.,
+    //   comment=The one drawing of a session's note, for all three row builders on desktop and phone, live and History: yellow, whole, line breaks kept, selectable, a sibling of the row's tap target so a tap on it opens nothing; its ✎ opens the Edit Note window (openSessionNote). Null when the session has no note.,
     // ]
-    function noteBlock(key,anchor) {
+    function noteBlock(key,anchor,title) {
       const note=sessionNote(key);if(!note)return null;
       const block=element('div',undefined,'session-note-block');block.dataset.noteKey=key;block.dataset.anchor=anchor+':note';
       block.append(element('div',note,'session-note-text'));
+      if(state.sessionNotesAvailable===true && noteEditor()){
+        const pencil=element('span',undefined,'session-note-pencil');pencil.title='Edit this note';pencil.setAttribute('aria-label','Edit note');
+        pressable(pencil,()=>openSessionNote(key,title));block.append(pencil);
+      }
       return block;
     }
     // @beacon[
@@ -1354,9 +1411,9 @@
       // Native subagents have no children here: only their icon opens the desktop conversation.
       if(!sidebarOnly)button.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row)));
       const copy=element('span','⧉','session-copy');copy.title='Copy session ID';pressable(copy,()=>copyText(copy,row.uuid || row.agentId || row.sessionRef));
-      button.append(overflowMenu([readable(row)?readChip(claudeOpen(row,desc || type)):null,star,copy],'Subagent actions','session-menu'));
+      button.append(overflowMenu([readable(row)?readChip(claudeOpen(row,desc || type)):null,star,noteButton(starKey(row),desc || type),copy],'Subagent actions','session-menu'));
       // Its note sits beside the row, never inside its button.
-      const note=noteBlock(starKey(row),button.dataset.anchor);if(!note)return button;
+      const note=noteBlock(starKey(row),button.dataset.anchor,desc || type);if(!note)return button;
       const both=doc.createDocumentFragment();both.append(button,note);return both;
     }
     // Phone Programs only: the row menu's Read › (or a glance/wait link) asks the phone page around this frame to open the session read-only
@@ -2956,8 +3013,9 @@
       actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
       const pin=!crumb && it.home.forest && !it.parent?showcaseButton('session:opencode:'+r.id):null;if(pin)actions.append(pin);
       const star=sessionStar(line,'session:opencode:'+r.id,item);if(star)actions.append(star);
+      const noteTitle=shortTitle(r.title) || r.title || r.id,noteEdit=/^ses_[A-Za-z0-9]+$/.test(r.id || '')?noteButton('session:opencode:'+r.id,noteTitle):null;if(noteEdit)actions.append(noteEdit);
       sessionActions(actions);item.append(actions);
-      const note=noteBlock('session:opencode:'+r.id,it.key);if(note)item.append(note);
+      const note=noteBlock('session:opencode:'+r.id,it.key,noteTitle);if(note)item.append(note);
       const links=waitLinks(waits);if(links)item.append(links);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
       if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
@@ -3248,7 +3306,7 @@
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;
         if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
-        const note=noteBlock(starKey(row),activityKey);if(note)item.append(note);
+        const noteTitle=node?nodeName(node):displayName(row),note=noteBlock(starKey(row),activityKey,noteTitle);if(note)item.append(note);
         const star=sessionStar(line,starKey(row),item);
         const visualPin=!crumb && (!node || node.home.forest && !node.parent)?showcaseButton(starKey(row)):null;
         const links=waitLinks(waits);if(links)item.append(links);
@@ -3256,6 +3314,7 @@
         const actions=element('span',undefined,'session-actions');
         if(readable(row))actions.append(readChip(claudeOpen(row,displayName(row))));
         if(star)actions.append(star);
+        const noteEdit=noteButton(starKey(row),noteTitle);if(noteEdit)actions.append(noteEdit);
         if(!state.archive && !archived(row) && !sidebarOnly && role(row)!=='subagent' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(row.uuid || '')) {
           const pencil=element('span','✎','session-rename');pencil.title='Rename this session (display name only; an empty name restores the automatic one)';
           pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));actions.append(pencil);
@@ -5951,7 +6010,7 @@
     }
     globalThis.opcItemStars?.setContext?.(starContext);
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
-      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,
       compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey};

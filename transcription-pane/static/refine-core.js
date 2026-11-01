@@ -117,6 +117,30 @@
     return { system: parts.system, user, anthropicUser, transcription, history, draftBefore, draftAfter };
   }
 
+  // @beacon[
+  //   id=opc-pane@refinePassage,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The one rule for what Refine cleans in a text box, shared by the phone (refinePassage/breakPassage), the desktop (refineSelection/breakSelection) and the Edit Note window: a non-empty selection, else the whole text; afterBreak (After ---) takes the text after the last line that is only --- (outside ``` / ~~~ fences; surrounding blank lines left in place) as a selection-like range, so everything above goes as draft-before context, else the whole text.,
+  // ]
+  function passage(text, selectionStart, selectionEnd, afterBreak = false) {
+    const original = String(text ?? ''), usingSelection = Number.isInteger(selectionStart) && Number.isInteger(selectionEnd) && selectionEnd > selectionStart;
+    const start = usingSelection ? selectionStart : 0, end = usingSelection ? selectionEnd : original.length;
+    const whole = { original, usingSelection, start, end, transcription: original.slice(start, end) };
+    if (!afterBreak || usingSelection) return whole;
+    let at = -1, offset = 0, fence = null;
+    for (const line of original.split('\n')) {
+      const mark = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
+      if (fence) { if (mark && mark[0] === fence[0] && mark.length >= fence.length && !line.trim().slice(mark.length)) fence = null; }
+      else if (mark) fence = mark;
+      else if (/^[ \t]*---[ \t]*\r?$/.test(line)) at = Math.min(offset + line.length + 1, original.length);
+      offset += line.length + 1;
+    }
+    if (at < 0) return whole;
+    const rest = original.slice(at), from = at + rest.length - rest.trimStart().length, to = Math.max(from, original.trimEnd().length);
+    return { original, usingSelection: true, sinceBreak: true, start: from, end: to, transcription: original.slice(from, to) };
+  }
+
   // The provider verifies real prefix identity. This small checksum is only a placement hint:
   // an edited/cropped/repartitioned prefix must not inherit an old breakpoint by array index.
   function prefixFingerprint(blocks, end = blocks.length - 1) {
@@ -465,7 +489,7 @@
     throw lastErr || new Error('Refine request failed');
   }
 
-  globalThis.opcRefineCore = Object.freeze({ buildRequest, callOnce, callWithRetry,
+  globalThis.opcRefineCore = Object.freeze({ buildRequest, passage, callOnce, callWithRetry,
     refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, protectedBlock, responseText, incompleteResponse,
     readAnthropicStream, estimateAnthropicCost, cacheSummary });
 })();

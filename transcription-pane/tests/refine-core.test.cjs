@@ -33,9 +33,22 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   const f = standalone();
   assert.deepEqual(f.addedGlobals, ['opcRefineCore']);
   assert.equal(Object.isFrozen(f.core), true);
-  assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'callOnce', 'callWithRetry', 'estimateAnthropicCost',
+  assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'callOnce', 'callWithRetry', 'estimateAnthropicCost', 'passage',
     'incompleteResponse', 'protectedBlock', 'readAnthropicStream', 'refineOutputPolicy', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder', 'cacheSummary'].sort());
   assert.deepEqual(f.effects, []);
+});
+
+test('the shared passage rule: a selection, else the whole text; After --- the text after the last --- line outside fences', () => {
+  const { core } = standalone(), plain = obj => JSON.parse(JSON.stringify(obj));
+  assert.deepEqual(plain(core.passage('one two three', 4, 7)), { original: 'one two three', usingSelection: true, start: 4, end: 7, transcription: 'two' });
+  assert.deepEqual(plain(core.passage('one two', 3, 3)), { original: 'one two', usingSelection: false, start: 0, end: 7, transcription: 'one two' });
+  assert.deepEqual(plain(core.passage('no break here', 0, 0, true)), { original: 'no break here', usingSelection: false, start: 0, end: 13, transcription: 'no break here' });
+  const text = 'above\n---\n\nfirst after\n```\n---\n```\nlast after  \n\n';
+  const after = core.passage(text, text.length, text.length, true);
+  assert.equal(after.sinceBreak, true);
+  assert.equal(after.transcription, 'first after\n```\n---\n```\nlast after');  // the fenced --- is not a break; blank space stays outside
+  assert.equal(text.slice(0, after.start), 'above\n---\n\n');
+  assert.equal(core.passage(text, 0, 5, true).transcription, 'above');  // a selection wins over After ---
 });
 
 test('standalone assembly preserves exact order, effective parts, whole transcription and dictionary boundaries', () => {
