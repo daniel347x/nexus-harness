@@ -35,6 +35,23 @@
       n%10===5?{kind:'user',text:''}:n%10===4?{kind:'assistant',text:'',calls:[{block:1,id:'id-'+n,name:'Bash',callRef:'call-'+n,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]}:
       {kind:'assistant',text:'ROW '+n+' from the Manager. '+'More words for its height. '.repeat(4)});
     fx.event=n=>({seq:n,uuid:'event-'+n,recordRef:'record-'+fx.epoch+'-'+n,scope:'main',calls:[],thinking:[],partial:false,time:1793500000+n,...fx.row(n)});
+    // Manager C, shaped like Dan's 14:08 conversation (Manager-Session-243): his last message at row 3, then one round
+    // of Manager records as Claude writes them, each step's thinking its own row (open: the current round), a tool call
+    // and its result carrier, the second-to-last reply (row 8) and the last (row 13). His Send appends row 14, and the
+    // current-round rule folds every one of those thinking blocks.
+    const cid='77777777-7777-4777-8777-777777777777';
+    fx.C={source:'host',role:'Manager',uuid:cid,executionId:'cc-'+cid,generation:1,targetRef:'target-c',sessionRef:'session-c',
+      scopes:[{label:'main',scopeRef:'main-c'}],title:'Manager-Session-244',createdAt:'2026-10-30T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    const think=(n,lines=30)=>({kind:'assistant',text:'',thinking:[{blockIndex:0,availability:'stored',streaming:false,text:Array.from({length:lines},(_,i)=>'C'+n+' thinking line '+i).join('\n')}]});
+    const tool=n=>({kind:'assistant',text:'',calls:[{block:1,id:'c-id-'+n,name:'Bash',callRef:'c-call-'+n,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});
+    const say=(n,label,lines)=>({kind:'assistant',text:'C'+n+' '+label+'. '+'A line of the Manager’s reply, long enough to wrap on the phone. '.repeat(lines)});
+    const cRow=(r,n)=>({seq:n,uuid:'c-'+n,recordRef:'c-record-'+n,scope:'main',calls:[],thinking:[],partial:false,time:1793600000+n*10,...r});
+    // One Manager round from row s: the second-to-last reply at s+4 (its thinking just above it `short` lines), the last at s+9.
+    fx.cRound=(s,short=30)=>[think(s),tool(s+1),{kind:'user',text:''},think(s+3,short),say(s+4,'THE SECOND-TO-LAST REPLY',24),think(s+5),tool(s+6),{kind:'user',text:''},
+      think(s+8),say(s+9,'THE LAST REPLY',36)].map((r,i)=>cRow(r,s+i));
+    fx.cEpoch='epoch-c';
+    fx.cRows=[{kind:'user',text:'C0 an earlier question from Dan.'},think(1),say(2,'an earlier answer',12),{kind:'user',text:'C3 Dan’s last message before the Send.'}]
+      .map(cRow).concat(fx.cRound(4));
     // The page's whole world, inside its own block (no global names beside the actual scripts').
     const mock=`{
       const fx=parent.sendFixture;
@@ -44,16 +61,30 @@
       Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
         getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
+      // The keyboard: iOS WebKit's coordinates (boxes counted from the visual viewport), as refine-and-send models them.
+      const rect=Element.prototype.getBoundingClientRect,layoutY=()=>document.scrollingElement?.scrollTop||0;
+      const vv=new EventTarget();Object.assign(vv,{offsetTop:0,offsetLeft:0,width:innerWidth,height:innerHeight,scale:1});
+      Object.defineProperty(vv,'pageTop',{get:()=>layoutY()+vv.offsetTop});
+      Element.prototype.getBoundingClientRect=function(){const r=rect.call(this);return new DOMRect(r.x,r.y-vv.offsetTop,r.width,r.height);};
+      for(const key of ['scrollY','pageYOffset'])Object.defineProperty(window,key,{configurable:true,get:()=>vv.pageTop});
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
+      window.__vv=(height,top=0)=>{vv.width=innerWidth;vv.height=height;vv.offsetTop=top;vv.dispatchEvent(new Event('resize'));vv.dispatchEvent(new Event('scroll'));};
       const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
       const env=x=>({schemaVersion:1,backend:'claude',...x}),id=m=>({targetRef:m.targetRef,executionId:m.executionId,generation:m.generation,uuid:m.uuid});
       const range=(from,to)=>Array.from({length:Math.max(0,to-from)},(_,i)=>from+i);
       window.fetch=async(url,options={})=>{
         url=String(url);const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null;
         fx.requests.push(u.pathname+u.search);
-        const A=fx.A(),who=m=>({source:'host',role:'Manager',...id(m)});
-        if(u.pathname==='/api/claude/sessions')return json(env({sessions:[A,fx.B],hasMore:false,status:'complete'}));
-        if(u.pathname==='/api/claude/state'){const m=q.executionId===fx.B.executionId?fx.B:A;
-          return json(env({...m,liveState:{native_session_state:'idle',primary_turn_open:false}}));}
+        const A=fx.A(),C=fx.C,who=m=>({source:'host',role:'Manager',...id(m)});
+        const to=[fx.B,C].find(m=>m.executionId===(q.executionId||body?.executionId))||A;
+        if(u.pathname==='/api/claude/sessions')return json(env({sessions:[A,fx.B,C],hasMore:false,status:'complete'}));
+        if(u.pathname==='/api/claude/state')return json(env({...to,liveState:{native_session_state:'idle',primary_turn_open:false}}));
+        if(u.pathname==='/api/claude/events'&&q.sessionRef===C.sessionRef){
+          if(q.fileEpoch&&q.fileEpoch!==fx.cEpoch)return json(env({status:'stale-epoch',error:'host epoch changed; reselect'}),409);
+          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):0,end=fx.cRows.length;
+          return json(env({...who(C),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:fx.cEpoch,events:fx.cRows.slice(at,end),eventUpdates:[],
+            status:'complete',hasMore:false,rowsAhead:false,nextCursor:null,deltaCursor:'delta:'+end}));
+        }
         if(u.pathname==='/api/claude/events'&&q.sessionRef===fx.B.sessionRef)
           return json(env({...who(fx.B),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch-b',status:'complete',hasMore:false,eventUpdates:[],deltaCursor:'delta:20',
             events:q.cursor?[]:range(0,20).map(n=>({seq:n,uuid:'b-'+n,recordRef:'b-record-'+n,scope:'main',calls:[],thinking:[],partial:false,time:1793400000+n,
@@ -74,10 +105,13 @@
         if(u.pathname==='/api/claude/send'){fx.posts.push(body);
           const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
             durable:true,acknowledged:true,status:'acknowledged'};
-          fx.receipts.set(body.messageUuid,receipt);fx.extra.set(fx.total,{kind:'user',text:body.submitted});fx.total++;
-          return json(env({...id(A),receipt:{...receipt}}));}
-        if(u.pathname==='/api/claude/receipt'){const r=fx.receipts.get(q.messageUuid);return json(env({...id(A),receipt:r?{...r}:null}));}
-        if(u.pathname==='/api/claude/control-receipt')return json(env({...id(A),controlReceipt:null}));
+          fx.receipts.set(body.messageUuid,receipt);
+          if(to===C)fx.cRows.push({seq:fx.cRows.length,uuid:'c-'+fx.cRows.length,recordRef:'c-record-'+fx.cRows.length,scope:'main',calls:[],thinking:[],partial:false,
+            time:1793600000+fx.cRows.length*10,kind:'user',text:body.submitted});
+          else{fx.extra.set(fx.total,{kind:'user',text:body.submitted});fx.total++;}
+          return json(env({...id(to),receipt:{...receipt}}));}
+        if(u.pathname==='/api/claude/receipt'){const r=fx.receipts.get(q.messageUuid);return json(env({...id(to),receipt:r?{...r}:null}));}
+        if(u.pathname==='/api/claude/control-receipt')return json(env({...id(to),controlReceipt:null}));
         if(u.pathname==='/api/usage')return json({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'},403);
         fx.unknown.push(url);throw Error('No real transport permitted: '+url);
       };
@@ -115,7 +149,7 @@
     const resynced=async(was,what)=>{await until(()=>chat()&&chat()!==was&&settled()&&chat().fileEpoch===fx.epoch,what);await sleep(400);};
     record('the actual /m markup, m.js and drafts.js at 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!api.drafts?.());
 
-    await until(()=>el('managers').children.length===2,'two Manager chips');
+    await until(()=>el('managers').children.length===3,'three Manager chips');
     chip(fx.A().executionId).click();
     await until(()=>settled()&&has(299),'Manager A’s newest page');await sleep(300);
     record('cold: Manager A’s newest page (rows 200–299), Following at its end',api.state.follow&&bottom()&&chat().top===200);
@@ -175,6 +209,96 @@
       const reading=!api.state.follow;chip(fx.B.executionId).click();
       await until(()=>chat()?.executionId===fx.B.executionId&&settled(),'Manager B');await sleep(300);
       record('reading above in A, then Manager B chosen: B opens at its newest, Following',reading&&api.state.follow&&bottom()&&el('messages').textContent.includes('B ROW 19'));
+    });
+
+    await section('one turn above the newest (Dan, 14:08)',async()=>{
+      chip(fx.C.executionId).click();
+      await until(()=>chat()?.executionId===fx.C.executionId&&settled()&&has(13),'Manager C');await sleep(300);
+      const rowOf=n=>[...chat().rows.values()].find(r=>r.event.seq===n),open=n=>!!rowOf(n)?.thinking.get(0)?.node.open;
+      record('C: his last message is row 3, and the round after it shows every thinking block open (the current round)',[4,7,9,12].every(open)&&!open(1));
+      // The top of what is on screen of the conversation: its box, clipped to the shell's frame while the keyboard is up.
+      const seenTop=()=>Math.max(conv.getBoundingClientRect().top+conv.clientTop,d.body.dataset.thumb==='on'?el('page').getBoundingClientRect().top:0,0);
+      const yOf=n=>Math.round(rowOf(n).node.getBoundingClientRect().top-seenTop());
+      // Dan's place: the start of the second-to-last reply, dy px below the top of what he sees.
+      const place=async(n,dy)=>{await scrollTo(Math.round(conv.scrollTop+rowOf(n).node.getBoundingClientRect().top-seenTop()-dy));return yOf(n);};
+      const send=async text=>{const n=fx.cRows.length;await edit(text);el('send').click();await until(()=>settled()&&has(n),'his message in C');await sleep(400);return n;};
+      // Keyboard down: the end of the open thinking box above the reply still at the top edge as he reads its start.
+      let before=await place(8,40);const above=Math.round(rowOf(7).node.getBoundingClientRect().bottom-seenTop());
+      await send('C one: a question about the second-to-last reply');
+      record('keyboard down, reading the start of the second-to-last reply with the thinking box above it ending at the top edge: his Send lands, '+
+        'the round’s thinking folds, and the reply stays where it was ['+JSON.stringify({before,after:yOf(8),aboveEnd:above,folded:!open(7),follow:api.state.follow})+']',
+        !open(7)&&Math.abs(yOf(8)-before)<=2&&!api.state.follow);
+      // The Manager answers with another round; then the keyboard comes up and he reads that round's second-to-last reply.
+      fx.cRows.push(...fx.cRound(fx.cRows.length));const s=fx.cRows.length-10;
+      await until(()=>settled()&&has(s+9),'the next round');await sleep(300);
+      box.focus();w.__vv(411,340);await sleep(400);
+      const shell=d.body.dataset.thumb==='on',frame=Math.round(el('page').getBoundingClientRect().top),box0=Math.round(conv.getBoundingClientRect().top);
+      before=await place(s+4,40);
+      const sent=await send('C two: dictated with the keyboard up');
+      record('keyboard up (the shell on), the same place one round later: his Send lands, the thinking folds, and the reply stays where it was on screen ['+
+        JSON.stringify({shell,frame,convBox:box0,before,after:yOf(s+4),folded:!open(s+3),follow:api.state.follow})+']',
+        shell&&has(sent)&&!open(s+3)&&Math.abs(yOf(s+4)-before)<=2&&!api.state.follow);
+      // Once more, his message arriving through a resync (the host's epoch changed at that Send): the swap's place, past the fold.
+      fx.cRows.push(...fx.cRound(fx.cRows.length));const t=fx.cRows.length-10;
+      await until(()=>settled()&&has(t+9),'a third round');await sleep(300);
+      before=await place(t+4,40);const was=chat();fx.cEpoch='epoch-c2';
+      const third=await send('C three: dictated with the keyboard up, then a resync');
+      record('keyboard up, his message arriving through a stale-epoch resync: the swap keeps the reply where it was, past the fold ['+
+        JSON.stringify({before,after:yOf(t+4),swapped:chat()!==was,folded:!open(t+3),follow:api.state.follow})+']',
+        chat()!==was&&chat().fileEpoch==='epoch-c2'&&has(third)&&!open(t+3)&&Math.abs(yOf(t+4)-before)<=2&&!api.state.follow);
+      // A short thinking block over the reply: above the frame (the conversation's box begins above it, keyboard up) its
+      // tool row, which the box's own top would anchor, and the fold under that row.
+      fx.cRows.push(...fx.cRound(fx.cRows.length,4));const v=fx.cRows.length-10;
+      await until(()=>settled()&&has(v+9),'a fourth round');await sleep(300);
+      before=await place(v+4,40);const convTop=Math.round(conv.getBoundingClientRect().top-seenTop()),toolY=yOf(v+1),thinkY=yOf(v+3);
+      const fourth=await send('C four: the short thinking block over the reply');
+      record('keyboard up, the box’s top above the frame on the tool row and a short thinking block under it folding: the reply stays where it was ['+
+        JSON.stringify({convTop,toolY,thinkY,before,after:yOf(v+4),folded:!open(v+3)})+']',
+        toolY<=convTop&&convTop<toolY+rowOf(v+1).node.offsetHeight&&has(fourth)&&!open(v+3)&&Math.abs(yOf(v+4)-before)<=2&&!api.state.follow);
+      el('latest').click();el('rounds-latest').click();await until(()=>api.state.follow&&bottom(),'↓ Latest');
+      fx.cRows.push(...fx.cRound(fx.cRows.length));await until(()=>settled()&&has(fx.cRows.length-1),'a round while Following');await sleep(300);
+      await send('C five: sent while Following');
+      record('keyboard up and Following: a Send (and the fold it brings) keeps following, his message in view at the end',api.state.follow&&bottom());
+      box.blur();w.__vv(751,0);await sleep(300);
+    });
+
+    await section('the keyboard hides (Dan, 14:26)',async()=>{
+      const rowOf=n=>[...chat().rows.values()].find(r=>r.event.seq===n);
+      const seenTop=()=>Math.max(conv.getBoundingClientRect().top+conv.clientTop,d.body.dataset.thumb==='on'?el('page').getBoundingClientRect().top:0,0);
+      const yOf=n=>Math.round(rowOf(n).node.getBoundingClientRect().top-seenTop());
+      // The keyboard up, a new round, and Dan scrolling himself (a touch) to the start of its second-to-last reply.
+      const reading=async()=>{fx.cRows.push(...fx.cRound(fx.cRows.length));const s=fx.cRows.length-10;
+        await until(()=>settled()&&has(s+9),'a round to read');await sleep(300);
+        box.focus();w.__vv(411,340);await sleep(400);
+        await scrollTo(Math.round(conv.scrollTop+rowOf(s+4).node.getBoundingClientRect().top-seenTop()-40));
+        return {s,shell:d.body.dataset.thumb==='on',before:yOf(s+4),follow:api.state.follow};};
+      // (a) The keyboard dismissed with focus kept (iOS's hide key, Wispr's ✓), then 1.5 s of polls.
+      let r=await reading();w.__vv(751,0);await sleep(1500);
+      const a={...r,after:yOf(r.s+4),shellAfter:d.body.dataset.thumb==='on',followAfter:api.state.follow};
+      record('keyboard up, reading one turn above the newest, the keyboard hides with focus kept: the reply stays where it was ['+JSON.stringify(a)+']',
+        a.shell&&!a.follow&&!a.shellAfter&&Math.abs(a.after-a.before)<=8&&!a.followAfter);
+      // (b) The same with a blur first (a tap outside the text box), the keyboard then gone.
+      r=await reading();box.blur();await sleep(150);w.__vv(751,0);await sleep(1500);
+      const b={...r,after:yOf(r.s+4),shellAfter:d.body.dataset.thumb==='on',followAfter:api.state.follow};
+      record('…and with a blur first, then the keyboard gone: the reply stays where it was ['+JSON.stringify(b)+']',
+        b.shell&&!b.follow&&!b.shellAfter&&Math.abs(b.after-b.before)<=8&&!b.followAfter);
+      // (c) A long conversation (Manager A): one turn above the newest, the content above shrinking as the shell's strip
+      // gives its width back on closing is more than the way to the end, so the scroll clamps to the end unless held.
+      box.blur();await sleep(150);w.__vv(751,0);await sleep(300);
+      chip(fx.A().executionId).click();await until(()=>chat()?.executionId===fx.A().executionId&&settled()&&has(fx.total-1),'Manager A again');await sleep(300);
+      box.focus();w.__vv(411,340);await sleep(400);
+      const n=[...chat().rows.values()].map(r=>r.event.seq).filter(q=>q%10===2&&q<fx.total-10).at(-1);
+      await scrollTo(Math.round(conv.scrollTop+rowOf(n).node.getBoundingClientRect().top-seenTop()-40));
+      const c={n,shell:d.body.dataset.thumb==='on',before:yOf(n),follow:api.state.follow,toEnd:Math.round(conv.scrollHeight-conv.clientHeight-conv.scrollTop),height:conv.scrollHeight};
+      w.__vv(751,0);await sleep(1500);
+      Object.assign(c,{after:yOf(n),followAfter:api.state.follow,heightAfter:conv.scrollHeight});
+      record('a long conversation, one turn above the newest, the keyboard hides: the row he reads stays within 8 px, not Following ['+JSON.stringify(c)+']',
+        c.shell&&!c.follow&&Math.abs(c.after-c.before)<=8&&!c.followAfter);
+      // Following: the keyboard comes and goes and the end stays in view.
+      el('latest').click();el('rounds-latest').click();await until(()=>api.state.follow&&bottom(),'↓ Latest');
+      box.focus();w.__vv(411,340);await sleep(400);const upEnd=bottom()&&api.state.follow;w.__vv(751,0);await sleep(800);
+      record('Following, the keyboard up then hidden: still following, the end in view',upEnd&&api.state.follow&&bottom());
+      box.blur();await sleep(200);
     });
 
     record('no page errors, and every request went to an inert fixture route ['+fx.errors.concat(fx.unknown).join('; ')+']',

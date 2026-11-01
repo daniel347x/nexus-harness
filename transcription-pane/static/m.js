@@ -1829,24 +1829,36 @@ const phoneManager = (() => {
     offerLatest(chat);
     return touched.length;
   }
-  // The row at the top of the conversation and where it sits, so rows placed above it leave the reading position; and
-  // within it, the row's first part still in view (head, a thinking block, the prose, a tool), so a thinking block
-  // folding or growing above that part in the same row (a full-height one can be screens tall) moves nothing either.
-  function readingAnchor() {
-    const top=$('conversation').getBoundingClientRect().top;
+  // @beacon[
+  //   id=opc-pane@phoneReadingAnchor,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The reading anchor keepAnchor holds: the row at the top of what is on screen of the conversation (its box clipped to the screen and, keyboard up, to the shell's frame, which the box can begin above), its first part still in view (head, a thinking block, the prose, a tool) and where they sit, relative to the box. pastThinking (a read that may bring Dan's own message, whose round fold closes every open thinking block): an open thinking block there is passed over for the next part in view, so its fold cannot take what he reads with it.,
+  // ]
+  // Rows placed above the anchor leave the reading position, and a thinking block folding or growing above its part in
+  // the same row (a full-height one can be screens tall) moves nothing either. Anchored on an open block his own message
+  // then folded, the reply Dan read under it jumped up a whole turn (Manager-Session-243, 14:08).
+  function readingAnchor(pastThinking=false) {
+    const box=$('conversation').getBoundingClientRect(), seen=thumbStrip?.part?.(), on=seen && seen.bottom > seen.top;
+    const line=on ? seen.top : box.top, end=on ? seen.bottom : box.bottom;
+    let first=null;
     for (const row of $('messages').children) {
-      const r=row.getBoundingClientRect(); if (r.bottom <= top) continue;
-      const part=[...row.children].find(n=>{ const p=n.getBoundingClientRect(); return p.height > 0 && p.bottom > top; });
-      return {node:part || row,y:(part || row).getBoundingClientRect().top-top,row,rowY:r.top-top};
+      const r=row.getBoundingClientRect(); if (r.bottom <= line) continue;
+      const parts=[...row.children].filter(n=>{ const p=n.getBoundingClientRect(); return p.height > 0 && p.bottom > line; });
+      const at=node=>({node,y:node.getBoundingClientRect().top-box.top,row,rowY:r.top-box.top});
+      if (!first) { first=at(parts[0] || row); if (!pastThinking) return first; }
+      else if (r.top >= end) break;  // nothing after the open blocks is in view: they are what he reads
+      const part=parts.find(n=>!n.matches('details.m-thinking[open]'));
+      if (part) return at(part);
     }
-    return null;
+    return first;
   }
   // Where Dan reads the conversation on screen, by its row's own key (the native uuid, the same in a resync's fresh rows):
   // readingAnchor's row and part, where they sit. Null while Following, in ⤒ First's window or with nothing on screen,
   // so such a resync starts at the newest, as before.
   function heldPlace(chat) {
     if (!chat || state.follow || chat.start) return null;
-    const anchor=readingAnchor(), row=anchor && [...chat.rows.values()].find(r=>r.node === anchor.row);
+    const anchor=readingAnchor(true), row=anchor && [...chat.rows.values()].find(r=>r.node === anchor.row);
     if (!row) return null;
     return {key:row.key,seq:row.event.seq,part:anchor.node === anchor.row ? -1 : [...anchor.row.children].indexOf(anchor.node),
       kind:anchor.node.className,y:anchor.y,rowY:anchor.rowY};
@@ -2068,7 +2080,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows and disclosure choices, anchoring the paused row even when earlier thinking folds; Following stays at the end. Slow/failed reads keep messages with a quiet catching-up line; a resync (or the same Manager's new generation) swaps only after a fresh page and, read above the newest, keeps the reading place: the row read, by its uuid (heldPlace; read in above that page first when it stops short, rowsToPlace), back where it was once Dan's scroll is still, not Following. First and positional paging keep the window reachable, rowsUnreadable adds only its own quiet note, OpenCode carries fresh running-call evidence, and reading never changes Send targeting.,
+  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows and disclosure choices, anchoring the paused row even when earlier thinking folds; Following stays at the end; that anchor is taken at the top of what is on screen and past an open thinking block there, so the round fold Dan's own message brings never moves the reply he reads. Slow/failed reads keep messages with a quiet catching-up line; a resync (or the same Manager's new generation) swaps only after a fresh page and, read above the newest, keeps the reading place: the row read, by its uuid (heldPlace; read in above that page first when it stops short, rowsToPlace), back where it was once Dan's scroll is still, not Following. First and positional paging keep the window reachable, rowsUnreadable adds only its own quiet note, OpenCode carries fresh running-call evidence, and reading never changes Send targeting.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -2121,7 +2133,7 @@ const phoneManager = (() => {
       if (chat.reader.backend !== 'opencode') chat.targetRef=typeof data.targetRef === 'string' && data.targetRef ? data.targetRef : null; // Read Aloud's context path
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
       chat.tailChain=fromTail && !!chat.next;
-      const scroll=$('conversation'), top=scroll.scrollTop, anchor=!state.follow && !chat.start ? readingAnchor() : null;
+      const scroll=$('conversation'), top=scroll.scrollTop, anchor=!state.follow && !chat.start ? readingAnchor(true) : null;
       const events=earlier.length ? [...earlier,...data.events] : data.events, positions=events.map(e=>e.seq).filter(Number.isSafeInteger);
       if (positions.length) { chat.top=Math.min(chat.top ?? Infinity,...positions); chat.hi=Math.max(chat.hi ?? -1,...positions); }
       // Read above the newest, the window holds still: the tail's trim waits until Dan follows it again (followCheck).

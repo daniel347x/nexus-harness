@@ -146,6 +146,7 @@ from bookmarks import Bookmarks  # noqa: E402  (🔖 find-again programs, indepe
 from session_notes import SessionNotes  # noqa: E402  (session notes, independent of the star store)
 import item_keys  # noqa: E402  (the one ☆ item-key grammar the readers stamp)
 from item_stars import CaptureError, ItemStars, capture_item, live_snapshot, locate_item  # noqa: E402  (☆ items in the Manager Library)
+import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -158,6 +159,8 @@ _bookmarks = Bookmarks()  # program-bookmarks.json only; never fed into Cards, u
 _session_notes = SessionNotes()  # session-notes.json only; never fed into stars, Cards, universe or trimming
 # ☆ single messages and tool calls: index + saved bodies in the Manager Library (E:), the lock in WSL state.
 _item_stars = ItemStars()
+# The marks layer's kinds, each made on its first request (round-reads/ in the Library, its locks in WSL lock_dir).
+_marks = marks.Registry()
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -2584,6 +2587,42 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'item store write failed'})
 
+    # @beacon[
+    #   id=opc-pane@Handler._marks_route,
+    #   slice_labels=opc-pane,opc-rounds,
+    #   kind=ast,
+    #   comment=The marks layer's one route, GET/POST /api/marks/<kind> for every kind marks.KINDS declares (U1: round-reads), behind the /m origin guard with /api/pins' envelopes: unknown kind 404 missing, a GET's single-valued query or a same-origin JSON POST within the kind's body limit, addressed by the kind's shard_of; 405 method, 413 body-limit, 502 read-failure. No bespoke route per mark.,
+    # ]
+    def _marks_route(self, kind, query):
+        """One route for every mark kind; the kind (marks.py) addresses, reads, validates and writes its documents."""
+        registry = getattr(self.server, 'marks', None) or _marks
+        try:
+            self._claude_origin()
+            handler = registry.kind(kind)
+            if self.command == 'GET':
+                try:
+                    q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
+                    if any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
+                        raise ValueError()
+                except ValueError:
+                    raise ReaderError(400, 'schema', 'marks take single-valued query fields') from None
+                args = marks.Query({name: values[0] for name, values in q.items()})
+                return self._json(200, handler.read(handler.shard_of(args), args.get('rev')))
+            if self.command != 'POST':
+                raise ReaderError(405, 'method', 'marks are GET or POST only')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON mark request only')
+            body = self._bounded_json(handler.body_limit)
+            return self._json(200, handler.write(handler.shard_of(body), body))
+        except (marks.MarkError, ReaderError) as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1,
+                                           'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
+                                           'error': str(error)})
+        except (OSError, UnicodeError):
+            return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': f'{kind} store write failed'})
+
     def _item_read_page(self, backend, address, start=None, *, cursor=None, file_epoch=None):
         """The same addressed events readers for star capture and read-only key location; no snapshots or writes."""
         params = {'cursor': cursor, 'fileEpoch': file_epoch} if cursor else {'fromSeq': start}
@@ -3741,6 +3780,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._session_notes_route(parsed.query)
         if parsed.path in ("/api/item-stars", "/api/item-stars/resolve"):
             return self._item_stars_route(parsed.path, parsed.query)
+        if parsed.path.startswith("/api/marks/"):
+            return self._marks_route(parsed.path[len("/api/marks/"):], parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == "/api/view/roots":
@@ -3869,6 +3910,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/api/item-stars", "/api/item-stars/resolve"):
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "item stars grant no cross-origin preflight"})
+        if path.startswith("/api/marks/"):
+            return self._json(403, {"schemaVersion": 1, "status": "origin",
+                                    "error": "marks grant no cross-origin preflight"})
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})

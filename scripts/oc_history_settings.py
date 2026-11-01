@@ -45,7 +45,10 @@ MARK_FILES = {
     'view_roots': 'view-roots.json',
     'cards': 'program-cards',
     'seals': 'program-seals.jsonl',
+    'round_reads': 'round-reads',
 }
+# Folder marks: one Library folder of documents, and one WSL lock folder of the same name.
+FOLDER_MARKS = frozenset({'cards', 'round_reads'})
 
 
 @dataclass(frozen=True)
@@ -85,7 +88,7 @@ class Settings:
 
     def mark_lock(self, name: str) -> str:
         filename = MARK_FILES[name]
-        return os.path.join(self.lock_dir, filename if name == 'cards' else filename + '.lock')
+        return os.path.join(self.lock_dir, filename if name in FOLDER_MARKS else filename + '.lock')
 
     @property
     def item_favorites_lock(self) -> str:
