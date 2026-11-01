@@ -4,7 +4,9 @@
 // page's deviceRequest handshake. window.tapAt asks for a trusted mouse click (or kind:'touch' tap) at a fixed point (the browser's own
 // focus/blur and hit-testing, not element.click). window.wheelAt {x, y, deltaY, count, interval} asks for that many trusted
 // wheel events; window.gestureAt {x, y, yDistance, steps, interval} for a trusted touch drag released while still moving,
-// which flings on (Chrome's own compositor momentum). No screenshots (the headless surface lagged a state); numbered JSON
+// which flings on (Chrome's own compositor momentum). window.touchDownAt {x, y} puts a trusted finger down and keeps it
+// there until the page sets window.touchUpAt (true), which lifts it in place: what the page models meanwhile (a keyboard
+// hiding) happens during the press. No screenshots (the headless surface lagged a state); numbered JSON
 // checks are the receipt. Called by run_browser_checks.py; all page IO is the inert fixture server.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=9900+Math.floor(Math.random()*400);
@@ -26,7 +28,7 @@ const metrics=(width,height)=>({width,height,deviceScaleFactor:2,mobile:true,scr
     try{await call('Emulation.setFocusEmulationEnabled',{enabled:true});}catch(e){console.error('focus emulation unavailable: '+e.message);}
     await call('Emulation.setDeviceMetricsOverride',metrics(390,844));
     await call('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:5});
-    await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.nativeTapDriver=true;window.nativeTouchDriver=true;window.nativeWheelDriver=true;window.nativeGestureDriver=true;'});
+    await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.nativeTapDriver=true;window.nativeTouchDriver=true;window.nativeWheelDriver=true;window.nativeGestureDriver=true;window.nativePressDriver=true;'});
     await call('Page.navigate',{url});
     const deadline=Date.now()+90000;
     while(Date.now()<deadline){
@@ -51,6 +53,16 @@ const metrics=(width,height)=>({width,height,deviceScaleFactor:2,mobile:true,scr
         }else for(const type of ['mousePressed','mouseReleased'])await call('Input.dispatchMouseEvent',{
           type,x,y,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
         await evaluate('window.tapped=true');
+      }
+      const down=await evaluate('window.touchDownAt?JSON.stringify(window.touchDownAt):""');
+      if(down){
+        const {x,y}=JSON.parse(down);await evaluate('window.touchDownAt=null');
+        await call('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[{x,y,id:1}]});
+        await evaluate('window.touchedDown=true');
+      }
+      if(await evaluate('window.touchUpAt===true')){
+        await evaluate('window.touchUpAt=null');await call('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+        await evaluate('window.touchedUp=true');
       }
       const wheel=await evaluate('window.wheelAt?JSON.stringify(window.wheelAt):""');
       if(wheel){

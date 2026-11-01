@@ -727,11 +727,11 @@
       hToast.bottom<=hDraft.top+1&&hToast.bottom<=hActions.top+1&&
       Math.abs(hComposerHeld-hComposer.height)<=1&&Math.abs(hConvoHeld-hConvo.height)<=1);
     phoneFixture.viewport.height=600;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));await sleep(40);
-    const hMoved=hAt();box.blur();await sleep(20);hPtr('pointerup');await sleep(20);
-    check('held under the finger: a three-line status note takes no layout, the keyboard resizing the frame and a blur move nothing; the shell stays until the click ['+[hTop,hMoved,hAt()]+']',
+    const hMoved=hAt();box.blur();await sleep(20);
+    check('held under the finger: a three-line status note takes no layout, the keyboard resizing the frame and a blur move nothing; the shell stays until the tap is done ['+[hTop,hMoved,hAt()]+']',
       hMoved===hTop&&hAt()===hTop&&d.body.dataset.thumb==='on'&&jThumb.getClientRects().length>0&&w.getComputedStyle(jShell).position==='fixed'&&d.activeElement!==box);
-    hBtn.click();
-    check('the click lands on the button touched (⋯ opens), and then what was held happens: the blur takes the shell away',!el('more-menu').hidden&&
+    hPtr('pointerup');await sleep(20);hBtn.click();  // the lift (the action row acts on it), then the click iOS sends after it
+    check('the lift on the button touched acts (⋯ opens, the late click swallowed), and then what was held happens: the blur takes the shell away',!el('more-menu').hidden&&
       d.body.dataset.thumb!=='on'&&!jThumb.getClientRects().length&&w.getComputedStyle(jShell).position==='static');
     hBtn.click();el('status').textContent='';phoneFixture.viewport.height=w.innerHeight;phoneFixture.viewport.dispatchEvent(new w.Event('resize'));w.scrollTo(0,0);
     box.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true,button:0}));box.focus();await sleep(20);
