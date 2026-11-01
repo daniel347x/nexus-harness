@@ -364,6 +364,43 @@ test('NOTE MODE keeps the emoji line and the heading guidance, governs the lead-
   assert.ok(lone.anthropicUser[0].cache_control && lone.anthropicUser[0].text.endsWith('</noted-item>'));
 });
 
+// ---- a session's note: that session's whole conversation, placed exactly as the main box's Refine places its own
+test('a session note request: its conversation · NOTE MODE · note before · terms + transcription · note after · fence; the main Refine\'s cache prefix', () => {
+  const { core, parts } = standalone();
+  const history = '[USER]\nwhat does noteContext do\n\n---\n\n[ASSISTANT]\nit assembles the wrappers';
+  const historyBoundaries = [{ id: 'u', end: '[USER]\nwhat does noteContext do'.length }, { id: 'a', end: history.length }];
+  const note = core.noteContext({ kind: 'session', shown: true, title: ' ⚡ QUICK ·  Session notes ' });
+  const r = core.buildRequest({ transcription: 'fix noteContext', parts, history, historyBoundaries, dictionaryTerms: ['noteContext'],
+    draftBefore: 'my note so far', draftAfter: 'the end of my note', ...note });
+  const at = marker => { const i = r.user.indexOf(marker); assert.ok(i >= 0, marker); return i; };
+  const order = ['===== CHAT HISTORY (READ-ONLY) =====', '<chat-history>\n[USER]\nwhat does noteContext do', 'it assembles the wrappers\n</chat-history>',
+    '===== NOTE MODE', 'about one of his sessions “⚡ QUICK · Session notes”, whose whole conversation is the chat history above,',
+    '===== NOTE BEFORE THE SELECTION (READ-ONLY) =====', '<draft-before>\nmy note so far', '===== PROTECTED TERMS',
+    '<transcription>\nfix noteContext', '===== NOTE AFTER THE SELECTION (READ-ONLY) =====', '<draft-after>\nthe end of my note', '===== FINAL INSTRUCTION'];
+  const places = order.map(at);
+  assert.deepEqual(places, [...places].sort((a, b) => a - b));
+  assert.ok(r.user.startsWith(parts.context.slice(0, parts.context.indexOf('{{context}}'))));  // Dan's chat-history part first
+  assert.ok(r.user.endsWith(parts.finalfence));
+  assert.equal(r.system, parts.system);
+  for (const absent of ['THE NOTED ITEM', '<noted-item>', 'CHAT AFTER', '<chat-after>', 'DRAFT BEFORE THE SELECTION', 'it is not shown here'])
+    assert.ok(!r.user.includes(absent), absent);
+  // The cache prefix is the main box's own for that conversation: the same history turns, the one breakpoint on its last.
+  const main = core.buildRequest({ transcription: 'fix noteContext', parts, history, historyBoundaries });
+  assert.equal(r.anthropicUser.filter(b => b.cache_control).length, 1);
+  assert.deepEqual(r.anthropicUser.slice(0, -1), main.anthropicUser.slice(0, -1));
+  assert.ok(r.anthropicUser.at(-2).cache_control && r.anthropicUser.at(-2).text.endsWith('it assembles the wrappers'));
+  assert.equal(r.anthropicUser.map(b => b.text).join(''), r.user);
+  // An untitled session reads the same without a name; its conversation unread, today's session-note wording, unchanged.
+  assert.match(core.noteContext({ kind: 'session', shown: true }).between[0].text, /about one of his sessions, whose whole conversation is the chat history above,/);
+  for (const unread of [core.noteContext({ kind: 'session' }), core.noteContext({ kind: 'session', shown: false, title: 'x' })]) {
+    assert.equal(unread.between.length, 1);
+    assert.match(unread.between[0].text, /about one of his sessions, a whole conversation \(it is not shown here\), to keep track/);
+  }
+  // The session arguments never touch an item note's blocks.
+  const item = { item: 'A message from the user:\nhi', after: '[ASSISTANT]\nok' };
+  assert.deepEqual(core.noteContext({ ...item, shown: true, title: 'x' }), core.noteContext(item));
+});
+
 test('a request without between blocks is byte-for-byte unchanged (the main box and Read Aloud)', () => {
   const { core, parts } = standalone();
   const args = { transcription: 't', parts, history: '[USER]\nh', historyBoundaries: [{ id: 'a', end: 8 }], draftBefore: 'b', draftAfter: 'a' };

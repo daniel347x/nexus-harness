@@ -132,11 +132,13 @@
   //   id=opc-pane@noteRefineContext,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The Edit Note window's request wrappers for buildRequest: `between` = THE NOTED ITEM (stable, so cached with the history before it), CHAT AFTER THE ITEM, then NOTE MODE (always: the text is a note Dan writes for himself about the item, not a message to another agent; same cleanup, the emoji line kept; heading guidance for notes in place of the lead-heading rule), and `wrappers` = the note before / after the selection. Fixed read-only wrappers from refine-defaults.js, never editable parts, so saved prompt overrides keep working. kind: item (its item read, else unread) or session.,
+  //   comment=The Edit Note window's request wrappers for buildRequest: `between` = THE NOTED ITEM (stable, so cached with the history before it), CHAT AFTER THE ITEM, then NOTE MODE (always: the text is a note Dan writes for himself about the item or session, not a message to another agent; same cleanup, the emoji line kept; heading guidance for notes in place of the lead-heading rule), and `wrappers` = the note before / after the selection. Fixed read-only wrappers from refine-defaults.js, never editable parts, so saved prompt overrides keep working. kind: item (its item read, else unread) or session (shown: its whole conversation went as the chat history, named by its title; else not shown). A session's note has no between block before NOTE MODE, so its cache breakpoint stays at the history's end, as the main Refine's.,
   // ]
-  function noteContext({ item = '', after = '', kind = 'item' } = {}) {
+  function noteContext({ item = '', after = '', kind = 'item', shown = false, title = '' } = {}) {
     item = String(item || ''); after = String(after || '');
-    const subject = kind === 'session' ? REFINE_NOTE_SUBJECTS.session : item.trim() ? REFINE_NOTE_SUBJECTS.item : REFINE_NOTE_SUBJECTS.unread;
+    const name = String(title || '').replace(/\s+/g, ' ').trim();
+    const subject = kind === 'session' ? (shown ? substitute(REFINE_NOTE_SUBJECTS.sessionShown, { '{{session_name}}': name ? ' “' + name + '”' : '' }) : REFINE_NOTE_SUBJECTS.session)
+      : item.trim() ? REFINE_NOTE_SUBJECTS.item : REFINE_NOTE_SUBJECTS.unread;
     const between = [];
     if (item.trim()) between.push({ text: substitute(REFINE_NOTE_ITEM_PREAMBLE, { '{{noted_item}}': item }), stable: true });
     if (after.trim()) between.push({ text: substitute(REFINE_NOTE_AFTER_ITEM_PREAMBLE, { '{{chat_after}}': after }) });

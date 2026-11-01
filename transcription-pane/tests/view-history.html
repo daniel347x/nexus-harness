@@ -59,7 +59,7 @@
     const page=(search='')=>{let out=html.replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>');
       if(search){const js=glimpseJs.replace("globalThis.location?.search || ''",()=>JSON.stringify('?'+search));if(js===glimpseJs)throw new Error('glimpse.js no longer reads location.search');
         out=out.replace(/<script src="\/glimpse\.js"[^>]*><\/script>/,()=>'<script>'+safe(js)+'<\/script>');}
-      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');};
+      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');};
     const frame=document.getElementById('m-glimpse-frame');
     const g=id=>d.getElementById('g-'+id),cs=(n,p)=>w.getComputedStyle(typeof n==='string'?d.querySelector(n):n)[p];
     // Check every rendered descendant, not just scrollWidth: a shrunken grid row can overlap the next card vertically.
@@ -264,9 +264,37 @@
     area.value='the grouped screenshots';area.dispatchEvent(new w.Event('input',{bubbles:true}));
     g('roots-list').querySelector('[data-act="save"]').click();
     await until(()=>fx.roots.db.roots.find(r=>r.key===key)?.note==='the grouped screenshots'&&!g('roots-list').querySelector('textarea'),'note saved');
-    check('Save keeps the note with the root in the store and shows it on its card',rcards()[0].querySelector('.g-rcard-note')?.textContent==='📝 the grouped screenshots');
+    check('Save keeps the note with the root in the store and shows it on its card, rendered, its 📝 mark beside it',
+      rcards()[0].querySelector('.g-rcard-note-text')?.textContent.trim()==='the grouped screenshots'&&rcards()[0].querySelector('.g-rcard-note-text').dataset.rendering==='markdown'&&
+      w.getComputedStyle(rcards()[0].querySelector('.g-rcard-note'),'::before').content.includes('📝'));
     g('roots-filter').value='grouped';g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
     check('the filter finds a root by its note',rcards().length===1&&rcards()[0].dataset.key===key);
+    // --- the note drawn as every other note is (the shared renderer, line breaks kept): a heading at the note's own size,
+    // a list, a link that opens in a new tab and never picks the card; selected note text holds the tap, a plain tap still
+    // picks it (here the root on screen: the list folds); without the renderer, the exact text
+    g('roots-filter').value='';g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
+    const MD='# Shots to compare\nfirst line\nsecond line\n\n- one\n- two\n\nSee [the bake-off](https://example.com/bake-off) here.';
+    fx.roots.handle('POST',{op:'note',key,note:MD});await hist.readOuter();
+    const mdNote=()=>rcards().find(c=>c.dataset.key===key)?.querySelector('.g-rcard-note-text');
+    await until(()=>mdNote()?.querySelector('h1'),'the Markdown note painted');
+    const h1=mdNote().querySelector('h1'),link=mdNote().querySelector('a'),opsBefore=fx.roots.log.length;
+    check('the card note renders as Markdown: a heading at the note\'s own size, a dictated line break kept, a list, a link for a new tab; the store keeps the source',
+      mdNote().dataset.rendering==='markdown'&&h1.textContent==='Shots to compare'&&parseFloat(cs(h1,'fontSize'))<=parseFloat(cs(mdNote(),'fontSize'))*1.2&&
+      !!mdNote().querySelector('p br')&&mdNote().querySelectorAll('ul > li').length===2&&link.getAttribute('href')==='https://example.com/bake-off'&&
+      link.target==='_blank'&&/noopener/.test(link.rel)&&fx.roots.db.roots.find(r=>r.key===key).note===MD&&!containment(rcards()).length);
+    let linkDefault=null;const hold=e=>{if(e.target.closest?.('a')){linkDefault=e.defaultPrevented;e.preventDefault();}};
+    w.addEventListener('click',hold);link.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true}));w.removeEventListener('click',hold);await sleep(20);
+    check('a link in the note is left to the browser (its new tab) and never picks the card',linkDefault===false&&!g('roots-panel').hidden&&!fx.roots.log.slice(opsBefore).some(e=>e.op==='open'));
+    const sel=d.getSelection(),range=d.createRange(),item=mdNote().querySelector('li');
+    range.setStart(item.firstChild,0);range.setEnd(item.firstChild,3);sel.removeAllRanges();sel.addRange(range);
+    item.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true}));await sleep(20);
+    check('a tap that ends a selection in the note holds: the list stays, the text stays selected',!g('roots-panel').hidden&&String(sel)==='one');
+    const renderer=w.opcMessageMarkdown;w.opcMessageMarkdown=undefined;g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
+    check('without the renderer the card note is its exact text, line breaks kept',mdNote().dataset.rendering==='text'&&mdNote().textContent===MD&&cs(mdNote(),'whiteSpace')==='pre-wrap');
+    w.opcMessageMarkdown=renderer;sel.removeAllRanges();g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
+    mdNote().querySelector('li').dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true}));
+    await until(()=>g('roots-panel').hidden,'a plain tap on the note picks its card');
+    check('a plain tap on the note still picks its card (the whole card is the target)',g('roots-panel').hidden);
     g('roots-close').click();
     // --- maximize: only ‹ the current entry › and the document; the page around asked for the whole screen; the same button restores
     const gone=sel=>cs(sel,'display')==='none';
@@ -326,7 +354,7 @@
     }
     const noted=rcards().find(c=>c.dataset.key==='node:ap:FIT000');
     check('saved notes are whole, can make a card taller than the viewport, and scroll with the list (never clipped)',
-      noted.querySelector('.g-rcard-note').textContent.endsWith('Last line of the note')&&noted.getBoundingClientRect().height>w.innerHeight&&g('roots-list').scrollHeight>g('roots-list').clientHeight);
+      noted.querySelector('.g-rcard-note').textContent.trim().endsWith('Last line of the note')&&noted.getBoundingClientRect().height>w.innerHeight&&g('roots-list').scrollHeight>g('roots-list').clientHeight);
     hist.startNote('node:ap:FIT001');await sleep(20);
     check('long-card note editor and its action buttons contained too',!containment(rcards()).length);g('roots-list').querySelector('[data-act="cancel"]').click();
     hist.closeRoots();w.opcGlare.apply(false);

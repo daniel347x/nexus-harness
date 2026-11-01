@@ -995,12 +995,12 @@
     //   id=opc-pane@openSessionNote,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=⋯ → 📝 Note and the note's ✎, on every row with a permanent session: key (all three builders, live and 📦 History): opens the Edit Note window on the session's note (empty for a new one); its Save is saveSessionNote. On the phone the window opens in /m over the whole screen, outside this frame, so a background redraw of the tree never touches it.,
+    //   comment=⋯ → 📝 Note and the note's ✎, on every row with a permanent session: key (all three builders, live and 📦 History): opens the Edit Note window on the session's note (empty for a new one), its context the session (key and row name) so the window's Refine reads that session's whole conversation; its Save is saveSessionNote. On the phone the window opens in /m over the whole screen, outside this frame, so a background redraw of the tree never touches it.,
     // ]
     function openSessionNote(key,title) {
       const editor=noteEditor();if(!editor || !key)return false;
       return editor.open({title:'📝 Note · '+(title || 'session'),subtitle:'Shown on this session in Programs, desktop and phone, live and in 📦 History; an empty note removes it.',
-        text:sessionNote(key),key,save:text=>saveSessionNote(key,text)});
+        text:sessionNote(key),key,context:{session:key,title:title || ''},save:text=>saveSessionNote(key,text)});
     }
     // ⋯ → 📝 Note (Edit note when there is one), beside Star: the only way in for a row with no note yet.
     function noteButton(key,title) {

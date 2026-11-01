@@ -64,7 +64,7 @@
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     // The page's own pane files from transcription-pane/static (the fixture serves the repository, not the pane's routes).
     const page=(rewrite=t=>t)=>rewrite(html).replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     const frame=document.getElementById('page');
     const load=async(rewrite)=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page(rewrite);await loaded;w=frame.contentWindow;d=w.document;
       api=w.opcGlimpseView;await until(()=>api&&fx.catalogReads>0&&api.state.catalog,'catalog');};
@@ -74,11 +74,12 @@
     const rowOf=(id,index)=>[...g(id).querySelectorAll('.g-pleaf')].find(b=>b.title===api.state.catalog[id==='dock'?'docks':'groups'][index].name);
     const tapRow=(id,index)=>{g(id+'-box').open=true;rowOf(id,index).click();};
     const pick=async(id,index)=>{tapRow(id,index);await until(()=>!api.state.busy&&api.state.held?.label.startsWith(id==='dock'?'Dock':'Group'),'pick '+id);};
-    // --- the page's own make-up: shared renderer only, in the extension's order; no pane chat renderer; no frame/sanitizer
-    check('scripts in the shared order: marked 15 → KaTeX → its initializer → glimpse-md-render.js → glimpse.js; styles KaTeX → overrides → shared render CSS → glimpse.css → glare.css',
-      ['/nexus-md/marked.min.js','/nexus-md/katex/katex.min.js','/nexus-md/marked-katex-init.js','/nexus-md/glimpse-md-render.js','/glimpse.js'].every((s,i,a)=>!i||html.indexOf(a[i-1])<html.indexOf(s))&&
-      ['/nexus-md/katex/katex.min.css','/nexus-md/katex-overrides.css','/nexus-md/glimpse-md-render.css','/glimpse.css','/glare.css'].every((s,i,a)=>!i||html.indexOf(a[i-1])<html.indexOf(s))&&
-      !/vendor\/marked|purify|message-markdown|<iframe|sandbox/i.test(html)&&html.indexOf('data-glare-follow')<html.indexOf('/glare.js'));
+    // --- the page's own make-up: the shared renderer for the document, in the extension's order; no second marked; no
+    // frame/sanitizer on the document (the note renderer and its sanitizer come after it, for Recent-roots notes only)
+    check('scripts in the shared order: marked 15 → KaTeX → its initializer → glimpse-md-render.js → (the notes\' sanitizer and renderer) → glimpse.js; styles KaTeX → overrides → shared render CSS → notes → glimpse.css → glare.css',
+      ['/nexus-md/marked.min.js','/nexus-md/katex/katex.min.js','/nexus-md/marked-katex-init.js','/nexus-md/glimpse-md-render.js','/vendor/purify.min.js','/message-markdown.js','/view-history.js','/glimpse.js'].every((s,i,a)=>html.includes(s)&&(!i||html.indexOf(a[i-1])<html.indexOf(s)))&&
+      ['/nexus-md/katex/katex.min.css','/nexus-md/katex-overrides.css','/nexus-md/glimpse-md-render.css','/note-editor.css','/glimpse.css','/glare.css'].every((s,i,a)=>html.includes(s)&&(!i||html.indexOf(a[i-1])<html.indexOf(s)))&&
+      !/vendor\/marked|<iframe|sandbox/i.test(html)&&html.indexOf('data-glare-follow')<html.indexOf('/glare.js'));
     const banner=(await (await fetch('/nexus-md/marked.min.js')).text()).slice(0,200);
     check('the alias serves the extension\'s marked 15 ['+banner.slice(0,60)+']',/marked v15\./.test(banner));
     await load();
@@ -91,7 +92,7 @@
       !d.querySelector('header,#g-head,#g-cache,#g-catalog-status,#g-title')&&ctlShown()&&g('pick').open&&g('dock-box').getClientRects().length>0&&g('asof').textContent.startsWith('Choose a Dock'));
     check('the shared module loaded: GlimpseMd frozen with its four functions, and the extension\'s marked (not the pane\'s)',Object.isFrozen(w.GlimpseMd)&&
       ['toHtml','sourceHtml','compileSourceSearch','escapeHtml'].every(k=>typeof w.GlimpseMd[k]==='function')&&typeof w.marked?.parse==='function'&&g('assets').hidden&&
-      ![...d.scripts].some(s=>/vendor\/marked|purify/.test(s.src)));
+      ![...d.scripts].some(s=>/vendor\/marked/.test(s.src))&&typeof w.marked.Marked==='function');
     check('embedded: a glare follower (no ☀ of its own, no glare storage), compact by default',d.documentElement.hasAttribute('data-glare-follow')&&cs('#g-glare','display')==='none'&&
       fx.storage.every(([op,k])=>op!=='set'||k.startsWith('pane_view_history_v1:')));
     // --- a favorite Dock on a phone: compact (headings only), visibly labelled, with Full

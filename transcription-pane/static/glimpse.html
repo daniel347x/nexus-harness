@@ -25,6 +25,7 @@
   <link rel="stylesheet" href="/nexus-md/glimpse-md-render.css" onerror="glimpseAssetFailed(this)">
   <link rel="stylesheet" href="/nexus-md/photoswipe/photoswipe.css" onerror="glimpseLightboxFailed(this)">
   <link rel="stylesheet" href="/nexus-md/glimpse-lightbox.css" onerror="glimpseLightboxFailed(this)">
+  <link rel="stylesheet" href="/note-editor.css">
   <link rel="stylesheet" href="/glimpse.css">
   <link rel="stylesheet" href="/glare.css">
   <script src="/glare.js"></script>
@@ -220,6 +221,11 @@
   <script src="/nexus-md/glimpse-md-render.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/photoswipe/photoswipe.umd.min.js" onerror="glimpseLightboxFailed(this)"></script>
   <script src="/nexus-md/glimpse-lightbox.js" onerror="glimpseLightboxFailed(this)"></script>
+  <!-- Dan's notes on Recent-roots cards only (view-history.js noteBody), never the document: the shared note renderer and
+       its sanitizer. It parses with its own instance of the marked above (marked.Marked), so the document's KaTeX
+       extension on the global marked is untouched; a second marked here would replace that global. -->
+  <script src="/vendor/purify.min.js"></script>
+  <script src="/message-markdown.js"></script>
   <script src="/view-history.js"></script>
   <script src="/view-pickers.js"></script>
   <script src="/glimpse.js" onerror="const a=document.getElementById('g-assets');a.hidden=false;a.textContent='The View page script did not load: /glimpse.js (reload the page; the pane serves it from transcription-pane/static)'"></script>

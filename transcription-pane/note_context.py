@@ -160,21 +160,30 @@ def find(key, backend, address, read_page, hint=None):
     return (seq, (span(seq) or (seq, seq))[1]) if seq is not None else None
 
 
+def _admit(history, rows):
+    """Admit rows' prose newest first; True once the budget is spent."""
+    for row in reversed(rows):
+        prose = _prose(row)
+        if prose is None:
+            continue
+        status = history.add(row.get('uuid') or row.get('recordRef') or 'seq:' + str(row['seq']), *prose)
+        if status != 'dropped':
+            history.users += prose[0] == '[USER]'
+        if status != 'fits':
+            return True
+    return False
+
+
 def before(read_page, backend, address, first, mode, budget):
-    """The conversation before the item, newest first back from it: (text, boundaries, users)."""
-    history, stop, done = HistoryBlocks(mode, budget), first, False
-    while stop > 0 and not done:
+    """The conversation before the item, newest first back from it (``first`` None: the whole conversation, to its
+    end, for a session's note): (text, boundaries, users)."""
+    history, stop = HistoryBlocks(mode, budget), first
+    if first is None:
+        _admit(history, _rows(read_page, backend, address, 0))
+    while stop is not None and stop > 0:
         start = 0 if mode == 'whole' else max(0, stop - WINDOW)
-        for row in reversed(_rows(read_page, backend, address, start, stop)):
-            prose = _prose(row)
-            if prose is None:
-                continue
-            status = history.add(row.get('uuid') or row.get('recordRef') or 'seq:' + str(row['seq']), *prose)
-            if status != 'dropped':
-                history.users += prose[0] == '[USER]'
-            if status != 'fits':
-                done = True
-                break
+        if _admit(history, _rows(read_page, backend, address, start, stop)):
+            break
         stop = start
     text, boundaries = history.finish()
     return text, boundaries, history.users
@@ -228,6 +237,31 @@ def build(key, entry, body, candidates, read_page, mode, budget):
         reply.update(history=text, historyBoundaries=boundaries, historyTurns=len(boundaries),
                      historyBytes=len(text.encode('utf-8')), users=users, after=following, afterTurns=turns,
                      afterBytes=len(following.encode('utf-8')), conversation={'backend': backend, 'seq': span[0]})
+        return reply
+    reply['unavailable'] = '; '.join(reasons) or 'no copy of its conversation'
+    return reply
+
+
+# @beacon[
+#   id=opc-pane@note_session_context,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=A session note's context: the session's WHOLE conversation, as the main Refine sends its own (user and assistant prose only, no tools or thinking, Refine's [USER]/[ASSISTANT] serialization with UTF-16 boundaries; whole, or budgeted newest first with the whole one budget), from the first reader candidate that reads (live, then 📦 History). No item and nothing after it; a reader that fails leaves the note alone, with unavailable saying why.,
+# ]
+def session(candidates, read_page, mode, budget):
+    """The note-context reply's fields for a session's note; ``candidates`` are (backend, address) readers to try."""
+    reply = {'kind': 'session', 'item': '', 'itemBytes': 0, 'itemCut': False, 'availability': None,
+             'history': '', 'historyBoundaries': [], 'historyTurns': 0, 'historyBytes': 0, 'users': 0, 'historyMode': mode,
+             'after': '', 'afterTurns': 0, 'afterBytes': 0, 'conversation': None, 'unavailable': None}
+    reasons = []
+    for backend, address in candidates:
+        try:
+            text, boundaries, users = before(read_page, backend, address, None, mode, budget)
+        except ReaderError as error:
+            reasons.append(backend + ': ' + str(error))
+            continue
+        reply.update(history=text, historyBoundaries=boundaries, historyTurns=len(boundaries),
+                     historyBytes=len(text.encode('utf-8')), users=users, conversation={'backend': backend, 'seq': None})
         return reply
     reply['unavailable'] = '; '.join(reasons) or 'no copy of its conversation'
     return reply

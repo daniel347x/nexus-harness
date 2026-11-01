@@ -227,6 +227,60 @@ class Route(unittest.TestCase):
         self.assertEqual(self.request(urlencode({'key': key}), 'POST')[0], 405)
         self.assertEqual(self.request(urlencode({'key': key}), 'OPTIONS')[0], 403)
 
+    # A session's note (key=session:…): the session's whole conversation, as the main Refine sends its own.
+    def session_rows(self, total, turn_bytes=100):
+        """`total` rows alternating user/assistant prose, with a tool row and a thinking-only reply between them."""
+        self.rows = []
+        for n in range(total):
+            self.rows.append({'seq': len(self.rows), 'kind': 'user' if n % 2 == 0 else 'assistant',
+                              'text': (str(n) + ':').ljust(turn_bytes, 'w'), 'uuid': 'msg_' + str(n), 'calls': [],
+                              'thinking': ['private thinking ' + str(n)] if n % 2 else []})
+            if n % 10 == 5:
+                self.rows.append({'seq': len(self.rows), 'kind': 'assistant', 'text': '', 'uuid': 'msg_t' + str(n),
+                                  'calls': [{'id': 'prt_' + str(n), 'name': 'bash', 'input': 'TOOL INPUT', 'output': 'TOOL OUTPUT'}]})
+                self.rows.append({'seq': len(self.rows), 'kind': 'tool', 'text': 'TOOL ROW', 'uuid': 'msg_r' + str(n)})
+        return 'session:' + OC
+
+    def test_a_session_note_gets_the_whole_conversation_user_and_assistant_prose_only(self):
+        key = self.session_rows(40)
+        code, data = self.request({'key': key, 'historyMode': 'whole', 'budgetBytes': 51200})
+        self.assertEqual(code, 200, data)
+        blocks = data['history'].split('\n\n---\n\n')
+        self.assertEqual([b.split('\n', 1)[1].split(':')[0] for b in blocks], [str(n) for n in range(40)])
+        self.assertEqual((blocks[0][:7], blocks[1][:12]), ('[USER]\n', '[ASSISTANT]\n'))
+        for absent in ('TOOL', 'private thinking'):
+            self.assertNotIn(absent, data['history'])
+        self.assertEqual((data['kind'], data['item'], data['after'], data['historyTurns'], data['users'], data['unavailable']),
+                         ('session', '', '', 40, 20, None))
+        self.assertEqual(data['conversation'], {'backend': 'opencode', 'seq': None})
+        self.assertEqual(data['historyBoundaries'][-1]['end'], len(data['history']))
+        self.assertEqual(self.reads[0], ('opencode', 0))  # read from its start, every page to its end
+        self.assertEqual(len(self.store.all()), 0)  # no star, note or store is read or written for it
+
+    def test_a_session_note_budgeted_uses_the_whole_budget_newest_first(self):
+        key = self.session_rows(400, turn_bytes=1000)
+        code, data = self.request({'key': key, 'historyMode': 'budgeted', 'budgetBytes': 20 * KB})
+        self.assertEqual(code, 200, data)
+        self.assertLessEqual(data['historyBytes'], 20 * KB)
+        self.assertGreater(data['historyBytes'], 20 * KB - 1100)  # the main Refine's whole budget, not the item's 80%
+        blocks = data['history'].split('\n\n---\n\n')
+        self.assertTrue(blocks[-1].startswith('[ASSISTANT]\n399:'))
+        self.assertIn('…', blocks[0])  # the oldest partial turn keeps its tail
+
+    def test_a_session_note_falls_back_to_history_then_to_unavailable(self):
+        key = self.session_rows(12)
+        self.history_rows, self.rows = self.rows, None
+        code, data = self.request({'key': key})
+        self.assertEqual((code, data['conversation'], data['history'].count('[USER]')), (200, {'backend': 'history', 'seq': None}, 6))
+        self.history_rows = None
+        code, data = self.request({'key': key})
+        self.assertEqual((code, data['history'], data['historyBytes'], data['conversation']), (200, '', 0, None))
+        self.assertIn('conversation removed', data['unavailable'])
+        self.assertIn('not archived', data['unavailable'])
+        for bad in ('session:nope', 'session:opencode:bad id', 'session:'):
+            with self.subTest(key=bad):
+                self.assertEqual(self.request({'key': bad})[0], 400)
+
 
 if __name__ == '__main__':
     unittest.main()

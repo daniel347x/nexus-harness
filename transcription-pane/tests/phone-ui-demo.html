@@ -387,7 +387,7 @@
           return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:new Date().toISOString(),request:body,...rowList});}
         throw new Error('offline fixture: '+url);};`;
     const viewPage=viewHtml.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare|view-history|view-pickers|handle-links)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|glare|view-history|view-pickers|handle-links|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     let view=el('glimpse-frame');
     if(wide){view=frame;frame.style.width='1280px';frame.style.height='900px';}
     const viewed=new Promise(r=>view.onload=r);view.srcdoc=viewPage;if(!wide)el('view-glimpse').click();await viewed;

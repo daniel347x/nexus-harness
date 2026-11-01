@@ -9,8 +9,9 @@
  * closed page keeps it, and the next open offers it back. Save calls the caller's save(text) (a session note posts
  * /api/session-notes, a starred item's /api/item-stars); a failure keeps the window open with the text and says why.
  * Refine cleans the note (the selection, or the whole note; After --- the part after the last --- line) with this
- * browser's Refine settings and prompts (opcRefineCore) and, for a starred item's note (open's context.item), the item
- * and its own conversation as read-only context, with Cancel while it runs and one Undo.
+ * browser's Refine settings and prompts (opcRefineCore) and, as read-only context, for a starred item's note (open's
+ * context.item) the item and its own conversation, for a session's note (context.session) that session's whole
+ * conversation, with Cancel while it runs and one Undo.
  */
 (() => {
   'use strict';
@@ -54,14 +55,15 @@
     return { provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), thinking: setting('refine_think_level', 'medium'), outputTokens: null,
       historyMode: setting('refine_history_mode', 'whole') === 'budgeted' ? 'budgeted' : 'whole', budgetKb: 50 };
   }
-  // A starred item's note: the item and its own conversation (never the current Manager's), read once per window through
-  // GET /api/item-stars/note-context with this browser's Refine context choice (whole or budgeted, the one budget); the
-  // server cuts a long item head and tail. Rejects with why; Refine then goes on without it and says so.
+  // A starred item's note: the item and its own conversation (never the current Manager's); a session's note: that
+  // session's whole conversation. Read once per window through GET /api/item-stars/note-context (key item:… or
+  // session:…) with this browser's Refine context choice (whole or budgeted, the one budget); the server cuts a long item
+  // head and tail. Rejects with why; Refine then goes on without it and says so.
   async function noteConversation(open, settings, signal) {
     const mode = settings.historyMode === 'budgeted' ? 'budgeted' : 'whole';
     const budget = Math.max(5, Math.min(400, Number(settings.budgetKb) || 50)) * 1024, ask = mode + ':' + budget;
     if (open.conversation?.ask === ask) return open.conversation.data;
-    const query = new URLSearchParams({ key: open.context.item, historyMode: mode, budgetBytes: String(budget) });
+    const query = new URLSearchParams({ key: open.context.item || open.context.session, historyMode: mode, budgetBytes: String(budget) });
     const response = await fetch('/api/item-stars/note-context?' + query, { cache: 'no-store', credentials: 'same-origin', signal });
     let data = null;
     try { data = await response.json(); } catch (_) { data = null; }
@@ -70,11 +72,13 @@
     return data;
   }
   // What went with the note, for the status line: "with 32 KB of its conversation", "with the noted item (conversation
-  // unavailable)", "(conversation unavailable)"; a session's note keeps "(no conversation context)".
+  // unavailable)", "(conversation unavailable)" (a session's note: its conversation, or unavailable); a note opened with
+  // no context says "(no conversation context)".
   function contextSaid(open, data) {
-    if (!open.context?.item) return '(no conversation context)';
+    if (!open.context) return '(no conversation context)';
     const bytes = (data?.historyBytes || 0) + (data?.afterBytes || 0), size = bytes < 1024 ? bytes + ' bytes' : Math.round(bytes / 1024) + ' KB';
-    if (data?.item && bytes) return 'with ' + size + ' of its conversation';
+    if ((data?.item || open.context.session) && bytes) return 'with ' + size + ' of its conversation';
+    if (open.context.session && data && !data.unavailable) return '(its conversation has no messages yet)';
     return data?.item ? 'with the noted item (conversation unavailable)' : '(conversation unavailable)';
   }
   function refineParts() {
@@ -115,7 +119,7 @@
   //   id=opc-pane@noteEditorRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Refine inside the Edit Note window: the passage by opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); for a starred item's note, first the item and its OWN conversation (noteConversation: /api/item-stars/note-context, the history before it by this browser's Refine context choice, the item cut head and tail, a little of what followed); then opcRefineCore.buildRequest with this browser's saved Refine prompts and dictionary, that history, and noteContext's fixed note wrappers (the noted item, the chat after it, NOTE MODE, the note before/after the selection), then callWithRetry with the saved provider, model, key and thinking. The status line says what went ("with 32 KB of its conversation", "(conversation unavailable)": a failed read falls back to the note alone); a session's note has no conversation context, NOTE MODE only. The box is read-only while it runs, the pressed button reads Cancel Refine (cancelling the read too), and the result replaces only that passage; Undo (then Redo) swaps back once. No key: says plainly that Refine is not set up here and where the key goes; the note is never changed by a failure. No Send exists here.,
+  //   comment=Refine inside the Edit Note window: the passage by opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); first its context (noteConversation: /api/item-stars/note-context): for a starred item's note the item and its OWN conversation (the history before it by this browser's Refine context choice, the item cut head and tail, a little of what followed), for a session's note that session's whole conversation (the main Refine's own history choice and budget, user and assistant prose only); then opcRefineCore.buildRequest with this browser's saved Refine prompts and dictionary, that history in the chat-history part, and noteContext's fixed note wrappers (the noted item, the chat after it, NOTE MODE, the note before/after the selection), then callWithRetry with the saved provider, model, key and thinking (a session's note caches per session, as the main Refine per target). The status line says what went ("with 32 KB of its conversation", "(conversation unavailable)": a failed read falls back to the note alone, as before). The box is read-only while it runs, the pressed button reads Cancel Refine (cancelling the read too), and the result replaces only that passage; Undo (then Redo) swaps back once. No key: says plainly that Refine is not set up here and where the key goes; the note is never changed by a failure. No Send exists here.,
   // ]
   async function refine(open, mode) {
     if (open.run) { open.run.controller.abort(); return 'cancelled'; }
@@ -135,21 +139,23 @@
     const what = passage.sinceBreak ? 'the part after the last ---' : usingSelection ? 'the selection' : 'the whole note';
     try {
       let data = null;
-      if (open.context?.item) {
+      if (open.context) {
         say(open, 'Refining ' + what + '… reading its conversation');
         try { data = await noteConversation(open, settings, controller.signal); }
         catch (e) { if (controller.signal.aborted) throw e; data = null; }
         if (current !== open) return 'closed';
       }
-      const said = contextSaid(open, data);
+      const said = contextSaid(open, data), session = open.context?.session || null, history = data?.history || '';
       say(open, 'Refining ' + what + '… ' + said);
-      const note = core.noteContext ? core.noteContext({ item: data?.item || '', after: data?.after || '', kind: open.context?.item ? 'item' : 'session' }) : {};
-      const request = core.buildRequest({ transcription, parts: refineParts(), history: data?.history || '', historyBoundaries: data?.historyBoundaries,
+      const note = !core.noteContext ? {} : session
+        ? core.noteContext({ kind: 'session', shown: !!history.trim(), title: open.context.title })
+        : core.noteContext({ item: data?.item || '', after: data?.after || '', kind: open.context?.item ? 'item' : 'session' });
+      const request = core.buildRequest({ transcription, parts: refineParts(), history, historyBoundaries: data?.historyBoundaries,
         dictionaryTerms: dictionary(), draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', ...note });
       open.lastRequest = request;  // for checks: exactly what went
       const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey, thinking,
         ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
-        system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'note',
+        system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: session && history ? 'note:' + session : 'note',
         signal: controller.signal });
       if (current !== open) return 'closed';
       if (controller.signal.aborted) throw Object.assign(new Error('Refine canceled.'), { userCanceled: true });
@@ -202,7 +208,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation: title and where, a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, Cancel and Save; focus goes into the box at once so the phone's keyboard comes up. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. Escape is heard first (window capture, before the page's own Escape) and closes it keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success. Removed on close; never hidden over the page.,
+  //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, Cancel and Save; focus goes into the box at once so the phone's keyboard comes up. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. Escape is heard first (window capture, before the page's own Escape) and closes it keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success. Removed on close; never hidden over the page.,
   // ]
   function open({ title = 'Note', subtitle = '', text = '', key = null, context = null, save: saver } = {}) {
     if (typeof saver !== 'function' || !document.body) return false;
@@ -223,9 +229,13 @@
     const status = el('div', 'opc-note-status'); status.setAttribute('role', 'status');
     const actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
     const button = (label, cls, tip) => { const b = el('button', 'opc-note-button ' + cls, label); b.type = 'button'; b.title = tip; return b; };
-    const itemContext = typeof context?.item === 'string' && context.item.startsWith('item:') ? { item: context.item } : null;
+    // context.item: a starred item's key; context.session: a session's key (and context.title, its name on the row).
+    const noteContext = typeof context?.item === 'string' && context.item.startsWith('item:') ? { item: context.item }
+      : typeof context?.session === 'string' && context.session.startsWith('session:')
+        ? { session: context.session, title: typeof context.title === 'string' ? context.title : '' } : null;
     const refineButton = button('Refine', 'opc-note-refine', 'Clean up the selection, or the whole note, with your Refine settings' +
-      (itemContext ? ' and, as context, the item this note is about and its own conversation' : ' (no conversation context)'));
+      (noteContext?.item ? ' and, as context, the item this note is about and its own conversation'
+        : noteContext ? ' and, as context, this session’s whole conversation' : ' (no conversation context)'));
     const afterButton = button('After ---', 'opc-note-after', 'Clean up only the part after the last --- line (or the selection)');
     const undoButton = button('Undo', 'opc-note-undo', 'Put back the text from before the last Refine (once more brings the refined text back)');
     const cancel = button('Cancel', 'opc-note-cancel', 'Close without saving; unsaved text is dropped');
@@ -234,7 +244,7 @@
     tools.append(refineButton, afterButton, undoButton); end.append(cancel, saveButton); actions.append(tools, end);
     panel.append(box, status, actions); layer.append(panel);
     // saver: the caller's save(text); saveButton: the window's Save.
-    const state = { key: typeof key === 'string' && key ? key : null, context: itemContext, conversation: null, saved, saver, layer, box, status, count: counter,
+    const state = { key: typeof key === 'string' && key ? key : null, context: noteContext, conversation: null, saved, saver, layer, box, status, count: counter,
       refine: refineButton, after: afterButton, undo: undoButton, saveButton, run: null, saving: false, undoState: null, selection: null,
       opener: document.activeElement };
     // The window's buttons never take focus from the box (the text box's guard): the iOS keyboard and the selection stay.

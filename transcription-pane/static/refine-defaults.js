@@ -250,8 +250,10 @@ const REFINE_DRAFT_AFTER_PREAMBLE = [
 // A note's Refine sends the same four editable parts (so saved overrides keep working) plus these, in reading order:
 // <chat-history> (the noted item's OWN conversation before it, in the editable chat-history part) · NOTED ITEM ·
 // CHAT AFTER THE ITEM · NOTE MODE · note before the selection · protected terms + <transcription> · note after the
-// selection · final fence (opcRefineCore.noteContext assembles them). NOTE MODE is always sent for a note, with or without
-// the item, and governs the system prompt's message-to-another-agent wording and its lead-heading rule for notes.
+// selection · final fence (opcRefineCore.noteContext assembles them). A session's note: <chat-history> (that session's
+// whole conversation, as the main Refine sends its own) · NOTE MODE · note before · <transcription> · note after · final
+// fence. NOTE MODE is always sent for a note, with or without its context, and governs the system prompt's
+// message-to-another-agent wording and its lead-heading rule for notes.
 const REFINE_NOTE_ITEM_PREAMBLE = [
   '===== THE NOTED ITEM (READ-ONLY) =====',
   'The text between the <noted-item> tags below is the ONE item of the conversation above that the user is writing',
@@ -291,11 +293,13 @@ const REFINE_NOTE_MODE_PREAMBLE = [
   'bother with a heading.',
 ].join('\n');
 
-// What NOTE MODE says the note is about ({{note_subject}}).
+// What NOTE MODE says the note is about ({{note_subject}}). sessionShown: a session's note with its conversation read
+// ({{session_name}}: ' “its title”' from the row, or nothing); session: one whose conversation could not be read.
 const REFINE_NOTE_SUBJECTS = Object.freeze({
   item: 'the noted item above (and its conversation)',
   unread: 'one message or tool call he starred in a conversation (that item could not be read here, so only the note itself is shown)',
   session: 'one of his sessions, a whole conversation (it is not shown here)',
+  sessionShown: 'one of his sessions{{session_name}}, whose whole conversation is the chat history above',
 });
 
 const REFINE_NOTE_BEFORE_PREAMBLE = [

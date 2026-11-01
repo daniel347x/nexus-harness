@@ -148,7 +148,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns View's inner history and shared Recent roots: name and one-line description each use a smart 256-character middle cut; outer cards keep source/digging/time on one truncated action-row line and grow around names and Dan's notes. Inner cards share the caps and the strip stays fixed-height. Full available metadata remains searchable; render/picker facts and asynchronous cache-only enrichment never change notes or digging. Navigation, root pop-up, depth badges, note buttons and ordered saves remain shared by desktop and phone.,
+  //   comment=Owns View's inner history and shared Recent roots: name and one-line description each use a smart 256-character middle cut; outer cards keep source/digging/time on one truncated action-row line and grow around names and Dan's notes (rendered as Markdown, viewRootCard). Inner cards share the caps and the strip stays fixed-height. Full available metadata remains searchable; render/picker facts and asynchronous cache-only enrichment never change notes or digging. Navigation, root pop-up, depth badges, note buttons and ordered saves remain shared by desktop and phone.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null}) {
     const $ = id => doc.getElementById('g-' + id);
@@ -569,6 +569,20 @@ const opcViewHistory = (() => {
       row.append(save, cancel); box.append(area, row);
       return box;
     }
+    // Dan's note on a root, drawn the way every other note is (item-stars.js renderNote's rule): Markdown through the
+    // shared message renderer with its line breaks kept, sanitized, links in a new tab, the opc-note-md styles of
+    // note-editor.css; without the renderer, the exact text (pre-wrap). Display only: the store keeps the source.
+    function noteBody(text) {
+      const body = el('div', 'g-rcard-note-text opc-note-md'), md = globalThis.opcMessageMarkdown;
+      if (md?.render) md.render(body, text, true, {breaks: true}); else { body.textContent = text; body.dataset.rendering = 'text'; }
+      return body;
+    }
+    // @beacon[
+    //   id=opc-pane@viewRootCard,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One Recent-roots card: the root's name and depth badge, its one-line description, Dan's note whole and rendered as Markdown (noteBody: the shared message renderer with breaks, opc-note-md; the exact text without it) or the note box while editing, then source/digging/when on one truncated line beside 📝 Note and ✕. The whole card is the tap target (a link in the note opens in a new tab instead, and selected note text holds the tap).,
+    // ]
     function cardNode(card) {
       const t = rootText(card.root, false), box = el('div', 'g-hcard g-hroot g-rcard');
       box.dataset.key = card.key; box.dataset.kind = card.root.kind; box.setAttribute('role', 'button'); box.tabIndex = 0;
@@ -580,7 +594,7 @@ const opcViewHistory = (() => {
       if (t.sub) box.append(el('span', 'g-hcard-sub', t.sub));
       const editing = outer.editing?.key === card.key;
       if (editing) box.append(noteEditor());
-      else if (card.note) box.append(el('span', 'g-rcard-note', '📝 ' + card.note));
+      else if (card.note) { const note = el('div', 'g-rcard-note'); note.append(noteBody(card.note)); box.append(note); }
       const foot = el('div', 'g-rcard-foot');
       const meta = [t.source, digText(card), card.here ? 'showing now' : outer.opening === card.key ? 'opening…' : null, DEVICE[card.device] || null,
         card.here ? null : whenText(Math.max(card.visited || 0, card.saved || 0))].filter(Boolean).join(' · ');
@@ -753,7 +767,17 @@ const opcViewHistory = (() => {
         if (!what && event.target.closest?.('.g-rnote')) return {card, what: 'typing'};
         return {card, what};
       };
+      // A link in a card's note opens in its new tab (the renderer marks it so) and never picks the card; neither does a
+      // tap that ends a selection in the note, so its text can be selected and copied.
+      const inNote = event => {
+        const note = event.target.closest?.('.g-rcard-note');
+        if (!note) return false;
+        if (event.target.closest('a[href]')) return true;
+        const selection = doc.getSelection?.();
+        return !!selection && !selection.isCollapsed && (note.contains(selection.anchorNode) || note.contains(selection.focusNode));
+      };
       $('roots-list').addEventListener('click', event => {
+        if (inNote(event)) return;
         const h = hit(event); if (!h || h.what === 'typing') return;
         const key = h.card.dataset.key;
         if (h.what === 'note') startNote(key);

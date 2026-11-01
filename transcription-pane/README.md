@@ -1064,7 +1064,10 @@ handling; no cross-origin OPTIONS grant; no-store):
   `historyBoundaries`: Refine's `[USER]`/`[ASSISTANT]` prose, whole or 80% of the budget) and a little after it (`after`:
   20% of the budget, at most 10 KiB), read through the star readers, the live copy first, else 📦 History
   (`conversation`); a conversation that cannot be read answers 200 with the item alone and `unavailable` saying why; 404 for
-  a key never saved. `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
+  a key never saved. With `key=session:<session key>` (a session's note, starred, noted or neither) the same route answers
+  that session's WHOLE conversation as `history` (`kind:'session'`, no item, nothing after; Refine's own history choice and
+  the whole budget, user and assistant prose only), read the same way, live first, else 📦 History (`note_context.session`).
+  `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
   (`live`: an OpenCode session that still answers, or a Claude identity for the page's own list; `history`: its
   📦 archived copy; neither: only the saved copy remains). A Claude host's `forget` tombstone is not live, even
   before History records `prunedAt`. With `reader=` (JSON `{backend,address}`, where `address` is
@@ -2302,11 +2305,17 @@ retained) item's note it first reads **the item and its own conversation**, neve
 long message to 20 KiB head + 8 KiB tail past 32 KiB, a call's input past 8 KiB to 6 + 2 and output past 16 KiB to 10 + 6,
 each with one marked `[… N KB omitted from the middle …]` line), and the status line says what went: "Refining the whole
 note… with 32 KB of its conversation", "… with the noted item (conversation unavailable)" or "… (conversation
-unavailable)" when the read fails (then the note alone goes, as before). A session's note has no conversation context.
+unavailable)" when the read fails (then the note alone goes, as before). A **session's note** (Programs' ✎ or ⋯ → 📝 Note,
+desktop and phone) reads **that session's whole conversation** the same way (`key=session:…`), as the main box's Refine
+reads its own: user and assistant prose only (no tool calls, no thinking, as the main Refine), this browser's Refine context
+choice and budget; it goes as the `<chat-history>` block, NOTE MODE names the session by its row's title, and the status
+line says the same "with 32 KB of its conversation" or "(conversation unavailable)" (then today's request, unchanged).
 `opcRefineCore.buildRequest` then sends this browser's saved Refine prompts and dictionary (overrides keep working) with
 the read-only blocks in reading order: `<chat-history>` (the item's conversation before it) · **THE NOTED ITEM** · **CHAT
 AFTER THE NOTED ITEM** · **NOTE MODE** · the note before the selection · protected terms + `<transcription>` · the note after
-the selection · the final fence (`opcRefineCore.noteContext`; fixed wrappers in `refine-defaults.js`, not editable parts).
+the selection · the final fence (`opcRefineCore.noteContext`; fixed wrappers in `refine-defaults.js`, not editable parts);
+a session's note: `<chat-history>` (its whole conversation) · **NOTE MODE** · the note before · `<transcription>` · the note
+after · the fence, its one cache breakpoint at the end of the conversation exactly as the main Refine's.
 NOTE MODE, sent with every note, says the text is a note Dan writes for himself, not a message to another agent; the
 emoji line stays (his side channel), and its heading guidance for notes (a topic heading when a note is long or its topic
 not clear at a glance, section headings rarely, none when formatting already does the job; best effort) takes the place
@@ -2807,7 +2816,11 @@ The **inner history**, browser-style:
   show the telling spec). Names and descriptions display up to **256 Unicode characters each**, with a middle ellipsis
   keeping both ends and cutting at a nearby word boundary where possible. The name may wrap; the smaller gray description
   (the first meaningful note line, or the group's description) is **one line**. Cards grow to contain their text and your
-  whole 📝 note, never shrink to fit the list; scroll for the rest. The badge still shows how many entries its inner history
+  whole 📝 note, never shrink to fit the list; scroll for the rest. The note renders as Markdown like every other note
+  (`noteBody`: the shared `message-markdown.js` with its line breaks kept, the `.opc-note-md` styles of `note-editor.css`,
+  which `glimpse.html` loads with DOMPurify for the notes only; the document keeps NEXUS's own renderer and its one
+  `marked`), the exact text without the renderer; a link in it opens in a new tab and never picks the card, and a tap that
+  ends a selection in it holds, so the text can be copied. The 📝 Note box still edits the exact source. The badge still shows how many entries its inner history
   holds (brighter from 5, brighter still from 10). Source (conversation/session/turn, pick kind, program position, handle),
   *↳ at 3/7 · ‹the entry›* (or where the digging went on to), when and device share **one truncated line beside the buttons**,
   with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card (Save,
@@ -3822,10 +3835,11 @@ foreign keys, Undo's `null`, a 2000-key batch, revisions, locks only under `lock
 editor page or around the Programs frame over the whole visible screen, redraws while it is open, Save end to end with a
 read started before the save unable to bring the old note back, an empty note clearing it). `note-editor` checks the window
 alone: open, Save, a failed save, Cancel, Escape heard first, unsaved text kept and offered back, removed on close, the
-phone's viewport values, and Refine on the selection, the whole note and After --- (the exact request: a session's note with
-NOTE MODE and no conversation; an item's note with its own conversation read once, the block order, the cache breakpoint
+phone's viewport values, and Refine on the selection, the whole note and After --- (the exact request: a note opened with no
+context, NOTE MODE alone; an item's note with its own conversation read once, the block order, the cache breakpoint
 at the noted item, the status line's size, the item without its conversation, a failed read falling back, Cancel during
-the read),
+the read; a session's note with its whole conversation read by its session key, conversation then NOTE MODE naming the
+session, the main Refine's cache breakpoint, and a failed or empty read sending today's session-note request),
 Cancel, Undo/Redo and the no-key warning, with the model call stubbed. `item-stars` adds the ★ list's note rendered as Markdown under the entry's head (a heading, a list, its link opening in a new tab
 without toggling the entry, a plain tap toggling it), Note in the ★ list (multi-line,
 the list repainting under the window, an unstarred entry's note, ⧉ Manager's indented note, the keyboard-up viewport).
@@ -3837,7 +3851,9 @@ phone tool bar (a heading at the note's own size, a list, a link that opens in a
 still selecting) and, without the renderer, the exact text with its line breaks. `test_note_context.py` holds
 `/api/item-stars/note-context`: the head-and-tail cuts (bytes, never a split character), the item as a message or a call,
 the history before and after in reading order, the budget split, the saved position as a checked hint, the 📦 History
-copy, the item alone when nothing reads, and the refusals.
+copy, the item alone when nothing reads, and the refusals; and the `session:` form: the whole conversation in order with
+no tool rows or thinking, budgeted with the whole budget, the History copy, unavailable, bad keys. `refine-core.test.cjs`
+holds a session note's block order and its cache prefix equal to the main box's.
 `sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.
 `sidebar-folds` checks program ⊞, both states of the desktop row ◉, row ⊞ and compact action-rail
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in
@@ -4171,7 +4187,9 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
 - **storage and reload:** a reload restoring the same entry; a `?handle=…&from=…&active=…` start (its earlier digging back
   ahead of it from Recent roots); the 50-entry bound; a corrupt store set aside;
 - **Recent roots and maximize** (over `tests/view-roots-fake.js`, the store in memory): row 3's count, the list dropped down
-  under it, the root on screen first with its badge, a card picked, a note typed and saved, the filter; maximize keeping
+  under it, the root on screen first with its badge, a card picked, a note typed and saved, the filter, the note rendered
+  as Markdown (a heading at the note's size, a kept line break, a list, a link left to the browser that never picks the
+  card, a selection holding the tap, a plain tap still picking it, the exact text without the renderer); maximize keeping
   only ‹ › and the document and asking the page around for the whole screen, and the same button restoring;
 - **layout:** 390 px (three rows, no sideways page) and glare.
 

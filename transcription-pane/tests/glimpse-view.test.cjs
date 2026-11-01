@@ -283,8 +283,13 @@ test('a missing shared renderer is named with the setting and the pane\'s diagno
   assert.ok(p.api.state.held.markdown.startsWith('# Doc'));
 });
 
-test('glimpse.html: only the extension\'s shared renderer, no frame/sanitizer; glare follower only when embedded',()=>{
-  assert.doesNotMatch(pageHtml,/vendor\/marked|purify|message-markdown|<iframe|sandbox|Content-Security-Policy/i);
+test('glimpse.html: only the extension\'s shared renderer for the document, no frame/sanitizer; glare follower only when embedded',()=>{
+  assert.doesNotMatch(pageHtml,/vendor\/marked|<iframe|sandbox|Content-Security-Policy/i);
+  // The note renderer and its sanitizer are loaded for Dan's notes on Recent-roots cards (view-history.js noteBody) only:
+  // the document path never reaches them, and the page keeps the one marked the KaTeX extension is registered on.
+  assert.match(pageHtml,/<script src="\/vendor\/purify\.min\.js"><\/script>\s*<script src="\/message-markdown\.js"><\/script>\s*<script src="\/view-history\.js">/);
+  assert.doesNotMatch(source,/DOMPurify|opcMessageMarkdown/);
+  assert.equal((pageHtml.match(/marked[.\w-]*\.js/g) || []).join(),'marked.min.js,marked-katex-init.js');
   const head=pageHtml.match(/<script>([\s\S]*?)<\/script>/)[1];
   assert.ok(pageHtml.indexOf(head)<pageHtml.indexOf('/glare.js'),'the follower mark is set before glare.js runs');
   for(const [embedded,expected] of [[false,false],[true,true]]){

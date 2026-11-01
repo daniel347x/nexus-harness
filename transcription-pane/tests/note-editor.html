@@ -206,6 +206,40 @@
     const sent=calls.length;tap($('.opc-note-refine'));await sleep(10);
     check('…the read is cancelled, no model call is made and the note is unchanged: '+status(),calls.length===sent&&/Refine cancelled; your note is unchanged/.test(status())&&
       box().value==='fourth note'&&$('.opc-note-refine').textContent==='Refine');
+    // ---- a session's note: that session's WHOLE conversation goes along (the same route, key session:…), placed exactly
+    // as the main Refine places its own: the chat-history part first, then NOTE MODE naming the session, then the note
+    E.close();asked.length=0;
+    const sessionKey='session:claude:cc-0b1c2d3e-0000-4000-8000-000000000001',H='[USER]\nRename noteContext?\n\n---\n\n[ASSISTANT]\nnoteContext now takes shown.';
+    const sctx={schemaVersion:1,key:sessionKey,kind:'session',item:'',history:H,historyBoundaries:[{id:'u',end:H.indexOf('\n\n---')},{id:'a',end:H.length}],
+      historyBytes:33*1024,after:'',afterBytes:0,conversation:{backend:'claude',seq:null},unavailable:null};
+    const openSession=(text,title='⚡ QUICK · Session notes')=>{localStorage.removeItem('opc_note_draft_v1:'+sessionKey);
+      return E.open({title:'📝 Note · '+title,text,key:sessionKey,context:{session:sessionKey,title},save:saver});};
+    localStorage.setItem('refine_history_mode','whole');reply=()=>json(200,sctx);
+    openSession('um rename note context');
+    check('a session note\'s Refine button says its whole conversation goes along',/this session’s whole conversation/.test($('.opc-note-refine').title));
+    tap($('.opc-note-refine'));await sleep(30);
+    const sq=asked[0]?new URL(asked[0],location.href):null,sess=calls.at(-1)?.options;
+    check('a session note\'s Refine first reads that session\'s conversation: one GET with its session key, the main Refine\'s history choice and budget',
+      asked.length===1&&sq?.pathname==='/api/item-stars/note-context'&&sq.searchParams.get('key')===sessionKey&&sq.searchParams.get('historyMode')==='whole'&&
+      sq.searchParams.get('budgetBytes')==='51200');
+    check('the request: its conversation in the chat-history part, NOTE MODE naming the session, then the note (the exact assembly); no noted item',
+      sess?.user===expected('um rename note context','','',{kind:'session',shown:true,title:'⚡ QUICK · Session notes'},H)&&sess.user.startsWith('===== CHAT HISTORY (READ-ONLY) =====')&&
+      sess.user.indexOf('</chat-history>')<sess.user.indexOf('===== NOTE MODE')&&sess.user.indexOf('===== NOTE MODE')<sess.user.indexOf('<transcription>')&&
+      /about one of his sessions “⚡ QUICK · Session notes”, whose whole conversation is the chat history above/.test(sess.user)&&!sess.user.includes('<noted-item>'));
+    check('the cache prefix is the main Refine\'s: one breakpoint, at the end of the conversation; cached per session',
+      sess?.anthropicUser?.filter(b=>b.cache_control).length===1&&sess.anthropicUser.find(b=>b.cache_control).text.endsWith('noteContext now takes shown.')&&
+      sess.cacheKey==='note:'+sessionKey);
+    check('its status line says how much of the conversation went: '+status(),/Refining the whole note… with 33 KB of its conversation/.test(status()));
+    calls.at(-1).resolve({text:'Rename `noteContext`.'});await sleep(5);
+    for(const [what,answer] of [['a failed read',()=>json(502,{schemaVersion:1,status:'read-failure',error:'boom'})],
+      ['a conversation no reader holds',()=>json(200,{...sctx,history:'',historyBoundaries:[],historyBytes:0,conversation:null,unavailable:'claude: gone; history: not archived'})]]){
+      E.close();asked.length=0;reply=answer;
+      openSession('another session note');tap($('.opc-note-refine'));await sleep(30);
+      check(what+' for a session note: today\'s session-note request exactly, saying so: '+status(),asked.length===1&&
+        calls.at(-1)?.options.user===expected('another session note')&&calls.at(-1).options.cacheKey==='note'&&/Refining the whole note… \(conversation unavailable\)/.test(status())&&
+        /it is not shown here/.test(calls.at(-1).options.user));
+      calls.at(-1).resolve({text:'Another session note.'});await sleep(5);
+    }
     E.close();globalThis.fetch=realFetch;
     localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));

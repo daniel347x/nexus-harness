@@ -50,7 +50,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/item-stars/resolve?key=K  where a starred item's conversation is now: live, 📦 History, or neither
   GET  /api/item-stars/note-context?key=K[&historyMode=whole|budgeted][&budgetBytes=N]  the noted item from its saved
                                   copy (cut head and tail) and its own conversation before and after it (live, else
-                                  History), for the Edit Note window's Refine; same origin policy as /m
+                                  History), for the Edit Note window's Refine; key=session:… instead reads that
+                                  session's whole conversation for its note's Refine; same origin policy as /m
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
                                     mark locks stay in WSL lock_dir
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
@@ -2682,21 +2683,34 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_note_context,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET /api/item-stars/note-context?key=K[&historyMode=whole|budgeted][&budgetBytes=5–400 KiB]: the Edit Note window's Refine context for one starred or retained item, read-only. The item from the star's saved copy; its own conversation through the star readers (_item_read_page), the live copy first (_item_live_reader), else its 📦 History copy; note_context.build cuts every part server-side (Refine's history choice at 80% of the budget before it, 20% up to 10 KiB after, a long item head and tail). A conversation that cannot be read still answers 200 with the item and unavailable saying why; an unknown key is 404. Never the current Manager's conversation.,
+    #   comment=GET /api/item-stars/note-context?key=K[&historyMode=whole|budgeted][&budgetBytes=5–400 KiB]: the Edit Note window's Refine context, read-only. An item:… key (a starred or retained item): the item from the star's saved copy, its own conversation through the star readers (_item_read_page), the live copy first (_item_live_reader), else its 📦 History copy, note_context.build cutting every part server-side (Refine's history choice at 80% of the budget before it, 20% up to 10 KiB after, a long item head and tail); an unknown item key is 404. A session:… key (a session's note): that session's whole conversation through the same readers (_session_live_reader, then History), note_context.session, with the main Refine's own history choice and the whole budget; no store is read, so a session with no note yet works too. A conversation that cannot be read still answers 200 with unavailable saying why. Never the current Manager's conversation.,
     # ]
     def _item_note_context(self, store, query):
-        """The noted item and its own conversation around it, cut for a note's Refine; never writes."""
+        """The noted item and its own conversation around it, or a noted session's whole conversation, cut for a note's
+        Refine; never writes."""
         try:
             q = parse_qs(query, strict_parsing=True, keep_blank_values=True)
             if 'key' not in q or not set(q) <= {'key', 'historyMode', 'budgetBytes'} or \
                     any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
                 raise ValueError()
             key, mode, budget = q['key'][0], q.get('historyMode', ['whole'])[0], q.get('budgetBytes', ['51200'])[0]
-            item_keys.parse(key)
+            session = key[len('session:'):] if key.startswith('session:') else None
+            if session is None:
+                item_keys.parse(key)
+            elif not item_keys.SESSION.fullmatch(session):
+                raise ValueError()
             if mode not in ('whole', 'budgeted') or not re.fullmatch(r'[0-9]{4,6}', budget) or not 5 * 1024 <= int(budget) <= 400 * 1024:
                 raise ValueError()
         except (ValueError, TypeError):
-            raise ReaderError(400, 'schema', 'note-context takes key, historyMode whole|budgeted and budgetBytes 5–400 KiB') from None
+            raise ReaderError(400, 'schema', 'note-context takes key (item:… or session:…), historyMode whole|budgeted and budgetBytes 5–400 KiB') from None
+        if session is not None:
+            live = self._session_live_reader(session)
+            candidates = ([live] if live else []) + [('history', [session])]
+            try:
+                reply = note_context.session(candidates, self._item_read_page, mode, int(budget))
+            except HistoryRequestGone:
+                raise ReaderError(409, 'stale', 'the request ended before the conversation was read') from None
+            return self._note_context_reply(key, reply)
         entry, _ = store.get(key)
         if entry is None:
             raise ReaderError(404, 'missing', 'no saved item for that key')
@@ -2707,15 +2721,21 @@ class Handler(BaseHTTPRequestHandler):
             reply = note_context.build(key, entry, body, candidates, self._item_read_page, mode, int(budget))
         except HistoryRequestGone:
             raise ReaderError(409, 'stale', 'the request ended before the conversation was read') from None
+        return self._note_context_reply(key, reply)
+
+    def _note_context_reply(self, key, reply):
         data = json.dumps({'schemaVersion': 1, 'key': key, **reply, 'readAt': int(time.time() * 1000)},
                           ensure_ascii=False, separators=(',', ':')).encode('utf-8')
         if len(data) > TOOL_UPSTREAM_LIMIT:
-            raise ReaderError(413, 'response-limit', "this item's conversation exceeds 16 MiB; choose Budgeted history")
+            raise ReaderError(413, 'response-limit', "this note's conversation exceeds 16 MiB; choose Budgeted history")
         return self._send(200, data)
 
     def _item_live_reader(self, key):
         """(backend, address) of an item's live conversation, or None: OpenCode by session id, Claude by its transcript file."""
-        session, _, _ = item_keys.parse(key)
+        return self._session_live_reader(item_keys.parse(key)[0])
+
+    def _session_live_reader(self, session):
+        """(backend, address) of a session's live conversation (its canonical session key), or None."""
         if session.startswith('opencode:'):
             return 'opencode', [session.split(':', 1)[1]]
         uuid, _, agent = session[len('claude:cc-'):].partition('/agent-')
