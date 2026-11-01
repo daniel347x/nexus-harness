@@ -65,7 +65,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: History shares canonical session stars and program bookmarks while guarding live-work writes and placement; current cards stay read-only with qualified also-live markers. Menus margin stars and independent detail lanes remain shared on desktop and phone.,
+  //   comment=Shared viewer/sidebar owner: History shares canonical session stars, session notes and program bookmarks while guarding live-work writes and placement; current cards stay read-only with qualified also-live markers. Menus margin stars and independent detail lanes remain shared on desktop and phone.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -84,7 +84,7 @@
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
       stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
       showcase:{}, showcaseBusy:false, showcaseRevision:0, showcaseVersions:new Map(), showcaseQueues:new Map(),
-      bookmarks:{}, bookmarksBusy:false, bookmarkRevision:0, bookmarkVersions:new Map(), bookmarkQueues:new Map(), marksNextPoll:Date.now()+10000,
+      bookmarks:{}, bookmarksBusy:false, bookmarkRevision:0, bookmarkVersions:new Map(), bookmarkQueues:new Map(), sessionNotes:{}, sessionNotesBusy:false, marksNextPoll:Date.now()+10000,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
@@ -939,6 +939,38 @@
       }
     }
     // @beacon[
+    //   id=opc-pane@loadSessionNotes,
+    //   slice_labels=opc-pane,opc-history,
+    //   kind=ast,
+    //   comment=Read session notes on the existing sidebar cadence in live and History, from their own store by permanent session: key. Failures keep the last display; no stars cards or live membership reads.,
+    // ]
+    async function loadSessionNotes() {
+      if(state.sessionNotesBusy)return;
+      state.sessionNotesBusy=true;
+      try {
+        const data=await json('/api/session-notes',{},Infinity);
+        if(data?.schemaVersion!==1 || !data.notes || typeof data.notes!=='object' || Array.isArray(data.notes))throw Error('invalid session notes schema');
+        state.sessionNotes=data.notes;
+      } catch(_) {/* Keep the last notes while the server is unavailable. */}
+      finally {state.sessionNotesBusy=false;inventory();}
+    }
+    function sessionNote(key) {
+      const note=key && Object.hasOwn(state.sessionNotes,key)?state.sessionNotes[key]?.note:null;
+      return typeof note==='string'?note:'';
+    }
+    // @beacon[
+    //   id=opc-pane@noteBlock,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The one drawing of a session's note, for all three row builders on desktop and phone, live and History: yellow, whole, line breaks kept, selectable, a sibling of the row's tap target so a tap on it opens nothing. Null when the session has no note.,
+    // ]
+    function noteBlock(key,anchor) {
+      const note=sessionNote(key);if(!note)return null;
+      const block=element('div',undefined,'session-note-block');block.dataset.noteKey=key;block.dataset.anchor=anchor+':note';
+      block.append(element('div',note,'session-note-text'));
+      return block;
+    }
+    // @beacon[
     //   id=opc-pane@starButton,
     //   slice_labels=opc-pane,
     //   kind=ast,
@@ -1323,7 +1355,9 @@
       if(!sidebarOnly)button.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row)));
       const copy=element('span','⧉','session-copy');copy.title='Copy session ID';pressable(copy,()=>copyText(copy,row.uuid || row.agentId || row.sessionRef));
       button.append(overflowMenu([readable(row)?readChip(claudeOpen(row,desc || type)):null,star,copy],'Subagent actions','session-menu'));
-      return button;
+      // Its note sits beside the row, never inside its button.
+      const note=noteBlock(starKey(row),button.dataset.anchor);if(!note)return button;
+      const both=doc.createDocumentFragment();both.append(button,note);return both;
     }
     // Phone Programs only: the row menu's Read › (or a glance/wait link) asks the phone page around this frame to open the session read-only
     // in its Chat (m.js accepts it only from this frame and origin). The desktop sidebar never shows it.
@@ -2075,13 +2109,19 @@
     //   id=opc-pane@quietRuns,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One tree level's quiet runs: consecutive quiet unselected children fold into numbered Conductor blocks or role bars; explicit minimal-leaf paths stay outside them until another scoped fold clears those display keys. Hover holds and explicit ⊞ roots retain their existing rules.,
+    //   comment=One tree level's quiet runs: consecutive quiet unselected children fold into numbered Conductor blocks or role bars, a session with a note (or one under it) never among them; explicit minimal-leaf paths stay outside them until another scoped fold clears those display keys. Hover holds and explicit ⊞ roots retain their existing rules.,
     // ]
     // A tree node holding the conversation on screen (or its selected native child, or a reveal) at any depth: never folded
     // into a quiet run, and never closed by auto (autoFold).
     function holdsSelection(it) {
       return (it.backend==='claude' && (isSelected(it.row) || (state.session && role(state.session)==='subagent' && state.childParent && identityOf(state.childParent)===identityOf(it.row)))) ||
         (it.backend==='opencode' && ocSelected(it.row.id)) || revealing(it.key) || it.children.some(holdsSelection);
+    }
+    // A tree node with a note, on itself, on a native subagent of its own or on a session under it: never folded into a quiet
+    // run, or the note would go with it. A closed parent still hides what is under it.
+    function holdsNote(it) {
+      const key=it.backend==='opencode'?'session:opencode:'+it.id:starKey(it.row);
+      return !!sessionNote(key) || !!key && Object.keys(state.sessionNotes).some(note=>note.startsWith(key+'/agent-')) || it.children.some(holdsNote);
     }
     // Fresh runs, never retained: activity/selection split them. Under the pointer,
     // preserve shown rows AND their open ribbon, rather than dissolving the ribbon
@@ -2092,7 +2132,7 @@
       const runs=[];let run=[],expanded=false;
       const flush=()=>{if(run.length>1)runs.push({key:'fold:'+run[0].key,members:run,conductors:numbered(run[0])});run=[];expanded=false;};
       for(const it of list) {
-        if(activityOf(it.key).any || holdsSelection(it) || viewOpen('leaf:'+it.key,false,entry) || state.foldRoots.has(it.key) && state.foldRoots.get(it.key)===activeOverlay(entry) && viewOpen(it.key,true,entry)){flush();continue;}
+        if(activityOf(it.key).any || holdsSelection(it) || holdsNote(it) || viewOpen('leaf:'+it.key,false,entry) || state.foldRoots.has(it.key) && state.foldRoots.get(it.key)===activeOverlay(entry) && viewOpen(it.key,true,entry)){flush();continue;}
         if(run.length && (numbered(run[0])!==numbered(it) || numbered(it) && block(run[0])!==block(it)))flush();
         const opensRibbon=state.sidebarHover && viewOpen('fold:'+it.key,false,entry);
         // A newly quiet predecessor must not swallow an already open ribbon into a
@@ -2837,7 +2877,7 @@
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared desktop/phone OpenCode rows show owned-shell waiting and background doorbells separately from busy foreground waits and inferred ancestor waits; source failures stay unknown. Existing inline counts stars menus conversation icons History and detail lanes remain intact.,
+    //   comment=Shared desktop/phone OpenCode rows show owned-shell waiting and background doorbells separately from busy foreground waits and inferred ancestor waits; source failures stay unknown. A session note sits under the row. Existing inline counts stars menus conversation icons History and detail lanes remain intact.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),blocking=blockingWaits(r),background=waitsOf(r),waits=[...blocking,...background];
@@ -2917,6 +2957,7 @@
       const pin=!crumb && it.home.forest && !it.parent?showcaseButton('session:opencode:'+r.id):null;if(pin)actions.append(pin);
       const star=sessionStar(line,'session:opencode:'+r.id,item);if(star)actions.append(star);
       sessionActions(actions);item.append(actions);
+      const note=noteBlock('session:opencode:'+r.id,it.key);if(note)item.append(note);
       const links=waitLinks(waits);if(links)item.append(links);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
       if(open){const glance=glanceBox(r.id,{title:shortTitle(r.title) || r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode'});glance.dataset.anchor=it.key+':glance';item.append(glance);}
@@ -2929,7 +2970,7 @@
     // program header: an earlier partly covered row can grow at its bottom and push the row being read
     // away without moving its own top. Partial rows remain fallbacks, not the first anchor. A stuck
     // program head itself is never passive; a deliberate tap still anchors it under the finger.
-    const LIST_ANCHORS=6,LIST_SETTLE_MS=300,LIST_HOLD_MS=6000;
+    const LIST_ANCHORS=6,LIST_SETTLE_MS=300,LIST_HOLD_MS=6000,LIST_SELECTED_HOLD_MS=60000;
     function anchorBox(node) { return node.classList.contains('program-head')?node.parentNode:node; }
     // @beacon[
     //   id=opc-pane@listAnchor,
@@ -2992,10 +3033,16 @@
     // redraws back, but never for long: a lost touch end or mouse release must not freeze the list. A touch or press
     // with no movement for LIST_HOLD_MS counts as lifted, and a redraw held for LIST_HOLD_MS goes ahead whatever the
     // flags say. A mouse press is held too: a redraw between button-down and button-up replaces the row under the
-    // pointer, and the browser delivers no click to it (the press would do nothing).
+    // pointer, and the browser delivers no click to it (the press would do nothing). Text selected in the list holds them
+    // too, or a redraw would drop it mid-copy, for LIST_SELECTED_HOLD_MS: a selection left behind must not freeze the list.
+    function listSelected() {
+      const selection=doc.getSelection?.();
+      return !!selection && !selection.isCollapsed && ['sessions-list','sessions-pinned'].some(id=>$(id)?.contains?.(selection.anchorNode));
+    }
     function listBusy() {
       if(state.actionMenu)return true;
       const now=Date.now();
+      if((!state.listHeldAt || now-state.listHeldAt<LIST_SELECTED_HOLD_MS) && listSelected())return true;
       if(state.listHeldAt && now-state.listHeldAt>=LIST_HOLD_MS)return false;
       return ((state.listTouch && now-state.listTouchAt<LIST_HOLD_MS) || (state.listPress && now-state.listPressAt<LIST_HOLD_MS)) || now-state.listScrolledAt<LIST_SETTLE_MS;
     }
@@ -3007,7 +3054,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees; History omits live actions/pin placement resets Pinned-only and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available. Live menus margin stars home stubs and independent detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees; History omits live actions/pin placement resets Pinned-only and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available. Live menus margin stars session notes home stubs and independent detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -3201,6 +3248,7 @@
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;
         if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
+        const note=noteBlock(starKey(row),activityKey);if(note)item.append(note);
         const star=sessionStar(line,starKey(row),item);
         const visualPin=!crumb && (!node || node.home.forest && !node.parent)?showcaseButton(starKey(row)):null;
         const links=waitLinks(waits);if(links)item.append(links);
@@ -3663,12 +3711,12 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads visual pins session stars program bookmarks and cards, never Workflowy, beside Manager-family placement. First-page host load old-server fallback and native history keep their existing paths.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads visual pins session stars session notes program bookmarks and cards, never Workflowy, beside Manager-family placement. First-page host load old-server fallback and native history keep their existing paths.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
       state.inventoryBusy=true;
-      void loadShowcase();void loadStars();void loadBookmarks();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
+      void loadShowcase();void loadStars();void loadSessionNotes();void loadBookmarks();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
       try {
@@ -3775,7 +3823,7 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars and bookmarks but keeps program stars Undo Pinned-only and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
+    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars, session notes and bookmarks but keeps program stars Undo Pinned-only and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
     // ]
     function useSource(history) {
       closeActionMenu();closeProgramCards();
@@ -3796,7 +3844,7 @@
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();
-      if(history){state.marksNextPoll=Date.now()+10000;void loadStars();void loadBookmarks();void loadProgramCards();}
+      if(history){state.marksNextPoll=Date.now()+10000;void loadStars();void loadSessionNotes();void loadBookmarks();void loadProgramCards();}
     }
     // @beacon[
     //   id=opc-pane@historyRows,
@@ -5573,10 +5621,11 @@
       // The model/thinking label is part of the signature: a child is first listed before its
       // transcript records a turn, so without it a running child kept its label-less first render.
       const parent=state.childParent,signature=JSON.stringify(state.children.map(row=>{const f=factsParts(row.turnFacts);
-        return [row.sessionRef,row.title,activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy',f?f.models:null,f?f.levels:null,row.turnFacts?.firstAt ?? null,row.turnFacts?.lastAt ?? null,Object.hasOwn(state.stars,starKey(row))];}));
+        return [row.sessionRef,row.title,activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy',f?f.models:null,f?f.levels:null,row.turnFacts?.firstAt ?? null,row.turnFacts?.lastAt ?? null,Object.hasOwn(state.stars,starKey(row)),sessionNote(starKey(row))];}));
       if(signature===state.childSignature) {
+        const rows=[...list.children].filter(node=>!node.classList.contains('session-note-block'));
         for(let i=0;i<state.children.length;i++) {
-          const node=list.children[i],selected=String(isSelected(state.children[i]));node?.setAttribute('aria-pressed',selected);
+          const node=rows[i],selected=String(isSelected(state.children[i]));node?.setAttribute('aria-pressed',selected);
           for(const chip of node?.children || [])if(chip.className==='session-conversation')chip.setAttribute('aria-pressed',selected);
         }
         if($('subagents-more'))$('subagents-more').disabled=!state.childNext || state.childBusy;
@@ -5617,14 +5666,14 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing poll clock refreshes local cards and History's shared session stars/program bookmarks on the sidebar's ten-second cadence with no extra timer. History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
+    //   comment=The existing poll clock refreshes local cards and History's shared session stars/session notes/program bookmarks on the sidebar's ten-second cadence with no extra timer. History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
       if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
       // Card files are local and must not wait behind a minutes-long inventory or conversation page.
       if(Date.now()>=state.cards.nextPoll)void loadProgramCards();
-      if(state.archive && Date.now()>=state.marksNextPoll){state.marksNextPoll=Date.now()+10000;void loadStars();void loadBookmarks();}
+      if(state.archive && Date.now()>=state.marksNextPoll){state.marksNextPoll=Date.now()+10000;void loadStars();void loadSessionNotes();void loadBookmarks();}
       if(state.pollBusy)return;state.pollBusy=true;
       try {
         // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).
@@ -5902,7 +5951,7 @@
     }
     globalThis.opcItemStars?.setContext?.(starContext);
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
-      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
+      inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,
       compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey};

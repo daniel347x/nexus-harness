@@ -105,6 +105,8 @@
           data={schemaVersion:1,pins:fixture.pins};
         }else if(u.pathname==='/api/bookmarks'){
           data={schemaVersion:1,bookmarks:{}};
+        }else if(u.pathname==='/api/session-notes'){
+          data={schemaVersion:1,notes:{}};
         }else if(u.pathname==='/api/opencode/programs'){
           fixture.ocReads++;data=ocv({status:'complete',error:null,observedAt:Date.now()/1000,sessions:[ocHelper,ocFreeWorker,ocFreeHelper]});
         }else if(u.pathname==='/api/claude/turns'){
@@ -631,9 +633,9 @@
     check('back on the phone it is the folded line again',onScreen(pinFold)&&!onScreen(pinBox)&&$('sessions-scroll').clientHeight===listFolded);
 
     await sleep(800); // let the phone's own 600 ms poll tick at least once with the sidebar-only branch
-    const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance','/api/pins','/api/showcase','/api/bookmarks','/api/program-cards']);
-    check('shared bookmark and card reads join only read-only GETs — no events, context, mailbox, send, rename, control, target or focus work',
-      fx.requests.some(([url])=>url==='/api/bookmarks')&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
+    const allowed=new Set(['/api/claude/sessions','/api/claude/turns','/api/opencode/programs','/api/opencode/activity','/api/opencode/glance','/api/opencode/turns','/api/claude/subagents','/api/telemetry','/api/claude/glance','/api/pins','/api/showcase','/api/bookmarks','/api/session-notes','/api/program-cards']);
+    check('shared bookmark, session note and card reads join only read-only GETs — no events, context, mailbox, send, rename, control, target or focus work',
+      fx.requests.some(([url])=>url==='/api/bookmarks')&&fx.requests.some(([url])=>url==='/api/session-notes')&&fx.requests.every(([url,method])=>method==='GET'&&allowed.has(new URL(url,location.href).pathname))&&
       !fx.requests.some(([url])=>/events|context|mailbox|tool-selection|inspect|rename|send|control|reconnect|focus|launch/.test(url))&&
       fx.channels.length===0&&fx.channelPosts.length===0);
 
@@ -728,6 +730,24 @@
     fx.history.inventory(true);await sleep(60);
     check('late telemetry in the partly occluded preceding row keeps the worker being read at the same pixel ('+Math.round((insideAt()-insideY)*100)/100+' px)',Math.abs(insideAt()-insideY)<1.5);
     fx.history.state.tele.set(fx.rows.conductor.executionId,oldTele);fx.history.inventory(true);await sleep(60);
+    // A note makes a tall row. It arriving, growing or leaving on a row above must not move the row being read.
+    {
+      const key=fx.history.starKey(fx.rows.conductor),setNote=async text=>{fx.history.state.sessionNotes=text?{[key]:{pinned_at:1,note:text}}:{};fx.history.inventory(true);await sleep(10);};
+      await setNote('why this Conductor matters\n'.repeat(14));
+      check('a tall note arriving on the row above (under the sticky header) keeps the worker being read at the same pixel ('+Math.round((insideAt()-insideY)*100)/100+' px)',
+        !!key&&!!itemOf('-001').querySelector(':scope > .session-note-block')&&Math.abs(insideAt()-insideY)<1.5);
+      await setNote('why this Conductor matters\n'.repeat(4));
+      check('the note shrinking keeps the worker being read at the same pixel',Math.abs(insideAt()-insideY)<1.5);
+      await setNote('');
+      check('the note leaving keeps the worker being read at the same pixel',Math.abs(insideAt()-insideY)<1.5);
+      // A note taller than the screen: the reader is inside the note itself, with no row start in view.
+      await setNote('why this Conductor matters\n'.repeat(60));
+      const block=()=>itemOf('-001').querySelector(':scope > .session-note-block'),inNote=()=>block().getBoundingClientRect().top-scroller.getBoundingClientRect().top;
+      scroller.scrollTop+=inNote()+200;await sleep(30);const noteY=inNote();
+      fx.history.inventory(true);await sleep(10);
+      check('reading inside a note taller than the screen, a redraw holds the place ('+Math.round((inNote()-noteY)*100)/100+' px)',noteY<-100&&Math.abs(inNote()-noteY)<1.5);
+      await setNote('');scroller.scrollTop+=insideAt()-insideY;await sleep(30);
+    }
     const beforeSiblings=[...fx.history.state.inventory],lateUuid='00000090-0000-4000-8000-000000000000',lateId='cc-'+lateUuid;
     const lateSibling={...fx.rows.conductor,uuid:lateUuid,executionId:lateId,sessionRef:'session-delayed-sibling',role:'worker',displayRole:'worker',createdAt:1011.5,title:'A sibling arriving after the active row',liveState:{primary_turn_open:false},turnFacts:null,
       scopes:[{scopeRef:'scope-delayed-sibling',label:'main'}],lineage:{program:'TREE01',kind:'seat',conductorN:1,conductorId:fx.rows.conductor.executionId,title:'A sibling arriving after the active row'}};
@@ -755,6 +775,19 @@
         JSON.stringify(lateBar&&[left(lateBar),textLeft(itemOf('Late child 0')),textLeft(itemOf('A sibling arriving after the active row')),step]),
         !!lateBar&&lateBar.textContent.startsWith('▾ ')&&step===11&&Math.abs(textLeft(itemOf('Late child 0'))-left(lateBar)-(4+step))<0.6&&
         Math.abs(left(lateBar)-(textLeft(itemOf('A sibling arriving after the active row'))-4))<0.6&&left(lateBar)>left(d.getElementById('sessions-list')));
+    }
+    {
+      // The phone's quiet bar: a noted session never folds into it, and shows its note with the rest folded.
+      const key=fx.history.starKey(childrenAfterOpen[1]),barKey='fold:s:'+childrenAfterOpen[0].executionId,saved=fx.history.state.lineageOpen.get(barKey);
+      fx.history.state.lineageOpen.set(barKey,false);fx.history.inventory(true);await sleep(10);
+      check('precondition: the four quiet children are one closed bar on the phone',!itemOf('Late child 1')&&!itemOf('Late child 0'));
+      fx.history.state.sessionNotes={[key]:{pinned_at:1,note:'why this child matters'}};fx.history.inventory(true);await sleep(10);
+      const noted=itemOf('Late child 1'),block=noted?.querySelector(':scope > .session-note-block'),text=block?.querySelector('.session-note-text');
+      check('phone: the noted child stands out of the bar with its note, the two after it stay folded',!!block&&block.textContent==='why this child matters'&&!itemOf('Late child 2')&&
+        w.getComputedStyle(text).color==='rgb(255, 227, 163)'&&w.getComputedStyle(text).userSelect==='text');
+      const before=fx.history.state.glances.size;text.click();await sleep(10);
+      check('phone: a tap on the note opens no glance and closes no tree',fx.history.state.glances.size===before&&!!itemOf('Late child 1')?.querySelector('.session-note-block'));
+      fx.history.state.sessionNotes={};fx.history.state.lineageOpen.set(barKey,saved);fx.history.inventory(true);await sleep(10);
     }
     fx.history.state.inventory=beforeSiblings;fx.history.inventory(true);await sleep(60);
     scroller.scrollTop+=at()-60;await sleep(60);

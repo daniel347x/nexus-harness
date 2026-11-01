@@ -38,6 +38,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/bookmarks             every 🔖 program find-again mark in program-bookmarks.json; same /m origin policy
   POST /api/bookmarks             {schemaVersion 1, key program:CORE, pinned}: set/clear one Bookmarks entry,
                                    shared by live and History; no Cards, live-list or trimming effect
+  GET  /api/session-notes         every session note in session-notes.json; same /m origin policy
+  POST /api/session-notes         {schemaVersion 1, key session:KEY, note}: set one SessionNotes entry ('' clears it),
+                                   shared by live and History; no star, Cards, live-list or trimming effect
   GET  /api/item-stars[?rev=R]    every active ☆ item favorite (message or tool call) from the Manager Library's
                                   item-favorites/index.json; ?key=K one saved copy; same origin policy as /m
   POST /api/item-stars            {schemaVersion 1, key, ref, starred true[, label]} reads the item again and saves it
@@ -139,6 +142,7 @@ import pane_program_cards  # noqa: E402
 from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots, _description as view_root_description  # noqa: E402
 from showcase import Showcase  # noqa: E402  (the visual-only 📌 store beside the one ★ store)
 from bookmarks import Bookmarks  # noqa: E402  (🔖 find-again programs, independent of live membership)
+from session_notes import SessionNotes  # noqa: E402  (session notes, independent of the star store)
 import item_keys  # noqa: E402  (the one ☆ item-key grammar the readers stamp)
 from item_stars import CaptureError, ItemStars, capture_item, live_snapshot, locate_item  # noqa: E402  (☆ items in the Manager Library)
 
@@ -150,6 +154,7 @@ _program_cards = ProgramCards()
 # into favorites, cards or program records, and a ★ pin never reaches it.
 _showcase = Showcase()  # its own Library file and WSL lock from the one settings loader
 _bookmarks = Bookmarks()  # program-bookmarks.json only; never fed into Cards, universe or trimming
+_session_notes = SessionNotes()  # session-notes.json only; never fed into stars, Cards, universe or trimming
 # ☆ single messages and tool calls: index + saved bodies in the Manager Library (E:), the lock in WSL state.
 _item_stars = ItemStars()
 
@@ -1765,7 +1770,7 @@ def send_prompt(d, request=opencode_json):
 #   id=opc-pane@Handler,
 #   slice_labels=opc-pane,
 #   kind=ast,
-    #   comment=Pane HTTP funnel shares the loopback/configured Serve origin decision across the desktop OpenCode proxy, Send and inspector plus conversation viewers, NEXUS View and local stores including independent program bookmarks; CodeNomad watcher origins stay local and service authentication stays server-side.,
+    #   comment=Pane HTTP funnel shares the loopback/configured Serve origin decision across the desktop OpenCode proxy, Send and inspector plus conversation viewers, NEXUS View and local stores including independent program bookmarks and session notes; CodeNomad watcher origins stay local and service authentication stays server-side.,
 # ]
 class Handler(BaseHTTPRequestHandler):
     server_version = "transcription-pane/0.1"
@@ -2449,6 +2454,44 @@ class Handler(BaseHTTPRequestHandler):
                                            'error': str(error)})
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'bookmark store write failed'})
+
+    # @beacon[
+    #   id=opc-pane@Handler._session_notes_route,
+    #   slice_labels=opc-pane,opc-history,
+    #   kind=ast,
+    #   comment=GET/POST /api/session-notes behind the shared /m origin guard: SessionNotes alone reads or sets one note by its permanent session: key in session-notes.json; an empty note clears it. No liveness pruning and no star Cards universe or trim effects.,
+    # ]
+    def _session_notes_route(self, query):
+        """Shared live/History session notes; all persistence belongs to SessionNotes."""
+        store = getattr(self.server, 'session_notes', None) or _session_notes
+        try:
+            self._claude_origin()
+            if self.command == 'GET':
+                if query:
+                    raise ReaderError(400, 'schema', 'session notes take no query')
+                return self._json(200, {'schemaVersion': 1, 'notes': store.all()})
+            if self.command != 'POST':
+                raise ReaderError(405, 'method', 'session notes are GET or POST only')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON session note request only')
+            args = self._bounded_json(128 * 1024)
+            if (not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1
+                    or not isinstance(args.get('key'), str) or not isinstance(args.get('note'), str)
+                    or set(args) != {'schemaVersion', 'key', 'note'}):
+                raise ReaderError(400, 'schema', 'a session note needs exactly schemaVersion 1, key and note')
+            try:
+                store.set_note(args['key'], args['note'])
+            except ValueError as error:
+                raise ReaderError(400, 'schema', str(error)) from error
+            return self._json(200, {'schemaVersion': 1, 'notes': store.all()})
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1,
+                                           'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
+                                           'error': str(error)})
+        except (OSError, UnicodeError):
+            return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'session note store write failed'})
 
     # @beacon[
     #   id=opc-pane@Handler._item_stars_route,
@@ -3690,6 +3733,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._showcase_route(parsed.query)
         if parsed.path == "/api/bookmarks":
             return self._bookmarks_route(parsed.query)
+        if parsed.path == "/api/session-notes":
+            return self._session_notes_route(parsed.query)
         if parsed.path in ("/api/item-stars", "/api/item-stars/resolve"):
             return self._item_stars_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
@@ -3814,6 +3859,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/bookmarks":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "bookmarks grant no cross-origin preflight"})
+        if path == "/api/session-notes":
+            return self._json(403, {"schemaVersion": 1, "status": "origin",
+                                    "error": "session notes grant no cross-origin preflight"})
         if path in ("/api/item-stars", "/api/item-stars/resolve"):
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "item stars grant no cross-origin preflight"})

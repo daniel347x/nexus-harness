@@ -39,6 +39,7 @@ MARK_FILES = {
     'stars': 'session-pins.json',
     'showcase': 'sidebar-showcase.json',
     'bookmarks': 'program-bookmarks.json',
+    'session_notes': 'session-notes.json',
     'names': 'session-names.json',
     'first_messages': 'first-messages.json',
     'view_roots': 'view-roots.json',

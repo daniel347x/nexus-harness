@@ -10,7 +10,7 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
     const [desktop,phone,css,pcss,js,order]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js'].map(read));
-    window.marksFixture={stars:{'program:MARK01':{pinned_at:1,mark:'keep'}},bookmarks:{},calls:[],posts:[],errors:[]};
+    window.marksFixture={stars:{'program:MARK01':{pinned_at:1,mark:'keep'}},bookmarks:{},notes:{},calls:[],posts:[],errors:[]};
     const mock=`
       const fx=top.marksFixture,side=frameElement.id;
       addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason)));
@@ -39,6 +39,7 @@
           if(method==='GET'&&side==='archive'&&fx.holdBookmarkRead){const snapshot=JSON.parse(JSON.stringify(fx.bookmarks));fx.bookmarkReadStarted=true;await fx.holdBookmarkRead;
             return response({schemaVersion:1,bookmarks:snapshot});}
           return response({schemaVersion:1,bookmarks:fx.bookmarks});}
+        if(u.pathname==='/api/session-notes')return response({schemaVersion:1,notes:fx.notes});
         if(u.pathname==='/api/showcase')return response({schemaVersion:1,showcase:{}});
         if(u.pathname==='/api/program-cards')return response({schemaVersion:1,groups:[],card_cores:[]});
         if(u.pathname==='/api/claude/sessions')return response({schemaVersion:1,backend:'claude',status:'complete',sessions:[main],hasMore:false});
@@ -85,6 +86,30 @@
         assert(calls.some(c=>c.url==='/api/pins')&&calls.some(c=>c.url==='/api/bookmarks'),'both shared reads on sidebar clock');
         assert(!calls.some(c=>/^\/api\/(claude|opencode)\//.test(c.url)),'no live sidebar reads');
         delete fx.stars[key];delete fx.bookmarks['program:MARK01'];await api.loadStars();await api.loadBookmarks?.();
+      });
+      await test(prefix+': one key, one note: every kind of row shows the same note live and in History, a trimmed child included',async()=>{
+        const lead='session:opencode:ses_markslead0001',child='session:opencode:ses_markschild001',main='session:claude:cc-11111111-2222-4333-8444-555555555555',native=main+'/agent-native1';
+        const at=fx.calls.length,posts=fx.posts.length;
+        fx.notes={[lead]:{pinned_at:1,note:'lead note\nline two'},[child]:{pinned_at:1,note:'child note'},[main]:{pinned_at:1,note:'main note'},[native]:{pinned_at:1,note:'native note'}};
+        api.state.marksNextPoll=0;await api.poll();await sleep(30);
+        const calls=fx.calls.slice(at).filter(c=>c.side==='archive');
+        assert(calls.some(c=>c.url==='/api/session-notes'),'History reads notes on its cadence');
+        assert(!calls.some(c=>/^\/api\/(claude|opencode)\//.test(c.url)),'no live sidebar reads');
+        api.setAllPrograms(true);api.inventory(true);await sleep(30);
+        const noteOf=(doc,key)=>doc.querySelector('.session-item > .session-note-block[data-note-key="'+key+'"]')?.textContent;
+        assert(noteOf(d,lead)==='lead note\nline two'&&noteOf(d,child)==='child note','History OpenCode rows');
+        assert(noteOf(d,main)==='main note','History Claude row');
+        await live.api.loadSessionNotes();live.api.setAllPrograms?.(true);live.api.inventory(true);await sleep(30);
+        assert(noteOf(live.document,lead)==='lead note\nline two'&&noteOf(live.document,child)==='child note','live OpenCode rows');
+        assert(noteOf(live.document,main)==='main note','live Claude row');
+        assert(api.state.sessionNotes[native]&&api.starKey(history.markRows.archive[1])===native&&live.api.starKey(live.markRows.live[1])===native,'native subagent one key');
+        // The star in History and the note are separate: star, unstar and the note stays.
+        await api.toggleStar(child);assert(fx.stars[child]&&noteOf(d,child)==='child note','starred from History');
+        await api.toggleStar(child);assert(!fx.stars[child]&&noteOf(d,child)==='child note','unstarred from History');
+        assert(fx.posts.slice(posts).every(p=>p.path==='/api/pins'),'a note writes nothing here');
+        fx.notes={};api.state.marksNextPoll=0;await api.poll();await sleep(30);await live.api.loadSessionNotes();
+        api.inventory(true);live.api.inventory(true);await sleep(30);
+        assert(!d.querySelector('.session-note-block')&&!live.document.querySelector('.session-note-block'),'a cleared note leaves both views on their ordinary read');
       });
       await test(prefix+': session stars remain writable in History while all program-star entry points stay inert',async()=>{
         const at=fx.posts.length,key='session:opencode:ses_markslead0001';

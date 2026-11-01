@@ -92,6 +92,7 @@
 :root[data-glare="on"] .phone-programs :is(.tree-toggle, .section-toggle) { font-size: 12px; }
 :root[data-glare="on"] .phone-programs .child-list > button { font-size: 13.5px; }
 :root[data-glare="on"] .phone-programs :is(.session-read, .glance-read, .glance-large-open) { font-size: 13.5px; color: #d6e6ff; border-color: #7d9fd6; }
+:root[data-glare="on"] .phone-programs .session-note-block { font-size: 13.5px; }
 :root[data-glare="on"] .phone-programs :is(.session-note, .session-crumb, .session-bg, .child-times, .session-twin, .rollup-badge, .oc-unavailable,
   .program-fold, .section-toggle, .section-active, .conductor-fold, .oc-glance-chip, .session-glance-chip) { opacity: 1; }
 /* The glance (a row's 💬: the newest messages and the running or latest tool call): bright and larger; two more

@@ -819,6 +819,19 @@ def test_export_rebuild_equal_and_uses_exports_alone(archive_env, monkeypatch):
         rebuilt.close()
 
 
+def test_session_notes_are_untouched_by_archive_export_and_rebuild(archive_env):
+    """Life cycle: archive without trim, and rebuilding the compact database. Neither reads or writes the note file."""
+    e = archive_env
+    settings = h.oc_history_settings.load()
+    path = Path(settings.mark_path('session_notes'))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b'{"saved":"unchanged"}\n')
+    before = path.read_bytes(), path.stat().st_mtime_ns
+    archive_and_export(e)
+    assert h.rebuild(settings.export_dir, e.tmp / 'rebuilt.sqlite3')['sessions'] == 2
+    assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
 def test_missing_archive_is_seeded_from_backups_before_any_writer_runs(archive_env):
     """Piece E (1): a writer verb never starts an empty archive over existing monthly backups."""
     e = archive_env
@@ -1531,7 +1544,7 @@ def test_trim_session_star_does_not_hold_program_or_change_marks(trim_env, monke
     pin = 'session:' + key
     e.pins.restore({pin: {'pinned_at': 123.5, 'note': 'find this again'}})
     settings = h.oc_history_settings.load()
-    marks = {e.pins.path, Path(settings.mark_path('bookmarks')),
+    marks = {e.pins.path, Path(settings.mark_path('bookmarks')), Path(settings.mark_path('session_notes')),
              Path(settings.item_favorites_dir) / 'index.json'}
     for path in marks - {e.pins.path}:
         path.parent.mkdir(parents=True, exist_ok=True)

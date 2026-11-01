@@ -21,7 +21,7 @@ _PIN_KEY = re.compile(r'(?:program:[A-Z0-9]{6}|session:(?:opencode:ses_[A-Za-z0-
 #   id=opc-history@SessionPins,
 #   slice_labels=opc-history,opc-pane,
 #   kind=ast,
-#   comment=The one Library star store with its lock in WSL: strict fresh mutations preserve unreadable bytes and lineage through verified atomic publication. Active pins alone reach readers; program Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. standing reports whether R4 can trust the store; other payloads opt out of retention.,
+#   comment=The one Library star store with its lock in WSL: strict fresh mutations preserve unreadable bytes and lineage through verified atomic publication. Active pins alone reach readers; program Clear/restar retains exact entries, Keep never invents a star, and Undo never overwrites an active entry. standing reports whether R4 can trust the store; Showcase and Bookmarks opt out of retention, and SessionNotes opts in only to keep whole entries on read.,
 # ]
 class SessionPins:
     """Pins -> {pinned_at: epoch seconds[, mark: 'keep']}, shared across processes.
@@ -30,7 +30,8 @@ class SessionPins:
     whole program entries under ``retained`` in this same file. ``set(key)``
     restores that exact entry, or creates a new timestamp if never starred;
     repeated stars preserve every field. Session pins still delete outright;
-    stores with another payload (Showcase) opt out of retention. ``get``/``all``
+    Showcase and Bookmarks opt out of retention; SessionNotes keeps whole entries
+    on read and holds no program keys. ``get``/``all``
     and ``mark`` see ACTIVE pins only: retained metadata gives no inclusion or
     trim protection, and a Keep never invents a star. ``restore`` is atomic Undo:
     a currently active key keeps its newer fields. Every mutation holds ``self.lock`` and then an

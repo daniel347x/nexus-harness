@@ -355,7 +355,7 @@ missing/unavailable is unknown (`—`), never a fabricated zero.
 
 `sessions.html`/`sessions.js` are same-origin, no-store, shared by the
 embedded and standalone views. Conversation browsing is read-only; stars, Keep, Clear and Undo change only the shared
-★ store, and program bookmarks change only the separate 🔖 store.
+★ store, program bookmarks change only the separate 🔖 store, and session notes only their own 📝 store.
 **Sidebar:** opening reads the bounded **host summary** inventory, not native transcripts.
 The server's one universe keeps whole programs (both backends) and freestanding sessions with
 their children: live/waiting, starred, active within the view window, or an unsealed program
@@ -437,6 +437,17 @@ the live list and 📦 History, desktop and phone Programs; a bookmarked row car
 `Bookmarks` store writes only the Library's `app-marks/program-bookmarks.json`, keys `program:CORE`, with its
 WSL lock. It never changes program ★, 📇 Cards, live-list inclusion (`universe`) or trimming. No confirmation,
 cap or expiry; a second tap removes the bookmark. Both sources read this same store on the ordinary sidebar cycle.
+**📝 Session notes say why a session matters, on the session.** A note shows under its row in yellow, whole, with its
+line breaks, wherever the row appears in Programs: desktop and phone, live and 📦 History, Claude rows, OpenCode rows
+and native subagents alike (`noteBlock`, for all three row builders). It sits outside the row's tap target, so a tap on
+it opens nothing and its text can be selected; selected text in the list holds background redraws for up to a minute.
+**A session with a note never folds into a quiet bar**, and neither does a row with a noted session or native subagent
+under it; a closed parent still hides what is under it, as does a closed section, Show more or a filter. A note does
+not keep a session in the live list the way a star does. The independent `SessionNotes` store writes only the Library's
+`app-marks/session-notes.json`, keyed by the same permanent `session:` key as the star, with its WSL lock, so a note
+outlives an unstar and needs no star; trimming, archiving and rebuilding never touch it, and the key lines up again
+after a restore. Both sources read it on the ordinary sidebar cycle. A note is written only through the route so far;
+the editor comes with the Edit Note window.
 **Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
 forgettable**, grey for **Not yet judged**, and ordinary gold for **Running**. A program heading
 with a local card has **📇** in its **⋯** menu: one click opens its short **Purpose · Result · Owed**
@@ -819,8 +830,8 @@ refold quiet runs. Hand folds/⊞ stand until their own next activity change. No
 pointer or over the selected conversation; loading/stale/failed activity moves nothing.
 At every tree level, two or more consecutive quiet children fold into one bright bar: **▸ Conductors
 -001 – -025** (blocks of 25) or **▸ 6 inactive quick workers** (*agents* for a mix). Bars sit one level
-out from their rows, 4px left of the parent name. Active paths, selected/pointer-held rows and explicit
-⊞ roots stay between them; open bars remain available to close. A row with children shows the muted-yellow
+out from their rows, 4px left of the parent name. Active paths, selected/pointer-held rows, rows holding a session
+note and explicit ⊞ roots stay between them; open bars remain available to close. A row with children shows the muted-yellow
 **▸ children/descendants** (`3/41`) tight after its name, inline rather than right-aligned (wrapping as ordinary text on the phone), display only and left out of Copy. Section headings still toggle their
 group; **active only** keeps busy/waiting entries minimally open through its page-only overlay, leaving saved
 folds untouched. Section choices survive reloads. **OpenCode
@@ -1016,6 +1027,12 @@ handling; no cross-origin OPTIONS grant; no-store):
   takes exactly `{schemaVersion:1,key,pinned:<Boolean>}`; only `program:CORE` keys are valid. Same `/m`
   origin policy as stars; no query, cap, expiry or confirmation. A repeat set keeps its timestamp; unset deletes
   outright. Both views use this one store, with no Cards, live-universe or trim effect and no liveness pruning.
+- `GET /api/session-notes` — `{schemaVersion:1,notes:{"session:KEY":{pinned_at:<epoch seconds>,note:<text>}}}` from
+  `SessionNotes` in the Library's `app-marks/session-notes.json`, with its WSL lock. `POST /api/session-notes` takes
+  exactly `{schemaVersion:1,key,note:<text>}`; only `session:` keys are valid; at most 16,000 characters, line breaks
+  kept (CRLF stored as LF), outer whitespace trimmed. An edit keeps the first `pinned_at`; an empty note deletes the
+  entry. Same `/m` origin policy as stars; no query or confirmation. No star, Cards, live-universe or trim effect and
+  no liveness pruning.
 - `GET /api/item-stars` — `{schemaVersion:1,revision,stars:{key:entry}}`, the active ☆ item favorites (single
   messages and tool calls) from `item-favorites/index.json` in the Manager Library (settings `library_dir`; the
   lock file stays in WSL `lock_dir`). `?rev=R` answers `{unchanged:true}` while the index is the same;
@@ -1176,7 +1193,8 @@ null, `lifecycle: "ended"`, history-only `capabilities` (`subagents` when archiv
 from the stored chosen name, `turnFacts` from `turn_facts_json`. `programs` and `sessions` never decode a
 conversation body; `glance` and `events` parse only the turns they show.
 Session ★ keys remain `session:` + `archived.key` for Claude main/subagent and OpenCode main/child rows alike;
-the archive stores no second star or bookmark state. Reading any source never prunes either mark store by liveness.
+the archive stores no second star, bookmark or note state. Session notes use that same key. Reading any source never
+prunes any of these mark stores by liveness.
 
 ### Reader and index limits
 
@@ -3275,7 +3293,7 @@ the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js`
 mode, not a copied program renderer: no targeting, rename, launch or CodeNomad focus actions are
 wired there, and a conversation opens only in the phone's own Chat (**Read ›**, below). Fold/filter
 choices stay local display preferences; ★, Keep, Clear and Undo write only the shared pin store
-through `/api/pins` and `/api/program-cards/{clear,restore}`; 🔖 program bookmarks use only `/api/bookmarks`.
+through `/api/pins` and `/api/program-cards/{clear,restore}`; 🔖 program bookmarks use only `/api/bookmarks`, and session notes only `/api/session-notes`.
 History shares session ★ and 🔖 while keeping the live-work controls unavailable, as above. The coloured stars, 📇 single card and
 📇 Cards list work as on desktop (above), with thumb-sized Keep/Clear buttons and a sheet that
 covers the whole screen, not just the Programs frame. On the phone a tap
@@ -3654,7 +3672,10 @@ active-only and compact/one-line headings. Focused `section filters:` Node cases
 freestanding home, mixed-backend helper trees, Manager-family placement, scoped controls and reveal.
 `sidebar-favorites` checks program/global minimal session-star paths on both devices, starred rows' yellow border, quiet-bar
 visibility, freestanding and native-subagent favorites, unchanged ◉/star writes, and the ordinary
-History/live-scope selector after restoring the header (no scope shortcuts in the global menu).
+History/live-scope selector after restoring the header (no scope shortcuts in the global menu). It also checks a session
+note on the row (yellow, whole, outside the tap target, surviving Unstar and Star) and the selection hold on redraws;
+`sidebar-folds` and `phone-programs` check a noted row against quiet bars, and `phone-programs` the reading position around a
+tall note. `test_session_notes.py` and `test_session_note_routes.py` hold the store, the route and its life cycle.
 `sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.
 `sidebar-folds` checks program ⊞, both states of the desktop row ◉, row ⊞ and compact action-rail
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in

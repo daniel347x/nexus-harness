@@ -189,6 +189,44 @@
     check('OpenCode row ◉ and ⊞ close and restore its quiet helpers without losing copy, glance or conversation controls',
       !!rowOf('sweep 1')&&!!rowOf('sweep 2')&&!!rowOf('recon card 5').querySelector('.session-copy')&&!!rowOf('recon card 5').querySelector('.oc-glance-chip')&&
       !!rowOf('recon card 5').querySelector('.session-conversation')&&api.state.session===null);
+    // A session's note and the quiet bars: "vanishes before your eyes" is the bar swallowing the row.
+    const noteOn=(...keys)=>{api.state.sessionNotes=Object.fromEntries(keys.map(key=>[key,{pinned_at:1,note:'why this one matters\nsecond line'}]));api.inventory(true);};
+    const claudeKey=n=>'session:claude:cc-'+rows.conductors[n-1].uuid,workerKey=n=>'session:opencode:'+rows.workers[n-1].id,helperKey=n=>'session:opencode:'+rows.helpers[n-1].id;
+    const noteOf=text=>rowOf(text)?.querySelector(':scope > .session-note-block')?.textContent;
+    press(shut());await sleep(10);head().click();await sleep(10);
+    const closedBars=JSON.stringify(ribbons());
+    check('precondition: everything closed, the quiet Conductors in their bars · '+closedBars,closedBars==='["▸ Conductors -001 – -025","▸ Conductors -026 – -029"]'&&!rowOf('-012'));
+    noteOn(claudeKey(12));
+    check('a noted quiet Conductor stands out of its bar, with its note, while the bars around it stay folded · '+JSON.stringify(ribbons()),
+      JSON.stringify(ribbons())==='["▸ Conductors -001 – -011","▸ Conductors -013 – -025","▸ Conductors -026 – -029"]'&&noteOf('-012')==='why this one matters\nsecond line'&&!rowOf('-011')&&!rowOf('-013'));
+    const firstBar=()=>program().querySelector('.conductor-fold');
+    firstBar().click();await sleep(10);
+    check('another bar opened on the same level: the noted row and its note stay',!!rowOf('-011')&&noteOf('-012')==='why this one matters\nsecond line');
+    firstBar().click();await sleep(10);
+    check('that bar folded again: the noted row and its note stay',!rowOf('-011')&&noteOf('-012')==='why this one matters\nsecond line');
+    fold().click();await sleep(10);
+    check('◉ (show what is running): the noted row and its note stay',noteOf('-012')==='why this one matters\nsecond line');
+    fold().click();await sleep(10);
+    check('◉ again: the noted row and its note stay',noteOf('-012')==='why this one matters\nsecond line');
+    press(shut());await sleep(10);head().click();await sleep(10);
+    check('⊟ (collapse everything), then the program opened: the noted row and its note stay on the first level',noteOf('-012')==='why this one matters\nsecond line');
+    const rowTap=text=>rowOf(text).querySelector(':scope > .session-open');
+    noteOn(workerKey(5));
+    if(open('-030')==='true'){rowTap('-030').click();await sleep(10);}
+    check('a closed parent still hides the noted session under it, and itself stays on the first level',open('-030')==='false'&&!rowOf('recon card 5')&&!!rowOf('-030'));
+    rowTap('-030').click();await sleep(10);
+    check('the parent open: the noted worker stands out of the quiet bar it would have folded into, with its note · '+JSON.stringify(level()),
+      noteOf('recon card 5')==='why this one matters\nsecond line'&&!program().querySelector('.quiet-fold[aria-expanded="true"]'));
+    noteOn(helperKey(1));
+    check('a note on a helper under a quiet worker keeps that worker out of the bar, the worker itself showing no note · '+JSON.stringify(level()),
+      !!rowOf('recon card 5')&&!noteOf('recon card 5')&&!rowOf('recon card 4'));
+    if(open('recon card 5')==='false'){rowTap('recon card 5').click();await sleep(10);}
+    check('that worker open: the helper shows with its note, its quiet sibling beside it',noteOf('sweep 1')==='why this one matters\nsecond line'&&!!rowOf('sweep 2'));
+    noteOn(claudeKey(12)+'/agent-a1b2c3');
+    check('a note on a native subagent keeps its parent out of the bar, one tap from its list; the parent itself shows no note · '+JSON.stringify(ribbons()),
+      !!rowOf('-012')&&!noteOf('-012')&&!rowOf('-011'));
+    noteOn();press(shut());await sleep(10);head().click();await sleep(10);
+    check('the note gone, the bar closes over the row again · '+JSON.stringify(ribbons()),JSON.stringify(ribbons())===closedBars&&!rowOf('-012'));
     check('all fixture operations were reads; no source errors · '+JSON.stringify(errors),calls.every(([,method])=>method==='GET')&&errors.length===0);
     document.body.dataset.testPassed='true';
   }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}

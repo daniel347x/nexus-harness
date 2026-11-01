@@ -8,7 +8,7 @@
   try {
     const [desktop,phone,css,phoneCss,js,order,core]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'].map(read));
-    window.favoritesFixture={calls:[],errors:[]};
+    window.favoritesFixture={calls:[],errors:[],notes:{}};
     const mock=`
       const fx=parent.favoritesFixture;addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason)));
       window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
@@ -37,6 +37,7 @@
         else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:[lead,helper,quiet,busy,free],observedAt:now};
         else if(u.pathname==='/api/opencode/activity')data={schemaVersion:1,backend:'opencode',status:'complete',active:[busy.id],observedAt:now};
         else if(u.pathname==='/api/pins')data={schemaVersion:1,pins:stars};
+        else if(u.pathname==='/api/session-notes')data={schemaVersion:1,notes:fx.notes};
         else if(u.pathname==='/api/showcase')data={schemaVersion:1,showcase:{}};
         else if(u.pathname==='/api/program-cards')return new Response('{}',{status:404});
         else if(u.pathname==='/api/claude/turns')data=env({turnFacts:null});
@@ -84,6 +85,26 @@
       check(prefix+': native subagent star opens its known parent list through existing child discovery',!!d.querySelector('[data-anchor="a:host:cc-00000001-0000-4000-8000-000000000000:marked"]'));
       check(prefix+': a starred native subagent row wears the small yellow border too',yellow(d.querySelector('[data-anchor="a:host:cc-00000001-0000-4000-8000-000000000000:marked"]')));
       check(prefix+': the child list arriving keeps ★ lit',lit());
+      // A native subagent's note: beside its row, never inside the row's button, and no change to what ★ opened.
+      const nativeKey='session:claude:cc-00000001-0000-4000-8000-000000000000/agent-marked',nativeRow=()=>d.querySelector('[data-anchor="a:host:cc-00000001-0000-4000-8000-000000000000:marked"]');
+      favoritesFixture.notes={[nativeKey]:{pinned_at:1,note:'why this subagent matters'}};await api.loadSessionNotes();await sleep(20);
+      const nativeNote=()=>nativeRow().nextElementSibling;
+      check(prefix+': a native subagent row shows its note in yellow right under the row, outside the row\'s own element, inside the list',
+        nativeNote()?.classList.contains('session-note-block')&&nativeNote().textContent==='why this subagent matters'&&!nativeRow().contains(nativeNote())&&
+        w.getComputedStyle(nativeNote()).color==='rgb(255, 227, 163)'&&nativeNote().dataset.noteKey===nativeKey);
+      check(prefix+': a note arriving leaves ★ lit: it opens and closes nothing',lit());
+      // The selected parent's detached subagent list draws through the same builder, and re-marks its rows by position.
+      if(el('subagents-list')){
+        const parentRow=api.state.inventory.find(r=>r.sessionRef==='s1'),kids=api.state.childCache.get('s1').rows,marked=()=>[...el('subagents-list').children];
+        api.state.childParent=parentRow;api.state.children=kids;api.state.childSignature=null;api.inventory(true);api.inventory(true);
+        check(prefix+': the selected parent\'s subagent list shows the note too, and a repaint marks only rows, never the note',
+          marked().length===2&&marked()[1].classList.contains('session-note-block')&&marked()[0].getAttribute('aria-pressed')==='false'&&!marked()[1].hasAttribute('aria-pressed'));
+        favoritesFixture.notes={};await api.loadSessionNotes();
+        check(prefix+': the note leaving that list repaints it (a note is in its redraw signature)',marked().length===1);
+        api.state.childParent=null;api.state.children=[];api.state.childSignature=null;api.inventory(true);
+      }
+      favoritesFixture.notes={};await api.loadSessionNotes();await sleep(20);
+      check(prefix+': no note, no block',!nativeRow().nextElementSibling?.classList.contains('session-note-block'));
       program().click();await sleep(20);check(prefix+': a later fold by hand unlights ★',fold()==='false'&&!lit()&&w.getComputedStyle(star).backgroundColor!==gold);
       const freeItem=()=>row('free starred root').closest('.session-item'),freeStar=()=>freeItem().querySelector('.session-star'),mark=()=>freeItem().querySelector('.session-star-mark');
       const beforeName=freeItem().querySelector('.role-word').offsetLeft;
@@ -91,6 +112,37 @@
         mark().getBoundingClientRect().right<=freeItem().querySelector('.role-word').getBoundingClientRect().left&&
         !mark().hasAttribute('tabindex')&&freeStar().closest('.sidebar-menu-panel')&&freeStar().dataset.menuLabel==='Unstar'&&
         ![...d.querySelectorAll('.session-name > .session-star, .child-title > .session-star')].length);
+      // A session's note is part of its row: yellow, whole, line breaks kept, outside the tap target.
+      const noteText='Why I keep this session.\n\nSecond paragraph after a blank line. '+'It runs on for a while. '.repeat(60)+'\nThe last line.';
+      const freeOpen=()=>freeItem().querySelector(':scope > .session-open'),freeNote=()=>freeItem().querySelector(':scope > .session-note-block');
+      check(prefix+': a session with no note has no note block',!freeNote());
+      const heightBeforeNote=freeItem().getBoundingClientRect().height;
+      favoritesFixture.notes={'session:opencode:ses_freestarred01':{pinned_at:1,note:noteText}};await api.loadSessionNotes();await sleep(20);
+      const shown=freeNote()?.querySelector('.session-note-text'),shownStyle=shown&&w.getComputedStyle(shown);
+      check(prefix+': the note shows on the row in yellow, whole, with its line breaks, without tapping anything · '+JSON.stringify(shown&&[shownStyle.color,shownStyle.whiteSpace,shown.getBoundingClientRect().height]),
+        !!shown&&shown.textContent===noteText&&shownStyle.color==='rgb(255, 227, 163)'&&shownStyle.whiteSpace==='pre-wrap'&&shown.scrollHeight<=shown.clientHeight+1&&
+        shown.scrollWidth<=shown.clientWidth+1&&w.getComputedStyle(freeNote()).overflow==='visible'&&freeItem().getBoundingClientRect().height>heightBeforeNote+60&&
+        d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+      check(prefix+': the note sits under the row\'s controls and inside its yellow border, outside the row\'s tap target',!freeOpen().contains(freeNote())&&
+        freeItem().querySelector(':scope > .session-actions').getBoundingClientRect().bottom<=freeNote().getBoundingClientRect().top+1&&
+        freeOpen().getBoundingClientRect().bottom<=freeNote().getBoundingClientRect().top+1&&freeNote().getBoundingClientRect().bottom<=freeItem().getBoundingClientRect().bottom+0.5&&
+        !freeNote().hasAttribute('role')&&!freeNote().hasAttribute('tabindex'));
+      const glances=api.state.glances.size,foldsBefore=JSON.stringify([...api.state.foldOpen]);
+      shown.click();await sleep(30);
+      check(prefix+': a tap on the note opens nothing: no glance, no fold, no conversation',api.state.glances.size===glances&&JSON.stringify([...api.state.foldOpen])===foldsBefore&&api.state.session===null&&!!freeNote());
+      check(prefix+': the note\'s text can be selected, on the phone too',w.getComputedStyle(shown).userSelect==='text');
+      // Selected text holds background redraws (a redraw would drop it mid-copy), but never freezes the list for good.
+      const drawn=freeNote(),select=()=>d.getSelection().selectAllChildren(freeNote().querySelector('.session-note-text'));
+      select();api.inventory();
+      check(prefix+': text selected in the list holds a background redraw, and the selection stays',drawn.isConnected&&!d.getSelection().isCollapsed&&api.state.inventoryDirty===true);
+      await sleep(400);check(prefix+': still held while it stays selected',drawn.isConnected&&!d.getSelection().isCollapsed);
+      d.getSelection().removeAllRanges();await sleep(400);
+      check(prefix+': the held redraw runs once the selection is gone',!drawn.isConnected&&api.state.inventoryDirty===false&&!!freeNote());
+      select();const leftBehind=freeNote();api.state.listHeldAt=Date.now()-61000;api.inventory();
+      check(prefix+': a selection left behind cannot freeze the list: past its minute the redraw goes ahead',!leftBehind.isConnected&&api.state.listHeldAt===0&&!!freeNote());
+      d.getSelection().removeAllRanges();
+      const selectedElsewhere=freeNote(),heading=el('sessions-list').querySelector('h3');d.getSelection().selectAllChildren(el('sessions-role'));api.inventory();
+      check(prefix+': text selected outside the list holds nothing',!selectedElsewhere.isConnected&&!!heading);d.getSelection().removeAllRanges();
       const rowsWorn=()=>[...d.querySelectorAll('#sessions-list .session-item')].every(n=>yellow(n)===!!n.querySelector(':scope > .session-open .session-star-mark')),beforeHeight=freeItem().getBoundingClientRect().height;
       check(prefix+': a starred session row wears the small yellow border around the whole row, and only a starred one does',yellow(freeItem())&&rowsWorn()&&
         freeItem().contains(freeStar().closest('.session-actions') || freeItem().querySelector('.session-open')));
@@ -98,10 +150,13 @@
       check(prefix+': menu Unstar removes the visible mark without moving the name; Star remains available',!mark()&&freeStar().dataset.menuLabel==='Star'&&
         freeItem().querySelector('.role-word').offsetLeft===beforeName);
       check(prefix+': Unstar takes the yellow border away and the row keeps its height',!yellow(freeItem())&&freeItem().getBoundingClientRect().height===beforeHeight);
+      check(prefix+': the note outlives the Unstar, shown whole on the row',freeNote()?.textContent===noteText);
       freeItem().querySelector('.sidebar-menu-toggle').click();d.querySelector('body > .sidebar-menu-panel > .session-star').click();await sleep(40);
       check(prefix+': menu Star restores the same session key and lit mark without changing the program star',!!mark()&&freeStar().dataset.star==='session:opencode:ses_freestarred01'&&
         !!api.state.stars['program:OTHER1']&&freeStar().dataset.menuLabel==='Unstar');
       check(prefix+': Star brings the yellow border back',yellow(freeItem()));
+      check(prefix+': the note is there after the re-star, with no note write of any kind',freeNote()?.textContent===noteText&&!favoritesFixture.calls.some(([url,m])=>url.includes('session-notes')&&m!=='GET'));
+      favoritesFixture.notes={};await api.loadSessionNotes();await sleep(20);
       api.compactHeader(true);await sleep(20);check(prefix+': compact/maximized hides the scope row without losing Show',!el('sessions-view-row').checkVisibility()&&el('sessions-role').checkVisibility());
       el('sessions-actions').querySelector('.sidebar-menu-toggle').click();await sleep(10);
       check(prefix+': global menu has no special History or live-scope shortcuts',!d.querySelector('.sidebar-view-choice')&&
