@@ -416,7 +416,9 @@ Map labels in `~/.config/opencode-companion/chatgpt-accounts.json`:
 
 Dan enrolls each home with `cli_auth_credentials_store = "file"` in its `config.toml`, then
 `CODEX_HOME=HOME codex login`, approving the intended ChatGPT account. Both OpenCode accounts
-are separately enrolled through `opencode auth login`; `opencode auth list --format json`
+are enrolled once with Sign in with ChatGPT, each extra one through a private standalone server
+(a second account signed in through the live service reuses the first one's app and is refused;
+Workflowy runbook [ap:D8NOYW] § *ChatGPT accounts*); `opencode auth list --format json`
 shows their saved IDs. The binding is operator-supplied, not a token-identity comparison.
 `oc.sh usage --provider chatgpt --list-accounts --json` shows configured entries and actual
 active OpenCode ID from the secret-free integration API. `--provider chatgpt --json` reads

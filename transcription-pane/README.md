@@ -2825,12 +2825,26 @@ rollback selection or restart.
 #### One-time operator enrollment (not performed by the app)
 
 One saved login is still useful; the UI explains how to add another rather than inventing it.
-In WSL, Dan runs:
+
+**Add a second ChatGPT login through a private standalone OpenCode server, at the PC.** Signed in
+through the live service while a Sign in with ChatGPT login is active, OpenCode v2.0.24 reuses that
+login's app (`client_id=oaiapp_…`) and OpenAI refuses: *"This app is only available to members of
+its workspace."* The legacy Codex methods (`chatgpt-headless`, `chatgpt-browser`) save a login that
+cannot run GPT through our payload proxy (401 *Missing scopes: api.responses.write*). In WSL:
 
 ```bash
-opencode auth login openai --method chatgpt-token-sharing  # Sign in with ChatGPT; approve the intended subscription
-opencode auth list --format json                        # public labels / opaque saved IDs; first OpenAI connection is active
+mkdir -p ~/.local/state/oc-signin/config && chmod 700 ~/.local/state/oc-signin
+S="env OPENCODE_DB=$HOME/.local/state/oc-signin/signin.db OPENCODE_CONFIG_DIR=$HOME/.local/state/oc-signin/config opencode"
+$S auth login openai --method chatgpt-token-sharing --standalone  # Dan runs it; the URL must show client_id=dynamic_agent_client
+$S run --standalone -m openai/gpt-6.1-sol-fast "Reply with exactly: OK"  # proves the new login runs GPT
+$S auth export openai --standalone | opencode auth import          # into the live service, not activated
+rm -rf ~/.local/state/oc-signin
+opencode auth list --format json                                    # public labels / opaque saved IDs
 ```
+
+The full procedure and its failure cases: Workflowy runbook [ap:D8NOYW] § *ChatGPT accounts*.
+After any switch, send one short GPT turn and switch straight back if it fails: nothing checks a
+login's usability before activating it yet.
 
 Keep the first login saved—no logout or credential copying. There is no `--label` login flag; native
 labels may be `OpenAI`, `OpenAI 2`, etc. Enrollment can select the newly created login, so reread the
