@@ -369,7 +369,10 @@
   const MARKDOWN_LIMIT = 1024 * 1024;  // a message rendered whole stays within tool-reading.js's Markdown bound
   const readerBoxes = new WeakMap();
   const maker = doc => (tag, text, cls) => { const n = doc.createElement(tag); if (text !== undefined) n.textContent = text; if (cls) n.className = cls; return n; };
-  let list = null;
+  // list: the open ★ list; bigView: the open large reader (⤢ Expand over the list, or a whole message read on its own:
+  // readWhole); wholeReading: a whole read's reader choices by key, kept while the page lives (the list keeps its own).
+  let list = null, bigView = null;
+  const wholeReading = new Map();
   function clock(seconds) {
     if (!Number.isFinite(seconds)) return '';
     const date = new Date(seconds * 1000), today = new Date().toDateString() === date.toDateString();
@@ -449,9 +452,9 @@
     }
     return got.reading;
   }
-  function readingOf(key, prose) {
-    let state = list.reading.get(key);
-    if (!state) list.reading.set(key, state = {mode: prose ? 'rendered' : 'readable', wrap: true, choices: new Map()});
+  function readingOf(key, prose, reading = list.reading) {
+    let state = reading.get(key);
+    if (!state) reading.set(key, state = {mode: prose ? 'rendered' : 'readable', wrap: true, choices: new Map()});
     return state;
   }
   function choicesOf(state, name) {
@@ -498,16 +501,17 @@
     r.deferred = deferred;
   }
   function repaintReading(key) {
-    for (const box of list ? list.host.querySelectorAll('.opc-stars-reading') : []) if (box.dataset.key === key) paintReading(box);
+    const boxes = new Set([...(list ? list.host.querySelectorAll('.opc-stars-reading') : []), ...(bigView ? bigView.layer.querySelectorAll('.opc-stars-reading') : [])]);
+    for (const box of boxes) if (box.dataset.key === key) paintReading(box);
   }
   // @beacon[
   //   id=opc-pane@opcItemStars.savedReader,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An opened ★ entry's saved copy, read as the tool inspector and the phone's tool view read (tool-reading.js: snapshotViews once per saved copy, regionView, the selection-safe paint): a call's Input and Output as two regions with size, caption and exact Copy (an archived call its preview); a message's text as Markdown by default. Toggles on top: Readable · Pretty · Raw (call) or Rendered · Source (message; shown only where they change something), Wrap, Copy of the exact saved copy, and ⤢ Expand (not inside the Expand view). Choices live in list.reading by entry key; a toggle repaints every box showing that entry. Without tool-reading.js the text shows plain.,
+  //   comment=One reader for a saved copy or a whole message, read as the tool inspector and the phone's tool view read (tool-reading.js: snapshotViews once per copy, regionView, the selection-safe paint): a call's Input and Output as two regions with size, caption and exact Copy (an archived call its preview); a message's text as Markdown by default. Toggles on top: Readable · Pretty · Raw (call) or Rendered · Source (message; shown only where they change something), Wrap, Copy of the exact copy, and ⤢ Expand (not inside the large view). Choices live by key in list.reading (an opened ★ entry) or wholeReading (got.whole: a message read whole from the rounds list, readWhole); a toggle repaints every box showing that key. Without tool-reading.js the text shows plain.,
   // ]
   function savedReader(key, entry, got, doc, expanded) {
-    const el = maker(doc), {prose, parts, views} = savedViews(got), state = readingOf(key, prose), saved = got.data?.body;
+    const el = maker(doc), {prose, parts, views} = savedViews(got), state = readingOf(key, prose, got.whole ? wholeReading : list.reading), saved = got.data?.body;
     const box = el('div', undefined, 'opc-stars-reading'); box.dataset.key = key; box.dataset.kind = prose ? 'message' : 'call';
     const why = SAVED[got.data?.entry?.availability || entry.availability];
     if (why) box.append(el('p', why, 'opc-stars-saved-note'));
@@ -560,35 +564,80 @@
   //   id=opc-pane@opcItemStars.expandSaved,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=⤢ Expand: the opened entry's saved copy (savedReader, the same toggles and choices as the entry) in a layer over the whole ★ list: full screen in the phone's sheet, a large panel over the desktop pop-over. Close, a press outside the panel or Escape (heard before the page's own Escape, which closes the whole list) remove it and leave the list as it was; list repaints never rebuild it. Nothing is ever left in the page hidden.,
+  //   comment=⤢ Expand: the opened entry's saved copy (savedReader, the same toggles and choices as the entry) in the large reader over the whole ★ list (openBig: full screen in the phone's sheet, a large panel over the desktop pop-over). Close, a press outside the panel or Escape (heard before the page's own Escape, which closes the whole list) remove it and leave the list as it was; list repaints never rebuild it. Nothing is ever left in the page hidden.,
   // ]
   function expandSaved(key, entry, keyboard = false) {
     const got = list?.bodies.get(key);
-    if (!got?.data) return;
+    if (got?.data) openBig({host: list.host, key, entry, got, keyboard, back: 'Back to the ★ list (Escape)', label: 'The saved copy, expanded'});
+  }
+  // The large reader's layer in a host (the ★ list's, or the page's ★ host lent to a whole read): its top line (what, when;
+  // with an item star its ☆ and 📝, the note line under the place), the reader (savedReader; got null: a placeholder that
+  // fillBig replaces), Close. Escape is heard first (before the page's own) unless the Edit Note window is open over it.
+  function openBig({host, key, entry, got, keyboard = false, star = null, back, label, onClose = null}) {
     closeExpanded({repaint: false});
-    const doc = list.host.ownerDocument, el = maker(doc), win = doc.defaultView;
+    const doc = host.ownerDocument, el = maker(doc), win = doc.defaultView;
     const layer = el('div', undefined, 'opc-stars-expanded'), panel = el('div', undefined, 'opc-stars-expanded-panel');
-    layer.setAttribute('role', 'dialog'); layer.setAttribute('aria-modal', 'true'); layer.setAttribute('aria-label', 'The saved copy, expanded');
+    layer.setAttribute('role', 'dialog'); layer.setAttribute('aria-modal', 'true'); layer.setAttribute('aria-label', label);
     const top = el('div', undefined, 'opc-stars-expanded-top'), line = el('span', undefined, 'opc-stars-line'), close = el('button', 'Close', 'opc-stars-action opc-stars-expanded-close');
     line.append(el('span', what(entry), 'opc-stars-what'), el('span', clock(entry.time), 'opc-stars-when'));
-    close.type = 'button'; close.title = 'Back to the ★ list (Escape)';
+    close.type = 'button'; close.title = back;
     close.addEventListener('click', () => closeExpanded());
-    top.append(line, close);
-    const box = savedReader(key, entry, got, doc, true);
-    panel.append(top, el('span', place(entry), 'opc-stars-where'), box); layer.append(panel);
+    top.append(line);
+    // A whole read of a starrable item: its ☆ and 📝 (noteButton) in the top line, its note line (noteLine, ✎) under the
+    // place, all repainting from the store by its key as the conversation's do.
+    const hint = () => ({kind: 'message', role: entry.role});
+    if (star) top.append(noteButton(() => star, hint, 'opc-item-note-add opc-whole-note-add'), button(() => star, 'opc-star opc-whole-star'));
+    top.append(close);
+    const box = got ? savedReader(key, entry, got, doc, true) : el('div', undefined, 'opc-stars-reading');
+    if (!got) box.append(el('p', 'Reading the whole message…', 'opc-stars-saved-note'));
+    panel.append(top, el('span', place(entry), 'opc-stars-where'));
+    if (star) panel.append(noteLine(() => star, hint, 'opc-whole-note'));
+    panel.append(box); layer.append(panel);
     layer.addEventListener('click', event => { if (event.target === layer) closeExpanded(); });  // a press outside the panel
-    const onKey = event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); closeExpanded({refocus: true}); } };
+    const onKey = event => {
+      if (event.key !== 'Escape' || doc.querySelector('.opc-note-editor')) return;  // the Edit Note window hears it first
+      event.preventDefault(); event.stopPropagation(); closeExpanded({refocus: true});
+    };
     win?.addEventListener('keydown', onKey, true);
-    list.expanded = {key, layer, onKey, win};
-    list.host.append(layer);
-    if (keyboard) box.querySelector('.opc-stars-regions')?.focus({preventScroll: true});
+    const lent = host.hidden; if (lent) host.hidden = false;  // a host shown for this reader alone is hidden again on close
+    bigView = {key, layer, box, onKey, win, host, lent, onClose, keyboard};
+    host.append(layer);
+    if (keyboard && got) box.querySelector('.opc-stars-regions')?.focus({preventScroll: true});
+  }
+  // A whole read's text arrived (or could not be read): its reader takes the placeholder's place, if that read is still open.
+  function fillBig(key, entry, got, error = '') {
+    const open = bigView;
+    if (!open || open.key !== key || !open.box.isConnected) return;
+    const doc = open.host.ownerDocument, box = got ? savedReader(key, entry, got, doc, true) : maker(doc)('div', undefined, 'opc-stars-reading');
+    if (!got) box.append(maker(doc)('p', 'The whole message could not be read: ' + error, 'opc-stars-saved-note'));
+    open.box.replaceWith(box); open.box = box;
+    if (open.keyboard && got) box.querySelector('.opc-stars-regions')?.focus({preventScroll: true});
   }
   function closeExpanded({refocus = false, repaint = true} = {}) {
-    const open = list?.expanded;
+    const open = bigView;
     if (!open) return;
-    list.expanded = null; open.win?.removeEventListener('keydown', open.onKey, true); open.layer.remove();
-    if (refocus) for (const box of list.items.querySelectorAll('.opc-stars-reading')) if (box.dataset.key === open.key) box.querySelector('.opc-stars-expand')?.focus({preventScroll: true});
-    if (repaint && list.dirty) paintList();
+    bigView = null; open.win?.removeEventListener('keydown', open.onKey, true); open.layer.remove();
+    const inList = !!list && list.host === open.host;
+    if (open.lent && !inList) open.host.hidden = true;
+    if (refocus && inList) for (const box of list.items.querySelectorAll('.opc-stars-reading')) if (box.dataset.key === open.key) box.querySelector('.opc-stars-expand')?.focus({preventScroll: true});
+    if (repaint && list?.dirty) paintList();
+    try { open.onClose?.({refocus}); } catch (e) { console.error('item stars reader close', e); }
+  }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.readWhole,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=A whole message read on its own (the rounds list's press-and-hold, phone and desktop) in the ★ list's large reader (openBig, the same layer as ⤢ Expand, lent the page's ★ host: full screen in the phone's #m-stars sheet, a large panel in the desktop's #item-stars pop-over, shown for it alone and hidden again on close): its text (a string, or a promise while the page reads it by position; a placeholder until it lands, a failure said in place) through savedReader with Rendered · Source, Wrap and Copy, choices kept per key while the page lives (wholeReading). With the item's stamped star {key, ref}: its ☆ (one tap stars it with its ref, as the conversation's ☆), its 📝 while starred with no note, and its note line with ✎ (noteLine), all to the one Edit Note window and repainted from the store. Close, a press outside the panel or Escape (not while the Edit Note window is open over it) remove it and leave the page as it was; onClose then runs.,
+  // ]
+  function readWhole({host, text, entry = {}, star = null, keyboard = false, back = 'Back (Escape)', onClose = null} = {}) {
+    if (!host) return false;
+    const item = validStar(star) ? star : null, key = item ? item.key : 'whole:' + (entry.seq ?? '') + ':' + (entry.uuid || '');
+    const e = {kind: 'message', ...entry};
+    if (!e.label && contextOf) { const label = safeLabel(contextOf()); if (label) e.label = label; }
+    const got = body => ({data: {body: {kind: 'message', text: String(body ?? '')}, entry: e}, whole: true});
+    openBig({host, key, entry: e, got: typeof text === 'string' ? got(text) : null, keyboard, star: item, back, label: 'The whole message', onClose});
+    if (typeof text !== 'string') Promise.resolve(text).then(value => fillBig(key, e, got(value)), error => fillBig(key, e, null, error?.message || 'unknown error'));
+    return true;
   }
   function scoped(here) {
     const filter = list.filter.trim().toLowerCase(), rows = new Map([...list.gone, ...entries()]);
@@ -696,7 +745,7 @@
     if (!host) return false;
     closeList(false);
     const doc = host.ownerDocument, el = maker(doc);
-    list = {host, scope, filter: '', here, show, onClose, open: new Set(), bodies: new Map(), reading: new Map(), boxes: new Map(), expanded: null,
+    list = {host, scope, filter: '', here, show, onClose, open: new Set(), bodies: new Map(), reading: new Map(), boxes: new Map(),
       gone: new Map(), dirty: false, pressed: false};
     const panel = el('div', undefined, 'opc-stars-panel'), top = el('div', undefined, 'opc-stars-top'), close = el('button', 'Close', 'opc-stars-close');
     close.type = 'button'; close.title = 'Close the ★ list'; close.addEventListener('click', () => closeList());
@@ -748,7 +797,7 @@
     button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, editNote, renderNote, resolve, showNote, ready: readyOnce,
     noteLine, noteButton, paintNote, holdReading, noteLines: () => [...lines].filter(entry => !entry.add).map(entry => entry.node),
     noteButtons: () => [...lines].filter(entry => entry.add).map(entry => entry.node),
-    openList, closeList: () => closeList(), listOpen: () => !!list,
+    openList, closeList: () => closeList(), listOpen: () => !!list, readWhole, readerOpen: () => !!bigView, closeReader: () => closeExpanded(),
     setContext(fn) { contextOf = typeof fn === 'function' ? fn : null; }};
   globalThis.opcItemStars = api;
   if (typeof document !== 'undefined') {

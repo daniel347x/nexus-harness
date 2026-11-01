@@ -640,7 +640,16 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-close { flex: none; padding: 7px 14px; font-size: 15px; }
 #m-rounds-list { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px;
   overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
-#m-rounds-list > li { flex: none; display: flex; gap: 4px; }
+/* A row: [read dot] [the jump] [☆], and under the jump its item's note (and under the ☆ its 📝), placed in a grid so the
+   note and the 📝 coming and going never move the dot, the jump or the ☆ sideways. */
+#m-rounds-list > li { flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
+#m-rounds-list > li > .round-read { grid-column: 1; grid-row: 1 / span 2; margin-right: 4px; }
+#m-rounds-list > li > .round-jump { grid-column: 2; grid-row: 1; }
+#m-rounds-list > li > .round-star { grid-column: 3; grid-row: 1; margin-left: 4px; }
+#m-rounds-list > li > .round-note { grid-column: 2 / span 2; grid-row: 2; margin: 3px 0 1px 8px; }
+#m-rounds-list > li > .round-note-add { grid-column: 3; grid-row: 2; margin: 2px 0 0 4px; min-height: 34px; padding: 0; font-size: 17px; border: 0; border-radius: 10px; background: #151a24; }
+/* A press-and-hold on a row (seen-latest.js wireHold) turns off text selection and the iOS callout on it for that press only. */
+#m-rounds-list .round-jump[data-round-press] { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 /* Your message's row sits close above the reply row of its round. */
 #m-rounds-list > li[data-wake="you"] + li { margin-top: -3px; }
 #m-rounds-list .round-jump { display: block; flex: 1 1 0; min-width: 0; width: 100%; min-height: 48px; padding: 7px 10px 8px; text-align: left; font-size: 15px;
@@ -774,6 +783,12 @@ body.m-stars-open { overflow: hidden; }
 #m-stars .opc-stars-expanded .opc-stars-reading { flex: 1 1 auto; min-height: 0; margin-top: 0; }
 #m-stars .opc-stars-expanded .opc-stars-regions { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; outline: none; padding-bottom: 24px; }
 #m-stars .opc-stars-expanded .opc-stars-reader { flex: none; max-height: none; }
+/* A whole message read from the rounds list (item-stars.js readWhole, in this sheet): its ☆ and 📝 in the top line, its
+   note (✎) under the place. */
+#m-stars :is(.opc-whole-star, .opc-whole-note-add) { flex: none; min-width: 44px; min-height: 40px; padding: 0 6px; font-size: 21px; border: 0; border-radius: 8px; background: #1b212c; color: var(--dim); }
+#m-stars .opc-whole-star.opc-starred { color: #ffd75e; }
+#m-stars .opc-whole-note-add { font-size: 18px; }
+#m-stars .opc-whole-note { flex: none; max-height: 30vh; overflow-y: auto; }
 #m-stars .opc-stars-empty { margin: 4px 2px; font-size: 14.5px; color: var(--dim); }
 
 /* Claude viewing and switching: the green active ring is independent of the blue viewed selection. */

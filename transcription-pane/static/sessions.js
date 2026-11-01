@@ -4624,7 +4624,8 @@
       const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
       const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
       const reads=roundReads(),opened=state.roundsOpened?.key===roundsKey()?state.roundsOpened.id:null;
-      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You'}):0;
+      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You',
+        hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null}):0;
       // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).
       const all=$('history-rounds-seen');if(all){all.hidden=!reads;all.disabled=!reads || !outlineSettled() || !s.total;}
       $('history-rounds-empty').hidden=shown>0;text($('history-rounds-summary'),lib?lib.summary(s):'');
@@ -4647,6 +4648,26 @@
       if(!state.session || !at)return;
       const any=node?.isConnected?node:state.order.map(key=>state.rows.get(key)?.node).find(n=>n?.isConnected),turn=any && turnAt(any);
       if(turn)void showTurn({...turn,seq:at.seq,uuid:at.uuid || null,call:null});
+    }
+    // @beacon[
+    //   id=opc-pane@historyRoundWhole,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=A press-and-hold or right-click on a rounds-panel row (seen-latest.js paintRounds' hold): that message whole (yours, or the round's reply) in the ★ list's large reader over the viewer (item-stars.js readWhole lent #item-stars: Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note with ✎), the panel left open under it as it was (a press in the reader or the Edit Note window never counts as outside the panel); Close, a press outside or Escape returns to it, the row focused again. Its text: the row on the page when resident, else one ordinary page read from its position (the lean outline cuts long text), checked by its uuid.,
+    // ]
+    function roundWhole(target) {
+      const stars=globalThis.opcItemStars,host=$('item-stars'),item=target?.item,session=state.session,scope=state.scope,epoch=state.epoch;
+      if(!session || !stars?.readWhole || !host || !item)return;
+      const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq),resident=row?.speakEvent?.text;
+      const read=async()=>{
+        const data=await json(address({fromSeq:item.seq}));envelope(data,archived(session)?'history':isOpenCode(session)?'opencode':'claude');
+        const event=data.sessionRef===session.sessionRef && data.scopeRef===scope?.scopeRef && Array.isArray(data.events)?
+          data.events.find(e=>item.uuid?e?.uuid===item.uuid:e?.seq===item.seq && data.fileEpoch===epoch):null;
+        if(typeof event?.text!=='string')throw new Error('that message is not in this conversation any more');
+        return event.text;
+      };
+      stars.readWhole({host,text:typeof resident==='string'?resident:read(),star:item.star,entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},
+        back:'Back to the rounds list (Escape)',onClose:()=>{if(target.li?.isConnected)target.li.querySelector('.round-jump')?.focus?.({preventScroll:true});}});
     }
     function ribbon() {
       const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
@@ -6010,7 +6031,10 @@
         const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total)globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');};
         if($('history-rounds-summary')){$('history-rounds-summary').onclick=firstUnseen;
           $('history-rounds-summary').onkeydown=event=>{if(event.key==='Enter' || event.key===' '){event.preventDefault?.();firstUnseen();}};}
-        doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target))roundsPanel(false);},true);
+        // A press in a row's whole-message reader (#item-stars, lent while the panel is open) or the Edit Note window over
+        // it is not outside: the panel stays as it was under them.
+        doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target) &&
+          !(globalThis.opcItemStars?.readerOpen?.() && $('item-stars')?.contains(event.target)) && !event.target?.closest?.('.opc-note-editor'))roundsPanel(false);},true);
         doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape'){event.preventDefault?.();roundsPanel(false,true);}});
       }
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};

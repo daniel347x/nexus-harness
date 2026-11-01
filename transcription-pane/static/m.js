@@ -2071,7 +2071,8 @@ const phoneManager = (() => {
   function paintRoundsSheet() {
     const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, store=globalThis.opcItemStars?.available ? globalThis.opcItemStars : null, only=!!store && !!state.roundsStarred;
     const chat=shown(), reads=roundReads(chat), opened=state.roundsOpened?.key === (chat && thinkingMemory(chat).conversation) ? state.roundsOpened.id : null;
-    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},reads,opened,you:chat?.you || 'You'}) : 0;
+    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},reads,opened,you:chat?.you || 'You',
+      hold:globalThis.opcItemStars?.readWhole ? phoneRoundWhole : null}) : 0;
     $('rounds-empty').hidden=listed > 0; text($('rounds-summary'),lib ? lib.summary(s) : '');
     if (s.total) $('rounds-summary').dataset.unseen='true'; else delete $('rounds-summary').dataset.unseen;  // red while any round is unread
     // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).
@@ -2100,6 +2101,26 @@ const phoneManager = (() => {
     if (!chat || !at) return;
     const any=node?.isConnected ? node : [...chat.rows.values()].find(row=>row.node.isConnected)?.node, turn=any && turnAt(any);
     if (turn) void phoneShowTurn({...turn,seq:at.seq,uuid:at.uuid || null,call:null,part:null});
+  }
+  // @beacon[
+  //   id=opc-pane@phoneRoundWhole,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=A press-and-hold on a rounds-sheet row (seen-latest.js paintRounds' hold): that message whole (Dan's, or the round's reply) in the ★ list's full-screen reader over the sheet (item-stars.js readWhole lent #m-stars: Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note with ✎), the sheet left open under it exactly as it was; Close or Escape returns to it. Its text: the row on the page when it is resident, else one ordinary page of the conversation read from its position (wholeText; the lean outline cuts long text). Nothing in the conversation, the draft or the keyboard moves.,
+  // ]
+  function phoneRoundWhole(target) {
+    const chat=shown(), stars=globalThis.opcItemStars, item=target?.item; if (!chat || !stars?.readWhole || !item) return;
+    const row=[...chat.rows.values()].find(r=>item.uuid ? r.event?.uuid === item.uuid : r.event?.seq === item.seq);
+    stars.readWhole({host:$('stars'),text:typeof row?.event?.text === 'string' ? row.event.text : wholeText(chat,item),star:item.star,
+      entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},back:'Back to the rounds list (Escape)'});
+  }
+  // One message's whole text read by its position (one ordinary page from its seq), checked by its uuid (else its seq in
+  // the same file epoch): the rounds sheet's rows above the loaded window come from the lean outline, which cuts long text.
+  async function wholeText(chat, item) {
+    const data=await request(chat.reader.events(chat,{fromSeq:item.seq,...(chat.fileEpoch ? {fileEpoch:chat.fileEpoch} : {})}),undefined,{backend:chat.reader.backend});
+    const event=(Array.isArray(data?.events) ? data.events : []).find(e=>item.uuid ? e?.uuid === item.uuid : e?.seq === item.seq && data.fileEpoch === chat.fileEpoch);
+    if (typeof event?.text !== 'string') throw new Error('that message is not in this conversation any more');
+    return event.text;
   }
   // Rows a read created or repainted. live: they came from the live tail (the delta), Following or not, so a new row (or
   // a seen row that grew) whose end is not on a displayed screen is new; everything else (the opening read, continuation

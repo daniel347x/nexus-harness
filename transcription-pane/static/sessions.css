@@ -714,7 +714,16 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-rounds-summary[data-unseen=true] { color:#ff9a92; font-weight:650; cursor:pointer; text-decoration:underline dotted; text-underline-offset:3px; }
 #history-rounds-close { flex:none; padding:1px 8px; }
 #history-rounds-list { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:5px; overflow-y:auto; overscroll-behavior:contain; }
-#history-rounds-list > li { flex:none; display:flex; gap:4px; }
+/* A row: [read dot] [the jump] [☆], and under the jump its item's note (and under the ☆ its 📝), placed in a grid so the
+   note and the 📝 coming and going never move the dot, the jump or the ☆ sideways. */
+#history-rounds-list > li { flex:none; display:grid; grid-template-columns:auto minmax(0,1fr) auto; }
+#history-rounds-list > li > .round-read { grid-column:1; grid-row:1 / span 2; margin-right:4px; }
+#history-rounds-list > li > .round-jump { grid-column:2; grid-row:1; }
+#history-rounds-list > li > .round-star { grid-column:3; grid-row:1; margin-left:4px; }
+#history-rounds-list > li > .round-note { grid-column:2 / span 2; grid-row:2; margin:2px 0 1px 8px; }
+#history-rounds-list > li > .round-note-add { grid-column:3; grid-row:2; margin:2px 0 0 4px; padding:2px 0; opacity:.8; }
+/* A press-and-hold on a row (seen-latest.js wireHold) turns off text selection on it for that press only. */
+#history-rounds-list .round-jump[data-round-press] { -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
 #history-rounds-list > li[data-wake=you] + li { margin-top:-3px; } /* your message's row close above its round's reply */
 #history-rounds-list .round-jump { display:block; flex:1 1 0; min-width:0; width:100%; padding:5px 10px 6px; text-align:left; border:0; border-left:4px solid var(--line); border-radius:0 8px 8px 0; background:var(--surface-2); cursor:pointer; }
 #history-rounds-list .round-jump:hover { filter:brightness(1.2); }
@@ -1057,5 +1066,10 @@ body.embedded > header { display: none; }
 #item-stars .opc-stars-expanded .opc-stars-reading { flex:1 1 auto; min-height:0; margin-top:0; }
 #item-stars .opc-stars-expanded .opc-stars-regions { flex:1 1 auto; min-height:0; overflow-y:auto; overscroll-behavior:contain; outline:none; }
 #item-stars .opc-stars-expanded .opc-stars-reader { flex:none; max-height:none; }
+/* A whole message read from the rounds list (item-stars.js readWhole, in this pop-over): its ☆ and 📝 in the top line, its
+   note (✎) under the place. */
+#item-stars .opc-stars-expanded :is(.opc-whole-star, .opc-whole-note-add) { flex:none; padding:1px 8px; font-size:16px; color:var(--text-dim); opacity:1; }
+#item-stars .opc-stars-expanded .opc-whole-star.opc-starred { color:#ffd75e; }
+#item-stars .opc-stars-expanded .opc-whole-note { flex:none; max-height:30vh; overflow-y:auto; }
 #item-stars .opc-stars-empty { margin:2px; color:var(--text-dim); }
 #history-ribbon #ribbon-stars { color:#ffd75e; }
