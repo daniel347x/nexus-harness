@@ -2272,7 +2272,10 @@ program ★ and trimming: a starred item never keeps its program or conversation
   list; the rounds list's press-and-hold opens a whole message in this same reader, `readWhole`). The choices are the entry's while the list is open: a repaint keeps them and each reader's scroll, and waits for
   a text selection in the list to end. Below: **Show** (in conversation); **⧉ Manager** copies a Markdown block (what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key, the
-  excerpt); **Note** opens the Edit Note window (`editNote`, below); **★ Unstar** keeps the entry listed, dimmed, until the
+  excerpt); **Note** opens the Edit Note window (`editNote`, below): a successful **Save** folds just that entry back to
+  its collapsed row with the saved note under its head, on desktop and phone. Cancel, Escape or a failed save leave it
+  open; other entries, their readers, the list's scroll, filter and scope stay as they were. Notes edited from elsewhere
+  do not open or close a list entry. **★ Unstar** keeps the entry listed, dimmed, until the
   list closes, its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
   edited). A never-starred call still needs its ☆ first; re-starring brings its note back.
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
