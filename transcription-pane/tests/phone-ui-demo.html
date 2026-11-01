@@ -300,7 +300,7 @@
       'viewer-worker':host('work','55555555-5555-4555-8555-555555555555','tool and thinking views','Quick worker'),
       'viewer-opencode':{backend:'opencode',id:'ses_phonehelp1',title:'screenshot sweep',label:'Helper'}}[shot];
     api.openSession({type:'open-session',schemaVersion:1,session});
-    check('the session is viewed read-only with its own chip',await until(()=>el('managers').querySelector('.m-viewer')&&el('messages').querySelector('.m-final')&&!el('readonly').hidden));
+    check('the session is viewed read-only with its own chip',await until(()=>el('managers').querySelector('.m-viewer')&&el('messages').querySelector('.m-final')&&!el('target').hidden));
     if(shot==='viewer-worker')await openTool('Edit',t=>t.textContent.includes('new_string'),t=>t.querySelector('.m-io-head'));
     if(shot==='viewer-opencode')await openTool('shell',t=>t.querySelectorAll('pre.m-io')[1]?.textContent.includes('phone-viewer-opencode.png'),t=>t.closest('.m-row'));
   }

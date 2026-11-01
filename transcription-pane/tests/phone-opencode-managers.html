@@ -259,7 +259,7 @@
     // A selected OpenCode Manager is a writable chat through the existing viewer reader.
     await api.selectManager(SID_A);await until(()=>el('messages').textContent.includes('OPENCODE_ANSWER'),'A conversation');
     check('selecting an OpenCode Manager validates and renders its exact conversation; the composer stays writable',api.state.selected===SID_A&&api.state.target.backend==='opencode'&&
-      api.state.target.witness===WIT_A&&api.state.chat.reader.backend==='opencode'&&el('composer').dataset.readonly==='false'&&
+      api.state.target.witness===WIT_A&&api.state.chat.reader.backend==='opencode'&&el('draft').getClientRects().length>0&&
       el('state').textContent.includes('OpenCode Manager'));
 
     // Send with no conversation watcher: no events read may be needed, one journaled POST, exact native evidence clears text.
@@ -426,9 +426,9 @@
     await api.selectManager(SID_A);const selectedBefore=api.state.selected,sendsBeforeWorker=fx.sendPosts.length;
     api.openSession({type:'open-session',schemaVersion:1,session:{backend:'opencode',id:SID_W,title:'OpenCode worker'}});
     await until(()=>api.state.viewing&&api.state.viewing.chat&&el('messages').textContent.includes('WORKER_ANSWER'),'worker view');
-    await api.send();
-    check('a worker stays view-only: no writable target, no Send, the Manager selection untouched',!!api.state.viewing&&api.state.selected===selectedBefore&&
-      el('composer').dataset.readonly==='true'&&/Read-only/.test(el('status').textContent)&&fx.sendPosts.length===sendsBeforeWorker);
+    check('a worker stays view-only and never the target: the composer stays the selected Manager\'s (the target chip), the selection untouched, nothing sent',
+      !!api.state.viewing&&api.state.selected===selectedBefore&&api.state.target.sessionId===SID_A&&!el('target').hidden&&el('draft').getClientRects().length>0&&
+      fx.sendPosts.length===sendsBeforeWorker);
     api.leaveViewer();
     check('leaving a read-only view returns to the OpenCode Manager chat, not a forged Claude target',api.state.viewing===null&&api.state.target.backend==='opencode'&&
       api.state.chat.reader.backend==='opencode'&&api.state.chat.sessionRef===SID_A);

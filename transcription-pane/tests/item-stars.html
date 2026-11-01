@@ -356,7 +356,7 @@
     check('phone: Show in conversation opens another Manager read-only at exactly the starred row: viewed, not selected, the draft and saved target as they were '+
       JSON.stringify({viewing:api.state.viewing?.executionId,selected:api.state.selected,from:chat().from,flashed:flashed?.querySelector('.m-prose')?.textContent}),
       api.state.viewing?.executionId===B.executionId&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched'&&
-      flashed?.querySelector('.m-prose')?.textContent.trim()==='B answer five'&&d.querySelectorAll('.m-flash').length===1&&chat().from===0&&!el('readonly').hidden);
+      flashed?.querySelector('.m-prose')?.textContent.trim()==='B answer five'&&d.querySelectorAll('.m-flash').length===1&&chat().from===0&&!el('target').hidden);
     // Programs' global ⋯ asks /m for the sheet at All.
     w.opcStarredList();await sleep(30);
     check('phone: Programs\' ⋯ → ★ Starred opens the same sheet at All',!sheet.hidden&&scope('all').getAttribute('aria-checked')==='true');

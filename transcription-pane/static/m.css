@@ -329,11 +329,27 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 body[data-thinking-height="full"] .m-thinking pre { max-height: none; overflow: visible; }
 body[data-thinking-height="full"] .m-thinking[open] > summary { position: sticky; top: -8px; z-index: 1; border-radius: 3px 3px 0 0; background: var(--thinking-bg); }
 
-/* Composer */
+/* Composer: #m-app's last block, under whichever view is showing (Chat, Programs, View, Context). */
 #m-composer { flex: 0 0 auto; display: flex; flex-direction: column; gap: 6px; }
-/* Layout-free wrappers outside maximize (the maximized text box gives them a layout); the thumb margin is maximize-only. */
-#m-composer-body, #m-draft-row { display: contents; }
+/* A layout-free wrapper outside maximize (the maximized text box gives it a layout); the draft row is the box's own size,
+   the place its reserved column's buttons sit; the thumb margin is maximize-only. */
+#m-composer-body { display: contents; }
+#m-draft-row { position: relative; }
 #m-draft-margin { display: none; }
+/* The draft chips, then at the row's right end the selected Manager's chip (m.js renderTarget), shown as the strip shows it,
+   outside Chat or while Chat shows another session; within the chips' own height, so it adds none. */
+#m-chips-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+#m-chips-row > .dr-row { flex: 1 1 auto; }
+#m-chips-row:not(:has(> :not([hidden]))) { display: none; }
+#m-target { flex: 0 1 auto; max-width: 48%; height: 30px; gap: 5px; padding: 0 10px; font-size: 13px; border-color: #91baff; background-color: #283d5b; }
+#m-target .m-name { min-width: 0; }
+/* The box's reserved right column (#m-draft's right padding, the room it always keeps for the thumb strip): ⌨ while the
+   keyboard is down (the caret at the end, then the keyboard), ⌄ while it is up outside Chat (the dock, below). In Chat with
+   the keyboard up the strip covers the column, as before; the maximized text box has its own margin instead. */
+#m-kbd, #m-kbd-hide { position: absolute; z-index: 1; right: 6px; bottom: 6px; width: 40px; height: 40px; padding: 0; display: grid; place-items: center;
+  font-size: 21px; line-height: 1; border-radius: 9px; color: var(--dim); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+#m-kbd-hide { display: none; }
+body[data-thumb="on"] #m-kbd, #m-composer.m-maximized-panel :is(#m-kbd, #m-kbd-hide) { display: none; }
 /* Its text column is the same with the keyboard shell on or off: outside the shell its right padding holds the room
    the shell's strip takes (--m-shell-right less --m-page-right), so a tap that opens the keyboard never rewraps the
    text under the finger, whenever the browser places the caret. The maximized editor has its own margin instead. */
@@ -378,9 +394,6 @@ body[data-thumb="on"]:not(.m-maximized) #m-draft, #m-composer.m-maximized-panel 
 #m-status:empty, #m-release:empty { display: none; }
 /* Beneath a Refine completed at xhigh or max: the red reminder (refine-core thinkingReminder), gone with its line. */
 #m-status .m-think-warn { display: block; margin-top: 2px; font-size: 12.5px; font-weight: 600; color: var(--final-accent); }
-/* A viewed session: the composer is one read-only line; the Manager's draft and buttons wait unchanged. */
-#m-readonly { padding: 9px 12px; border: 1px dashed var(--control-border); border-radius: 10px; font-size: 14px; color: var(--dim); text-align: center; }
-#m-composer[data-readonly="true"] > :not(#m-readonly) { display: none; }
 #m-release p { margin: 0; }
 
 /* Below the fold: setup and recovery */
@@ -465,7 +478,8 @@ body.m-program-cards #m-programs-frame { border:0; border-radius:0; }
    reusing its mounted DOM; the same button restores the combined view. */
 body.m-maximized { overflow: hidden; }
 body.m-maximized #m-top, body.m-maximized #m-extras { display: none; }
-body[data-maximized="draft"] #m-chat, body[data-maximized="chat"] #m-composer { display: none; }
+/* Maximized Chat, Programs and View cover the composer; the text box's own maximize works from every view. */
+body[data-maximized="draft"] #m-chat, body.m-maximized:not([data-maximized="draft"]) #m-composer { display: none; }
 #m-chat.m-maximized-panel, #m-composer.m-maximized-panel, #m-programs.m-maximized-panel, #m-glimpse.m-maximized-panel {
   position: fixed; z-index: 10; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
   padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
@@ -481,9 +495,9 @@ body[data-keyboard="true"] #m-composer.m-maximized-panel { padding-bottom: 6px; 
    runway below it lets a drag lift the buttons above a bar iOS floats over the page (the iPad's floating
    keyboard shortcut bar). Beside the editor, a thumb-wide margin outside the textarea, out to the screen
    edge: a drag there scrolls (a drag inside the textarea only moves the caret); a tap hides the keyboard. */
-body[data-maximized="draft"] #m-composer:not([data-readonly="true"]) { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
-body[data-maximized="draft"] #m-composer:not([data-readonly="true"])::after { content: ''; flex: none; height: max(160px, 35%); }
-#m-composer.m-maximized-panel:not([data-readonly="true"]) > #m-composer-body { flex: none; height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+body[data-maximized="draft"] #m-composer { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
+body[data-maximized="draft"] #m-composer::after { content: ''; flex: none; height: max(160px, 35%); }
+#m-composer.m-maximized-panel > #m-composer-body { flex: none; height: 100%; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
 #m-composer.m-maximized-panel #m-draft-row { flex: 1 1 0; min-height: 0; display: flex; gap: 6px; }
 #m-composer.m-maximized-panel #m-draft-margin { display: block; flex: none; width: 44px; margin-right: calc(-1 * max(10px, env(safe-area-inset-right)));
   padding-right: max(10px, env(safe-area-inset-right)); box-sizing: content-box; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
@@ -518,6 +532,20 @@ body[data-thumb="on"]:not(.m-maximized) #m-thumb { display: block; position: abs
   border-left: 1px solid var(--line);
   background: linear-gradient(var(--faint), var(--faint)) 21px 50% / 4px 56px no-repeat, rgba(145,186,255,.07); }
 body[data-thumb="on"]:not(.m-maximized) #m-thumb[data-pressed="true"] { background-color: rgba(145,186,255,.16); }
+/* "The dock": the same shell outside Chat (Programs, View, Context), with the same lifecycle (m.js wireThumbStrip); only the
+   layout differs. The page is the same fixed frame over the visual viewport, but neither narrowed nor given the strip: the
+   framed pages keep their width, so nothing inside them rewraps (nothing could put a frame's reading line back, as the shell
+   does for Chat's conversation), and the text box keeps its reserved column, where ⌄ hides the keyboard. The view's panel
+   exactly fills the visible screen above the composer at home (--m-composer-block: the composer, the gap above it and home's
+   8 px, published by fit()), so as the keyboard opens it shrinks from its bottom and the frame's top line stays put. The views
+   row stays in the scroller above it, off screen at home as in Chat. */
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-page { padding-right: var(--m-page-right); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-draft { padding-right: calc(10px + var(--m-shell-right) - var(--m-page-right)); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-thumb { display: none; }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-kbd-hide { display: grid; }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) :is(#m-programs, #m-glimpse, #m-context) {
+  flex: none; height: calc(var(--m-viewport-height, 100svh) - var(--m-composer-block, 0px)); }
+body[data-thumb="on"][data-view]:not([data-view="chat"]):not(.m-maximized) #m-programs > .m-bar { display: none; }
 /* ⋯ → Strip diagnostics: the recorded log, below the setup. */
 #m-strip-log-text { font: 11px/1.35 var(--mono); white-space: pre; overflow-wrap: normal; }
 

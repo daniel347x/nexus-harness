@@ -90,7 +90,7 @@ const phoneManager = (() => {
     contexts:new Map(), contextNext:new Map(), contextBusy:new Set(), usage:null, usageError:null, usageBusy:false, usageNext:0, stripUsageNext:0,
     // A non-Manager session opened read-only from Programs (Read ›): it owns the conversation panel while
     // open; state.selected/target/chat, the draft, journals, Refine and Re-check stay with the Manager.
-    viewing:null, ocActivityBusy:false, ocActivityNext:0,
+    viewing:null, ocActivityBusy:false, ocActivityNext:0, observeNext:0,
     // Press and hold a Manager chip: its model/thinking sheet (tune) and the latest control per execution.
     tune:null, controls:new Map(), controlBusy:new Set(), interruptSending:false,
     // First-class OpenCode Managers: their measured Context reads, the shared journal's last read error, and the
@@ -187,10 +187,10 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSwitchDraft,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A draft chip's tap or ＋ puts that draft (or the empty one) in the box; every Refine and Send keeps running on the draft it started on, so switching never cancels or redirects one. A viewed read-only session has no composer to switch.,
+  //   comment=A draft chip's tap or ＋ puts that draft (or the empty one) in the box; every Refine and Send keeps running on the draft it started on, so switching never cancels or redirects one. Works in every view and while Chat shows a viewed session (the box always belongs to the selected Manager).,
   // ]
   function switchDraft(id) {
-    if (!drafts || state.viewing) return;
+    if (!drafts) return;
     if (id === null) { try { drafts.openEmpty(); } catch (e) { return notice(e.message,true); } }
     else if (!drafts.switchTo(id)) return;
     showActiveDraft();
@@ -368,8 +368,29 @@ const phoneManager = (() => {
     }
     for (const button of old.values()) button.remove();
     renderViewerChip(container);
+    renderTarget();
     if (state.tune) renderTune();
     syncProgramManager();
+  }
+  // @beacon[
+  //   id=opc-pane@phoneRenderTarget,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The target chip at the right end of the draft chips: the selected Manager as the strip shows it (gauge, bold Manager-Session index, elided name; markManager), shown outside Chat and in Chat while another session is viewed, because the one composer always talks to the selected Manager (state.target). Its tap (phoneStart) goes to Chat, and in Chat brings that Manager's own conversation back (leaveViewer). Display only: no selection, read or draft change.,
+  // ]
+  function renderTarget() {
+    const chip=$('target'); if (!chip) return;
+    const row=!state.selected ? null : state.managers.find(t=>mid(t) === state.selected) || (mid(state.target) === state.selected ? state.target : null);
+    chip.hidden=!row || (state.view === 'chat' && !state.viewing);
+    if (chip.hidden) return;
+    if (!chip.firstChild) {
+      const index=element('span',undefined,'m-index'); index.setAttribute('aria-hidden','true');
+      chip.append(element('span',undefined,'m-dot'),index,element('span',undefined,'m-halt-flag'),element('span',undefined,'m-name'));
+    }
+    markManager(chip,row);
+    const name=row.title || mid(row), back=state.view === 'chat';
+    chip.title='Send, Refine and RA&S go to '+name+' · tap: '+(back ? 'show its conversation' : 'Chat');
+    chip.setAttribute('aria-label',chip.title);
   }
   // @beacon[
   //   id=opc-pane@syncProgramManager,
@@ -497,10 +518,9 @@ const phoneManager = (() => {
     node.hidden=!line;
   }
   function renderState(data) {
-    renderInterrupt();
-    // A viewed session's composer is one line; the draft and its buttons wait for the Manager.
-    $('composer').dataset.readonly=String(!!state.viewing); $('readonly').hidden=!state.viewing;
-    if (state.viewing) { renderViewerState(); renderJournals(); return; }
+    renderInterrupt(); renderTarget();
+    // A viewed session owns Chat's title and state line; the composer still talks to the selected Manager (the target chip).
+    if (state.viewing) { renderViewerState(); $('recheck').disabled=state.checking || !writable(state.target); renderJournals(); return; }
     const t=state.target, opencode=backendOf(t) === 'opencode';
     $('title').textContent=t?.title || (state.selected ? 'Manager unavailable' : 'Choose a Manager');
     const live=data?.liveState || t?.liveState;
@@ -1013,7 +1033,7 @@ const phoneManager = (() => {
     } catch (e) {
       if (revision !== state.selectionRevision) return;
       if (RESYNC.has(e.code)) await resync(e.message);
-      else notice('Manager state unavailable: '+e.message+' · retrying',true,'state');
+      else if (!state.viewing) notice('Manager state unavailable: '+e.message+' · retrying',true,'state');
     }
   }
   // An OpenCode Manager's exact state: the server revalidates root Manager authority and returns the target witness
@@ -2486,11 +2506,10 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send of one draft (the box's, or R&S's own in the background, by id) clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). R&S calls it chained after its applied Refine: the same Send, except that a session opened read-only from Programs meanwhile does not stop it (R&S began on this Manager's own composer).,
+  //   comment=Deliberate Send of one draft (the box's, or R&S's own in the background, by id) clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). It always goes to the selected Manager, from every view and while Chat shows a viewed session (the target chip says so). R&S calls it chained after its applied Refine.,
   // ]
   async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null) {
-    // A viewed session never receives Send; R&S, begun on the Manager's own composer, still sends to that Manager.
-    if (state.viewing && chained !== true) return notice('Read-only · Send goes to Managers; draft kept.',true);
+    // Always the selected Manager (state.target): a viewed session never receives Send, and never stops one either.
     if (!drafts || id === drafts.activeId()) $('draft').classList.remove('m-refined');
     // One Send at a time; R&S finishing on a draft in the background says why it sent nothing, its draft kept.
     if (state.sending) { if (chained) { notice(draftWho(id)+'Refine & Send stopped · another Send was in flight. Refined, not sent: Send it when that one settles.',true); drafts?.mark(id,'failed','Refined, not sent: another Send was in flight'); } return; }
@@ -2714,10 +2733,9 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Genuine whole/budgeted Manager prose, or explicit no-context without target validation; a Manager change still discards; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result.,
+  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Genuine whole/budgeted Manager prose, or explicit no-context without target validation; a Manager change still discards; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session.,
   // ]
   async function phoneRefine(mode, chained=false) {
-    if (state.viewing) return 'refused'; // Refine reads a Manager's context; a viewed session has no composer
     $('draft').classList.remove('m-refined');
     // Each draft refines on its own: a Refine button on a draft whose Refine runs cancels it; any other draft may start one.
     const id=drafts ? drafts.activeId() : null;
@@ -2817,7 +2835,7 @@ const phoneManager = (() => {
   //   comment=One fresh get_settings request reads applied model/effort and clears a matching stale host hold, even busy or settings-held; no setters or Send, then ordinary state observation.,
   // ]
   async function phoneRecheck() {
-    const t=state.target; if (!writable(t) || state.checking || state.viewing) return;
+    const t=state.target; if (!writable(t) || state.checking) return;
     state.checking=true; renderState();
     try {
       const data=envelope(await request('/api/claude/control',{...identity(t),requestId:crypto.randomUUID(),operation:'get_settings'}),t), r=data.settingsReadback || {};
@@ -3162,7 +3180,7 @@ const phoneManager = (() => {
     const t=state.target, opencode=backendOf(t) === 'opencode';
     const waiting=opencode ? ocPendingControl(t,'interrupt') : pendingControl(t,'interrupt'), working=opencode ? null : busy(t?.liveState);
     // An OpenCode Manager has no idle-only refusal: the native interrupt is available on a validated target.
-    $('interrupt').disabled=!!state.viewing || state.interruptSending || !!waiting ||
+    $('interrupt').disabled=state.interruptSending || !!waiting ||
       (opencode ? !ocReady(t) : !writable(t) || !working);
     text($('interrupt-caption'),state.interruptSending ? 'Requesting Interrupt…' : waiting ? 'Interrupt requested · checking its receipt' :
       opencode ? (!ocReady(t) ? 'Choose a validated OpenCode Manager first' : "Stop the Manager's current turn now") :
@@ -3179,7 +3197,7 @@ const phoneManager = (() => {
     setMoreMenu(false);
     const t=state.target && {...state.target}, revision=state.selectionRevision;
     if (backendOf(t) === 'opencode') return phoneInterruptOpenCode(t);
-    if (state.viewing || !registered(t)) return notice('Choose a Manager to interrupt.');
+    if (!registered(t)) return notice('Choose a Manager to interrupt.');
     if (state.interruptSending) return;
     const previous=pendingControl(t,'interrupt');
     if (previous) { notice(controlNote(previous),controlError(previous)); void pollControls(); return; }
@@ -3187,7 +3205,7 @@ const phoneManager = (() => {
     state.interruptSending=true; renderInterrupt();
     try {
       const data=envelope(await request('/api/claude/state?'+query(t)),t);
-      if (state.viewing || state.selectionRevision !== revision || state.target?.targetRef !== t.targetRef || state.target?.generation !== t.generation)
+      if (state.selectionRevision !== revision || state.target?.targetRef !== t.targetRef || state.target?.generation !== t.generation)
         throw new Error('selected Manager changed; Interrupt not submitted');
       if (data.source !== 'host' || data.role !== 'Manager') throw new Error('host Manager authority missing');
       state.target={...t,capabilities:data.capabilities,lifecycle:data.lifecycle,liveState:data.liveState,liveStateAt:Date.now()}; renderState(data);
@@ -3229,7 +3247,7 @@ const phoneManager = (() => {
     try {
       if (!ocApi) throw new Error('OpenCode Manager support is not loaded');
       const data=await ocApi.request('manager?'+new URLSearchParams({id:sid}));
-      if (state.viewing || revision !== state.selectionRevision || epoch !== state.selectionEpoch || selected !== state.selected || mid(state.target) !== sid)
+      if (revision !== state.selectionRevision || epoch !== state.selectionEpoch || selected !== state.selected || mid(state.target) !== sid)
         throw new Error('selected Manager changed; Interrupt not submitted');
       if (!ocApi.valid(data.target) || data.target.sessionId !== sid) throw new Error('OpenCode Manager authority missing');
       if (witnessBefore && data.target.witness !== witnessBefore)
@@ -3897,7 +3915,6 @@ const phoneManager = (() => {
   // ]
   async function phoneRefineView() {
     setMoreMenu(false);
-    if (state.viewing) return;
     const box=$('draft'), passage=refinePassage(box), t=state.target, revision=state.selectionRevision, seq=++state.refineViewSeq, p=provider();
     $('refine-sheet').hidden=false; document.body.classList.add('m-sheet-open'); box.blur(); // reading, not typing
     text($('rv-for'),t?.title || '');
@@ -4168,32 +4185,44 @@ const phoneManager = (() => {
       (old || failed ? 'STALE · do not trust this as current · reading is '+ago(age).replace(/ ago$/,'')+' old' : 'Updated '+ago(age))+(u.refreshing ? ' · updating…' : '')+
       (wait !== null ? ' · waiting out the Claude rate limit · next read in '+span(wait) : '')+(failed ? ' · last refresh failed: '+failed : ''));
   }
+  // Outside Chat the composer still talks to the selected Manager: its state is read every few seconds there, so Interrupt
+  // and the target chip stay honest (Chat reads it on every poll). Send re-reads it before it posts anyway.
+  const OBSERVE_AWAY_MS=3000;
+  function observeAway() {
+    if (Date.now() < state.observeNext) return;
+    state.observeNext=Date.now()+OBSERVE_AWAY_MS; void observeState();
+  }
   async function poll() {
     if (state.pollBusy) return;
     state.pollBusy=true;
     try {
-      // Programs and View are pages in frames: here only the receipts and controls the Managers need.
-      if (state.view === 'programs' || state.view === 'glimpse') { await pollReceipts(); pollControls(); return; }
+      // Programs and View are pages in frames: here only the receipts and controls the Managers need, and the selected
+      // Manager's state for the composer under them.
+      if (state.view === 'programs' || state.view === 'glimpse') { await pollReceipts(); pollControls(); observeAway(); return; }
       if (Date.now() >= state.nextList) await phoneLoadManagers();
       // A slow old receipt must not hold up the current conversation's read cadence.
       pollReceipts(); pollControls(); if (state.tune) void readTune();
-      if (state.view === 'context') { void phoneReadContexts(); void phoneReadUsage(); renderContext(); return; }
+      if (state.view === 'context') { void phoneReadContexts(); void phoneReadUsage(); renderContext(); observeAway(); return; }
       // The chips' quota shading: one cached usage read per STRIP_USAGE_MS (poll runs only while the page is visible).
       if (Date.now() >= state.stripUsageNext) { state.stripUsageNext=Date.now()+STRIP_USAGE_MS; void phoneReadUsage(); }
-      // A viewed session's page carries its own state; the Manager is observed again once it is back.
-      await Promise.all([phoneReadChat(),state.viewing ? null : observeState()]);
+      // A viewed session's page carries its own state; the selected Manager is observed too, since the box talks to it.
+      await Promise.all([phoneReadChat(),observeState()]);
     } finally { state.pollBusy=false; }
   }
   const PHONE_VIEWS=['chat','programs','context','glimpse'];
+  // The composer (and Refine setup below it) stays under every view; body[data-view] lets the keyboard shell lay out as Chat's
+  // or as the dock (m.css). Switching to another view lowers the keyboard, whichever view it goes to (Wispr keeps listening;
+  // ⌨ brings it back); Chat asked for while it is already showing (Read ›, Show in conversation) keeps it, as before.
   function showPhoneView(view) {
     stripLog?.record('view-request:'+view);
     setMaximized(null); setMoreMenu(false); setChatMenu(false); closeTune(); setRounds(false);
-    state.view=view;
-    $('chat-view').hidden=view !== 'chat'; $('extras').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
+    if (view !== state.view) $('draft').blur();
+    state.view=view; document.body.dataset.view=view;
+    $('chat-view').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
     $('glimpse').hidden=view !== 'glimpse';
     for (const name of PHONE_VIEWS) $('view-'+name).setAttribute('aria-pressed',String(view === name));
     $('view-'+view).scrollIntoView?.({block:'nearest',inline:'nearest'});
-    if (view !== 'chat') $('draft').blur();
+    renderTarget(); state.observeNext=0;
     if (view === 'programs') {
       const frame=$('programs-frame'); if (!frame.getAttribute('src')) frame.src='/m-programs.html';
       syncProgramManager();
@@ -4225,7 +4254,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the phone keyboard shell and strip: focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ and the ★ sheet's keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
+  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume) is a fresh draft press inside its tap: a remembered dismissal is forgotten, the caret and the box's inner scroll go to the draft's end, focus() raises the keyboard (a blur first only when iOS kept the draft focused with the keyboard down) and the draft end-pin keeps that end in view as it rises. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ and the ★ sheet's keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -4327,15 +4356,15 @@ const phoneManager = (() => {
     }
     // The shell belongs to the draft's keyboard session, not activeElement alone. A measured hide stays dismissed even
     // if iOS later re-emits draft focus during a control tap. A fresh draft press permits opening before keyboard resize.
-    // In the combined view (not maximized, not a read-only view), it opens at
+    // In the combined view (not maximized; any view, a viewed session's Chat included), it opens at
     // home, or, for the box's own focus (keep), exactly where the box already is. The reading line is taken afresh first
     // (one still held from an earlier change stays only while the conversation is not on the screen to take it from)
     // and put back once the shell has changed (opening at home, where the box was, or closing).
     function sync(focused, keep=false) {
       focused=focused && !keyboardHidden;
-      const was=keep && !shell ? box.getBoundingClientRect().top : null, on=focused && !state.viewing && !state.maximized;
+      const was=keep && !shell ? box.getBoundingClientRect().top : null, on=focused && !state.maximized;
       if (on !== shell) hold=readingLine() || (state.follow ? null : hold);
-      document.body.dataset.thumb=focused && !state.viewing ? 'on' : '';
+      document.body.dataset.thumb=focused ? 'on' : '';
       if (on === shell) return;
       shell=on; stop(); stripLog?.record(on ? 'shell-on' : 'shell-off');
       if (on && was === null) goHome();
@@ -4489,6 +4518,9 @@ const phoneManager = (() => {
       }
       if (state.follow && room(conv)-conv.scrollTop > .5) conv.scrollTop=conv.scrollHeight;
       if (press) return;
+      // The dock's panel height (m.css): the composer, the gap above it and home's 8 px. Not under a pressed button.
+      const block=Math.round($('composer').getBoundingClientRect().height+16)+'px', root=document.documentElement.style;
+      if (root.getPropertyValue('--m-composer-block') !== block) root.setProperty('--m-composer-block',block);
       if (shell && settle !== null && Math.abs(view.clientHeight-settle) > .5) { settle=null; home=true; }
       if (shell && home && !drag && !glide) {
         const at=homeAt();
@@ -4518,9 +4550,24 @@ const phoneManager = (() => {
       if (!shell && (!window.visualViewport || window.visualViewport.height >= window.innerHeight)) pageScroll=window.scrollY;
       if (hold && !press && !drag && !glide) keepReading();
     },{passive:true});
+    // ⌨ Keyboard at the end: a fresh draft press, as the box's own pointerdown (a remembered dismissal no longer keeps the
+    // shell closed), then the caret at the very end of the active draft, the box's inner scroll at its end, and focus() inside
+    // the tap, the only way iOS lets a page raise the keyboard; the end is visible, so the draft end-pin keeps it in view as
+    // the keyboard rises. iOS can keep the draft focused after hiding the keyboard, where focus() does nothing: a blur first,
+    // in the same tap. Nothing else here focuses or blurs, and a later finger tap in the box still puts the caret there.
+    function resume() {
+      stripLog?.record('kbd-end');
+      keyboardSeen=!!window.visualViewport && window.visualViewport.height < window.innerHeight; keyboardHidden=false;
+      if (document.activeElement === box) box.blur();
+      releaseDraftEnd();
+      const toEnd=()=>{ const end=box.value.length; box.setSelectionRange(end,end); box.scrollTop=box.scrollHeight; };
+      toEnd(); draftTap=draftAtEnd();
+      box.focus({preventScroll:true});
+      toEnd();  // an engine that restores an earlier caret on focus: the end again, before anything is painted
+    }
     // part: what is on the screen of the conversation now; reading: the conversation was moved on purpose (a jump), so a
     // line held through the keyboard's coming and going is the one at the top now.
-    return {sync:()=>{ stripLog?.record('shell-sync'); sync(document.activeElement === box); },fit,held:()=>!!press,
+    return {sync:()=>{ stripLog?.record('shell-sync'); sync(document.activeElement === box); },fit,held:()=>!!press,resume,
       part:seenPart,reading:()=>{ if (hold) hold=readingLine(); },
       diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',hold:!!hold,draftEnd,keyboardSeen,keyboardHidden})};
   }
@@ -4636,7 +4683,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMaximize,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Independent text box/chat/programs maximize toggles reuse mounted DOM over the visual viewport without moving the reader; Programs synchronizes its Show-row restore button and hides header extras including live scope. View/card hooks retain their whole-screen ownership and the text box its scroll runway and thumb margin.,
+  //   comment=Independent text box/chat/programs maximize toggles reuse mounted DOM over the visual viewport without moving the reader; maximized Chat, Programs and View cover the composer (m.css), and the text box's own maximize works from every view (its ⌨ hidden, its margin doing that job); Programs synchronizes its Show-row restore button and hides header extras including live scope. View/card hooks retain their whole-screen ownership and the text box its scroll runway and thumb margin.,
   // ]
   function setMaximized(kind) {
     const previous=state.maximized;
@@ -4713,7 +4760,6 @@ const phoneManager = (() => {
   //   comment=The ⋯ → Paste tap reads the clipboard (Safari's own Paste bubble is the only prompt) and selects exactly the pasted passage for Refine: at a cursor it pastes there; a selection (the passage just pasted or refined) is never replaced, the new passage follows it as its own paragraph; no keyboard is opened.,
   // ]
   async function phonePaste() {
-    if (state.viewing) return;
     const box=$('draft');
     let pending;
     try { pending=navigator.clipboard.readText(); } // Must start inside the tap's user activation, before any await.
@@ -4775,7 +4821,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4816,6 +4862,12 @@ const phoneManager = (() => {
     for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
     // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.
     $('draft-margin').addEventListener('click',()=>$('draft').blur());
+    // The box's reserved column: ⌨ (keyboard down) puts the caret at the end of the active draft and raises the keyboard
+    // (wireThumbStrip resume); ⌄ (keyboard up outside Chat, the dock) hides it, as the strip's tap does in Chat.
+    $('kbd').addEventListener('click',()=>thumbStrip?.resume());
+    $('kbd-hide').addEventListener('click',()=>$('draft').blur());
+    // The target chip (renderTarget): Chat, or, in Chat while another session is viewed, the selected Manager's own conversation.
+    $('target').addEventListener('click',()=>{ if (state.view !== 'chat') showPhoneView('chat'); else if (state.viewing) void leaveViewer(); });
     thumbStrip=wireThumbStrip();  // the combined view's equivalent: the keyboard shell and its strip while the text box has focus
     wireTapOnLift();  // Refine, After ---, ⋯, RA&S and Send act on a touch's lift, before the shell can come or go under the finger
     // ⋯ → Strip diagnostics, or /m?thumbdebug=1 recording from the start.
