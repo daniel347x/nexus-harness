@@ -4705,8 +4705,8 @@ const phoneManager = (() => {
     // line held through the keyboard's coming and going is the one at the top now.
     return {sync:()=>{ stripLog?.record('shell-sync'); sync(document.activeElement === box); },fit,held:()=>!!press,resume,
       part:seenPart,reading:()=>{ if (hold) hold=readingLine(); },
-      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held')+' '+press.target+' '+Math.round(performance.now()-press.at)+'ms' : '-',
-        hold:!!hold,draftEnd,keyboardSeen,keyboardHidden,resumed,resumeFrom})};
+      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',pressOn:press?.target ?? null,
+        pressMs:press ? Math.round(performance.now()-press.at) : null,hold:!!hold,draftEnd,keyboardSeen,keyboardHidden,resumed,resumeFrom})};
   }
   // Where the screen sat in the page at a press (the visual viewport's offsetTop and pageTop, and window.scrollY), so its
   // lift can be read against it: as the keyboard hides during a press iOS resets that pan (all three fall back to 0), and a
