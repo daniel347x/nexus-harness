@@ -3280,11 +3280,11 @@ Program and session **⋯** menus share **⊞** expand-all and the existing scop
 Session rows show a lit ★ in the margin; **Star / Unstar** and **Read ›** are touch-sized actions in **⋯**.
 **★ Starred sessions** stays exposed globally and beside **◉** on every program root. It reads the
 existing session stars (Conductors, workers, lead seats, helpers and native subagents), never
-the program's own favorite star. The global ★ takes one tap: it closes everything that holds no starred
+the program's own favorite star. Either ★ takes one tap: it closes everything in its scope that holds no starred
 session and opens only the minimal paths to the starred ones (their siblings at those levels stay as closed rows or
-quiet bars), folding every home section without one; it stays lit (solid gold) while the list still shows exactly
-that, and any later fold or expand, Collapse / Show running or an auto opening unlights it. A program's ★ keeps the
-row ◉ rhythm: with its tree open, the first press collapses; press again for the paths. The global button works across programs and freestanding trees, unfolding their sections and reaching
+quiet bars), the global one also folding every home section without one; it stays lit (solid gold) while the list still
+shows exactly that, and any later fold or expand, Collapse / Show running or an auto opening unlights it. A program ★
+with no starred session just closes its program, unlit. The global button works across programs and freestanding trees, unfolding their sections and reaching
 older paged entries, including archived units not yet read in 📦 History; from any narrower Show filter it returns
 to Show: every session and reveals the paths. Globally it also shows bookmarked program roots collapsed, even
 without a starred member; per-program folds still select session stars only. Active-only uses its existing page-only overlay. Quiet bars never swallow a

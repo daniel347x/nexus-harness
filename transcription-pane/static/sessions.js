@@ -1975,13 +1975,12 @@
     //   id=opc-pane@foldFavorites,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared program/global ★ paths through foldSubtree and minimalOpen. The global ★ is one tap: every scope folds to exactly the starred-session paths (anything else closes), sections without one fold, bookmarked roots show collapsed; the phone toggle then reads Collapse and the ★ stays lit until the folds move (starredView). A program ★ still collapses an open program first. History reads marked keys/ancestors and whole units through existing routes before folding, including unpaged bookmarks. Source switches discard late reads; no mark or target mutation.,
+    //   comment=Shared program/global ★ paths through foldSubtree and minimalOpen. Either ★ is one tap: its scope folds to exactly the starred-session paths (anything else closes); the phone toggle then reads Collapse and that ★ stays lit until the folds move (starredView, starredProgram). The global one spans every scope, folds sections without a starred session and shows bookmarked roots collapsed; a program ★ with none just closes its program, unlit. History reads marked keys/ancestors and whole units through existing routes before folding, including unpaged bookmarks. Source switches discard late reads; no mark or target mutation.,
     // ]
     async function foldFavorites(root=null,entry=root) {
       if(!state.tree)return;
       const reset=!root && ($('sessions-role').value || 'all')!=='all';
       if(reset){$('sessions-role').value='all';inventory(true);}
-      if(root && viewOpen(root.key,root.live || root.active,entry)){foldSubtree(root,entry,false);return;}
       const h=state.archive;
       if(h) {
         // A page holds only the newest units. Read the marked conversations and then their units,
@@ -2020,7 +2019,7 @@
       const leaves=favoritePaths(!root),open=key=>minimalOpen(key,leaves),groups=new Set();
       const apply=(scope,where)=>{foldSubtree(scope,where,open,{leaves,render:false});
         if(leaves.shown.has(scope.key)){groups.add(where.groupKey);activeOverlay(where)?.shown.add(scope.key);}};
-      if(root)apply(root,entry);
+      if(root){apply(root,entry);if(leaves.shown.has(root.key)){state.treeCycle='running';cycleLabel();}}
       else {
         for(const p of state.tree.programs){const place=placeOf(p),groupKey=['running','favorite','showcase'].includes(place)?'programs:'+place:'programs:'+p.kind;apply(p,{...p,groupKey});}
         for(const it of state.tree.forest.top){const place=placeOf({key:it.key,node:it}),groupKey=['running','showcase'].includes(place)?'programs:'+place:forestSection(it).key;apply(it,{key:it.key,node:it,groupKey});}
@@ -2034,13 +2033,13 @@
         state.treeCycle=leaves.shown.size?'running':'collapsed';cycleLabel();
       }
       for(const key of groups)state.sections.collapsed.delete(key);storeSections();inventory(true);
-      if(!root){state.starredView=foldSignature();favoritesLabel();}
+      if(!root || leaves.shown.has(root.key)){state.starredView=foldSignature();state.starredProgram=root?root.key:null;favoritesLabel();}
     }
     // @beacon[
     //   id=opc-pane@foldSignature,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The global ★'s lit state: one string of everything that decides which rows are open (remembered and overlay folds, section folds, native lists, each program root as drawn, filter, source, stars and bookmarks). foldFavorites keeps it as state.starredView; favoritesLabel lights ★ only while it still matches, so any later fold, Collapse / Show running or auto opening unlights it.,
+    //   comment=The ★ buttons' lit state: one string of everything that decides which rows are open (remembered and overlay folds, section folds, native lists, each program root as drawn, filter, source, stars and bookmarks). foldFavorites keeps it as state.starredView, with state.starredProgram naming the program ★ it belongs to (none: the global ★); favoritesLabel lights that ★ only while it still matches, so any later fold, Collapse / Show running or auto opening unlights it.,
     // ]
     function foldSignature() {
       const list=items=>[...items].map(String).sort(),pairs=map=>list([...map].map(([key,open])=>key+'='+open));
@@ -2270,15 +2269,23 @@
       button.textContent=running?'Show running':'Collapse';button.dataset.next=running?'running':'collapse';
       button.title=running?'Open only what is busy or waiting: the smallest tree that shows it':'Close every top-level row and fold the home sections (Running now stays); inner rows keep their state';
     }
-    // The global ★ is lit while the list still shows exactly what its last tap folded to (foldSignature).
+    // A program ★ tells the same story as the global one, on the program foldFavorites last folded.
+    function programStarLabel(star,key) {
+      const lit=!!state.starredView && state.starredProgram===key;star.setAttribute('aria-pressed',String(lit));
+      star.title=lit?'Showing this program\'s starred sessions: only the paths to them are open. Any fold or expand turns this off; tap ★ again to come back':
+        'Show starred sessions: one tap closes everything else in this program and opens only the minimal paths to its starred sessions (its program star does not count)';
+      star.setAttribute('aria-label',star.title);
+    }
+    // A ★ is lit while the list still shows exactly what its last tap folded to (foldSignature).
     function favoritesLabel() {
       const button=$('sessions-favorites');if(!button)return;
       button.hidden=false;
       if(state.starredView && state.starredView!==foldSignature())state.starredView=null;
-      const lit=!!state.starredView;button.setAttribute('aria-pressed',String(lit));
+      const lit=!!state.starredView && !state.starredProgram;button.setAttribute('aria-pressed',String(lit));
       button.title=lit?'Showing starred sessions: only the paths to them are open, bookmarked programs collapsed. Any fold or expand turns this off; tap ★ again to come back':
         'Show starred sessions and bookmarked programs: one tap closes everything else and opens only the minimal paths to starred sessions, with bookmarked programs as collapsed roots, including unpaged History units (program stars do not count)';
       button.setAttribute('aria-label',lit?'Showing starred sessions':'Show starred sessions');button.dataset.next=lit?'shown':'favorites';
+      for(const [key,star] of state.programStars || [])programStarLabel(star,key);
     }
     // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click);
     // a freestanding one opens its lead, in the view (its section or Running now) where its tree is drawn.
@@ -3325,9 +3332,8 @@
         const foldTo=open=>foldSubtree(p,entry,open);
         const fold=element('span','◉','program-fold');fold.title='Show what is running: close everything in this program, then open only what shows each busy or waiting session';
         pressable(fold,()=>foldTo(minimalOpen));
-        const favorites=element('span','★','program-favorites');favorites.title=open?'Starred sessions: collapse this program first; press again to open only the paths to its starred sessions':
-          'Show starred sessions: open only their minimal paths in this program (its program star does not count)';
-        favorites.setAttribute('aria-label',favorites.title);pressable(favorites,()=>foldFavorites(p,entry));
+        const favorites=element('span','★','program-favorites');programStarLabel(favorites,p.key);(state.programStars??=new Map()).set(p.key,favorites);
+        pressable(favorites,()=>foldFavorites(p,entry));
         const shut=element('span','⊟','program-collapse');shut.title='Collapse everything: close this program and everything beneath it (opening it again shows only its first level)';
         pressable(shut,()=>foldTo(false));
         const expand=element('span','⊞','program-expand');expand.title='Expand everything: open this program, every session beneath it and every quiet-session bar';

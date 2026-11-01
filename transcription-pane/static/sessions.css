@@ -372,7 +372,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .program-bookmark-mark { flex:none; align-self:center; margin-left:5px; font-size:12px; font-weight:400; pointer-events:none; }
 #sessions-favorites { color:#e8bd58; }
 /* Lit (solid gold) while the list shows exactly what the last ★ tap folded to; any fold since unlights it (sessions.js favoritesLabel). */
-#sessions-favorites[aria-pressed=true] { background:#e8bd58; border-color:#e8bd58; color:var(--bg); }
+#sessions-favorites[aria-pressed=true], .program-favorites[aria-pressed=true] { background:#e8bd58; border-color:#e8bd58; color:var(--bg); }
 /* A program's scoped fold controls, left of auto/★: ◉ show running, ⊟ collapse everything, ⊞ expand everything. */
 .program-collapse,.program-expand { flex:none; align-self:center; padding:0 2px 0 6px; font-size:11px; font-weight:400; color:var(--side-group); opacity:.7; cursor:pointer; user-select:none; }
 /* Its auto toggle, right of ⊞: a dim word while off; lit while on (activity yellow in an outlined pill). */

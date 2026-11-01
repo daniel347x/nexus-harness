@@ -55,12 +55,15 @@
       const program=()=>d.querySelector('.program-head[data-anchor="p:FAV001"]'),favorites=()=>program().querySelector('.program-favorites');
       const row=text=>[...el('sessions-list').querySelectorAll('.session-open')].find(n=>n.textContent.includes(text));
       const fold=()=>program().getAttribute('aria-expanded');
-      favorites().click();await sleep(10);check(prefix+': first program ★ press collapses the already open tree',fold()==='false');
       favorites().click();await sleep(60);
-      check(prefix+': second press shows starred helper through quiet Conductor/lead paths, not the unstarred busy branch',fold()==='true'&&!!row('marked helper')&&!row('busy unstarred')&&
-        api.state.foldOpen.get('s:cc-00000001-0000-4000-8000-000000000000')===true&&api.state.foldOpen.get('s:cc-00000003-0000-4000-8000-000000000000')===false);
+      const paths=()=>fold()==='true'&&!!row('marked helper')&&!row('busy unstarred')&&
+        api.state.foldOpen.get('s:cc-00000001-0000-4000-8000-000000000000')===true&&api.state.foldOpen.get('s:cc-00000003-0000-4000-8000-000000000000')===false;
+      check(prefix+': ONE program ★ tap from the open tree shows starred helper through quiet Conductor/lead paths, not the unstarred busy branch',paths());
+      check(prefix+': the program ★ is lit (solid gold) and the global ★ is not',favorites().getAttribute('aria-pressed')==='true'&&w.getComputedStyle(favorites()).backgroundColor==='rgb(232, 189, 88)'&&el('sessions-favorites').getAttribute('aria-pressed')==='false');
+      if(mobile)check(prefix+': after a program ★ the phone toggle reads Collapse',el('sessions-cycle').textContent==='Collapse');
+      favorites().click();await sleep(60);check(prefix+': a second program ★ tap changes nothing',paths()&&favorites().getAttribute('aria-pressed')==='true');
       program().querySelector('.program-fold').click();await sleep(20);
-      check(prefix+': ◉ still selects busy work alone and clears the favorite path',!!row('busy unstarred')&&!row('marked helper'));
+      check(prefix+': ◉ still selects busy work alone, clears the favorite path and unlights the program ★',!!row('busy unstarred')&&!row('marked helper')&&favorites().getAttribute('aria-pressed')==='false');
       const star=el('sessions-favorites'),gold='rgb(232, 189, 88)',lit=()=>star.getAttribute('aria-pressed')==='true'&&w.getComputedStyle(star).backgroundColor===gold;
       check(prefix+': ★ starts unlit',!lit());
       // The phone's toggle after its Collapse offers Show running; a row opened by hand then leaves a tree open under that label.

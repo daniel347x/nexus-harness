@@ -730,10 +730,15 @@ for(const sidebarOnly of [false,true])test('session favorites: minimal mixed-bac
   assert.equal(f.api.state.lineageOpen.get('p:FAV001'),false);assert.equal(lit(),'false','Collapse unlights ★');
   if(sidebarOnly){cycle.onclick();assert.equal(cycle.textContent,'Collapse');}else f.el('sessions-collapse').onclick();
   assert.equal(f.api.state.lineageOpen.get('p:FAV001'),true,'Show running opens the busy program');assert.equal(f.api.state.lineageOpen.get('s:'+c2.executionId),true);
-  // A program's own ★ keeps its collapse-first step.
+  // A program's own ★ is one tap too, from its open busy tree straight to its starred paths.
   const head=()=>find(find(f.el('sessions-list'),'program').find(p=>find(p,'program-head')[0].dataset.anchor==='p:FAV001'),'program-favorites')[0];
-  head().onclick();await f.flush();assert.equal(f.api.state.lineageOpen.get('p:FAV001'),false,'a program ★ first closes its open program');
-  head().onclick();await f.flush();assert.equal(f.api.state.foldOpen.get('p:FAV001'),true);assert.equal(lit(),'false','a program ★ never lights the global ★');
+  head().onclick();await f.flush();assert.equal(f.api.state.foldOpen.get('p:FAV001'),true,'one program ★ tap from an open tree folds straight to the starred paths');
+  assert.equal(f.api.state.foldOpen.get('s:'+c2.executionId),false,'its busy branch closes');assert.equal(f.api.state.foldOpen.get('s:'+c1.executionId),true);
+  assert.equal(lit(),'false','a program ★ never lights the global ★');assert.equal(head().getAttribute('aria-pressed'),'true','the program ★ is lit right after its tap');
+  head().onclick();await f.flush();assert.equal(f.api.state.foldOpen.get('p:FAV001'),true,'a second program ★ tap changes nothing');assert.equal(head().getAttribute('aria-pressed'),'true');
+  if(sidebarOnly){cycle.onclick();assert.equal(cycle.textContent,'Show running');}else f.el('sessions-collapse').onclick();
+  assert.equal(head().getAttribute('aria-pressed'),'false','Collapse unlights the program ★');
+  head().onclick();await f.flush();if(sidebarOnly)assert.equal(cycle.textContent,'Collapse','after a program ★ the phone toggle offers Collapse');assert.equal(head().getAttribute('aria-pressed'),'true');
 });
 test('session favorites: a program\'s live auto opening newly busy work unlights the global ★; no stars leaves the phone on Show running',async()=>{
   const core='FAVAUT',c1=cond(960,core,1,quietLive),c2=cond(963,core,2,quietLive);
@@ -741,6 +746,9 @@ test('session favorites: a program\'s live auto opening newly busy work unlights
   for(const sidebarOnly of [false,true]){
     const f=fixture(sessionsOf(c1,c2,lead,later),{sidebarOnly});await f.api.list();
     const star=f.el('sessions-favorites'),cycle=f.el('sessions-cycle'),lit=()=>star.getAttribute('aria-pressed');
+    const programStar=()=>find(programOf(f,core),'program-favorites')[0],label=cycle.textContent;
+    programStar().onclick();await f.flush();assert.equal(programStar().getAttribute('aria-pressed'),'false','a program with no starred session stays unlit');
+    assert.equal(cycle.textContent,label,'and leaves the phone toggle alone');
     find(programOf(f,core),'program-auto')[0].onclick();assert.ok(f.api.state.auto.has('p:'+core));
     star.onclick();await f.flush();assert.equal(lit(),'true','nothing starred: ★ still lit, a tap would change nothing');
     if(sidebarOnly)assert.equal(cycle.textContent,'Show running','nothing shown: the phone toggle offers Show running');
