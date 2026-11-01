@@ -2754,6 +2754,10 @@ Diff), the sidebar and Programs, the inspector and View itself. `static/handle-l
 it never rewrites a renderer's DOM. Handles get a faint tint and a dotted underline (CSS Custom Highlight API,
 `::highlight(opc-handle)`, brighter in glare mode), and the handle under a press is found from the text at that
 point, so selection, copying a whole message, streaming repaints and the readers' selection rules are unchanged.
+**Not in the rounds list** (↓ Latest's sheet on `/m`, its panel on the desktop; `data-opc-no-handles` on the list, as on
+View's history strip and sheet): each row there is one target, so a tap on a handle in a round's preview jumps to that
+round like any other tap on the row, with no tint, no View and no hold menu. Round previews name Anchor Points often,
+and the same handle is one tap away in the conversation the jump lands on.
 
 - **What counts:** `[ap:XXXXXX]` always; a standalone six-character uppercase-letter/digit AP core (`HV018A`,
   all-letter `QHUADA`, digits-only `123456`); a whole lowercase UUID; any standalone 8-character lowercase-hex token,
@@ -4018,6 +4022,11 @@ the bottom while three rounds arrive leaves all three unread (the pill red "↑2
 unread); R2 a jump to an unread round, reading to its end and scrolling past it leave it unread; R3 the marks made by the
 dots survive a reload and show on a second page (the other device); D1 a Conductor's conversation shows no dot, nothing
 unread, a grey pill and its ☆, and the store is never asked about it. R1–R3 fail on the code before U1 (9939759).
+`rounds-list` loads the actual `/m` page and the actual desktop viewer with the actual `handle-links.js`, `item-stars.js` and
+`note-editor.js` against inert readers and an in-memory `/api/item-stars`: no handle in the rounds list is tinted; a tap
+(phone) or click (desktop) on an `[ap:…]` handle, a bare AP core or a short UUID in a round's preview jumps to that message
+or reply and never opens View; a hold or right-click on one opens no handle menu; the same handle in the conversation still
+opens View. Its checks fail on the code before it (the lists without `data-opc-no-handles`).
 `marks.test.cjs` (node, offline) checks the marks client and the rounds engine's read state.
 `history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
 an earlier outline marker replacing provisional cuts, re-archiving, unchanged live receipts and exact item-star payloads.

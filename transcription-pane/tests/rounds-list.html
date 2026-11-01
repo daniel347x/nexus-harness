@@ -1,0 +1,236 @@
+<!doctype html><meta charset="utf-8"><title>Rounds list: a tap anywhere on a row (a handle included) jumps to it — actual /m page and desktop viewer, actual handle-links.js and item-stars.js, inert stores</title>
+<style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1100px;height:760px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
+<script>
+// A · the rounds list takes no handle taps (data-opc-no-handles on both lists): a handle in a round's preview is neither
+// tinted nor a tap target, so a tap on it jumps to that round like the rest of the row, never opening View, and a hold on
+// it opens no handle menu; the same handle in the conversation still opens View.
+(async()=>{
+  const checks=[],progress=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,running:true,checks},null,2);},record=(name,ok)=>{checks.push({name,passed:!!ok});progress();},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
+  // ---- the item store, as /api/item-stars answers: the active index, retained entries' notes, a note on either.
+  const store=()=>({stars:{},retained:{},posts:[],gets:[],rev:1,meta:{}});
+  const route=(S,url,init)=>{
+    const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),ok=data=>({status:200,data});
+    const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
+    const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || S.retained[key] || null,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});
+    if(!init?.method || init.method==='GET'){S.gets.push(url);
+      if(q.key)return {status:404,data:{schemaVersion:1,status:'missing',error:'missing'}};
+      return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});}
+    const body=JSON.parse(init.body);S.posts.push(body);
+    if(typeof body.starred==='boolean'){const k=body.key;
+      if(body.starred){const e=S.retained[k] || {...S.meta[k],session:k.slice(5,k.indexOf('@')),label:body.label || {},pinned_at:1760000600,excerpt:'starred here'};delete S.retained[k];S.stars[k]=e;}
+      else{const e=S.stars[k];delete S.stars[k];if(e)S.retained[k]=e;}
+      S.rev++;return ok(reply(k));}
+    if('note' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return {status:404,data:{schemaVersion:1,status:'missing',error:'that item was never starred'}};
+      if(body.note)e.note=body.note;else delete e.note;S.rev++;return ok(reply(body.key));}
+    return {status:400,data:{schemaVersion:1,status:'bad',error:'not in this fixture'}};
+  };
+  // A Claude-shaped conversation of rounds: Dan's message, a tool call with its result carrier, the final reply, the
+  // receipt. Every message with text carries the server's stamped star {key, ref}.
+  const conversation=(uuid,label)=>{const E=[],session='claude:cc-'+uuid;
+    const add=(kind,extra={})=>{const n=E.length,e={uuid:label+'-u'+n,recordRef:label+'-r'+n,scope:'main',seq:n,kind,status:'stored',text:'',calls:[],partial:false,time:1760000000+n*10,...extra};
+      if((kind==='user'||kind==='assistant')&&extra.text)e.star={key:'item:'+session+'@'+label+'-m'+n,ref:'r.'+label+n};E.push(e);return e;};
+    const round=(word,{ask,answer}={})=>{
+      const you=add('user',{text:ask || '# '+word+'\nDan asks about '+word+'.'});
+      const k=E.length;add('assistant',{calls:[{block:0,id:'c'+k,name:'Bash',callRef:'cr'+k,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});add('user',{text:''});
+      const text=answer || word+' answer. Words that give this reply some height on a phone screen.';const reply=add('assistant',{text});
+      add('result',{text,receipt:{subtype:'success',is_error:false}});return {you,reply};
+    };
+    return {E,add,round,session};};
+  // 40 rounds (200 rows): the opening read holds the last 100, the rounds above come from the lean outline. R38's message
+  // and reply name handles in their previews.
+  const build=(S,uuid,label)=>{
+    const C=conversation(uuid,label),R={};
+    for(let i=1;i<=40;i++){const word=label+String(i).padStart(2,'0');
+      R[i]=C.round(word,i===38?{ask:'# '+word+'\nDan asks about [ap:HV018A] and its socket today.',answer:word+' answer names QHUADA and 1edcc8a4 for you.'}:{});}
+    for(const e of C.E)if(e.star)S.meta[e.star.key]={kind:'message',role:e.kind};
+    return {C,R};
+  };
+  const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+  // A synthetic press at a point, as handle-links.js hears it (window capture) and as the row's button hears it (the click).
+  const presser=(w,d)=>{
+    const fire=(p,type,kind)=>{const target=d.elementFromPoint(p.x,p.y);
+      const init={bubbles:true,cancelable:true,composed:true,clientX:p.x,clientY:p.y,pointerId:1,isPrimary:true,pointerType:kind,button:0,buttons:type==='pointerdown'?1:0};
+      const e=type==='click'||type==='contextmenu'?new w.MouseEvent(type,init):new w.PointerEvent(type,init);target.dispatchEvent(e);return e;};
+    const tap=(p,kind)=>{fire(p,'pointerdown',kind);fire(p,'pointerup',kind);return fire(p,'click',kind);};
+    return {fire,tap};
+  };
+  // The on-screen centre of the first occurrence of a token inside an element's text.
+  const at=(w,el,token)=>{const d=el.ownerDocument,walker=d.createTreeWalker(el,w.NodeFilter.SHOW_TEXT);
+    for(let n=walker.nextNode();n;n=walker.nextNode()){const i=n.data.indexOf(token);if(i<0)continue;
+      const r=d.createRange();r.setStart(n,i);r.setEnd(n,i+token.length);const b=r.getClientRects()[0];return {x:b.left+b.width/2,y:b.top+b.height/2};}
+    return null;};
+  // A row brought into its list's own view (centred), so a press at its text lands on it.
+  const show=(list,row)=>{const r=row.getBoundingClientRect(),l=list.getBoundingClientRect();list.scrollTop+=Math.round(r.top-l.top-(l.height-r.height)/2);return row;};
+  // Handle ranges the page tinted inside an element (handle-links.js's one Highlight).
+  const tinted=(w,el)=>{w.opcHandleLinks.flush();const h=w.CSS.highlights.get('opc-handle');return h?[...h].filter(r=>el.contains(r.startContainer)).length:0;};
+  try {
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS,handleLinks]=await Promise.all([
+      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
+      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css','handle-links.js'].map(read));
+    // ================================================================ the phone (/m)
+    const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    const A={source:'host',role:'Manager',uuid:ua,executionId:'cc-'+ua,generation:1,targetRef:'target-'+ua,sessionRef:'session-'+ua,
+      scopes:[{label:'main',scopeRef:'main-'+ua}],title:'Rounds list Manager',createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    const {C:PC,R:PR}=build(PS,ua,'P');
+    window.notesPhone=(url,init)=>route(PS,url,init);
+    window.phoneFixture={A,E:PC.E,requests:[],errors:[],opened:[]};
+    const mock=`
+      const fixture=parent.phoneFixture;
+      addEventListener('error',e=>fixture.errors.push(e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,300)));
+      const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
+        setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      window.fetch=async(url,init)=>{
+        url=String(url);fixture.requests.push(url);
+        if(url.startsWith('/api/item-stars')){const r=await parent.notesPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+        const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),m=fixture.A,E=fixture.E;
+        const who={source:'host',role:'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid};
+        let data;
+        if(url.startsWith('/api/claude/sessions'))data=env({sessions:[m],hasMore:false,status:'complete'});
+        else if(url.startsWith('/api/claude/state'))data=env({...who,capabilities:m.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false}});
+        else if(url.startsWith('/api/claude/events')){
+          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
+          const end=Math.min(E.length,at+100),more=end<E.length,rows=E.slice(at,end);
+          // lean=1: the server's outline projection (lean_rows.py): text cut at 2000 (its last 600 as textEnd), no bodies.
+          const lean=e=>({seq:e.seq,uuid:e.uuid,recordRef:e.recordRef,kind:e.kind,scope:e.scope,status:e.status,time:e.time,partial:e.partial,
+            text:typeof e.text==='string'?e.text.slice(0,2000):e.text,...(typeof e.text==='string'&&e.text.length>2000?{textEnd:e.text.slice(-600)}:{}),
+            calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{}),...(e.star?{star:e.star}:{})});
+          data=env({...who,sessionRef:m.sessionRef,scopeRef:m.scopes[0].scopeRef,fileEpoch:'epoch',events:q.lean?rows.map(lean):rows.map(e=>JSON.parse(JSON.stringify(e))),
+            ...(q.lean?{lean:true}:{eventUpdates:[],deltaCursor:'delta:'+end}),status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null});
+        }else throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };
+    `;
+    const frame=document.getElementById('phone');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+'</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,noteEditor,itemStars,seenLatest,app+'\nfixture.api=phoneManager;',handleLinks].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);
+    const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest'),sheet=el('rounds'),list=el('rounds-list');
+    const chat=()=>api.state.viewing?api.state.viewing.chat:api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
+    const rowOf=text=>[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.includes(text));
+    const replies=()=>[...list.children].filter(n=>n.dataset.wake!=='you'),yours=()=>[...list.children].filter(n=>n.dataset.wake==='you');
+    const li=word=>replies().find(n=>n.querySelector('.round-line').textContent.startsWith(word+' answer'));
+    const mine=word=>yours().find(n=>n.querySelector('.round-line').textContent.startsWith(word+'\n'));
+    const {fire,tap}=presser(w,d);
+    w.opcOpenInView=handle=>phoneFixture.opened.push(handle);
+    await until(()=>api&&el('managers').querySelectorAll('[data-execution-id]').length===1,'Managers');
+    el('managers').querySelector('[data-execution-id]').click();
+    await until(()=>settled()&&rowOf('P40 answer')&&w.opcItemStars.available,'Manager A');await sleep(40);
+
+    // ---- A · no handle taps in the rounds list
+    record('phone A: the list is marked whole-target (data-opc-no-handles)',list.hasAttribute('data-opc-no-handles'));
+    check('phone A control: the handle in the conversation row is tinted '+tinted(w,el('messages')),tinted(w,rowOf('Dan asks about [ap:HV018A]'))>=1);
+    pill.click();await until(()=>!sheet.hidden&&mine('P38')&&replies().length===40,'the rounds sheet, every round');await sleep(40);
+    const ask38=mine('P38'),reply38=li('P38');
+    record('phone A: no handle in the list is tinted (the message\'s [ap:…], the reply\'s bare core and short UUID) '+tinted(w,list),
+      !!at(w,ask38,'[ap:HV018A]')&&!!at(w,reply38,'QHUADA')&&tinted(w,list)===0);
+    // A press-and-hold on the handle opens no handle menu.
+    const hp=at(w,show(list,ask38),'[ap:HV018A]');fire(hp,'pointerdown','touch');await sleep(520);
+    const menu=!!d.querySelector('.opc-handle-menu');fire(hp,'pointerup','touch');await sleep(520);  // past any swallowed click
+    d.querySelector('.opc-handle-menu')?.remove();
+    record('phone A: a press-and-hold on a handle in a round\'s preview opens no handle menu',!menu&&!d.querySelector('.opc-handle-menu'));
+    d.body.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
+    if(sheet.hidden){pill.click();await until(()=>!sheet.hidden&&mine('P38'),'the sheet again');await sleep(30);}
+    // The tap: on the handle in Dan's message row, then on the bare core in the reply row.
+    tap(at(w,show(list,mine('P38')),'[ap:HV018A]'),'touch');await sleep(80);
+    const you38=rowOf('Dan asks about [ap:HV018A]');
+    record('phone A: a tap on the [ap:…] handle in Dan\'s row jumps to his message (the sheet closed, the row flashed), View never opened '+JSON.stringify(phoneFixture.opened),
+      sheet.hidden&&phoneFixture.opened.length===0&&you38?.classList.contains('m-flash'));
+    if(sheet.hidden)pill.click();await until(()=>!sheet.hidden&&li('P38'),'the sheet again');await sleep(40);
+    tap(at(w,show(list,li('P38')),'QHUADA'),'touch');await sleep(80);
+    record('phone A: a tap on the bare AP core in the reply row jumps to the round\'s reply, View never opened '+JSON.stringify(phoneFixture.opened),
+      sheet.hidden&&phoneFixture.opened.length===0&&rowOf('P38 answer')?.classList.contains('m-flash'));
+    // Handles everywhere else are unchanged: the same handle in the conversation still opens View.
+    if(!sheet.hidden)el('rounds-close').click();phoneFixture.opened.length=0;await sleep(40);tap(at(w,show(conv,rowOf('Dan asks about [ap:HV018A]')),'[ap:HV018A]'),'touch');await sleep(40);
+    check('phone A control: the same handle tapped in the conversation still opens View '+JSON.stringify(phoneFixture.opened),
+      JSON.stringify(phoneFixture.opened)==='["[ap:HV018A]"]');
+    phoneFixture.opened.length=0;
+    check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
+
+    // ================================================================ the desktop viewer (sessions.html)
+    const [dhtml,djs,dcss,shared]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js')]);
+    const DS=store(),u1='11111111-1111-4111-8111-111111111111';
+    const {C:DC,R:DR}=build(DS,u1,'D');
+    window.notesDesk=(url,init)=>route(DS,url,init);
+    window.deskFixture={E1:DC.E,errors:[],requests:[],opened:[]};
+    const dmock=`
+      window.fixture=parent.deskFixture;
+      addEventListener('error',e=>fixture.errors.push(e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
+      const envelope=x=>({schemaVersion:1,backend:'claude',...x});
+      const S=[{sessionRef:'s1',uuid:'${u1}',title:'Manager-Session-1',sessionLabel:'Manager-Session-1',cwd:'/work',source:'host',role:'Manager',state:'ready',lifecycle:'live',
+        executionId:'cc-${u1}',generation:1,createdAt:1002,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]}];
+      window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
+        if(url.startsWith('/api/item-stars')){const r=await parent.notesDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        const q=Object.fromEntries(new URL(url,'http://x').searchParams);
+        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
+        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
+        else if(url==='/api/showcase')data={schemaVersion:1,showcase:{}};
+        else if(url.startsWith('/api/history/'))data={schemaVersion:1,backend:'history',status:'complete',claude:[],opencode:[],units:[],hasMore:false};
+        else if(url.startsWith('/api/claude/events')){
+          const E=fixture.E1,at=q.cursor==='delta'?E.length:q.cursor?Number(q.cursor.slice('forward-'.length)):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-90);
+          const end=Math.min(E.length,at+90),more=end<E.length;
+          const lean=e=>({seq:e.seq,uuid:e.uuid,recordRef:e.recordRef,kind:e.kind,scope:e.scope,status:e.status,time:e.time,partial:e.partial,
+            text:typeof e.text==='string'?e.text.slice(0,2000):e.text,...(typeof e.text==='string'&&e.text.length>2000?{textEnd:e.text.slice(-600)}:{}),
+            calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{}),...(e.star?{star:e.star}:{})});
+          data=envelope({sessionRef:'s1',scopeRef:'scope-1',fileEpoch:'epoch-1',leafRef:'leaf',targetRef:'target-s1',
+            events:E.slice(at,end).map(e=>q.lean?lean(e):JSON.parse(JSON.stringify(e))),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta',...(q.lean?{lean:true}:{})});
+        }
+        else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
+        else if(url.startsWith('/api/opencode/'))data={schemaVersion:1,backend:'opencode',status:'unavailable',error:'offline fixture',sessions:[]};
+        else throw new Error('No live request: '+url);
+        return new Response(JSON.stringify(data));};
+    `;
+    const desk=document.getElementById('desk');
+    desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,noteEditor,itemStars,seenLatest,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
+        .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>desk.onload=r);await sleep(200);
+    const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),badge=de('history-latest-badge'),dpanel=de('history-rounds'),dlist=de('history-rounds-list');
+    const drow=text=>[...de('history-events').querySelectorAll('article.history-event')].find(n=>n.querySelector('.event-prose')?.textContent.includes(text));
+    const dreplies=()=>[...dlist.children].filter(n=>n.dataset.wake!=='you'),dyours=()=>[...dlist.children].filter(n=>n.dataset.wake==='you');
+    const dli=word=>dreplies().find(n=>n.querySelector('.round-line').textContent.startsWith(word+' answer'));
+    const dmine=word=>dyours().find(n=>n.querySelector('.round-line').textContent.startsWith(word+'\n'));
+    const dp=presser(dw,dd);
+    dw.opcOpenInView=handle=>deskFixture.opened.push(handle);
+    await until(()=>dapi.state.inventory?.length===1&&dw.opcItemStars.available,'desktop inventory').catch(e=>{throw new Error(e.message+' ['+deskFixture.errors.join(' | ')+']');});
+    await dapi.browse(dapi.state.inventory[0]);
+    await until(()=>dapi.state.session&&!dapi.state.loading&&drow('D40 answer'),'desktop open');await sleep(80);
+
+    // ---- A · no handle clicks in the rounds panel
+    record('desktop A: the list is marked whole-target (data-opc-no-handles)',dlist.hasAttribute('data-opc-no-handles'));
+    check('desktop A control: the handle in the conversation row is tinted',tinted(dw,drow('Dan asks about [ap:HV018A]'))>=1);
+    badge.click();await until(()=>!dpanel.hidden&&dmine('D38')&&dreplies().length===40,'desktop rounds panel, every round');await sleep(40);
+    record('desktop A: no handle in the panel is tinted '+tinted(dw,dlist),!!at(dw,dmine('D38'),'[ap:HV018A]')&&!!at(dw,dli('D38'),'1edcc8a4')&&tinted(dw,dlist)===0);
+    const dh=at(dw,show(dlist,dmine('D38')),'[ap:HV018A]');
+    const ctx=dp.fire(dh,'contextmenu','mouse');await sleep(20);
+    record('desktop A: a right-click on a handle in the panel opens no handle menu',!dd.querySelector('.opc-handle-menu'));
+    dd.querySelector('.opc-handle-menu')?.remove();dd.body.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
+    if(dpanel.hidden){badge.click();await until(()=>!dpanel.hidden&&dmine('D38'),'desktop panel again');await sleep(30);}
+    dp.tap(at(dw,show(dlist,dmine('D38')),'[ap:HV018A]'),'mouse');await sleep(80);
+    record('desktop A: a click on the [ap:…] handle in Dan\'s row jumps to his message (the panel closed, the row flashed), View never opened '+JSON.stringify(deskFixture.opened),
+      dpanel.hidden&&deskFixture.opened.length===0&&drow('Dan asks about [ap:HV018A]')?.classList.contains('reveal-flash'));
+    if(dpanel.hidden)badge.click();await until(()=>!dpanel.hidden&&dli('D38'),'desktop panel again');await sleep(40);
+    dp.tap(at(dw,show(dlist,dli('D38')),'1edcc8a4'),'mouse');await sleep(80);
+    record('desktop A: a click on the short UUID in the reply row jumps to the round\'s reply, View never opened '+JSON.stringify(deskFixture.opened),
+      dpanel.hidden&&deskFixture.opened.length===0&&drow('D38 answer')?.classList.contains('reveal-flash'));
+    if(!dpanel.hidden)de('history-rounds-close').click();deskFixture.opened.length=0;await sleep(40);dp.tap(at(dw,show(de('history-viewport'),drow('Dan asks about [ap:HV018A]')),'[ap:HV018A]'),'mouse');await sleep(40);
+    check('desktop A control: the same handle clicked in the conversation still opens View '+JSON.stringify(deskFixture.opened),JSON.stringify(deskFixture.opened)==='["[ap:HV018A]"]');
+    deskFixture.opened.length=0;
+    check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
+  } catch(e) { checks.push({name:e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>
