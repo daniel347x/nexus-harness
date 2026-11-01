@@ -262,6 +262,45 @@
       box.blur();w.__vv(751,0);await sleep(300);
     });
 
+    await section('the keyboard hides (Dan, 14:26)',async()=>{
+      const rowOf=n=>[...chat().rows.values()].find(r=>r.event.seq===n);
+      const seenTop=()=>Math.max(conv.getBoundingClientRect().top+conv.clientTop,d.body.dataset.thumb==='on'?el('page').getBoundingClientRect().top:0,0);
+      const yOf=n=>Math.round(rowOf(n).node.getBoundingClientRect().top-seenTop());
+      // The keyboard up, a new round, and Dan scrolling himself (a touch) to the start of its second-to-last reply.
+      const reading=async()=>{fx.cRows.push(...fx.cRound(fx.cRows.length));const s=fx.cRows.length-10;
+        await until(()=>settled()&&has(s+9),'a round to read');await sleep(300);
+        box.focus();w.__vv(411,340);await sleep(400);
+        await scrollTo(Math.round(conv.scrollTop+rowOf(s+4).node.getBoundingClientRect().top-seenTop()-40));
+        return {s,shell:d.body.dataset.thumb==='on',before:yOf(s+4),follow:api.state.follow};};
+      // (a) The keyboard dismissed with focus kept (iOS's hide key, Wispr's ✓), then 1.5 s of polls.
+      let r=await reading();w.__vv(751,0);await sleep(1500);
+      const a={...r,after:yOf(r.s+4),shellAfter:d.body.dataset.thumb==='on',followAfter:api.state.follow};
+      record('keyboard up, reading one turn above the newest, the keyboard hides with focus kept: the reply stays where it was ['+JSON.stringify(a)+']',
+        a.shell&&!a.follow&&!a.shellAfter&&Math.abs(a.after-a.before)<=8&&!a.followAfter);
+      // (b) The same with a blur first (a tap outside the text box), the keyboard then gone.
+      r=await reading();box.blur();await sleep(150);w.__vv(751,0);await sleep(1500);
+      const b={...r,after:yOf(r.s+4),shellAfter:d.body.dataset.thumb==='on',followAfter:api.state.follow};
+      record('…and with a blur first, then the keyboard gone: the reply stays where it was ['+JSON.stringify(b)+']',
+        b.shell&&!b.follow&&!b.shellAfter&&Math.abs(b.after-b.before)<=8&&!b.followAfter);
+      // (c) A long conversation (Manager A): one turn above the newest, the content above shrinking as the shell's strip
+      // gives its width back on closing is more than the way to the end, so the scroll clamps to the end unless held.
+      box.blur();await sleep(150);w.__vv(751,0);await sleep(300);
+      chip(fx.A().executionId).click();await until(()=>chat()?.executionId===fx.A().executionId&&settled()&&has(fx.total-1),'Manager A again');await sleep(300);
+      box.focus();w.__vv(411,340);await sleep(400);
+      const n=[...chat().rows.values()].map(r=>r.event.seq).filter(q=>q%10===2&&q<fx.total-10).at(-1);
+      await scrollTo(Math.round(conv.scrollTop+rowOf(n).node.getBoundingClientRect().top-seenTop()-40));
+      const c={n,shell:d.body.dataset.thumb==='on',before:yOf(n),follow:api.state.follow,toEnd:Math.round(conv.scrollHeight-conv.clientHeight-conv.scrollTop),height:conv.scrollHeight};
+      w.__vv(751,0);await sleep(1500);
+      Object.assign(c,{after:yOf(n),followAfter:api.state.follow,heightAfter:conv.scrollHeight});
+      record('a long conversation, one turn above the newest, the keyboard hides: the row he reads stays within 8 px, not Following ['+JSON.stringify(c)+']',
+        c.shell&&!c.follow&&Math.abs(c.after-c.before)<=8&&!c.followAfter);
+      // Following: the keyboard comes and goes and the end stays in view.
+      el('latest').click();el('rounds-latest').click();await until(()=>api.state.follow&&bottom(),'↓ Latest');
+      box.focus();w.__vv(411,340);await sleep(400);const upEnd=bottom()&&api.state.follow;w.__vv(751,0);await sleep(800);
+      record('Following, the keyboard up then hidden: still following, the end in view',upEnd&&api.state.follow&&bottom());
+      box.blur();await sleep(200);
+    });
+
     record('no page errors, and every request went to an inert fixture route ['+fx.errors.concat(fx.unknown).join('; ')+']',
       !fx.errors.length&&!fx.unknown.length&&fx.requests.every(u=>u.startsWith('/api/')));
   }catch(e){record(e.stack||e.message,false);}

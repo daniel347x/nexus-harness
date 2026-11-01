@@ -3998,6 +3998,9 @@ above it ending at the top edge, keyboard down and up, his message arriving dire
 and with the keyboard up a short block folding under a tool row that the conversation box's own top (above the frame)
 would anchor: the round folds and the reply stays where it was; Following, a Send keeps following. The code before
 these rules fails: before the resync rule the resync checks, before the anchor rule the one-turn checks (309 px).
+Last, the keyboard hiding while he reads one turn above the newest, having scrolled there himself with it up (focus
+kept, as iOS's hide key or Wispr's ✓ leave it, and after a blur): the reply stays within 8 px, not Following; Following,
+the keyboard's coming and going keeps the end in view.
 `phone-keyboard-reading` runs the same way at Dan's iPhone page (428×751) with scroll anchoring off on the whole page,
 as on Safari ≤ 26 and as on his iPhone with iOS 27 (Chrome's anchoring hid the keyboard shell's jump from every other
 suite), and with iOS WebKit's coordinates (every box's client position counted from the visual viewport, `window.scrollY`
