@@ -272,7 +272,7 @@
         <ol id="m-rounds-list" aria-label="Rounds, oldest first: tap one to jump to it"></ol>
         <p id="m-rounds-empty" hidden>No finished round here yet.</p>
         <div class="m-rounds-foot">
-          <button id="m-rounds-seen" type="button" title="Count every round and message here as seen">Mark all seen</button>
+          <button id="m-rounds-seen" type="button" hidden title="Mark every unread round of this conversation read (Undo for 10 seconds)">Mark all read</button>
           <button id="m-rounds-latest" type="button" title="The newest message, following">↓ Latest</button>
         </div>
       </div>
@@ -294,6 +294,7 @@
   <script src="/read-aloud.js"></script>
   <script src="/refine-view.js"></script>
   <script src="/note-editor.js"></script>
+  <script src="/marks.js"></script>
   <script src="/item-stars.js"></script>
   <script src="/seen-latest.js"></script>
   <script src="/quota-halt.js"></script>

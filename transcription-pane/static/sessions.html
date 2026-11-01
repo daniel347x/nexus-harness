@@ -110,7 +110,7 @@
 <div class="rounds-head"><strong id="history-rounds-title">Rounds</strong><span id="history-rounds-summary" role="status"></span><button id="history-rounds-starred" type="button" aria-pressed="false" title="Starred rounds only" aria-label="Starred rounds only" hidden>★</button><button id="history-rounds-close" type="button" title="Close (Esc)" aria-label="Close the rounds list">✕</button></div>
 <ol id="history-rounds-list" aria-label="Rounds, oldest first: click one to jump to it"></ol>
 <p id="history-rounds-empty" hidden>No finished round here yet.</p>
-<div class="rounds-foot"><button id="history-rounds-seen" type="button" title="Count every round and message here as seen">Mark all seen</button><button id="history-rounds-latest" type="button" title="The newest turn, Following">↓ Latest</button></div>
+<div class="rounds-foot"><button id="history-rounds-seen" type="button" hidden title="Mark every unread round of this conversation read (Undo for 10 seconds)">Mark all read</button><button id="history-rounds-latest" type="button" title="The newest turn, Following">↓ Latest</button></div>
 </div>
 </section>
 <!-- 📄 View: its own column right of the conversation (glimpse.html, loaded on first use), shown only while this page's root
@@ -121,5 +121,5 @@
 <!-- ★ Starred (the ribbon's ★, the global ⋯): the ★ list (item-stars.js openList) as a pop-over; a click outside or Escape closes it. -->
 <div id="item-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="Starred messages and tool calls" hidden></div>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>
-<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/note-editor.js"></script><script src="/item-stars.js"></script><script src="/seen-latest.js"></script><script src="/quota-halt.js"></script><script src="/manager-order.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/read-aloud.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/handle-links.js"></script>
+<script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/note-editor.js"></script><script src="/marks.js"></script><script src="/item-stars.js"></script><script src="/seen-latest.js"></script><script src="/quota-halt.js"></script><script src="/manager-order.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/read-aloud.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/handle-links.js"></script>
 </body></html>
