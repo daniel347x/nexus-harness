@@ -673,6 +673,13 @@
     // The combined view's keyboard shell and thumb strip. While the text box has focus the document never scrolls (under the iOS
     // keyboard a scrolling document moves the viewport, and round 1's fixed strip, chasing it, shook): a fixed shell over the
     // visible screen scrolls inside instead, and the strip is part of that shell.
+    // From here the conversation's oldest row counts as loaded: these checks are the shell's and the strip's geometry, not
+    // paging. The fixture serves no rows above, so an edge page would only fail and add a 35 px status line under the chat
+    // (moving every landmark once it is cleared), and whether one starts hangs on when headless Chrome delivers the
+    // conversation's scroll event: while the strip drives, or within the scroll intent of the touches on the conversation
+    // below (a shell opening or closing on a short conversation at its top). That delivery shifts with unrelated listeners on
+    // the page (⌨'s pointerup moved it into the intent window), so the guard starts before the first of those touches.
+    api.state.chat.top=0;
     await sleep(40);const jThumb=el('thumb'),jConv=el('conversation'),jView=el('scroll'),jShell=el('page'),jDoc=d.scrollingElement,jConvRight=jConv.getBoundingClientRect().right;
     check('the combined view has no thumb strip while the text box is not focused, and the page is an ordinary scrolling document',d.activeElement!==box&&!jThumb.getClientRects().length&&
       w.getComputedStyle(jShell).position==='static'&&w.getComputedStyle(jView).overflowY==='visible'&&w.getComputedStyle(d.body).overflowY!=='hidden');
@@ -770,12 +777,8 @@
     w.scrollTo(0,0);box.blur();await sleep(20);box.focus();await sleep(20);box.setSelectionRange(ranges[0],ranges[1]);
     check('back where the strip checks begin: focused, the shell on, at home, the earlier range',d.body.dataset.thumb==='on'&&el('more-menu').hidden&&jAtHome()&&
       box.selectionStart===ranges[0]&&box.selectionEnd===ranges[1]);
-    // One continuous scroll through the whole view: a long conversation (tall rows), following at its newest message.
-    // From here the conversation's oldest row counts as loaded: these checks are the strip's geometry, not paging. The
-    // fixture serves no rows above, so an edge page would only fail and add a 35 px status line under the chat (moving
-    // every landmark), and whether a scroll near the top starts one hangs on when headless Chrome delivers the
-    // conversation's scroll event (while the strip drives, or within the scroll intent of an earlier touch).
-    api.state.chat.top=0;
+    // One continuous scroll through the whole view: a long conversation (tall rows), following at its newest message (the
+    // oldest row still counts as loaded, from the start of the shell checks above).
     const jTall=d.createElement('style');jTall.textContent='#m-messages > .m-row { min-height: 1200px; }';d.head.append(jTall);
     jConv.scrollTop=jConv.scrollHeight;jConv.dispatchEvent(new w.Event('scroll'));await sleep(20);
     const jMoves=[],jPtr=(type,y,id=31)=>{jThumb.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:id,pointerType:'touch',isPrimary:true,clientX:jTx,clientY:y}));
