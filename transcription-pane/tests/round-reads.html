@@ -1,0 +1,332 @@
+<!doctype html><meta charset="utf-8"><title>Round reads: a round is unread or read only by Dan's own marks — actual /m page and desktop viewer, actual marks.js, one in-memory store</title>
+<style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1000px;height:700px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
+<script>
+// U1's regressions on both devices, against the actual pages and the actual marks.js over one fake /api/marks/round-reads
+// kept HERE (the parent), so every page load (a reload, the other device) talks to the same "server":
+// R1 Following at the bottom while three rounds arrive leaves all three unread; R2 a jump to an unread round and scrolling
+// past its end leave it unread; R3 the state survives a reload and is seen by a second page on the same server. D1 a
+// worker's (Conductor's) conversation has no dot, nothing unread, a grey pill, and its ☆ still there. Each scenario
+// starts from a fresh page and a fresh store; a failed scenario is recorded and the next one still runs.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what='fixture wait',n=1200)=>{for(let i=0;i<n;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
+  const scenario=async(name,fn)=>{try{await fn();}catch(e){if(!checks.some(c=>!c.passed&&c.name===e.message))checks.push({name:name+': '+e.message,passed:false});}};
+  // ---- the store, as /api/marks/round-reads answers (round_reads.py): one document per conversation (the session part
+  // of any stamped item key), since = the baseline (a reply older than it counts read unless marked), a revision per write.
+  const T0=1760000000,SINCE=1760500000;
+  const RR={docs:{},revs:{},gets:[],posts:[],gone:false};
+  const reset=()=>{RR.docs={};RR.revs={};RR.gets=[];RR.posts=[];RR.gone=false;};
+  const sessionOf=key=>typeof key==='string'&&key.startsWith('item:')&&key.lastIndexOf('@')>5?key.slice(5,key.lastIndexOf('@')):null;
+  window.roundReads=(url,init)=>{
+    const err=(status,code)=>({status,data:{schemaVersion:1,status:code,error:code}});
+    if(RR.gone)return err(404,'missing');
+    const u=new URL(url,location.href),doc=s=>RR.docs[s]||(RR.docs[s]={}),rev=s=>String(RR.revs[s]||0);
+    const reply=s=>({schemaVersion:1,kind:'round-reads',session:s,since:SINCE,revision:rev(s),reads:JSON.parse(JSON.stringify(doc(s)))});
+    if(!init?.method||init.method==='GET'){
+      const s=sessionOf(u.searchParams.get('of'));RR.gets.push(s);if(!s)return err(400,'bad-request');
+      return u.searchParams.get('rev')===rev(s)?{status:200,data:{schemaVersion:1,kind:'round-reads',session:s,revision:rev(s),unchanged:true}}:{status:200,data:reply(s)};
+    }
+    const body=JSON.parse(init.body),s=body.session;RR.posts.push(body);
+    if(Object.keys(body.set||{}).some(k=>sessionOf(k)!==s))return err(400,'bad-request');
+    for(const [k,v] of Object.entries(body.set)){if(v===null)delete doc(s)[k];else doc(s)[k]={read:v,at:Date.now()/1000};}
+    RR.revs[s]=(RR.revs[s]||0)+1;return {status:200,data:reply(s)};
+  };
+  // No item star is saved here: the ☆ shows, nothing more.
+  window.itemStars=()=>({schemaVersion:1,revision:'1',stars:{},retainedNotes:{}});
+  // A Claude-shaped conversation whose prose rows carry the stamped item keys a reader gives them; rows added after
+  // later() are timed after the store's since (born unread), the ones before it before (read until marked).
+  const conversation=(uuid,label)=>{const E=[],session='claude:cc-'+uuid;let late=false;
+    const add=(kind,extra={})=>{const n=E.length,e={uuid:label+'-u'+n,recordRef:label+'-r'+n,scope:'main',seq:n,kind,status:'stored',text:'',calls:[],partial:false,time:(late?SINCE:T0)+n*10,...extra};
+      if((kind==='user'||kind==='assistant')&&extra.text)e.star={key:'item:'+session+'@'+label+'-u'+n,ref:'ref-'+label+'-'+n};E.push(e);return e;};
+    const reply=word=>word+' answer. '+'Words that give this reply its height on a phone screen. '.repeat(80);
+    const round=word=>{add('user',{text:'# '+word+'\nDan asks about '+word+'.'});
+      for(let i=0;i<2;i++){const k=E.length;add('assistant',{calls:[{block:0,id:'c'+k,name:'Bash',callRef:'cr'+k,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});add('user',{text:''});}
+      const text=reply(word);add('assistant',{text});add('result',{text,receipt:{subtype:'success',is_error:false}});};
+    const keyOf=word=>E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'))?.star.key;
+    return {E,session,add,round,keyOf,later(){late=true;}};};
+  const ids=n=>{const id=String(n).repeat(8)+'-'+String(n).repeat(4)+'-4'+String(n).repeat(3)+'-8'+String(n).repeat(3)+'-'+String(n).repeat(12);
+    return {uuid:id,executionId:'cc-'+id,targetRef:'target-'+id,sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}]};};
+  const host=(n,role,title)=>({source:'host',role,...ids(n),generation:1,title,createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
+  const M=host(7,'Manager','Reads Manager'),W=host(8,'Conductor','Reads Conductor');
+  window.F={M,W,EM:[],EW:[],requests:[],errors:[]};
+  // A fresh store and a fresh pair of conversations: the Manager's three rounds from before since, the Conductor's after.
+  // A round's state as the engine holds it, by its reply: true read, false unread (the code before U1 has no read: its
+  // seen-ness, false while unseen), undefined when it is not listed.
+  const roundState=(s,word)=>{const e=s.rounds?.find(r=>r.info?.reply?.head?.startsWith(word+' answer'));return e?(e.read!==undefined?e.read:e.seen):undefined;};
+  const fresh=()=>{reset();const C=conversation(M.uuid,'m');for(const word of ['Opening','Second','Third'])C.round(word);C.later();
+    const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];return C;};
+  try {
+    const base=new URL('../static/',location.href),read=async name=>{const r=await fetch(new URL(name,base));return r.ok?r.text():'';};
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,marks,itemStars,noteEditor,noteCSS]=await Promise.all([
+      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
+      'vendor/highlight.min.js','diff-view.js','marks.js','item-stars.js','note-editor.js','note-editor.css'].map(read));
+    const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
+      read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
+    let loads=0;
+    // ---------------------------------------------------------------- the phone (/m), loaded afresh on every call
+    const pmock=`
+      const fixture=parent.F;
+      addEventListener('error',e=>fixture.errors.push('phone: '+e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('phone rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
+      const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
+        setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      const reply=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+      window.fetch=async(url,init)=>{
+        url=String(url);fixture.requests.push(url);
+        if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return reply(r.data,r.status);}
+        if(url.startsWith('/api/item-stars'))return reply(parent.itemStars(url,init));
+        const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
+        const c=[fixture.M,fixture.W].find(m=>m.sessionRef===q.sessionRef||m.executionId===q.executionId||m.targetRef===q.targetRef)||fixture.M,E=c===fixture.W?fixture.EW:fixture.EM;
+        const who={source:'host',role:c.role,executionId:c.executionId,generation:c.generation,targetRef:c.targetRef,uuid:c.uuid};
+        if(url.startsWith('/api/claude/sessions'))return reply(env({sessions:[fixture.M],hasMore:false,status:'complete'}));
+        if(url.startsWith('/api/claude/state'))return reply(env({...who,capabilities:c.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false,background_tasks:{}}}));
+        if(url.startsWith('/api/claude/events')){
+          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
+          const end=Math.min(E.length,at+100),more=end<E.length;
+          return reply(env({...who,sessionRef:c.sessionRef,scopeRef:c.scopes[0].scopeRef,fileEpoch:'epoch',events:E.slice(at,end).map(e=>JSON.parse(JSON.stringify(e))),eventUpdates:[],
+            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end}));
+        }
+        throw new Error('No real transport permitted: '+url);
+      };
+    `;
+    const phone=async()=>{
+      const frame=document.getElementById('phone'),loaded=new Promise(r=>frame.onload=r);
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+'</style></head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,noteEditor,marks,itemStars,seenLatest,app+'\nfixture.phone=phoneManager;']
+          .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
+      await loaded;
+      const w=frame.contentWindow,d=w.document,api=F.phone,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest');
+      const chat=()=>api.state.viewing?api.state.viewing.chat:api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
+      const rounds=()=>api.state.rounds||{};
+      const rowOf=text=>[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.startsWith(text));
+      const has=text=>!!rowOf(text);
+      const touchTo=async top=>{conv.dispatchEvent(new w.Event('touchstart'));conv.scrollTop=top;conv.dispatchEvent(new w.Event('scroll'));await sleep(30);await until(settled);await sleep(20);};
+      const arrive=async(fn,text)=>{fn();await until(()=>has(text)&&settled(),'live '+text);await sleep(40);};
+      const list=el('rounds-list'),replies=()=>[...list.children].filter(n=>n.dataset.wake!=='you');
+      const li=word=>replies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
+      const items=()=>replies().map(n=>n.dataset.state+':'+n.querySelector('.round-line').textContent.split(' ')[0]).join();
+      // A round's state as the engine holds it: true read, false unread (old code: its seen-ness, when it has no read).
+      const state=word=>roundState(rounds(),word);
+      const dot=text=>{const n=rowOf(text)?.querySelector('.m-read');return n&&!n.hidden?n.textContent:'';};
+      const say=()=>JSON.stringify({pill:pill.textContent,lit:pill.dataset.unseen||'',above:rounds().above,below:rounds().below,total:rounds().total,follow:api.state.follow});
+      const ready=async()=>{await until(()=>api&&el('managers').children.length===1,'phone Managers');el('managers').children[0].click();
+        await until(()=>chat()?.loaded&&settled()&&has('Third answer'),'phone cold read');
+        // The store's first answer (old code has no store: nothing to wait for).
+        await until(()=>!w.opcMarks||w.opcMarks.kind('round-reads').available,'phone store',200).catch(()=>{});await sleep(40);};
+      return {w,d,api,el,conv,pill,chat,settled,rounds,rowOf,has,touchTo,arrive,list,replies,li,items,state,dot,say,ready};
+    };
+    // ---------------------------------------------------------------- the desktop viewer, loaded afresh on every call
+    const dmock=`
+      window.fixture=parent.F;
+      addEventListener('error',e=>fixture.errors.push('desktop: '+e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('desktop rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
+      const envelope=x=>({schemaVersion:1,backend:'claude',...x});
+      const row=(c,ref,title)=>({sessionRef:ref,uuid:c.uuid,title,sessionLabel:title,cwd:'/work',source:'host',role:c.role,state:'ready',lifecycle:'live',
+        executionId:c.executionId,generation:1,createdAt:1001,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+ref,label:'main'}]});
+      window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
+        if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        if(url.startsWith('/api/item-stars'))data=parent.itemStars(url,init);
+        else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[row(fixture.M,'s1','Manager-Session-1'),row(fixture.W,'s2','Conductor-1')],hasMore:false,status:'complete'});
+        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
+        else if(url.startsWith('/api/claude/events')){const E=q.sessionRef==='s2'?fixture.EW:fixture.EM;
+          data=envelope({sessionRef:q.sessionRef,scopeRef:'scope-'+q.sessionRef,fileEpoch:'epoch-'+q.sessionRef,leafRef:'leaf',targetRef:'target-'+q.sessionRef,
+            events:E.slice(-90).map(e=>JSON.parse(JSON.stringify(e))),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:false,deltaCursor:'delta'});}
+        else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
+        else throw new Error('No live request: '+url);
+        return new Response(JSON.stringify(data));};
+    `;
+    const desktop=async()=>{
+      const desk=document.getElementById('desk'),loaded=new Promise(r=>desk.onload=r);
+      desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
+        .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,noteEditor,marks,itemStars,seenLatest,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
+          .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
+      await loaded;await sleep(100);
+      const dw=desk.contentWindow,dd=dw.document,dapi=F.desk,de=id=>dd.getElementById(id),v=de('history-viewport'),badge=de('history-latest-badge');
+      const drounds=()=>dapi.state.rounds||{};
+      const drow=text=>[...de('history-events').children].find(n=>n.querySelector('.event-prose')?.textContent.startsWith(text));
+      const dscroll=async top=>{dapi.state.scrollIntent=Date.now();v.scrollTop=top;v.dispatchEvent(new dw.Event('scroll'));await sleep(60);};
+      const dpoll=async text=>{dapi.state.nextPoll=0;await until(()=>!!drow(text),'desktop '+text);await sleep(80);};
+      const dlist=de('history-rounds-list'),dpanel=de('history-rounds'),dreplies=()=>[...dlist.children].filter(n=>n.dataset.wake!=='you');
+      const dli=word=>dreplies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
+      const ditems=()=>dreplies().map(n=>n.dataset.state+':'+n.querySelector('.round-line').textContent.split(' ')[0]).join();
+      const dstate=word=>roundState(drounds(),word);
+      const ddot=text=>{const n=drow(text)?.querySelector('.event-read');return n&&!n.hidden?n.textContent:'';};
+      const dsay=()=>JSON.stringify({pill:badge.textContent,lit:badge.dataset.unseen||'',above:drounds().above,below:drounds().below,total:drounds().total,follow:dapi.state.follow});
+      const open=async(ref,last)=>{await until(()=>dapi.state.inventory?.length===2,'desktop inventory');
+        await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef===ref));
+        await until(()=>dapi.state.session?.sessionRef===ref&&!dapi.state.loading&&drow(last),'desktop open '+ref);
+        await until(()=>!dw.opcMarks||ref!=='s1'||dw.opcMarks.kind('round-reads').available,'desktop store',200).catch(()=>{});await sleep(80);};
+      return {dw,dd,dapi,de,v,badge,drounds,drow,dscroll,dpoll,dlist,dpanel,dreplies,dli,ditems,dstate,ddot,dsay,open};
+    };
+    // Both frames emptied (their timers gone) before a scenario loads its own pages.
+    const blank=async()=>{for(const id of ['phone','desk']){const f=document.getElementById(id),loaded=new Promise(r=>f.onload=r);f.srcdoc='<!doctype html><p>idle '+(++loads)+'</p>';await loaded;}};
+
+    // ================================================================ R1 · Following at the bottom: three rounds arrive
+    await scenario('phone R1',async()=>{
+      const C=fresh();await blank();const p=await phone();await p.ready();
+      check('phone R1: opened at the newest, Following, the three rounds from before since read: nothing unread '+p.say(),p.api.state.follow&&p.rounds().total===0);
+      for(const word of ['Fourth','Fifth','Sixth'])await p.arrive(()=>C.round(word),word+' answer');
+      p.conv.dispatchEvent(new p.w.Event('scroll'));await sleep(60);
+      check('phone R1: Following at the bottom while three rounds arrive leaves all three unread (each on screen in turn) '+p.say()+' '+['Fourth','Fifth','Sixth'].map(p.state).join(),
+        p.api.state.follow&&p.rounds().total===3&&['Fourth','Fifth','Sixth'].every(word=>p.state(word)===false)&&['Opening','Second','Third'].every(word=>p.state(word)===true));
+      check('phone R1: the pill counts the two unread rounds above, red; the one on screen neither above nor below '+p.say(),p.pill.dataset.unseen==='final'&&p.pill.textContent==='↑2');
+      check('phone R1: each unread reply carries a red ● after its ☆, a read one ○ ['+['Third','Fourth','Fifth','Sixth'].map(w=>p.dot(w+' answer')).join()+']',
+        ['Fourth','Fifth','Sixth'].every(word=>p.dot(word+' answer')==='●'&&p.rowOf(word+' answer').querySelector('.m-read').dataset.read==='false')&&p.dot('Third answer')==='○'&&
+        p.rowOf('Sixth answer').querySelector('.m-star')?.nextElementSibling===p.rowOf('Sixth answer').querySelector('.m-read'));
+      p.pill.click();await sleep(40);
+      check('phone R1: the list says the same ['+p.items()+'] '+p.el('rounds-summary').textContent,
+        p.items()==='read:Opening,read:Second,read:Third,first:Fourth,unread:Fifth,unread:Sixth'&&p.el('rounds-summary').textContent.startsWith('3 unread'));
+      p.el('rounds-close').click();await sleep(40);
+      check('phone R1: no write and no error on the way ['+F.errors.join('; ')+']',RR.posts.length===0&&F.errors.length===0);
+    });
+    await scenario('desktop R1',async()=>{
+      const C=fresh();await blank();const q=await desktop();await q.open('s1','Third answer');
+      check('desktop R1: opened at the newest, Following, nothing unread '+q.dsay(),q.dapi.state.follow&&q.drounds().total===0);
+      for(const word of ['Fourth','Fifth','Sixth']){C.round(word);await q.dpoll(word+' answer');}
+      q.v.dispatchEvent(new q.dw.Event('scroll'));await sleep(80);
+      check('desktop R1: Following at the bottom while three rounds arrive leaves all three unread '+q.dsay()+' '+['Fourth','Fifth','Sixth'].map(q.dstate).join(),
+        q.dapi.state.follow&&q.drounds().total===3&&['Fourth','Fifth','Sixth'].every(word=>q.dstate(word)===false)&&['Opening','Second','Third'].every(word=>q.dstate(word)===true));
+      check('desktop R1: the pill counts the two unread rounds above, red; the one on screen neither above nor below '+q.dsay(),q.badge.dataset.unseen==='final'&&q.badge.textContent==='↑2');
+      check('desktop R1: each unread reply shows its red ● just before its ☆, a read one none until hover ['+['Third','Fourth','Fifth','Sixth'].map(w=>q.ddot(w+' answer')).join()+']',
+        ['Fourth','Fifth','Sixth'].every(word=>q.ddot(word+' answer')==='●'&&q.drow(word+' answer').querySelector('.event-read').dataset.read==='false'&&
+          q.dw.getComputedStyle(q.drow(word+' answer').querySelector('.event-read')).opacity==='1')&&q.ddot('Third answer')==='○'&&
+        q.dw.getComputedStyle(q.drow('Third answer').querySelector('.event-read')).opacity==='0'&&
+        (n=>[...n.parentNode.children].indexOf(n)<[...n.parentNode.children].indexOf(n.parentNode.querySelector('.opc-star')))(q.drow('Sixth answer').querySelector('.event-read')));
+      q.badge.click();await sleep(60);
+      check('desktop R1: the panel says the same ['+q.ditems()+']',q.ditems()==='read:Opening,read:Second,read:Third,first:Fourth,unread:Fifth,unread:Sixth');
+      q.de('history-rounds-close').click();await sleep(40);
+      check('desktop R1: no write and no error ['+F.errors.join('; ')+']',RR.posts.length===0&&F.errors.length===0);
+      // The conversation's ● toggles both ways: one click read (○, written), another unread again (●, written).
+      q.drow('Sixth answer').querySelector('.event-read').click();await sleep(60);
+      check('desktop R1: a click on the conversation\'s ● marks that round read: ○, one write, the pill unchanged ↑2 '+q.dsay(),
+        q.dstate('Sixth')===true&&q.ddot('Sixth answer')==='○'&&q.drounds().total===2&&RR.posts.length===1&&JSON.stringify(RR.posts[0].set)===JSON.stringify({[C.keyOf('Sixth')]:true}));
+      q.drow('Sixth answer').querySelector('.event-read').click();await sleep(60);
+      check('desktop R1: another click marks it unread again: ●, a second write '+q.dsay(),
+        q.dstate('Sixth')===false&&q.ddot('Sixth answer')==='●'&&q.drounds().total===3&&RR.posts.length===2&&JSON.stringify(RR.posts[1].set)===JSON.stringify({[C.keyOf('Sixth')]:false}));
+    });
+
+    // ================================================================ R2 · a jump to an unread round, then scrolling past it
+    await scenario('phone R2',async()=>{
+      const C=fresh();await blank();const p=await phone();await p.ready();
+      await p.touchTo(0);
+      await p.arrive(()=>{C.round('Fourth');C.round('Fifth');C.round('Sixth');},'Sixth answer');
+      check('phone R2: three rounds finished below while scrolled up: three unread '+p.say(),p.rounds().total===3&&p.pill.textContent==='↓3');
+      p.pill.click();await sleep(40);p.li('Fifth').querySelector('.round-jump').click();await sleep(80);
+      const fifth=p.rowOf('Fifth answer');
+      check('phone R2: the jump lands on the unread round, flashed, paused '+p.say(),p.el('rounds').hidden&&fifth.classList.contains('m-flash')&&!p.api.state.follow);
+      // Read to its end (its end on screen, just inside the bottom) and on past it (its end above the screen).
+      await p.touchTo(p.conv.scrollTop+fifth.getBoundingClientRect().bottom-p.conv.getBoundingClientRect().bottom+12);
+      check('phone R2: read to its end, its end on screen: still unread '+p.say(),fifth.getBoundingClientRect().bottom<=p.conv.getBoundingClientRect().bottom&&
+        fifth.getBoundingClientRect().bottom>p.conv.getBoundingClientRect().top&&p.rounds().total===3&&p.state('Fifth')===false);
+      await p.touchTo(p.conv.scrollTop+fifth.getBoundingClientRect().bottom-p.conv.getBoundingClientRect().top+40);
+      await p.touchTo(p.conv.scrollTop+200);
+      check('phone R2: a jump to an unread round and scrolling past its end leave it unread '+p.say()+' '+['Fourth','Fifth','Sixth'].map(p.state).join(),
+        fifth.getBoundingClientRect().bottom<p.conv.getBoundingClientRect().top&&p.rounds().total===3&&['Fourth','Fifth','Sixth'].every(word=>p.state(word)===false));
+      check('phone R2: its ● still red '+p.dot('Fifth answer'),p.dot('Fifth answer')==='●');
+      p.pill.click();await sleep(40);
+      check('phone R2: reopened, the round jumped to carries the last-opened ↩, still unread ['+p.li('Fifth').querySelector('.round-meta').textContent+']',
+        p.li('Fifth').dataset.opened==='true'&&p.li('Fifth').querySelector('.round-meta').textContent.startsWith('↩ ')&&p.li('Fifth').dataset.state==='unread'&&
+        !p.li('Fourth').dataset.opened&&!p.li('Fourth').querySelector('.round-meta').textContent.startsWith('↩'));
+      p.el('rounds-close').click();await sleep(40);
+      check('phone R2: no write, no error ['+F.errors.join('; ')+']',RR.posts.length===0&&F.errors.length===0);
+    });
+    await scenario('desktop R2',async()=>{
+      const C=fresh();await blank();const q=await desktop();await q.open('s1','Third answer');
+      await q.dscroll(0);C.round('Fourth');C.round('Fifth');C.round('Sixth');await q.dpoll('Sixth answer');
+      check('desktop R2: three rounds finished below while paused: three unread '+q.dsay(),q.drounds().total===3&&q.badge.textContent==='↓3');
+      q.badge.click();await sleep(60);q.dli('Fifth').querySelector('.round-jump').click();await sleep(120);
+      const fifth=q.drow('Fifth answer');
+      check('desktop R2: the jump lands on the unread round, flashed '+q.dsay(),q.dpanel.hidden&&fifth.classList.contains('reveal-flash')&&!q.dapi.state.follow);
+      await q.dscroll(q.v.scrollTop+fifth.getBoundingClientRect().bottom-q.v.getBoundingClientRect().bottom+12);q.v.dispatchEvent(new q.dw.Event('scroll'));await sleep(60);
+      check('desktop R2: read to its end, its end on screen: still unread '+q.dsay(),fifth.getBoundingClientRect().bottom<=q.v.getBoundingClientRect().bottom&&
+        fifth.getBoundingClientRect().bottom>q.v.getBoundingClientRect().top&&q.drounds().total===3&&q.dstate('Fifth')===false);
+      await q.dscroll(q.v.scrollTop+fifth.getBoundingClientRect().bottom-q.v.getBoundingClientRect().top+40);
+      check('desktop R2: a jump to an unread round and scrolling past its end leave it unread '+q.dsay()+' '+['Fourth','Fifth','Sixth'].map(q.dstate).join(),
+        fifth.getBoundingClientRect().bottom<q.v.getBoundingClientRect().top&&q.drounds().total===3&&['Fourth','Fifth','Sixth'].every(word=>q.dstate(word)===false));
+      q.badge.click();await sleep(60);
+      check('desktop R2: reopened, the round jumped to carries ↩, still unread',q.dli('Fifth').dataset.opened==='true'&&q.dli('Fifth').querySelector('.round-meta').textContent.startsWith('↩ ')&&
+        q.dli('Fifth').dataset.state==='unread');
+      q.de('history-rounds-close').click();await sleep(40);
+      check('desktop R2: no write, no error ['+F.errors.join('; ')+']',RR.posts.length===0&&F.errors.length===0);
+    });
+
+    // ================================================================ R3 · the state survives a reload and a second page
+    await scenario('phone R3',async()=>{
+      const C=fresh();await blank();let p=await phone();await p.ready();
+      await p.touchTo(0);
+      await p.arrive(()=>{C.round('Fourth');C.round('Fifth');C.round('Sixth');},'Sixth answer');
+      // Fifth marked read by its ● in the conversation; Opening (read by default) marked unread by its ○ in the list.
+      p.rowOf('Fifth answer')?.querySelector('.m-read')?.click();await sleep(60);
+      p.pill.click();await sleep(40);p.li('Opening')?.querySelector('.round-read')?.click();await sleep(60);p.el('rounds-close').click();await sleep(40);
+      await until(()=>RR.posts.length===2,'two writes',200).catch(()=>{});
+      p=await phone();await p.ready();await sleep(60);
+      check('phone R3: reloaded, every round as Dan left it: Fifth read, Opening unread, Fourth and Sixth unread '+p.say()+' '+['Opening','Second','Third','Fourth','Fifth','Sixth'].map(p.state).join(),
+        p.rounds().total===3&&p.state('Opening')===false&&p.state('Fifth')===true&&p.state('Fourth')===false&&p.state('Sixth')===false&&p.state('Second')===true);
+      check('phone R3: the writes were exactly the two marks '+JSON.stringify(RR.posts),RR.posts.length===2&&JSON.stringify(RR.posts[0].set)===JSON.stringify({[C.keyOf('Fifth')]:true})&&
+        JSON.stringify(RR.posts[1].set)===JSON.stringify({[C.keyOf('Opening')]:false})&&RR.posts.every(b=>b.schemaVersion===1&&b.session===C.session));
+      check('phone R3: the dots after the reload ['+['Opening','Fourth','Fifth'].map(word=>p.dot(word+' answer')).join()+']',p.dot('Fifth answer')==='○'&&p.dot('Fourth answer')==='●');
+      const q=await desktop();await q.open('s1','Sixth answer');
+      check('phone R3: a second page on the same server (the desktop) sees the same state for the same keys '+q.dsay()+' '+['Opening','Second','Third','Fourth','Fifth','Sixth'].map(q.dstate).join(),
+        q.drounds().total===3&&q.dstate('Opening')===false&&q.dstate('Fifth')===true&&q.dstate('Fourth')===false&&q.dstate('Sixth')===false&&q.ddot('Fifth answer')==='○'&&q.ddot('Sixth answer')==='●');
+      check('phone R3: no error ['+F.errors.join('; ')+']',F.errors.length===0);
+    });
+    await scenario('desktop R3',async()=>{
+      const C=fresh();await blank();let q=await desktop();await q.open('s1','Third answer');
+      await q.dscroll(0);C.round('Fourth');C.round('Fifth');C.round('Sixth');await q.dpoll('Sixth answer');
+      // Sixth marked read by its ● in the conversation; Second marked unread by its ○ in the panel.
+      q.drow('Sixth answer')?.querySelector('.event-read')?.click();await sleep(60);
+      q.badge.click();await sleep(60);q.dli('Second')?.querySelector('.round-read')?.click();await sleep(60);q.de('history-rounds-close').click();await sleep(40);
+      await until(()=>RR.posts.length===2,'two writes',200).catch(()=>{});
+      q=await desktop();await q.open('s1','Sixth answer');
+      check('desktop R3: reloaded, every round as Dan left it: Sixth read, Second unread, Fourth and Fifth unread '+q.dsay()+' '+['Opening','Second','Third','Fourth','Fifth','Sixth'].map(q.dstate).join(),
+        q.drounds().total===3&&q.dstate('Second')===false&&q.dstate('Sixth')===true&&q.dstate('Fourth')===false&&q.dstate('Fifth')===false&&q.dstate('Opening')===true);
+      check('desktop R3: the writes were exactly the two marks '+JSON.stringify(RR.posts),RR.posts.length===2&&JSON.stringify(RR.posts[0].set)===JSON.stringify({[C.keyOf('Sixth')]:true})&&
+        JSON.stringify(RR.posts[1].set)===JSON.stringify({[C.keyOf('Second')]:false}));
+      const p=await phone();await p.ready();await sleep(60);
+      check('desktop R3: a second page on the same server (the phone) sees the same state '+p.say()+' '+['Opening','Second','Third','Fourth','Fifth','Sixth'].map(p.state).join(),
+        p.rounds().total===3&&p.state('Second')===false&&p.state('Sixth')===true&&p.state('Fourth')===false&&p.state('Fifth')===false&&p.dot('Sixth answer')==='○'&&p.dot('Fifth answer')==='●');
+      check('desktop R3: no error ['+F.errors.join('; ')+']',F.errors.length===0);
+    });
+
+    // ================================================================ D1 · a worker's conversation: no read state at all
+    await scenario('phone D1',async()=>{
+      fresh();await blank();const p=await phone();await p.ready();
+      p.api.openSession({type:'open-session',schemaVersion:1,session:{backend:'claude',sessionRef:W.sessionRef,scopeRef:W.scopes[0].scopeRef,executionId:W.executionId,uuid:W.uuid,
+        source:'host',title:'Reads Conductor',label:'Conductor'}});
+      await until(()=>p.api.state.viewing&&p.chat()?.loaded&&p.settled()&&p.has('Wtwo answer'),'phone Conductor read');await sleep(60);
+      const wrow=p.rowOf('Wtwo answer');
+      check('phone D1: a Conductor\'s conversation (rounds after since): no ●, nothing unread, the pill grey '+p.say(),
+        ![...p.el('messages').querySelectorAll('.m-read')].some(n=>!n.hidden)&&p.rounds().total===0&&!p.pill.dataset.unseen&&p.pill.textContent==='↓ Latest'&&
+        p.w.getComputedStyle(p.pill).backgroundColor==='rgb(42, 49, 61)');
+      check('phone D1: its ☆ still there on the reply',!!wrow.querySelector('.m-star')&&!wrow.querySelector('.m-star').hidden&&wrow.querySelector('.m-star').textContent==='☆');
+      p.pill.click();await sleep(40);
+      check('phone D1: its list has no dot and no unread round ['+p.items()+'] '+p.el('rounds-summary').textContent,!p.list.querySelector('.round-read')&&
+        p.replies().length===2&&p.replies().every(n=>n.dataset.state==='read')&&p.el('rounds-summary').textContent==='Nothing unread'&&p.el('rounds-seen').hidden);
+      p.el('rounds-close').click();await sleep(40);
+      check('phone D1: the store was never asked about the Conductor ['+RR.gets.join()+']',!RR.gets.includes('claude:cc-'+W.uuid)&&F.errors.length===0);
+    });
+    await scenario('desktop D1',async()=>{
+      fresh();await blank();const q=await desktop();await q.open('s2','Wtwo answer');
+      const wrow=q.drow('Wtwo answer');
+      check('desktop D1: a Conductor\'s conversation: no ●, nothing unread, the pill grey '+q.dsay(),
+        ![...q.de('history-events').querySelectorAll('.event-read')].some(n=>!n.hidden)&&q.drounds().total===0&&!q.badge.dataset.unseen&&q.badge.textContent==='↓ Latest');
+      check('desktop D1: its ☆ still there',!!wrow.querySelector('.opc-star')&&!wrow.querySelector('.opc-star').hidden);
+      q.badge.click();await sleep(60);
+      check('desktop D1: its panel has no dot and no unread round ['+q.ditems()+']',!q.dlist.querySelector('.round-read')&&q.dreplies().length===2&&
+        q.dreplies().every(n=>n.dataset.state==='read')&&q.de('history-rounds-summary').textContent==='Nothing unread'&&q.de('history-rounds-seen').hidden);
+      q.de('history-rounds-close').click();await sleep(40);
+      check('desktop D1: the store was never asked about the Conductor ['+RR.gets.join()+']',!RR.gets.includes('claude:cc-'+W.uuid)&&F.errors.length===0);
+    });
+  } catch(e) { checks.push({name:e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

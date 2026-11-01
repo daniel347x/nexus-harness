@@ -160,19 +160,23 @@ scrolling up by hand pauses it, and scrolling back to the
 bottom resumes it. Paused never moves the reading position and counts new turns.
 A floating **↓ Latest** pill sits at the bottom right of the conversation at all times (grey while
 nothing is new; the conversation ends in room for it, so at the newest turn it covers nothing), as on
-the phone (the same rounds, seen rule and states, below). Clicking it always opens the rounds panel
+the phone (the same rounds, read/unread rule and states, below). Clicking it always opens the rounds panel
 just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.js`: every round of the
 conversation, each of your messages its own row above its round's reply row and every row previewing its
-message's start and end, the rounds above the loaded rows read from its lean outline while the panel is open
-(📦 History uses ordinary archive pages, all its rounds seen and none under way),
-`historyOutline`; an unseen round marked **● New** as on the phone, the head's red count a click target bringing
-the first one into view; opened, and placed again at a ★ click, where you are in the conversation as on the phone (the
-row nearest at or above the one across the middle of the viewport, else the first below, focused), else at its
-newest; a ☆ per row and the ★ filter as on the phone, which never hides an unseen round): a row jumps straight to its message or round (`showTurn`, an instant scroll,
-so the rounds passed over stay unseen); its **↓ Latest** does what the toggle does (the newest turn,
-Following, which marks seen only what then comes on screen; ⟳ Reconnect on a view that stopped
-updating); **Mark all seen** counts this conversation's rounds as seen; ✕, Escape or a click outside
-only close it. The Paused label carries the same counts (*Paused · ↑1 ↓2*).
+message's start and end, the rounds above the loaded rows read from its lean outline (in a Manager conversation in
+the background as it opens, so the pill counts them too; 📦 History uses ordinary archive pages when the panel opens,
+none under way), `historyOutline`; in a Manager conversation each finished reply row's read dot in a left gutter
+(● unread, ○ read, a click toggles it) and an unread round ringed red as on the phone, the head's red count a click
+target bringing the first one into view; the round you last jumped to marked ↩; opened, and placed again at a ★
+click, where you are in the conversation as on the phone (the row nearest at or above the one across the middle of
+the viewport, else the first below, focused), else at its newest; a ☆ per row and the ★ filter as on the phone, which
+never hides an unread round): a row jumps straight to its message or round (`showTurn`, an instant scroll, no read
+state changed); its **↓ Latest** does what the toggle does (the newest turn, Following; ⟳ Reconnect on a view that
+stopped updating); **Mark all read** (a Manager conversation, once its outline is in) marks every unread round read,
+with **Undo** in a toast for about 10 s; ✕, Escape or a click outside only close it. The Paused label carries the same
+counts (*Paused · ↑1 ↓2*). In a Manager conversation a finished reply also carries its round's **●** just before its
+📝/☆ (`paintRead`: red while unread, always shown; ○ on hover while read; a click toggles it), so the ★ column at the
+far right never moves.
 Turns are told apart: your messages green, final answers (assistant prose with no tool
 call before the next user turn) red, prose inside a tool-using round an orange bar on a
 dim red ground, tool calls a gentle blue. Hovering a block lights its left bar bright blue. Claude Code stores every tool result as a `user` record whose
@@ -3187,29 +3191,33 @@ This browser-only change activates with a `/m` reload, no server restart. Each m
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; the **↓ Latest** pill is always
 on screen at the bottom right of the conversation (grey while nothing is new; the conversation ends in
 room for it, so at the newest message it covers nothing), lit as below while finished **rounds** are
-unseen; a tap on it opens the rounds sheet (below), whose own ↓ Latest returns to the newest message.
+unread; a tap on it opens the rounds sheet (below), whose own ↓ Latest returns to the newest message.
 A live round is the run of rows that ends in its end-of-turn receipt (your message or a wake-up such as a
 doorbell, a timer or a finished worker; its tool calls; its final reply); `static/seen-latest.js` keeps
-each conversation's rounds in this page's memory by the closing row's uuid (a reload starts fresh). In 📦 History,
+each conversation's rounds in this page's memory by the closing row's uuid. In 📦 History,
 OpenCode's stored `turnEnd` makes the boundaries exact; a body without that marker uses the reply-without-tools
 heuristic. Claude History uses that heuristic too, closing an unfinished run at the next user or task turn;
-an occasional merged or split Claude round is fine for this map. Every History round counts as seen, so its pill
-is grey, no round is shaded as unseen and none is under way. A row
-counts as seen once its end has been on screen (a zero-height `.seen-end` marker at each row's end,
-watched by one IntersectionObserver), and a round once the end of its final reply has (a round with no
-final reply, an interrupted turn: its last row). Only what was really on screen counts: ↓ Latest, a
-jump to a round, Following and reaching the end mark nothing else seen, and nothing becomes seen while
-the conversation is not displayed (the maximized text box, another tab, a hidden page, the rounds sheet
-over it), arrivals while Following included. Rows that arrive from the live tail are new unless their end is on screen; everything the
-view loads otherwise (the opening page after a load or a conversation switch, continuation pages,
-earlier history filled in above) counts as seen, but a round already unseen stays unseen when its rows
-are read again (⤒ First, a resync, a turn opened from View). A seen row that grows past the view (a
-streaming reply) is new again until its new end has been on screen. The pill counts unseen finished
-rounds above (**↑2**) and below (**↓1**), with **⋯** while a round is still under way: **red** (the
-final-answer red) while any finished round is unseen, amber **⋯ ↓** while only the round under way
-has new rows below, the grey **↓ Latest** otherwise; it pulses ~5 s as new material arrives and
-as it turns red. A reply just before a receipt stays final (red) whatever the next round does first, so
-a wake-up's tool calls never turn the unseen answer before it orange. The same on the desktop viewer, in ☀ glare mode, and with no layout shift.
+an occasional merged or split Claude round is fine for this map (a split can show one extra unread round: one tap).
+**Read and unread are yours alone** (the marks layer's first kind, `static/marks.js` over `/api/marks/round-reads`,
+kept in the Manager Library's `app-marks/round-reads/`): a finished round arrives **unread** and becomes read only when
+you tap its dot (in the sheet, or the ● after its reply's ☆ in the conversation), **Mark all read**, or Undo; another
+tap makes it unread again. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
+switching devices never change it; it is the same in 📦 History (the same reply item keys), survives a reload, and the
+other device reads it within about 10 s. Rounds whose reply is older than the store's baseline (`since`, written the
+first time the pane served it) count as read. **Only Manager conversations have read state** (`managerChat` on the
+phone, `managerConversation` on the desktop: the selected Manager, a viewed session opened as a Manager, or its 📦
+History copy): a Conductor's, worker's, seat's, helper's, fork's or subagent's conversation shows no dots, counts
+nothing unread and keeps the pill grey (its amber and pulse unchanged), and so does any conversation whose role cannot
+be told; ☆ stars, notes and 📝/✎ are unchanged everywhere. A pane server from before the marks layer answers 404:
+then nothing is unread and no dot shows until its restart. Separately, rows that arrive from the live tail while
+their end is off screen are **new** (a zero-height `.seen-end` marker at each row's end, watched by one
+IntersectionObserver): that lights the pill amber **⋯ ↓** while the round under way has new rows below, and pulses it;
+it never decides a round's read state. The pill counts unread finished rounds above (**↑2**) and below (**↓1**), with
+**⋯** while a round is still under way: **red** (the final-answer red) while any finished round is unread, amber
+**⋯ ↓** while only the round under way has new rows below, the grey **↓ Latest** otherwise; it pulses ~5 s as new
+material arrives and as it turns red. A reply just before a receipt stays final (red) whatever the next round does
+first, so a wake-up's tool calls never turn the unread answer before it orange. The same on the desktop viewer, in ☀
+glare mode, and with no layout shift.
 **A tap on the pill always opens the rounds sheet** (never a jump), a bottom sheet over the visible
 screen (`setRounds` in `m.js`; the list is `seen-latest.js` `paintRounds`): oldest first, every round of
 the conversation and the one under way: each of your messages its own row on your messages' green (💬 You
@@ -3221,46 +3229,50 @@ summary; ⓘ a notice), its tool calls and its
 time. Every row previews its message's start and end: a short message whole; a longer one (more than six
 lines there) its first three lines, a very small ⋯ row and its last three (a message read from the outline past
 2000 characters carries its end as `textEnd`; from a pane server without it, its start and the ⋯ alone).
-**An unseen round is marked as one unit:** its reply row carries a solid red **● New** tag at the start of its
-head, a full red ring and a deep red ground (the first unseen's ring thicker and brighter), and your message row
-in that round keeps its green but wears a red **●** and the same red ring; seen rows have neither, and the head
-says how many in red (*1 unseen above*). So it never reads as an ordinary answer's faint red bar.
+**The read dot and an unread round:** in a Manager conversation each finished round's reply row has its dot in a
+36 px gutter at its left, the row's full height (**●** red while unread, **○** dim while read; one tap toggles it;
+every other row keeps the gutter empty, so the rows stay aligned). An unread round is marked as one unit: its reply
+row a full red ring and a deep red ground (the first unread's ring thicker and brighter), and your message row in that
+round keeps its green but wears the same red ring; read rows have neither, and the head says how many in red (*1
+unread above*). So it never reads as an ordinary answer's faint red bar. The round you last jumped to shows a thin
+blue edge and ↩ before its time (this page's memory, per conversation).
 **It opens where you are** (`seen-latest.js` `placeRounds`, at `m.js` `readingPlace`): on the listed row nearest
 at or above the conversation row across the middle of what you read (where a round tapped in the sheet lands), else
 the first listed row below it, placed near the list's top with the rows after it in view; so a round tapped, read
 and the sheet reopened finds you on that round, the next one below. A ★ tap places the list by the same rule; from the
-maximized text box's pill, the place is where the conversation was as the box was maximized. The first unseen round
+maximized text box's pill, the place is where the conversation was as the box was maximized. The first unread round
 no longer decides it: a tap on the head's red count brings it into view (from your message above it). A round
 arriving while it is open is added below, and rounds read into it above keep what is in view where it is. **The whole
-conversation:** while the sheet is open, the rows above the loaded window (and past it after ⤒ First or
-a round read around its position) are read as lean pages for live conversations (`phoneOutline` in `m.js`: the conversation's
+conversation:** the rows above the loaded window (and past it after ⤒ First or a round read around its position) are
+read as lean pages for live conversations, in a Manager conversation in the background as it opens (so the pill
+counts every unread round), otherwise while the sheet is open (`phoneOutline` in `m.js`: the conversation's
 `/api/claude/events` or `/api/opencode/events` with `lean=1`, by position, a few small requests for a few
 hundred rows; on the server `lean_rows.py` keeps what the rounds read, cuts long text and drops tool
 bodies). History reads its ordinary `/api/history/events` pages by `fromSeq` through the conversation's end
-(no `lean=1`, no extra index or store). `seen-latest.js` runs the same round code over either outline: those rounds are listed, born seen (a
-read is not an arrival: the outline never lights the pill, and a round already unseen stays unseen until
-really seen), and a tap on one reads the window around it. A pane server without lean pages (before its
+(no `lean=1`, no extra index or store). `seen-latest.js` runs the same round code over either outline: those rounds
+are listed with their own read state, and a tap on one reads the window around it. A pane server without lean pages (before its
 restart) answers 400 and the sheet quietly lists the loaded rounds, as before. With the item-stars store
 (`opcItemStars`) every row has its own **☆** (★ once starred: the same record as the ☆ on that message in
 the conversation): your message's row stars your message, a reply row the round's final reply; and the
 sheet's head a **★** filter listing only individually starred rows, never their unstarred question or reply,
-except that an unseen round always stays listed (the filter, remembered until the page reloads, never hides what the
-pill counts); a row unstarred while it is open stays listed until the filter is toggled or the sheet reopened; with no store,
+except that an unread round always stays listed (open threads: the filter, remembered until the page reloads, never
+hides what the pill counts); a row unstarred while it is open stays listed until the filter is toggled or the sheet reopened; with no store,
 neither shows. In History these are the same native-id item stars and
-the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. Seen-ness stays in
-this page's memory: a reload starts fresh. A tap on a row closes the sheet and jumps straight to it
+the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. A tap on a row closes
+the sheet and jumps straight to it
 (`phoneShowTurn`): an instant scroll that puts that message of yours, or the round's final reply (no final reply: its last row; the round
 under way: its first reply row) in the middle of what is on screen of the conversation, a reply taller than
-that from its top, and flashes it, so the rounds passed over stay unseen; a maximized text box gives
+that from its top, and flashes it, no read state changed; a maximized text box gives
 the conversation back first, and a round no longer loaded is read again from 20 rows before it, as
 View's Show in conversation does. The sheet's **↓ Latest** is the old jump to the newest, Following;
-**Mark all seen** counts this conversation's rounds and rows as seen; **Close**, a tap outside the
+**Mark all read** (a Manager conversation, once its outline is in) marks every unread round read, with **Undo** in a
+toast for about 10 s; **Close**, a tap outside the
 sheet or Escape only close it, the conversation, the keyboard and the text box exactly as they were.
 Its taps keep the keyboard while it is up and hold the keyboard shell still, as the text box's own
 buttons do. With the text box maximized, where the conversation is not on screen, the same rounds show
 as a small pill over the editor's top right corner beside the thumb margin, counted without layout:
-**2 new** (red) for finished rounds not yet seen, **⋯** while one is under way (amber while its rows are
-unseen), a grey **Rounds** otherwise (it is always there); it pulses as material arrives, and its tap opens the same sheet, keyboard and caret kept. Only a
+**2 unread** (red) for unread finished rounds, **⋯** while one is under way (amber while its rows are
+new), a grey **Rounds** otherwise (it is always there); it pulses as material arrives, and its tap opens the same sheet, keyboard and caret kept. Only a
 window that reaches the conversation's end has a round under way (after ⤒ First or a round read around
 its position, the last rows' receipt lies beyond it). **⤒ First** (just left of ⋯) is the desktop's ⤒ First: it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page) and holds it

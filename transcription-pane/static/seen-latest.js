@@ -261,7 +261,7 @@
         const at = entry.node ? where(entry.node) : null;
         if (at === 'above') above++; else if (at === 'below') below++;
         else if (!entry.node) (entry.info.epoch !== epoch || entry.info.seq < lo ? above++ : below++);
-        else loose.push(entry);  // loaded but not on a displayed screen (a hidden view, Tools only)
+        else if (at !== 'in') loose.push(entry);  // loaded but not on a displayed screen (a hidden view, Tools only); on screen: neither
       }
       if (loose.length && on) {
         const v = viewport.getBoundingClientRect();
@@ -276,16 +276,17 @@
     }
     return Object.freeze({enabled: true, track, quiet, isSeen, below, tally, rounds});
   }
-  // The pill's lit states, per ROUND: red (data-unseen="final") while any completed round is unread, the accent amber
-  // (data-unseen="true") while none is unread but the streaming round has new rows below, else plain (the pages' grey;
-  // the pill stays on screen to open the rounds list). Its label counts unread completed rounds above (↑N) and below
-  // (↓N), and ⋯ while a round streams in; compact (no layout: the phone's maximized text box, the conversation not on
-  // screen) counts them all as "N unread", ⋯ while one streams in, amber while only that round has new rows. Turning red
-  // pulses on its own. The click (opening the rounds list) is the page's.
+  // The pill's lit states, per ROUND: red (data-unseen="final") while any completed round is unread (D2: wherever it
+  // is), the accent amber (data-unseen="true") while none is unread but the streaming round has new rows below, else
+  // plain (the pages' grey; the pill stays on screen to open the rounds list). Its label counts unread completed rounds
+  // above (↑N), on screen (●N) and below (↓N), and ⋯ while a round streams in; compact (no layout: the phone's maximized
+  // text box, the conversation not on screen) counts them all as "N unread", ⋯ while one streams in, amber while only
+  // that round has new rows. Turning red pulses on its own. The click (opening the rounds list) is the page's.
+  const onScreen = s => Math.max(0, s.total - s.above - s.below);
   function paintBadge(button, rounds, plain, {compact = false} = {}) {
-    const s = rounds || none, done = compact ? s.total : s.above + s.below, parts = [];
+    const s = rounds || none, done = s.total, here = onScreen(s), parts = [];
     if (compact) { if (s.total) parts.push(s.total + ' unread'); }
-    else { if (s.above) parts.push('↑' + s.above); if (s.below) parts.push('↓' + s.below); }
+    else { if (s.above) parts.push('↑' + s.above); if (here) parts.push('●' + here); if (s.below) parts.push('↓' + s.below); }
     if (s.streaming) parts.push(parts.length || compact ? '⋯' : '⋯ ↓');
     const label = parts.length ? parts.join(' ') : plain, lit = done > 0 ? 'final' : (compact ? s.fresh : s.working) ? 'true' : '';
     const was = button.dataset.unseen;
@@ -293,7 +294,7 @@
     if (lit) button.dataset.unseen = lit; else { delete button.dataset.unseen; stopPulse(button); }
     if (lit === 'final' && was !== 'final') pulseBadge(button);
     const say = n => n + (n === 1 ? ' unread round' : ' unread rounds');
-    const where = compact ? (s.total ? [say(s.total)] : []) : [s.above && say(s.above) + ' above', s.below && say(s.below) + ' below'].filter(Boolean);
+    const where = compact ? (s.total ? [say(s.total)] : []) : [s.above && say(s.above) + ' above', here && say(here) + ' on screen', s.below && say(s.below) + ' below'].filter(Boolean);
     button.setAttribute('aria-label', [...where, s.streaming && 'a round under way'].filter(Boolean).join(', ') + (where.length || s.streaming ? ': ' : '') + 'open the rounds list');
   }
   // A short attention pulse (about 5 s), restarted each time new material arrives.
@@ -304,9 +305,10 @@
   }
   function stopPulse(button) { clearTimeout(pulses.get(button)); pulses.delete(button); delete button.dataset.pulse; }
   const clock = t => Number.isFinite(t) ? new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '';
-  // The rounds list's one-line summary: "2 unread below · one under way", "1 unread · ↑1 ↓1"… or "Nothing unread".
+  // The rounds list's one-line summary: "2 unread below · one under way", "2 unread · ↑1 ●1"… or "Nothing unread".
   function summary(rounds) {
-    const s = rounds || none, where = s.above && s.below ? ' · ↑' + s.above + ' ↓' + s.below : s.above ? ' above' : s.below ? ' below' : '';
+    const s = rounds || none, here = onScreen(s), kinds = [s.above && '↑' + s.above, here && '●' + here, s.below && '↓' + s.below].filter(Boolean);
+    const where = kinds.length > 1 ? ' · ' + kinds.join(' ') : s.above ? ' above' : s.below ? ' below' : here ? ' on screen' : '';
     return [s.total ? s.total + ' unread' + where : 'Nothing unread', s.streaming && 'one under way'].filter(Boolean).join(' · ');
   }
   // Mark all read's Undo: a short toast ("Marked N read · Undo") for about UNDO_MS; Undo calls undo() once and closes it.
