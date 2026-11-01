@@ -6,12 +6,13 @@
 // It also draws the ★ Starred list (openList) for both pages; each page supplies its own read-only reveal. A note
 // (noteOf) belongs to a starred or an unstarred (retained) item alike, and is edited in the Edit Note window (editNote);
 // noteLine shows it on the item's own row or tool bar in the conversation, and noteButton's 📝 beside a starred item's ★
-// opens the window while it has none yet, both under the page's reading guard (holdReading).
+// opens the window while it has none yet, both under the page's reading guard (holdReading). Every note shown whole renders
+// as Markdown (renderNote); the window's Refine reads the item's own conversation (its context: the note-context route).
 (function () {
   'use strict';
   const ROUTE = '/api/item-stars', CADENCE_MS = 10000, NOTE_LINE = 'opc-item-note';
   const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), lines = new Set(), queues = new Map();
-  const lineOf = new WeakMap();
+  const lineOf = new WeakMap(), noteRenders = new Map();  // noteRenders: a note's text → its rendered nodes (renderNote)
   let revision = null, loaded = false, gone = false, timer = null, contextOf = null, noteNode = null, noteTimer = null, ready = null, guard = null;
   let retainedKnown = false;  // an older pane server sends no retainedNotes: an unstarred entry then keeps the note it had
   const readyOnce = new Promise(resolve => { ready = resolve; });
@@ -149,17 +150,48 @@
   // beside a starred item's ★ while it has none yet (noteButton). One registry (lines) holds both: each entry answers what
   // it should show now (want) and paints it (show).
   function lineNote(entry) { const star = entry.star(); return api.available && validStar(star) ? noteOf(star.key) : ''; }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.renderNote,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Every note shown whole renders as Markdown here (the conversation's note lines, the ★ list, and sessions.js's session-note block): opcMessageMarkdown.render with breaks (a dictated line break stays a line break), sanitized, links in a new tab, class opc-note-md for the note's own scaled headings and tight margins; without the renderer, the exact text. Rendered once per note text and cloned for each drawing (the Programs tree redraws often); a node already showing that text is left alone, so a selection in it survives. Display only: the stored note and the Edit Note window keep the source.,
+  // ]
+  function renderNote(node, text) {
+    const source = String(text ?? ''), doc = node.ownerDocument, md = globalThis.opcMessageMarkdown;
+    node.classList.add('opc-note-md');
+    if (node._noteSource === source) return node;
+    node._noteSource = source;
+    if (!md?.render) { node.textContent = source; node.dataset.rendering = 'text'; return node; }
+    let made = noteRenders.get(source);
+    if (!made || made.ownerDocument !== doc) {
+      made = doc.createElement('div'); md.render(made, source, true, {breaks: true});
+      if (noteRenders.size >= 200) noteRenders.clear();
+      noteRenders.set(source, made);
+    }
+    node.replaceChildren(...[...made.childNodes].map(child => child.cloneNode(true)));
+    node.dataset.rendering = made.dataset.rendering;
+    if (made.title) node.title = made.title; else node.removeAttribute('title');
+    return node;
+  }
+  // A link in a note line opens in a new tab, as the renderer marks it; the click's own default stays held, so the press
+  // never reaches what the line sits in (a phone tool bar's summary would open or close). True when it was a link.
+  function openNoteLink(event) {
+    const link = event.target?.closest?.('a[href]');
+    if (!link || !event.currentTarget?.contains?.(link)) return false;
+    (link.ownerDocument.defaultView || globalThis).open(link.href, '_blank', 'noopener,noreferrer');
+    return true;
+  }
   function paintLine(entry, note = lineNote(entry)) {
     if (entry.value === note) return;
     entry.value = note;
     if (note && !entry.text) {  // built on its first note: a row with none is one hidden element
-      entry.text = document.createElement('span'); entry.text.className = 'opc-item-note-text';
+      entry.text = document.createElement('div'); entry.text.className = 'opc-item-note-text';
       const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'opc-item-note-edit';
       edit.title = 'Edit this note (the Edit Note window)'; edit.setAttribute('aria-label', 'Edit note');
       edit.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); editFrom(entry); });
       entry.node.append(entry.text, edit);
     }
-    if (entry.text && entry.text.textContent !== note) entry.text.textContent = note;  // whole, its line breaks kept (CSS)
+    if (entry.text && note) renderNote(entry.text, note);  // whole, as Markdown, its line breaks kept
     entry.node.hidden = !note;
   }
   // 📝 is offered on a starred item (a star still being saved included) with no note yet, where the page has the window.
@@ -225,12 +257,12 @@
   //   id=opc-pane@opcItemStars.noteLine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A conversation row's or tool bar's note line beside button(star), in one registry with noteButton's 📝: yellow, whole, its line breaks kept, shown only while noteOf(key) is non-empty (a starred or retained item; never a call never starred), with a ✎ that opens the Edit Note window (editNote; for a retained call the row's hint {kind, tool, status | role} titles it). Each store change repaints every line by its key; a row that left the page drops out. A row with no note costs one lookup: no request, no scan of the conversation, and one hidden element. A click, a tap or a selection on it never reaches what it sits in (a phone tool bar's summary never opens or closes). Changes apply under the page's holdReading guard, so Following stays pinned and the line being read stays put; paintNote repaints one line when its row repaints.,
+  //   comment=A conversation row's or tool bar's note line beside button(star), in one registry with noteButton's 📝: yellow, whole, rendered as Markdown (renderNote: its line breaks kept), shown only while noteOf(key) is non-empty (a starred or retained item; never a call never starred), with a ✎ that opens the Edit Note window (editNote; for a retained call the row's hint {kind, tool, status | role} titles it). Each store change repaints every line by its key; a row that left the page drops out. A row with no note costs one lookup: no request, no scan of the conversation, and one hidden element. A click, a tap or a selection on it never reaches what it sits in (a phone tool bar's summary never opens or closes); a link in it opens in a new tab (openNoteLink). Changes apply under the page's holdReading guard, so Following stays pinned and the line being read stays put; paintNote repaints one line when its row repaints.,
   // ]
   function noteLine(star, hint = null, className = '') {
     const node = document.createElement('div'), entry = {node, star, hint, seen: false, value: null, text: null};
     node.className = NOTE_LINE + (className ? ' ' + className : ''); node.hidden = true;
-    node.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); });
+    node.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); openNoteLink(event); });
     entry.want = () => lineNote(entry); entry.show = note => paintLine(entry, note);
     return register(entry);
   }
@@ -310,13 +342,13 @@
   //   id=opc-pane@opcItemStars.editNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line; Save waits for a star of that key still being saved (a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply. A failed save keeps the window open with the text and says why. False where the page has no editor or no item store.,
+  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for a star of that key still being saved (a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply. A failed save keeps the window open with the text and says why. False where the page has no editor or no item store.,
   // ]
   function editNote(key, entry = null) {
     const editor = noteEditor();
     if (!editor || !api.available || typeof key !== 'string' || !key.startsWith('item:')) return false;
     const e = entry || stars.get(key) || {};
-    return editor.open({title: '📝 Note · ' + what(e), subtitle: place(e), text: noteOf(key, e.note), key,
+    return editor.open({title: '📝 Note · ' + what(e), subtitle: place(e), text: noteOf(key, e.note), key, context: {item: key},
       save: text => (queues.get(key) || Promise.resolve()).then(() => saveNote(key, text))});
   }
   function body(key) { return call(ROUTE + '?' + new URLSearchParams({key})); }
@@ -607,14 +639,25 @@
     head.title = open ? 'Close this entry' : 'Open it: the saved copy, kept whole when you starred it, and its buttons';
     const line = el('span', undefined, 'opc-stars-line'); line.append(el('span', what(entry), 'opc-stars-what'), el('span', clock(entry.time), 'opc-stars-when'));
     head.append(line, el('span', entry.excerpt || '(no text)', 'opc-stars-excerpt'), el('span', place(entry) + (off ? ' · unstarred' : ''), 'opc-stars-where'));
-    // The note, whole and multi-line, on every entry, opened or not (a starred one's, or an unstarred one's kept note).
-    const note = noteOf(key, entry.note);
-    if (note) head.append(el('span', '📝 ' + note, 'opc-stars-note'));
-    head.addEventListener('click', () => {
+    const toggle = () => {
       if (list.open.has(key)) list.open.delete(key); else { list.open.add(key); loadBody(key); }
       paintList(true);
-    });
+    };
+    head.addEventListener('click', toggle);
     li.append(head);
+    // The note, whole and rendered as Markdown, on every entry, opened or not (a starred one's, or an unstarred one's kept
+    // note), just under the head, outside its button, so its links open and its text can be selected; a plain tap on it
+    // opens or closes the entry as the head does.
+    const note = noteOf(key, entry.note);
+    if (note) {
+      const shown = el('div', undefined, 'opc-stars-note'), text = renderNote(el('div', undefined, 'opc-stars-note-text'), note);
+      shown.append(text);
+      shown.addEventListener('click', event => {
+        if (openNoteLink(event)) { event.preventDefault(); return; }
+        if (!selecting(shown)) toggle();
+      });
+      li.append(shown);
+    }
     // Collapsed, an entry is its head alone; opened, its saved copy's reader, then its own buttons.
     if (!open) return li;
     const got = list.bodies.get(key);
@@ -647,7 +690,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first; each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and multi-line. A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
+  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first; each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and rendered as Markdown (renderNote; under the head, outside its button: links open, text selects, a plain tap toggles the entry). A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
   // ]
   function openList({host, scope = 'all', here = null, show = null, onClose = null} = {}) {
     if (!host) return false;
@@ -702,7 +745,7 @@
   const api = {available: false, isStarred, set, subscribe, refresh,
     // A's own members (not the A ↔ B interface): the painter, the ★ list and its reads. ready settles with `available`
     // once the store first answers (true) or an older server's 404 (false).
-    button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, editNote, resolve, showNote, ready: readyOnce,
+    button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, editNote, renderNote, resolve, showNote, ready: readyOnce,
     noteLine, noteButton, paintNote, holdReading, noteLines: () => [...lines].filter(entry => !entry.add).map(entry => entry.node),
     noteButtons: () => [...lines].filter(entry => entry.add).map(entry => entry.node),
     openList, closeList: () => closeList(), listOpen: () => !!list,

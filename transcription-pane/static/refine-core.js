@@ -77,9 +77,9 @@
   //   id=opc-pane@buildRefineRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Assemble unchanged prompt text plus Anthropic history blocks from UTF16 boundaries; cache before the closing history wrapper and volatile dictionary/draft/transcription; the fixed read-only wrappers around the target are Refine's draft before/after by default, or the caller's own (Read Aloud: the message spoken so far / the rest still to rewrite); no page state or target cropping.,
+  //   comment=Assemble unchanged prompt text plus Anthropic history blocks from UTF16 boundaries; cache before the closing history wrapper and volatile dictionary/draft/transcription; the fixed read-only wrappers around the target are Refine's draft before/after by default, or the caller's own (Read Aloud: the message spoken so far / the rest still to rewrite; a note: the note before/after the selection). `between`: read-only blocks after the history and before the draft, in order (a note's noted item, the chat after it, NOTE MODE: noteContext); a leading run marked stable joins the cached prefix, whose one breakpoint then moves from the history's end to the end of that run. No page state or target cropping.,
   // ]
-  function buildRequest({ transcription, parts, history = '', historyBoundaries, draftBefore = '', draftAfter = '', dictionaryTerms = [], wrappers = null }) {
+  function buildRequest({ transcription, parts, history = '', historyBoundaries, draftBefore = '', draftAfter = '', dictionaryTerms = [], wrappers = null, between = [] }) {
     history = history.trim() ? history : '';
     draftBefore = draftBefore.trim() ? draftBefore : '';
     draftAfter = draftAfter.trim() ? draftAfter : '';
@@ -87,7 +87,10 @@
     const [beforeWrap, beforeSlot] = wrappers?.before || [REFINE_DRAFT_BEFORE_PREAMBLE, '{{draft_before}}'];
     const [afterWrap, afterSlot] = wrappers?.after || [REFINE_DRAFT_AFTER_PREAMBLE, '{{draft_after}}'];
     const context = history ? substitute(parts.context, { '{{context}}': history }) + '\n\n' : '';
-    const user = context
+    const middle = (Array.isArray(between) ? between : []).filter(block => typeof block?.text === 'string' && block.text.trim());
+    let stable = 0;  // the length of the leading stable run, each block with its separator
+    for (const block of middle) { if (!block.stable) break; stable += block.text.length + 2; }
+    const user = context + middle.map(block => block.text + '\n\n').join('')
       + (draftBefore ? substitute(beforeWrap, { [beforeSlot]: draftBefore }) + '\n\n' : '')
       + protectedBlock(transcription, dictionaryTerms) + substitute(parts.transcription, { '{{transcription}}': transcription }) + '\n\n'
       + (draftAfter ? substitute(afterWrap, { [afterSlot]: draftAfter }) + '\n\n' : '')
@@ -113,8 +116,32 @@
     }
     // Separators belong to the following block. The closing wrapper cannot be cached on
     // the last history turn: it would move when history grows and destroy that boundary.
-    anthropicUser.push({ type: 'text', text: user.slice(anthropicUser.length ? prefix.length : 0) });
-    return { system: parts.system, user, anthropicUser, transcription, history, draftBefore, draftAfter };
+    const from = anthropicUser.length ? prefix.length : 0;
+    if (stable) {
+      // A note's history ends at its item and never grows, and the item never changes: the cached prefix runs through
+      // the stable blocks instead (still one breakpoint here, so at most three with the system's and the memo's).
+      const to = context.length + stable - 2;
+      if (anthropicUser.length) delete anthropicUser.at(-1).cache_control;
+      anthropicUser.push({ type: 'text', text: user.slice(from, to), cache_control: { ...ANTHROPIC_CACHE } });
+      anthropicUser.push({ type: 'text', text: user.slice(to) });
+    } else anthropicUser.push({ type: 'text', text: user.slice(from) });
+    return { system: parts.system, user, anthropicUser, transcription, history, draftBefore, draftAfter, between: middle.map(block => block.text) };
+  }
+
+  // @beacon[
+  //   id=opc-pane@noteRefineContext,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The Edit Note window's request wrappers for buildRequest: `between` = THE NOTED ITEM (stable, so cached with the history before it), CHAT AFTER THE ITEM, then NOTE MODE (always: the text is a note Dan writes for himself about the item, not a message to another agent; same cleanup, the emoji line kept; heading guidance for notes in place of the lead-heading rule), and `wrappers` = the note before / after the selection. Fixed read-only wrappers from refine-defaults.js, never editable parts, so saved prompt overrides keep working. kind: item (its item read, else unread) or session.,
+  // ]
+  function noteContext({ item = '', after = '', kind = 'item' } = {}) {
+    item = String(item || ''); after = String(after || '');
+    const subject = kind === 'session' ? REFINE_NOTE_SUBJECTS.session : item.trim() ? REFINE_NOTE_SUBJECTS.item : REFINE_NOTE_SUBJECTS.unread;
+    const between = [];
+    if (item.trim()) between.push({ text: substitute(REFINE_NOTE_ITEM_PREAMBLE, { '{{noted_item}}': item }), stable: true });
+    if (after.trim()) between.push({ text: substitute(REFINE_NOTE_AFTER_ITEM_PREAMBLE, { '{{chat_after}}': after }) });
+    between.push({ text: substitute(REFINE_NOTE_MODE_PREAMBLE, { '{{note_subject}}': subject }) });
+    return { between, wrappers: { before: [REFINE_NOTE_BEFORE_PREAMBLE, '{{draft_before}}'], after: [REFINE_NOTE_AFTER_PREAMBLE, '{{draft_after}}'] } };
   }
 
   // @beacon[
@@ -489,7 +516,7 @@
     throw lastErr || new Error('Refine request failed');
   }
 
-  globalThis.opcRefineCore = Object.freeze({ buildRequest, passage, callOnce, callWithRetry,
+  globalThis.opcRefineCore = Object.freeze({ buildRequest, noteContext, passage, callOnce, callWithRetry,
     refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, protectedBlock, responseText, incompleteResponse,
     readAnthropicStream, estimateAnthropicCost, cacheSummary });
 })();

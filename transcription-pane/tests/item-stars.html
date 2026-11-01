@@ -246,14 +246,32 @@
     const noteBox=editor().querySelector('textarea');noteBox.value='ask about flaky tests\nand the retry count';noteBox.dispatchEvent(new w.Event('input',{bubbles:true}));
     // A background index change repaints the list under the window (another entry's note arrives): the text is untouched.
     PS.stars[bKey].note='background edit';PS.rev++;await w.opcItemStars.refresh();await sleep(30);
-    check('phone: the list repainting under the window leaves its text alone',item(bKey)?.querySelector('.opc-stars-note')?.textContent==='📝 background edit'&&
+    // An entry's note as it reads: rendered as Markdown under the head, outside its button (innerText: line breaks kept).
+    const starsNote=li=>li?.querySelector(':scope > .opc-stars-note > .opc-stars-note-text')?.innerText.replace(/\n+$/,'') ?? null;
+    check('phone: the list repainting under the window leaves its text alone',starsNote(item(bKey))==='background edit'&&
       w.opcNoteEditor.text()==='ask about flaky tests\nand the retry count'&&d.activeElement===editor()?.querySelector('textarea'));
     delete PS.stars[bKey].note;PS.rev++;await w.opcItemStars.refresh();await sleep(10);
     const notePosts=PS.posts.length;editor().querySelector('.opc-note-save').click();await until(()=>!editor()&&item(userKey)?.querySelector('.opc-stars-note'),'note');
     const shownNote=item(userKey).querySelector('.opc-stars-note');
     check('phone: Save posts the note once, multi-line, and the entry shows it whole on two lines ['+JSON.stringify(shownNote.textContent)+']',PS.posts.length===notePosts+1&&
-      PS.posts.at(-1).note==='ask about flaky tests\nand the retry count'&&shownNote.textContent==='📝 ask about flaky tests\nand the retry count'&&
-      w.getComputedStyle(shownNote).whiteSpace==='pre-wrap'&&shownNote.getBoundingClientRect().height>25);
+      PS.posts.at(-1).note==='ask about flaky tests\nand the retry count'&&starsNote(item(userKey))==='ask about flaky tests\nand the retry count'&&
+      shownNote.querySelector('.opc-stars-note-text').dataset.rendering==='markdown'&&!item(userKey).querySelector('.opc-stars-head .opc-stars-note')&&
+      shownNote.getBoundingClientRect().height>25);
+    // A note's Markdown in the list: a heading and a list; its link opens in a new tab and never toggles the entry; a plain
+    // tap on the note opens or closes the entry as its head does.
+    PS.stars[bKey].note='# Flaky tests\n- ask about [retries](https://example.com/r)\n- and timeouts';PS.rev++;await w.opcItemStars.refresh();await sleep(30);
+    const opened=[],realOpen=w.open;w.open=(...args)=>{opened.push(args);return null;};
+    const bNote=()=>item(bKey)?.querySelector(':scope > .opc-stars-note .opc-stars-note-text'),wasOpen=item(bKey)?.dataset.open==='true';
+    check('phone: the ★ list renders the note: a heading at the note\'s own size, a list, a link marked for a new tab',!!bNote()?.querySelector('h1')&&
+      parseFloat(w.getComputedStyle(bNote().querySelector('h1')).fontSize)<=parseFloat(w.getComputedStyle(bNote()).fontSize)*1.2&&
+      bNote().querySelectorAll('ul > li').length===2&&bNote().querySelector('a')?.getAttribute('target')==='_blank');
+    bNote().querySelector('a').click();await sleep(20);
+    check('phone: a link in a ★ list note opens in a new tab and leaves the entry as it was '+JSON.stringify(opened),opened.length===1&&opened[0][0]==='https://example.com/r'&&
+      (item(bKey)?.dataset.open==='true')===wasOpen);
+    bNote().querySelector('li:last-child').click();await sleep(20);
+    check('phone: a plain tap on the note opens or closes the entry, as its head does',(item(bKey)?.dataset.open==='true')!==wasOpen);
+    bNote().querySelector('li:last-child').click();await sleep(20);
+    w.open=realOpen;delete PS.stars[bKey].note;PS.rev++;await w.opcItemStars.refresh();await sleep(20);
     phoneFixture.clip='';item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
     check('phone: ⧉ Manager indents a multi-line note under its bullet ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',phoneFixture.clip.includes('\n- Note: ask about flaky tests\n  and the retry count\n- Key:'));
     phoneFixture.clip='';
@@ -265,13 +283,13 @@
     record('phone: an unstarred entry offers the short ☆ Star ['+after?.querySelector('.opc-stars-toggle')?.textContent+']',after?.querySelector('.opc-stars-toggle')?.textContent==='☆ Star');
     // Unstarred, the note stays on the entry and its Note still edits it (the store's retained entry).
     check('phone: an unstarred entry keeps its note and its Note button ['+texts(after,'.opc-stars-actions button').join('|')+']',
-      after.querySelector('.opc-stars-note')?.textContent==='📝 ask about flaky tests\nand the retry count'&&texts(after,'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|☆ Star');
+      starsNote(after)==='ask about flaky tests\nand the retry count'&&texts(after,'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|☆ Star');
     after.querySelector('.opc-stars-note-edit').click();await sleep(20);
     editor().querySelector('textarea').value='ask about flaky tests\nand the retry count\n\nstill open';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
     editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'retained note saved');await sleep(20);
     check('phone: an unstarred entry\'s note is saved (the retained entry\'s) and shown on it',PS.posts.at(-1).note==='ask about flaky tests\nand the retry count\n\nstill open'&&
       PS.retained[userKey]?.note==='ask about flaky tests\nand the retry count\n\nstill open'&&item(userKey)?.dataset.unstarred==='true'&&
-      item(userKey).querySelector('.opc-stars-note')?.textContent==='📝 ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);
+      starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);
     item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>w.opcItemStars.isStarred(userKey),'star again');await sleep(20);
     check('phone: Star again restores it exactly (no ref sent), with the note as last edited',PS.posts.at(-1).starred===true&&!('ref' in PS.posts.at(-1))&&
       item(userKey)?.dataset.unstarred!=='true'&&PS.stars[userKey].note==='ask about flaky tests\nand the retry count\n\nstill open'&&starOf('Please check the build').textContent==='★');

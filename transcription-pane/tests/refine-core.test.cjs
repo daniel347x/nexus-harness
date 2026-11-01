@@ -33,7 +33,7 @@ test('standalone defaults/core import publishes one frozen global with no page, 
   const f = standalone();
   assert.deepEqual(f.addedGlobals, ['opcRefineCore']);
   assert.equal(Object.isFrozen(f.core), true);
-  assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'callOnce', 'callWithRetry', 'estimateAnthropicCost', 'passage',
+  assert.deepEqual(Object.keys(f.core).sort(), ['buildRequest', 'noteContext', 'callOnce', 'callWithRetry', 'estimateAnthropicCost', 'passage',
     'incompleteResponse', 'protectedBlock', 'readAnthropicStream', 'refineOutputPolicy', 'responseText', 'THINK_LEVELS', 'thinkClampFor', 'thinkingReminder', 'cacheSummary'].sort());
   assert.deepEqual(f.effects, []);
 });
@@ -304,4 +304,72 @@ test('the costly-thinking reminder: xhigh and max name themselves, high and belo
   assert.equal(f.core.thinkingReminder('max'), 'Reminder: you are currently set to max');
   assert.equal(f.core.thinkingReminder('xhigh'), 'Reminder: you are currently set to extra high');
   for (const lvl of ['low', 'medium', 'high', '', undefined, 'toString']) assert.equal(f.core.thinkingReminder(lvl), '');
+});
+
+// ---- the Edit Note window's Refine: the noted item, its own conversation and NOTE MODE, in reading order
+test('a note request: history · noted item · chat after · NOTE MODE · note before · terms + transcription · note after · fence', () => {
+  const { core, parts } = standalone();
+  const history = '[USER]\nolder question\n\n---\n\n[ASSISTANT]\nthe answer before';
+  const note = core.noteContext({ item: 'A tool call: Bash · completed\n\nInput:\ngit status', after: '[ASSISTANT]\nnext words' });
+  const r = core.buildRequest({ transcription: 'refine this Bash part', parts, history,
+    historyBoundaries: [{ id: 'a', end: 20 }, { id: 'b', end: history.length }], dictionaryTerms: ['Bash'],
+    draftBefore: 'my note so far', draftAfter: 'the end of my note', ...note });
+  const at = marker => { const i = r.user.indexOf(marker); assert.ok(i >= 0, marker); return i; };
+  const order = ['<chat-history>', 'the answer before', '===== THE NOTED ITEM (READ-ONLY) =====', '<noted-item>\nA tool call: Bash',
+    '===== CHAT AFTER THE NOTED ITEM (READ-ONLY) =====', '<chat-after>\n[ASSISTANT]\nnext words', '===== NOTE MODE',
+    '===== NOTE BEFORE THE SELECTION (READ-ONLY) =====', '<draft-before>\nmy note so far', '===== PROTECTED TERMS',
+    '<transcription>\nrefine this Bash part', '===== NOTE AFTER THE SELECTION (READ-ONLY) =====', '<draft-after>\nthe end of my note',
+    '===== FINAL INSTRUCTION'];
+  const places = order.map(at);
+  assert.deepEqual(places, [...places].sort((a, b) => a - b));
+  assert.ok(r.user.endsWith(parts.finalfence));
+  assert.equal(r.system, parts.system);  // the editable parts and the system prompt are unchanged
+  assert.ok(!r.user.includes('DRAFT BEFORE THE SELECTION'));
+  // The cache prefix: the history turns, then one block through the noted item carrying the only breakpoint.
+  const blocks = r.anthropicUser, marked = blocks.filter(b => b.cache_control);
+  assert.equal(marked.length, 1);
+  assert.equal(blocks.map(b => b.text).join(''), r.user);
+  const stable = blocks.findIndex(b => b.cache_control);
+  assert.equal(stable, blocks.length - 2);
+  assert.ok(blocks[stable].text.startsWith('\n</chat-history>') && blocks[stable].text.endsWith('</noted-item>'));
+  assert.ok(blocks.at(-1).text.startsWith('\n\n===== CHAT AFTER THE NOTED ITEM'));
+});
+
+test('NOTE MODE keeps the emoji line and the heading guidance, governs the lead-heading rule, and is there with no item', () => {
+  const { core, parts } = standalone();
+  const mode = core.noteContext({}).between.at(-1).text;
+  assert.match(mode, /NOTE the user is writing for himself/);
+  assert.match(mode, /NOT a message to another agent/);
+  assert.match(mode, /same one emoji line when\nthe speaker asks you for it or asks you a question by name/);
+  assert.match(mode, /HEADINGS IN A NOTE: guidelines, not rules; no right or wrong answer, just best effort/);
+  assert.match(mode, /takes the\nplace of the lead-heading rule for notes/);
+  assert.match(mode, /err towards giving it a nice topic heading/);
+  assert.match(mode, /use section headings, but don't overdo it/);
+  assert.match(mode, /don't\nbother with a heading/);
+  assert.match(mode, /could not be read here/);  // no item: says so instead of pointing above
+  assert.match(core.noteContext({ item: 'x' }).between.at(-1).text, /about the noted item above/);
+  assert.match(core.noteContext({ kind: 'session' }).between.at(-1).text, /one of his sessions/);
+  // The system prompt keeps its emoji exception and lead-heading rule: note mode adds, it never switches them off.
+  assert.match(parts.system, /THE ONE NARROW EXCEPTION, AN EMOJI SIGN-OFF/);
+  assert.match(parts.system, /A LEAD HEADING/);
+  // No item and no history: no cached block, NOTE MODE then the note's own text.
+  const r = core.buildRequest({ transcription: 'just this', parts, ...core.noteContext({}) });
+  assert.equal(r.anthropicUser.length, 1);
+  assert.ok(!r.anthropicUser[0].cache_control);
+  assert.ok(r.user.startsWith('===== NOTE MODE'));
+  assert.ok(!r.user.includes('<chat-history>') && !r.user.includes('<noted-item>'));
+  // An item with no conversation: the item alone is the cached prefix.
+  const lone = core.buildRequest({ transcription: 'just this', parts, ...core.noteContext({ item: 'A message from the user:\nhi' }) });
+  assert.equal(lone.anthropicUser.length, 2);
+  assert.ok(lone.anthropicUser[0].cache_control && lone.anthropicUser[0].text.endsWith('</noted-item>'));
+});
+
+test('a request without between blocks is byte-for-byte unchanged (the main box and Read Aloud)', () => {
+  const { core, parts } = standalone();
+  const args = { transcription: 't', parts, history: '[USER]\nh', historyBoundaries: [{ id: 'a', end: 8 }], draftBefore: 'b', draftAfter: 'a' };
+  const plain = core.buildRequest(args), empty = core.buildRequest({ ...args, between: [] });
+  assert.equal(empty.user, plain.user);
+  assert.deepEqual(empty.anthropicUser, plain.anthropicUser);
+  assert.equal(plain.anthropicUser.filter(b => b.cache_control).length, 1);
+  assert.ok(plain.anthropicUser[0].cache_control);
 });

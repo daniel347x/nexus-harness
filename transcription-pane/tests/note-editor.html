@@ -15,9 +15,11 @@
   const $=sel=>editor()?.querySelector(sel),status=()=>$('.opc-note-status')?.textContent || '',type=text=>{box().value=text;box().dispatchEvent(new Event('input',{bubbles:true}));};
   const press=node=>{const e=new PointerEvent('pointerdown',{bubbles:true,cancelable:true});node.dispatchEvent(e);return e.defaultPrevented;};
   const tap=node=>{press(node);node.click();};
-  // The exact request Refine must send: the saved prompts (defaults here), the dictionary, NO conversation, the rest of the note as draft.
-  const expected=(transcription,draftBefore='',draftAfter='')=>globalThis.opcRefineCore.buildRequest({transcription,history:'',dictionaryTerms:['NEXUS'],draftBefore,draftAfter,
-    parts:{system:REFINE_DEFAULT_SYSTEM_PROMPT,context:REFINE_DEFAULT_CONTEXT_PREAMBLE,transcription:REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE,finalfence:REFINE_DEFAULT_FINAL_FENCE}}).user;
+  // The exact request Refine must send: the saved prompts (defaults here), the dictionary, the rest of the note as the note before/after,
+  // NOTE MODE (noteContext); a session's note has NO conversation, a starred item's note its item and its own conversation.
+  const expected=(transcription,draftBefore='',draftAfter='',context={kind:'session'},history='')=>globalThis.opcRefineCore.buildRequest({transcription,history,dictionaryTerms:['NEXUS'],draftBefore,draftAfter,
+    parts:{system:REFINE_DEFAULT_SYSTEM_PROMPT,context:REFINE_DEFAULT_CONTEXT_PREAMBLE,transcription:REFINE_DEFAULT_TRANSCRIPTION_PREAMBLE,finalfence:REFINE_DEFAULT_FINAL_FENCE},
+    ...globalThis.opcRefineCore.noteContext(context)}).user;
   const realCore=globalThis.opcRefineCore,calls=[];
   // The stubbed model call: each call waits for the check to answer it; an abort (Cancel Refine, closing) rejects it as Refine's own cancel does.
   globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push({options,resolve,reject});
@@ -105,7 +107,9 @@
     const whole=calls[0]?.options;
     check('Refine on the whole note: one call with this browser\'s provider, key and thinking, the note as the passage, no conversation and no draft blocks',
       calls.length===1&&whole.provider==='anthropic'&&whole.apiKey==='sk-test'&&whole.thinking==='max'&&whole.model==='claude-opus-5-5'&&whole.cacheKey==='note'&&
-      whole.user===expected('um so this is the note')&&!whole.user.includes('The protected terms')&&whole.system===REFINE_DEFAULT_SYSTEM_PROMPT);
+      whole.user===expected('um so this is the note')&&!whole.user.includes('The protected terms')&&whole.system===REFINE_DEFAULT_SYSTEM_PROMPT&&
+      !whole.user.includes('<chat-history>')&&!whole.user.includes('<noted-item>')&&whole.user.includes('===== NOTE MODE')&&/one of his sessions/.test(whole.user)&&
+      /\(no conversation context\)/.test(status()));
     check('while it runs the box is read-only, its button reads Cancel Refine, After --- and Save wait',box().readOnly&&$('.opc-note-refine').textContent==='Cancel Refine'&&
       $('.opc-note-after').disabled&&$('.opc-note-save').disabled&&/Refining the whole note/.test(status()));
     calls[0].resolve({text:'So this is the note.\n'});await sleep(5);
@@ -156,6 +160,53 @@
     document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
     check('closing mid-Refine stops the call and removes the window; the unsaved text is kept',calls[6].options.signal.aborted&&!editor()&&
       JSON.parse(localStorage.getItem('opc_note_draft_v1:session:test:2') || '{}').text==='Old part, kept.\n---\nNew part.');
+    // ---- a starred item's note: the item and its OWN conversation go along (GET /api/item-stars/note-context)
+    const realFetch=globalThis.fetch,asked=[],itemKey='item:opencode:ses_note1@msg_7';let reply=null;
+    // An abort rejects the read, as a real fetch does.
+    globalThis.fetch=(url,init)=>{asked.push(String(url));return new Promise((resolve,reject)=>{Promise.resolve(reply()).then(resolve,reject);
+      init?.signal?.addEventListener('abort',()=>reject(new DOMException('The operation was aborted.','AbortError')),{once:true});});};
+    const json=(code,body)=>new Response(JSON.stringify(body),{status:code,headers:{'Content-Type':'application/json'}});
+    const ctx={schemaVersion:1,key:itemKey,kind:'message',item:'A message from the assistant:\nThe build is green.',history:'[USER]\nIs the build green?',
+      historyBoundaries:[{id:'u',end:26}],historyBytes:30000,after:'[USER]\nGreat, ship it.',afterBytes:2768,conversation:{backend:'opencode',seq:7},unavailable:null};
+    // Each open starts from its own text (the previous window's unsaved text for this key is dropped first).
+    const openItem=text=>{localStorage.removeItem('opc_note_draft_v1:'+itemKey);return E.open({title:'📝 Note · 💬 Answer',text,key:itemKey,context:{item:itemKey},save:saver});};
+    localStorage.setItem('refine_history_mode','budgeted');reply=()=>json(200,ctx);
+    openItem('remember to ship it um');
+    check('an item note\'s Refine button says the item and its own conversation go along',/the item this note is about and its own conversation/.test($('.opc-note-refine').title));
+    tap($('.opc-note-refine'));await sleep(30);
+    const q=asked[0]?new URL(asked[0],location.href):null,item=calls.at(-1)?.options;
+    check('an item note\'s Refine first reads its own conversation: one GET with its key, this browser\'s history choice and the one budget',
+      asked.length===1&&q?.pathname==='/api/item-stars/note-context'&&q.searchParams.get('key')===itemKey&&q.searchParams.get('historyMode')==='budgeted'&&
+      q.searchParams.get('budgetBytes')==='51200');
+    check('the request: the history before the item, the noted item, the chat after it, NOTE MODE, then the note (the exact assembly)',
+      item?.user===expected('remember to ship it um','','',{item:ctx.item,after:ctx.after},ctx.history)&&item.user.indexOf('Is the build green?')<item.user.indexOf('<noted-item>')&&
+      item.user.indexOf('</noted-item>')<item.user.indexOf('<chat-after>')&&item.user.indexOf('</chat-after>')<item.user.indexOf('===== NOTE MODE')&&
+      item.user.indexOf('===== NOTE MODE')<item.user.indexOf('<transcription>')&&/about the noted item above/.test(item.user));
+    check('the cache prefix runs through the noted item: one breakpoint, on the block that ends it',
+      item?.anthropicUser?.filter(b=>b.cache_control).length===1&&item.anthropicUser.find(b=>b.cache_control).text.endsWith('</noted-item>'));
+    check('its status line says how much of its conversation went: '+status(),/Refining the whole note… with 32 KB of its conversation/.test(status()));
+    calls.at(-1).resolve({text:'Remember to ship it.'});await sleep(5);
+    check('…and the completion says so too: '+status(),box().value==='Remember to ship it.'&&/Refined the whole note \(with 32 KB of its conversation\)/.test(status()));
+    E.close();asked.length=0;reply=()=>json(500,{schemaVersion:1,status:'read-failure',error:'boom'});
+    openItem('second note');tap($('.opc-note-refine'));await sleep(30);
+    const failedUser=calls.at(-1)?.options.user||'',want=expected('second note','','',{kind:'item'});
+    check('a failed read: Refine goes on with the note alone (today\'s behaviour), saying so: '+status()+' '+JSON.stringify({asked:asked.length,calls:calls.length,same:failedUser===want,
+      at:[...failedUser].findIndex((c,i)=>c!==want[i]),got:failedUser.slice(0,80)}),asked.length===1&&
+      calls.at(-1)?.options.user===expected('second note','','',{kind:'item'})&&/Refining the whole note… \(conversation unavailable\)/.test(status())&&
+      /could not be read here/.test(calls.at(-1).options.user));
+    calls.at(-1).resolve({text:'Second note.'});await sleep(5);
+    E.close();reply=()=>json(200,{...ctx,history:'',historyBoundaries:[],historyBytes:0,after:'',afterBytes:0,conversation:null,unavailable:'opencode: gone'});
+    openItem('third note');tap($('.opc-note-refine'));await sleep(30);
+    check('the item without its conversation: the item goes, and the status line says the conversation was unavailable: '+status(),
+      calls.at(-1)?.options.user===expected('third note','','',{item:ctx.item})&&/with the noted item \(conversation unavailable\)/.test(status()));
+    calls.at(-1).resolve({text:'Third note.'});await sleep(5);
+    E.close();reply=()=>new Promise(()=>{});asked.length=0;
+    openItem('fourth note');tap($('.opc-note-refine'));await sleep(10);
+    check('while its conversation is read, Cancel Refine stops it and nothing is sent',/reading its conversation/.test(status())&&$('.opc-note-refine').textContent==='Cancel Refine');
+    const sent=calls.length;tap($('.opc-note-refine'));await sleep(10);
+    check('…the read is cancelled, no model call is made and the note is unchanged: '+status(),calls.length===sent&&/Refine cancelled; your note is unchanged/.test(status())&&
+      box().value==='fourth note'&&$('.opc-note-refine').textContent==='Refine');
+    E.close();globalThis.fetch=realFetch;
     localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }

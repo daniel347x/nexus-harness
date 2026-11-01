@@ -9,7 +9,8 @@
  * closed page keeps it, and the next open offers it back. Save calls the caller's save(text) (a session note posts
  * /api/session-notes, a starred item's /api/item-stars); a failure keeps the window open with the text and says why.
  * Refine cleans the note (the selection, or the whole note; After --- the part after the last --- line) with this
- * browser's Refine settings and prompts and no conversation (opcRefineCore), with Cancel while it runs and one Undo.
+ * browser's Refine settings and prompts (opcRefineCore) and, for a starred item's note (open's context.item), the item
+ * and its own conversation as read-only context, with Cancel while it runs and one Undo.
  */
 (() => {
   'use strict';
@@ -50,7 +51,31 @@
       try { const list = JSON.parse(setting('refine_' + p + '_models_list', '[]')); model = Array.isArray(list) && typeof list[0] === 'string' && list[0].trim() ? list[0] : DEFAULT_MODELS[p]; }
       catch (_) { model = DEFAULT_MODELS[p]; }
     }
-    return { provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), thinking: setting('refine_think_level', 'medium'), outputTokens: null };
+    return { provider: p, model, apiKey: (setting('refine_' + p + '_api_key', '') || '').trim(), thinking: setting('refine_think_level', 'medium'), outputTokens: null,
+      historyMode: setting('refine_history_mode', 'whole') === 'budgeted' ? 'budgeted' : 'whole', budgetKb: 50 };
+  }
+  // A starred item's note: the item and its own conversation (never the current Manager's), read once per window through
+  // GET /api/item-stars/note-context with this browser's Refine context choice (whole or budgeted, the one budget); the
+  // server cuts a long item head and tail. Rejects with why; Refine then goes on without it and says so.
+  async function noteConversation(open, settings, signal) {
+    const mode = settings.historyMode === 'budgeted' ? 'budgeted' : 'whole';
+    const budget = Math.max(5, Math.min(400, Number(settings.budgetKb) || 50)) * 1024, ask = mode + ':' + budget;
+    if (open.conversation?.ask === ask) return open.conversation.data;
+    const query = new URLSearchParams({ key: open.context.item, historyMode: mode, budgetBytes: String(budget) });
+    const response = await fetch('/api/item-stars/note-context?' + query, { cache: 'no-store', credentials: 'same-origin', signal });
+    let data = null;
+    try { data = await response.json(); } catch (_) { data = null; }
+    if (!response.ok || data?.schemaVersion !== 1) throw new Error(data?.error || (response.status === 404 ? 'this pane server is older' : 'HTTP ' + response.status));
+    open.conversation = { ask, data };
+    return data;
+  }
+  // What went with the note, for the status line: "with 32 KB of its conversation", "with the noted item (conversation
+  // unavailable)", "(conversation unavailable)"; a session's note keeps "(no conversation context)".
+  function contextSaid(open, data) {
+    if (!open.context?.item) return '(no conversation context)';
+    const bytes = (data?.historyBytes || 0) + (data?.afterBytes || 0), size = bytes < 1024 ? bytes + ' bytes' : Math.round(bytes / 1024) + ' KB';
+    if (data?.item && bytes) return 'with ' + size + ' of its conversation';
+    return data?.item ? 'with the noted item (conversation unavailable)' : '(conversation unavailable)';
   }
   function refineParts() {
     const part = (key, def, required) => { const saved = setting(key); return saved === null || (required && !saved.includes(required)) ? def : saved; };
@@ -90,7 +115,7 @@
   //   id=opc-pane@noteEditorRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Refine inside the Edit Note window, browser-only: the passage by opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line), opcRefineCore.buildRequest with this browser's saved Refine prompts and dictionary and NO conversation context (the rest of the note goes as draft before/after), then callWithRetry with the saved provider, model, key and thinking. The box is read-only while it runs, the pressed button reads Cancel Refine, and the result replaces only that passage; Undo (then Redo) swaps back once. No key: says plainly that Refine is not set up here and where the key goes; the note is never changed by a failure. No Send exists here.,
+  //   comment=Refine inside the Edit Note window: the passage by opcRefineCore.passage (the selection, else the whole note; After --- the part after the last --- line); for a starred item's note, first the item and its OWN conversation (noteConversation: /api/item-stars/note-context, the history before it by this browser's Refine context choice, the item cut head and tail, a little of what followed); then opcRefineCore.buildRequest with this browser's saved Refine prompts and dictionary, that history, and noteContext's fixed note wrappers (the noted item, the chat after it, NOTE MODE, the note before/after the selection), then callWithRetry with the saved provider, model, key and thinking. The status line says what went ("with 32 KB of its conversation", "(conversation unavailable)": a failed read falls back to the note alone); a session's note has no conversation context, NOTE MODE only. The box is read-only while it runs, the pressed button reads Cancel Refine (cancelling the read too), and the result replaces only that passage; Undo (then Redo) swaps back once. No key: says plainly that Refine is not set up here and where the key goes; the note is never changed by a failure. No Send exists here.,
   // ]
   async function refine(open, mode) {
     if (open.run) { open.run.controller.abort(); return 'cancelled'; }
@@ -108,10 +133,20 @@
     const controller = new AbortController(), thinking = core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium';
     open.run = { controller, mode }; paintButtons(open);
     const what = passage.sinceBreak ? 'the part after the last ---' : usingSelection ? 'the selection' : 'the whole note';
-    say(open, 'Refining ' + what + '… (no conversation context)');
     try {
-      const request = core.buildRequest({ transcription, parts: refineParts(), history: '', dictionaryTerms: dictionary(),
-        draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '' });
+      let data = null;
+      if (open.context?.item) {
+        say(open, 'Refining ' + what + '… reading its conversation');
+        try { data = await noteConversation(open, settings, controller.signal); }
+        catch (e) { if (controller.signal.aborted) throw e; data = null; }
+        if (current !== open) return 'closed';
+      }
+      const said = contextSaid(open, data);
+      say(open, 'Refining ' + what + '… ' + said);
+      const note = core.noteContext ? core.noteContext({ item: data?.item || '', after: data?.after || '', kind: open.context?.item ? 'item' : 'session' }) : {};
+      const request = core.buildRequest({ transcription, parts: refineParts(), history: data?.history || '', historyBoundaries: data?.historyBoundaries,
+        dictionaryTerms: dictionary(), draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', ...note });
+      open.lastRequest = request;  // for checks: exactly what went
       const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey, thinking,
         ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
         system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'note',
@@ -124,7 +159,8 @@
       if (end === original.length || passage.sinceBreak) open.box.setSelectionRange(next.length, next.length);
       else open.box.setSelectionRange(start, start + cleaned.length);
       open.selection = null;
-      say(open, 'Refined ' + what + '. Undo puts back the text from before; nothing is saved until Save.', false, core.thinkingReminder?.(thinking) || '');
+      say(open, 'Refined ' + what + ' ' + (said.startsWith('(') ? said : '(' + said + ')') + '. Undo puts back the text from before; nothing is saved until Save.',
+        false, core.thinkingReminder?.(thinking) || '');
       return 'applied';
     } catch (e) {
       if (current !== open) return 'closed';
@@ -166,9 +202,9 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept): title and where, a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, Cancel and Save; focus goes into the box at once so the phone's keyboard comes up. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. Escape is heard first (window capture, before the page's own Escape) and closes it keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success. Removed on close; never hidden over the page.,
+  //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation: title and where, a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, Cancel and Save; focus goes into the box at once so the phone's keyboard comes up. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. Escape is heard first (window capture, before the page's own Escape) and closes it keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success. Removed on close; never hidden over the page.,
   // ]
-  function open({ title = 'Note', subtitle = '', text = '', key = null, save: saver } = {}) {
+  function open({ title = 'Note', subtitle = '', text = '', key = null, context = null, save: saver } = {}) {
     if (typeof saver !== 'function' || !document.body) return false;
     if (current) close();
     const saved = String(text ?? ''), draft = readDraft(key), restored = !!draft && draft.text !== saved;
@@ -187,7 +223,9 @@
     const status = el('div', 'opc-note-status'); status.setAttribute('role', 'status');
     const actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
     const button = (label, cls, tip) => { const b = el('button', 'opc-note-button ' + cls, label); b.type = 'button'; b.title = tip; return b; };
-    const refineButton = button('Refine', 'opc-note-refine', 'Clean up the selection, or the whole note, with your Refine settings (no conversation context)');
+    const itemContext = typeof context?.item === 'string' && context.item.startsWith('item:') ? { item: context.item } : null;
+    const refineButton = button('Refine', 'opc-note-refine', 'Clean up the selection, or the whole note, with your Refine settings' +
+      (itemContext ? ' and, as context, the item this note is about and its own conversation' : ' (no conversation context)'));
     const afterButton = button('After ---', 'opc-note-after', 'Clean up only the part after the last --- line (or the selection)');
     const undoButton = button('Undo', 'opc-note-undo', 'Put back the text from before the last Refine (once more brings the refined text back)');
     const cancel = button('Cancel', 'opc-note-cancel', 'Close without saving; unsaved text is dropped');
@@ -196,7 +234,7 @@
     tools.append(refineButton, afterButton, undoButton); end.append(cancel, saveButton); actions.append(tools, end);
     panel.append(box, status, actions); layer.append(panel);
     // saver: the caller's save(text); saveButton: the window's Save.
-    const state = { key: typeof key === 'string' && key ? key : null, saved, saver, layer, box, status, count: counter,
+    const state = { key: typeof key === 'string' && key ? key : null, context: itemContext, conversation: null, saved, saver, layer, box, status, count: counter,
       refine: refineButton, after: afterButton, undo: undoButton, saveButton, run: null, saving: false, undoState: null, selection: null,
       opener: document.activeElement };
     // The window's buttons never take focus from the box (the text box's guard): the iOS keyboard and the selection stay.
@@ -245,5 +283,6 @@
     configure({ sheet, setup } = {}) { if (typeof sheet === 'boolean') config.sheet = sheet; if (typeof setup === 'string' && setup) config.setup = setup; },
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,
+    request: () => current?.lastRequest ?? null,
   });
 })();

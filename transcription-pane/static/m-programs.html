@@ -6,6 +6,7 @@
   <title>Programs and sessions · Phone</title>
   <link rel="stylesheet" href="/sessions.css">
   <link rel="stylesheet" href="/m-programs.css">
+  <link rel="stylesheet" href="/note-editor.css">
   <link rel="stylesheet" href="/glare.css">
   <script src="/glare.js"></script>
 </head>
@@ -53,6 +54,10 @@
   <script src="/tool-record-text.js"></script>
   <script src="/tool-preview-core.js"></script>
   <script src="/tool-reading.js"></script>
+  <!-- Session notes render as Markdown (item-stars.js renderNote), with the conversation's own renderer. -->
+  <script src="/vendor/marked.umd.js"></script>
+  <script src="/vendor/purify.min.js"></script>
+  <script src="/message-markdown.js"></script>
   <script src="/quota-halt.js"></script>
   <script src="/manager-order.js"></script>
   <script src="/item-stars.js"></script>

@@ -160,19 +160,23 @@ scrolling up by hand pauses it, and scrolling back to the
 bottom resumes it. Paused never moves the reading position and counts new turns.
 A floating **↓ Latest** pill sits at the bottom right of the conversation at all times (grey while
 nothing is new; the conversation ends in room for it, so at the newest turn it covers nothing), as on
-the phone (the same rounds, seen rule and states, below). Clicking it always opens the rounds panel
+the phone (the same rounds, read/unread rule and states, below). Clicking it always opens the rounds panel
 just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.js`: every round of the
 conversation, each of your messages its own row above its round's reply row and every row previewing its
-message's start and end, the rounds above the loaded rows read from its lean outline while the panel is open
-(📦 History uses ordinary archive pages, all its rounds seen and none under way),
-`historyOutline`; an unseen round marked **● New** as on the phone, the head's red count a click target bringing
-the first one into view; opened, and placed again at a ★ click, where you are in the conversation as on the phone (the
-row nearest at or above the one across the middle of the viewport, else the first below, focused), else at its
-newest; a ☆ per row and the ★ filter as on the phone, which never hides an unseen round): a row jumps straight to its message or round (`showTurn`, an instant scroll,
-so the rounds passed over stay unseen); its **↓ Latest** does what the toggle does (the newest turn,
-Following, which marks seen only what then comes on screen; ⟳ Reconnect on a view that stopped
-updating); **Mark all seen** counts this conversation's rounds as seen; ✕, Escape or a click outside
-only close it. The Paused label carries the same counts (*Paused · ↑1 ↓2*).
+message's start and end, the rounds above the loaded rows read from its lean outline (in a Manager conversation in
+the background as it opens, so the pill counts them too; 📦 History uses ordinary archive pages when the panel opens,
+none under way), `historyOutline`; in a Manager conversation each finished reply row's read dot in a left gutter
+(● unread, ○ read, a click toggles it) and an unread round ringed red as on the phone, the head's red count a click
+target bringing the first one into view; the round you last jumped to marked ↩; opened, and placed again at a ★
+click, where you are in the conversation as on the phone (the row nearest at or above the one across the middle of
+the viewport, else the first below, focused), else at its newest; a ☆ per row and the ★ filter as on the phone, which
+never hides an unread round): a row jumps straight to its message or round (`showTurn`, an instant scroll, no read
+state changed); its **↓ Latest** does what the toggle does (the newest turn, Following; ⟳ Reconnect on a view that
+stopped updating); **Mark all read** (a Manager conversation, once its outline is in) marks every unread round read,
+with **Undo** in a toast for about 10 s; ✕, Escape or a click outside only close it. The Paused label carries the same
+counts (*Paused · ↑1 ↓2*). In a Manager conversation a finished reply also carries its round's **●** just before its
+📝/☆ (`paintRead`: red while unread, always shown; ○ on hover while read; a click toggles it), so the ★ column at the
+far right never moves.
 Turns are told apart: your messages green, final answers (assistant prose with no tool
 call before the next user turn) red, prose inside a tool-using round an orange bar on a
 dim red ground, tool calls a gentle blue. Hovering a block lights its left bar bright blue. Claude Code stores every tool result as a `user` record whose
@@ -441,8 +445,8 @@ the live list and 📦 History, desktop and phone Programs; a bookmarked row car
 `Bookmarks` store writes only the Library's `app-marks/program-bookmarks.json`, keys `program:CORE`, with its
 WSL lock. It never changes program ★, 📇 Cards, live-list inclusion (`universe`) or trimming. No confirmation,
 cap or expiry; a second tap removes the bookmark. Both sources read this same store on the ordinary sidebar cycle.
-**📝 Session notes say why a session matters, on the session.** A note shows under its row in yellow, whole, with its
-line breaks, wherever the row appears in Programs: desktop and phone, live and 📦 History, Claude rows, OpenCode rows
+**📝 Session notes say why a session matters, on the session.** A note shows under its row in yellow, whole, rendered as
+Markdown with its line breaks kept (`opcItemStars.renderNote`, below), wherever the row appears in Programs: desktop and phone, live and 📦 History, Claude rows, OpenCode rows
 and native subagents alike (`noteBlock`, for all three row builders). It sits outside the row's tap target, so a tap on
 it opens nothing and its text can be selected; selected text in the list holds background redraws for up to a minute.
 **A session with a note never folds into a quiet bar**, and neither does a row with a noted session or native subagent
@@ -1054,7 +1058,13 @@ handling; no cross-origin OPTIONS grant; no-store):
   `missing` for a key never saved; nothing is read). `{schemaVersion:1,key,starred:false}` moves the entry and body to
   `retained`; `{schemaVersion:1,key,note}` sets the note of an active or a retained entry (multi-line, CRLF stored as LF,
   outer whitespace trimmed, at most 16,000 characters; `""` clears; 404 `missing` for a key never starred). Every POST
-  reply carries `stars` and `retainedNotes`. `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
+  reply carries `stars` and `retainedNotes`. `GET /api/item-stars/note-context?key=K[&historyMode=whole|budgeted]
+  [&budgetBytes=5120–409600]` (default whole, 50 KiB) is the Edit Note window's Refine context, read-only (`note_context.py`):
+  the item from its saved copy (`item`, cut head and tail), its OWN conversation before it (`history`,
+  `historyBoundaries`: Refine's `[USER]`/`[ASSISTANT]` prose, whole or 80% of the budget) and a little after it (`after`:
+  20% of the budget, at most 10 KiB), read through the star readers, the live copy first, else 📦 History
+  (`conversation`); a conversation that cannot be read answers 200 with the item alone and `unavailable` saying why; 404 for
+  a key never saved. `GET /api/item-stars/resolve?key=K` answers where the item's conversation is now
   (`live`: an OpenCode session that still answers, or a Claude identity for the page's own list; `history`: its
   📦 archived copy; neither: only the saved copy remains). A Claude host's `forget` tombstone is not live, even
   before History records `prunedAt`. With `reader=` (JSON `{backend,address}`, where `address` is
@@ -2233,7 +2243,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
 - **A note where the item is.** A starred or unstarred (retained) item's note also shows on its own row in the
   conversation, desktop and `/m`, live and 📦 History (`item-stars.js` `noteLine`): under a message's head, and on a tool
   bar (under the desktop bar, outside its Inspect target; last in the phone bar's summary, so it shows while the bar is
-  closed), yellow, whole, with its line breaks. Its ✎ opens the Edit Note window, so a retained call's note is edited from
+  closed), yellow, whole, rendered as Markdown with its line breaks kept (`renderNote`, below; a link in it opens in a new
+  tab, never opening or closing the bar). Its ✎ opens the Edit Note window, so a retained call's note is edited from
   the conversation too; a call never starred has no line and still needs its ☆ first. A starred item with no note yet has
   a small 📝 just before its ★ (`noteButton`; the ★ never moves): one tap opens the same window, so starring and noting are
   two taps without leaving the conversation. It shows the moment the ☆ is tapped, Save waits for a star still being saved,
@@ -2245,7 +2256,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
   /m's sheet), the desktop ribbon's ★ Starred (This conversation) and its global ⋯ (All): a full-screen sheet on the
   phone, a pop-over on the desktop (`item-stars.js` `openList`, one renderer). This conversation / This program / All
   (This program only where the conversation's program is known), a text filter, newest star first. Each entry: 🔧 tool ·
-  status or 💬 who, the excerpt, where and when, its note (whole, multi-line, yellow); collapsed, that is all it shows. Tapping it opens the saved
+  status or 💬 who, the excerpt, where and when, its note (whole, yellow, rendered as Markdown, just under the head and outside its button: its links open, its text
+  selects, a plain tap opens or closes the entry); collapsed, that is all it shows. Tapping it opens the saved
   copy in the tool inspector's reader (`tool-reading.js`, as the phone's tool view uses it; `item-stars.js`
   `savedReader`): a call's Input and Output as two regions (size, caption and an exact Copy each), a message's text with
   its Markdown rendered. On top: **Readable · Pretty · Raw** (a call, where they change something) or **Rendered ·
@@ -2284,9 +2296,22 @@ keeping unsaved text; Ctrl/⌘+Enter saves. Unsaved text stays on that device (l
 and the next open offers it back, saying so.
 
 **Refine** in the window cleans the selection, or the whole note; **After ---** only the part after the last `---` line
-(the shared passage rule, `opcRefineCore.passage`, also behind the phone's and desktop's own Refine). It is browser-only:
-`opcRefineCore.buildRequest` with this browser's saved Refine prompts and dictionary and **no conversation context** (the
-rest of the note goes as draft before/after), then `callWithRetry` with the saved provider, model, key and thinking (the
+(the shared passage rule, `opcRefineCore.passage`, also behind the phone's and desktop's own Refine). For a starred (or
+retained) item's note it first reads **the item and its own conversation**, never the current Manager's
+(`/api/item-stars/note-context` above, with this browser's Refine context choice and the one budget; the server cuts a
+long message to 20 KiB head + 8 KiB tail past 32 KiB, a call's input past 8 KiB to 6 + 2 and output past 16 KiB to 10 + 6,
+each with one marked `[… N KB omitted from the middle …]` line), and the status line says what went: "Refining the whole
+note… with 32 KB of its conversation", "… with the noted item (conversation unavailable)" or "… (conversation
+unavailable)" when the read fails (then the note alone goes, as before). A session's note has no conversation context.
+`opcRefineCore.buildRequest` then sends this browser's saved Refine prompts and dictionary (overrides keep working) with
+the read-only blocks in reading order: `<chat-history>` (the item's conversation before it) · **THE NOTED ITEM** · **CHAT
+AFTER THE NOTED ITEM** · **NOTE MODE** · the note before the selection · protected terms + `<transcription>` · the note after
+the selection · the final fence (`opcRefineCore.noteContext`; fixed wrappers in `refine-defaults.js`, not editable parts).
+NOTE MODE, sent with every note, says the text is a note Dan writes for himself, not a message to another agent; the
+emoji line stays (his side channel), and its heading guidance for notes (a topic heading when a note is long or its topic
+not clear at a glance, section headings rarely, none when formatting already does the job; best effort) takes the place
+of the lead-heading rule. The one-hour cache breakpoint sits at the end of the noted item, so a second Refine of the same
+note reads the history and the item from the cache. Then `callWithRetry` with the saved provider, model, key and thinking (the
 desktop editor's own settings when the page has them, `opcRefineSettings`). The box is read-only while it runs and the
 pressed button reads **Cancel Refine**; one **Undo** (then Redo) swaps back. Nothing is saved until Save, and there is no
 Send. With no key it says plainly that Refine is not set up and where the key goes (phone: Chat → Refine setup; desktop:
@@ -3188,29 +3213,33 @@ This browser-only change activates with a `/m` reload, no server restart. Each m
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; the **↓ Latest** pill is always
 on screen at the bottom right of the conversation (grey while nothing is new; the conversation ends in
 room for it, so at the newest message it covers nothing), lit as below while finished **rounds** are
-unseen; a tap on it opens the rounds sheet (below), whose own ↓ Latest returns to the newest message.
+unread; a tap on it opens the rounds sheet (below), whose own ↓ Latest returns to the newest message.
 A live round is the run of rows that ends in its end-of-turn receipt (your message or a wake-up such as a
 doorbell, a timer or a finished worker; its tool calls; its final reply); `static/seen-latest.js` keeps
-each conversation's rounds in this page's memory by the closing row's uuid (a reload starts fresh). In 📦 History,
+each conversation's rounds in this page's memory by the closing row's uuid. In 📦 History,
 OpenCode's stored `turnEnd` makes the boundaries exact; a body without that marker uses the reply-without-tools
 heuristic. Claude History uses that heuristic too, closing an unfinished run at the next user or task turn;
-an occasional merged or split Claude round is fine for this map. Every History round counts as seen, so its pill
-is grey, no round is shaded as unseen and none is under way. A row
-counts as seen once its end has been on screen (a zero-height `.seen-end` marker at each row's end,
-watched by one IntersectionObserver), and a round once the end of its final reply has (a round with no
-final reply, an interrupted turn: its last row). Only what was really on screen counts: ↓ Latest, a
-jump to a round, Following and reaching the end mark nothing else seen, and nothing becomes seen while
-the conversation is not displayed (the maximized text box, another tab, a hidden page, the rounds sheet
-over it), arrivals while Following included. Rows that arrive from the live tail are new unless their end is on screen; everything the
-view loads otherwise (the opening page after a load or a conversation switch, continuation pages,
-earlier history filled in above) counts as seen, but a round already unseen stays unseen when its rows
-are read again (⤒ First, a resync, a turn opened from View). A seen row that grows past the view (a
-streaming reply) is new again until its new end has been on screen. The pill counts unseen finished
-rounds above (**↑2**) and below (**↓1**), with **⋯** while a round is still under way: **red** (the
-final-answer red) while any finished round is unseen, amber **⋯ ↓** while only the round under way
-has new rows below, the grey **↓ Latest** otherwise; it pulses ~5 s as new material arrives and
-as it turns red. A reply just before a receipt stays final (red) whatever the next round does first, so
-a wake-up's tool calls never turn the unseen answer before it orange. The same on the desktop viewer, in ☀ glare mode, and with no layout shift.
+an occasional merged or split Claude round is fine for this map (a split can show one extra unread round: one tap).
+**Read and unread are yours alone** (the marks layer's first kind, `static/marks.js` over `/api/marks/round-reads`,
+kept in the Manager Library's `app-marks/round-reads/`): a finished round arrives **unread** and becomes read only when
+you tap its dot (in the sheet, or the ● after its reply's ☆ in the conversation), **Mark all read**, or Undo; another
+tap makes it unread again. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
+switching devices never change it; it is the same in 📦 History (the same reply item keys), survives a reload, and the
+other device reads it within about 10 s. Rounds whose reply is older than the store's baseline (`since`, written the
+first time the pane served it) count as read. **Only Manager conversations have read state** (`managerChat` on the
+phone, `managerConversation` on the desktop: the selected Manager, a viewed session opened as a Manager, or its 📦
+History copy): a Conductor's, worker's, seat's, helper's, fork's or subagent's conversation shows no dots, counts
+nothing unread and keeps the pill grey (its amber and pulse unchanged), and so does any conversation whose role cannot
+be told; ☆ stars, notes and 📝/✎ are unchanged everywhere. A pane server from before the marks layer answers 404:
+then nothing is unread and no dot shows until its restart. Separately, rows that arrive from the live tail while
+their end is off screen are **new** (a zero-height `.seen-end` marker at each row's end, watched by one
+IntersectionObserver): that lights the pill amber **⋯ ↓** while the round under way has new rows below, and pulses it;
+it never decides a round's read state. The pill counts unread finished rounds above (**↑2**) and below (**↓1**), with
+**⋯** while a round is still under way: **red** (the final-answer red) while any finished round is unread, amber
+**⋯ ↓** while only the round under way has new rows below, the grey **↓ Latest** otherwise; it pulses ~5 s as new
+material arrives and as it turns red. A reply just before a receipt stays final (red) whatever the next round does
+first, so a wake-up's tool calls never turn the unread answer before it orange. The same on the desktop viewer, in ☀
+glare mode, and with no layout shift.
 **A tap on the pill always opens the rounds sheet** (never a jump), a bottom sheet over the visible
 screen (`setRounds` in `m.js`; the list is `seen-latest.js` `paintRounds`): oldest first, every round of
 the conversation and the one under way: each of your messages its own row on your messages' green (💬 You
@@ -3222,46 +3251,50 @@ summary; ⓘ a notice), its tool calls and its
 time. Every row previews its message's start and end: a short message whole; a longer one (more than six
 lines there) its first three lines, a very small ⋯ row and its last three (a message read from the outline past
 2000 characters carries its end as `textEnd`; from a pane server without it, its start and the ⋯ alone).
-**An unseen round is marked as one unit:** its reply row carries a solid red **● New** tag at the start of its
-head, a full red ring and a deep red ground (the first unseen's ring thicker and brighter), and your message row
-in that round keeps its green but wears a red **●** and the same red ring; seen rows have neither, and the head
-says how many in red (*1 unseen above*). So it never reads as an ordinary answer's faint red bar.
+**The read dot and an unread round:** in a Manager conversation each finished round's reply row has its dot in a
+36 px gutter at its left, the row's full height (**●** red while unread, **○** dim while read; one tap toggles it;
+every other row keeps the gutter empty, so the rows stay aligned). An unread round is marked as one unit: its reply
+row a full red ring and a deep red ground (the first unread's ring thicker and brighter), and your message row in that
+round keeps its green but wears the same red ring; read rows have neither, and the head says how many in red (*1
+unread above*). So it never reads as an ordinary answer's faint red bar. The round you last jumped to shows a thin
+blue edge and ↩ before its time (this page's memory, per conversation).
 **It opens where you are** (`seen-latest.js` `placeRounds`, at `m.js` `readingPlace`): on the listed row nearest
 at or above the conversation row across the middle of what you read (where a round tapped in the sheet lands), else
 the first listed row below it, placed near the list's top with the rows after it in view; so a round tapped, read
 and the sheet reopened finds you on that round, the next one below. A ★ tap places the list by the same rule; from the
-maximized text box's pill, the place is where the conversation was as the box was maximized. The first unseen round
+maximized text box's pill, the place is where the conversation was as the box was maximized. The first unread round
 no longer decides it: a tap on the head's red count brings it into view (from your message above it). A round
 arriving while it is open is added below, and rounds read into it above keep what is in view where it is. **The whole
-conversation:** while the sheet is open, the rows above the loaded window (and past it after ⤒ First or
-a round read around its position) are read as lean pages for live conversations (`phoneOutline` in `m.js`: the conversation's
+conversation:** the rows above the loaded window (and past it after ⤒ First or a round read around its position) are
+read as lean pages for live conversations, in a Manager conversation in the background as it opens (so the pill
+counts every unread round), otherwise while the sheet is open (`phoneOutline` in `m.js`: the conversation's
 `/api/claude/events` or `/api/opencode/events` with `lean=1`, by position, a few small requests for a few
 hundred rows; on the server `lean_rows.py` keeps what the rounds read, cuts long text and drops tool
 bodies). History reads its ordinary `/api/history/events` pages by `fromSeq` through the conversation's end
-(no `lean=1`, no extra index or store). `seen-latest.js` runs the same round code over either outline: those rounds are listed, born seen (a
-read is not an arrival: the outline never lights the pill, and a round already unseen stays unseen until
-really seen), and a tap on one reads the window around it. A pane server without lean pages (before its
+(no `lean=1`, no extra index or store). `seen-latest.js` runs the same round code over either outline: those rounds
+are listed with their own read state, and a tap on one reads the window around it. A pane server without lean pages (before its
 restart) answers 400 and the sheet quietly lists the loaded rounds, as before. With the item-stars store
 (`opcItemStars`) every row has its own **☆** (★ once starred: the same record as the ☆ on that message in
 the conversation): your message's row stars your message, a reply row the round's final reply; and the
 sheet's head a **★** filter listing only individually starred rows, never their unstarred question or reply,
-except that an unseen round always stays listed (the filter, remembered until the page reloads, never hides what the
-pill counts); a row unstarred while it is open stays listed until the filter is toggled or the sheet reopened; with no store,
+except that an unread round always stays listed (open threads: the filter, remembered until the page reloads, never
+hides what the pill counts); a row unstarred while it is open stays listed until the filter is toggled or the sheet reopened; with no store,
 neither shows. In History these are the same native-id item stars and
-the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. Seen-ness stays in
-this page's memory: a reload starts fresh. A tap on a row closes the sheet and jumps straight to it
+the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. A tap on a row closes
+the sheet and jumps straight to it
 (`phoneShowTurn`): an instant scroll that puts that message of yours, or the round's final reply (no final reply: its last row; the round
 under way: its first reply row) in the middle of what is on screen of the conversation, a reply taller than
-that from its top, and flashes it, so the rounds passed over stay unseen; a maximized text box gives
+that from its top, and flashes it, no read state changed; a maximized text box gives
 the conversation back first, and a round no longer loaded is read again from 20 rows before it, as
 View's Show in conversation does. The sheet's **↓ Latest** is the old jump to the newest, Following;
-**Mark all seen** counts this conversation's rounds and rows as seen; **Close**, a tap outside the
+**Mark all read** (a Manager conversation, once its outline is in) marks every unread round read, with **Undo** in a
+toast for about 10 s; **Close**, a tap outside the
 sheet or Escape only close it, the conversation, the keyboard and the text box exactly as they were.
 Its taps keep the keyboard while it is up and hold the keyboard shell still, as the text box's own
 buttons do. With the text box maximized, where the conversation is not on screen, the same rounds show
 as a small pill over the editor's top right corner beside the thumb margin, counted without layout:
-**2 new** (red) for finished rounds not yet seen, **⋯** while one is under way (amber while its rows are
-unseen), a grey **Rounds** otherwise (it is always there); it pulses as material arrives, and its tap opens the same sheet, keyboard and caret kept. Only a
+**2 unread** (red) for unread finished rounds, **⋯** while one is under way (amber while its rows are
+new), a grey **Rounds** otherwise (it is always there); it pulses as material arrives, and its tap opens the same sheet, keyboard and caret kept. Only a
 window that reaches the conversation's end has a round under way (after ⤒ First or a round read around
 its position, the last rows' receipt lies beyond it). **⤒ First** (just left of ⋯) is the desktop's ⤒ First: it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page) and holds it
@@ -3775,7 +3808,9 @@ visibility, freestanding and native-subagent favorites, unchanged ◉/star write
 History/live-scope selector after restoring the header (no scope shortcuts in the global menu). It also checks a session
 note on the row (yellow, whole, outside the tap target, surviving Unstar and Star) and the selection hold on redraws;
 `sidebar-folds` and `phone-programs` check a noted row against quiet bars, and `phone-programs` the reading position around a
-tall note. `test_session_notes.py` and `test_session_note_routes.py` hold the store, the route and its life cycle.
+tall note. `test_session_notes.py` and `test_session_note_routes.py` hold the store, the route and its life cycle. (The
+sidebar fixtures load no Markdown renderer, so a session note shows there as its exact text; its Markdown drawing is the
+shared `renderNote`, checked in `conversation-notes` and `item-stars`.)
 `test_round_reads.py` holds the `round-reads` store (absent, unreadable and unparseable shards and `since`, shard naming,
 foreign keys, Undo's `null`, a 2000-key batch, revisions, locks only under `lock_dir`); `test_marks_route.py` the
 `/api/marks/<kind>` route (origin and Serve policy, schemas, `of=`, `rev`, unknown kind, body limit, the 502 envelope).
@@ -3783,13 +3818,22 @@ foreign keys, Undo's `null`, a 2000-key batch, revisions, locks only under `lock
 editor page or around the Programs frame over the whole visible screen, redraws while it is open, Save end to end with a
 read started before the save unable to bring the old note back, an empty note clearing it). `note-editor` checks the window
 alone: open, Save, a failed save, Cancel, Escape heard first, unsaved text kept and offered back, removed on close, the
-phone's viewport values, and Refine on the selection, the whole note and After --- (the exact request, no conversation),
-Cancel, Undo/Redo and the no-key warning, with the model call stubbed. `item-stars` adds Note in the ★ list (multi-line,
+phone's viewport values, and Refine on the selection, the whole note and After --- (the exact request: a session's note with
+NOTE MODE and no conversation; an item's note with its own conversation read once, the block order, the cache breakpoint
+at the noted item, the status line's size, the item without its conversation, a failed read falling back, Cancel during
+the read),
+Cancel, Undo/Redo and the no-key warning, with the model call stubbed. `item-stars` adds the ★ list's note rendered as Markdown under the entry's head (a heading, a list, its link opening in a new tab
+without toggling the entry, a plain tap toggling it), Note in the ★ list (multi-line,
 the list repainting under the window, an unstarred entry's note, ⧉ Manager's indented note, the keyboard-up viewport).
 `conversation-notes` checks the note lines in the actual `/m` and desktop viewer: a store change alone showing, changing and
 removing a note; a retained call's note on its closed bar and its ✎ opening the window; taps and selections never toggling
 the bar or Inspecting; a note arriving above, or inside, the row being read leaving that line in place; Following staying
-pinned; 📦 History rows; rows that leave the page dropping out of the registry.
+pinned; 📦 History rows; rows that leave the page dropping out of the registry; a note rendered as Markdown on a closed
+phone tool bar (a heading at the note's own size, a list, a link that opens in a new tab and never opens the bar, its text
+still selecting) and, without the renderer, the exact text with its line breaks. `test_note_context.py` holds
+`/api/item-stars/note-context`: the head-and-tail cuts (bytes, never a split character), the item as a message or a call,
+the history before and after in reading order, the budget split, the saved position as a checked hint, the 📦 History
+copy, the item alone when nothing reads, and the refusals.
 `sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.
 `sidebar-folds` checks program ⊞, both states of the desktop row ◉, row ⊞ and compact action-rail
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in
@@ -3921,37 +3965,42 @@ never Inspecting or sending; the tool column's head-row ☆ for the held call, o
 gone on ✕ clear and for a call with no star; a failed save rolled back with a toast; a row that settles gains its ☆ in
 place. In 📦 History, a star saved at live row 443 lands on History row 230 (outside its newest page); an archived
 call in the already-open copy flashes its own bar, with no Send, Inspect or star write.
-`rounds-pill` loads the actual `/m` page and the actual desktop viewer against inert readers whose rounds each end in
-their receipt: rounds read at load are seen; finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no
-layout shift); a wake-up round's tools never turn the unseen reply before it orange; only a final reply's END counts; a
-round under way is amber ⋯ ↓ until its receipt; ↓ Latest leaves the round passed over unseen above (↑N, offered at the
-bottom); an interrupted round counts until its last row is seen; nothing is seen under the maximized text box or while
-the page is hidden; ⤒ First then ↓ Latest keeps an unseen round unseen; on the desktop, Follow on and a hidden 💬 the same.
-The pill's tap opens the rounds sheet (phone) or panel (desktop): every round, the first unseen
-ringed, exactly the rounds the pill counts marked ● New; on the desktop at your place (a row of the last rounds focused
-at the newest, not the unseen one), the head's red "1 unseen above" a click target bringing it into view; at the end with "↑1" and the ★ filter left on, the unseen round
-still listed whole (its message row and its New reply row), on both devices; what woke each (a doorbell by its pending task's command from the live state, a timer by its task row's run id,
-an unknown task as "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was;
-a round finishing while it is open stays unseen under it and moves nothing in it; a round tapped lands at the top (a tall
-reply) and flashes a brighter red of its own (never a colour that hides its red), the rounds passed over staying unseen; Mark all seen; ↓ Latest; a round no longer loaded is read
-around its position. The maximized text box's own pill: grey "Rounds" with nothing new, ⋯ amber for a round under way,
-"2 new" red in the editor's top right corner beside the thumb margin, its tap opening the sheet and a round tapped there
-giving the conversation back.
+`rounds-pill` loads the actual `/m` page and the actual desktop viewer, with the actual `marks.js`, against inert readers
+whose rounds each end in their receipt and an in-memory `/api/marks/round-reads` (rounds before its `since` read, later
+ones unread): finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no layout shift); a wake-up
+round's tools never turn the unread reply before it orange; a round under way is amber ⋯ ↓ until its receipt; nothing but
+Dan's marks changes a round: reading a reply to its end, ↓ Latest, Follow on, the maximized text box, a hidden page or 💬,
+⤒ First then ↓ Latest and a jump all leave it unread, and an unread round on screen keeps the pill red as ●N (↑N ●N ↓N); a
+round with no reply has no read key (never unread, no dot). The ● after a reply's ☆ (phone) and a reply row's dot in the
+list (both devices) toggle a round both ways, one exact write each. The pill's tap opens the rounds sheet (phone) or panel
+(desktop): every round, the first unread ringed, exactly the rounds the pill counts with a red ●; on the desktop at your
+place (a row of the last rounds focused at the newest), the head's red "1 unread above" a click target bringing it into
+view; at the end with "↑1" and the ★ filter left on, the unread round still listed whole, on both devices; what woke each
+(a doorbell by its pending task's command from the live state, a timer by its task row's run id, an unknown task as
+"Background task", your message); Close, Escape, a tap outside leave everything exactly as it was; a round finishing
+while it is open is listed unread and moves nothing in it; a round tapped lands at the top (a tall reply) and flashes a
+brighter red of its own, the rounds passed over staying unread; Mark all read (one write of every unread round, the
+sheet closed, a toast whose Undo writes back the previous explicit values, null where none); ↓ Latest; a round no longer
+loaded is read around its position. The maximized text box's own pill: grey "Rounds" with nothing unread, ⋯ amber for a
+round under way, "2 unread" red in the editor's top right corner beside the thumb margin, its tap opening the sheet and
+a round tapped there giving the conversation back. The store answering 404 (an older pane server) leaves nothing unread,
+no dot and no Mark all read, on both devices.
 `rounds-map` loads the same actual pages: the grey pill at the newest message, Following, covering nothing; every round
-listed, an unseen round marked as one unit (its reply row's solid red ● New tag, red ring and deep red ground, the first
-unseen's ring thicker; his message row in it green with a red ● and the same ring; none on a seen row; the head's count
-in red, as many as the pill counts; the tags larger in ☀ glare), each of Dan's messages its own row in his green right above its round's reply row (↳ Reply;
+listed, with the actual `marks.js` over an in-memory round-reads store, each finished reply row its read dot in a left
+gutter (○ read, ● red unread, a message row's gutter empty), an unread round marked as one unit (red ring and deep red
+ground, the first unread's ring thicker; his message row in it green with the same ring; none on a read row; the head's
+count in red, as many as the pill counts and as many red dots), Mark all read leaving the pill grey, each of Dan's messages its own row in his green right above its round's reply row (↳ Reply;
 a tap shows that message, flashing a brighter green of its own, one older than the window read around it; one opening a round under way before the ⋯ Under
 way row), readable on 390 px in ☀ glare; every row's preview (a short message whole with no ⋯, five lines included; a
 longer one its first three lines, a small ⋯ row and its last three lines, Dan's as tall as a reply's; an outline row past 2000 characters with its
 true end from textEnd, and from a server without textEnd its start and the ⋯ alone); the list opening where Dan is (◎:
-scrolled to the conversation's top, it opens there, not on the first unseen round, and a tap on the head's red count
+scrolled to the conversation's top, it opens there, not on the first unread round, and a tap on the head's red count
 brings that round into view; scrolled to a middle round, its row near the list's top with the next round's rows below,
 on both devices, the desktop's focused; a round tapped, read and the sheet reopened on that round again; ★-only with
 him on an unstarred round, the nearest starred row above it, and a ★ tap with none above, the first starred row below;
-the maximized text box's pill at the place the conversation had as the box was maximized); a long conversation's rounds above
-the loaded rows read from its lean outline while the list is open (lean=1 pages by position up to the window), with no
-seen-ness or scroll changed and the list's view kept, and one older than the window jumped to; an old server's 400 quiet
+the maximized text box's pill at the place the conversation had as the box was maximized); a long Manager conversation's rounds above
+the loaded rows read from its lean outline in the background as it opens (lean=1 pages by position up to the window, so
+the pill counts them too), with no read state or scroll changed, and one older than the window jumped to; an old server's 400 quiet
 (the loaded rounds as before, asked once); a ☆ per row against a stub `opcItemStars` (a reply row's stars the final
 reply alone, a message row's his message alone, rollback on a false answer, a star set on his message itself shown on
 his row, unstar while filtered) and the ★ filter listing only individually starred rows; an unstarred question stays
@@ -3960,8 +4009,17 @@ without a store or before it answers. The phone sheet's height follows the ★ f
 fits that row; ★ off grows it to its cap with the newest in view; ★ on fits the row again), and a sheet opened ★-only
 before the outline grows to fit the starred rows the outline brings in above (up to its cap), the row in view unmoved. 📦 History cases on both devices cover Claude's heuristic including an interrupt,
 OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordinary outline pages with no `lean`,
-all rounds seen and none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
-and unrelated/concurrent marks retained. `history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
+nothing unread and no dot in a copy that is not a Manager's, a Manager's own copy showing the same read state as live by
+the same keys, none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
+and unrelated/concurrent marks retained. 
+`round-reads` loads the actual `/m` page and the actual desktop viewer with the actual `marks.js` against one in-memory
+round-reads store kept in the fixture's parent, so a reload and the other device talk to the same server: R1 Following at
+the bottom while three rounds arrive leaves all three unread (the pill red "↑2 ●1", and "●1" with only the one on screen
+unread); R2 a jump to an unread round, reading to its end and scrolling past it leave it unread; R3 the marks made by the
+dots survive a reload and show on a second page (the other device); D1 a Conductor's conversation shows no dot, nothing
+unread, a grey pill and its ☆, and the store is never asked about it. R1–R3 fail on the code before U1 (9939759).
+`marks.test.cjs` (node, offline) checks the marks client and the rounds engine's read state.
+`history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
 an earlier outline marker replacing provisional cuts, re-archiving, unchanged live receipts and exact item-star payloads.
 `test_lean_rows.py` checks the projection
 (fields kept, text cut with its end as textEnd, bodies gone, star copied as is, host extras dropped) and both routes
