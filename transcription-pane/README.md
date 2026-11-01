@@ -3894,37 +3894,42 @@ never Inspecting or sending; the tool column's head-row ☆ for the held call, o
 gone on ✕ clear and for a call with no star; a failed save rolled back with a toast; a row that settles gains its ☆ in
 place. In 📦 History, a star saved at live row 443 lands on History row 230 (outside its newest page); an archived
 call in the already-open copy flashes its own bar, with no Send, Inspect or star write.
-`rounds-pill` loads the actual `/m` page and the actual desktop viewer against inert readers whose rounds each end in
-their receipt: rounds read at load are seen; finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no
-layout shift); a wake-up round's tools never turn the unseen reply before it orange; only a final reply's END counts; a
-round under way is amber ⋯ ↓ until its receipt; ↓ Latest leaves the round passed over unseen above (↑N, offered at the
-bottom); an interrupted round counts until its last row is seen; nothing is seen under the maximized text box or while
-the page is hidden; ⤒ First then ↓ Latest keeps an unseen round unseen; on the desktop, Follow on and a hidden 💬 the same.
-The pill's tap opens the rounds sheet (phone) or panel (desktop): every round, the first unseen
-ringed, exactly the rounds the pill counts marked ● New; on the desktop at your place (a row of the last rounds focused
-at the newest, not the unseen one), the head's red "1 unseen above" a click target bringing it into view; at the end with "↑1" and the ★ filter left on, the unseen round
-still listed whole (its message row and its New reply row), on both devices; what woke each (a doorbell by its pending task's command from the live state, a timer by its task row's run id,
-an unknown task as "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was;
-a round finishing while it is open stays unseen under it and moves nothing in it; a round tapped lands at the top (a tall
-reply) and flashes a brighter red of its own (never a colour that hides its red), the rounds passed over staying unseen; Mark all seen; ↓ Latest; a round no longer loaded is read
-around its position. The maximized text box's own pill: grey "Rounds" with nothing new, ⋯ amber for a round under way,
-"2 new" red in the editor's top right corner beside the thumb margin, its tap opening the sheet and a round tapped there
-giving the conversation back.
+`rounds-pill` loads the actual `/m` page and the actual desktop viewer, with the actual `marks.js`, against inert readers
+whose rounds each end in their receipt and an in-memory `/api/marks/round-reads` (rounds before its `since` read, later
+ones unread): finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no layout shift); a wake-up
+round's tools never turn the unread reply before it orange; a round under way is amber ⋯ ↓ until its receipt; nothing but
+Dan's marks changes a round: reading a reply to its end, ↓ Latest, Follow on, the maximized text box, a hidden page or 💬,
+⤒ First then ↓ Latest and a jump all leave it unread, and an unread round on screen keeps the pill red as ●N (↑N ●N ↓N); a
+round with no reply has no read key (never unread, no dot). The ● after a reply's ☆ (phone) and a reply row's dot in the
+list (both devices) toggle a round both ways, one exact write each. The pill's tap opens the rounds sheet (phone) or panel
+(desktop): every round, the first unread ringed, exactly the rounds the pill counts with a red ●; on the desktop at your
+place (a row of the last rounds focused at the newest), the head's red "1 unread above" a click target bringing it into
+view; at the end with "↑1" and the ★ filter left on, the unread round still listed whole, on both devices; what woke each
+(a doorbell by its pending task's command from the live state, a timer by its task row's run id, an unknown task as
+"Background task", your message); Close, Escape, a tap outside leave everything exactly as it was; a round finishing
+while it is open is listed unread and moves nothing in it; a round tapped lands at the top (a tall reply) and flashes a
+brighter red of its own, the rounds passed over staying unread; Mark all read (one write of every unread round, the
+sheet closed, a toast whose Undo writes back the previous explicit values, null where none); ↓ Latest; a round no longer
+loaded is read around its position. The maximized text box's own pill: grey "Rounds" with nothing unread, ⋯ amber for a
+round under way, "2 unread" red in the editor's top right corner beside the thumb margin, its tap opening the sheet and
+a round tapped there giving the conversation back. The store answering 404 (an older pane server) leaves nothing unread,
+no dot and no Mark all read, on both devices.
 `rounds-map` loads the same actual pages: the grey pill at the newest message, Following, covering nothing; every round
-listed, an unseen round marked as one unit (its reply row's solid red ● New tag, red ring and deep red ground, the first
-unseen's ring thicker; his message row in it green with a red ● and the same ring; none on a seen row; the head's count
-in red, as many as the pill counts; the tags larger in ☀ glare), each of Dan's messages its own row in his green right above its round's reply row (↳ Reply;
+listed, with the actual `marks.js` over an in-memory round-reads store, each finished reply row its read dot in a left
+gutter (○ read, ● red unread, a message row's gutter empty), an unread round marked as one unit (red ring and deep red
+ground, the first unread's ring thicker; his message row in it green with the same ring; none on a read row; the head's
+count in red, as many as the pill counts and as many red dots), Mark all read leaving the pill grey, each of Dan's messages its own row in his green right above its round's reply row (↳ Reply;
 a tap shows that message, flashing a brighter green of its own, one older than the window read around it; one opening a round under way before the ⋯ Under
 way row), readable on 390 px in ☀ glare; every row's preview (a short message whole with no ⋯, five lines included; a
 longer one its first three lines, a small ⋯ row and its last three lines, Dan's as tall as a reply's; an outline row past 2000 characters with its
 true end from textEnd, and from a server without textEnd its start and the ⋯ alone); the list opening where Dan is (◎:
-scrolled to the conversation's top, it opens there, not on the first unseen round, and a tap on the head's red count
+scrolled to the conversation's top, it opens there, not on the first unread round, and a tap on the head's red count
 brings that round into view; scrolled to a middle round, its row near the list's top with the next round's rows below,
 on both devices, the desktop's focused; a round tapped, read and the sheet reopened on that round again; ★-only with
 him on an unstarred round, the nearest starred row above it, and a ★ tap with none above, the first starred row below;
-the maximized text box's pill at the place the conversation had as the box was maximized); a long conversation's rounds above
-the loaded rows read from its lean outline while the list is open (lean=1 pages by position up to the window), with no
-seen-ness or scroll changed and the list's view kept, and one older than the window jumped to; an old server's 400 quiet
+the maximized text box's pill at the place the conversation had as the box was maximized); a long Manager conversation's rounds above
+the loaded rows read from its lean outline in the background as it opens (lean=1 pages by position up to the window, so
+the pill counts them too), with no read state or scroll changed, and one older than the window jumped to; an old server's 400 quiet
 (the loaded rounds as before, asked once); a ☆ per row against a stub `opcItemStars` (a reply row's stars the final
 reply alone, a message row's his message alone, rollback on a false answer, a star set on his message itself shown on
 his row, unstar while filtered) and the ★ filter listing only individually starred rows; an unstarred question stays
@@ -3933,8 +3938,17 @@ without a store or before it answers. The phone sheet's height follows the ★ f
 fits that row; ★ off grows it to its cap with the newest in view; ★ on fits the row again), and a sheet opened ★-only
 before the outline grows to fit the starred rows the outline brings in above (up to its cap), the row in view unmoved. 📦 History cases on both devices cover Claude's heuristic including an interrupt,
 OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordinary outline pages with no `lean`,
-all rounds seen and none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
-and unrelated/concurrent marks retained. `history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
+nothing unread and no dot in a copy that is not a Manager's, a Manager's own copy showing the same read state as live by
+the same keys, none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
+and unrelated/concurrent marks retained. 
+`round-reads` loads the actual `/m` page and the actual desktop viewer with the actual `marks.js` against one in-memory
+round-reads store kept in the fixture's parent, so a reload and the other device talk to the same server: R1 Following at
+the bottom while three rounds arrive leaves all three unread (the pill red "↑2 ●1", and "●1" with only the one on screen
+unread); R2 a jump to an unread round, reading to its end and scrolling past it leave it unread; R3 the marks made by the
+dots survive a reload and show on a second page (the other device); D1 a Conductor's conversation shows no dot, nothing
+unread, a grey pill and its ☆, and the store is never asked about it. R1–R3 fail on the code before U1 (9939759).
+`marks.test.cjs` (node, offline) checks the marks client and the rounds engine's read state.
+`history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
 an earlier outline marker replacing provisional cuts, re-archiving, unchanged live receipts and exact item-star payloads.
 `test_lean_rows.py` checks the projection
 (fields kept, text cut with its end as textEnd, bodies gone, star copied as is, host extras dropped) and both routes

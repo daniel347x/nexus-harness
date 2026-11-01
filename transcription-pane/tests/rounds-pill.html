@@ -172,8 +172,8 @@
     // Scrolling until the first unread round's final reply has ENDED on screen changes nothing: it stays unread, counted
     // neither above nor below while it is on screen.
     await endInView('Fifth answer');
-    check('phone: the end of the first unread final on screen: still unread, on screen (neither ↑ nor ↓), the other below: "↓1 ⋯" '+say(),
-      pill.textContent==='↓1 ⋯'&&rounds().total===2&&state('Fifth')===false);
+    check('phone: the end of the first unread final on screen: still unread, counted on screen ●1, the other below: "●1 ↓1 ⋯", red '+say(),
+      pill.textContent==='●1 ↓1 ⋯'&&pill.dataset.unseen==='final'&&rounds().total===2&&state('Fifth')===false);
     const fifth=rowOf('Fifth answer');await touchTo(conv.scrollTop+fifth.getBoundingClientRect().top-conv.getBoundingClientRect().top-4);
     check('phone: back at its start (its end below): both below again, "↓2 ⋯" '+say(),pill.textContent==='↓2 ⋯'&&rounds().total===2);
 
@@ -189,8 +189,8 @@
 
     // ↓ Latest changes no round: the rounds passed over stay unread ABOVE, the one on screen counted neither way.
     api.latest();await sleep(80);conv.dispatchEvent(new w.Event('scroll'));await sleep(40);
-    check('phone: ↓ Latest changes no round: Following at the end, all three still unread, "↑2" (the newest on screen) '+say(),
-      api.state.follow&&!pill.hidden&&pill.textContent==='↑2'&&pill.dataset.unseen==='final'&&rounds().total===3&&rounds().above===2&&rounds().below===0);
+    check('phone: ↓ Latest changes no round: Following at the end, all three still unread, "↑2 ●1" (the newest on screen) '+say(),
+      api.state.follow&&!pill.hidden&&pill.textContent==='↑2 ●1'&&pill.dataset.unseen==='final'&&rounds().total===3&&rounds().above===2&&rounds().below===0);
     // The ● after a reply's ☆ toggles its round both ways: one write each, nothing moves.
     const top7=conv.scrollTop;dotOf('Seventh').click();await sleep(20);
     check('phone ●: a tap on the conversation\'s ● marks that round read: ○, one write of exactly its key, the view unmoved '+say(),
@@ -209,7 +209,7 @@
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifth')]:true,[P.keyOf('Sixth')]:true,[P.keyOf('Seventh')]:true})&&
       toast()?.textContent==='Marked 3 readUndo'&&toast().querySelector('.rounds-toast-undo')?.textContent==='Undo');
     toast().querySelector('.rounds-toast-undo').click();await until(()=>RR.posts.length===writes+2,'Undo');await sleep(20);
-    check('phone: Undo writes back exactly what there was (no mark: null; Seventh\'s own unread mark: false), the three unread again, the toast gone '+say(),!toast()&&rounds().total===3&&pill.textContent==='↑2'&&
+    check('phone: Undo writes back exactly what there was (no mark: null; Seventh\'s own unread mark: false), the three unread again, the toast gone '+say(),!toast()&&rounds().total===3&&pill.textContent==='↑2 ●1'&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifth')]:null,[P.keyOf('Sixth')]:null,[P.keyOf('Seventh')]:false}));
     // Between cases the fixture marks every unread round read through the store itself (the Mark all read button is
     // checked above and below; the page hears the store's notice exactly as from a tap).
@@ -246,8 +246,8 @@
     check('phone: two rounds arrive Following under the maximized text box: both unread '+say(),
       rounds().total===2&&getComputedStyle(el('chat')).display==='none');
     api.maximize(null);await sleep(80);conv.dispatchEvent(new w.Event('scroll'));await sleep(40);
-    check('phone: restored, Following pins the end: both still unread, the one above "↑1", the one on screen neither '+say(),
-      api.state.follow&&rounds().total===2&&rounds().above===1&&pill.textContent==='↑1'&&!pill.hidden);
+    check('phone: restored, Following pins the end: both still unread, the one above and the one on screen: "↑1 ●1" '+say(),
+      api.state.follow&&rounds().total===2&&rounds().above===1&&pill.textContent==='↑1 ●1'&&!pill.hidden);
     await clear();api.latest();await sleep(80);
 
     // The maximized text box's own pill (the conversation not on screen there): the same rounds counted without layout,
@@ -281,7 +281,11 @@
     phoneFixture.hidden=true;P.round('Eleventh');await api.readChat();await sleep(40);
     check('phone: a round read while the page is hidden is unread though Following at the end '+say(),has('Eleventh answer')&&rounds().total===1);
     phoneFixture.hidden=false;conv.dispatchEvent(new w.Event('scroll'));await sleep(40);
-    check('phone: shown again, its end on screen: still unread (on screen: the pill grey) '+say(),rounds().total===1&&state('Eleventh')===false&&!pill.dataset.unseen);
+    check('phone: shown again, its end on screen: still unread; the only unread round, on screen, keeps the pill red: "●1" '+say(),rounds().total===1&&state('Eleventh')===false&&
+      pill.dataset.unseen==='final'&&pill.textContent==='●1'&&/^1 unread round on screen: /.test(pill.getAttribute('aria-label')));
+    pill.click();await sleep(20);
+    check('phone: its list head says where: "1 unread on screen", in red',el('rounds-summary').textContent==='1 unread on screen'&&el('rounds-summary').dataset.unseen==='true');
+    el('rounds-close').click();await sleep(20);
     dotOf('Eleventh').click();await sleep(20);
 
     // Re-read rows change no round: an unread round stays unread (the store, by its reply's item key).
@@ -291,8 +295,8 @@
     el('first').click();await until(()=>chat().start&&chat().loaded&&settled(),'First');
     api.latest();await until(()=>!chat().start&&chat().loaded&&settled()&&has('Thirteenth answer'),'Latest again');await sleep(80);
     conv.dispatchEvent(new w.Event('scroll'));await sleep(40);
-    check('phone: ⤒ First then ↓ Latest (the conversation read again): both still unread, the one passed over above "↑1" '+say(),
-      rounds().total===2&&rounds().above===1&&pill.textContent==='↑1');
+    check('phone: ⤒ First then ↓ Latest (the conversation read again): both still unread, the one passed over above, the newest on screen: "↑1 ●1" '+say(),
+      rounds().total===2&&rounds().above===1&&pill.textContent==='↑1 ●1');
     // The list's dot toggles a round both ways: Thirteenth ○ read, ● unread again, ○ read.
     pill.click();await sleep(20);
     const listDot=word=>gutter(li(word));listDot('Thirteenth').click();await sleep(20);
@@ -332,8 +336,8 @@
       rounds().total===2&&li('Fourteenth')?.dataset.state==='unread'&&wake('Fourteenth')==='⚙ Background task'&&api.state.follow&&
       Math.abs(list.firstElementChild.getBoundingClientRect().top-firstTop)<1&&Math.abs(panel.getBoundingClientRect().height-sheetHeight)<1);
     el('rounds-backdrop').click();await sleep(40);
-    check('phone: a tap outside closes it: still Following at the end; the round on screen stays unread (neither ↑ nor ↓), the one above "↑1" '+say(),
-      sheet.hidden&&api.state.follow&&conv.scrollHeight-conv.clientHeight-conv.scrollTop<2&&rounds().total===2&&rounds().above===1&&pill.textContent==='↑1');
+    check('phone: a tap outside closes it: still Following at the end; the round on screen stays unread, the one above too: "↑1 ●1" '+say(),
+      sheet.hidden&&api.state.follow&&conv.scrollHeight-conv.clientHeight-conv.scrollTop<2&&rounds().total===2&&rounds().above===1&&pill.textContent==='↑1 ●1');
 
     // A tap on a round jumps straight to it: an instant scroll, its final reply at the top of the conversation (a reply
     // taller than the screen) and flashed, paused. It stays unread.
@@ -429,13 +433,13 @@
     check('desktop: two rounds finished below while paused: red "↓2", the Paused label says it '+dsay(),
       !badge.hidden&&badge.textContent==='↓2'&&badge.dataset.unseen==='final'&&/Paused · ↓2/.test(de('history-follow-label').textContent));
     de('history-follow').click();await sleep(300);v.dispatchEvent(new dw.Event('scroll'));await sleep(60);
-    check('desktop: Follow on changes no round: the one passed over stays unread above, "↑1", the one on screen neither '+dsay(),
-      drounds().total===2&&drounds().above===1&&drounds().below===0&&!badge.hidden&&badge.textContent==='↑1');
+    check('desktop: Follow on changes no round: the one passed over stays unread above, the one on screen too: "↑1 ●1" '+dsay(),
+      drounds().total===2&&drounds().above===1&&drounds().below===0&&!badge.hidden&&badge.textContent==='↑1 ●1');
     dd.documentElement.classList.add('hide-conversation');
     D.round('Zeta');await dpoll('Zeta answer');
     check('desktop: with 💬 hidden a round arriving Following is unread '+dsay(),drounds().total===3);
     dd.documentElement.classList.remove('hide-conversation');await sleep(60);v.scrollTop=v.scrollHeight;v.dispatchEvent(new dw.Event('scroll'));await sleep(60);
-    check('desktop: 💬 shown again at the end: all three still unread, two above "↑2" '+dsay(),drounds().total===3&&drounds().above===2&&badge.textContent==='↑2');
+    check('desktop: 💬 shown again at the end: all three still unread, two above and one on screen: "↑2 ●1" '+dsay(),drounds().total===3&&drounds().above===2&&badge.textContent==='↑2 ●1');
 
     const dpanel=de('history-rounds'),dlist=de('history-rounds-list');
     const dreplies=()=>[...dlist.children].filter(n=>n.dataset.wake!=='you');

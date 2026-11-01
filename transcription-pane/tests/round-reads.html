@@ -177,7 +177,8 @@
       p.conv.dispatchEvent(new p.w.Event('scroll'));await sleep(60);
       check('phone R1: Following at the bottom while three rounds arrive leaves all three unread (each on screen in turn) '+p.say()+' '+['Fourth','Fifth','Sixth'].map(p.state).join(),
         p.api.state.follow&&p.rounds().total===3&&['Fourth','Fifth','Sixth'].every(word=>p.state(word)===false)&&['Opening','Second','Third'].every(word=>p.state(word)===true));
-      check('phone R1: the pill counts the two unread rounds above, red; the one on screen neither above nor below '+p.say(),p.pill.dataset.unseen==='final'&&p.pill.textContent==='↑2');
+      check('phone R1: the pill is red and counts the two unread rounds above and the one on screen: "↑2 ●1" '+p.say(),p.pill.dataset.unseen==='final'&&p.pill.textContent==='↑2 ●1'&&
+        /2 unread rounds above, 1 unread round on screen/.test(p.pill.getAttribute('aria-label')));
       check('phone R1: each unread reply carries a red ● after its ☆, a read one ○ ['+['Third','Fourth','Fifth','Sixth'].map(w=>p.dot(w+' answer')).join()+']',
         ['Fourth','Fifth','Sixth'].every(word=>p.dot(word+' answer')==='●'&&p.rowOf(word+' answer').querySelector('.m-read').dataset.read==='false')&&p.dot('Third answer')==='○'&&
         p.rowOf('Sixth answer').querySelector('.m-star')?.nextElementSibling===p.rowOf('Sixth answer').querySelector('.m-read'));
@@ -186,6 +187,11 @@
         p.items()==='read:Opening,read:Second,read:Third,first:Fourth,unread:Fifth,unread:Sixth'&&p.el('rounds-summary').textContent.startsWith('3 unread'));
       p.el('rounds-close').click();await sleep(40);
       check('phone R1: no write and no error on the way ['+F.errors.join('; ')+']',RR.posts.length===0&&F.errors.length===0);
+      // Only an unread round on screen (the other two marked read): the pill stays red, "●1"; the list says where.
+      await p.w.opcMarks.kind('round-reads').setMany({[C.keyOf('Fourth')]:true,[C.keyOf('Fifth')]:true});await sleep(20);
+      p.pill.click();await sleep(20);const only=p.el('rounds-summary').textContent;p.el('rounds-close').click();await sleep(20);
+      check('phone R1: with only the round on screen unread, the pill is still red: "●1" ['+only+'] '+p.say(),p.rounds().total===1&&p.rounds().above===0&&p.rounds().below===0&&
+        p.pill.dataset.unseen==='final'&&p.pill.textContent==='●1'&&/^1 unread round on screen: /.test(p.pill.getAttribute('aria-label'))&&only==='1 unread on screen');
     });
     await scenario('desktop R1',async()=>{
       const C=fresh();await blank();const q=await desktop();await q.open('s1','Third answer');
@@ -194,7 +200,7 @@
       q.v.dispatchEvent(new q.dw.Event('scroll'));await sleep(80);
       check('desktop R1: Following at the bottom while three rounds arrive leaves all three unread '+q.dsay()+' '+['Fourth','Fifth','Sixth'].map(q.dstate).join(),
         q.dapi.state.follow&&q.drounds().total===3&&['Fourth','Fifth','Sixth'].every(word=>q.dstate(word)===false)&&['Opening','Second','Third'].every(word=>q.dstate(word)===true));
-      check('desktop R1: the pill counts the two unread rounds above, red; the one on screen neither above nor below '+q.dsay(),q.badge.dataset.unseen==='final'&&q.badge.textContent==='↑2');
+      check('desktop R1: the pill is red and counts the two unread rounds above and the one on screen: "↑2 ●1" '+q.dsay(),q.badge.dataset.unseen==='final'&&q.badge.textContent==='↑2 ●1');
       check('desktop R1: each unread reply shows its red ● just before its ☆, a read one none until hover ['+['Third','Fourth','Fifth','Sixth'].map(w=>q.ddot(w+' answer')).join()+']',
         ['Fourth','Fifth','Sixth'].every(word=>q.ddot(word+' answer')==='●'&&q.drow(word+' answer').querySelector('.event-read').dataset.read==='false'&&
           q.dw.getComputedStyle(q.drow(word+' answer').querySelector('.event-read')).opacity==='1')&&q.ddot('Third answer')==='○'&&
@@ -211,6 +217,11 @@
       q.drow('Sixth answer').querySelector('.event-read').click();await sleep(60);
       check('desktop R1: another click marks it unread again: ●, a second write '+q.dsay(),
         q.dstate('Sixth')===false&&q.ddot('Sixth answer')==='●'&&q.drounds().total===3&&RR.posts.length===2&&JSON.stringify(RR.posts[1].set)===JSON.stringify({[C.keyOf('Sixth')]:false}));
+      // Only an unread round on screen (the other two marked read): the pill stays red, "●1"; the panel says where.
+      await q.dw.opcMarks.kind('round-reads').setMany({[C.keyOf('Fourth')]:true,[C.keyOf('Fifth')]:true});await sleep(20);
+      q.badge.click();await sleep(30);const only=q.de('history-rounds-summary').textContent;q.de('history-rounds-close').click();await sleep(20);
+      check('desktop R1: with only the round on screen unread, the pill is still red: "●1" ['+only+'] '+q.dsay(),q.drounds().total===1&&q.drounds().above===0&&q.drounds().below===0&&
+        q.badge.dataset.unseen==='final'&&q.badge.textContent==='●1'&&/^1 unread round on screen: /.test(q.badge.getAttribute('aria-label'))&&only==='1 unread on screen');
     });
 
     // ================================================================ R2 · a jump to an unread round, then scrolling past it
