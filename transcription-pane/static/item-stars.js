@@ -342,14 +342,17 @@
   //   id=opc-pane@opcItemStars.editNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for a star of that key still being saved (a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply. A failed save keeps the window open with the text and says why. False where the page has no editor or no item store.,
+  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for a star of that key still being saved (a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply. Only then does the optional afterSave run (the inline list's Note folds just its entry, in the same list); other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. False where the page has no editor or no item store.,
   // ]
-  function editNote(key, entry = null) {
+  function editNote(key, entry = null, afterSave = null) {
     const editor = noteEditor();
     if (!editor || !api.available || typeof key !== 'string' || !key.startsWith('item:')) return false;
     const e = entry || stars.get(key) || {};
     return editor.open({title: '📝 Note · ' + what(e), subtitle: place(e), text: noteOf(key, e.note), key, context: {item: key},
-      save: text => (queues.get(key) || Promise.resolve()).then(() => saveNote(key, text))});
+      save: text => (queues.get(key) || Promise.resolve()).then(() => saveNote(key, text)).then(ok => {
+        if (ok === true) afterSave?.();
+        return ok;
+      })});
   }
   function body(key) { return call(ROUTE + '?' + new URLSearchParams({key})); }
   function resolve(key, reader = null) {
@@ -725,8 +728,11 @@
       'Show in conversation: open its conversation read-only at exactly this item; Send and your draft stay as they are');
     const copy = act('⧉ Manager', 'opc-stars-copy', async () => { copy.textContent = await copyText(forManager(key, entry), doc) ? '✓ Copied' : 'Copy failed'; },
       'Copy for a Manager: a Markdown block with what was flagged, where, when, the note and the key');
-    // Note opens the Edit Note window, starred or unstarred alike: a note outlives its star and stays editable here.
-    if (noteEditor()) act('Note', 'opc-stars-note-edit', () => { editNote(key, entry); },
+    // Only this inline Note button folds its entry after Save succeeds, never a newer list or another note caller.
+    if (noteEditor()) act('Note', 'opc-stars-note-edit', () => {
+      const opened = list;
+      editNote(key, entry, () => { if (list === opened) { opened.open.delete(key); paintList(true); } });
+    },
       (note ? 'Edit your note' : 'Add a note') + ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
     act(off ? '☆ Star' : '★ Unstar', 'opc-stars-toggle', () => {
       if (off) void set({key}, true).then(ok => { if (ok && list) { list.gone.delete(key); paintList(); } });
@@ -739,7 +745,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first; each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and rendered as Markdown (renderNote; under the head, outside its button: links open, text selects, a plain tap toggles the entry). A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
+  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first; each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and rendered as Markdown (renderNote; under the head, outside its button: links open, text selects, a plain tap toggles the entry). A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; successful Save folds just that entry with its note showing, Cancel/Escape/failure leave it open; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
   // ]
   function openList({host, scope = 'all', here = null, show = null, onClose = null} = {}) {
     if (!host) return false;
