@@ -1133,6 +1133,8 @@
     }
     for (const view of ['programs','glimpse']) {
       el('view-'+view).click();await until(()=>!api.state.pollBusy);
+      // A note identical to the last one never renews the toast (status-toast.js): another note first, as a real Send's would be.
+      el('status').textContent='About to send from '+view+'.';await sleep(40);
       edit('Sent from '+view+' 雪.');await click('send',()=>!api.state.sending&&box.value==='');
       const sent=phoneFixture.posts.at(-1).body,top=parseFloat(toastNode.style.getPropertyValue('--toast-top')),frameBox=el(view+'-frame').getBoundingClientRect();
       check('Send from '+view+' reaches the selected Manager with the exact request, and its note shows over '+view+'\'s frame',api.state.view===view&&
