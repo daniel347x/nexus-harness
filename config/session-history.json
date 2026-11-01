@@ -14,5 +14,7 @@
   "library_dir": "/mnt/e/__daniel347x/__Files/ManagerLibrary",
   "lock_dir": "~/.local/state/opencode-companion/transcription-pane",
   "trim_sealed_days": 7,
-  "trim_enabled": true
+  "trim_enabled": true,
+  "seals_dock": "28738ef5-af91-48e5-a70c-8ac757727068",
+  "seal_board": "[ap:QHUADA]"
 }

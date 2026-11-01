@@ -32,7 +32,7 @@ def test_defaults_and_repository_file(tmp_path, monkeypatch):
     assert loaded == {**expanded_defaults(tmp_path), 'trim_enabled': True,
                       'library_dir': repository['library_dir'],
                       'lock_dir': str(tmp_path / '.local/state/opencode-companion/transcription-pane')}
-    assert len(loaded) == 16
+    assert len(loaded) == 18
     library = settings.load()
     assert library.item_favorites_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/item-favorites'
     assert library.app_marks_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/app-marks'

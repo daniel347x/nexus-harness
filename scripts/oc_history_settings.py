@@ -32,6 +32,10 @@ DEFAULTS = {
     'lock_dir': '~/.local/state/opencode-companion/transcription-pane',
     'trim_sealed_days': 7,
     'trim_enabled': False,
+    # 🔒 Seals of archived programs (local Dock under ARCHIVES in Manager Sessions): seal notes of archived roots.
+    'seals_dock': '28738ef5-af91-48e5-a70c-8ac757727068',
+    # The Manager's Board: a full program sealed from the Manager App loses its row there.
+    'seal_board': '[ap:QHUADA]',
 }
 CONFIG_PATH = Path(__file__).resolve().parents[1] / 'config' / 'session-history.json'
 _PATH_KEYS = ('export_dir', 'originals_dir', 'archive_path', 'library_dir', 'lock_dir')
@@ -72,6 +76,8 @@ class Settings:
     lock_dir: str
     trim_sealed_days: int | float
     trim_enabled: bool
+    seals_dock: str
+    seal_board: str
     problems: tuple[str, ...] = ()
 
     @property
