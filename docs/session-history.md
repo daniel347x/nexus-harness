@@ -139,6 +139,9 @@ The single `trim_plan` rule reports the first failing rule, in this order:
 2. **R2:** the ledger must say the program was sealed at least
    `trim_sealed_days` ago, and its seal note must still say `state: sealed`.
    Reopened or unsealed programs stay; seal-node creation time is not the age.
+   The seal note is the one the index line names (for an archived root, in the
+   seals Dock), else the root pointer's; both notes are HTML-unescaped before
+   parsing, since some are stored with `&quot;`.
 3. **R3:** nothing in the program may be live or waiting on either backend.
    Claude uses the existing busy and owner-proved-gone predicates; OpenCode
    uses its active-session API.
@@ -311,6 +314,8 @@ types use their defaults and are listed once by `history status`.
 | `lock_dir` | `~/.local/state/opencode-companion/transcription-pane`: every mark lock, plus the cut-over's `marks-cutover/` |
 | `trim_sealed_days` | 7 |
 | `trim_enabled` | `false` shipped; the repository config sets `true` (Dan's automatic-trim switch) |
+| `seals_dock` | `28738ef5-…`: the local Dock 🔒 Seals of archived programs (under ARCHIVES in Manager Sessions), where `oc.sh seal` puts the seal note of a Workflowy-archived root |
+| `seal_board` | `[ap:QHUADA]`: the Board whose row a full program loses when it is sealed from the Manager App |
 
 **For tests or measurements, override all four output paths** (`archive_path`,
 `export_dir`, `library_dir`, `lock_dir`) in a scratch config; a relative
