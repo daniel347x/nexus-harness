@@ -110,7 +110,7 @@
          goes back to that root where its digging went. Shared by the phone and the desktop (the pane server keeps it). -->
     <section id="g-roots-panel" class="g-sheet g-drop" role="dialog" aria-modal="true" aria-labelledby="g-roots-title" data-opc-no-handles hidden>
       <div class="g-sheet-panel">
-        <div class="g-sheet-head"><h2 id="g-roots-title">Recent roots</h2><button id="g-roots-close" type="button">Close</button></div>
+        <div class="g-sheet-head"><h2 id="g-roots-title">Recent roots</h2><div id="g-roots-show" class="g-seg" role="group" aria-label="Show every recent root, or the saved views only (kept on this device)" hidden><button type="button" data-show="all" aria-pressed="true">All</button><button type="button" data-show="saved" aria-pressed="false" title="★ Saved views: frozen copies of a root's whole inner history, kept until you unstar them">★ Saved</button></div><button id="g-roots-close" type="button">Close</button></div>
         <input id="g-roots-filter" type="search" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Filter the recent roots by name or note" placeholder="Filter by name or note">
         <div id="g-roots-status" role="status"></div>
         <div id="g-roots-list"></div>
@@ -128,7 +128,8 @@
         <button id="g-menu-groups" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🧩</span><span class="g-menu-label">Slice groups</span><small>every slice group, in its sections</small></button>
         <button id="g-menu-paste" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">📋</span><span class="g-menu-label">Paste a handle or spec…</span><small>a node, subtree, Dock, parcel or estate</small></button>
         <div class="g-menu-sep" role="separator"></div>
-        <!-- This view's own items. A "★ Save this view" (saved views) belongs first here, above Where it lives. -->
+        <!-- This view's own items, ★ Save this view (saved views: view-history.js shows and wires it) first. -->
+        <button id="g-menu-save" type="button" role="menuitem" hidden><span id="g-menu-save-icon" class="g-menu-icon" aria-hidden="true">★</span><span id="g-menu-save-label" class="g-menu-label">Save this view</span><small id="g-menu-save-note">a frozen copy of this inner history, in Recent roots → ★ Saved</small></button>
         <button id="g-menu-where" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4.5h7M8.5 10.5h7M12 16.5h7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M5.5 4.5v6h3M9 10.5v6h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity=".7"/><circle cx="19.5" cy="16.5" r="2.3" fill="currentColor"/></svg></span><span class="g-menu-label">Where it lives</span><small>this node's ancestors in Workflowy</small></button>
         <button id="g-menu-find" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🔍</span><span class="g-menu-label">Find</span><small>in the Markdown source, match by match</small></button>
         <button id="g-menu-source" type="button" role="menuitemcheckbox" aria-checked="false"><span class="g-menu-icon" aria-hidden="true">&lt;/&gt;</span><span id="g-menu-source-label" class="g-menu-label">Source</span><small id="g-menu-source-note">the Markdown itself</small></button>
@@ -227,6 +228,8 @@
   <script src="/nexus-md/glimpse-md-render.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/photoswipe/photoswipe.umd.min.js" onerror="glimpseLightboxFailed(this)"></script>
   <script src="/nexus-md/glimpse-lightbox.js" onerror="glimpseLightboxFailed(this)"></script>
+  <!-- The marks layer's client (marks.js): the saved views (kind view-saved) on Recent roots. -->
+  <script src="/marks.js"></script>
   <!-- Dan's notes on Recent-roots cards only (view-history.js noteBody), never the document: the shared note renderer and
        its sanitizer. It parses with its own instance of the marked above (marked.Marked), so the document's KaTeX
        extension on the global marked is untouched; a second marked here would replace that global. -->

@@ -72,16 +72,24 @@ const glimpseView = (() => {
   // ---- Recent roots' store: the pane server's one list for the phone and the desktop (/api/view/roots, view_roots.py),
   // handed to the history. Every answer is {ok, status, data}: data only when it is the store's own (schemaVersion 1),
   // so a pane server from before the list (its static 404, a 405 for a POST) reads as missing, never as an error.
-  async function rootsCall(method, body = null, {keepalive = false} = {}) {
+  // get(key) reads one listed root's whole inner history without a visit (a saved view's ★ copies it).
+  async function rootsCall(method, body = null, {keepalive = false, key = null} = {}) {
     try {
-      const response = await fetch('/api/view/roots', method === 'GET' ? {} :
+      const response = await fetch('/api/view/roots' + (key ? '?' + new URLSearchParams({key}) : ''), method === 'GET' ? {} :
         {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body), ...(keepalive ? {keepalive: true} : {})});
       const data = await response.json().catch(() => null);
       return {ok: response.ok, status: response.status, data: data?.schemaVersion === 1 ? data : null, error: data?.error || ''};
     } catch (e) { return {ok: false, status: 0, data: null, error: e.message}; }
   }
   const rootsStore = {read: () => rootsCall('GET'), write: (body, options) => rootsCall('POST', body, options),
-    describe: keys => rootsCall('POST', {schemaVersion: 1, op: 'describe', keys})};
+    describe: keys => rootsCall('POST', {schemaVersion: 1, op: 'describe', keys}), get: key => rootsCall('GET', null, {key})};
+  // Saved views: the marks layer's view-saved kind (marks.js), and the Edit Note window for their notes: this page's, or
+  // the page around's (/m and the desktop sidebar page load note-editor.js; the window then covers the whole screen).
+  const savedViews = () => globalThis.opcMarks?.kind?.('view-saved') || null;
+  const noteWindow = () => {
+    if (globalThis.opcNoteEditor?.open) return globalThis.opcNoteEditor;
+    try { return around && around !== globalThis && around.opcNoteEditor?.open ? around.opcNoteEditor : null; } catch (_) { return null; }
+  };
   // A choice from the catalog, the handle presets or the spec box. Its default (compact for broad scopes on a
   // phone, the body for a node or symbols, each parcel's own read for an estate) applies unless Headings only was set
   // by hand; then it renders.
@@ -1151,13 +1159,14 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, /api/view/roots, read once at the start and flushed on leaving the page; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. A ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, /api/view/roots, read once at the start and flushed on leaving the page, plus the saved views (marks.js kind view-saved) and the Edit Note window for their notes; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. A ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
     const position = aroundFn('opcProgramPosition'), reveal = aroundFn('opcRevealSession'), showTurn = aroundFn('opcShowTurn');
     history = opcViewHistory.create({doc: document, storageKey: 'pane_view_history_v1:' + embed, render: renderEntry, position, reveal, showTurn,
-      revealPlace: embed === 'desktop' ? 'the sidebar' : 'Programs', roots: rootsStore, device: embed, note});
+      revealPlace: embed === 'desktop' ? 'the sidebar' : 'Programs', roots: rootsStore, device: embed, note,
+      saved: savedViews(), editor: noteWindow, closeMenu: () => toggleMenu(false)});
     $('max').addEventListener('click', () => toggleMaximized());
     wireMenu();
     // Leaving the page (a reload, the tab closed or hidden): the inner history's last change still reaches Recent roots.

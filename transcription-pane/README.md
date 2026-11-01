@@ -62,7 +62,8 @@ following Send's own hold and its receipts, never a timer, on both backends; sti
 motion). It is a background layer inside the border, so the draft's colour ring and its refining pulse
 are untouched and nothing moves. Errors and anything to act on still toast: a refused, failed,
 uncertain, released or cancelled Send, a delivered Send whose draft was kept (it WAS sent), a cancelled
-or failed Refine, a settings warning, the costly-thinking reminder, every RA&S stop.
+or failed Refine, a settings warning, every RA&S stop. The costly-thinking reminder (xhigh/max) goes the
+way of the note it sits beneath: quiet under a refined or Send note, in the toast of a caveat or an error.
 **Status** in the desktop header, or **⋯ → Status messages** on the phone, retains the full notes
 for this page load, quiet ones included; a quiet note that replaces an error leaves it red. **History**
 on a toast opens the same log. This changes presentation only, not receipt ownership, draft clearing or
@@ -1101,6 +1102,14 @@ handling; no cross-origin OPTIONS grant; no-store):
   request (a round whose reply is older counts as read); locks in WSL `lock_dir/round-reads/`. An unreadable or
   unparseable file answers a GET 502 (the page keeps its state); a write fails on unreadable bytes and copies
   unparseable ones aside. No cap, expiry or confirmation; never read by trimming, Cards or the universe.
+  The second shape, **single-document kinds** (`marks.DocumentKind` over `mark_document.MarkDocument`; contract in the
+  marks spec's §16): one permanent Library document per kind, `GET [?rev=R]` answering
+  `{schemaVersion:1,kind,revision,entries:{"<entity key>":<value>}}` (or `unchanged`), `POST {schemaVersion:1,set:{"<entity
+  key>":<value>|null}}` (1–100 keys; a value replaces its entry whole, `null` removes it) answering the same; keys from
+  the one entity grammar (`marks.ENTITY`: `program:`, `session:`, `item:`, `view:<root key>`). The first is
+  **`view-saved`**, View's saved views (`app-marks/view-saved.json`, lock `view-saved.json.lock`): `view:<root key>` →
+  `{entries, cursor, note, device, saved, noted}`, the trail checked as Recent roots checks one, the note ≤ 16,000
+  characters, `saved`/`noted` stamped by the server when the trail or the note changes (see *View history* below).
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -2822,7 +2831,8 @@ The **inner history**, browser-style:
 
 **Recent roots** (the outer history): the roots View showed lately, each kept with its own inner history and a note.
 - **One list for the phone and the desktop**, on the pane server (`view_roots.py`, `GET|POST /api/view/roots`, the file
-  `app-marks/view-roots.json` in the Manager Library, with its lock in WSL `lock_dir`), most recently used first (shown, or dug into):
+  `app-marks/view-roots.json` in the Manager Library, with its lock in WSL `lock_dir`; `GET ?key=<root key>` also answers
+  that root's whole inner history without a visit, for a saved view's ★), most recently used first (shown, or dug into):
   the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); a root with a note stays past that (up to
   100 more). Each change is one op (visit, open, save, note, remove, limit, or metadata-only describe) answered with the list.
 - **Every fresh root is listed.** Opening a listed root again (a chat link, a pick) shows the root with its earlier digging
@@ -2856,6 +2866,28 @@ The **inner history**, browser-style:
 - A pane server from before the list says *Recent roots need the pane server restarted once*; the inner history works as
   before. A conversation-turn root opened on the other device keeps its card; its *Show in conversation* says so when that
   page cannot show the turn.
+
+**Saved views** (2026-11-01): a ★ on each Recent-roots card, and **★ Save this view** in ⋯ (first in its *this view* part) for the root on screen,
+save a **frozen copy** of that root's whole inner history and cursor: the root on screen from this page's own inner
+history (what its card shows), any other card from Recent roots' copy (`GET ?key=`, read without a visit or reorder).
+Later digging from the same root (a handle tapped from an earlier point cuts the entries ahead) never changes it.
+- **Stored on the marks layer** (`view-saved`, `/api/marks/view-saved` through `opcMarks.kind('view-saved')`), in the
+  Library's `app-marks/view-saved.json`, so the phone and the desktop show the same saved views (within the 10 s
+  cadence). Never trimmed, never counted in *Keep the last*; one saved view per root (keyed `view:<root key>`).
+- **The ★ is a join**, never a second copy of Recent roots' state: lit while a saved copy of that root exists. Tapping a
+  lit ★ unstars it, with **Undo** above the list for ten seconds (the copy written back whole).
+- **All ⇄ ★ Saved** in the list's head (shown while the server serves the kind) lists the saved views only, the most
+  recently saved first, with no ✕ and no *Keep the last*; the choice is kept per device
+  (`pane_view_roots_show_v1:‹embed›`). A saved card shows its own frozen depth, *↳ at n/N* and when it was saved; picking
+  it puts that trail back at its cursor (and makes it that root's Recent-roots place). **↻ Save again** (on the saved
+  card of the root on screen, or ⋯ once saved) replaces the copy with where you are now.
+- **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
+  `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
+  the desktop sidebar page load it), else the card's note box. A ★ copies the card's note once; after that the two are
+  independent.
+- Code: `starRoot`, `saveView`, `unstarSaved`, `openSaved`, `noteSaved`, `savedCards` (`view-history.js`); `marks.js`
+  `opcMarks.kind` / `documentKind`; `marks.py` `ViewSavedKind`; `mark_document.py`. A pane server without the kind (404)
+  shows no ★, no switch and no ⋯ item. Activation: the guarded pane restart, then a page reload.
 
 **The header row** (2026-11-01; it replaced the three-row strip and the Controls bar) sits at the very top of View whenever
 there is a root, and never folds: ‹ · the name of the entry on screen (a root's real name, however it was opened; under it,
@@ -3573,7 +3605,8 @@ to see more of a long draft; there is no text-length limit.
 
 **Status never takes space from the conversation or editor.** The routine Refine and Send notes
 (reading context, refining, refined, reconnecting, accepted and waiting for the acknowledgement, queued
-for a busy Manager, delivered) never pop up over what you read: they go to **⋯ → Status messages**
+for a busy Manager, delivered), with the costly-thinking reminder beneath them at xhigh or max, never
+pop up over what you read: they go to **⋯ → Status messages**
 only, and the text box itself shows the Send. From the press until the Manager acknowledges it (or a
 busy Manager's queued steer is in), light dashes march along the box's inner bottom edge; then the edge
 is solid green for two seconds; then nothing. It follows the Send's real receipt (a lost reply keeps it
@@ -3582,7 +3615,7 @@ went), and works with the keyboard up or down and maximized, moving nothing and 
 draft's colour ring or its refining pulse. Other notes appear over the visible conversation, fading
 after about three seconds; repeated identical polling notes do not keep them alive. Red errors stay
 until × or a replacement; a refused, failed, uncertain or released Send, a delivered one whose draft
-was kept, a cancelled or failed Refine, every RA&S stop and the high-thinking reminder still toast. The
+was kept, a cancelled or failed Refine and every RA&S stop still toast (with the reminder beneath, if any). The
 full text is scrollable inside the toast, and **History** or **⋯ → Status messages** opens every note
 from this page load, quiet ones included. The log is page-local, not saved across a reload. With the text
 box maximized, the toast is an **i** (or red **!**) in its non-editable thumb margin; tap it for the full
@@ -3896,7 +3929,14 @@ sidebar fixtures load no Markdown renderer, so a session note shows there as its
 shared `renderNote`, checked in `conversation-notes` and `item-stars`.)
 `test_round_reads.py` holds the `round-reads` store (absent, unreadable and unparseable shards and `since`, shard naming,
 foreign keys, Undo's `null`, a 2000-key batch, revisions, locks only under `lock_dir`); `test_marks_route.py` the
-`/api/marks/<kind>` route (origin and Serve policy, schemas, `of=`, `rev`, unknown kind, body limit, the 502 envelope).
+`/api/marks/<kind>` route (origin and Serve policy, schemas, `of=`, `rev`, unknown kind, body limit, the 502 envelope), and
+`view-saved` through it (saved/noted stamping, Undo's whole write-back, the key grammar, schemas, 413, 502 then copy-aside);
+`test_mark_document.py` the single-document store (absent, unreadable, unparseable or another kind's document, publish only a
+change, a refused value writing nothing, locks only under `lock_dir`) and the entity-key grammar; `marks.test.cjs` both client
+shapes. The browser suite `view-saved` loads the actual View page twice (the phone's frame and the desktop's) over one fake pane
+server: ★ saving the root on screen and a card not on screen (no visit), the copy surviving a dig from an earlier point, *Keep
+the last* and ✕, All ⇄ ★ Saved kept per device, opening a saved view, ↻ Save again, its own note in the actual Edit Note window
+(detached from the Recent-roots note), unstar and Undo, the desktop reading what the phone saved, and a 404 server.
 `sidebar-favorites` also holds the Edit Note window on session rows, desktop and phone (✎ and ⋯ → 📝 Note, the window in the
 editor page or around the Programs frame over the whole visible screen, redraws while it is open, Save end to end with a
 read started before the save unable to bring the old note back, an empty note clearing it). `note-editor` checks the window
@@ -4196,12 +4236,16 @@ Refine's notes and a Send's (accepted, waiting, queued, delivered) reach the sta
 toast; the box wears `data-send-state="sending"` (its dashed band) from the Send until the exact ACK, through a three-second
 wait and a receipt poll, then `delivered` (green), then nothing, the draft ring (colour, border, box-shadow) and the box's
 geometry unchanged throughout; an RA&S from one draft while another is in the box, that draft's own refining pulse beside
-the band; a busy Manager's queued steer; an empty RA&S, a refused Send and a lost reply (the band kept until its receipt)
-still toasting; the keyboard up and maximized; an OpenCode Manager's Send held for its native evidence; the reduced-motion
-rule. `send-state.test.cjs` (`node --test`, the actual `app.js` with `drafts.js` and the real cue) holds the desktop's: the
-quiet mark on each routine Refine and Send note and never on an error, a kept draft or an uncertain reply, the cue from the
-press to the ACK (Claude, a busy Manager's steer, an OpenCode Manager's RA&S), the ring untouched; `status-toast.test.cjs` the
-toast honouring the mark and the cue's own states; `desktop-toast` the band on the actual `#transcript` beside the ring.
+the band; a busy Manager's queued steer; a Refine and an RA&S at max thinking, the reminder in the status node and Status
+messages with no toast, and beneath a refused RA&S Send in its error toast; an empty RA&S, a refused Send and a lost reply
+(the band kept until its receipt) still toasting; the keyboard up and maximized; an OpenCode Manager's Send held for its
+native evidence; the reduced-motion rule. `send-state.test.cjs` (`node --test`, the actual `app.js` with `drafts.js` and the
+real cue) holds the desktop's: the quiet mark on each routine Refine and Send note and never on an error, a kept draft or an
+uncertain reply, the costly-thinking reminder keeping its line's mark (a clean Refine and an OpenCode Manager's RA&S at max
+quiet, a caveat and an edited draft toasting), the cue from the press to the ACK (Claude, a busy Manager's steer, an
+OpenCode Manager's RA&S), the ring untouched; `status-toast.test.cjs` the toast honouring the mark, each page's own
+`remindThinking` under a quiet note, an error and a caveat, and the cue's own states; `desktop-toast` the band on the actual
+`#transcript` beside the ring.
 The desktop's ✨📤 RA&S is `refine-and-send.test.cjs` (`node --test`, the actual `app.js` offline): the button beside
 Send with its menu (opened by a click, closed by a click outside, Escape or RA&S again, a click while a Refine runs
 cancelling it) and following Send's availability, one send of the refined box by either choice (the passage each

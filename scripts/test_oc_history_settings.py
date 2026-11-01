@@ -136,6 +136,7 @@ def test_mark_paths_and_locks(tmp_path):
         'bookmarks': 'program-bookmarks.json', 'session_notes': 'session-notes.json', 'names': 'session-names.json',
         'first_messages': 'first-messages.json', 'view_roots': 'view-roots.json',
         'cards': 'program-cards', 'seals': 'program-seals.jsonl', 'round_reads': 'round-reads',
+        'view_saved': 'view-saved.json',
     }
     assert settings.FOLDER_MARKS == {'cards', 'round_reads'}
     assert loaded.app_marks_dir == str(tmp_path / 'library/app-marks')
@@ -144,6 +145,7 @@ def test_mark_paths_and_locks(tmp_path):
         folder = name in ('cards', 'round_reads')
         assert loaded.mark_lock(name) == str(tmp_path / 'locks' / (filename if folder else filename + '.lock'))
     assert loaded.mark_lock('round_reads') == str(tmp_path / 'locks/round-reads')
+    assert loaded.mark_lock('view_saved') == str(tmp_path / 'locks/view-saved.json.lock')
     assert loaded.item_favorites_lock == str(tmp_path / 'locks/item-favorites.lock')
     assert loaded.cutover_dir == str(tmp_path / 'locks/marks-cutover')
     assert not (tmp_path / 'library').exists()  # loading has no write side effect

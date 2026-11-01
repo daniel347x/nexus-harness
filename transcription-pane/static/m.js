@@ -2765,8 +2765,8 @@ const phoneManager = (() => {
   }
   // Beneath a completed Refine's line, at xhigh or max: the red reminder of that costly level; the next notice replaces it.
   function remindThinking(level) {
-    // The costly-level reminder still toasts, even under a quiet Refined/Send note.
-    const text=opcRefineCore.thinkingReminder(level); if (text) { delete $('status').dataset.toast; $('status').append(element('span',text,'m-think-warn')); }
+    // It goes the way of its line: under a quiet Refined/Send note, Status messages only (no toast); under an error, in its toast.
+    const text=opcRefineCore.thinkingReminder(level); if (text) $('status').append(element('span',text,'m-think-warn'));
   }
   // The passage Refine cleans: the selection, or the whole box when nothing is selected (opcRefineCore.passage).
   function refinePassage(box) { return opcRefineCore.passage(box.value,box.selectionStart,box.selectionEnd); }

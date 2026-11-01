@@ -244,6 +244,15 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-rcard-foot .g-hcard-source { flex: 1 1 0; min-width: 0; }
 .g-rcard-act { flex: 0 0 auto; min-height: 34px; padding: 2px 10px; font-size: 13px; }
 .g-rcard-x { min-width: 40px; color: var(--dim); }
+/* Saved views: the card's ★ (lit while a saved copy of that root exists), the All ⇄ ★ Saved switch in the list's head
+   (the .g-seg segmented look, compact), and the Unstarred · Undo line above the list. */
+.g-rcard-star { min-width: 40px; color: var(--dim); }
+.g-rcard-star[aria-pressed="true"] { color: #f5c542; }
+#g-roots-show { flex: 0 0 auto; }
+#g-roots-show button { flex: 0 0 auto; min-height: 34px; padding: 4px 10px; }
+.g-roots-undo { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dim); }
+.g-roots-undo-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-view-embed="desktop"] #g-roots-show button { min-height: 24px; padding: 2px 8px; }
 .g-rnote { display: grid; gap: 6px; cursor: auto; }
 .g-rnote-text { font-family: inherit; }
 .g-rnote-row { display: flex; flex-wrap: wrap; gap: 6px; }
