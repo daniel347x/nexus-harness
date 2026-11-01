@@ -164,7 +164,8 @@ _bookmarks = Bookmarks()  # program-bookmarks.json only; never fed into Cards, u
 _session_notes = SessionNotes()  # session-notes.json only; never fed into stars, Cards, universe or trimming
 # ☆ single messages and tool calls: index + saved bodies in the Manager Library (E:), the lock in WSL state.
 _item_stars = ItemStars()
-# The marks layer's kinds, each made on its first request (round-reads/ in the Library, its locks in WSL lock_dir).
+# The marks layer's kinds, each made on its first request (round-reads/ and view-saved.json in the Library, their locks
+# in WSL lock_dir).
 _marks = marks.Registry()
 
 HOST, PORT = "127.0.0.1", 9911
@@ -2598,7 +2599,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._marks_route,
     #   slice_labels=opc-pane,opc-rounds,
     #   kind=ast,
-    #   comment=The marks layer's one route, GET/POST /api/marks/<kind> for every kind marks.KINDS declares (U1: round-reads), behind the /m origin guard with /api/pins' envelopes: unknown kind 404 missing, a GET's single-valued query or a same-origin JSON POST within the kind's body limit, addressed by the kind's shard_of; 405 method, 413 body-limit, 502 read-failure. No bespoke route per mark.,
+    #   comment=The marks layer's one route, GET/POST /api/marks/<kind> for every kind marks.KINDS declares (round-reads, sharded per conversation; view-saved, the first single-document kind, whose shard_of answers None), behind the /m origin guard with /api/pins' envelopes: unknown kind 404 missing, a GET's single-valued query or a same-origin JSON POST within the kind's body limit, addressed by the kind's shard_of; 405 method, 413 body-limit, 502 read-failure. No bespoke route per mark.,
     # ]
     def _marks_route(self, kind, query):
         """One route for every mark kind; the kind (marks.py) addresses, reads, validates and writes its documents."""
@@ -2881,13 +2882,26 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._view_roots_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST Recent roots behind the shared origin guard: GET stays store-only; visit/open/save/note/remove/limit keep the existing history semantics. Describe asynchronously enriches at most 12 listed roots per browser batch using one request-local MCP connection, root-only cache SCRY or slice-group configuration, memoized and bounded to a five-second read-start budget; fail-soft metadata never touches notes/cursors/use clocks, renders or live Workflowy API reads.,
+    #   comment=GET/POST Recent roots behind the shared origin guard: GET stays store-only (GET ?key=<root key> also answers that root's whole inner history as opened, changing nothing: a saved view's ★ copies it); visit/open/save/note/remove/limit keep the existing history semantics. Describe asynchronously enriches at most 12 listed roots per browser batch using one request-local MCP connection, root-only cache SCRY or slice-group configuration, memoized and bounded to a five-second read-start budget; fail-soft metadata never touches notes/cursors/use clocks, renders or live Workflowy API reads.,
     # ]
     def _view_roots_route(self, query):
         """View's recent roots: one shared list for every View page, read whole, changed one op at a time."""
         store = getattr(self.server, 'view_roots', None) or _view_roots
         try:
             self._claude_origin()
+            if self.command == 'GET' and query:
+                try:
+                    q = parse_qs(query, strict_parsing=True, keep_blank_values=True)
+                    if set(q) != {'key'} or len(q['key']) != 1:
+                        raise ValueError()
+                except ValueError:
+                    raise ReaderError(400, 'schema', 'recent roots take no query, or one key=<root key>') from None
+                try:
+                    return self._json(200, store.read(q['key'][0]))
+                except ViewRootMissing as error:
+                    return self._json(404, {**store.read(), 'status': 'missing', 'error': str(error)})
+                except ValueError as error:
+                    raise ReaderError(400, 'schema', str(error)) from error
             if query:
                 raise ReaderError(400, 'schema', 'recent roots take no query')
             if self.command == 'GET':

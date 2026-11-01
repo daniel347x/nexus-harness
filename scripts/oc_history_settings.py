@@ -46,6 +46,7 @@ MARK_FILES = {
     'cards': 'program-cards',
     'seals': 'program-seals.jsonl',
     'round_reads': 'round-reads',
+    'view_saved': 'view-saved.json',
 }
 # Folder marks: one Library folder of documents, and one WSL lock folder of the same name.
 FOLDER_MARKS = frozenset({'cards', 'round_reads'})

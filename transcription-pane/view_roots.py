@@ -240,9 +240,19 @@ class ViewRoots:
                              'note': opened['note']}
         return out
 
-    def read(self):
+    def read(self, key=None):
+        """The list; with a key, also that root's whole inner history as `opened`, changing nothing (no visit, no
+        order): what a saved view's ★ copies. Missing when that root is not listed."""
+        if key is not None and not (isinstance(key, str) and KEY.fullmatch(key)):
+            raise ValueError('a root key is required')
         with self.lock:
-            return self._reply(self._read())
+            data = self._read()
+            if key is None:
+                return self._reply(data)
+            found = next((r for r in data['roots'] if r['key'] == key), None)
+            if found is None:
+                raise Missing('that root is no longer in the list')
+            return self._reply(data, found)
 
     # @beacon[
     #   id=opc-pane@ViewRoots.describe,
