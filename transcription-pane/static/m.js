@@ -4266,7 +4266,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume) is a fresh draft press inside its tap: a remembered dismissal is forgotten, the caret and the box's inner scroll go to the draft's end, focus() raises the keyboard (a blur first only when iOS kept the draft focused with the keyboard down) and the draft end-pin keeps that end in view as it rises. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ and the ★ sheet's keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
+  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume, inside its tap's own click, its pointerdown cancelled so the draft keeps any focus it has): never a blur, the caret and the box's inner scroll go to the draft's end, then focus() for WebKit to raise the keyboard; the shell follows the measured keyboard, not that focus (the dismissal stays remembered until fit() sees the viewport contract, then opens at home with the end pinned), so a tap that brings no keyboard leaves ⌨ and no strip. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ and the ★ sheet's keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -4287,6 +4287,8 @@ const phoneManager = (() => {
     // Remember a MEASURED contraction/full-height return, not event order or a guessed keyboard-size threshold.
     // Only a fresh press in the draft (before caret placement) or another contraction starts it again.
     let keyboardSeen=false, keyboardHidden=false;
+    // ⌨ asked for the keyboard (resume): when it is measured, the shell opens at home rather than where the box was.
+    let resumed=false;
     // The draft's INNER scroll, independent of shell home and the conversation's reading line. Remember the end before
     // focus can scroll it; re-pin only after the viewport/box changes size, never under the caret-placing focus tap.
     // No scroll-event correction (which would fight native scrolling), focus, caret write or timed retry.
@@ -4298,7 +4300,7 @@ const phoneManager = (() => {
       releaseDraftEnd();
       if (document.activeElement !== box && event.isPrimary && event.button === 0) draftTap=draftAtEnd();
       if (event.isPrimary && event.button === 0) {
-        keyboardSeen=!!window.visualViewport && window.visualViewport.height < window.innerHeight; keyboardHidden=false;
+        keyboardSeen=!!window.visualViewport && window.visualViewport.height < window.innerHeight; keyboardHidden=false; resumed=false;
         if (document.activeElement === box && !shell) { pageScroll=window.scrollY; sync(true,true); }
       }
     },{passive:true});
@@ -4407,7 +4409,7 @@ const phoneManager = (() => {
       if (!shell) pageScroll=window.scrollY; sync(true,true);
     });
     box.addEventListener('blur',()=>{
-      releaseDraftEnd(); draftOpening=null;
+      releaseDraftEnd(); draftOpening=null; resumed=false;
       if (press) { press.blurred=true; stripLog?.record('press-blur'); }
       else { stripLog?.record('blur-off'); off(); }
     });
@@ -4521,7 +4523,8 @@ const phoneManager = (() => {
           if (keyboardHidden) {
             keyboardHidden=false; // pageScroll was sampled WITHOUT the keyboard, not from its new visual-viewport pan
             keepReading(); // finish the existing line in this measured viewport before sampling the opening boundary anew
-            sync(true,true); stripLog?.record('keyboard-reopened');
+            const after=resumed; resumed=false;
+            sync(true,!after); stripLog?.record('keyboard-reopened',undefined,{via:after ? 'kbd' : 'viewport'});
           }
         } else if (viewport.height >= window.innerHeight && keyboardSeen && !keyboardHidden) {
           // Finish the existing reading hold in the newly measured viewport BEFORE taking the closing boundary anew.
@@ -4562,26 +4565,34 @@ const phoneManager = (() => {
       if (!shell && (!window.visualViewport || window.visualViewport.height >= window.innerHeight)) pageScroll=window.scrollY;
       if (hold && !press && !drag && !glide) keepReading();
     },{passive:true});
-    // ⌨ Keyboard at the end: a fresh draft press, as the box's own pointerdown (a remembered dismissal no longer keeps the
-    // shell closed), then the caret at the very end of the active draft, the box's inner scroll at its end, and focus() inside
-    // the tap, the only way iOS lets a page raise the keyboard; the end is visible, so the draft end-pin keeps it in view as
-    // the keyboard rises. iOS can keep the draft focused after hiding the keyboard, where focus() does nothing: a blur first,
-    // in the same tap. Nothing else here focuses or blurs, and a later finger tap in the box still puts the caret there.
-    function resume() {
-      stripLog?.record('kbd-end');
-      keyboardSeen=!!window.visualViewport && window.visualViewport.height < window.innerHeight; keyboardHidden=false;
-      if (document.activeElement === box) box.blur();
-      releaseDraftEnd();
+    // ⌨ Keyboard at the end, run inside the tap's own click: WebKit raises the software keyboard only for a focus made
+    // while the user's tap is being handled (no await, timer or animation frame between). Never a blur here: ⌨'s
+    // pointerdown is cancelled (phoneStart), so the tap cannot take focus from the draft first (on iOS a press on a button
+    // blurs the focused field), and a blur then focus of the same field inside one tap is no new focus to WebKit, so no
+    // keyboard came (Dan's first test, 2026-11-01). The caret and the box's inner scroll go to the end, then focus(): a
+    // blurred draft gets a real focus inside the tap; a draft iOS kept focused with the keyboard down stays focused, and a
+    // tap that leaves the same field focused is what WebKit raises that field's keyboard again for, as for a tap in the box.
+    // The shell follows the MEASURED keyboard, not this focus: the dismissal stays remembered until fit() sees the visual
+    // viewport contract, which then opens the shell at home with the end pinned (and the conversation's reading line
+    // held); a tap that brings no keyboard leaves ⌨ and no strip, exactly as before it. A later finger tap in the box
+    // still puts the caret where it lands.
+    function resume(event) {
+      const before=document.activeElement === box;
+      releaseDraftEnd(); keyboardHidden=true; resumed=true;
       const toEnd=()=>{ const end=box.value.length; box.setSelectionRange(end,end); box.scrollTop=box.scrollHeight; };
-      toEnd(); draftTap=draftAtEnd();
-      box.focus({preventScroll:true});
+      toEnd();
+      box.focus();
       toEnd();  // an engine that restores an earlier caret on focus: the end again, before anything is painted
+      draftEnd=true; draftOpening={viewport:draftViewport(),top:window.visualViewport?.offsetTop || 0,height:box.clientHeight,resized:false};
+      hold=readingLine() || (state.follow ? null : hold);
+      stripLog?.record('kbd-end',undefined,{event:event?.type || '-',trusted:event?.isTrusted ?? null,target:event?.target?.id || '-',
+        prevented:event?.defaultPrevented ?? null,focusedBefore:before,focusedAfter:document.activeElement === box});
     }
     // part: what is on the screen of the conversation now; reading: the conversation was moved on purpose (a jump), so a
     // line held through the keyboard's coming and going is the one at the top now.
     return {sync:()=>{ stripLog?.record('shell-sync'); sync(document.activeElement === box); },fit,held:()=>!!press,resume,
       part:seenPart,reading:()=>{ if (hold) hold=readingLine(); },
-      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',hold:!!hold,draftEnd,keyboardSeen,keyboardHidden})};
+      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',hold:!!hold,draftEnd,keyboardSeen,keyboardHidden,resumed})};
   }
   // @beacon[
   //   id=opc-pane@phoneTapOnLift,
@@ -4619,7 +4630,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStripLog,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Passive on-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1. Format 2 retains interaction/input/focus/press/view and shell-owner milestones since recording began, with continuous geometry only for the last 10 s, preserving arrival order even at equal clock ticks. Window capture/bubble rows distinguish original target/hit, native event provenance and focus before/after app handlers; snapshots include the actual views/Programs boxes, draft length (never text), selected view, saved page scroll and press/home/hold ownership, beside the existing viewport/scroller/caret columns. Existing shell writes name their from/to and call site; no input/focus/scroll behavior change, request or stored log.,
+  //   comment=Passive on-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1. Format 2 retains interaction/input/focus/press/view and shell-owner milestones since recording began, with continuous geometry only for the last 10 s, preserving arrival order even at equal clock ticks. Window capture/bubble rows distinguish original target/hit, native event provenance and focus before/after app handlers; snapshots include the actual views/Programs boxes, draft length (never text), selected view, saved page scroll and press/home/hold ownership, beside the existing viewport/scroller/caret columns. Existing shell writes name their from/to and call site. ⌨ records its tap (event type, trusted, target, prevented, draft focused before and after) and, 1.5 s later, whether a keyboard was measured, the shell's state and whether ⌨ still shows; the measured reopening says whether ⌨ asked for it. No input/focus/scroll behavior change, request or stored log.,
   // ]
   function phoneStripLog() {
     const recent=[], milestones=[], t0=performance.now(), KEEP_MS=10000, n=v=>Number.isFinite(v) ? String(Math.round(v*10)/10) : '-';
@@ -4664,6 +4675,12 @@ const phoneManager = (() => {
       record(kind, finger, detail) {
         record(kind,finger,detail,!/^(move|glide|hold:|draft-pin:)/.test(kind)); until=Math.max(until,performance.now()+600);
         if (!frames) frames=requestAnimationFrame(frame);
+        // ⌨: one more row 1.5 s after its tap, so a paste alone says whether the keyboard came back (a record, nothing else).
+        if (kind === 'kbd-end') setTimeout(()=>{
+          const vv=window.visualViewport;
+          record('kbd-after-1.5s',undefined,{keyboardMeasured:!!vv && vv.height < window.innerHeight,vvHeight:vv?.height ?? null,innerHeight:window.innerHeight,
+            thumb:document.body.dataset.thumb || '-',kbdShown:!!$('kbd')?.getClientRects().length},true);
+        },1500);
       },
       text:()=>{
         prune(performance.now()); const rows=[...milestones,...recent].sort((a,b)=>a[2]-b[2]);
@@ -4833,7 +4850,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end (its pointerdown cancelled, its click the focusing tap) and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4876,7 +4893,10 @@ const phoneManager = (() => {
     $('draft-margin').addEventListener('click',()=>$('draft').blur());
     // The box's reserved column: ⌨ (keyboard down) puts the caret at the end of the active draft and raises the keyboard
     // (wireThumbStrip resume); ⌄ (keyboard up outside Chat, the dock) hides it, as the strip's tap does in Chat.
-    $('kbd').addEventListener('click',()=>thumbStrip?.resume());
+    // ⌨'s press is cancelled so the tap never takes focus from the draft (on iOS a press on a button blurs the focused
+    // field); its click, the tap itself, is where the focus happens.
+    $('kbd').addEventListener('pointerdown',event=>event.preventDefault());
+    $('kbd').addEventListener('click',event=>thumbStrip?.resume(event));
     $('kbd-hide').addEventListener('click',()=>$('draft').blur());
     // The target chip (renderTarget): Chat, or, in Chat while another session is viewed, the selected Manager's own conversation.
     $('target').addEventListener('click',()=>{ if (state.view !== 'chat') showPhoneView('chat'); else if (state.viewing) void leaveViewer(); });

@@ -252,17 +252,44 @@
     const column=rect(box).right-(parseFloat(w.getComputedStyle(box).paddingRight)||0);
     check('⌨ sits in the box\'s reserved right column with the keyboard down (⌄ hidden), never over the text column ['+[rect(kbd).left,column,rect(kbd).width].map(Math.round).join(' / ')+']',
       shown(kbd)&&!shown(hide)&&rect(kbd).left>=column&&rect(kbd).right<=rect(box).right-1&&rect(kbd).bottom<=rect(box).bottom-1&&rect(kbd).width>=40&&rect(kbd).height>=40);
-    // A keyboard measured down while iOS keeps the draft focused: the shell is dismissed, and only a fresh press reopens it.
+    // The regression check Dan asked for ([ap:LCXTV4]): a TRUSTED touch tap on ⌨ (CDP: the browser's own hit-testing, pointer,
+    // touch and click events). WebKit raises the keyboard only for a focus made inside the user's tap, so focus() on the draft
+    // must run synchronously inside that tap's own click handler (the event being dispatched is the trusted click on ⌨, not
+    // prevented; no await, timer or animation frame in between), on a focusable, visible draft, with no blur of the draft
+    // during the tap (a blur then focus of the same field in one tap is no new focus to WebKit), the tap hitting ⌨ and never
+    // the strip, and the shell waiting for a MEASURED keyboard so a tap that brings none leaves ⌨ and no strip.
+    const calls=[],seen=e=>({type:e?.type,trusted:e?.isTrusted,target:e?.target?.id,prevented:e?.defaultPrevented});
+    box.focus=function(...args){calls.push({kind:'focus',...seen(w.event),visible:this.getClientRects().length>0&&w.getComputedStyle(this).visibility==='visible',
+      focusable:!this.disabled&&!this.readOnly&&this.tabIndex>=0});return w.HTMLElement.prototype.focus.apply(this,args);};
+    box.blur=function(...args){calls.push({kind:'blur',...seen(w.event)});return w.HTMLElement.prototype.blur.apply(this,args);};
+    let blurEvents=0,focusEvents=0;box.addEventListener('blur',()=>blurEvents++);box.addEventListener('focus',()=>focusEvents++);
+    const trustedTap=async node=>{const f=frame.getBoundingClientRect(),r=rect(node);window.tapped=false;
+      window.tapAt={x:Math.round(f.left+r.left+r.width/2),y:Math.round(f.top+r.top+r.height/2),kind:'touch'};await until(()=>window.tapped===true,'the trusted tap');await sleep(150);};
+    const hitsKbd=()=>{const r=rect(kbd),hit=d.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return hit===kbd&&hit!==el('thumb');};
+    const focusCalls=()=>calls.filter(c=>c.kind==='focus'),inTap=c=>c.type==='click'&&c.trusted===true&&c.target==='m-kbd'&&c.prevented===false&&c.visible&&c.focusable;
+    // 1 · Hidden by iOS or Wispr's own keyboard control: a measured dismissal while the draft keeps its focus.
     box.focus();w.__keyboard(true);await sleep(180);w.__keyboard(false);await sleep(180);
     box.setSelectionRange(20,20);box.scrollTop=0;
-    check('a measured keyboard dismissal with focus kept ends the shell and brings ⌨ back',d.activeElement===box&&d.body.dataset.thumb!=='on'&&shown(kbd));
-    let focusEvents=0;box.addEventListener('focus',()=>focusEvents++);
-    kbd.click();const focusedInTap=focusEvents;
-    check('⌨ after that dismissal, the caret mid-text: one tap puts it at the very end, scrolls the box to its end, focuses inside the tap and opens the shell (⌨ then hidden)',
-      focusedInTap===1&&d.activeElement===box&&box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&atDraftEnd()&&d.body.dataset.thumb==='on'&&!shown(kbd));
+    check('a measured keyboard dismissal with focus kept ends the shell and brings ⌨ back, where a tap hits ⌨, never the strip',d.activeElement===box&&d.body.dataset.thumb!=='on'&&shown(kbd)&&hitsKbd());
+    calls.length=0;blurEvents=0;focusEvents=0;
+    await trustedTap(kbd);
+    check('⌨ · trusted tap, the draft kept focused: focus() inside that tap\'s own trusted click on ⌨ (not prevented), the draft focusable and visible, never blurred, the caret and the box at the end ['+JSON.stringify(calls)+' · blurs '+blurEvents+']',
+      focusCalls().length===1&&inTap(focusCalls()[0])&&!calls.some(c=>c.kind==='blur')&&blurEvents===0&&d.activeElement===box&&
+      box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&atDraftEnd());
+    check('⌨ · until a keyboard is measured the page stays honest: ⌨ still shown, no strip, no shell',d.body.dataset.thumb!=='on'&&shown(kbd)&&w.getComputedStyle(el('thumb')).display==='none');
     box.scrollTop-=lh*2;w.__keyboard(true);await sleep(220);
-    check('⌨ · the keyboard rising keeps the end in view, home as ever, the strip covering the column (no ⌨, no ⌄ in Chat)',atDraftEnd()&&box.selectionStart===box.value.length&&
-      Math.abs(rect(composer()).bottom-442)<=1&&w.getComputedStyle(el('thumb')).display!=='none'&&!shown(kbd)&&!shown(hide));
+    check('⌨ · the keyboard measured: the shell opens at home, the end kept in view, the strip covering the column (no ⌨, no ⌄ in Chat)',d.body.dataset.thumb==='on'&&
+      atDraftEnd()&&box.selectionStart===box.value.length&&Math.abs(rect(composer()).bottom-442)<=1&&w.getComputedStyle(el('thumb')).display!=='none'&&!shown(kbd)&&!shown(hide));
+    // 2 · Hidden by the strip or ⌄: the draft blurred.
+    box.blur();w.__keyboard(false);await sleep(150);
+    box.setSelectionRange(10,10);box.scrollTop=0;calls.length=0;blurEvents=0;focusEvents=0;
+    await trustedTap(kbd);
+    check('⌨ · trusted tap, the draft blurred: one real focus inside that tap\'s own trusted click on ⌨, the caret and the box at the end, the shell still waiting for the keyboard ['+JSON.stringify(calls)+']',
+      focusCalls().length===1&&inTap(focusCalls()[0])&&focusEvents===1&&!calls.some(c=>c.kind==='blur')&&d.activeElement===box&&box.selectionStart===box.value.length&&atDraftEnd()&&
+      d.body.dataset.thumb!=='on'&&shown(kbd));
+    box.scrollTop-=lh*2;w.__keyboard(true);await sleep(220);
+    check('⌨ · then the keyboard: the shell at home, the end in view',d.body.dataset.thumb==='on'&&atDraftEnd()&&Math.abs(rect(composer()).bottom-442)<=1&&!shown(kbd));
+    delete box.focus;delete box.blur;
     box.blur();w.__keyboard(false);await sleep(150);
     el('draft-max').click();await sleep(80);
     check('the maximized text box has no ⌨ or ⌄ (its margin does that job)',!shown(kbd)&&!shown(hide));
@@ -292,10 +319,11 @@
     w.__keyboard(false);await sleep(200);
     check('the dock · the keyboard gone: an ordinary page again, ⌨ back, View\'s top line unchanged',w.getComputedStyle(page()).position!=='fixed'&&shown(kbd)&&!shown(hide)&&gw.scrollY===topLine);
     box.setSelectionRange(5,5);box.scrollTop=0;kbd.click();
-    check('the dock · ⌨ in View: the caret at the end, focused inside the tap, the dock open with ⌄',d.activeElement===box&&box.selectionStart===box.value.length&&atDraftEnd()&&
-      d.body.dataset.thumb==='on'&&shown(hide)&&!shown(kbd));
+    check('the dock · ⌨ in View: the caret at the end, focused inside the tap, ⌨ kept until a keyboard is measured',d.activeElement===box&&box.selectionStart===box.value.length&&atDraftEnd()&&
+      d.body.dataset.thumb!=='on'&&shown(kbd)&&!shown(hide));
     box.scrollTop-=lh*2;w.__keyboard(true);await sleep(220);
-    check('the dock · then the keyboard: home, the end in view, View\'s top line where it was',atDraftEnd()&&Math.abs(rect(composer()).bottom-442)<=1&&gw.scrollY===topLine);
+    check('the dock · then the keyboard: the dock open with ⌄ at home, the end in view, View\'s top line where it was',d.body.dataset.thumb==='on'&&shown(hide)&&!shown(kbd)&&
+      atDraftEnd()&&Math.abs(rect(composer()).bottom-442)<=1&&gw.scrollY===topLine);
     box.blur();w.__keyboard(false);await sleep(150);
     // View's short-frame fold: the actual glimpse.css in the frame, its history rows and Controls bar folding away when short.
     gframe.srcdoc='<!doctype html><style>'+glimpseCss+'</style><main id="g-page"><section id="g-hist">history rows</section><section id="g-ctl"><button id="g-ctl-toggle">Controls</button></section>'+
