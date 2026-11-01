@@ -69,6 +69,57 @@ function boot({body=status(),storage=new Map(),route,quotaRoute}={}) {
 }
 const posts = page => page.requests.filter(r=>r.method==='POST');
 
+test('active-change: the quota view follows an external switch, not the old 92% reading',async()=>{
+  let active=A;const work=deferred();
+  const reading=id=>{const q=quota(id);q.chatgpt.windows[0].percent=id===A?92:1;return q;};
+  const p=boot({body:()=>status({active}),quotaRoute:id=>id===B?work.promise:reading(id)});await tick();
+  assert.match(p.ui.quotas.text,/92% used/);
+  active=B;await p.api.refresh();await tick();
+  assert.equal(p.ui.current.textContent,LABEL_B);
+  assert.equal(p.api.snapshot().shown,B,'a changed native active ID moves the quota view too');
+  assert.doesNotMatch(p.ui.quotas.text,/92% used/,'old-account quota disappears before the new read lands');
+  work.resolve(reading(B));await tick();
+  assert.match(p.ui.quotas.text,/1% used/);assert.equal(p.api.snapshot().quota.credentialId,B);
+  assert.equal(posts(p).length,0,'following is read-only, even for a CLI/Manager switch');
+});
+
+test('inactive-view: a deliberate comparison stays put until the active ID actually changes',async()=>{
+  let active=B,known=true;const p=boot({body:()=>status({active,known})});await tick();
+  assert.equal(p.api.snapshot().shown,B,'cold load chooses the active ID, not native array order');
+  p.api.viewAccount(A);await tick();
+  assert.equal(p.ui.root.getAttribute('data-viewing-inactive'),'true');
+  assert.match(p.ui.viewing.textContent,/NOT the active account/);
+  assert.equal(p.ui.button(B).getAttribute('data-active'),'true');
+  assert.equal(p.ui.button(A).getAttribute('aria-pressed'),'true');
+  await p.api.refresh();await tick();assert.equal(p.api.snapshot().shown,A,'ordinary polls preserve a deliberate comparison');
+  known=false;await p.api.refresh();await tick();
+  assert.equal(p.ui.root.getAttribute('data-viewing-inactive'),'false','unknown selection is not a known mismatch');
+  known=true;await p.api.refresh();await tick();assert.equal(p.api.snapshot().shown,A,'recovery of the same active ID is not a switch');
+  active=A;await p.api.refresh();await tick();
+  assert.equal(p.ui.root.getAttribute('data-viewing-inactive'),'false');
+  active=B;await p.api.refresh();await tick();assert.equal(p.api.snapshot().shown,B);
+  assert.equal(posts(p).length,0);
+});
+
+test('active-change: a late old-account quota cannot repaint the automatic new-account view',async()=>{
+  let active=A;const old=deferred();
+  const p=boot({body:()=>status({active}),quotaRoute:id=>id===A?old.promise:quota(id)});await tick();
+  active=B;await p.api.refresh();await tick();old.resolve(quota(A));await tick();
+  assert.equal(p.api.snapshot().shown,B);assert.equal(p.api.snapshot().quota.credentialId,B);
+  assert.match(p.ui.quotas.text,/72% used/);assert.doesNotMatch(p.ui.quotas.text,/39% used/);
+  assert.equal(p.ui.plan.textContent,'Fixture Plus');assert.match(p.ui.banked.text,/Studio/);
+});
+
+test('active-change: an app Switch follows its confirmed active ID even if another view was opened while pending',async()=>{
+  let active=A,op=null;
+  const p=boot({route:r=>{if(r.method==='POST')op=receipt('pending');return status({active,operation:op});}});await tick();
+  p.api.viewAccount(B);await tick();await p.api.switchAccount();await tick();
+  p.api.viewAccount(A);await tick();active=B;op=receipt('confirmed');await p.api.refresh();await tick();
+  assert.equal(p.api.snapshot().shown,B);assert.equal(p.ui.current.textContent,LABEL_B);
+  assert.equal(p.ui.root.getAttribute('data-viewing-inactive'),'false');assert.match(p.ui.quotas.text,/72% used/);
+  assert.equal(posts(p).length,1);assert.equal(p.storage.has(STORE),false);
+});
+
 test('auto mount is idempotent and arbitrary native IDs and labels are text, not fixed personal/work roles',async()=>{
   const p=boot();await tick();
   assert.equal(p.owner.mount(p.ui.root),p.api);assert.equal(p.ui.accounts.children.length,2);
@@ -82,7 +133,7 @@ test('view buttons only read the chosen quota; viewed/active states and optional
   const p=boot();await tick();p.ui.button(B).listeners.click();await tick();
   assert.equal(posts(p).length,0);assert.equal(p.api.snapshot().shown,B);assert.equal(p.api.snapshot().status.active.credential_id,A);
   assert.equal(p.ui.button(B).getAttribute('aria-pressed'),'true');assert.equal(p.ui.button(B).getAttribute('data-active'),'false');
-  assert.match(p.ui.viewing.textContent,/NOT active/);assert.match(p.ui.quotas.text,/72% used/);
+  assert.match(p.ui.viewing.textContent,/NOT the active account/);assert.match(p.ui.quotas.text,/72% used/);
   assert.match(p.ui.quotas.text,/Operator mapping only; not independent identity verification/);
   assert.match(p.ui.banked.text,/Banked resets · Studio/);assert.equal(p.ui.plan.textContent,'Fixture Plus');assert.equal(p.ui.switch.disabled,false);
   assert.ok(p.requests.some(r=>r.url==='/api/chatgpt/usage?credentialId='+encodeURIComponent(B)));
@@ -168,8 +219,8 @@ test('lost reply and page reload query exactly the saved operation and never rep
 test('a historical confirmed receipt never overrides a fresh external active selection or unknown readback',async()=>{
   let active=B,known=true;const p=boot({body:()=>status({active,known,operation:receipt('confirmed')})});await tick();
   assert.equal(p.ui.button(B).getAttribute('data-active'),'true');active=A;await p.api.refresh();await tick();
-  assert.equal(p.api.snapshot().shown,B);assert.equal(p.ui.button(B).getAttribute('aria-pressed'),'true');assert.equal(p.ui.button(B).getAttribute('data-active'),'false');
-  assert.equal(p.ui.button(A).getAttribute('data-active'),'true');assert.match(p.ui.status.textContent,/NOT currently confirmed active/);assert.equal(p.ui.switch.disabled,false);
+  assert.equal(p.api.snapshot().shown,A);assert.equal(p.ui.button(A).getAttribute('aria-pressed'),'true');assert.equal(p.ui.button(B).getAttribute('data-active'),'false');
+  assert.equal(p.ui.button(A).getAttribute('data-active'),'true');assert.match(p.ui.status.textContent,/NOT currently confirmed active/);assert.equal(p.ui.switch.disabled,true);
   known=false;await p.api.refresh();await tick();assert.equal(p.ui.current.textContent,'Active unknown');assert.ok(p.ui.accounts.children.every(n=>n.getAttribute('data-active')==='false'));
 });
 

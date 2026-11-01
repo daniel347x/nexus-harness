@@ -48,7 +48,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=Independent Use-for-new-work action never waits on restart receipts or quota; full restart/cancel keeps same-ID recovery. Latest-status ordering protects default and actual-running labels from pre-choice replies; lost replies read status without reposting.,
+  //   comment=Claude quota follows changed new-work defaults; deliberate comparisons are orange while the default stays green and running logins stay separate. Use never waits on restart receipts or quota; full restart/cancel and lost replies keep same-ID read-only recovery with latest-status ordering.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -74,7 +74,7 @@
     const buttonHost = buttons.length && buttons[0].parentNode ? buttons[0].parentNode : null;
     const accountButtons = buttons.slice();
     const view = { status: null, labels: [], operation: null, pendingId: null, error: null, timer: null, idle: null,
-      looping: false, shown: null, submitting: false, using: false, defaultError: null, cancelling: false, opRevision: 0, statusRead: 0, polling: false,
+      looping: false, shown: null, lastSelected: null, submitting: false, using: false, defaultError: null, cancelling: false, opRevision: 0, statusRead: 0, polling: false,
       quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map(), quotaTimers: new Map() };
 
     function remember(id) {
@@ -139,8 +139,9 @@
         button.title = 'View ' + say(label) + ' quota only' + (active ? ' · default for new work' : '') +
           (!row || row.enrolled === false ? ' · not signed in/enrolled' : '');
       });
-      if (viewingEl) viewingEl.textContent = view.shown ? 'Viewing ' + say(view.shown) +
-        (selected === view.shown ? ' · default for new work' : selected ? ' · ' + say(selected) + ' is default for new work' : ' · default unknown') : 'Reading accounts…';
+      root.setAttribute('data-viewing-inactive', String(!!selected && !!view.shown && selected !== view.shown));
+      if (viewingEl) viewingEl.textContent = view.shown ? 'Viewing ' + say(view.shown) + ' quota' +
+        (selected === view.shown ? ' · default for new work' : selected ? '\nNOT the default for new work · ' + say(selected) + ' is default for new work' : ' · default unknown') : 'Reading accounts…';
       useButton.textContent = view.using ? 'Selecting…' : 'Use ' + say(view.shown) + ' for new work';
       useButton.disabled = view.using || !available || !view.shown || selected === view.shown || byLabel[view.shown]?.enrolled === false;
       useButton.title = 'Only new native generations use this default. Running processes keep their actual login; no restart or wait.';
@@ -360,7 +361,11 @@
           view.status = result.body;
           view.labels = labelsOf(result.body);
           view.error = null;
-          if (!view.labels.includes(view.shown)) view.shown = result.body.selected?.label || view.labels[0] || null;
+          const selected = result.body.selected?.label;
+          // Unknown status is not a default change. A comparison survives ordinary polls,
+          // but the next known changed default (CLI, Manager or app) moves the view with it.
+          if (selected && selected !== view.lastSelected || !view.labels.includes(view.shown)) view.shown = selected || view.labels[0] || null;
+          if (selected) view.lastSelected = selected;
           if (!view.pendingId) {
             view.operation = result.body.operation || view.operation;
             if (view.operation && !done(view.operation.phase)) view.pendingId = view.operation.id;

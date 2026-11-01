@@ -9,7 +9,7 @@
   const safe=s=>s.replace(/<\/script/gi,'<\\/script');
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [desktop,phone,controller,phoneApp]=await Promise.all(['index.html','m.html','chatgpt-accounts.js','m.js'].map(read));
+    const [desktop,phone,controller,claudeController,phoneApp]=await Promise.all(['index.html','m.html','chatgpt-accounts.js','account-switch.js','m.js'].map(read));
     const A='fixture-openai:family+one',B='fixture-openai:studio/two?x';
     const labels={[A]:'Family GPT · 雪',[B]:'Studio <literal label> & research · a longer saved native account'};
     const frame=document.getElementById('pane');let w,d,root,api;
@@ -23,7 +23,7 @@
     `;
     async function mount(kind,width) {
       frame.style.width=width+'px';const html=kind==='desktop'?desktop:phone;
-      const scripts=[mock,controller,...(kind==='phone'?[phoneApp.replace(/phoneManager\.start\(\);\s*$/,'window.fixturePhone=phoneManager;')]:[])];
+      const scripts=[mock,claudeController,controller,...(kind==='phone'?[phoneApp.replace(/phoneManager\.start\(\);\s*$/,'window.fixturePhone=phoneManager;')]:[])];
       const ready=new Promise(resolve=>frame.onload=resolve);
       frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/href="\/(?!\/)/g,'href="'+base.href)
         .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi,'')
@@ -47,16 +47,16 @@
     }
     for(const [kind,width] of [['desktop',1400],['desktop',420],['phone',390],['phone',375]]) {
       const prefix=kind+' '+width+'px: ';const now=Date.now()/1000;
-      const f=window.gptFixture={active:A,operation:null,session:new Map(),local:new Map(),requests:[],posts:[],errors:[],confirmations:0,losePost:false,
+      const f=window.gptFixture={active:A,claudeSelected:'personal',mappedB:false,operation:null,session:new Map(),local:new Map(),requests:[],posts:[],errors:[],confirmations:0,losePost:false,
         defaultUsage:{schemaVersion:1,backend:'usage',now,ageSeconds:20,refreshing:false,claude:{ok:true,reset_credits:[]},
           chatgpt:{ok:true,plan:'FOREIGN DEFAULT PLAN',windows:[{label:'FOREIGN DEFAULT WINDOW',percent:99,resets_at:now+86400}],reset_credits:[]}}};
       const status=()=>({schemaVersion:1,backend:'chatgpt-accounts',available:true,mapping:{configured:true},error:null,
         active:{known:true,credential_id:f.active,credential_label:labels[f.active],detail:'Inert native public readback'},operation:f.operation,
         accounts:[{id:A,label:labels[A],method:'chatgpt-token-sharing',active:f.active===A,quota:{state:'mapped',label:'fixture-family',authPresent:true}},
           {id:B,label:labels[B],method:'chatgpt-token-sharing',active:f.active===B,quota:{state:'unmapped',label:null,authPresent:false}}]});
-      const usage=id=>({schemaVersion:1,backend:'chatgpt-usage',credentialId:id,quotaState:id===A?'mapped':'unmapped',now,observedAt:id===A?now-70:null,
-        ageSeconds:id===A?70:null,refreshing:false,retryAt:null,error:null,chatgpt:id===A?{ok:true,account:{label:'fixture-family',opencode_credential_id:id,
-          binding:'Operator mapping only; not independent identity verification.'},plan:'Fixture Pro',windows:[{label:'weekly',percent:39,resets_at:now+7200}],
+      const usage=id=>({schemaVersion:1,backend:'chatgpt-usage',credentialId:id,quotaState:id===A||f.mappedB?'mapped':'unmapped',now,observedAt:now-70,
+        ageSeconds:70,refreshing:false,retryAt:null,error:null,chatgpt:id===A||f.mappedB?{ok:true,account:{label:id===A?'fixture-family':'fixture-studio',opencode_credential_id:id,
+          binding:'Operator mapping only; not independent identity verification.'},plan:'Fixture Pro',windows:[{label:'weekly',percent:id===A?39:1,resets_at:now+7200}],
           models:{Astra:{available:true,available_at:null}},reset_credits:[{expires_at:now+3600,granted_at:now-60,title:'Inert banked grant'}]}:
           {ok:false,account:{opencode_credential_id:id},error:'Optional quota mapping is not enrolled for this login'}});
       f.transport=async(url,options={})=>{
@@ -72,7 +72,13 @@
             if(f.losePost){f.losePost=false;throw new Error('Inert lost POST response');}
           } else if(u.searchParams.get('operationId')!==f.operation?.id)throw new Error('Fixture requires the exact retained operation ID');
           data=status();
-        } else if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',sessions:[],hasMore:false,status:'complete'};
+        } else if(u.pathname==='/api/claude/accounts')data={schemaVersion:1,backend:'claude-accounts',available:true,labels:['personal','work'],
+          selected:{label:f.claudeSelected,identity:{}},accounts:['personal','work'].map(label=>({label,enrolled:true,identity:{}})),operation:null,running_accounts:[],running_accounts_available:true};
+        else if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',sessions:[],hasMore:false,status:'complete'};
+        else if(u.pathname==='/api/usage'&&u.searchParams.has('account')){
+          const label=u.searchParams.get('account');data={schemaVersion:1,backend:'usage',now,ageSeconds:20,refreshing:false,
+            claude:{ok:true,account:{label},windows:[{label:'weekly',percent:label==='personal'?92:1,resets_at:now+86400}],reset_credits:[]}};
+        }
         else if(u.pathname==='/api/usage'){
           if(f.deferDefault)await new Promise(resolve=>f.releaseDefault=resolve);
           data=f.defaultUsage;
@@ -90,11 +96,39 @@
       check(prefix+'account quota and banked resets are owned by this login, with operator binding disclosed',part('quotas').textContent.includes('39% used')&&
         part('plan').textContent==='Fixture Pro'&&part('quotas').textContent.includes('not independent identity verification')&&
         part('banked').textContent.includes('1 available')&&part('banked').querySelector('[data-urgent="true"]')&&w.getComputedStyle(root.querySelector('.account-quota')).display==='grid');
+      f.mappedB=true;f.active=B;await api.refresh();await until(()=>!api.snapshot().quotaBusy);
+      check(prefix+'external active change follows the new account and its 1%, without selecting anything',api.snapshot().shown===B&&
+        part('quotas').textContent.includes('1% used')&&!part('quotas').textContent.includes('39% used')&&f.posts.length===0);
+      await mount(kind,width);
+      check(prefix+'cold reload starts at the active account even when it is second in the list',api.snapshot().shown===B&&part('quotas').textContent.includes('1% used'));
+      button(A).click();await until(()=>!api.snapshot().quotaBusy);
+      check(prefix+'inactive comparison keeps the active green ring and gives the viewed row and heading a prominent orange outline',
+        root.dataset.viewingInactive==='true'&&part('viewing').textContent.includes('NOT the active account')&&
+        w.getComputedStyle(button(B)).outlineColor==='rgb(95, 208, 111)'&&w.getComputedStyle(button(A)).outlineColor==='rgb(255, 180, 84)'&&
+        w.getComputedStyle(part('viewing')).color==='rgb(255, 180, 84)'&&parseFloat(w.getComputedStyle(part('viewing')).fontSize)>=18&&
+        part('quotas').textContent.includes('39% used')&&f.posts.length===0);
+      await api.refresh();await until(()=>!api.snapshot().quotaBusy);
+      check(prefix+'ordinary polls do not erase a deliberate comparison',api.snapshot().shown===A&&root.dataset.viewingInactive==='true');
+      f.active=A;await api.refresh();await until(()=>!api.snapshot().quotaBusy);f.mappedB=false;
+      check(prefix+'following clears the inactive emphasis when the viewed account becomes active',root.dataset.viewingInactive==='false'&&
+        w.getComputedStyle(button(A)).outlineColor==='rgb(95, 208, 111)'&&parseFloat(w.getComputedStyle(part('viewing')).fontSize)<18);
+
+      const claudeRoot=d.querySelector('[data-oc-accounts]'),claude=w.OCAccounts.get(claudeRoot);
+      const cpart=name=>claudeRoot.querySelector('[data-account-'+name+']'),cbutton=label=>claudeRoot.querySelector('[data-account="'+label+'"]');
+      if(kind==='desktop')cpart('details').open=true;
+      cbutton('work').click();await until(()=>!claude.state.quotaBusy.size);
+      check(prefix+'Claude shares the same orange comparison treatment without mislabelling running logins',claudeRoot.dataset.viewingInactive==='true'&&
+        cpart('viewing').textContent.includes('NOT the default for new work')&&w.getComputedStyle(cbutton('personal')).outlineColor==='rgb(95, 208, 111)'&&
+        w.getComputedStyle(cbutton('work')).outlineColor==='rgb(255, 180, 84)'&&w.getComputedStyle(cpart('viewing')).color==='rgb(255, 180, 84)'&&
+        parseFloat(w.getComputedStyle(cpart('viewing')).fontSize)>=18&&cpart('quotas').textContent.includes('1% used'));
+      claude.select('personal');f.claudeSelected='work';await claude.refresh(false);await until(()=>!claude.state.quotaBusy.size);
+      check(prefix+'Claude also follows an externally changed default with its own quota',claude.state.shown==='work'&&
+        cpart('quotas').textContent.includes('1% used')&&claudeRoot.dataset.viewingInactive==='false'&&f.posts.length===0);
       const viewReach=await reachable(button(B));
       check(prefix+'view button is reachable and label wraps within the page '+JSON.stringify(f.reach),viewReach&&button(B).scrollWidth<=button(B).clientWidth+1);
       button(B).click();await until(()=>!api.snapshot().statusBusy&&!api.snapshot().quotaBusy&&part('quotas').textContent.includes('Optional quota mapping'));
       check(prefix+'view-only selection sends no POST and missing quota never gates Switch',f.posts.length===0&&button(A).dataset.active==='true'&&
-        button(B).getAttribute('aria-pressed')==='true'&&part('viewing').textContent.includes('NOT active')&&!part('switch').disabled&&
+        button(B).getAttribute('aria-pressed')==='true'&&part('viewing').textContent.includes('NOT the active account')&&!part('switch').disabled&&
         part('banked').textContent.includes('unknown · not a verified zero')&&f.confirmations===0);
       check(prefix+'real Switch and Refresh controls are reachable with no sideways page overflow',await reachable(part('switch'))&&await reachable(part('refresh'))&&
         d.documentElement.scrollWidth<=w.innerWidth+1);
@@ -126,8 +160,9 @@
       check(prefix+'confirmed outcome follows fresh native readback and clears only its intent',button(B).dataset.active==='true'&&button(A).dataset.active==='false'&&
         part('status').textContent.includes('confirmed')&&!f.session.has('pane_chatgpt_account_switch_v1')&&f.posts.length===1);
       f.active=A;await api.refresh();await until(()=>!api.snapshot().quotaBusy);
-      check(prefix+'external active change beats historical confirmation, leaving the viewed login separate',button(A).dataset.active==='true'&&button(B).dataset.active==='false'&&
-        button(B).getAttribute('aria-pressed')==='true'&&part('status').textContent.includes('historical receipt')&&!part('switch').disabled);
+      check(prefix+'external active change beats historical confirmation and the quota view follows it',button(A).dataset.active==='true'&&button(B).dataset.active==='false'&&
+        button(A).getAttribute('aria-pressed')==='true'&&part('status').textContent.includes('historical receipt'));
+      button(B).click();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'outcome, actions and wrapped labels stay within actual page with no script errors',await reachable(part('switch'))&&
         d.documentElement.scrollWidth<=w.innerWidth+1&&f.errors.length===0);
     }

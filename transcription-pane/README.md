@@ -1626,9 +1626,10 @@ public identity). The app offers every label that status reports and one durable
 - **Phone → Context → Claude Max:** tap any enrolled label (**Personal**, **Work**, a third label …) to
   view that account's own 5-hour (only while the reading carries it), weekly and Fable-weekly percentages
   used (a missing weekly window shows as unknown) and the countdown/time to each
-  reset. The **green ring** stays on the default for new work; the **blue selection** and **Viewing ‹label›**
-  line identify what is shown. Viewing never switches, even while
-  another switch waits.
+  reset. The **green ring** stays on the default for new work. Viewing another account gives its
+  button an **orange outline** and a large orange **NOT the default for new work** heading above its quota.
+  A changed default (from the app, CLI or Manager) moves the quota view to it on the next status read;
+  ordinary polls preserve a deliberate comparison. Viewing never switches, even while another switch waits.
 - **Desktop header:** the same active label/email and read-only account buttons, behind the header's **Usage**
   (collapsed by default). Tapping an account opens **Quota & switching**, with that account's readings and the
   separate action buttons.
@@ -2798,8 +2799,11 @@ divider (`--view-width`, `pane_view_width_v1`), shown and hidden by the header's
 **Desktop header → Quota & switching · GPT**, and **phone → Context → ChatGPT**, show the saved
 OpenAI connections using their actual native labels, not assumed Personal/Work identities. Tap a
 name to **view only**: quota windows, model availability, reset times, age/provenance and banked
-resets belong to that viewed login. The blue choice is the view; the green ring and **GPT · active**
-come from OpenCode's current public integration list. Unknown or stale quota is labelled, a passed
+resets belong to that viewed login. The green ring and **GPT · active** come from OpenCode's current
+public integration list. Viewing another account gives its button an **orange outline** and a large
+orange **NOT the active account** heading above its quota. When the active login changes (from the app,
+CLI or Manager), the view follows it on the next status read; ordinary polls preserve a deliberate
+comparison. A reload starts at the active login. Unknown or stale quota is labelled, a passed
 reset becomes **?**, and an unmapped native login never borrows the default Codex login's quota.
 **Refresh quota / active** is a deliberate read; it never selects. A missing or broken optional quota
 mapping does **not** disable a valid saved-native Switch.

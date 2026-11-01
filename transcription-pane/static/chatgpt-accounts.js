@@ -24,13 +24,13 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone native GPT account owner: arbitrary saved labels with separate viewed active and pending states; optional account-bound quota and banked resets never gate Switch. Immutable IDs recover lost replies by reads only; default phone polls never paint this view and historical receipts never set active badges.,
+  //   comment=Desktop and phone GPT quota follows changed native active IDs; deliberate comparisons remain until the next change and are marked orange as NOT active while the active login stays green. Account-bound quota never gates Switch; immutable receipts recover by reads only and historical receipts never set active badges.,
   // ]
   function mount(root) {
     if (!root) return null;
     if (instances.has(root)) return instances.get(root);
     const doc = root.ownerDocument || document, part = name => root.querySelector('[data-gpt-' + name + ']');
-    const state = {status: null, shown: null, quota: null, quotaError: null, quotaBusy: false,
+    const state = {status: null, shown: null, lastActive: null, quota: null, quotaError: null, quotaBusy: false,
       operation: null, intent: null, submitting: false, statusBusy: false, statusRevision: 0,
       quotaRevision: 0, error: null, timer: null, quotaTimer: null};
     const node = (tag, value, cls) => { const n = doc.createElement(tag); if (value != null) n.textContent = value; if (cls) n.className = cls; return n; };
@@ -57,8 +57,9 @@
         return b;
       });
       part('accounts')?.replaceChildren(...buttons);
-      if (part('viewing')) part('viewing').textContent = state.shown ? 'Viewing ' + name(state.shown) +
-        (selected === state.shown ? ' · active account' : selected ? ' · NOT active; ' + name(selected) + ' stays active' : ' · active account unknown') :
+      root.setAttribute('data-viewing-inactive', String(!!selected && !!state.shown && selected !== state.shown));
+      if (part('viewing')) part('viewing').textContent = state.shown ? 'Viewing ' + name(state.shown) + ' quota' +
+        (selected === state.shown ? ' · active account' : selected ? '\nNOT the active account · ' + name(selected) + ' stays active' : ' · active account unknown') :
         state.status ? 'No saved OpenAI login' : 'Reading saved OpenAI logins…';
       const button = part('switch');
       if (button) {
@@ -177,7 +178,17 @@
         }
         else if (!pending(data.operation)) { remember(null); state.submitting = false; }
       }
-      if (!rows().some(r => r.id === state.shown)) { state.shown = active() || rows()[0]?.id || null; state.quota = null; }
+      const selected = active(), changed = selected && selected !== state.lastActive;
+      // Follow native truth, regardless of who switched. An unknown read is not a switch;
+      // ordinary polls and recovery of the same ID preserve a deliberate comparison.
+      if (selected) state.lastActive = selected;
+      if (changed || !rows().some(r => r.id === state.shown)) {
+        const shown = selected || rows()[0]?.id || null;
+        if (shown !== state.shown) {
+          state.shown = shown; state.quota = null; state.quotaError = null;
+          ++state.quotaRevision; state.quotaBusy = false; clearTimeout(state.quotaTimer);
+        }
+      }
       paint();
     }
     async function refresh(forceQuota = false) {

@@ -213,6 +213,41 @@ test('the mount rings the active login, selects its view and keeps both view but
   assert.equal(page.ui.status.textContent, '');
 });
 
+test('active-change: Claude quota follows a changed new-work default, retaining deliberate comparisons between changes', async () => {
+  const page=boot({routes:[{status:200,body:accounts()},
+    {status:200,body:accounts({selected:'work'})},
+    {status:200,body:accounts({selected:'work'})},
+    new Error('temporary status outage'),
+    {status:200,body:accounts({selected:'work'})},
+    {status:200,body:accounts({selected:'personal'})}]});
+  await tick();const control=page.api.get(page.ui.root);
+  await control.refresh(false);await tick();
+  assert.equal(control.state.shown,'work');assert.match(page.ui.quotas.outerHTML,/12% used/);
+  page.ui.personal.listeners.click();await tick();
+  assert.equal(page.ui.root.getAttribute('data-viewing-inactive'),'true');
+  assert.match(page.ui.viewing.textContent,/NOT the default for new work/);
+  assert.equal(page.ui.work.getAttribute('data-active'),'true');
+  assert.equal(page.ui.personal.getAttribute('aria-pressed'),'true');
+  await control.refresh(false);await tick();assert.equal(control.state.shown,'personal');
+  await control.refresh(false);await tick();
+  assert.equal(page.ui.root.getAttribute('data-viewing-inactive'),'false');
+  await control.refresh(false);await tick();assert.equal(control.state.shown,'personal','same default after an outage does not erase the comparison');
+  await control.refresh(false);await tick();assert.equal(page.ui.root.getAttribute('data-viewing-inactive'),'false');
+  assert.equal(page.requests.filter(r=>r.method==='POST').length,0);
+});
+
+test('active-change: Claude Use follows its public default readback without restarting or changing quota selection authority', async () => {
+  const page=boot({routes:[{status:200,body:accounts()},
+    {status:200,body:{action:'default_only',changed:true}},
+    {status:200,body:accounts({selected:'work'})}]});
+  await tick();const control=page.api.get(page.ui.root);
+  await control.use('work');await tick();
+  assert.equal(control.state.shown,'work');assert.equal(page.ui.work.getAttribute('aria-pressed'),'true');
+  assert.equal(page.ui.root.getAttribute('data-viewing-inactive'),'false');
+  const posts=page.requests.filter(r=>r.method==='POST');assert.equal(posts.length,1);
+  assert.equal(posts[0].url,'/api/claude/account-default');
+});
+
 test('only explicit Switch posts the label and ID; active ring stays through waiting and switching', async () => {
   const page = boot({ routes: [
     { status: 200, body: accounts() },
@@ -225,7 +260,7 @@ test('only explicit Switch posts the label and ID; active ring stays through wai
   page.ui.work.listeners.click();
   await tick();
   assert.equal(page.requests.filter(r=>r.method==='POST').length,0);
-  assert.match(page.ui.viewing.textContent,/Viewing Work · Personal is default for new work/);
+  assert.match(page.ui.viewing.textContent,/Viewing Work quota\nNOT the default for new work · Personal is default for new work/);
   page.ui.switchButton.listeners.click();
   await tick();
   const post = page.requests.find((request) => request.method === 'POST');
@@ -331,7 +366,7 @@ test('a refused switch says nothing was signalled', async () => {
   assert.equal(page.storage.has('pane_claude_account_switch_v1'), false);
 });
 
-test('viewing either account uses its own quota and reset; green and blue remain independent', async () => {
+test('viewing either account uses its own quota and reset; green and orange remain independent', async () => {
   const page = boot(); await tick();
   page.ui.work.listeners.click(); await tick();
   assert.match(page.ui.quotas.outerHTML,/12% used/);
@@ -491,7 +526,7 @@ test('a third enrolled label gets its own view button, quota and explicit Switch
   assert.equal(third.getAttribute('aria-pressed'), 'false');
   third.listeners.click();
   await tick();
-  assert.match(page.ui.viewing.textContent, /Viewing Third · Personal is default for new work/);
+  assert.match(page.ui.viewing.textContent, /Viewing Third quota\nNOT the default for new work · Personal is default for new work/);
   assert.match(page.ui.quotas.outerHTML, /21% used/, 'the third account reads its own quota');
   assert.equal(page.ui.switchButton.disabled, false, 'Switch is offered for the viewed non-active account');
   assert.equal(page.ui.switchButton.textContent, 'Move everything now (restart) · Third');

@@ -1,4 +1,4 @@
-/* One quota reader on desktop and phone; green always identifies the active login, blue the view. */
+/* Desktop and phone: green identifies the active/default login; orange an inactive quota comparison. */
 [data-oc-accounts] [hidden] { display: none !important; }
 [data-account-viewing] { display: block; font-size: 14px; line-height: 1.5; color: #d8e8ff; }
 .account-details { position: relative; }
@@ -46,3 +46,11 @@
 .gpt-help code { white-space: normal; overflow-wrap: anywhere; }
 [data-gpt-current] { overflow-wrap: anywhere; min-width: 0; }
 [data-chatgpt-accounts] .account-sheet { max-height: 75vh; overflow-y: auto; }
+/* A deliberately viewed other account must not look like the green active/default one. */
+:is([data-oc-accounts], [data-chatgpt-accounts]) button[aria-pressed="true"][data-active="false"] {
+  outline: 3px solid #ffb454; outline-offset: 2px; border-color: #ffb454; background: #422b12; color: #ffe1b3;
+}
+[data-viewing-inactive="true"] :is([data-account-viewing], [data-gpt-viewing]) {
+  color: #ffb454; background: #302417; border: 2px solid #ffb454; border-radius: 7px;
+  padding: 8px 10px; font-size: 18px; font-weight: 750; line-height: 1.4; white-space: pre-line;
+}
