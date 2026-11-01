@@ -72,18 +72,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
+import fcntl
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import oc_seal_ledger
+import oc_seal_status
 import oc_history_settings
 from oc_common import (
-    Workflowy,
     ap_core,
     children_of,
     find_yaml_key,
@@ -93,7 +96,6 @@ from oc_common import (
     oc_status,
     program_short_name,
     read_text_source,
-    registry_from_note,
     row_backend,
     row_session_id,
     sessions_by_id,
@@ -119,17 +121,7 @@ def session_number(args: argparse.Namespace) -> str:
         return f"(Manager-Session {str(raw).strip()})"
 
 
-# ----------------------------------------------------------------------------- the four steps
-
-
-async def read_root(program: str) -> tuple[str, str, dict, list[dict]]:
-    async with Workflowy() as wf:
-        root_name, root_note = await wf.read_note(program)
-    iface, rows = registry_from_note(root_note)
-    if iface is None:
-        raise SystemExit(f"{program}: the root note carries no `program_interface` block — "
-                         f"this is not a seeded program (a legacy root is adopted, not sealed blind)")
-    return root_name, root_note, iface, rows
+# ----------------------------------------------------------------------------- quiescence
 
 
 # @beacon[
@@ -137,10 +129,12 @@ async def read_root(program: str) -> tuple[str, str, dict, list[dict]]:
 #   role=quiescence,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Seal quiescence, live: every registry session and every OpenCode descendant (a walk), the program's forks, and every Claude Code session of the program must be quiet; a server or host that cannot answer blocks as "can't tell" (not sealing blind).,
 # ]
 def quiescence(rows: list[dict], program: str) -> tuple[bool, list[str], list[str]]:
-    """→ (clear, notes, blockers). Live status for every registry session AND its worker children, and for every
-    top-level seat, helper or warm whose metadata names this program (a fork is never a child of its conductor)."""
+    """→ (clear, notes, blockers). Live status for every registry session AND every descendant of it (a walk, not one
+    level), and for every top-level seat, helper or warm whose metadata names this program (a fork is never a child
+    of its conductor). A blocker saying `cannot verify` or `not sealing blind` means "can't tell", not "busy"."""
     notes: list[str] = []
     blockers: list[str] = []
     try:
@@ -188,7 +182,7 @@ def quiescence(rows: list[dict], program: str) -> tuple[bool, list[str], list[st
         if st != "idle":
             blockers.append(f"{label} is {st} — a conductor working now cannot be sealed")
             continue
-        kids = children_of(sid, sessions)
+        kids = descendants_of(sid, sessions)
         live_kids = [k for k in kids if status.get(k["id"], "idle") != "idle"]
         if live_kids:
             blockers.append(f"{label} idle but {len(live_kids)} worker(s) still live: "
@@ -206,7 +200,7 @@ def quiescence(rows: list[dict], program: str) -> tuple[bool, list[str], list[st
         notes.append(f"{len(forks)} seat/helper/warm session(s) of the program, all idle")
     program_ids = {row_session_id(r) for r in rows if row_session_id(r)} | {s["id"] for s in forks}
     for sid in [row_session_id(r) for r in live_rows]:
-        program_ids |= {k["id"] for k in children_of(sid, sessions)}
+        program_ids |= {k["id"] for k in descendants_of(sid, sessions)}
     c_notes, c_blockers = claude_quiescence(rows, program, program_ids)
     notes += c_notes
     blockers += c_blockers
@@ -283,19 +277,322 @@ def claude_quiescence(rows: list[dict], program: str, program_ids: set) -> tuple
     return notes, blockers
 
 
+def descendants_of(sid: str, sessions: list[dict]) -> list[dict]:
+    """Every descendant of a session (children, their children, …), each once."""
+    seen, out, todo = {sid}, [], [sid]
+    while todo:
+        for kid in children_of(todo.pop(), sessions):
+            if kid.get("id") not in seen:
+                seen.add(kid["id"])
+                out.append(kid)
+                todo.append(kid["id"])
+    return out
+
+
+# ----------------------------------------------------------------------------- the reply, the lock, the classes
+
+
+class Refusal(Exception):
+    """A plain refusal: its class is one of the contract's (running, unreadable, transient, account, uncertain,
+    conflict, locked, archived, dock, usage)."""
+
+    def __init__(self, cls: str, message: str):
+        super().__init__(message)
+        self.cls, self.message = cls, message
+
+
+class Reply:
+    """The JSON reply of the locked contract, plus the human transcript (stderr with --json)."""
+
+    def __init__(self, action: str, core: str, via: str, as_json: bool):
+        self.data = {"schema": 1, "action": action, "core": core, "program": f"[ap:{core}]", "via": via,
+                     "ok": False, "result": "refused", "outcome": None, "seal": None, "placement": None,
+                     "root_archived": None, "writes": [], "warnings": [], "notes": [], "refusal": None,
+                     "star": None, "message": ""}
+        self.as_json = as_json
+
+    def say(self, line: str) -> None:
+        print(line, file=sys.stderr if self.as_json else sys.stdout, flush=True)
+
+    def wrote(self, what: str) -> None:
+        self.data["writes"].append(what)
+
+    def warn(self, line: str) -> None:
+        self.data["warnings"].append(line)
+        self.say(f"⚠️ {line}")
+
+    def note(self, line: str) -> None:
+        self.data["notes"].append(line)
+        self.say(f"·  {line}")
+
+    def done(self, result: str, message: str) -> int:
+        self.data.update(ok=True, result=result, message=message)
+        self.say(f"✅ {message}")
+        return self.finish()
+
+    def refuse(self, refusal: Refusal) -> int:
+        self.data.update(ok=False, result="refused", refusal={"class": refusal.cls, "message": refusal.message},
+                         message=refusal.message)
+        self.say(f"❌ REFUSED ({refusal.cls}) — {refusal.message}")
+        return self.finish()
+
+    def code(self) -> int:
+        if self.data["ok"]:
+            return 0
+        if (self.data["refusal"] or {}).get("class") == "usage":
+            return 2
+        return 3 if self.data["writes"] else 1
+
+    def finish(self) -> int:
+        if self.as_json:
+            print(json.dumps(self.data, ensure_ascii=False), flush=True)
+        return self.code()
+
+
+ARCHIVED = "archived_node_read_only"
+ACCOUNT_MARKS = ("WFB", "Account writes are blocked", "account writes are blocked", "rate limit", "Rate limit",
+                 "rate_limit", "429", "403")
+LOCK_SECONDS = 60.0
+
+
+def write_class(text: str, lost: bool = False) -> str:
+    """A failed write's class: archived · account · uncertain (the reply was lost) · transient."""
+    text = str(text)
+    if ARCHIVED in text:
+        return "archived"
+    if any(mark in text for mark in ACCOUNT_MARKS):
+        return "account"
+    return "uncertain" if lost else "transient"
+
+
+def client():
+    """The one Workflowy client of a run: the stdlib Streamable-HTTP client, never a retried tool call."""
+    from oc_common import WorkflowyHTTP
+    return WorkflowyHTTP()
+
+
+@contextlib.asynccontextmanager
+async def program_lock(core: str, seconds: float = LOCK_SECONDS):
+    """Per-program WSL lock: a non-blocking poll for `seconds`, then Refusal('locked'). Never an unbounded wait."""
+    folder = Path(oc_history_settings.load().lock_dir) / "program-seal-locks"
+    folder.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(folder / f"{core}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + seconds
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise Refusal("locked", "Still sealing elsewhere: another seal or unseal of this program held "
+                                            f"its lock for {seconds:g} s. Nothing written; press again later.")
+                await asyncio.sleep(0.25)
+        yield
+    finally:
+        os.close(fd)
+
+
+# ----------------------------------------------------------------------------- reads (by handle; archives answer)
+
+
+async def read_node(wf, handle: str) -> dict:
+    """One whole-note node.read: {name, note, archived, error (None | unreadable | transient), detail}."""
+    try:
+        txt = await wf.read_note_text(handle)
+    except Exception as error:  # noqa: BLE001
+        return {"error": "transient", "detail": str(error)[:300], "archived": None, "name": "", "note": ""}
+    j = note_json(txt)
+    if j is not None and (j.get("error") or j.get("success") is False):
+        detail = json.dumps(j.get("error"))[:300]
+        return {"error": oc_seal_status.classify_error(detail), "detail": detail, "archived": None,
+                "name": "", "note": ""}
+    archived = txt.startswith("⚠️⚠️⚠️ ARCHIVED NODE")
+    if archived:
+        _, _, txt = txt.partition("\n")
+    name, _, note = txt.partition("\n")
+    return {"error": None, "detail": None, "archived": archived, "name": name, "note": note}
+
+
+async def root_children(wf, core: str) -> list[dict]:
+    """The root's direct children with their notes: one cache-only node.scry depth 1 (archived roots too)."""
+    txt = await wf.call("node", "scry", {"root_handle": f"[ap:{core}]", "depth": 1, "size_limit": 2 ** 63 - 1,
+                                         "allow_anchor_dock": True})
+    j = note_json(txt)
+    if not j or j.get("error") or j.get("success") is False or not isinstance(j.get("root"), dict):
+        raise RuntimeError(f"child read of [ap:{core}] failed: {str(txt)[:200]}")
+    return [c for c in (j.get("children") or []) if isinstance(c, dict) and not c.get("completed")]
+
+
+async def dock_children(wf, dock: str) -> list[dict]:
+    """The seals Dock's live direct children (cache-only, never include_archives): [{uuid, name}]."""
+    from oc_common import cached_children
+    _, rows = await cached_children(wf, dock)
+    return rows
+
+
+def handle_of(name: str, fallback: str = "") -> str:
+    m = re.match(r"^(?:\[name: not editable\]\s*)?(\[ap:[A-Z0-9]+\])", name or "")
+    return m.group(1) if m else fallback
+
+
+def seal_block(note: str) -> dict | None:
+    from oc_common import extract_yaml_block
+    block = extract_yaml_block(oc_seal_status.unescape(note), "program_seal")
+    return (block or {}).get("program_seal") if block else None
+
+
+# ----------------------------------------------------------------------------- writes
+
+
+async def capture(wf, parent: str, name: str, note: str) -> tuple[str, str]:
+    """→ (handle, '') or ('', error text). An exception means the reply was lost: Refusal('uncertain')."""
+    try:
+        reply = await wf.call("anchor", "point.capture",
+                              {"parent_handle": parent, "name": name, "content": note, "ap_id": "auto"})
+    except Exception as error:  # noqa: BLE001
+        raise Refusal(write_class(str(error), lost=True),
+                      f"Workflowy's reply to the seal capture was lost ({str(error)[:160]}); the next press looks "
+                      "first.")
+    j = note_json(reply)
+    if not j or j.get("success") is False or j.get("error"):
+        return "", (json.dumps((j or {}).get("error")) if j else str(reply))[:300]
+    ap_id = str(find_yaml_key(j, "ap_id") or "")
+    return (ap_id, "") if ap_id else ("", f"capture acknowledged without an AP-ID: {str(reply)[:200]}")
+
+
+async def edit_note(wf, handle: str, search: str, replace: str) -> str:
+    """One search/replace note edit → '' or the error text. A lost reply raises Refusal('uncertain')."""
+    try:
+        reply = await wf.call("node", "edit", {"node_handle": handle, "note_search": search,
+                                               "note_replace": replace, "diff": "none"})
+    except Exception as error:  # noqa: BLE001
+        raise Refusal(write_class(str(error), lost=True),
+                      f"Workflowy's reply to the edit of {handle} was lost ({str(error)[:160]}); the next press "
+                      "looks first.")
+    j = note_json(reply)
+    if j and (j.get("success") is False or j.get("error")):
+        return json.dumps(j.get("error"))[:300]
+    return ""
+
+
+def pointer_line(root_note: str) -> str | None:
+    """The exact `seal: null` line of the root's program_interface (raw text, so an escaped note still matches)."""
+    m = re.search(r"^(\s*)seal:\s*(null|None|~)?\s*$", root_note, flags=re.M)
+    return m.group(0) if m else None
+
+
+def transition_edit(note: str, *, to: str, outcome: str | None, actor: str, authority: str,
+                    reason: str) -> tuple[str, str]:
+    """(old fenced program_seal block, new block): `state:` set to `to`, finalized `outcome:` updated, and one
+    transition appended. Works on the raw note text; never re-serializes the YAML."""
+    fences = list(re.finditer(r"```(?:yaml|yml)?[^\n]*\n(.*?)```", note, flags=re.S))
+    fence = next((f for f in fences if re.search(r"^\s*program_seal\s*:", f.group(1), flags=re.M)), None)
+    if fence is None:
+        raise Refusal("conflict", "the seal note has no fenced program_seal block to edit; Ask a Manager.")
+    old = fence.group(0)
+    body = fence.group(1)
+    states = list(re.finditer(r"^(\s*)state:\s*\S+\s*$", body, flags=re.M))
+    if len(states) != 1:
+        raise Refusal("conflict", f"the seal note has {len(states)} `state:` lines; Ask a Manager.")
+    frm = re.sub(r"^\s*state:\s*", "", states[0].group(0)).strip()
+    body = body[:states[0].start()] + f"{states[0].group(1)}state: {to}" + body[states[0].end():]
+    if outcome:
+        body = re.sub(r"^(\s+)outcome:\s*\S+\s*$", lambda m: f"{m.group(1)}outcome: {outcome}", body, count=1,
+                      flags=re.M)
+    q = lambda s: str(s).replace("\\", "\\\\").replace('"', "'")  # noqa: E731
+    stamp = f"{datetime.now().strftime('%Y-%m-%d %H:%M')} (clock-read by oc_seal.py)"
+    lines = body.rstrip("\n").split("\n")
+    tr = next((i for i, ln in enumerate(lines) if re.match(r"^\s*transitions\s*:", ln)), None)
+    if tr is None:
+        indent = "  "
+        lines += [f"{indent}transitions:"]
+        tr, item_indent = len(lines) - 1, indent + "  "
+    else:
+        base = len(lines[tr]) - len(lines[tr].lstrip())
+        first = next((ln for ln in lines[tr + 1:] if ln.lstrip().startswith("- ")), None)
+        item_indent = " " * ((len(first) - len(first.lstrip())) if first is not None else base + 2)
+        end = tr + 1
+        while end < len(lines) and (not lines[end].strip() or len(lines[end]) - len(lines[end].lstrip()) > base
+                                    or lines[end].lstrip().startswith("- ")):
+            end += 1
+        while end - 1 > tr and not lines[end - 1].strip():
+            end -= 1
+        tr = end - 1
+    item = [f'{item_indent}- at: "{stamp}"', f"{item_indent}  from: {frm}", f"{item_indent}  to: {to}",
+            f'{item_indent}  actor: "{q(actor)}"', f'{item_indent}  authority: "{q(authority)}"',
+            f'{item_indent}  reason: "{q(reason)}"']
+    lines[tr + 1:tr + 1] = item
+    new = old.replace(fence.group(1), "\n".join(lines) + "\n", 1)
+    return old, new
+
+
+# ----------------------------------------------------------------------------- composing a seal
+
+
+def actor_of(args) -> tuple[str, str, str]:
+    """(actor, origin, authority) for the seal note."""
+    if args.via.startswith("app:"):
+        device = args.via.split(":", 1)[1]
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        return ("Dan via the Manager App", "Manager App",
+                args.authority or f"Dan's press in the Manager App ({device}), {stamp}")
+    return f"program_manager {args.nnn}", f"Manager-Session{args.nnn.replace('(Manager-Session', '').replace(')', '')}", args.authority
+
+
+def app_account(parsed: dict, card: dict | None, outcome: str, finished: bool, root_archived: bool) -> str:
+    """The account the Manager App composes: the card, else the record's own words; says nobody reviewed it."""
+    out = ["*Composed by the Manager App at the moment of the press; nobody reviewed the program for this seal.*", ""]
+    if card and card.get("purpose"):
+        for key in ("purpose", "result"):
+            part = card.get(key)
+            if part:
+                state = f" · {part.get('state')}" if key == "result" else ""
+                out.append(f"**Card {key.title()}**{state}: {part.get('text', '').strip()}")
+        owed = (card.get("owed") or {}).get("items") or []
+        out.append("**Card Owed:** " + ("; ".join(owed) if owed else "none"))
+    if parsed.get("kind") == "quick":
+        qs = parsed.get("quick_state") or {}
+        out.append(f"**quick_state** (left as it was): state `{qs.get('state')}`"
+                   + (f" · result {qs.get('result')}" if qs.get("result") else "")
+                   + (f" · question: {qs.get('question')}" if qs.get("question") else ""))
+        if qs.get("record"):
+            out.append(f"**Record:** {str(qs.get('record')).strip()}")
+    else:
+        rows = parsed.get("rows") or []
+        newest = max(rows, key=lambda r: int(r.get("number") or 0), default=None)
+        out.append(f"**Full program:** {len(rows)} registry row(s)"
+                   + (f"; the newest, -{int(newest.get('number') or 0):03d}, reports {newest.get('report') or 'nothing'}"
+                      if newest else "") + ". That is all this press read: its Ledger was not read.")
+    if outcome == "stopped" and finished and not (card and card.get("result")):
+        out.append("**Outcome:** the program's record says done; closed without review; no verdict.")
+    elif outcome == "stopped" and not finished:
+        out.append("**Outcome:** stopped. The record does not say finished, so this is a stop, never a verdict.")
+    out.append("Worktrees were not assessed by this press.")
+    if root_archived:
+        out.append("The program's root is Workflowy-archived (read-only): this seal lives in 🔒 Seals of archived "
+                   "programs, the seal index line is the link, and the program can never run again.")
+    return "\n\n".join(out)
+
+
 # @beacon[
 #   id=auto-beacon@compose_seal-6m4d,
 #   role=compose_seal,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=The Program Seal note: the program_seal YAML (Manager-direct or Dan via the Manager App; outcome as resolved), the guidance section, the account and the lifecycle history.,
 # ]
-def compose_seal(program: str, short: str, args: argparse.Namespace, nnn: str, rows: list[dict],
-                 account: str) -> str:
+def compose_seal(program: str, args: argparse.Namespace, rows: list[dict], account: str, outcome: str) -> str:
     """The Program Seal note: the established YAML block, the guidance section, the account, history."""
-    authority = args.authority.replace('"', "'")
+    actor, origin, authority = actor_of(args)
+    authority = authority.replace('"', "'")
+    app = args.via.startswith("app:")
     evidence = ", ".join(f'"{e}"' for e in (args.evidence or []))
     newest = sorted(rows, key=lambda r: int(r.get("number") or 0), reverse=True)
     planned = sum(1 for r in newest if r.get("state") in ("planned", "reserved"))
+    finalized_actor = actor if app else f"oc_seal.py {args.nnn}"
+    reason = ("Dan's press in the Manager App; quiescence verified live immediately before." if app else
+              "Manager-direct seal of a finished program; quiescence verified live immediately before.")
     yaml_block = f"""```yaml
 program_seal:
   schema_version: 1
@@ -303,224 +600,583 @@ program_seal:
   state: sealed
   request:
     by_role: human
-    origin: "Manager-Session{nnn.replace('(Manager-Session', '').replace(')', '')}"
+    origin: "{origin}"
     authority: "{authority}"
     human_present: true
   finalized:
     by_role: program_manager
-    actor: "oc_seal.py {nnn}"
+    actor: "{finalized_actor}"
     at: "{today()} (clock-read by oc_seal.py)"
-    outcome: {args.outcome}
+    outcome: {outcome}
   evidence: [{evidence}]
   transitions:
     - at: "{today()} (clock-read by oc_seal.py)"
       from: none
       to: sealed
-      actor: "program_manager {nnn}"
+      actor: "{actor}"
       authority: "{authority}"
-      reason: "Manager-direct seal of a finished program; quiescence verified live immediately before."
+      reason: "{reason}"
 ```"""
 
+    who = ("by **Dan's own press in the Manager App** (`oc_seal.py --via " + args.via + "`)" if app else
+           "**Manager-direct** by `oc_seal.py` on the human's word")
     guidance = f"""## Manager / human guidance
 
-Sealed **Manager-direct** by `oc_seal.py` on the human's word, on the [ap:TE9FXV] recipe — no conductor
-invoked, no fabricated Conductor Report, no `ConductorState` edit. Quiescence was checked **live** and
-not from stored words: {len(newest)} registry row(s) read, every session and every worker child idle,
-no busy session anywhere on the server.
+Sealed {who}, on the [ap:TE9FXV] recipe — no conductor invoked, no fabricated Conductor Report, no
+`ConductorState` edit. Quiescence was checked **live** and not from stored words: {len(newest)} registry row(s)
+read, every session and every worker descendant idle, every Claude Code session of the program quiet.
 
-**Outcome recorded: `{args.outcome}`.** {'Work stopped or incomplete is sealed as such, on purpose — this is a stop on further execution, never a verdict that the work succeeded.' if args.outcome == 'stopped' else 'Every verdict this program reached stands as the conductor wrote it; this seal adds no new judgement.'}
+**Outcome recorded: `{outcome}`.** {'Work stopped or incomplete is sealed as such, on purpose — this is a stop on further execution, never a verdict that the work succeeded.' if outcome == 'stopped' else 'Every verdict this program reached stands as the conductor wrote it; this seal adds no new judgement.'}
 
 **What this seal does not do.** It is not an evidence seal, and it changes no report. Read the program
 root, its Conductor Report and its Ledger for the record itself; this page is the administrative stop.
 
-**Reopening** is the Manager's, never a conductor's: `state: reopened` plus a transition appended here,
-nothing deleted. That is a deliberate manual edit — not this script.
+**Reopening:** `oc.sh seal {program} --reopen` (the Manager App's 🔓 Unseal) sets `state: reopened` and appends a
+transition here, then a reopen line in the seal index; nothing is deleted. Seal again puts this same note back.
 """
-
     warnings = ""
     if planned:
         warnings += (f"\n**⚠️ {planned} registry row(s) still read `planned`/`reserved`** — a seed that was "
                      f"never ignited. The seal does not launder that into execution.\n")
-    if not (args.evidence or []):
+    if not app and not (args.evidence or []):
         warnings += "\n**⚠️ No `--evidence` handles were supplied.** The seal carries none. Say which records matter.\n"
-
     history = f"""## Lifecycle history
 
-- **{today()}** · `none → sealed` · actor `program_manager` (`oc_seal.py` {nnn}) · authority: {authority} ·
-  reason: Manager-direct seal of a finished program, quiescence verified live.
+- **{today()}** · `none → sealed` · actor `{actor}` · authority: {authority} · outcome `{outcome}`.
 """
-
     body = "\n".join(x for x in [yaml_block, guidance, warnings, "## Sealing account", account.strip(), history] if x)
     return f"# {SEAL_NAME}\n\n{body}"
 
 
+def title_of(root_name: str, program: str) -> str:
+    """The program's plain title from its root's name line (no AP-ID, tags, decoration or PROGRAM prefix)."""
+    from program_cards import program_title
+    return program_short_name(program_title(re.sub(r"^\[name: not editable\]\s*", "", root_name or "")), program)
+
+
+def seal_name(title: str, core: str) -> str:
+    """Every seal AP is named with its program's core, so the seals Dock can be searched by it."""
+    return f"{SEAL_NAME} · {title} ([ap:{core}])"
+
+
 # @beacon[
-#   id=auto-beacon@capture_seal-pez0,
-#   role=capture_seal,
+#   id=oc_seal@strip_board_row,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Remove a sealed full program's Board row by an anchored match: a "- " row whose FIRST AP handle is the program's; more than one match is refused for a hand, never guessed.,
 # ]
-async def capture_seal(program: str, note: str) -> tuple[bool, str, str]:
-    """Capture the seal AP at the program root → (ok, ap_id, detail)."""
-    async with Workflowy() as wf:
-        reply = await wf.call("anchor", "point.capture",
-                              {"parent_handle": program, "name": SEAL_NAME, "content": note, "ap_id": "auto"})
-    j = note_json(reply)
-    if not j or j.get("success") is False:
-        return False, "", (json.dumps((j or {}).get("error")) if j else reply)[:300]
-    ap_id = str(find_yaml_key(j, "ap_id") or "")
-    return bool(ap_id), ap_id, reply[:200]
-
-
-async def point_pointer(program: str, root_note: str, seal_handle: str) -> str:
-    """Set `program_interface.seal` on the root. Returns the detail line. Raises on no matching line."""
-    m = re.search(r"^(\s*)seal:\s*(null|None)?\s*$", root_note, flags=re.M)
-    if not m:
-        raise SystemExit(f"{program}: no `seal:` line found in the root note's program_interface block — "
-                         f"set it by hand (a non-null value means it is already sealed)")
-    old = m.group(0)
-    new = f'{m.group(1)}seal: "{seal_handle}"'
-    async with Workflowy() as wf:
-        reply = await wf.call("node", "edit", {"node_handle": program, "note_search": old, "note_replace": new})
-    j = note_json(reply)
-    if j and j.get("success") is False:
-        raise SystemExit(f"{program}: setting `seal:` failed: {json.dumps(j.get('error'))[:300]}")
-    return f"{old.strip()} → {new.strip()}"
-
-
-async def strip_board_row(board: str, program: str) -> str:
-    """Delete the `- `[ap:PROG]` …` row from the Board note. Returns a detail line."""
-    async with Workflowy() as wf:
-        _, board_note = await wf.read_note(board)
-    lines = board_note.split("\n")
-    hits = [ln for ln in lines if ln.lstrip().startswith("- ") and program.replace("[ap:", "[ap:") in ln]
+async def strip_board_row(wf, board: str, core: str) -> str:
+    """Delete the program's `- … [ap:CORE] …` row from the Board note. Returns a detail line; raises on ambiguity."""
+    node = await read_node(wf, board)
+    if node["error"]:
+        raise RuntimeError(f"{board}: not readable ({node['detail']})")
+    hits = []
+    for ln in node["note"].split("\n"):
+        first = re.search(r"\[ap:[A-Z0-9]+\]", ln)
+        if ln.lstrip().startswith("- ") and first and first.group(0) == f"[ap:{core}]":
+            hits.append(ln)
     if not hits:
-        return f"no row mentioning {program} on {board} (nothing removed)"
+        return f"no row for [ap:{core}] on {board} (nothing removed)"
     if len(hits) > 1:
-        raise SystemExit(f"{board}: {len(hits)} rows mention {program} — remove by hand, do not guess")
-    row = hits[0]
-    async with Workflowy() as wf:
-        reply = await wf.call("node", "edit", {"node_handle": board, "note_search": row + "\n", "note_replace": ""})
-    j = note_json(reply)
-    if j and j.get("success") is False:
-        raise SystemExit(f"{board}: row removal failed: {json.dumps(j.get('error'))[:300]}")
-    return f"row removed from {board}: {row[:110]}…"
+        raise RuntimeError(f"{board}: {len(hits)} rows start with [ap:{core}]; remove by hand, do not guess")
+    error = await edit_note(wf, board, hits[0] + "\n", "")
+    if error:
+        raise RuntimeError(f"{board}: row removal failed: {error}")
+    return f"row removed from {board}: {hits[0][:110]}…"
+
+
+def start_archive_child(core: str) -> None:
+    """The detached nice-19 History archive of the program's conversations; never waited for."""
+    log = Path(oc_history_settings.load().archive_path).parent / "history.log"
+    log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as output:
+        subprocess.Popen(["nice", "-n", "19", "bash", str(Path(__file__).with_name("oc.sh")),
+                          "history", "archive", "--program", core],
+                         stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                         start_new_session=True, close_fds=True)
+
+
+# ----------------------------------------------------------------------------- seal
+
+
+def resolve_outcome(args, parsed: dict, card: dict | None, reply: Reply) -> tuple[str, bool]:
+    """(outcome, finished). auto: completed when the card's current Result says done and owes nothing.
+    With --via app:* a completed request on a record that does not say finished is sealed stopped."""
+    finished = oc_seal_status.record_finished(parsed, card)
+    requested = args.outcome or ("auto" if args.via.startswith("app:") else "completed")
+    if requested == "auto":
+        owes = ((card or {}).get("owed") or {}).get("items") or []
+        return ("completed" if oc_seal_status.card_verdict(card) == "done" and not owes else "stopped"), finished
+    if requested == "completed" and args.via.startswith("app:") and not finished:
+        reply.warn("the record does not say finished, so it is sealed stopped: unfinished work is never completed")
+        return "stopped", finished
+    return requested, finished
+
+
+async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | None, reply: Reply) -> list[dict]:
+    """Every seal note this program has: the root pointer's, typed direct children, a seals-Dock child named with
+    the core (archived roots), and the index line's. → [{handle, state, archived, under_root, error}] by handle."""
+    found: dict[str, dict] = {}
+
+    def add(handle, **facts):
+        if handle and handle not in found:
+            found[handle] = {"handle": handle, **facts}
+
+    try:
+        for child in await root_children(wf, core):
+            block = seal_block(child.get("note") or "")
+            if block is not None:
+                add(handle_of(child.get("name") or "", child.get("id") or ""), state=block.get("state"),
+                    archived=root["archived"], under_root=True, error=None)
+    except Exception as error:  # noqa: BLE001
+        raise Refusal("transient", f"Workflowy didn't answer the child read ({str(error)[:160]}). Nothing written.")
+    if root["archived"]:
+        dock = oc_history_settings.load().seals_dock
+        try:
+            for row in await dock_children(wf, dock):
+                if f"[ap:{core}]" in (row.get("name") or ""):
+                    add(handle_of(row.get("name") or "", row.get("uuid") or ""), under_root=False)
+        except Exception as error:  # noqa: BLE001
+            reply.warn(f"the seals Dock could not be read ({str(error)[:120]})")
+    for handle in (parsed.get("pointer"), (line or {}).get("seal")):
+        if handle:
+            add(str(handle), under_root=None)
+    for handle, facts in found.items():
+        if "state" in facts and facts.get("state") is not None:
+            continue
+        node = await read_node(wf, handle)
+        if node["error"] == "transient":
+            raise Refusal("transient", f"Workflowy didn't answer the read of {handle}. Nothing written.")
+        block = seal_block(node["note"]) if not node["error"] else None
+        facts.update(state=(block or {}).get("state") if block is not None else None,
+                     archived=node["archived"], error=node["error"] or (None if block is not None else "untyped"))
+    return list(found.values())
+
+
+# @beacon[
+#   id=oc_seal@run_seal,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=Seal under the per-program lock: read the root by handle (archived answered) and every existing seal; finish, seal again or refuse a conflict; check quiescence live; capture under the root and switch to the seals Dock on archived_node_read_only at the capture or the pointer; then pointer, index line, History child, Board row and star; re-check quiescence; the contract's JSON reply.,
+# ]
+async def run_seal(args, reply: Reply) -> int:
+    core, program = args.core, f"[ap:{args.core}]"
+    async with client() as wf:
+        root = await read_node(wf, program)
+        reply.data["root_archived"] = root["archived"]
+        if root["error"] == "transient":
+            raise Refusal("transient", f"Workflowy didn't answer ({root['detail']}). Nothing written.")
+        if root["error"] == "unreadable":
+            if not args.root_missing:
+                raise Refusal("unreadable", "The program's root isn't in Workflowy or any archive file. Ask a "
+                                            "Manager. Nothing written.")
+            return await seal_root_missing(wf, args, reply)
+        if args.root_missing:
+            raise Refusal("usage", "--root-missing is for a root in no store; this root reads. Seal it normally.")
+        parsed = oc_seal_status.parse_root(root["note"])
+        if not parsed["program"]:
+            raise Refusal("conflict", f"{program}: the root note carries no `program_interface` block, so it is "
+                                      "not a seeded program (a legacy root is adopted, not sealed blind). Ask a Manager.")
+        title = title_of(root["name"], program)
+        reply.say(f"SEAL · {program}  {title}{' · 🗄️ record archived' if root['archived'] else ''}")
+        latest = oc_seal_ledger.latest()
+        line = latest.get(core)
+        in_force = bool(line and line.get("state") != "reopened")
+        seals = await existing_seals(wf, core, root, parsed, line, reply)
+        live = [s for s in seals if s.get("state") in ("sealed", "reopened") and not (
+            s.get("state") == "reopened" and s.get("archived"))]
+        odd = [s for s in seals if s.get("error") == "untyped"]
+        if len(live) > 1 or odd:
+            names = ", ".join(s["handle"] for s in live + odd)
+            raise Refusal("conflict", f"This program has {len(live) + len(odd)} seal records ({names}): Ask a "
+                                      "Manager. Nothing written.")
+        card = None
+        try:
+            from program_cards import ProgramCards
+            card = ProgramCards().load(core)
+        except Exception:  # noqa: BLE001
+            pass
+        seal = live[0] if live else None
+        if seal and seal["state"] == "sealed":
+            return await finish_existing(wf, args, reply, core, root, parsed, seal, line, in_force)
+        lost = None
+        if not seal and in_force and line.get("seal"):
+            lost = line["seal"]
+            if not root["archived"]:
+                raise Refusal("conflict", f"🔒 seal record missing: the index names {lost}, which can't be read. "
+                                          "Ask a Manager. Nothing written.")
+        elif not seal and parsed["pointer"]:
+            raise Refusal("conflict", f"The root points at seal {parsed['pointer']}, which can't be read. Ask a "
+                                      "Manager. Nothing written.")
+
+        outcome, finished = resolve_outcome(args, parsed, card, reply)
+        clear, notes, blockers = quiescence(parsed["rows"], program)
+        for n in notes:
+            reply.note(n)
+        if not clear:
+            unknown = [b for b in blockers if any(m in b for m in ("cannot verify", "not sealing blind"))]
+            if unknown and len(unknown) == len(blockers):
+                raise Refusal("transient", f"Can't rule out a running worker: {unknown[0]}. Nothing written.")
+            busy = [b for b in blockers if b not in unknown]
+            raise Refusal("running", f"Running: {busy[0]}. Can't seal while it runs. Ask a Manager to stop it.")
+        reply.data["outcome"] = outcome
+        actor, _origin, authority = actor_of(args)
+
+        if seal:   # Seal again: the same note goes back to sealed
+            if seal.get("archived"):
+                raise Refusal("archived", "This seal was archived with the program and can't be changed. Nothing "
+                                          "written.")
+            node = await read_node(wf, seal["handle"])
+            old, new = transition_edit(node["note"], to="sealed", outcome=outcome, actor=actor, authority=authority,
+                                       reason="Sealed again" + (" from the Manager App." if args.via.startswith("app:") else "."))
+            error = await edit_note(wf, seal["handle"], old, new)
+            if error:
+                cls = write_class(error)
+                raise Refusal("archived" if cls == "archived" else cls,
+                              f"Seal again: the edit of {seal['handle']} was refused ({error[:160]}). Nothing written.")
+            reply.wrote("note_edit")
+            handle, placement = seal["handle"], "root" if seal.get("under_root") else (
+                "dock" if root["archived"] else "root")
+            result = "resealed"
+        else:
+            account = (read_text_source(args.account) if args.account else
+                       app_account(parsed, card, outcome, finished, root["archived"]) if args.via.startswith("app:")
+                       else "*(no account supplied — `--account FILE` carries the sealing account)*")
+            note = compose_seal(program, args, parsed["rows"], account, outcome)
+            if args.dry_run:
+                reply.say("-" * 96 + "\n" + note + "\n" + "-" * 96)
+                reply.say("DRY RUN — nothing written. The root's seal: line and the Board row are untouched.")
+                return 0
+            handle, placement = await capture_where(wf, reply, core, title, note, root)
+            result = "sealed"
+            if lost:
+                reply.warn(f"the earlier seal record {lost} was lost from Workflowy; this is a new one")
+        reply.data.update(seal=handle, placement=placement)
+
+        if placement == "root" and not root["archived"] and not parsed["pointer"]:
+            handle, placement = await set_pointer(wf, reply, core, title, root, handle, args, parsed, outcome, card,
+                                                  finished)
+            reply.data.update(seal=handle, placement=placement)
+        return await after_writes(wf, args, reply, core, handle, outcome, parsed, result, notes_before=blockers)
+
+
+async def capture_where(wf, reply: Reply, core: str, title: str, note: str, root: dict) -> tuple[str, str]:
+    """Capture under the root; on archived_node_read_only switch to the seals Dock. → (handle, placement)."""
+    if not root["archived"]:
+        handle, error = await capture(wf, f"[ap:{core}]", seal_name(title, core), note)
+        if handle:
+            reply.wrote("capture")
+            return handle, "root"
+        if write_class(error) != "archived":
+            raise Refusal(write_class(error), f"The seal capture was refused ({error[:160]}). Nothing written.")
+        reply.note("the root refused the capture as archived: the seal goes into 🔒 Seals of archived programs")
+        reply.data["root_archived"] = True
+    return await capture_dock(wf, reply, core, title, note), "dock"
+
+
+async def capture_dock(wf, reply: Reply, core: str, title: str, note: str) -> str:
+    dock = oc_history_settings.load().seals_dock
+    if not dock:
+        raise Refusal("dock", "The seals Dock isn't configured (seals_dock). Ask a Manager. Nothing written.")
+    handle, error = await capture(wf, dock, seal_name(title, core), note)
+    if handle:
+        reply.wrote("capture_dock")
+        return handle
+    cls = write_class(error)
+    if cls in ("account", "transient") and ARCHIVED not in error and "did not resolve" not in error:
+        raise Refusal(cls, f"The seal capture in the seals Dock was refused ({error[:160]}).")
+    raise Refusal("dock", f"The seals Dock isn't writable ({error[:160]}). Ask a Manager.")
+
+
+async def set_pointer(wf, reply: Reply, core, title, root, handle, args, parsed, outcome, card, finished):
+    """Live roots: point program_interface.seal at the seal. On archived_node_read_only (the root was archived
+    after the capture) keep the AP if it reads back, else capture one in the seals Dock. Never retry the pointer."""
+    old = pointer_line(root["note"])
+    if old is None:
+        reply.warn("no `seal: null` line in the root's program_interface: the pointer needs a hand")
+        return handle, "root"
+    new = re.sub(r"seal:.*$", f'seal: "{handle}"', old)
+    error = await edit_note(wf, f"[ap:{core}]", old, new)
+    if not error:
+        reply.wrote("pointer")
+        return handle, "root"
+    cls = write_class(error)
+    if cls != "archived":
+        raise Refusal(cls, f"The seal note {handle} exists, but the root pointer write was refused ({error[:160]}). "
+                           "Press again to finish.")
+    reply.data["root_archived"] = True
+    back = await read_node(wf, handle)
+    if not back["error"]:
+        reply.note(f"the root was archived after the capture; its seal {handle} reads back, so it stays (no pointer)")
+        return handle, "root"
+    reply.note("the root was archived after the capture and the seal did not survive: a new one goes into the seals Dock")
+    account = app_account(parsed, card, outcome, finished, True) if args.via.startswith("app:") else \
+        (read_text_source(args.account) if args.account else "*(no account supplied)*")
+    note = compose_seal(f"[ap:{core}]", args, parsed["rows"], account, outcome)
+    return await capture_dock(wf, reply, core, title, note), "dock"
+
+
+async def finish_existing(wf, args, reply, core, root, parsed, seal, line, in_force) -> int:
+    """A seal note already in force: add only what is missing (the pointer on a live root, the index line)."""
+    handle = seal["handle"]
+    placement = "root" if seal.get("under_root") or (parsed["pointer"] == handle) else "dock"
+    node = await read_node(wf, handle)
+    outcome = ((seal_block(node["note"]) or {}).get("finalized") or {}).get("outcome") if not node["error"] else None
+    outcome = outcome if outcome in ("completed", "stopped") else "completed"
+    reply.data.update(seal=handle, placement=placement, outcome=outcome)
+    if in_force and line.get("seal") in (None, handle) and (parsed["pointer"] or placement == "dock" or root["archived"]):
+        if args.clear_star:
+            clear_star(reply, core)
+        return reply.done("already_sealed", f"Already sealed ({outcome}) · {handle}")
+    if args.dry_run:
+        reply.say(f"DRY RUN — would finish the seal {handle}; nothing written.")
+        return 0
+    if placement == "root" and not root["archived"] and not parsed["pointer"]:
+        title = title_of(root["name"], f"[ap:{core}]")
+        handle, placement = await set_pointer(wf, reply, core, title, root, handle, args, parsed, outcome, None,
+                                              outcome == "completed")
+        reply.data.update(seal=handle, placement=placement)
+    index = not (in_force and line.get("seal") in (None, handle))
+    return await after_writes(wf, args, reply, core, handle, outcome, parsed, "finished", recheck=False, index=index)
+
+
+async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, notes_before=(), recheck=True,
+                       index=True) -> int:
+    """The index line, the History child, the Board row, the star; then the live re-check and the reply."""
+    try:
+        if index:
+            oc_seal_ledger.append(core, int(time.time() * 1000), handle, "oc_seal", via=args.via, outcome=outcome)
+            reply.wrote("index")
+    except Exception as error:  # noqa: BLE001 — the Workflowy seal stands; a press again adds the line
+        detail = str(error).replace("\n", " ").replace("\r", " ")
+        reply.warn(f"seal ledger append failed: {detail}; the seal stands.")
+        raise Refusal("transient", f"Sealed in Workflowy ({handle}), but the seal index couldn't be written "
+                                   f"({detail[:120]}). Press again to finish.")
+    if not args.no_archive:
+        try:
+            start_archive_child(core)
+            reply.wrote("archive_child")
+        except Exception as error:  # noqa: BLE001 — the seal stands; the next scheduled sweep takes the history
+            detail = str(error).replace("\n", " ").replace("\r", " ")
+            reply.warn(f"history archive not started: {detail}; the next sweep takes it")
+    board = args.board or (oc_history_settings.load().seal_board if args.via.startswith("app:") else None)
+    if board and parsed.get("kind") == "full":
+        try:
+            reply.note(await strip_board_row(wf, board, core))
+            reply.wrote("board")
+        except Exception as error:  # noqa: BLE001
+            reply.warn(f"{error}. The seal stands; the Board row needs a hand.")
+    if args.clear_star:
+        clear_star(reply, core)
+    if recheck:
+        clear, _notes, blockers = quiescence(parsed["rows"], f"[ap:{core}]")
+        busy = [b for b in blockers if b not in notes_before and not any(
+            m in b for m in ("cannot verify", "not sealing blind"))]
+        if busy:
+            reply.warn(f"{busy[0]} started during the seal")
+    word = {"sealed": "Sealed", "resealed": "Sealed again", "finished": "Seal finished"}[result]
+    where = " in 🔒 Seals of archived programs" if reply.data["placement"] == "dock" else ""
+    return reply.done(result, f"{word} ({outcome}) · {handle}{where}")
+
+
+def clear_star(reply: Reply, core: str) -> None:
+    """Remove the program ★ after a confirmed seal; the removed entry comes back for Undo."""
+    try:
+        from oc_pins import SessionPins
+        removed = SessionPins().remove_many([f"program:{core}"])
+    except Exception as error:  # noqa: BLE001
+        reply.warn(f"the ★ could not be cleared ({str(error)[:120]}); the seal stands")
+        return
+    if removed:
+        key, entry = next(iter(removed.items()))
+        reply.data["star"] = {"key": key, "entry": entry}
+        reply.wrote("star")
+
+
+async def seal_root_missing(wf, args, reply: Reply) -> int:
+    """Manager only: a root in neither Workflowy nor any archive. The seal note goes into the seals Dock, composed
+    from the Manager's word and the Library's History; R6 keeps the conversations untrimmed."""
+    core = args.core
+    outcome = args.outcome if args.outcome in ("completed", "stopped") else "stopped"
+    sessions = 0
+    try:
+        import oc_history
+        con = oc_history.open_archive(oc_history_settings.load().archive_path, readonly=True)
+        try:
+            sessions = con.execute("SELECT count(*) FROM sessions WHERE program_core=?", (core,)).fetchone()[0]
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        pass
+    account = (read_text_source(args.account) if args.account else "") + (
+        f"\n\nThe program's root is in neither Workflowy nor any archive file. This seal was composed from the "
+        f"Manager's word and the Library's History ({sessions} archived conversation(s)); nothing else was read.")
+    note = compose_seal(f"[ap:{core}]", args, [], account, outcome)
+    if args.dry_run:
+        reply.say(note + "\nDRY RUN — nothing written.")
+        return 0
+    reply.data.update(outcome=outcome, root_archived=None)
+    handle = await capture_dock(wf, reply, core, core, note)
+    reply.data.update(seal=handle, placement="dock")
+    return await after_writes(wf, args, reply, core, handle, outcome, {"kind": "unknown", "rows": []}, "sealed",
+                              recheck=False)
+
+
+# ----------------------------------------------------------------------------- reopen
+
+
+# @beacon[
+#   id=oc_seal@run_reopen,
+#   slice_labels=opc-basic,opc-history,
+#   kind=ast,
+#   comment=Unseal under the per-program lock: read the seal note the index names (else the root pointer's); an archived or unreadable note refuses with nothing written; otherwise the note goes to state reopened plus a transition first, then the reopen index line keeping the original sealed_at.,
+# ]
+async def run_reopen(args, reply: Reply) -> int:
+    core, program = args.core, f"[ap:{args.core}]"
+    line = oc_seal_ledger.latest().get(core)
+    async with client() as wf:
+        handle = (line or {}).get("seal")
+        if not handle:
+            root = await read_node(wf, program)
+            if root["error"] == "transient":
+                raise Refusal("transient", f"Workflowy didn't answer ({root['detail']}). Nothing written.")
+            handle = oc_seal_status.parse_root(root["note"])["pointer"] if not root["error"] else None
+        if not line or line.get("state") == "reopened":
+            reply.data["seal"] = handle
+            return reply.done("already_open", "Not sealed: nothing to unseal")
+        if not handle:
+            raise Refusal("unreadable", "The seal index names no seal note and the root has no pointer. Ask a "
+                                        "Manager. Nothing written.")
+        reply.data["seal"] = handle
+        node = await read_node(wf, handle)
+        if node["error"] == "transient":
+            raise Refusal("transient", f"Workflowy didn't answer ({node['detail']}). Nothing written.")
+        if node["error"]:
+            raise Refusal("unreadable", f"🔒 seal record missing: {handle} can't be read. Ask a Manager. Nothing "
+                                        "written.")
+        if node["archived"]:
+            raise Refusal("archived", "This seal was archived with the program and can't be changed. Star it to "
+                                      "keep its conversations. Nothing written.")
+        block = seal_block(node["note"]) or {}
+        actor, _origin, authority = actor_of(args)
+        if block.get("state") == "sealed":
+            old, new = transition_edit(node["note"], to="reopened", outcome=None, actor=actor, authority=authority,
+                                       reason="Unseal" + (" from the Manager App." if args.via.startswith("app:") else "."))
+            error = await edit_note(wf, handle, old, new)
+            if error:
+                cls = write_class(error)
+                raise Refusal(cls, ("This seal was archived with the program and can't be changed. Nothing written."
+                                    if cls == "archived" else f"The Unseal edit was refused ({error[:160]}). Nothing written."))
+            reply.wrote("note_edit")
+        elif block.get("state") != "reopened":
+            raise Refusal("conflict", f"The seal note {handle} says state {block.get('state')!r}. Ask a Manager.")
+        try:
+            oc_seal_ledger.append(core, line["sealed_at"], handle, "oc_seal", via=args.via, state="reopened")
+            reply.wrote("index")
+        except Exception as error:  # noqa: BLE001
+            raise Refusal("transient", f"The seal note says reopened, but the index line couldn't be written "
+                                       f"({str(error)[:120]}). Press Unseal again to finish.")
+        archived_root = (await read_node(wf, program)).get("archived")
+        tail = " Its record is archived, so it can't run again; it just won't trim." if archived_root else ""
+        return reply.done("reopened", f"Unsealed · {handle}.{tail}")
+
+
+# ----------------------------------------------------------------------------- the listing
+
+
+async def run_unsealed(args) -> int:
+    async with client() as wf:
+        data = await oc_seal_status.unsealed(wf, args.under or (), seals_dock=oc_history_settings.load().seals_dock)
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+        return 0
+    rows = data["programs"]
+    print(f"Unsealed programs{' under ' + ', '.join(args.under) if args.under else ''}: {len(rows)}")
+    for word in (oc_seal_status.RUNNING, oc_seal_status.STOPPED_MIDWAY, oc_seal_status.HALTED,
+                 oc_seal_status.NO_RESULT, oc_seal_status.UNKNOWN, oc_seal_status.UNREADABLE,
+                 oc_seal_status.FINISHED):
+        group = [r for r in rows if r["word"] == word]
+        if group:
+            print(f"\n{word} ({len(group)})" + ("  ← ask Dan before export: archived, these can never resume"
+                                                  if word != oc_seal_status.FINISHED else ""))
+            for r in group:
+                marks = (" 🗄️" if r["archived"] else "") + (" · Finish" if r["finish"] else "")
+                print(f"  {r['root']} · {r['title']}{marks}")
+    for w in data["warnings"]:
+        print(w)
+    return 0
 
 
 # ----------------------------------------------------------------------------- run
 
 
-# @beacon[
-#   id=auto-beacon@run-pve2,
-#   slice_labels=opc-basic,opc-history,
-#   kind=ast,
-#   comment=Manager-direct seal with unchanged quiescence and dry-run behavior; after capture append the seal-ledger line then start a detached nice-19 history archive child before pointing the root, never waiting or undoing the seal on either local failure.,
-# ]
+def check_args(args) -> None:
+    """Usage rules of the contract; raises Refusal('usage')."""
+    app = args.via.startswith("app:")
+    if args.unsealed:
+        return
+    if not args.program:
+        raise Refusal("usage", "give the program, e.g. \"[ap:Y3DWY2]\" or Y3DWY2")
+    m = re.fullmatch(r"(?:\[ap:([A-Z0-9]{6})\]|([A-Z0-9]{6}))", args.program.strip())
+    if not m:
+        raise Refusal("usage", f"give the program ROOT handle, e.g. \"[ap:Y3DWY2]\" (got {args.program!r})")
+    args.core = m.group(1) or m.group(2)
+    if app and (args.root_missing or args.dry_run):
+        raise Refusal("usage", "--root-missing and --dry-run are the Manager's, never the Manager App's")
+    if args.dry_run and args.json:
+        raise Refusal("usage", "--dry-run prints the seal for a reader; it has no JSON reply")
+    if not app and not args.authority:
+        raise Refusal("usage", "--authority is required with --via manager (the human's words and where said)")
+    if args.reopen and args.root_missing:
+        raise Refusal("usage", "--reopen and --root-missing don't combine")
+
+
 async def run(args: argparse.Namespace) -> int:
-    """Capture and point a seal; ledger append and detached archive start never undo it."""
-    program = args.program
-    if not re.fullmatch(r"\[ap:[A-Z0-9]+\]", program or ""):
-        raise SystemExit(f"give the program ROOT handle, e.g. \"[ap:Y3DWY2]\" (got {program!r})")
-    raw_session, session_source = ((args.session, "--session") if args.session is not None
-                                   else (load_config().get("manager_session"), CONFIG_SOURCE))
-    if raw_session is not None:   # the seal's actor is permanent: a stale config number is synced to the newest session Dock first
-        await verify_manager_session(str(raw_session), session_source)
-    nnn = session_number(args)    # read AFTER the check, so a just-synced config is what gets stamped
-    account = read_text_source(args.account) if args.account else "*(no account supplied — `--account FILE` carries the sealing account)*"
-
-    root_name, root_note, iface, rows = await read_root(program)
-    short = program_short_name(root_name, program)
-    seal_now = iface.get("seal")
-
-    print("=" * 96)
-    print(f"SEAL · {program}  {short}")
-    print(f"  root: {root_name.replace('[name: not editable] ', '')[:110]}")
-    print(f"  registry rows: {len(rows)} · seal field now: {seal_now!r}")
-    print(f"  outcome: {args.outcome} · actor: program_manager {nnn}")
-    print(f"  authority: {args.authority[:150]}")
-    print("-" * 96)
-
-    if seal_now:
-        raise SystemExit(f"REFUSED — {program} already carries seal {seal_now}. A sealed program is not sealed "
-                         f"twice; reopening is a deliberate Manager edit (state: reopened + a transition), not this script.")
-
-    clear, notes, blockers = quiescence(rows, args.program)
-    for n in notes:
-        print(f"·  {n}")
-    for b in blockers:
-        print(f"❌ {b}")
-    if not clear:
-        print("-" * 96)
-        print("❌ REFUSED — quiescence is not established. Nothing written.")
-        return 1
-    print("✅ quiescence clear (live)")
-
-    note = compose_seal(program, short, args, nnn, rows, account)
-    print("-" * 96)
-    print(note)
-    print("-" * 96)
-
-    if args.dry_run:
-        print("DRY RUN — nothing written. The root's seal: line and the Board row are untouched.")
-        return 0
-
-    ok, seal_handle, detail = await capture_seal(program, note)
-    if not ok:
-        print(f"❌ capture failed: {detail}")
-        return 1
-    print(f"✅ Program Seal captured at {program} → {seal_handle}")
-
+    """One seal, unseal or listing; the contract's reply and exit code."""
+    if args.unsealed:
+        return await run_unsealed(args)
+    reply = Reply("reopen" if args.reopen else "seal", "", args.via, args.json)
     try:
-        oc_seal_ledger.append(ap_core(program) or program, int(time.time() * 1000), seal_handle, 'oc_seal')
-    except Exception as error:  # noqa: BLE001 — the seal stands even when its local index cannot be written
-        detail = str(error).replace('\n', ' ').replace('\r', ' ')
-        print(f"⚠️ seal ledger append failed: {detail}; the seal stands.")
+        check_args(args)
+        reply.data.update(core=args.core, program=f"[ap:{args.core}]")
+        args.nnn = ""
+        if not args.via.startswith("app:"):
+            raw_session, session_source = ((args.session, "--session") if args.session is not None
+                                           else (load_config().get("manager_session"), CONFIG_SOURCE))
+            if raw_session is not None:   # the seal's actor is permanent: a stale config number is synced first
+                await verify_manager_session(str(raw_session), session_source)
+            args.nnn = session_number(args)
+        async with program_lock(args.core):
+            return await (run_reopen(args, reply) if args.reopen else run_seal(args, reply))
+    except Refusal as refusal:
+        return reply.refuse(refusal)
 
-    try:
-        log = Path(oc_history_settings.load().archive_path).parent / 'history.log'
-        log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a') as output:
-            subprocess.Popen(['nice', '-n', '19', 'bash', str(Path(__file__).with_name('oc.sh')),
-                              'history', 'archive', '--program', ap_core(program) or program],
-                             stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                             start_new_session=True, close_fds=True)
-    except Exception as error:  # the seal stands; the next scheduled sweep takes the history
-        detail = str(error).replace('\n', ' ').replace('\r', ' ')
-        print(f"⚠️ history archive not started: {detail}; the next sweep takes it")
 
-    try:
-        print(f"✅ root pointer: {await point_pointer(program, root_note, seal_handle)}")
-    except SystemExit as e:
-        print(f"❌ {e}\n   The seal AP exists ({seal_handle}) but the root does not point at it — fix by hand.")
-        return 1
-
-    if args.board:
-        try:
-            print(f"✅ {await strip_board_row(args.board, program)}")
-        except SystemExit as e:
-            print(f"⚠️  {e}\n   The seal stands; the Board row needs a hand.")
-
-    print("-" * 96)
-    print(f"SEALED · {program} · {args.outcome} · {seal_handle}")
-    print("Next (not this script): clear any Residue pointer to the program, and if it gated other work, say so.")
-    print("=" * 96)
-    return 0
+def parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="seal, finish, seal again or unseal a program; list unsealed programs "
+                                             "(the locked contract is in this script's docstring)")
+    ap.add_argument("program", nargs="?", help="program ROOT handle, [ap:CORE] or CORE")
+    ap.add_argument("--via", default="manager", choices=["manager", "app:phone", "app:desktop"])
+    ap.add_argument("--authority", help="the human's words and where they were said (required with --via manager)")
+    ap.add_argument("--outcome", choices=["completed", "stopped", "auto"],
+                    help="completed (Manager default) · stopped · auto (app default)")
+    ap.add_argument("--evidence", action="append", help="record handle(s) the seal cites (repeatable)")
+    ap.add_argument("--account", help="UTF-8 file holding the sealing account; '-' = stdin")
+    ap.add_argument("--session", help="Manager session number NNN (a sub-session passes NNN-x)")
+    ap.add_argument("--board", help="Board note handle, e.g. [ap:QHUADA]: remove a full program's row")
+    ap.add_argument("--clear-star", action="store_true", help="remove the program ★ after a confirmed seal")
+    ap.add_argument("--no-archive", action="store_true", help="do not start the History archive child")
+    ap.add_argument("--reopen", action="store_true", help="Unseal")
+    ap.add_argument("--root-missing", action="store_true", help="Manager only: the root is in no store")
+    ap.add_argument("--unsealed", action="store_true", help="list unsealed programs (read-only)")
+    ap.add_argument("--under", action="append", help="with --unsealed: roots beneath this handle (repeatable)")
+    ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the transcript on stderr")
+    ap.add_argument("--dry-run", action="store_true", help="Manager only: print the seal, write nothing")
+    return ap
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="seal a program Manager-direct: live quiescence, seal AP, root pointer")
-    ap.add_argument("program", help="program ROOT handle, e.g. [ap:Y3DWY2]")
-    ap.add_argument("--authority", required=True,
-                    help="the human's words and where they were said, e.g. \"Dan, Manager-Session-030, 2026-09-21 — 'seal it'\"")
-    ap.add_argument("--outcome", choices=["completed", "stopped"], default="completed",
-                    help="completed (the owner accepted it) or stopped (work incomplete — never laundered)")
-    ap.add_argument("--evidence", action="append", help="record handle(s) the seal cites (repeatable)")
-    ap.add_argument("--account", help="UTF-8 file holding the sealing account (what the program did and owed); '-' = stdin")
-    ap.add_argument("--session", help="Manager session number NNN (a sub-session passes NNN-x, e.g. 084-b; else scripts/.oc_config.json → manager_session)")
-    ap.add_argument("--board", help="Board note handle, e.g. [ap:QHUADA] — remove the program's row (opt-in)")
-    ap.add_argument("--dry-run", action="store_true", help="print the whole seal; write nothing")
-    args = ap.parse_args()
-    sys.exit(asyncio.run(run(args)))
+    sys.exit(asyncio.run(run(parser().parse_args())))
 
 
 if __name__ == "__main__":

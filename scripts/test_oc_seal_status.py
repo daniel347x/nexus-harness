@@ -1,0 +1,104 @@
+"""The shared status scan: cached root reads (archived roots answered), unescaped notes, one status word."""
+import asyncio
+import json
+
+import oc_seal_ledger
+import oc_seal_status as st
+
+
+def quick_root(state='done', seal=None, escaped=False):
+    q = '&quot;' if escaped else '"'
+    return ('```yaml\nprogram_interface:\n  schema_version: 1\n'
+            f'  seal: {q + seal + q if seal else "null"}\n  sessions: []\n```\n'
+            f'\n```yaml\npolicy:\n  profile: quick\n  job: {q}[ap:JOB001]{q}\n\nquick_state:\n  state: {state}\n```\n')
+
+
+FULL_ROOT = '```yaml\nprogram_interface:\n  schema_version: 1\n  seal: null\n  sessions: []\n```\n'
+
+
+class Cache:
+    """node.scry depth 0 and node.read over a dict: {handle: (name, note, parent, archived)}."""
+
+    def __init__(self, nodes):
+        self.nodes, self.calls = nodes, []
+
+    async def call(self, family, verb, params):
+        assert (family, verb) == ('node', 'scry') and params['depth'] == 0 and 'include_archives' not in params
+        handle = params['root_handle']
+        self.calls.append(handle)
+        if handle not in self.nodes:
+            return json.dumps({'success': False, 'error': {'message': f'{handle} did not resolve in Workflowy'}})
+        name, note, parent, archived = self.nodes[handle]
+        body = {'success': True, 'root': {'id': handle, 'name': name, 'note': note, 'parent_id': parent}}
+        if archived:
+            body['archived'] = [{'handle': handle}]
+        return json.dumps(body)
+
+    async def read_note(self, handle):
+        if handle not in self.nodes:
+            raise RuntimeError('did not resolve')
+        return self.nodes[handle][0], self.nodes[handle][1]
+
+
+def test_scan_words_archived_flag_and_escaped_notes():
+    wf = Cache({'[ap:DONE01]': ('[ap:DONE01] ⚡ QUICK PROGRAM · Done one', quick_root(escaped=True), 'S1', True),
+                '[ap:HALT01]': ('h', quick_root('halted'), 'S1', False),
+                '[ap:RUN001]': ('r', quick_root('running'), 'S1', False),
+                '[ap:FULL01]': ('f', FULL_ROOT, 'S1', False),
+                '[ap:LEGACY]': ('l', quick_root(seal='[ap:FGYGHG]', escaped=True), 'S1', True)})
+    cores = ['DONE01', 'HALT01', 'RUN001', 'FULL01', 'GONE01', 'LEGACY']
+    rows = {r['core']: r for r in asyncio.run(st.scan(cores, wf, live={'RUN001': False}, latest={}))}
+    assert (rows['DONE01']['status'], rows['DONE01']['finished'], rows['DONE01']['archived']) == ('Finished', True, True)
+    assert rows['HALT01']['status'] == 'Halted' and rows['RUN001']['status'] == 'Stopped midway'
+    assert rows['FULL01']['status'] == 'No result recorded' and rows['GONE01']['status'] == 'Root unreadable'
+    assert rows['LEGACY']['status'] == st.POINTER_NO_LINE and rows['LEGACY']['finish'] is True
+    assert rows['LEGACY']['pointer'] == '[ap:FGYGHG]'
+
+
+def test_card_result_and_live_evidence_join():
+    wf = Cache({'[ap:FULL01]': ('f', FULL_ROOT, None, False)})
+    card = {'title': 'Card title', 'result': {'state': 'done', 'at': 10}, 'owed': {'items': ['Dan: look']}}
+    row = asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': card}, latest={}))[0]
+    assert (row['status'], row['title'], row['owed']) == ('Finished', 'Card title', ['Dan: look'])
+    resumed = {**card, 'resumed_at': 20}
+    assert asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': resumed}, latest={}))[0]['status'] == 'No result recorded'
+    assert asyncio.run(st.scan(['FULL01'], wf, live={'FULL01': True}, latest={}))[0]['status'] == 'Running'
+
+
+def test_seal_notes_ok_missing_lost_and_archived():
+    seal = '```yaml\nprogram_seal:\n  state: sealed\n```'
+    wf = Cache({'[ap:LIVE01]': ('l', quick_root(), None, False), '[ap:ARCH01]': ('a', quick_root(), None, True),
+                '[ap:OKOK01]': ('l', quick_root(), None, False), '[ap:SEALOK]': ('s', seal, None, True)})
+    entries = {'LIVE01': {'seal': '[ap:NOPE01]'}, 'ARCH01': {'seal': '[ap:NOPE02]'}, 'OKOK01': {'seal': '[ap:SEALOK]'}}
+    rows = {r['core']: r for r in asyncio.run(st.seal_notes(entries, wf))}
+    assert rows['LIVE01']['state'] == 'missing' and rows['ARCH01']['state'] == 'lost'
+    assert rows['OKOK01']['state'] == 'ok' and rows['OKOK01']['note_archived'] is True
+
+
+def test_sealed_now_reads_the_state_not_the_pointer():
+    wf = Cache({'[ap:SEALED]': ('s', '```yaml\nprogram_seal:\n  state: sealed\n```', None, False),
+                '[ap:REOPEN]': ('s', '```yaml\nprogram_seal:\n  state: reopened\n```', None, False)})
+    run = lambda core, note: asyncio.run(st.sealed_now(core, note, wf.read_note))  # noqa: E731
+    assert run('AAA001', quick_root(seal='[ap:REOPEN]'))[0] == 'open'      # reopened: resume allowed
+    assert run('AAA001', quick_root(seal='[ap:SEALED]', escaped=True))[0] == 'sealed'
+    assert run('AAA001', quick_root(seal='[ap:MISSIN]'))[0] == 'unknown'
+    assert run('AAA001', quick_root())[0] == 'open'
+    oc_seal_ledger.append('AAA001', 1, '[ap:DOCK01]', 'oc_seal')                # Dock seal: index line, no pointer
+    assert run('AAA001', quick_root())[0] == 'sealed'
+    oc_seal_ledger.append('AAA001', 1, '[ap:DOCK01]', 'oc_seal', state='reopened')
+    assert run('AAA001', quick_root(seal='[ap:REOPEN]'))[0] == 'open'
+
+
+def test_unsealed_listing_under_a_block_warns_about_the_seals_dock(monkeypatch):
+    wf = Cache({'[ap:INSIDE]': ('i', quick_root('halted'), 'SESS250', True),
+                '[ap:OUTSDE]': ('o', quick_root(), 'SESS300', False),
+                'SESS250': ('Manager-Session-250', '', 'BLOCK', False), 'SESS300': ('s', '', 'ROOT', False),
+                'BLOCK': ('Manager Sessions 200-299', '', 'ROOT', False), 'ROOT': ('r', '', None, False),
+                'DOCK': ('🔒 Seals', '', 'BLOCK', False)})
+    monkeypatch.setattr(st, 'known_cores', lambda: {'INSIDE', 'OUTSDE', 'SEALD1'})
+    oc_seal_ledger.append('SEALD1', 1, None, 'oc_seal')
+    data = asyncio.run(st.unsealed(wf, ['BLOCK'], seals_dock='DOCK'))
+    assert [r['core'] for r in data['programs']] == ['INSIDE']
+    assert data['programs'][0]['status'] == 'Halted' and data['programs'][0]['archived'] is True
+    assert any('Seals of archived programs' in w for w in data['warnings'])
+    assert not asyncio.run(st.unsealed(wf, ['SESS300'], seals_dock='DOCK'))['warnings']
