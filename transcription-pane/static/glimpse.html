@@ -48,6 +48,8 @@
         <button id="g-back" type="button" aria-label="Back" title="Back (nothing is dropped)">‹</button>
         <button id="g-now" type="button" aria-haspopup="dialog" title="This root's whole inner history"></button>
         <button id="g-fwd" type="button" aria-label="Forward" title="Forward">›</button>
+        <!-- ⋯ View's menu (glimpse.js toggleMenu), on the row a maximized View keeps: every control one tap away in every mode. -->
+        <button id="g-menu-open" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="g-menu" aria-label="More: Recent roots, Docks, slice groups, where it lives, Source, Copy MD, Refresh, Controls" title="More: 🕘 Recent roots · ⚓ Docks · Slice groups · where it lives · Source · Copy MD · Refresh · Controls"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
         <!-- Maximize (glimpse.js toggleMaximized): the document fills View (on the phone the whole screen) and only this row
              stays; the same button, in the same place, brings everything back. -->
         <button id="g-max" type="button" aria-pressed="false" aria-label="Maximize: only the document and ‹ ›" title="Maximize: only the document and ‹ › (the same button brings everything back)"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
@@ -59,7 +61,7 @@
     <!-- Controls: everything else above the document behind one thin bar (open or closed remembered on the device; open by
          itself while nothing is shown): the chooser, the document toolbar and the as-of line. -->
     <section id="g-ctl" aria-label="Controls">
-      <button id="g-ctl-toggle" type="button" aria-expanded="false" aria-controls="g-ctl-body" title="Choose what to render; Rendered | Source, Copy MD, Refresh, Find"><span class="g-ctl-chev" aria-hidden="true">▸</span><span class="g-ctl-label">Controls</span></button>
+      <button id="g-ctl-toggle" type="button" aria-expanded="false" aria-controls="g-ctl-body" title="Choose what to render; Rendered | Source, Copy MD, Refresh, Find"><span class="g-ctl-chev" aria-hidden="true">▸</span><span class="g-ctl-label">Controls</span><span class="g-ctl-what" aria-hidden="true">choose · source · find · copy · options</span></button>
       <div id="g-ctl-body" hidden>
         <details id="g-pick" open>
           <summary><span class="g-pick-label">Choose</span> <span id="g-current">nothing rendered yet</span>
@@ -173,6 +175,21 @@
         <div id="g-roots-status" role="status"></div>
         <div id="g-roots-list"></div>
         <div id="g-roots-foot"><label for="g-roots-limit">Keep the last</label><select id="g-roots-limit" title="How many recent roots the list keeps (phone and desktop share it)"></select><span id="g-roots-keep"></span></div>
+      </div>
+    </section>
+    <!-- ⋯ View's menu, dropped from its button on the ‹ › row: Recent roots, the two full-screen pickers and where it lives open
+         their own sheets; Source and Copy MD keep it open to show what they did; Refresh and Controls close it (Controls leaves
+         Maximized). A tap outside, Escape or ⋯ again closes it. -->
+    <section id="g-menu" class="g-sheet g-pop" data-opc-no-handles hidden>
+      <div class="g-sheet-panel" role="menu" aria-label="View: more">
+        <button id="g-menu-roots" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🕘</span><span class="g-menu-label">Recent roots</span><small>the roots you opened lately, phone and desktop</small></button>
+        <button id="g-menu-docks" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">⚓</span><span class="g-menu-label">Docks</span><small>your favorite Docks, full screen</small></button>
+        <button id="g-menu-groups" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🧩</span><span class="g-menu-label">Slice groups</span><small>full screen</small></button>
+        <button id="g-menu-where" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M5 4.5h7M8.5 10.5h7M12 16.5h7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M5.5 4.5v6h3M9 10.5v6h3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" opacity=".7"/><circle cx="19.5" cy="16.5" r="2.3" fill="currentColor"/></svg></span><span class="g-menu-label">Where it lives</span><small>this node's ancestors in Workflowy</small></button>
+        <button id="g-menu-source" type="button" role="menuitemcheckbox" aria-checked="false"><span class="g-menu-icon" aria-hidden="true">&lt;/&gt;</span><span id="g-menu-source-label" class="g-menu-label">Source</span><small id="g-menu-source-note">the Markdown itself (Find works there)</small></button>
+        <button id="g-menu-copy" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">⧉</span><span class="g-menu-label">Copy MD</span><small id="g-menu-copy-note">the whole Markdown</small></button>
+        <button id="g-menu-refresh" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">↻</span><span class="g-menu-label">Refresh</span><small>render it again, from the daemon's cache</small></button>
+        <button id="g-menu-controls" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">▤</span><span class="g-menu-label">Controls</span><small id="g-menu-controls-note">choose, paste a handle or spec, find, options</small></button>
       </div>
     </section>
     <!-- The root's pop-up: what the root is; for a session's socket, where it sits (a handle here is a new root). -->

@@ -21,7 +21,10 @@ VIEWS = ('chat', 'chat-new', 'chat-board', 'tool', 'tool-readable', 'tool-markdo
          'refine-view', 'refine-view-prompt', 'first', 'new-manager', 'new-manager-options', 'new-manager-started', 'context', 'programs', 'programs-max',
          'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune', 'programs-glance', 'glance-large',
          'glimpse', 'glimpse-compact', 'glimpse-rows', 'glimpse-source', 'glimpse-large', 'glimpse-wide', 'glimpse-docks', 'glimpse-groups',
-         'glimpse-history', 'glimpse-history-sheet', 'glimpse-root')
+         'glimpse-history', 'glimpse-history-sheet', 'glimpse-root',
+         # View's top region in each mode, Recent roots from the fixture's in-memory store (not in the default set)
+         'glimpse-layout-full', 'glimpse-layout-collapsed', 'glimpse-layout-max', 'glimpse-layout-menu', 'glimpse-layout-roots', 'glimpse-layout-chooser',
+         'glimpse-layout-options')
 # Any view as glare-‹view›: outdoor glare mode on (the ☀ switch tapped first), its text swept for anything left dim.
 GLARE = tuple('glare-' + view for view in VIEWS)
 DEFAULT = VIEWS + tuple('glare-' + view for view in ('chat', 'chat-new', 'tool', 'tool-diff', 'thinking', 'more-menu', 'context', 'programs', 'programs-glance', 'glance-large', 'viewer-worker', 'tune',
@@ -45,6 +48,9 @@ def main():
     parser.add_argument('--out', type=Path, required=True)
     parser.add_argument('--chrome', default='/mnt/c/Program Files/Google/Chrome/Application/chrome.exe')
     parser.add_argument('--size', default='390,844', help='CSS pixels; an iPhone 15 is about 393x852')
+    parser.add_argument('--frame', help='the phone page\'s own viewport, W,H CSS pixels (an iPad Mini upright: 744,1133); give --size the same')
+    parser.add_argument('--prefix', default='phone-', help='file name prefix of each shot')
+    parser.add_argument('--embed', choices=('desktop',), help='glimpse shots: the View page as the desktop View pane embeds it, alone at --frame (a column)')
     parser.add_argument('--scale', default='2')
     parser.add_argument('--shots', nargs='+', choices=SHOTS, default=DEFAULT)
     parser.add_argument('--sweep', action='store_true', help='also count dim text in the views without glare (glare-* views always check it)')
@@ -62,12 +68,13 @@ def main():
     try:
         for shot in args.shots:
             with chrome_profile('chrome-phone-shot-') as profile:
-                target = out / ('phone-' + shot + '.png')
+                target = out / (args.prefix + shot + '.png')
+                frame = ('&w={}&h={}'.format(*args.frame.split(',')) if args.frame else '') + ('&embed=' + args.embed if args.embed else '')
                 result = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check',
                                          '--hide-scrollbars', '--virtual-time-budget=8000', '--window-size=' + args.size,
                                          '--force-device-scale-factor=' + args.scale,
                                          '--user-data-dir=' + windows(profile), '--screenshot=' + windows(target), '--dump-dom',
-                                         f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/phone-ui-demo.html?shot={shot}' + ('&sweep=1' if args.sweep else '')],
+                                         f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/phone-ui-demo.html?shot={shot}' + frame + ('&sweep=1' if args.sweep else '')],
                                         capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=60)
                 target.with_suffix('.stderr').write_text(result.stderr, encoding='utf-8')
                 match = re.search(r'<script type="application/json" id="shot-report">([^<]*)</script>', result.stdout)

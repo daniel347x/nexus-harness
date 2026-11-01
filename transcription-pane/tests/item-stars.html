@@ -28,6 +28,7 @@
       events:E.slice(start,end),eventUpdates:[],hasMore:more,rowsAhead:more,nextCursor:more?String(end):null,deltaCursor:null};
   };
   const route=(S,url,init)=>{
+    if(S.holdNote&&init?.method==='POST'&&'note' in JSON.parse(init.body))return S.holdNote.then(()=>route(S,url,init));
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),of=key=>key.slice(5,key.indexOf('@'));
     const ok=data=>({status:200,data}),err=(status,code,error)=>({status,data:{schemaVersion:1,status:code,error:error || code}});
     const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
@@ -67,6 +68,63 @@
       add('user');return key;};
     return {E,add,star,tool,session};};
   const pin=(S,key,label)=>{S.stars[key]={...S.items[key].entry,session:key.slice(5,key.indexOf('@')),label,pinned_at:1760000500};S.bodies[key]=S.items[key].body;};
+  // Every new check ends with Note → successful Save closing its entry (red on the old code). Cancel/Escape/failure
+  // and non-list callers are checked BEFORE that success, so these workflows also pin what must never close an entry.
+  const reviewNotes=async(w,host,S,prefix,editorWin=w)=>{
+    const d=w.document,ed=editorWin.document,api=w.opcItemStars,editor=()=>ed.querySelector('.opc-note-editor');
+    const oldFilter=host.querySelector('.opc-stars-filter').value,oldScope=host.querySelector('[aria-checked="true"]').dataset.scope;
+    const session='opencode:ses_note_review',keys=[],make=(id,kind)=>{
+      const key='item:'+session+'@'+id;keys.push(key);
+      S.items[key]={entry:{kind,role:'assistant',tool:'Read',status:'stored',availability:'full',excerpt:'Review queue '+id,time:1760000000},
+        body:kind==='call'?{kind,name:'Read',input:'{"file":"review.md"}',output:JSON.stringify({lines:Array.from({length:120},(_,n)=>'review line '+n)},null,2)}:{kind,text:'# Review\n\nThe whole saved message.'}};
+      pin(S,key,{title:'Review queue',role:'Manager'});return key;
+    };
+    const message=make('message','message'),call=make('message/prt_call','call'),peer=make('peer/prt_call','call');
+    for(let n=0;n<20;n++)make('padding'+n,'message');S.rev++;await api.refresh();
+    host.querySelector('[data-scope="all"]').click();const filter=host.querySelector('.opc-stars-filter');filter.value='Review queue';filter.dispatchEvent(new w.Event('input'));
+    const item=key=>[...host.querySelectorAll('.opc-stars-item')].find(n=>n.dataset.key===key),isOpen=key=>item(key)?.dataset.open==='true';
+    const open=async key=>{if(!isOpen(key))item(key).querySelector('.opc-stars-head').click();await until(()=>item(key)?.querySelector('.opc-stars-reader'),'review reader');};
+    const folded=key=>!!item(key)&&!isOpen(key)&&item(key).querySelector('.opc-stars-head').getAttribute('aria-expanded')==='false'&&!item(key).querySelector('.opc-stars-reading, .opc-stars-actions');
+    const note=key=>item(key)?.querySelector(':scope > .opc-stars-note .opc-stars-note-text');
+    const type=text=>{const box=editor().querySelector('textarea');box.value=text;box.dispatchEvent(new editorWin.Event('input',{bubbles:true}));};
+    const edit=key=>item(key).querySelector('.opc-stars-note-edit').click(),save=async()=>{editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'review saved');};
+    await open(peer);item(peer).querySelector('[data-mode="raw"]').click();item(peer).querySelector('.opc-stars-wrap').click();
+    const peerBox=item(peer).querySelector('.opc-stars-reading'),peerReader=peerBox.querySelector('[data-region="output"]');peerReader.scrollTop=120;
+    const peerTop=peerReader.scrollTop,scroller=host.querySelector('.opc-stars-items');
+    const unchanged=top=>isOpen(peer)&&item(peer).querySelector('.opc-stars-reading')===peerBox&&peerReader.scrollTop===peerTop&&
+      peerBox.querySelector('[data-mode="raw"]').getAttribute('aria-pressed')==='true'&&peerBox.dataset.wrap==='off'&&scroller.scrollTop===top&&
+      filter.value==='Review queue'&&host.querySelector('[data-scope="all"]').getAttribute('aria-checked')==='true';
+    for(const key of [message,call]){
+      await open(key);scroller.scrollTop=48;const top=scroller.scrollTop;edit(key);type('Saved **review**\nnext step');
+      let release;S.holdNote=new Promise(r=>release=r);editor().querySelector('.opc-note-save').click();await sleep(10);
+      const pending=isOpen(key)&&!!editor()&&/Saving/.test(editor().querySelector('.opc-note-status').textContent)&&unchanged(top);
+      S.holdNote=null;release();await until(()=>!editor(),'review save accepted');
+      record(prefix+': '+S.items[key].entry.kind+' Note → Save waits for success, then folds only that entry with its Markdown note under the head; scroll/filter/scope and the other reader/Raw/Wrap/scroll stay '+
+        JSON.stringify({pending,folded:folded(key),shown:note(key)?.innerText,unchanged:unchanged(top),peerTop,top}),
+        pending&&folded(key)&&note(key)?.querySelector('strong')?.textContent==='review'&&note(key)?.innerText.replace(/\n+$/,'')==='Saved review\nnext step'&&unchanged(top)&&peerTop>0&&top>0);
+    }
+    for(const action of ['Cancel','Escape','failed Save']){
+      await open(message);const reader=item(message).querySelector('.opc-stars-reading'),before=api.noteOf(message),posts=S.posts.length;edit(message);type(action+' draft');
+      if(action==='Cancel')editor().querySelector('.opc-note-cancel').click();
+      else if(action==='Escape')editor().querySelector('textarea').dispatchEvent(new editorWin.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+      else{S.fail=1;editor().querySelector('.opc-note-save').click();await until(()=>/Not saved:/.test(editor()?.querySelector('.opc-note-status').textContent||''),'failed note');}
+      const kept=isOpen(message)&&item(message).querySelector('.opc-stars-reading')===reader&&api.noteOf(message)===before&&
+        (action==='failed Save'?!!editor()&&editor().querySelector('textarea').value===action+' draft'&&/no longer where/.test(editor().querySelector('.opc-note-status').textContent):!editor()&&S.posts.length===posts);
+      if(!editor())edit(message);const restored=editor().querySelector('textarea').value===(action==='Cancel'?before:action+' draft');
+      await save();record(prefix+': '+action+' keeps the entry and its reader open (failed Save keeps the window/text/reason); only a later successful Save folds it',kept&&restored&&folded(message)&&isOpen(peer));
+    }
+    // Editing from elsewhere must not inherit the list button's close-on-save behaviour, open OR collapsed.
+    api.editNote(message);type('Edited from elsewhere');await save();const collapsed=folded(message)&&note(message)?.innerText.replace(/\n+$/,'')==='Edited from elsewhere';
+    await open(message);api.editNote(message);type('Still reading this entry');await save();const kept=isOpen(message);
+    edit(message);await save();record(prefix+': other note callers leave collapsed entries collapsed and open entries open; the inline Note button alone folds after Save',collapsed&&kept&&folded(message)&&isOpen(peer));
+    // A Save admitted by an old list cannot close an entry in a newly opened list.
+    await open(message);edit(message);type('Saved while the old list closed');let release;S.holdNote=new Promise(r=>release=r);
+    editor().querySelector('.opc-note-save').click();await sleep(10);api.closeList();api.openList({host});await open(message);
+    S.holdNote=null;release();await until(()=>!editor(),'old list save');const newListOpen=isOpen(message);edit(message);await save();
+    record(prefix+': an old list’s successful Save leaves a new list’s open entry alone; its own Note → Save folds it',newListOpen&&folded(message));
+    for(const key of keys){delete S.stars[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
+    const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();
+  };
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -107,7 +165,7 @@
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/item-stars')){const r=parent.itemStarsPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+         if(url.startsWith('/api/item-stars')){const r=await parent.itemStarsPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
         if(url.startsWith('/api/history/events'))return new Response(JSON.stringify(parent.historyPhone(url)));
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid});
         const m=q.sessionRef===fixture.B.sessionRef || q.executionId===fixture.B.executionId?fixture.B:fixture.A,E=m===fixture.B?fixture.EB:fixture.EA;
@@ -272,7 +330,7 @@
     check('phone: a plain tap on the note opens or closes the entry, as its head does',(item(bKey)?.dataset.open==='true')!==wasOpen);
     bNote().querySelector('li:last-child').click();await sleep(20);
     w.open=realOpen;delete PS.stars[bKey].note;PS.rev++;await w.opcItemStars.refresh();await sleep(20);
-    phoneFixture.clip='';item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
+    await openItem(userKey);phoneFixture.clip='';item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
     check('phone: ⧉ Manager indents a multi-line note under its bullet ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',phoneFixture.clip.includes('\n- Note: ask about flaky tests\n  and the retry count\n- Key:'));
     phoneFixture.clip='';
     // Unstar keeps the entry listed until close; Star again restores it exactly (no ref sent: never read again).
@@ -290,7 +348,7 @@
     check('phone: an unstarred entry\'s note is saved (the retained entry\'s) and shown on it',PS.posts.at(-1).note==='ask about flaky tests\nand the retry count\n\nstill open'&&
       PS.retained[userKey]?.note==='ask about flaky tests\nand the retry count\n\nstill open'&&item(userKey)?.dataset.unstarred==='true'&&
       starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);
-    item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>w.opcItemStars.isStarred(userKey),'star again');await sleep(20);
+    await openItem(userKey);item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>w.opcItemStars.isStarred(userKey),'star again');await sleep(20);
     check('phone: Star again restores it exactly (no ref sent), with the note as last edited',PS.posts.at(-1).starred===true&&!('ref' in PS.posts.at(-1))&&
       item(userKey)?.dataset.unstarred!=='true'&&PS.stars[userKey].note==='ask about flaky tests\nand the retry count\n\nstill open'&&starOf('Please check the build').textContent==='★');
 
@@ -412,6 +470,19 @@
       api.state.viewing?.key===ocSession&&d.querySelector('.m-flash')?.matches('details.m-tool')&&d.querySelector('.m-flash summary')?.textContent.includes('Bash')&&
       PS.posts.length===beforeJumpPosts&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
+    api.starred('all');await reviewNotes(w,sheet,PS,'phone');w.opcItemStars.closeList();
+
+    // The Programs-frame fallback: no editor in the frame; item-stars.js calls the actual /m parent's window.
+    const [programsHTML,programsCSS,sidebarCSS]=await Promise.all(['m-programs.html','m-programs.css','sessions.css'].map(read));
+    const programs=d.createElement('iframe');programs.style.cssText='width:390px;height:844px';d.body.append(programs);
+    const FS=store();w.frameNoteRoute=(url,init)=>route(FS,url,init);
+    const frameMock=`window.fetch=async(url,init)=>{const r=await parent.frameNoteRoute(String(url),init);return new Response(JSON.stringify(r.data),{status:r.status});};`;
+    const loaded=new Promise(r=>programs.onload=r);
+    programs.srcdoc=programsHTML.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
+      .replace('</head>',()=>'<style>'+sidebarCSS+programsCSS+'</style></head>')
+      .replace('</body>',()=>'<div id="item-stars" hidden></div>'+[frameMock,records,reading,marked,purify,markdown,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await loaded;const fw=programs.contentWindow,fh=fw.document.getElementById('item-stars');await fw.opcItemStars.ready;
+    fw.opcItemStars.openList({host:fh});await reviewNotes(fw,fh,FS,'phone Programs frame / parent editor',w);fw.opcItemStars.closeList();programs.remove();
 
     // ---------------------------------------------------------------- the desktop viewer inside its editor frame
     const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
@@ -436,7 +507,7 @@
         executionId:'cc-'+uuid,generation:1,createdAt:created,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+n,label:'main'}]});
       const S=[session(1,'${u1}',1002),session(2,'${u2}',1001)];
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/item-stars')){const r=parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+         if(url.startsWith('/api/item-stars')){const r=await parent.itemStarsDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
@@ -491,6 +562,9 @@
       ditem(d2Key).querySelector('.opc-stars-expand').click();await sleep(20);pop.querySelector('.opc-stars-expanded').click();await sleep(20);
       record('desktop: a press outside the Expand panel closes it alone',!pop.querySelector('.opc-stars-expanded')&&!pop.hidden);
     }else record('desktop: Escape and a press outside (no Expand view to close)',false);
+    await reviewNotes(dw,pop,DS,'desktop');
+    dd.querySelector('.global-menu .item-stars-open').click();await sleep(20);
+    ditem(d2Key).querySelector('.opc-stars-head').click();await until(()=>ditem(d2Key)?.querySelector('.opc-stars-reader'),'desktop reader restored');
     hellos.length=0;
     ditem(d2Key).querySelector('.opc-stars-show').click();
     await until(()=>dapi.state.session?.uuid===u2&&!dapi.state.loading&&de('history-events').querySelector('.reveal-flash'),'desktop jump').catch(e=>{throw new Error(e.message+' '+JSON.stringify({uuid:dapi.state.session?.uuid,loading:dapi.state.loading,notice:de('sessions-notice')?.textContent,status:de('history-status')?.textContent,rows:dapi.state.rows.size,viewOnly:dapi.state.viewOnly,errors:deskFixture.errors,req:deskFixture.requests.filter(u=>/events|item-stars/.test(u)).slice(-6)}));});await sleep(300);

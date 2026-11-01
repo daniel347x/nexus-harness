@@ -525,6 +525,7 @@ const glimpseView = (() => {
     $('refresh').disabled = !state.current;
     paintControls();
     paintMax();
+    paintMenu();
   }
 
   // ---- Copy MD: the whole held Markdown, exactly as the daemon returned it
@@ -594,7 +595,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseToggleMaximized,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's maximize button (at the right of the ‹ current entry › row, in every mode): Maximized hides the root widget, Recent roots, the Controls, the row list and the status lines (a render error still shows) so the document fills View, the ‹ › row naming the root itself; the same button restores Full or Collapsed as the Controls were. Kept per device (pane_view_max_v1:‹embed›), applied while a document is shown; in /m the page around takes the whole screen (opcViewMaximized: top bar and tabs away), asked again when the View tab is shown (shown) and after the image lightbox gives the screen back.,
+  //   comment=View's maximize button (at the right of the ‹ current entry › row, in every mode): Maximized hides the root widget, Recent roots, the Controls, the row list and the status lines (a render error still shows) so the document fills View, the ‹ › row naming the root itself and keeping ⋯ (toggleMenu: every control still one tap away); the same button restores Full or Collapsed as the Controls were. Kept per device (pane_view_max_v1:‹embed›), applied while a document is shown; in /m the page around takes the whole screen (opcViewMaximized: top bar and tabs away), asked again when the View tab is shown (shown) and after the image lightbox gives the screen back.,
   // ]
   function toggleMaximized(on = !maxed.on) {
     maxed.on = !!on;
@@ -605,6 +606,73 @@ const glimpseView = (() => {
   }
   // /m shows the View tab again (its whole-screen frame may have been given back meanwhile): a maximized View asks again.
   function shown() { maxed.shown = null; paintMax(); }
+
+  // ---- ⋯ View's menu, on the ‹ › row beside maximize, so in every mode (Maximized too) every control is one tap away:
+  // Recent roots, the two full-screen pickers, where it lives, Source, Copy MD, Refresh and the Controls themselves. A
+  // switch (Source) and Copy MD keep the menu open to show what they did; the others close it and act.
+  const menuOpen = () => !$('menu').hidden;
+  function paintMenu() {
+    const source = state.view === 'source', outer = history?.outer?.status;
+    $('menu-open').setAttribute('aria-expanded', String(menuOpen()));
+    $('menu-roots').hidden = !outer || outer === 'off';
+    $('menu-where').hidden = !nodeHandle();
+    $('menu-source').setAttribute('aria-checked', String(source));
+    $('menu-source-label').textContent = source ? 'Rendered' : 'Source';
+    $('menu-source-note').textContent = source ? 'back to the rendered document' : 'the Markdown itself (Find works there)';
+    $('menu-copy').disabled = !state.held;
+    $('menu-refresh').disabled = !state.current;
+    $('menu-controls-note').textContent = 'choose, paste a handle or spec, find, options' + (maxed.on ? ' (leaves maximize)' : '');
+  }
+  // @beacon[
+  //   id=opc-pane@glimpseToggleMenu,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=View's ⋯ menu, dropped from its button on the ‹ › row (the row a maximized View keeps), so every control is one tap away in every mode: Recent roots, ⚓ Docks and Slice groups full screen, where it lives, Source ⇄ Rendered and Copy MD (both keep the menu open to show what they did), Refresh, and Controls (opens them, leaving Maximized). A tap outside, Escape or ⋯ again closes it; Up/Down move between items.,
+  // ]
+  function toggleMenu(open = !menuOpen(), {focus = false} = {}) {
+    if (open) {
+      history?.closeAll();
+      // Dropped from the ⋯ button: the panel starts just under its row and lines up with its right edge.
+      const button = $('menu-open').getBoundingClientRect?.(), page = document.documentElement?.clientWidth || globalThis.innerWidth || 0;
+      $('menu').style?.setProperty?.('--g-menu-top', Math.round((button?.bottom || 0) + 4) + 'px');
+      $('menu').style?.setProperty?.('--g-menu-right', Math.max(8, Math.round(page - (button?.right || page))) + 'px');
+      $('menu-copy-note').textContent = 'the whole Markdown';
+    }
+    $('menu').hidden = !open;
+    paintMenu();
+    if (open && focus) [...($('menu').querySelectorAll?.('[role^="menuitem"]') || [])].find(b => !b.hidden && !b.disabled)?.focus?.();
+    if (!open && focus) $('menu-open').focus?.();
+    return open;
+  }
+  function menuAct(act) {
+    const close = () => toggleMenu(false);
+    if (act === 'roots') { close(); history?.openRoots(); }
+    else if (act === 'docks' || act === 'groups') { close(); openSheet(act === 'docks' ? 'dock' : 'group'); }
+    else if (act === 'where') { close(); void showAncestors(); }
+    else if (act === 'source') { setView(state.view === 'source' ? 'rendered' : 'source'); paintMenu(); }
+    else if (act === 'copy') {
+      const held = state.held, said = $('menu-copy-note');
+      if (!held) return;
+      copyText(held.markdown, () => { said.textContent = '✓ Copied · ' + fmt(held.bytes) + ' bytes'; note('Copied the whole Markdown · ' + fmt(held.bytes) + ' bytes'); },
+        () => { said.textContent = 'Copy unavailable here: use Source and select the text'; });
+    }
+    else if (act === 'refresh') { close(); void refresh(); }
+    else if (act === 'controls') { close(); if (maxed.on) toggleMaximized(false); toggleControls(true); }
+  }
+  function wireMenu() {
+    $('menu-open').addEventListener('click', event => toggleMenu(!menuOpen(), {focus: event.detail === 0}));
+    $('menu').addEventListener('click', event => {
+      if (event.target === $('menu')) return void toggleMenu(false);
+      const item = event.target.closest?.('[id^="g-menu-"]');
+      if (item && !item.disabled) menuAct(item.id.slice('g-menu-'.length));
+    });
+    $('menu').addEventListener('keydown', event => {
+      if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
+      const items = [...$('menu').querySelectorAll('[role^="menuitem"]')].filter(b => !b.hidden && !b.disabled), at = items.indexOf(document.activeElement);
+      event.preventDefault();
+      items[(at + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus();
+    });
+  }
 
   // ---- the two dividers: under the open Controls (how tall they may get before scrolling inside themselves) and between
   // the row list and the document. A thumb or a mouse drags each (pointer capture; touch-action none on the handle), the
@@ -1080,6 +1148,7 @@ const glimpseView = (() => {
     history = opcViewHistory.create({doc: document, storageKey: 'pane_view_history_v1:' + embed, render: renderEntry, position, reveal, showTurn,
       revealPlace: embed === 'desktop' ? 'the sidebar' : 'Programs', roots: rootsStore, device: embed, note});
     $('max').addEventListener('click', () => toggleMaximized());
+    wireMenu();
     // Leaving the page (a reload, the tab closed or hidden): the inner history's last change still reaches Recent roots.
     globalThis.addEventListener?.('pagehide', () => void history.flushOuter(true));
     document.addEventListener?.('visibilitychange', () => { if (document.hidden) void history.flushOuter(true); });
@@ -1137,7 +1206,7 @@ const glimpseView = (() => {
     $('anc-copy').addEventListener('click', copyAncestors);
     $('anc').addEventListener('click', event => { if (event.target === $('anc')) closeAncestors(); });
     $('anc').querySelector('.g-seg').addEventListener('click', event => { const uuids = event.target.closest?.('[data-uuids]')?.dataset.uuids; if (uuids) void showAncestors(uuids); });
-    document.addEventListener?.('keydown', event => { if (event.key !== 'Escape') return; if (!$('anc').hidden) closeAncestors(); else if (!$('psheet').hidden) closeSheet(); });
+    document.addEventListener?.('keydown', event => { if (event.key !== 'Escape') return; if (menuOpen()) toggleMenu(false, {focus: true}); else if (!$('anc').hidden) closeAncestors(); else if (!$('psheet').hidden) closeSheet(); });
     showFind(); showStatus(); applySplits();
     const search = globalThis.location?.search || '', asked = search ? new URLSearchParams(search) : null;
     if (asked?.get('handle')) {
@@ -1149,7 +1218,7 @@ const glimpseView = (() => {
     void history.startOuter();  // Recent roots, read once: a cold start can go straight back to one
     return readCatalog();
   }
-  return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, toggleMaximized, maximized: () => maxed.on, shown, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
+  return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, toggleMaximized, maximized: () => maxed.on, shown, toggleMenu, menuOpen, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
     nodeHandle, applySplits, openLightbox, openCompare, toggleEstate, estateLines, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();

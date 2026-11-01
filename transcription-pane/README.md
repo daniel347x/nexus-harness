@@ -2272,7 +2272,10 @@ program ★ and trimming: a starred item never keeps its program or conversation
   list; the rounds list's press-and-hold opens a whole message in this same reader, `readWhole`). The choices are the entry's while the list is open: a repaint keeps them and each reader's scroll, and waits for
   a text selection in the list to end. Below: **Show** (in conversation); **⧉ Manager** copies a Markdown block (what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key, the
-  excerpt); **Note** opens the Edit Note window (`editNote`, below); **★ Unstar** keeps the entry listed, dimmed, until the
+  excerpt); **Note** opens the Edit Note window (`editNote`, below): a successful **Save** folds just that entry back to
+  its collapsed row with the saved note under its head, on desktop and phone. Cancel, Escape or a failed save leave it
+  open; other entries, their readers, the list's scroll, filter and scope stay as they were. Notes edited from elsewhere
+  do not open or close a list entry. **★ Unstar** keeps the entry listed, dimmed, until the
   list closes, its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
   edited). A never-starred call still needs its ☆ first; re-starring brings its note back.
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
@@ -2560,9 +2563,11 @@ below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimps
 opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
 - **Layout:** at the very top, always, the two history rows (below, under *View history*); under them one thin
-  **Controls** bar (a hairline with ▸ Controls) that folds everything else above the document: **Choose**
+  **Controls** bar (a hairline with ▸ Controls and, dimmer, what it holds: *choose · source · find · copy · options*; a
+  finger's height of target around the hairline) that folds everything else above the document: **Choose**
   (itself still foldable), the toolbar (Rendered | Source, Copy MD, Refresh, Find; on the page opened on its own
-  also the ☀) and the as-of line. Open or closed is remembered on the device (`localStorage`
+  also the ☀) and the as-of line. Every fold in View (Choose, the two pickers, Spec, Rows) shows the bar's own chevron,
+  ▸ closed and ▾ open. Open or closed is remembered on the device (`localStorage`
   `pane_view_controls_open_v1:‹phone|desktop|page|framed›`); it stands open by itself while nothing is shown yet,
   a new root chosen in Choose (a picker row, a pasted handle, a spec) folds it, and a root from outside View never
   opens it. Outside it, never folded: *Compact view* with **Full**, errors, the daemon's notices, the archives
@@ -2847,12 +2852,16 @@ The **inner history**, browser-style:
 
 **The strip** sits at the very top of View, above the Controls bar, and never folds:
 - **row 1** is the root widget, with where and ⤢ (the whole inner history, near full screen);
-- **row 2** is ‹ the current entry › (whenever there is a root), with **maximize** at its right;
+- **row 2** is ‹ the current entry › (whenever there is a root), then **⋯** and **maximize** at its right. **⋯** (`toggleMenu`
+  in `glimpse.js`) drops a menu from its button: 🕘 Recent roots, ⚓ Docks and Slice groups (the full-screen pickers), Where it
+  lives (one node shown), Source ⇄ Rendered and Copy MD (both keep the menu open to show what they did), Refresh, and
+  Controls (opens them, leaving Maximized). A tap outside, Escape or ⋯ again closes it; Up/Down move between items;
 - **row 3** is **🕘 Recent roots · N ▾**: one tap drops the list down over the document. With nothing shown yet it is the
   strip's only row, so a cold start can go straight back to a root.
 
 **Three modes:** **Full** (the Controls open), **Collapsed** (the Controls folded: the three rows, then the document) and
-**Maximized**: the maximize button keeps only row 2 (naming the root itself while the root is showing) and the document,
+**Maximized**: the maximize button keeps only row 2 (naming the root itself while the root is showing, its ⋯ still reaching
+every control) and the document,
 hiding the row list and the status lines too (a render error still shows); in `/m` the View frame takes the whole screen,
 top bar and tabs away (`opcViewMaximized`, as the image lightbox's `opcViewImmersive` does; asked again when the View tab
 is shown or the lightbox closes). The same button, in the same place, restores. Kept per device (`pane_view_max_v1:‹embed›`),
@@ -3315,8 +3324,13 @@ on the note, ever jumps (the row grid keeps the dot, the row and the ☆ where t
 cancels, the iOS callout and selection held off for that press only, the click that ends it swallowed) to read that whole
 message, Dan's or the round's reply: the ★ list's reader (`item-stars.js` `readWhole`, the same layer as ⤢ Expand) full
 screen over the sheet (`#m-stars`, lent for it), **Rendered · Source**, **Wrap**, **Copy**, the item's ☆, 📝 and note
-with ✎, so adding or editing a note is comfortable there; **Close** or **Escape** (the Edit Note window's Escape first)
-returns to the list exactly as it was. Its text is the row on the page, else one ordinary page read from its position
+with ✎, so adding or editing a note is comfortable there. A successful **Save** from this full view's **📝** or **✎**
+closes the full view, returning to the rounds list where it was, with the new note on that row (desktop: the row focused
+again, as with Close). Cancel, Escape in the Edit Note window or a failed save leave the full view open; a failed save
+keeps the window and its text with the reason. A late Save from a closed or replaced full view closes nothing else.
+**Close** or **Escape** (the Edit Note window's Escape first) also returns to the list exactly as it was. The list's
+scroll, ★ filter and other rows stay as they were; conversation notes and ⤢ Expand are unchanged.
+Its text is the row on the page, else one ordinary page read from its position
 (`phoneRoundWhole`; the lean outline cuts long text); the round under way before any prose has nothing to hold. Its taps
 keep the keyboard and the keyboard shell as the ★ sheet's do. A tap on a row closes
 the sheet and jumps straight to it
@@ -4249,7 +4263,9 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
   under it, the root on screen first with its badge, a card picked, a note typed and saved, the filter, the note rendered
   as Markdown (a heading at the note's size, a kept line break, a list, a link left to the browser that never picks the
   card, a selection holding the tap, a plain tap still picking it, the exact text without the renderer); maximize keeping
-  only ‹ › and the document and asking the page around for the whole screen, and the same button restoring;
+  only ‹ › and the document and asking the page around for the whole screen, and the same button restoring; ⋯ on that
+  kept row (its menu under the row, inside the frame, thumb-sized items; Source and Copy MD keeping it open; Escape and a
+  tap outside closing it; Recent roots dropped under the kept row; Controls leaving Maximized with the Controls open);
 - **layout:** 390 px (three rows, no sideways page) and glare.
 
 `view-history.test.cjs` pins its handle identity, entry names, position cleaning, Recent-roots keys, depth badges and
@@ -4356,7 +4372,10 @@ two taps of its control, and three sessions viewed read-only (a Conductor, a wor
 OpenCode helper), a busy worker's open glance and its ⤢ Large sheet, and the View tab (`glimpse`: a Dock after Full;
 `glimpse-compact`: its cold headings-only default; `glimpse-rows`: its row list by modified with a row tapped;
 `glimpse-source`: Source with find; `glimpse-large`: a large group at its
-200-block bound; `glimpse-wide`: the page on its own, run with `--size 1280,900`) on the actual View page and the extension's
+200-block bound; `glimpse-wide`: the page on its own, run with `--size 1280,900`; `glimpse-layout-full|collapsed|max|menu|roots|
+chooser|options`: View's top region in each mode with Recent roots from the fixture's in-memory store, not in the default set;
+`--frame 744,1133 --size 744,1133 --prefix ipad-` for an iPad Mini, `--embed desktop --frame 640,1000 --size 640,1000` for the
+desktop View pane's column) on the actual View page and the extension's
 shared renderer, from the offline fixture
 `phone-ui-demo.html`. Any of them also runs as `glare-‹view›` (the ☀ tapped first): the default set adds thirteen, and every
 glare view is swept for text left dim (luminance under 0.55, or 0.3 for a meaning-coloured red or green; any faded

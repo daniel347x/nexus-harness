@@ -633,7 +633,8 @@ const opcViewHistory = (() => {
     function openRoots() {
       if (outer.status === 'off') return;
       closeInner();
-      const panel = $('roots-panel'), row = $('roots').getBoundingClientRect?.();
+      // Dropped from row 3; from View's ⋯ menu while maximized (row 3 away), from the ‹ › row it keeps.
+      const panel = $('roots-panel'), own = $('roots').getBoundingClientRect?.(), row = own?.height ? own : $('hist-nav').getBoundingClientRect?.();
       panel.style?.setProperty?.('--g-roots-top', Math.round((row?.bottom || 0) + 4) + 'px');
       outer.filter = ''; outer.editing = null; outer.note = ''; $('roots-filter').value = '';
       panel.hidden = false; paintOuter();
