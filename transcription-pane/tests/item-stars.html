@@ -480,8 +480,8 @@
     const loaded=new Promise(r=>programs.onload=r);
     programs.srcdoc=programsHTML.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</head>',()=>'<style>'+sidebarCSS+programsCSS+'</style></head>')
-      .replace('</body>',()=>'<div id="frame-stars" class="item-stars-popup" hidden></div>'+[frameMock,records,reading,marked,purify,markdown,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
-    await loaded;const fw=programs.contentWindow,fh=fw.document.getElementById('frame-stars');await fw.opcItemStars.ready;
+      .replace('</body>',()=>'<div id="item-stars" hidden></div>'+[frameMock,records,reading,marked,purify,markdown,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await loaded;const fw=programs.contentWindow,fh=fw.document.getElementById('item-stars');await fw.opcItemStars.ready;
     fw.opcItemStars.openList({host:fh});await reviewNotes(fw,fh,FS,'phone Programs frame / parent editor',w);fw.opcItemStars.closeList();programs.remove();
 
     // ---------------------------------------------------------------- the desktop viewer inside its editor frame
