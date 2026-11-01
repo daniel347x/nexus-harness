@@ -3179,7 +3179,10 @@ conversation while the block runs past, so a tap there folds it from anywhere an
 line being read stays where it is when ↕ flips (in a box, the box opens scrolled to it); Following stays at the end.
 The 8px under a block's last line sits outside its scroller, so a box scrolled mid-way still ends in a small gap
 above the reply. The reading anchor is the first part of the top row still in view (its head, a thinking block, the
-prose, a tool), so a block folding or growing above it in the same row moves nothing.
+prose, a tool), so a block folding or growing above it in the same row moves nothing. That row is the one at the top of
+what is on screen (with the keyboard up the conversation's box begins above the shell's frame), and for a conversation
+read (which may bring your own message, whose round fold closes every open thinking block since your last one) an
+open thinking block there gives way to the next part in view: the reply you read under it stays put through the fold.
 This browser-only change activates with a `/m` reload, no server restart. Each message shows its time
 and a ⧉ that copies its own Markdown. Scrolling up pauses following; the **↓ Latest** pill is always
 on screen at the bottom right of the conversation (grey while nothing is new; the conversation ends in
@@ -3989,7 +3992,12 @@ up while a yellow draft's RA&S refines and he dictates into a second draft; the 
 receipt clearing the yellow draft, its ✓ chip going) and his row stays where it was; then a `stale-epoch` resync whose
 fresh page stops short of that row (the rows between read by position before the swap), a Manager reply after it, and the
 same Manager rebound at generation 2 each leave it there, not Following; Following, a Send and a resync stay at the end;
-another Manager chosen opens at its newest. The code before this rule fails the resync and generation checks.
+another Manager chosen opens at its newest. Then one turn above the newest (a conversation shaped like his, each step's
+thinking its own open row in the current round): reading the start of the second-to-last reply with the thinking box
+above it ending at the top edge, keyboard down and up, his message arriving directly or through a `stale-epoch` resync,
+and with the keyboard up a short block folding under a tool row that the conversation box's own top (above the frame)
+would anchor: the round folds and the reply stays where it was; Following, a Send keeps following. The code before
+these rules fails: before the resync rule the resync checks, before the anchor rule the one-turn checks (309 px).
 `phone-keyboard-reading` runs the same way at Dan's iPhone page (428×751) with scroll anchoring off on the whole page,
 as on Safari ≤ 26 and as on his iPhone with iOS 27 (Chrome's anchoring hid the keyboard shell's jump from every other
 suite), and with iOS WebKit's coordinates (every box's client position counted from the visual viewport, `window.scrollY`
