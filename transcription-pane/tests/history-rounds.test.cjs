@@ -14,7 +14,7 @@ function fixture() {
 }
 const rows=spec=>spec.map((over,seq)=>({seq,uuid:'row-'+seq,time:1000+seq,kind:'assistant',text:'',calls:0,partial:false,shown:true,...over}));
 const ended=s=>s.rounds.map(entry=>entry.info.receipt);
-const quiet=s=>{assert.equal(s.total,0);assert.equal(s.above,0);assert.equal(s.below,0);assert.equal(s.streaming,false);assert.equal(s.live,null);assert.equal(s.first,null);assert.ok(s.rounds.every(e=>e.seen===true));};
+const quiet=s=>{assert.equal(s.total,0);assert.equal(s.above,0);assert.equal(s.below,0);assert.equal(s.streaming,false);assert.equal(s.live,null);assert.equal(s.first,null);assert.ok(s.rounds.every(e=>e.read===null));};  // no read store: nothing unread, never seen by being read
 
 test('History Claude: settled replies without calls end rounds; tools, empty and partial replies do not',()=>{
   const f=fixture(),items=rows([

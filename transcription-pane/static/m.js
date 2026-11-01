@@ -1565,7 +1565,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMakeRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row).,
+  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, ● read, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the ● after it shows only on a Manager conversation's finished reply (paintRead: ● red unread, ○ dim read, one tap toggling its round), sized like the ☆ so the head never grows; the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row),
   // ]
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
@@ -1578,10 +1578,29 @@ const phoneManager = (() => {
     const noteHint=()=>({kind:'message',role:row.event?.kind === 'user' ? 'user' : 'assistant'});
     row.star=globalThis.opcItemStars?.button(()=>row.event?.star,'m-star') || null;
     row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.event?.star,noteHint,'opc-item-note-add m-note-add') || null;
-    row.head.append(row.role,row.time,...(row.addNote ? [row.addNote] : []),...(row.star ? [row.star] : []),row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
+    // ● read/unread after the ☆ on a Manager's finished reply (paintRead): sized like the ☆, so the head never grows.
+    row.read=globalThis.opcMarks ? element('button','','m-read') : null;
+    if (row.read) { row.read.type='button'; row.read.hidden=true;
+      row.read.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); toggleRead(row); }); }
+    row.head.append(row.role,row.time,...(row.addNote ? [row.addNote] : []),...(row.star ? [row.star] : []),...(row.read ? [row.read] : []),row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
     // Its note, under the head (shown only while it has one).
     row.note=globalThis.opcItemStars?.noteLine?.(()=>row.event?.star,noteHint,'m-note') || null;
     chat.rows.set(key,row); return row;
+  }
+  // The ● after a reply's ☆: shown only on an m-final row whose item key is a finished round's read key (state.readKeys,
+  // from the last recount; a Manager conversation only): ● red while unread, ○ dim while read; one tap toggles it.
+  function paintRead(row) {
+    const dot=row?.read; if (!dot) return;
+    const key=row.event?.star?.key, entry=row.kind === 'm-final' && typeof key === 'string' ? state.readKeys?.get(key) : null;
+    const on=!!entry; if (dot.hidden === on) dot.hidden=!on; if (!on) return;
+    text(dot,entry.read ? '○' : '●'); dot.dataset.read=String(entry.read); dot.setAttribute('aria-pressed',String(entry.read));
+    const title=entry.read ? 'Read: tap to mark this round unread' : 'Unread: tap to mark this round read';
+    if (dot.title !== title) { dot.title=title; dot.setAttribute('aria-label',title); }
+  }
+  function paintReads(chat) { for (const row of chat?.rows?.values() || []) paintRead(row); }
+  function toggleRead(row) {
+    const chat=shown(), reads=roundReads(chat), key=row.event?.star?.key, entry=key && state.readKeys?.get(key);
+    if (reads && entry) void reads.set(key,!entry.read);
   }
   function speakable(event) { return !!globalThis.opcReadAloud && prose(event) && !event.partial && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid || ''); }
   // @beacon[
@@ -1726,8 +1745,8 @@ const phoneManager = (() => {
     } else return false;
     return true;
   }
-  // The newest message, Following (the rounds pop-up's ↓ Latest). Only what then comes on screen counts as seen: rounds
-  // passed over stay unseen above (seen-latest.js).
+  // The newest message, Following (the rounds pop-up's ↓ Latest). No round's read state changes: rounds passed over
+  // stay as Dan marked them (seen-latest.js).
   function phoneLatest() {
     if (shown()?.start && rebindShown()) { void phoneReadChat(); return; }
     const n=$('conversation'); n.scrollTop=n.scrollHeight; followCheck();
@@ -1929,7 +1948,22 @@ const phoneManager = (() => {
   function seen() {
     return state.seen || (state.seen=globalThis.opcSeenLatest?.create($('conversation'),{onChange:()=>offerLatest(shown()),
       isFinal:node=>node.classList.contains('m-final'),displayed:()=>!roundsOpen()}) ||
-      {track:()=>false,seenAll(){},below:()=>0,tally:()=>({count:0,final:0}),rounds:()=>NO_ROUNDS});
+      {track:()=>false,quiet(){},below:()=>0,tally:()=>({count:0,final:0}),rounds:()=>NO_ROUNDS});
+  }
+  // @beacon[
+  //   id=opc-pane@managerChat,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=D1's one condition on the phone: is the conversation in Chat a Manager's? The selected target always is (a registered Claude Manager or a validated OpenCode Manager); a viewed session is when the role it was opened with says Manager (the Programs frame's own realRole, a 📦 History copy's archived role, or the ★ list's managerView), the same label setContext reports. Anything else, or a role that cannot be told, is not a Manager: no dots, nothing unread. Stars and notes are unaffected.,
+  // ]
+  function managerChat() { return state.viewing ? state.viewing.label === 'Manager' : !!state.target; }
+  // The rounds' read state (marks.js round-reads) for the conversation in Chat: only a Manager conversation (managerChat),
+  // watched by the first stamped item key on the page; null anywhere else, so nothing there is unread and no dot shows.
+  function roundReads(chat) {
+    const store=globalThis.opcMarks?.kind?.('round-reads'); if (!store) return null;
+    const key=chat && managerChat() ? (chat.roundItems || []).find(item=>typeof item.star?.key === 'string')?.star.key : null;
+    store.watch(key || null);
+    return key && store.available ? store : null;
   }
   const NO_ROUNDS=Object.freeze({above:0,below:0,total:0,streaming:false,working:false,fresh:false,first:null,rounds:[],live:null});
   // The shown conversation's rounds (seen-latest.js rounds), kept per conversation (thinkingMemory's identity, so a resync,
@@ -1939,26 +1973,31 @@ const phoneManager = (() => {
   function chatRounds(chat) {
     if (!chat?.roundItems) return NO_ROUNDS;
     const live=chat.reader.backend === 'claude' ? (chat.viewer ? state.viewing?.liveState : state.target?.liveState) : null, tasks=live?.background_tasks;
-    const key=thinkingMemory(chat).conversation;
+    const key=thinkingMemory(chat).conversation, reads=roundReads(chat);
+    // A live Manager conversation reads its outline in the background as it opens, so unread rounds older than the
+    // resident window count on the pill too (History reads its outline when the sheet opens).
+    if (reads && chat.reader.backend !== 'history') void phoneOutline(chat,true);
     return seen().rounds(key,chat.roundItems,{epoch:chat.fileEpoch,end:!chat.start && chat.reader.backend !== 'history',history:chat.reader.backend === 'history' ? (chat.key.startsWith('opencode:') ? 'opencode' : 'claude') : null,outline:state.outlines?.get(key)?.view,
-      tasks:tasks && typeof tasks === 'object' && !tasks.status ? Object.values(tasks) : []});
+      tasks:tasks && typeof tasks === 'object' && !tasks.status ? Object.values(tasks) : [],reads});
   }
   // @beacon[
   //   id=opc-pane@phoneOutline,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds sheet's whole-conversation outline through visibleRow, roundItem and markItem: live readers use lean pages up to the resident window (on past it after a position read); History reads ordinary fromSeq pages through the archive's end, never lean=1. Node-less items retain stored turnEnd and existing item stars, and chatRounds feeds the shared rounds engine. Retained only in the existing per-conversation outline for this page; changes no conversation row, scroll or seen-ness. A live old server's 400 quietly leaves its loaded rounds; another failure can retry at the next opening.,
+  //   comment=The rounds sheet's whole-conversation outline through visibleRow, roundItem and markItem: live readers use lean pages up to the resident window (on past it after a position read), read in the background as a Manager conversation opens (chatRounds) so unread rounds older than the window count on the pill, and again when the sheet opens; History reads ordinary fromSeq pages through the archive's end when the sheet opens, never lean=1. Node-less items retain stored turnEnd and existing item stars, and chatRounds feeds the shared rounds engine. Retained only in the existing per-conversation outline for this page; changes no conversation row, scroll or read state. Settled (arrived, or its read ended) it lets Mark all read act. A live old server's 400 quietly leaves its loaded rounds; a failed background read waits for the next opening,
   // ]
-  async function phoneOutline(chat) {
+  async function phoneOutline(chat, background=false) {
     if (!chat?.loaded || !chat.sessionRef || !chat.scopeRef || !Number.isSafeInteger(chat.top)) return;
     const hist=chat.reader.backend === 'history', key=thinkingMemory(chat).conversation, outlines=state.outlines ||= new Map();
     let o=outlines.get(key);
     if (!o || o.epoch !== chat.fileEpoch) o={epoch:chat.fileEpoch,end:0,items:[],view:null,reading:false,unsupported:false};
     outlines.delete(key); outlines.set(key,o); while (outlines.size > 8) outlines.delete(outlines.keys().next().value);
-    if (o.reading || o.unsupported || hist && o.complete) return;
+    if (o.reading || o.unsupported || hist && o.complete || background && o.failed) return;  // a failed background read waits for the sheet
+    const stop=()=>hist || chat.start ? Infinity : chat.top;
+    if (o.end >= stop()) { if (!o.ready) { o.ready=true; if (roundsOpen()) paintRoundsSheet(); } return; }  // nothing older than the window
     o.reading=true; let grew=false;
     try {
-      while (roundsOpen() && shown() === chat && o.end < (hist || chat.start ? Infinity : chat.top)) {
+      while ((roundsOpen() || background) && shown() === chat && o.end < stop()) {
         const data=await request(chat.reader.events(chat,{fromSeq:o.end,...(hist ? {} : {lean:1}),...(o.epoch ? {fileEpoch:o.epoch} : {})}),undefined,{backend:chat.reader.backend});
         if (shown() !== chat || !chat.reader.same(chat,data) || data.fileEpoch !== o.epoch || !Array.isArray(data.events)) break;
         const rows=data.events.filter(e=>Number.isSafeInteger(e?.seq) && e.seq >= o.end);
@@ -1969,17 +2008,23 @@ const phoneManager = (() => {
         if (rows.length) { o.end=rows.at(-1).seq+1; grew=true; }
         if (!rows.length || (data.rowsAhead ?? data.hasMore) === false) { o.complete=true; break; }  // the conversation's newest row
       }
-    } catch (e) { if (e.status === 400) o.unsupported=true; }  // an old pane server has no lean pages: the loaded rounds stay
+    } catch (e) { if (e.status === 400) o.unsupported=true; else o.failed=true; }  // an old pane server has no lean pages: the loaded rounds stay
     finally {
-      o.reading=false;
+      o.reading=false; o.ready=o.ready || o.complete || o.unsupported || o.end >= stop() || shown() !== chat; o.tried=true;
       if (grew) { o.view={epoch:o.epoch,end:o.end,items:o.items.slice()}; if (shown()) offerLatest(shown()); }  // a new object: rounds() takes each once
+      else if (roundsOpen()) paintRoundsSheet();
     }
+  }
+  // Mark all read waits for the whole conversation's rounds: the outline arrived, or its read ended (failed included).
+  function outlineSettled(chat) {
+    const o=chat && state.outlines?.get(thinkingMemory(chat).conversation);
+    return !!o && (o.ready || o.tried && !o.reading);
   }
   // @beacon[
   //   id=opc-pane@phoneRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest pill's tap (and the maximized text box's rounds pill's), always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: phoneOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row, and the one under way, every row previewing its message's start and end; an unseen round marked as one unit (its reply row "● New", ringed red on a deep red ground; your message rows in it a red ● and the same ring) and the head's "N unseen" red while any is, a tap on it bringing the first unseen round (its ring thicker) into view from your message above it; opened where Dan is in the conversation (placeRounds at readingPlace: the listed row nearest at or above the row across the middle of what he reads, else the first below, near the top with the next rows in view), else on the newest, so a round tapped, read and the sheet reopened finds him on that round. A row jumps to its message or round (phoneJumpRound); with an item-stars store (opcItemStars) each row has its own ☆ (your message, or the final reply) and the head a ★-only filter (starredRounds: only individually starred rows, never their unstarred question or reply, but every unseen round's rows stay listed), repainted on the store's notices; ↓ Latest is the old jump to the newest (phoneLatest); Mark all seen marks this conversation's rows and rounds seen; Close, the backdrop or Escape only close. Nothing under it moves, and nothing counts as seen while it is open (seen()'s displayed), so closing leaves Dan exactly where he was. Repainted in place from offerLatest while open. As tall as its rows (at most m.css's cap), fitted and placed at Dan's place afresh at opening and at each ★ tap (fitRounds) and kept while open; a sheet kept shorter than rows that join it later (the outline, more starred rows) grows to fit them, the row in view unmoved where the list's scroll allows, never while it is touched or scrolling (growRounds). Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip).,
+  //   comment=The ↓ Latest pill's tap (and the maximized text box's rounds pill's), always (even for one round, or none): the rounds sheet over the visible screen (seen-latest.js paintRounds over state.rounds): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: phoneOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row, and the one under way, every row previewing its message's start and end; in a Manager conversation each finished reply row's read dot in a 36 px left gutter (● unread, ○ read, one tap toggling it), an unread round marked as one unit (ringed red on a deep red ground) and the head's "N unread" red while any is, a tap on it bringing the first unread round into view; the round last jumped to marked ↩; opened where Dan is in the conversation (placeRounds at readingPlace), else on the newest. A row jumps to its message or round (phoneJumpRound; no read state changes); with an item-stars store each row has its own ☆ and the head a ★-only filter (starredRounds: only individually starred rows, plus every unread round's rows: open threads), repainted on the stores' notices; ↓ Latest is the old jump to the newest (phoneLatest); Mark all read (with a store, once the outline is in) marks every unread round read with a 10 s Undo toast; Close, the backdrop or Escape only close. Nothing under it moves. Repainted in place from offerLatest while open. As tall as its rows (at most m.css's cap), fitted and placed at Dan's place afresh at opening and at each ★ tap (fitRounds) and kept while open; a sheet kept shorter than rows that join it later grows to fit them (growRounds). Taps never move focus while the keyboard is up (wirePasteSelection) and hold the keyboard shell still (wireThumbStrip),
   // ]
   const roundsOpen=()=>$('rounds')?.hidden === false;
   function setRounds(open) {
@@ -1990,7 +2035,7 @@ const phoneManager = (() => {
     if (open) list.replaceChildren();
     // A ☆ set anywhere (here, on the message, a rollback) repaints the open list (opcItemStars, when there is one).
     state.roundsUnsubscribe?.(); state.roundsUnsubscribe=open ? globalThis.opcItemStars?.subscribe?.(()=>{ if (roundsOpen()) paintRoundsSheet(); }) || null : null;
-    offerLatest(shown());  // paints the open sheet; closed, what is on screen now counts as seen
+    offerLatest(shown());  // paints the open sheet
     if (!open) { clearTimeout(state.roundsGrow); return; }
     state.roundsTouch=false;
     void phoneOutline(shown());  // the rounds not on the page join the list as their outline arrives
@@ -2001,7 +2046,7 @@ const phoneManager = (() => {
   // only growRounds lets a sheet kept shorter than its rows grow); and the list's own scroll, never the page's: at Dan's
   // place in the conversation as the sheet opened (seen-latest.js placeRounds over state.roundsPlace: the listed row
   // nearest at or above it, else the first below, near the top with the rows after it in view), else the newest. The
-  // first unseen round no longer decides it: the head's red "N unseen" brings it into view when tapped.
+  // first unread round no longer decides it: the head's red "N unread" brings it into view when tapped.
   function fitRounds() {
     const panel=$('rounds-panel'), list=$('rounds-list');
     clearTimeout(state.roundsGrow); panel.style.height='';
@@ -2025,15 +2070,18 @@ const phoneManager = (() => {
   }
   function paintRoundsSheet() {
     const s=state.rounds || NO_ROUNDS, lib=globalThis.opcSeenLatest, store=globalThis.opcItemStars?.available ? globalThis.opcItemStars : null, only=!!store && !!state.roundsStarred;
-    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},you:shown()?.you || 'You'}) : 0;
+    const chat=shown(), reads=roundReads(chat), opened=state.roundsOpened?.key === (chat && thinkingMemory(chat).conversation) ? state.roundsOpened.id : null;
+    const listed=lib ? lib.paintRounds($('rounds-list'),s,{shown:state.roundsShown,jump:phoneJumpRound,stars:{store,only},reads,opened,you:chat?.you || 'You'}) : 0;
     $('rounds-empty').hidden=listed > 0; text($('rounds-summary'),lib ? lib.summary(s) : '');
-    if (s.total) $('rounds-summary').dataset.unseen='true'; else delete $('rounds-summary').dataset.unseen;  // red while any round is unseen
+    if (s.total) $('rounds-summary').dataset.unseen='true'; else delete $('rounds-summary').dataset.unseen;  // red while any round is unread
+    // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).
+    const all=$('rounds-seen'); if (all) { all.hidden=!reads; all.disabled=!reads || !outlineSettled(chat) || !s.total; }
     text($('rounds-empty'),only ? 'No starred round here.' : shown()?.reader.backend === 'history' ? 'No finished round in this conversation.' : 'No finished round here yet.');
     const filter=$('rounds-starred'); if (filter) { filter.hidden=!store; filter.setAttribute('aria-pressed',String(only)); }
     growRounds();
   }
   // The ★-only filter (shown only with an item-stars store): the open list starts over with individually starred rows (and
-  // every unseen round, which the filter never hides), or all, in a sheet fitted afresh to them and placed again at Dan's
+  // every unread round, which the filter never hides), or all, in a sheet fitted afresh to them and placed again at Dan's
   // place (fitRounds): turning ★ off after a few starred rows gives every round the sheet's whole height again.
   function starredRounds() {
     state.roundsStarred=!state.roundsStarred;
@@ -2042,11 +2090,12 @@ const phoneManager = (() => {
   }
   // A round tapped in the sheet: it closes, and phoneShowTurn shows the round's row (its final reply; without one its last
   // row; the round under way: its first reply row), or, for one of Dan's message rows (message: {seq, uuid}), that
-  // message: an instant scroll from where he is, so the rounds passed over stay unseen; a row no longer loaded is read
-  // again around its position. A maximized text box gives the conversation back first.
+  // message: an instant scroll from where he is; no round's read state changes; a row no longer loaded is read again
+  // around its position. A maximized text box gives the conversation back first.
   function phoneJumpRound(id, message=null) {
     const s=state.rounds || NO_ROUNDS, entry=id === 'live' ? null : s.rounds.find(e=>e.id === id), at=message || (id === 'live' ? s.live : entry?.info);
     const chat=shown(), node=(id === 'live' ? s.live?.node : entry?.node) || null;
+    if (id !== 'live' && chat) state.roundsOpened={key:thinkingMemory(chat).conversation,id};  // the sheet's ↩ last opened (page memory)
     setRounds(false);
     if (!chat || !at) return;
     const any=node?.isConnected ? node : [...chat.rows.values()].find(row=>row.node.isConnected)?.node, turn=any && turnAt(any);
@@ -2064,10 +2113,13 @@ const phoneManager = (() => {
   //   id=opc-pane@offerLatest,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The ↓ Latest pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): always on screen while the conversation has rows, wherever Dan is in it (the way into the rounds list); its label counts unseen completed rounds ↑N above and ↓N below and ⋯ while a round streams in; red while any completed round is unseen, the accent amber while only the streaming round's rows below are new, else grey ↓ Latest (nothing new); pulsing about 5 s as new material arrives (trackRows) or it turns red. The maximized text box's own pill (#m-rounds-pill, shown only there, also always) carries the same rounds counted without layout ("2 new", ⋯ while one is under way, amber while only that round has unseen rows, else grey Rounds). Either tap opens the rounds sheet (setRounds), repainted here while open.,
+  //   comment=The ↓ Latest pill, per ROUND (seen-latest.js rounds over chat.roundItems, recounted at every repaint): always on screen while the conversation has rows, wherever Dan is in it (the way into the rounds list); in a Manager conversation (managerChat, D1) its label counts unread completed rounds ↑N above and ↓N below (Dan's explicit marks: roundReads) and ⋯ while a round streams in; red while any completed round is unread, the accent amber while only the streaming round's rows below are new, else grey ↓ Latest; pulsing about 5 s as new material arrives (trackRows) or it turns red. The maximized text box's own pill (#m-rounds-pill, shown only there, also always) carries the same rounds counted without layout ("2 unread", ⋯ while one is under way, amber while only that round has new rows, else grey Rounds). Each recount also repaints the ● beside each finished reply's ☆ (paintReads). Either tap opens the rounds sheet (setRounds), repainted here while open,
   // ]
   function offerLatest(chat) {
-    const badge=$('latest'), rounds=state.rounds=chatRounds(chat); // also marks rows and rounds whose end is on screen now
+    const badge=$('latest'), rounds=state.rounds=chatRounds(chat); // also quiets the round under way's rows whose end is on screen now
+    // Each finished round's read state by its reply's item key, for the ● after that reply's ☆ (paintReads).
+    state.readKeys=new Map(rounds.rounds.filter(entry=>typeof entry.read === 'boolean').map(entry=>[entry.info.readKey,entry]));
+    paintReads(chat);
     badge.hidden=!chat?.rows.size;
     if (globalThis.opcSeenLatest) opcSeenLatest.paintBadge(badge,badge.hidden ? null : rounds,'↓ Latest');
     // The maximized text box's own pill (m.css shows it only there): the same rounds counted without layout ("2 new ⋯").
@@ -4425,7 +4477,7 @@ const phoneManager = (() => {
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
-      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-rounds, #m-messages .m-star, #m-stars')) {
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-rounds, #m-messages .m-star, #m-messages .m-read, #m-stars')) {
         press=press || {blurred:false}; stripLog?.record('press-start');
       } else letGo(event);
     },true);
@@ -4821,7 +4873,7 @@ const phoneManager = (() => {
     };
     for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars'])
       $(action).addEventListener('pointerdown',keepKeyboard);
-    $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star')) keepKeyboard(event); });
+    $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star, .m-read')) keepKeyboard(event); });
     // A draft chip, ＋ and a chip's menu: switching drafts with the keyboard up keeps it up, on the same box.
     $('composer').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.dr-row, .dr-menu')) keepKeyboard(event); });
     // After --- follows the selection through the events the box and the document already fire; no polling.
@@ -4980,9 +5032,12 @@ const phoneManager = (() => {
     for (const id of ['latest','rounds-pill']) $(id).addEventListener('click',()=>setRounds(true));
     for (const id of ['rounds-close','rounds-backdrop']) $(id).addEventListener('click',()=>setRounds(false));
     $('rounds-latest').addEventListener('click',()=>{ setRounds(false); phoneLatest(); });
-    $('rounds-seen').addEventListener('click',()=>{ const chat=shown(); if (chat) seen().seenAll(thinkingMemory(chat).conversation); setRounds(false); });
+    $('rounds-seen').addEventListener('click',()=>{ const chat=shown(), reads=roundReads(chat), s=state.rounds; setRounds(false);
+      if (chat) void globalThis.opcSeenLatest?.markAllRead?.(document,s,reads,seen()); });
+    // Read/unread changes (here, on the other device, a rollback) repaint the pill, the open sheet and the dots.
+    globalThis.opcMarks?.kind?.('round-reads').subscribe(()=>{ if (shown()) offerLatest(shown()); });
     $('rounds-starred')?.addEventListener('click',starredRounds);
-    // The head's red "N unseen": a tap brings the first unseen round into the list's view (seen-latest.js placeRounds).
+    // The head's red "N unread": a tap brings the first unread round into the list's view (seen-latest.js placeRounds).
     $('rounds-summary').addEventListener('click',()=>{ if (roundsOpen() && state.rounds?.total) globalThis.opcSeenLatest?.placeRounds($('rounds-list'),'first'); });
     // A finger on the open sheet, or its list still moving (a drag, a fling, the wheel): growRounds waits.
     $('rounds').addEventListener('touchstart',()=>{ state.roundsTouch=true; },{passive:true});

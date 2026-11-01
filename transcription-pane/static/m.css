@@ -217,6 +217,13 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
    never moves under the thumb; thumb-sized and lent its height like the ☆; one tap opens the Edit Note window. */
 .m-note-add { padding: 4px 8px; font-size: 16px; line-height: 1.25; border-color: transparent; background: transparent; opacity: .8; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .m-head .m-note-add { margin: -5px -6px -5px 0; }
+/* ● a Manager's finished reply's round read state (m.js paintRead), after the ☆: sized and margined like it, so no head
+   grows (a 44 px target by its padding and negative margins); red while unread, ○ dim while read. */
+.m-read { padding: 4px 10px; font-size: 16px; line-height: 1.25; border-color: transparent; background: transparent; color: var(--faint);
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.m-read[hidden] { display: none; }
+.m-read[data-read="false"] { color: var(--final-accent); }
+.m-head .m-read { margin: -5px -8px -5px 0; }
 .m-tool-sizes .m-note-add { align-self: center; margin: -7px -6px -7px 0; padding: 3px 7px; font-size: 15px; }
 /* A message's or call's note (item-stars.js noteLine): yellow, whole, its line breaks kept, under the head or last in the
    tool bar's summary (shown while the bar is closed; its taps never toggle it); ✎ opens the Edit Note window. */
@@ -650,20 +657,26 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-list .round-text:is([data-clip="split"], [data-clip="open"]) .round-gap { display: block; }
 #m-rounds-list .round-end { display: none; max-height: calc(3 * 1.35em); overflow: hidden; flex-direction: column; justify-content: flex-end; }
 #m-rounds-list .round-text[data-clip="split"] .round-end { display: flex; }
-/* An UNSEEN round (seen-latest.js paintRounds) must stand out at arm's length and never read as an answer's faint red:
-   its reply row a solid red "● New" tag, a full red ring and a deep red ground (the first unseen: a thicker, brighter
-   ring); each of your messages in it keeps its green but wears the same ring and a red ●, so the round reads as one. */
-#m-rounds-list .round-new { flex: none; align-self: center; padding: 1px 8px 2px; border-radius: 999px; background: #e0392e; color: #fff;
-  font-size: 12.5px; font-weight: 750; line-height: 1.3; letter-spacing: .02em; white-space: nowrap; }
-#m-rounds-list [data-unseen] .round-new { padding: 0; background: none; color: var(--final-accent); font-size: 15px; }
-#m-rounds-list :is([data-state="unseen"], [data-state="first"]) .round-jump { border-left-color: var(--final-accent); background: rgba(255,107,97,.24);
+/* An UNREAD round (seen-latest.js paintRounds; Dan's own marks) must stand out at arm's length and never read as an
+   answer's faint red: its reply row a full red ring and a deep red ground (the first unread: a thicker, brighter ring);
+   each of your messages in it keeps its green but wears the same ring, so the round reads as one. Its ● is the read dot. */
+#m-rounds-list :is([data-state="unread"], [data-state="first"]) .round-jump { border-left-color: var(--final-accent); background: rgba(255,107,97,.24);
   box-shadow: inset 0 0 0 2px var(--final-accent); }
-#m-rounds-list :is([data-state="unseen"], [data-state="first"]) .round-text { color: #f4f6fa; }
+#m-rounds-list :is([data-state="unread"], [data-state="first"]) .round-text { color: #f4f6fa; }
 #m-rounds-list [data-state="first"] .round-jump { box-shadow: inset 0 0 0 3px #ff8f87; background: rgba(255,107,97,.3); }
 #m-rounds-list [data-state="live"] .round-jump { border-left-color: var(--running-border); background: var(--running-bg); }
 #m-rounds-list [data-wake="you"] .round-jump { border-left-color: var(--you-accent); background: var(--you-bg); box-shadow: inset 0 0 0 1px var(--you-border); }
-#m-rounds-list [data-wake="you"][data-unseen] .round-jump { box-shadow: inset 0 0 0 2px var(--final-accent); }
-#m-rounds-list [data-wake="you"][data-unseen="first"] .round-jump { box-shadow: inset 0 0 0 3px #ff8f87; }
+#m-rounds-list [data-wake="you"][data-unread] .round-jump { box-shadow: inset 0 0 0 2px var(--final-accent); }
+#m-rounds-list [data-wake="you"][data-unread="first"] .round-jump { box-shadow: inset 0 0 0 3px #ff8f87; }
+/* The read dot (seen-latest.js toggleRead): a 36 px gutter before the row, the row's full height (a thumb-sized target
+   for a three-to-six-line row), its dot on the first line; ● red while unread, ○ dim while read; rows without one keep
+   the gutter empty, so every row stays aligned. */
+#m-rounds-list .round-read { flex: none; width: 36px; padding: 9px 0 0; font-size: 20px; line-height: 1.2; text-align: center; border: 0; border-radius: 10px;
+  background: none; color: var(--faint); -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+#m-rounds-list button.round-read[aria-pressed="false"] { color: var(--final-accent); }
+#m-rounds-list button.round-read:active { background: #151a24; }
+/* The round last jumped to (page memory): a thin accent edge, ↩ before its time. */
+#m-rounds-list [data-opened="true"] .round-jump { outline: 2px solid #91baff; outline-offset: -2px; }
 #m-rounds-list [data-wake="you"] .round-wake { color: var(--you-label); }
 #m-rounds-list .round-jump:active { filter: brightness(1.25); }
 /* A row's ☆ (seen-latest.js toggleStar, opcItemStars): its own item's, beside its button, thumb-sized; gold once starred. */
@@ -673,6 +686,12 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-empty { margin: 2px; font-size: 14px; color: var(--dim); }
 .m-rounds-foot { flex: none; display: flex; gap: 8px; }
 .m-rounds-foot button { flex: 1 1 0; min-width: 0; height: 46px; font-size: 15.5px; font-weight: 650; border-radius: 12px; }
+.m-rounds-foot button[hidden] { display: none; }
+/* Mark all read's Undo (seen-latest.js undoToast), about 10 s, under the top of the visible screen, thumb-sized. */
+.rounds-toast { position: fixed; z-index: 61; left: 50%; top: calc(var(--m-viewport-top, 0px) + 54px); transform: translateX(-50%); max-width: 92vw;
+  display: flex; align-items: center; gap: 12px; padding: 4px 4px 4px 14px; border: 1px solid #3a4558; border-radius: 12px; background: #1b212c;
+  color: #e8ecf3; font-size: 15px; box-shadow: 0 6px 18px rgba(0,0,0,.5); }
+.rounds-toast-undo { min-width: 76px; height: 44px; font-size: 15.5px; font-weight: 650; border-radius: 10px; border-color: #91baff; background: #283d5b; }
 #m-rounds-latest { border-color: #91baff; background: #283d5b; }
 /* A turn jumped to (phoneShowTurn: the rounds sheet, View's conversation-turn root, the ★ list): a short flash that keeps the
    row's own colour. A role row brightens in its own hue (more of the same colour: an answer stays red, Dan's message green)
