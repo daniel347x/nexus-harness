@@ -23,15 +23,26 @@ button:disabled { opacity: .5; cursor: default; }
 #g-page { height: 100vh; height: 100svh; max-width: 1100px; margin: auto; display: flex; flex-direction: column; gap: 6px;
   padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
 html[data-glare-follow] #g-page { padding: 4px 2px 2px; }
-/* The Controls bar: a hairline with a small chevron and word, hardly there; the whole width is the target. Open, its
+/* The Controls bar: a hairline with a small chevron, its word and what it holds, hardly there; the whole width is the
+   target, and a finger's height of it (::before reaches into the gaps above and below without taking layout). Open, its
    body is the chooser (scrolling inside itself), the toolbar and the as-of line, pushing the document down. */
 #g-ctl { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-#g-ctl-toggle { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; width: 100%; height: 22px; min-height: 0; margin: -2px 0; padding: 0 4px;
+#g-ctl-toggle { position: relative; flex: 0 0 auto; display: flex; align-items: center; gap: 6px; width: 100%; height: 22px; min-height: 0; margin: -2px 0; padding: 0 4px;
   border: 0; border-radius: 6px; background: transparent; color: var(--faint); font-size: 12px; line-height: 1; letter-spacing: .02em; }
-#g-ctl-toggle::after { content: ''; flex: 1; height: 1px; background: var(--line); }
+#g-ctl-toggle::before { content: ''; position: absolute; inset: -7px 0; }
+#g-ctl-toggle::after { content: ''; flex: 1; min-width: 12px; height: 1px; background: var(--line); }
 #g-ctl-toggle:hover, #g-ctl-toggle[aria-expanded="true"] { color: var(--dim); }
 .g-ctl-chev { display: inline-block; width: 1em; text-align: center; transition: transform .12s; }
 #g-ctl-toggle[aria-expanded="true"] .g-ctl-chev { transform: rotate(90deg); }
+.g-ctl-label { flex: 0 0 auto; }
+.g-ctl-what { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 11px; }
+/* Every fold inside View says it folds, as the Controls bar does: a chevron turning down when open (a flex summary drops
+   the browser's own marker; on WebKit it is hidden, never doubled). */
+:is(#g-pick, .g-picker, #g-spec-box, #g-rows-box) > summary { list-style: none; }
+:is(#g-pick, .g-picker, #g-spec-box, #g-rows-box) > summary::-webkit-details-marker { display: none; }
+:is(#g-pick, .g-picker, #g-spec-box, #g-rows-box) > summary::before { content: '▸'; flex: 0 0 auto; width: 1em; margin-right: -2px; text-align: center; color: var(--dim);
+  font-size: 15px; font-weight: 400; transition: transform .12s; }
+:is(#g-pick, .g-picker, #g-spec-box, #g-rows-box)[open] > summary::before { transform: rotate(90deg); }
 /* The open Controls scroll inside themselves past --g-ctl-max (the divider below them sets it; 62% of the page until
    then), so the chooser, toolbar and as-of line never push the document off the screen. */
 #g-ctl-body { flex: 0 1 auto; min-height: 0; max-height: var(--g-ctl-max, 62svh); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
@@ -206,6 +217,20 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 #g-max { flex: 0 0 44px; min-height: 36px; padding: 0; display: grid; place-items: center; border-radius: 10px; color: var(--dim); }
 #g-max svg { width: 19px; height: 19px; }
 #g-max[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
+/* ⋯ View's menu, just left of maximize on the same row, so it stays in every mode; lit while its menu is open. */
+#g-menu-open { flex: 0 0 44px; min-height: 36px; padding: 0; display: grid; place-items: center; border-radius: 10px; color: var(--dim); }
+#g-menu-open svg { width: 20px; height: 20px; }
+#g-menu-open[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
+/* The menu: dropped from ⋯ (--g-menu-top/--g-menu-right from its button), over a light backdrop that closes it; one
+   item per row, an icon column, the name and one small line saying what it does (the phone page's ⋯ menus). */
+.g-sheet.g-pop { align-items: flex-start; justify-content: flex-end; padding: var(--g-menu-top, 60px) var(--g-menu-right, 8px) 8px 8px; background: rgba(6, 8, 12, .35); }
+.g-pop .g-sheet-panel { width: min(320px, 100%); max-height: 100%; overflow-y: auto; overscroll-behavior: contain; gap: 2px; padding: 4px; }
+#g-menu button { display: grid; grid-template-columns: 28px 1fr; column-gap: 8px; align-items: center; width: 100%; min-height: 44px; padding: 7px 12px 7px 6px;
+  border: 0; border-radius: 8px; background: transparent; text-align: left; white-space: normal; font-size: 16px; font-weight: 600; }
+#g-menu button:not(:disabled):is(:hover, :active) { background: #283d5b; }
+.g-menu-icon { grid-row: 1 / span 2; display: grid; place-items: center; font-size: 19px; font-weight: 400; line-height: 1; }
+.g-menu-icon svg { width: 20px; height: 20px; }
+#g-menu small { grid-column: 2; display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
 /* Row 3: 🕘 Recent roots · N ▾, the whole row one button. */
 #g-roots-open { flex: 1 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 36px; padding: 4px 10px; border-radius: 10px;
   text-align: left; font-size: 14px; color: var(--dim); }
@@ -320,8 +345,10 @@ html[data-view-embed="desktop"] #g-ctl-toggle { height: 18px; font-size: 11.5px;
 html[data-view-embed="desktop"] :is(#g-pick > summary, #g-spec-box > summary, .g-check) { min-height: 32px; font-size: 14px; }
 html[data-view-embed="desktop"] .g-seg button { min-height: 28px; }
 html[data-view-embed="desktop"] .g-hcard { min-height: 36px; padding: 3px 10px; font-size: 13.5px; }
-html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-now, #g-max, #g-roots-open) { min-height: 28px; }
-html[data-view-embed="desktop"] #g-max { flex-basis: 34px; }
+html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-now, #g-max, #g-menu-open, #g-roots-open) { min-height: 28px; }
+html[data-view-embed="desktop"] :is(#g-max, #g-menu-open) { flex-basis: 34px; }
+html[data-view-embed="desktop"] #g-menu button { min-height: 32px; padding-top: 4px; padding-bottom: 4px; font-size: 14px; }
+html[data-view-embed="desktop"] #g-menu small { font-size: 12px; }
 html[data-view-embed="desktop"] #g-roots-open { font-size: 13px; }
 html[data-view-embed="desktop"] .g-rcard-act { min-height: 26px; }
 html[data-view-embed="desktop"] #g-hist-open { flex-basis: 46px; }

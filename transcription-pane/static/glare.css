@@ -131,12 +131,16 @@
 :root[data-glare="on"] .g-pos-handle { color: #c9e0ff; font-size: 14.5px; }
 :root[data-glare="on"] #g-hist-list .g-hcard[data-ahead="true"] { opacity: .8; }
 /* Recent roots: the row, the cards' small print and the notes, the maximize button */
-:root[data-glare="on"] :is(#g-roots-open, #g-roots-count, #g-max) { color: #fff; font-size: 15.5px; }
+:root[data-glare="on"] :is(#g-roots-open, #g-roots-count, #g-max, #g-menu-open) { color: #fff; font-size: 15.5px; }
+/* View's ⋯ menu: its items white, their one-line explanation bright and larger. */
+:root[data-glare="on"] #g-menu button { color: #fff; }
+:root[data-glare="on"] #g-menu small { color: #e1e9f5; font-size: 14px; }
 :root[data-glare="on"] :is(#g-roots-foot, #g-roots-status) { color: #e1e9f5; font-size: 14px; }
 :root[data-glare="on"] .g-rcard-note { color: #ffe6b0; font-size: 15.5px; }
 :root[data-glare="on"] .g-rdepth { color: #fff; font-size: 13.5px; }
 /* The Controls bar: still thin, but readable in the sun. */
 :root[data-glare="on"] #g-ctl-toggle { color: #d3dae5; font-size: 13.5px; }
+:root[data-glare="on"] .g-ctl-what { color: #d3dae5; font-size: 12.5px; }
 :root[data-glare="on"] #g-ctl-toggle::after { background: #8796ad; }
 /* The images: the contact sheet's captions, and the lightbox's caption, file line and position (glimpse-lightbox.css). */
 :root[data-glare="on"] #g-doc .glimpse-lb-tile figcaption { color: #fff; }

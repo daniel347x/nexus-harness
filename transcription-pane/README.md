@@ -2560,9 +2560,11 @@ below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimps
 opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
 - **Layout:** at the very top, always, the two history rows (below, under *View history*); under them one thin
-  **Controls** bar (a hairline with ▸ Controls) that folds everything else above the document: **Choose**
+  **Controls** bar (a hairline with ▸ Controls and, dimmer, what it holds: *choose · source · find · copy · options*; a
+  finger's height of target around the hairline) that folds everything else above the document: **Choose**
   (itself still foldable), the toolbar (Rendered | Source, Copy MD, Refresh, Find; on the page opened on its own
-  also the ☀) and the as-of line. Open or closed is remembered on the device (`localStorage`
+  also the ☀) and the as-of line. Every fold in View (Choose, the two pickers, Spec, Rows) shows the bar's own chevron,
+  ▸ closed and ▾ open. Open or closed is remembered on the device (`localStorage`
   `pane_view_controls_open_v1:‹phone|desktop|page|framed›`); it stands open by itself while nothing is shown yet,
   a new root chosen in Choose (a picker row, a pasted handle, a spec) folds it, and a root from outside View never
   opens it. Outside it, never folded: *Compact view* with **Full**, errors, the daemon's notices, the archives
@@ -2847,12 +2849,16 @@ The **inner history**, browser-style:
 
 **The strip** sits at the very top of View, above the Controls bar, and never folds:
 - **row 1** is the root widget, with where and ⤢ (the whole inner history, near full screen);
-- **row 2** is ‹ the current entry › (whenever there is a root), with **maximize** at its right;
+- **row 2** is ‹ the current entry › (whenever there is a root), then **⋯** and **maximize** at its right. **⋯** (`toggleMenu`
+  in `glimpse.js`) drops a menu from its button: 🕘 Recent roots, ⚓ Docks and Slice groups (the full-screen pickers), Where it
+  lives (one node shown), Source ⇄ Rendered and Copy MD (both keep the menu open to show what they did), Refresh, and
+  Controls (opens them, leaving Maximized). A tap outside, Escape or ⋯ again closes it; Up/Down move between items;
 - **row 3** is **🕘 Recent roots · N ▾**: one tap drops the list down over the document. With nothing shown yet it is the
   strip's only row, so a cold start can go straight back to a root.
 
 **Three modes:** **Full** (the Controls open), **Collapsed** (the Controls folded: the three rows, then the document) and
-**Maximized**: the maximize button keeps only row 2 (naming the root itself while the root is showing) and the document,
+**Maximized**: the maximize button keeps only row 2 (naming the root itself while the root is showing, its ⋯ still reaching
+every control) and the document,
 hiding the row list and the status lines too (a render error still shows); in `/m` the View frame takes the whole screen,
 top bar and tabs away (`opcViewMaximized`, as the image lightbox's `opcViewImmersive` does; asked again when the View tab
 is shown or the lightbox closes). The same button, in the same place, restores. Kept per device (`pane_view_max_v1:‹embed›`),
@@ -4225,7 +4231,9 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
   under it, the root on screen first with its badge, a card picked, a note typed and saved, the filter, the note rendered
   as Markdown (a heading at the note's size, a kept line break, a list, a link left to the browser that never picks the
   card, a selection holding the tap, a plain tap still picking it, the exact text without the renderer); maximize keeping
-  only ‹ › and the document and asking the page around for the whole screen, and the same button restoring;
+  only ‹ › and the document and asking the page around for the whole screen, and the same button restoring; ⋯ on that
+  kept row (its menu under the row, inside the frame, thumb-sized items; Source and Copy MD keeping it open; Escape and a
+  tap outside closing it; Recent roots dropped under the kept row; Controls leaving Maximized with the Controls open);
 - **layout:** 390 px (three rows, no sideways page) and glare.
 
 `view-history.test.cjs` pins its handle identity, entry names, position cleaning, Recent-roots keys, depth badges and
@@ -4332,7 +4340,10 @@ two taps of its control, and three sessions viewed read-only (a Conductor, a wor
 OpenCode helper), a busy worker's open glance and its ⤢ Large sheet, and the View tab (`glimpse`: a Dock after Full;
 `glimpse-compact`: its cold headings-only default; `glimpse-rows`: its row list by modified with a row tapped;
 `glimpse-source`: Source with find; `glimpse-large`: a large group at its
-200-block bound; `glimpse-wide`: the page on its own, run with `--size 1280,900`) on the actual View page and the extension's
+200-block bound; `glimpse-wide`: the page on its own, run with `--size 1280,900`; `glimpse-layout-full|collapsed|max|menu|roots|
+chooser|options`: View's top region in each mode with Recent roots from the fixture's in-memory store, not in the default set;
+`--frame 744,1133 --size 744,1133 --prefix ipad-` for an iPad Mini, `--embed desktop --frame 640,1000 --size 640,1000` for the
+desktop View pane's column) on the actual View page and the extension's
 shared renderer, from the offline fixture
 `phone-ui-demo.html`. Any of them also runs as `glare-‹view›` (the ☀ tapped first): the default set adds thirteen, and every
 glare view is swept for text left dim (luminance under 0.55, or 0.3 for a meaning-coloured red or green; any faded
