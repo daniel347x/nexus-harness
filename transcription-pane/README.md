@@ -3632,9 +3632,13 @@ page's layout (Chrome). Your own touch, press or wheel lets the line go, and a c
 following its newest message keeps following. A
 finger on one of the text box's buttons (Refine, After ---, ⋯ and RA&S and their menus' items, Send, maximize) or the
 top view buttons (Chat, Programs, Context, View) or **↓ Latest** holds the
-frame still until that tap's click: the keyboard resizing or the box losing
-focus waits until the click has landed (or the touch was cancelled, or the next touch lands
-elsewhere), so a tap on Refine with the keyboard up lands on Refine. With the top views revealed by
+frame still until that tap is done: the keyboard resizing or the box losing
+focus waits until the click has landed (heard before any control's own handler, so ☆ and ● count too), or for the
+action row until the lift it acts on, or the touch was cancelled, moved off beyond a tap's slop, or the next touch
+landed elsewhere, so a tap on Refine with the keyboard up lands on Refine. Whatever ends the tap ends the hold: a press
+whose click never comes no longer leaves the frame standing at the keyboard's height over a blank band after the
+keyboard has gone, and a blur during the press ends the shell as the press ends, even while iOS still reports the box
+active. With the top views revealed by
 a lower-row slide, this also holds that revealed button through blur until its ordinary click lands.
 The shared lifecycle handles both hide-with-focus-retained and the captured blur-with-stale-active-draft
 followed by late focus: a control tap cannot resurrect the dismissed shell and move the views off screen.
@@ -3642,10 +3646,16 @@ That captured late focus is replayed in desktop checks, not reproduced by a real
 the original first Programs tap after Wispr still needs its phone recheck/capture below.
 Sliding a thumb on the lower button row still reveals the top row without pressing a button: it scrolls
 the shell with the keyboard up, the ordinary document after dismissal. The action row itself
-(Refine, After ---, ⋯, RA&S, Send) acts when the touch **lifts** on a button (within 12 px of where it
-went down, inside the button as it was then), not on the click iOS sends afterwards: between the
+(Refine, After ---, ⋯, RA&S, Send) acts when a touch that went down on a button **lifts** within 12 px of
+where it went down, not on the click iOS sends afterwards: between the
 two, focus moves (Send leaves the box) and the frame and its strip can come or go, shifting the row
-before iOS hit-tests the click, which then landed elsewhere or nowhere. That later click, wherever it
+before iOS hit-tests the click, which then landed elsewhere or nowhere. The 12 px allow for the page's pan: when
+the keyboard goes during the touch, iOS resets the pan (the page's scroll and the visual viewport's offset fall back
+to 0) and a lift read across that can report a point moved by it although the finger stayed; the measured change is
+undone, so Dan's RA&S tap right after a dictation, with the keyboard going under the finger and no click from iOS,
+opens its choices, and the screen is the whole page again at once. (On Chrome for iOS a tap on the row lets the
+keyboard go, as it always has there: the page's keyboard test compares with `innerHeight`, which Chrome on iOS shrinks
+with the keyboard.) That later click, wherever it
 lands, is swallowed once (the next touch, or a second, clears it); a mouse, the keyboard and
 VoiceOver keep the ordinary click, and the touch guard that keeps the box's selection is unchanged. A drag on
 the strip is one continuous scroll through the whole view: toward the top it brings the chat up to
@@ -3667,7 +3677,12 @@ since recording began (focus/blur, input type and length, touch/pointer/mouse/cl
 press hold/release, requested/shown view, and the shell's own scroll writes); continuous viewport/scroller
 and frame samples keep the last 10 seconds. Every row keeps the original scroller/caret/viewport columns,
 then JSON with the actual views and Programs button boxes, active element, selected view, draft length
-and shell ownership (including saved document scroll, held press and measured keyboard dismissal). Capture/bubble rows distinguish
+and shell ownership (including saved document scroll, held press with its control and how long it has been held, and
+measured keyboard dismissal), and `frame`: the frame's height as last applied and the log ms it was set. A press shows
+as `press-start` (its control, pointer type, whether the action row's lift owns it), `viewport-held` for each screen
+change it held back, `action-lift` / `action-lift-declined` or `press-lift` (waiting for its click), and
+`press-release:‹what ended it›` (after how long, whether a blur was applied); a press with no release row never ended,
+and every later row's `press` and `frame` say so. Capture/bubble rows distinguish
 what arrived from what app handlers did. No dictated text, input data or clipboard content is recorded.
 The log is also shown under *Strip diagnostics* below the setup; it sends and stores nothing.
 For the first Programs tap after Wispr Flow, reload `/m?thumbdebug=1`, dictate into the focused box,
@@ -3952,8 +3967,8 @@ grip; one continuous drag from home up through the conversation's history to its
 each part handing over to the next exactly; a small drag into the history ending following so a poll leaves it there; history
 scrolled by touch carried on from where it was; the strip, the frame and the document never moving; a viewport shift mid-drag
 not feeding back; a flick's glide, and a downward flick coming to rest at home; a tap blurring; a finger on a text-box
-button holding the shell still (status toasts taking no layout, a keyboard resize and a blur waiting for its click, which lands; a
-cancelled touch or a touch elsewhere letting go); ⋯ → Strip diagnostics recording
+button holding the shell still (status toasts taking no layout, a keyboard resize and a blur waiting for the tap, ⋯ acting on its lift
+and the late click swallowed; a cancelled touch or a touch elsewhere letting go); ⋯ → Strip diagnostics recording
 and copying its log), the View tab (lazy, unsandboxed, loaded once,
 Chat and draft kept, only receipts/controls polled while shown) and the Context view (the sliding four-tab row, gauges
 from past-the-end events pages, both providers' windows and resets, stale/failed readings, the
@@ -4192,7 +4207,16 @@ and a separate late-click replay, actual target bounds/click delivery through bl
 control, cancellation (the sheet's controls under the same press hold) and accessibility. It checks full-height dismissal before the
 next tap, focus before resize, long-draft end, repeated retained-focus reopening and the real format-2
 capture's blur-with-stale-active-draft → More → late draft-focus boundary events. Those OS events are
-explicit replay, never an application focus-restoration call or physical-iPhone acceptance.
+explicit replay, never an application focus-restoration call or physical-iPhone acceptance. Its fixture serves an
+in-memory round-reads store (the prose rows' stamped item keys, the 70 turns read, the red mode's new reply after the
+store's `since`), so that reply's round is unread and the pill red, and stays red (●1) at the end. Last, Dan's RA&S
+tap after a dictation: the keyboard up (`innerHeight` following it, as on Chrome for iOS), a press on RA&S (a trusted
+touch held down through `run_phone_device_browser.cjs`'s `touchDownAt`/`touchUpAt`, or replayed), and the keyboard
+going during the press (the draft's blur, or the phone's blur with the draft still reported active; the visual
+viewport back to full height, its pan reset), iOS sending no click and no pointercancel: lifting in place, or read
+across the pan reset, RA&S's choices open from the lift alone; moved off, nothing opens; either way the press ends
+with the lift, the shell gone and the frame the whole screen again with no further touch. The code before this rule
+leaves the frame at 411 px with the shell on and RA&S never acting.
 `phone-wispr-first-tap` uses the same 428×751 device/coordinate boundary and actual modules, Following,
 one insertion into an already-focused box (`insertText` and `insertFromPaste` probes, not a claim about
 Wispr's native event type), then keyboard dismissal without blur. It records the natural views geometry:
