@@ -30,6 +30,29 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-button[hidden] { display: none; }
 .opc-note-button:disabled { opacity: .5; cursor: default; }
 .opc-note-save { border-color: #6f9a5c; background: #24412a; font-weight: 650; }
+/* RA&S (Refine or After ---, then Save) between Cancel and Save, the main box's RA&S colours; its two choices pop up over
+   it, as the main box's menu does, moving nothing. */
+.opc-note-ras-slot { position: relative; display: inline-flex; }
+.opc-note-ras { border-color: #4a6ea8; background: #1f4d37; }
+.opc-note-ras[aria-expanded="true"] { border-color: #91baff; background: #283d5b; }
+.opc-note-ras-menu { position: absolute; z-index: 2; right: 0; bottom: calc(100% + 6px); display: flex; flex-direction: column; gap: 2px;
+  width: max-content; max-width: min(300px, 86vw); padding: 4px; border: 1px solid var(--line-strong, #627083); border-radius: 8px;
+  background: var(--surface-1, #151922); box-shadow: 0 8px 30px #000a; }
+.opc-note-ras-menu[hidden] { display: none; }
+.opc-note-ras-menu .opc-note-button { display: block; width: 100%; min-height: 0; text-align: left; border: 0; background: transparent; font-weight: 600; white-space: normal; }
+.opc-note-ras-menu .opc-note-button:is(:hover, :focus-visible, :active) { background: #283d5b; }
+.opc-note-ras-menu small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--text-dim, #8b93a1); }
+
+/* A note over the page from the window's background Refine & Save (note-editor.js notify): at the top of the visible screen
+   (the phone's --m-viewport-top), over an open window too. An error stays until its ×; Open brings that note back. */
+.opc-note-toasts { position: fixed; z-index: 96; top: calc(var(--m-viewport-top, 0px) + max(8px, env(safe-area-inset-top))); left: 50%; transform: translateX(-50%);
+  width: min(560px, calc(100% - 16px)); display: flex; flex-direction: column; gap: 6px; pointer-events: none; }
+.opc-note-toast { pointer-events: auto; display: flex; align-items: flex-start; gap: 8px; padding: 8px 10px; border: 1px solid var(--line-strong, #627083); border-radius: 8px;
+  background: #1b2230; color: #e4e8ef; font: 14px/1.4 system-ui, -apple-system, sans-serif; box-shadow: 0 8px 30px #000a; }
+.opc-note-toast[data-error="true"] { border-color: #b4574f; background: #3a1d1d; color: #ffd9d4; }
+.opc-note-toast-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.opc-note-toast button { flex: none; min-height: 30px; padding: 3px 10px; border: 1px solid var(--control-border, #59667d); border-radius: 6px; background: var(--control, #202837);
+  color: inherit; font: inherit; cursor: pointer; touch-action: manipulation; }
 
 /* The phone: the whole visible screen, no backdrop, buttons thumb-sized. */
 .opc-note-editor[data-layout="sheet"] { inset: auto; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh); z-index: 55;

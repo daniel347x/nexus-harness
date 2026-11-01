@@ -122,6 +122,25 @@
     editor().querySelector('.opc-note-save').click();await sleep(10);api.closeList();api.openList({host});await open(message);
     S.holdNote=null;release();await until(()=>!editor(),'old list save');const newListOpen=isOpen(message);edit(message);await save();
     record(prefix+': an old list’s successful Save leaves a new list’s open entry alone; its own Note → Save folds it',newListOpen&&folded(message));
+    // RA&S (Refine, then Save) from the inline Note: the window closes at once and the entry folds as though saved (its
+    // afterSave), nothing else moving; the refined note then lands under its head. The model call is held here.
+    const EW=editorWin,realCore=EW.opcRefineCore,held=[];
+    EW.localStorage.setItem('refine_provider','anthropic');EW.localStorage.setItem('refine_anthropic_api_key','sk-test');
+    EW.opcRefineCore={...realCore,callWithRetry:options=>new Promise(resolve=>held.push({options,resolve}))};
+    try{
+      // This list (the old-list check above opened a new one): the peer open beside it, the list scrolled a little.
+      await open(peer);await open(message);const list=host.querySelector('.opc-stars-items');list.scrollTop=48;
+      const top=list.scrollTop,posts=S.posts.length,shownFilter=host.querySelector('.opc-stars-filter').value;edit(message);type('um refine and save this');
+      editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();
+      const closed=!editor()&&folded(message)&&isOpen(peer)&&list.scrollTop===top&&S.posts.length===posts&&host.querySelector('.opc-stars-filter').value===shownFilter;
+      const why=JSON.stringify({editor:!!editor(),status:editor()?.querySelector('.opc-note-status')?.textContent,folded:folded(message),peer:isOpen(peer),top,now:list.scrollTop,posts:S.posts.length-posts});
+      await until(()=>held.length,'RA&S refine '+why);const asked=held[0].options.user.includes('um refine and save this');held[0].resolve({text:'Refined **and** saved.'});
+      await until(()=>note(message)?.innerText.replace(/\n+$/,'')==='Refined and saved.','RA&S save');
+      record(prefix+': RA&S from the Note closes the window at once and folds just that entry (afterSave, as though saved); the refined note then lands under its head '+
+        JSON.stringify({closed,why,asked,post:S.posts.at(-1)}),closed&&asked&&S.posts.at(-1)?.key===message&&S.posts.at(-1).note==='Refined **and** saved.'&&
+        folded(message)&&note(message)?.querySelector('strong')?.textContent==='and'&&isOpen(peer)&&!EW.opcNoteEditor.pending().length);
+    }catch(e){record(prefix+': RA&S from the Note: '+(e.message || e),false);}
+    finally{EW.opcRefineCore=realCore;EW.localStorage.removeItem('refine_anthropic_api_key');EW.localStorage.removeItem('refine_provider');if(editor())EW.opcNoteEditor.close();}
     for(const key of keys){delete S.stars[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();
   };
@@ -524,7 +543,7 @@
     `;
     const desk=document.getElementById('claude-sessions-frame');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,noteEditor,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,noteEditor,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('item-stars');

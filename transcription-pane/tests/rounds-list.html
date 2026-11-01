@@ -139,6 +139,21 @@
       conversationRow().querySelector('.opc-item-note-edit').click();type('from conversation edit');await save();
       const edited=big()===layer&&closes===before&&text(conversationRow().querySelector('.opc-item-note'))==='from conversation edit';
       edit();await save();record(prefix+' D: the conversation’s 📝 and ✎ Saves leave the full view open; only its own note Save returns to the queue',added&&edited&&returned()&&closes===before+1);
+      // RA&S from the full view's 📝: the window and the full view close at once (its afterSave, as though saved), back to
+      // the unchanged queue with Close's refocus; the refined note then shows on that round's row. The model call is held.
+      const realCore=w.opcRefineCore,held=[];
+      w.localStorage.setItem('refine_provider','anthropic');w.localStorage.setItem('refine_anthropic_api_key','sk-test');
+      w.opcRefineCore={...realCore,callWithRetry:options=>new Promise(resolve=>held.push({options,resolve}))};
+      try{
+        await api.note(key,'');await open();const before=closes,posts=S.posts.length;edit();type('um refine and save the whole read');
+        editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();
+        const atOnce=returned()&&closes===before+1&&S.posts.length===posts&&shownNote()===null;
+        await until(()=>held.length,prefix+' RA&S refine');held[0].resolve({text:'Refined **whole** read.'});
+        await until(()=>shownNote()==='Refined whole read.',prefix+' RA&S save');
+        record(prefix+' D: RA&S from the full view’s 📝 closes the window and the full view at once (the queue unchanged, Close’s refocus); the refined note then shows on that round’s row '+
+          JSON.stringify({atOnce}),atOnce&&closes===before+1&&returned()&&!w.opcNoteEditor.pending().length);
+      }catch(e){record(prefix+' D: RA&S from the full view: '+(e.message || e),false);}
+      finally{w.opcRefineCore=realCore;w.localStorage.removeItem('refine_anthropic_api_key');w.localStorage.removeItem('refine_provider');}
     }finally{api.readWhole=realRead;S.holdNote=null;editor()?.querySelector('.opc-note-cancel').click();api.closeReader();}
   };
   try {
@@ -373,7 +388,7 @@
     `;
     const desk=document.getElementById('desk');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,noteEditor,itemStars,seenLatest,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
+      .replace('</body>',()=>[dmock,shared,previews,marked,purify,markdown,reading,defaults,core,noteEditor,itemStars,seenLatest,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'),handleLinks]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),badge=de('history-latest-badge'),dpanel=de('history-rounds'),dlist=de('history-rounds-list');

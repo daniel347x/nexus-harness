@@ -342,17 +342,14 @@
   //   id=opc-pane@opcItemStars.editNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for a star of that key still being saved (a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply. Only then does the optional afterSave run (the inline list's Note folds just its entry; readWhole's own 📝/✎ close just that full view); other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. False where the page has no editor or no item store.,
+  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for a star of that key still being saved (a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply. Only then does the optional afterSave run, the window's own afterSave (the inline list's Note folds just its entry; readWhole's own 📝/✎ close just that full view); a Refine & Save that closes the window at once to refine and save in the background runs it at that close, as though saved. Other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. False where the page has no editor or no item store.,
   // ]
   function editNote(key, entry = null, afterSave = null) {
     const editor = noteEditor();
     if (!editor || !api.available || typeof key !== 'string' || !key.startsWith('item:')) return false;
     const e = entry || stars.get(key) || {};
     return editor.open({title: '📝 Note · ' + what(e), subtitle: place(e), text: noteOf(key, e.note), key, context: {item: key},
-      save: text => (queues.get(key) || Promise.resolve()).then(() => saveNote(key, text)).then(ok => {
-        if (ok === true) afterSave?.();
-        return ok;
-      })});
+      save: text => (queues.get(key) || Promise.resolve()).then(() => saveNote(key, text)), afterSave});
   }
   function body(key) { return call(ROUTE + '?' + new URLSearchParams({key})); }
   function resolve(key, reader = null) {

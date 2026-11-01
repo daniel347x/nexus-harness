@@ -5079,8 +5079,9 @@ const phoneManager = (() => {
     // ⋯ → ★ Starred, shown once the pane server has item stars; a star carries this conversation's display hints.
     $('stars-open').addEventListener('click',()=>phoneStarred('conversation'));
     void globalThis.opcItemStars?.ready.then(ok=>{ $('stars-open').hidden=!ok; });
-    // The Edit Note window (note-editor.js; the Programs frame opens it here): the whole visible screen above the keyboard.
-    globalThis.opcNoteEditor?.configure({sheet:true,setup:'Chat → Refine setup (under the text box)'});
+    // The Edit Note window (note-editor.js; the Programs frame opens it here): the whole visible screen above the keyboard;
+    // its RA&S holds the screen awake while it refines and saves, as the text box's RA&S does.
+    globalThis.opcNoteEditor?.configure({sheet:true,setup:'Chat → Refine setup (under the text box)',awake:holdScreenAwake});
     globalThis.opcItemStars?.setContext(()=>{
       const v=state.viewing, t=state.target, index=t ? globalThis.opcManagerOrder?.index?.(...managerNames(t)) : null;
       return v ? {title:v.title,role:v.label,program:v.program || undefined} : t ? {title:t.title || mid(t),role:'Manager',managerSession:index || undefined} : null;

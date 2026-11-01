@@ -241,6 +241,136 @@
       calls.at(-1).resolve({text:'Another session note.'});await sleep(5);
     }
     E.close();globalThis.fetch=realFetch;
+    // ---- RA&S (Refine or After ---, then Save): one tap refines and then saves, only an applied result. Each workflow
+    // records on its own (an exception in one fails that one), so every one is red on a window without RA&S.
+    const workflow=async(name,fn)=>{try{await fn();}catch(e){record(name+': '+(e.message || e),false);}};
+    const landed=[],afterSaves=[];let saveAnswer=()=>true,awake=0,released=0;
+    const keyedSaver=key=>text=>{landed.push({key,text});return Promise.resolve().then(()=>saveAnswer(key,text));};
+    const draftOf=key=>JSON.parse(localStorage.getItem('opc_note_draft_v1:'+key) || 'null');
+    const toasts=()=>[...document.querySelectorAll('.opc-note-toast')],clearToasts=()=>toasts().forEach(t=>t.remove());
+    const openNote=(key,text='',extra={})=>{localStorage.removeItem('opc_note_draft_v1:'+key);
+      return E.open({title:'📝 Note · '+(key || 'no key'),subtitle:'Where it is',text,key,context:{item:key},save:keyedSaver(key),afterSave:()=>afterSaves.push(key),...extra});};
+    const ras=(choice='refine')=>{tap($('.opc-note-ras'));tap($('.opc-note-ras-'+choice));};
+    // The Refine's call is made once its (refused) conversation read has answered.
+    const callsReach=async n=>{for(let i=0;i<200&&calls.length<n;i++)await sleep(5);await sleep(5);};
+    E.configure({awake:()=>{awake++;return()=>{released++;};}});
+    // Item notes here read no conversation (the read answers 404: the note alone goes, as with an older server).
+    globalThis.fetch=()=>Promise.resolve(json(404,{error:'missing'}));
+    await workflow('RA&S: the button and its menu',async()=>{
+      openNote('item:ras-menu','a note');
+      const end=[...$('.opc-note-end').children].map(n=>n.matches('.opc-note-ras-slot')?n.querySelector('.opc-note-ras').textContent:n.textContent);
+      check('RA&S sits between Cancel and Save; Refine · After --- · Undo and Cancel · Save are as they were '+JSON.stringify(end),
+        JSON.stringify(end)==='["Cancel","RA&S","Save"]'&&[...$('.opc-note-tools').children].map(n=>n.textContent).join('|')==='Refine|After ---|Undo'&&
+        $('.opc-note-ras').getAttribute('aria-haspopup')==='menu'&&$('.opc-note-ras-menu').hidden);
+      check('RA&S and its two choices keep the box\'s focus (their pointerdown is held)',press($('.opc-note-ras'))&&press($('.opc-note-ras-refine'))&&press($('.opc-note-ras-break')));
+      tap($('.opc-note-ras'));
+      const items=[...$('.opc-note-ras-menu').querySelectorAll('[role="menuitem"]')].map(b=>b.firstChild.textContent+' / '+b.querySelector('small').textContent);
+      check('a tap on RA&S opens its menu: Refine, then Save · After ---, then Save, the main box\'s two passages '+JSON.stringify(items),
+        !$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').getAttribute('aria-expanded')==='true'&&
+        JSON.stringify(items)==='["Refine, then Save / The selection, else the whole note","After ---, then Save / The text after the last ---, else the whole note"]');
+      box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
+      check('Escape closes the menu only; the window stays',!!editor()&&$('.opc-note-ras-menu').hidden);
+      tap($('.opc-note-ras'));tap($('.opc-note-ras'));
+      const toggled=$('.opc-note-ras-menu').hidden;tap($('.opc-note-ras'));press(box());
+      check('RA&S again, or a press elsewhere in the window, closes it',toggled&&$('.opc-note-ras-menu').hidden&&!!editor());
+      tap($('.opc-note-cancel'));
+    });
+    await workflow('RA&S closes at once and saves in the background',async()=>{
+      landed.length=0;afterSaves.length=0;awake=0;released=0;const before=calls.length;
+      openNote('item:ras-one','the saved note');type('um the first note');ras('refine');await callsReach(before+1);
+      const call=calls[before];
+      check('Refine, then Save: the window closes at once, as though saved (its afterSave ran), the text kept on this device; the Refine runs, nothing saved yet',
+        !editor()&&JSON.stringify(afterSaves)==='["item:ras-one"]'&&calls.length===before+1&&call.options.user===expected('um the first note','','',{kind:'item'})&&
+        draftOf('item:ras-one')?.text==='um the first note'&&draftOf('item:ras-one').base==='the saved note'&&landed.length===0&&
+        JSON.stringify(E.pending())==='["item:ras-one"]'&&awake===1&&released===0&&!toasts().length);
+      call.resolve({text:'The first note.\n'});await sleep(10);
+      check('…its applied result is saved for the note it began on, then its copy on this device goes; the screen hold is released; no toast',
+        JSON.stringify(landed)==='[{"key":"item:ras-one","text":"The first note."}]'&&!draftOf('item:ras-one')&&!E.pending().length&&released===1&&!toasts().length&&
+        JSON.stringify(afterSaves)==='["item:ras-one"]');
+    });
+    await workflow('RA&S: two notes at once, and the same note while its run is on its way',async()=>{
+      landed.length=0;clearToasts();const before=calls.length;
+      openNote('item:ras-two','');type('um second note');ras('refine');await callsReach(before+1);
+      openNote('item:ras-three','');type('Kept part.\n---\num third note');box().setSelectionRange(box().value.length,box().value.length);ras('break');await callsReach(before+2);
+      const [two,three]=[calls[before],calls[before+1]];
+      check('two notes refine at once, each with its own passage (After ---, then Save: the part after the last --- line)',
+        !editor()&&calls.length===before+2&&two.options.user===expected('um second note','','',{kind:'item'})&&
+        three.options.user===expected('um third note','Kept part.\n---\n','',{kind:'item'})&&JSON.stringify(E.pending())==='["item:ras-two","item:ras-three"]');
+      const opened=E.open({title:'📝 Note · again',text:'',key:'item:ras-two',save:keyedSaver('item:ras-two')});
+      check('the same note does not open while its RA&S is on its way: a note over the page says so; its text stays on this device',
+        opened===false&&!editor()&&toasts().length===1&&toasts()[0].dataset.error==='false'&&
+        /📝 Note · item:ras-two \(Where it is\) is still being refined and saved \(RA&S\); open it again once it has saved\./.test(toasts()[0].textContent)&&
+        draftOf('item:ras-two')?.text==='um second note');
+      three.resolve({text:'Third note.'});await sleep(10);two.resolve({text:'Second note.'});await sleep(10);
+      check('…each lands for its own note, in whatever order its Refine finishes '+JSON.stringify(landed),
+        JSON.stringify(landed)==='[{"key":"item:ras-three","text":"Kept part.\\n---\\nThird note."},{"key":"item:ras-two","text":"Second note."}]'&&
+        !draftOf('item:ras-two')&&!draftOf('item:ras-three')&&!E.pending().length);
+      check('once it has saved, the note opens again',openNote('item:ras-two','Second note.')&&box().value==='Second note.'&&!$('.opc-note-restored'));
+      tap($('.opc-note-cancel'));clearToasts();
+    });
+    await workflow('RA&S: a failed Refine, then a failed save, in the background',async()=>{
+      landed.length=0;clearToasts();
+      let n=calls.length;openNote('item:ras-fail','saved before');type('um failing note');ras('refine');await callsReach(n+1);
+      calls.at(-1).reject(Object.assign(new Error('HTTP 529'),{status:529}));await sleep(10);
+      const t=toasts()[0];
+      check('a failed Refine is never silent: an error note over the page names the note and says nothing was saved; the text stays on this device '+(t?.textContent || ''),
+        toasts().length===1&&t.dataset.error==='true'&&t.getAttribute('role')==='alert'&&
+        /Refine & Save stopped · 📝 Note · item:ras-fail \(Where it is\): Refine failed: HTTP 529\. Nothing was saved; your text is kept on this device\./.test(t.textContent)&&
+        landed.length===0&&draftOf('item:ras-fail')?.text==='um failing note'&&!E.pending().length);
+      tap(t.querySelector('.opc-note-toast-open'));
+      check('its Open brings the note\'s window back with the text offered back from this device',!toasts().length&&box()?.value==='um failing note'&&
+        /Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent || ''));
+      saveAnswer=()=>Promise.reject(new Error('disk full'));n=calls.length;ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Failing note.'});await sleep(10);
+      const s=toasts()[0];
+      check('a failed save after an applied Refine: an error note naming the note, the refined text kept on this device '+(s?.textContent || ''),
+        !editor()&&toasts().length===1&&s.dataset.error==='true'&&JSON.stringify(landed)==='[{"key":"item:ras-fail","text":"Failing note."}]'&&
+        /Refine & Save · 📝 Note · item:ras-fail \(Where it is\): refined, but not saved: disk full\. The refined text is kept on this device\./.test(s.textContent)&&
+        draftOf('item:ras-fail')?.text==='Failing note.'&&draftOf('item:ras-fail').base==='saved before');
+      saveAnswer=()=>true;tap(s.querySelector('.opc-note-toast-dismiss'));
+      E.open({title:'t',text:'saved before',key:'item:ras-fail',save:keyedSaver('item:ras-fail')});
+      check('…the note reopens with the refined text offered back',!toasts().length&&box().value==='Failing note.'&&!!$('.opc-note-restored'));
+      tap($('.opc-note-cancel'));
+    });
+    await workflow('RA&S: Refine\'s own checks stop it in the window, saving nothing',async()=>{
+      landed.length=0;afterSaves.length=0;const before=calls.length;localStorage.removeItem('refine_anthropic_api_key');
+      openNote('item:ras-nokey','');type('a note to clean');ras('refine');await sleep(5);
+      check('no Refine key: the window stays, says so and that nothing was saved; no call, no save, no afterSave '+status(),
+        !!editor()&&calls.length===before&&!landed.length&&!afterSaves.length&&!E.pending().length&&$('.opc-note-status').dataset.error==='true'&&
+        /^Refine & Save stopped · Refine isn’t set up on this device yet: .* Nothing was saved\.$/.test(status())&&$('.opc-note-ras').textContent==='RA&S');
+      localStorage.setItem('refine_anthropic_api_key','sk-test');type('');ras('break');
+      check('an empty note: nothing to Refine, nothing saved',!!editor()&&/^Refine & Save stopped · Nothing to Refine yet\. Nothing was saved\.$/.test(status())&&!landed.length);
+      tap($('.opc-note-cancel'));
+    });
+    await workflow('RA&S in the window (a note with no key, or a device that would not keep its text)',async()=>{
+      landed.length=0;afterSaves.length=0;awake=0;released=0;
+      E.open({title:'no key',text:'',save:keyedSaver(null),afterSave:()=>afterSaves.push('none')});type('um keyless');ras('refine');await sleep(5);
+      check('with no key it runs in the window: RA&S reads Cancel, Refine and After --- wait, Save waits, the box is read-only',
+        !!editor()&&$('.opc-note-ras').textContent==='Cancel'&&!$('.opc-note-ras').disabled&&$('.opc-note-refine').textContent==='Refine'&&$('.opc-note-refine').disabled&&
+        $('.opc-note-after').disabled&&$('.opc-note-save').disabled&&box().readOnly&&$('.opc-note-ras-menu').hidden&&/Refining the whole note/.test(status())&&awake===1);
+      calls.at(-1).resolve({text:'Keyless.'});await sleep(10);
+      check('…an applied result is saved by the ordinary Save, which closes the window and runs afterSave',
+        !editor()&&JSON.stringify(landed)==='[{"key":null,"text":"Keyless."}]'&&JSON.stringify(afterSaves)==='["none"]'&&released===1);
+      E.open({title:'no key',text:'',save:keyedSaver(null)});type('um cancel me');ras('refine');await sleep(5);const cancelled=calls.at(-1);tap($('.opc-note-ras'));await sleep(5);
+      check('a tap on its Cancel cancels the Refine; nothing is saved and it says so',cancelled.options.signal.aborted&&!!editor()&&landed.length===1&&box().value==='um cancel me'&&
+        status()==='Refine & Save stopped · Refine cancelled; your note is unchanged. Nothing was saved.'&&$('.opc-note-ras').textContent==='RA&S'&&!box().readOnly);
+      ras('break');await sleep(5);calls.at(-1).reject(Object.assign(new Error('HTTP 500'),{status:500}));await sleep(5);
+      check('a failed Refine saves nothing and says so',!!editor()&&landed.length===1&&$('.opc-note-status').dataset.error==='true'&&
+        status()==='Refine & Save stopped · Refine failed: HTTP 500 · your note is unchanged. Nothing was saved.');
+      saveAnswer=()=>false;ras('refine');await sleep(5);calls.at(-1).resolve({text:'Cancel me.'});await sleep(10);
+      check('an applied Refine whose save fails keeps the window open with the refined text, as Save does',!!editor()&&box().value==='Cancel me.'&&
+        landed.length===2&&/Not saved: not saved · your text is kept here/.test(status())&&!box().readOnly&&!$('.opc-note-save').disabled);
+      saveAnswer=()=>true;tap($('.opc-note-cancel'));
+      // A device whose storage refuses the note's copy: RA&S stays in the window, so the text is never only in a closed one.
+      const realSet=Storage.prototype.setItem;
+      Storage.prototype.setItem=function(k,v){if(String(k).startsWith('opc_note_draft_v1:'))throw new DOMException('full','QuotaExceededError');return realSet.call(this,k,v);};
+      try{
+        const n=calls.length;openNote('item:ras-full','saved');type('um storage full');ras('refine');await callsReach(n+1);
+        check('storage refusing the copy: RA&S runs in the window instead (Cancel), nothing closes',!!editor()&&$('.opc-note-ras').textContent==='Cancel'&&!E.pending().length);
+        calls.at(-1).resolve({text:'Storage full.'});await sleep(10);
+      }finally{Storage.prototype.setItem=realSet;}
+      check('…and saves as Save does',!editor()&&JSON.stringify(landed.at(-1))==='{"key":"item:ras-full","text":"Storage full."}');
+    });
+    globalThis.fetch=realFetch;clearToasts();
     localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }

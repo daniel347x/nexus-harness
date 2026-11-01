@@ -2286,7 +2286,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
   a text selection in the list to end. Below: **Show** (in conversation); **⧉ Manager** copies a Markdown block (what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key, the
   excerpt); **Note** opens the Edit Note window (`editNote`, below): a successful **Save** folds just that entry back to
-  its collapsed row with the saved note under its head, on desktop and phone. Cancel, Escape or a failed save leave it
+  its collapsed row with the saved note under its head, on desktop and phone (its **RA&S** folds it at once, the refined
+  note arriving under the head once it has saved). Cancel, Escape or a failed save leave it
   open; other entries, their readers, the list's scroll, filter and scope stay as they were. Notes edited from elsewhere
   do not open or close a list entry. **★ Unstar** keeps the entry listed, dimmed, until the
   list closes, its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
@@ -2316,7 +2317,25 @@ and focus goes into the box at once so the keyboard comes up. **Desktop:** a lar
 multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
 why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the ★ list's own Escape) and closes it
 keeping unsaved text; Ctrl/⌘+Enter saves. Unsaved text stays on that device (localStorage, per note) until Save or Cancel,
-and the next open offers it back, saying so.
+and the next open offers it back, saying so. A caller's after-save step (`open`'s `afterSave`: the ★ list's Note folds its
+entry, a whole read's 📝/✎ close that full view) runs once Save has succeeded, never on Cancel, Escape or a failure.
+
+**RA&S** (Refine & Save, between Cancel and Save: the main box's Refine & Send for a note, `refineAndSave`) does Refine and
+Save in one tap. Its menu has the main box's two choices: **Refine, then Save** (the selection, else the whole note) and
+**After ---, then Save** (the selection, else the text after the last `---` line, else the whole note). It refines with
+the window's own Refine (below) and saves with the note's own Save, only once Refine has applied its result. **The window
+closes at once**, as though Save were tapped (the caller's after-save runs then), and the note is refined and saved in
+the background (`inBackground`), so the next note can be started meanwhile: any number of notes at once, each saved to
+the note it began on, the Refine reading that note's own context as the window's Refine does. Its text stays on the device
+(the note's unsaved copy, the refined text once Refine has applied it) until the save succeeds, so a reload or a closed
+page simply ends the run and the next open of that note offers the text back. A failed Refine or save is never silent: an
+error note at the top of the screen names the note and says what was kept (it stays until its ×), with **Open** to bring
+that note back with its text. While a note's run is on its way the note does not open again (a note at the top says it is
+still being refined and saved); notes on other items open as ever. Refine's own stops (no Refine key, nothing to refine)
+keep the window open and say that nothing was saved. A note with no key, or on a device whose storage refuses its copy,
+runs RA&S in the window instead: RA&S reads **Cancel** while it refines (a tap cancels), the box is read-only, then Save
+closes it as Save does. On the phone the screen is held awake meanwhile, as for the main box's RA&S (`holdScreenAwake`,
+through `configure({awake})`). No confirmation.
 
 **Refine** in the window cleans the selection, or the whole note; **After ---** only the part after the last `---` line
 (the shared passage rule, `opcRefineCore.passage`, also behind the phone's and desktop's own Refine). For a starred (or
@@ -2342,7 +2361,7 @@ not clear at a glance, section headings rarely, none when formatting already doe
 of the lead-heading rule. The one-hour cache breakpoint sits at the end of the noted item, so a second Refine of the same
 note reads the history and the item from the cache. Then `callWithRetry` with the saved provider, model, key and thinking (the
 desktop editor's own settings when the page has them, `opcRefineSettings`). The box is read-only while it runs and the
-pressed button reads **Cancel Refine**; one **Undo** (then Redo) swaps back. Nothing is saved until Save, and there is no
+pressed button reads **Cancel Refine**; one **Undo** (then Redo) swaps back. Nothing is saved until Save (or RA&S), and there is no
 Send. With no key it says plainly that Refine is not set up and where the key goes (phone: Chat → Refine setup; desktop:
 the editor's ⚙ Refine settings).
 
@@ -3339,7 +3358,7 @@ message, Dan's or the round's reply: the ★ list's reader (`item-stars.js` `rea
 screen over the sheet (`#m-stars`, lent for it), **Rendered · Source**, **Wrap**, **Copy**, the item's ☆, 📝 and note
 with ✎, so adding or editing a note is comfortable there. A successful **Save** from this full view's **📝** or **✎**
 closes the full view, returning to the rounds list where it was, with the new note on that row (desktop: the row focused
-again, as with Close). Cancel, Escape in the Edit Note window or a failed save leave the full view open; a failed save
+again, as with Close); its **RA&S** closes it at once, the refined note showing on the row once it has saved. Cancel, Escape in the Edit Note window or a failed save leave the full view open; a failed save
 keeps the window and its text with the reason. A late Save from a closed or replaced full view closes nothing else.
 **Close** or **Escape** (the Edit Note window's Escape first) also returns to the list exactly as it was. The list's
 scroll, ★ filter and other rows stay as they were; conversation notes and ⤢ Expand are unchanged.
@@ -3913,7 +3932,14 @@ context, NOTE MODE alone; an item's note with its own conversation read once, th
 at the noted item, the status line's size, the item without its conversation, a failed read falling back, Cancel during
 the read; a session's note with its whole conversation read by its session key, conversation then NOTE MODE naming the
 session, the main Refine's cache breakpoint, and a failed or empty read sending today's session-note request),
-Cancel, Undo/Redo and the no-key warning, with the model call stubbed. `item-stars` adds the ★ list's note rendered as Markdown under the entry's head (a heading, a list, its link opening in a new tab
+Cancel, Undo/Redo and the no-key warning, with the model call stubbed; and RA&S: its place and menu (Escape and a press
+elsewhere closing only the menu), the window closing at once with its afterSave and the text kept on the device, the
+applied result saved for the note it began on and the copy then dropped, two notes at once landing in either order, the
+same note refused while its run is on its way, a failed Refine and a failed save each toasting by name with Open bringing
+the text back, Refine's own stops saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
+a failure, a failed save keeping the window. `item-stars` adds the ★ list's Note → RA&S folding its entry at once (phone,
+the Programs frame's parent editor, desktop) and `rounds-list` a whole read's 📝 → RA&S closing that full view at once,
+each then showing the refined note. `item-stars` adds the ★ list's note rendered as Markdown under the entry's head (a heading, a list, its link opening in a new tab
 without toggling the entry, a plain tap toggling it), Note in the ★ list (multi-line,
 the list repainting under the window, an unstarred entry's note, ⧉ Manager's indented note, the keyboard-up viewport).
 `conversation-notes` checks the note lines in the actual `/m` and desktop viewer: a store change alone showing, changing and
