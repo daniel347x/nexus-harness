@@ -210,7 +210,7 @@ def test_manual_cli_forwards_force_and_never_reads_chatgpt_for_a_named_claude(mo
                         ({"ok": False, "rate_limited": True, "retry_at": NOW + 500}, None))
     monkeypatch.setattr(usage, "chatgpt_account_usage", lambda **kw: pytest.fail("Claude-only"))
     assert usage.main(["--account", "work", "--refresh", "--json"]) == 1
-    assert seen == [("work", {"force": True})]
+    assert seen == [("work", {"force": True, "renew": True})]
     assert json.loads(capsys.readouterr().out)["claude"]["retry_at"] == NOW + 500
 
 
@@ -307,3 +307,179 @@ def test_missing_or_expired_login_retains_independent_banked_snapshot(tmp_path, 
     assert not result["ok"] and not result.get("windows")
     assert result["reset_credits"] == [] and result["reset_credits_stale"]
     assert result["reset_credits_age_seconds"] == 120
+
+
+def expire(credentials, at=NOW, refresh='NEVER-PRINT-REFRESH'):
+    document = json.loads(credentials.read_text())
+    document['claudeAiOauth'].update(expiresAt=at * 1000, refreshToken=refresh)
+    credentials.write_text(json.dumps(document))
+
+
+@pytest.mark.parametrize('force', [False, True])
+def test_local_expiry_never_stamps_attempt_and_recovery_never_replays_old_error(tmp_path, force):
+    credentials, account, cache = setup(tmp_path)
+    call(credentials, account, cache, success([]))
+    expire(credentials)
+    failed = call(credentials, account, cache, lambda *a: pytest.fail('local expiry sent no GET'), NOW + 120)
+    state = json.loads(next(cache.glob('*.json')).read_text())
+    assert state['attempted_at'] == NOW, 'a local expiry is not a request attempt'
+    assert failed['stale'] and failed['windows'][0]['percent'] == 12
+    expire(credentials, NOW + 100000)
+    calls = []
+    recovered = call(credentials, account, cache, success(calls), NOW + 121, force=force)
+    assert recovered['ok'] and not recovered['stale']
+    assert recovered['observed_at'] == NOW + 121
+    assert calls[0] == usage.CLAUDE_USAGE_URL
+
+
+@pytest.mark.parametrize('force', [False, True])
+def test_preupgrade_expiry_attempt_is_not_replayed_after_native_renewal(tmp_path, force):
+    credentials, account, cache = setup(tmp_path)
+    call(credentials, account, cache, success([]))
+    path = next(cache.glob('*.json'))
+    state = json.loads(path.read_text())
+    state.update(attempted_at=NOW + 120, latest={'ok': False,
+        'error': "Claude Code's OAuth token expired at Thu 06:12 (Claude Code renews it on its next call)"})
+    path.write_text(json.dumps(state))  # old writer stamped a local check; native token is already valid
+    calls = []
+    result = call(credentials, account, cache, success(calls), NOW + 121, force=force)
+    assert result['ok'] and not result['stale'] and result['observed_at'] == NOW + 121
+    assert calls[0] == usage.CLAUDE_USAGE_URL
+
+
+@pytest.mark.parametrize('config_dir', [None, 'work-login'])
+def test_deliberate_refresh_renews_only_its_native_folder_then_bypasses_recent_failure(tmp_path, monkeypatch, config_dir):
+    credentials, account, cache = setup(tmp_path)
+    if config_dir:
+        account.update(label='work', config_dir=str(tmp_path / config_dir))
+    monkeypatch.setenv('CLAUDE_CONFIG_DIR', '/some/other/agent-login')
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'NEVER-PRINT-INHERITED-KEY')
+    monkeypatch.setenv('CLAUDE_CODE_OAUTH_TOKEN', 'NEVER-PRINT-INHERITED-TOKEN')
+    monkeypatch.setattr(usage, 'CLAUDE_CACHE_DIR', tmp_path / 'private-state')
+    call(credentials, account, cache, success([]))
+    expire(credentials)
+    call(credentials, account, cache, lambda *a: pytest.fail('expired'), NOW + 120)
+    spawns = []
+
+    def native(argv, **kw):
+        spawns.append((argv, kw))
+        expire(credentials, NOW + 100000)
+        return type('Result', (), {'returncode': 0})()
+
+    monkeypatch.setattr(usage.subprocess, 'run', native)
+    calls = []
+    result = call(credentials, account, cache, success(calls), NOW + 121, force=True, renew=True)
+    assert result['ok'] and not result['stale'] and result['account']['label'] == account['label']
+    assert result['observed_at'] == NOW + 121 and calls[0] == usage.CLAUDE_USAGE_URL
+    assert len(spawns) == 1
+    argv, kw = spawns[0]
+    assert argv[1:3] == ['-p', '/context'] and '--bare' not in argv
+    for flag in ('--safe-mode', '--no-session-persistence', '--strict-mcp-config', '--no-chrome'):
+        assert flag in argv
+    assert argv[argv.index('--tools') + 1] == ''
+    assert argv[argv.index('--setting-sources') + 1] == ''
+    assert json.loads(argv[argv.index('--settings') + 1])['disableAllHooks'] is True
+    assert json.loads(argv[argv.index('--mcp-config') + 1]) == {'mcpServers': {}}
+    assert kw['env'].get('CLAUDE_CONFIG_DIR') == account.get('config_dir')
+    assert 'ANTHROPIC_API_KEY' not in kw['env'] and 'CLAUDE_CODE_OAUTH_TOKEN' not in kw['env']
+    assert kw['stdin'] == kw['stdout'] == kw['stderr'] == usage.subprocess.DEVNULL
+    assert kw['timeout'] == 45
+    assert 'NEVER-PRINT' not in next(cache.glob('*.json')).read_text()
+    # A second deliberate click on a now-healthy token still obeys the existing request gap.
+    again = call(credentials, account, cache, success(calls), NOW + 122, force=True, renew=True)
+    assert again['observed_at'] == NOW + 121 and len(spawns) == 1 and len(calls) == 2
+
+
+@pytest.mark.parametrize('remaining,expected', [(-1, 1), (0, 1), (299, 1), (300, 1), (301, 0)])
+def test_native_renewal_is_due_only_within_five_minutes(tmp_path, monkeypatch, remaining, expected):
+    credentials, account, cache = setup(tmp_path)
+    expire(credentials, NOW + remaining)
+    monkeypatch.setattr(usage, 'CLAUDE_CACHE_DIR', tmp_path / 'private-state')
+    spawns = []
+
+    def native(*args, **kw):
+        spawns.append(True)
+        expire(credentials, NOW + 100000)
+
+    monkeypatch.setattr(usage.subprocess, 'run', native)
+    assert call(credentials, account, cache, success([]), force=True, renew=True)['ok']
+    assert len(spawns) == expected
+
+
+@pytest.mark.parametrize('force', [False, True])
+def test_automatic_and_force_only_reads_never_spawn_claude(tmp_path, monkeypatch, force):
+    credentials, account, cache = setup(tmp_path)
+    expire(credentials, NOW + 100)
+    monkeypatch.setattr(usage.subprocess, 'run', lambda *a, **k: pytest.fail('only deliberate renewal may spawn Claude'))
+    assert call(credentials, account, cache, success([]), force=force)['ok']
+    expire(credentials, NOW + 120)
+    result = call(credentials, account, cache, lambda *a: pytest.fail('expired'), NOW + 121, force=force)
+    assert not result['ok'] and result['local_auth_error'] and not result['needs_login']
+    assert '--refresh' in result['error']
+
+
+@pytest.mark.parametrize('refresh', ['', None])
+def test_missing_refresh_token_is_account_named_needs_login_with_historical_numbers(tmp_path, monkeypatch, refresh):
+    credentials, account, cache = setup(tmp_path)
+    call(credentials, account, cache, success([]))
+    expire(credentials, refresh=refresh)
+    monkeypatch.setattr(usage.subprocess, 'run', lambda *a, **k: pytest.fail('cannot renew without a refresh token'))
+    result = call(credentials, account, cache, lambda *a: pytest.fail('expired'), NOW + 120, force=True, renew=True)
+    assert not result['ok'] and result['needs_login'] and result['stale']
+    assert 'personal needs login' in result['error'] and 'no refresh token' in result['error']
+    assert result['windows'][0]['percent'] == 12 and result['observed_at'] == NOW
+    assert json.loads(next(cache.glob('*.json')).read_text())['attempted_at'] == NOW
+
+
+@pytest.mark.parametrize('clear_login', [False, True])
+def test_failed_native_renewal_is_needs_login_without_secret_diagnostics(tmp_path, monkeypatch, clear_login):
+    credentials, account, cache = setup(tmp_path)
+    call(credentials, account, cache, success([]))
+    expire(credentials)
+    monkeypatch.setattr(usage, 'CLAUDE_CACHE_DIR', tmp_path / 'private-state')
+
+    def failed(*a, **k):
+        if clear_login:
+            credentials.write_text('{}')  # native invalid_grant can clear its unusable stored login
+        raise RuntimeError('NEVER-PRINT-REFRESH')
+
+    monkeypatch.setattr(usage.subprocess, 'run', failed)
+    result = call(credentials, account, cache, lambda *a: pytest.fail('no token'), NOW + 120, force=True, renew=True)
+    assert result['needs_login'] and 'personal needs login' in result['error']
+    assert result['stale'] and result['windows'][0]['percent'] == 12
+    assert 'NEVER-PRINT' not in json.dumps(result)
+
+
+def test_a_native_save_is_adopted_even_if_the_local_command_then_times_out(tmp_path, monkeypatch):
+    credentials, account, cache = setup(tmp_path)
+    expire(credentials)
+    monkeypatch.setattr(usage, 'CLAUDE_CACHE_DIR', tmp_path / 'private-state')
+
+    def saved_then_failed(*a, **kw):
+        expire(credentials, NOW + 100000)
+        raise usage.subprocess.TimeoutExpired('native /context', 45)
+
+    monkeypatch.setattr(usage.subprocess, 'run', saved_then_failed)
+    assert call(credentials, account, cache, success([]), force=True, renew=True)['ok']
+
+
+def test_provider_backoff_prevents_even_a_deliberate_native_renewal(tmp_path, monkeypatch):
+    credentials, account, cache = setup(tmp_path)
+    call(credentials, account, cache, success([]))
+
+    def limited(*a):
+        raise usage.UsageHTTPError(429, retry_after=600)
+
+    call(credentials, account, cache, limited, NOW + 120)
+    expire(credentials)
+    monkeypatch.setattr(usage.subprocess, 'run', lambda *a, **k: pytest.fail('provider backoff wins'))
+    result = call(credentials, account, cache, lambda *a: pytest.fail('provider backoff wins'),
+                  NOW + 121, force=True, renew=True)
+    assert result['retry_at'] == NOW + 720 and result['windows'][0]['percent'] == 12
+
+
+def test_refresh_only_cli_is_a_nonrenewing_force_read(monkeypatch, capsys):
+    seen = []
+    monkeypatch.setattr(usage, 'account_usage', lambda label, **kw: seen.append((label, kw)) or ({'ok': True}, None))
+    assert usage.main(['--account', 'work', '--refresh-only', '--json']) == 0
+    assert seen == [('work', {'force': True})]

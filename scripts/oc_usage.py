@@ -19,8 +19,11 @@ Spends no model quota on either side:
     All callers (pane and CLI) share one private identity-keyed snapshot: ordinary quota TTL 120s, banked resets
     1h, an interprocess lock and persistent 429 Retry-After/backoff (shared across readers per account/endpoint).
     Primary quota is read first; its 429 stops all GETs, while a secondary banked-only 429 never hides healthy quota.
-    --refresh deliberately asks for both after
-    the existing 30s minimum, never through a provider backoff. A failed refresh keeps last-good windows explicitly
+    --refresh deliberately renews an expired/near-expiry login through that account's own native Claude Code
+    /context command (no model turn, hooks, user plugins, MCP or saved session), then reads both endpoints.
+    --refresh-only asks for the readings without starting Claude; automatic callers use it instead. The existing
+    30s request minimum remains, except after a renewal/local-auth recovery; provider backoff always wins.
+    A failed refresh keeps last-good windows explicitly
     historical with their original observed_at/age_seconds; it never restamps old quota as current.
     If that call is impossible, it falls back to the host's newest native rate-limit frame for that SAME account
     (oc_backend.quota_line: five-hour and seven-day only, no Fable). Banked limit resets come from a second GET,
@@ -64,6 +67,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -394,14 +398,86 @@ def _claude_backoff(count: int, retry_after: float | None) -> float:
 
 
 # @beacon[
+#   id=oc-usage@claude_login,
+#   slice_labels=opc-basic,opc-claude-seats,opc-pane,
+#   kind=ast,
+#   comment=Read one Claude login; only an explicit renewal runs its native zero-turn /context with sanitized account-local auth and customizations disabled. Claude Code alone owns locks and credential writes; missing/failed renewal is an account-named needs-login reading, never a prompt or switch.,
+# ]
+def claude_login(path: Path, selected: dict, now: float, renew: bool = False) -> tuple[dict, dict | None, bool]:
+    """(OAuth in memory, local failure, renewed). Never POST or write Claude credentials ourselves."""
+    summary = oc_backend.account_summary(selected)
+    label = summary.get('label') or 'default'
+
+    def failure(reason, needs_login=True):
+        return {'ok': False, 'account': summary, 'local_auth_error': True, 'needs_login': needs_login,
+                'error': f"Claude account {label} needs login: {reason}" if needs_login else reason}
+
+    def stored():
+        oauth = json.loads(path.read_text())['claudeAiOauth']
+        if not isinstance(oauth, dict):
+            raise ValueError('no OAuth object')
+        return oauth
+
+    try:
+        oauth = stored()
+    except Exception:
+        return {}, failure('no usable Claude Code login'), False
+    expires = oauth.get('expiresAt')
+    due = isinstance(expires, (int, float)) and expires / 1000 <= now + 300
+    renewed = False
+    if renew and due:
+        if not isinstance(oauth.get('refreshToken'), str) or not oauth['refreshToken'].strip():
+            return oauth, failure('no refresh token'), False
+        from claude_headless.accounts import account_environment
+        from claude_headless.launch import CLI, sanitize_environment
+        env = account_environment(sanitize_environment(os.environ)[0], selected)
+        env.update(DISABLE_AUTOUPDATER='1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
+        try:
+            cwd = CLAUDE_CACHE_DIR / 'native-read'
+            cwd.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # --bare is deliberately NOT used: it disables OAuth. Safe mode retains native OAuth
+            # while skipping user/project hooks/plugins/instructions; no managed hooks are installed here.
+            subprocess.run([CLI, '-p', '/context', '--model', 'haiku', '--safe-mode',
+                            '--setting-sources', '', '--settings', '{"disableAllHooks":true}',
+                            '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '',
+                            '--no-chrome', '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
+                            '--no-session-persistence', '--output-format', 'json',
+                            '--system-prompt', 'Reply with exactly OK.'], env=env, cwd=cwd,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=45)
+        except Exception:
+            # A CLI diagnostic/exception can contain credentials: never publish or log it.
+            pass
+        try:
+            # Even a CLI that failed/timed out after its save may have renewed successfully.
+            # Native lock/CAS (or another native session) owns that result, not the exit code.
+            oauth = stored()
+            expires = oauth.get('expiresAt')
+            renewed = (isinstance(expires, (int, float)) and expires / 1000 > now + 300
+                       and isinstance(oauth.get('accessToken'), str) and bool(oauth['accessToken']))
+        except Exception:
+            return {}, failure('native renewal failed; no login was opened'), False
+        if not renewed:
+            return oauth, failure('native renewal did not produce a current token; no login was opened'), False
+    if not isinstance(oauth.get('accessToken'), str) or not oauth['accessToken']:
+        return oauth, failure('no access token'), renewed
+    if isinstance(expires, (int, float)) and expires / 1000 <= now:
+        if not oauth.get('refreshToken'):
+            return oauth, failure('no refresh token'), renewed
+        return oauth, failure(f"Claude account {label}: OAuth access token expired at {when(expires / 1000)}; "
+                              "press Refresh (CLI: --refresh) to renew it without switching accounts", False), renewed
+    return oauth, None, renewed
+
+
+# @beacon[
 #   id=oc-usage@shared_claude_usage,
 #   slice_labels=opc-basic,opc-claude-seats,opc-pane,
 #   kind=ast,
-#   comment=One private identity-keyed Claude snapshot across pane and CLI processes: flock coalesces callers, ordinary quota/banked TTLs 120s/1h and deliberate refresh 30s; primary 429 gates all reads, secondary banked 429 has its own shared Retry-After/backoff so healthy quota remains readable. Last-good ages survive failure and lock contention; never makes unlocked requests.,
+#   comment=One identity-keyed Claude snapshot: flock coalesces native deliberate renewal and endpoint reads; local auth failures never stamp a request attempt, and recovery bypasses stale admission gates once. Ordinary quota/banked TTLs 120s/1h and refresh 30s remain; primary and banked 429 backoffs always win, with historical figures retained.,
 # ]
 def _shared_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
-                         selected: dict, directory: Path, force: bool, fixed_now: bool) -> dict:
-    """Disk is the final network admission gate, including when the pane restarts or a CLI races it."""
+                         selected: dict, directory: Path, force: bool, fixed_now: bool, renew: bool = False) -> dict:
+    """Disk owns admission; only an actual GET stamps attempted_at, never a local expiry check."""
     import fcntl
     summary = oc_backend.account_summary(selected)
     identity = str(selected.get("identity") or ("folder:" + str(path.resolve().parent)))
@@ -429,6 +505,21 @@ def _shared_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str 
                     state = candidate
             except (OSError, ValueError):
                 pass
+            if state.get("retry_at", 0) > now:
+                return _claude_cached_snapshot(state, summary, now)
+            oauth, local_error, renewed = claude_login(path, selected, now, renew=renew)
+            latest = state.get('latest') or {}
+            # Accept old-format local failures too: a pre-upgrade expiry check stamped attempted_at
+            # even though it sent nothing. A now-valid login must not replay that failure for 120/30s.
+            recovered = (local_error is None and (latest.get('local_auth_error') or
+                         str(latest.get('error', '')).startswith(("Claude Code's OAuth token expired at ",
+                                                                'no Claude Code login in '))))
+            if local_error is not None:
+                state.update(identity=identity, latest=local_error)
+                _atomic_private(cache, (json.dumps(state) + '\n').encode())
+                return _claude_cached_snapshot(state, summary, now)
+            if not fixed_now:
+                now = time.time()
             attempted = state.get("attempted_at")
             good = state.get("last_good") or {}
             observed = good.get("observed_at")
@@ -436,7 +527,7 @@ def _shared_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str 
             fresh = (not limited and isinstance(observed, (int, float)) and 0 <= now - observed <
                      (CLAUDE_MIN_GAP if force else CLAUDE_TTL))
             gap = isinstance(attempted, (int, float)) and now - attempted < (CLAUDE_MIN_GAP if force or limited else CLAUDE_TTL)
-            if state.get("retry_at", 0) > now or gap or fresh:
+            if not (renewed or recovered) and (gap or fresh):
                 return _claude_cached_snapshot(state, summary, now)
             state.update(identity=identity, attempted_at=now)
             # Record admission before I/O. A killed reader cannot cause immediate retries by every caller.
@@ -450,7 +541,7 @@ def _shared_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str 
                 banked = copy.deepcopy(state.get("banked") or {"reset_credits": None})
                 banked.update(reset_credits_rate_limited=True, reset_credits_retry_at=state["banked_retry_at"])
             try:
-                reading = _read_claude_usage(fetch, path, now, cli_version, selected, _banked=banked)
+                reading = _read_claude_usage(fetch, path, now, cli_version, selected, _banked=banked, _oauth=oauth)
             except Exception as error:
                 reading = {"ok": False, "error": "Claude usage response unavailable (" + type(error).__name__ + ")"}
             if not fixed_now:
@@ -532,15 +623,16 @@ def _claude_resets(data: Any, now: float) -> tuple[list[dict] | None, str | None
 #   id=oc-usage@claude_usage,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Claude Max quota from one identity-keyed cross-process snapshot for pane and CLI; ordinary quota/banked TTLs 120s/1h, deliberate refresh 30s, shared Retry-After/backoff per primary/banked endpoint. Secondary banked limits cannot starve healthy quota; failures retain historical windows and their real age, never renew credentials.,
+#   comment=Claude Max quota from the shared per-identity snapshot/backoff; only explicit renew asks Claude Code's account-scoped zero-turn /context to renew a due token. Ordinary/programmatic force reads never spawn Claude, local failures keep their real age and renewal cannot replay a gated old expiry error.,
 # ]
 def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: float | None = None,
                  cli_version: str | None = None, account: dict | None = None, *,
-                 cache_dir=_CLAUDE_CACHE_DEFAULT, force: bool = False) -> dict:
+                  cache_dir=_CLAUDE_CACHE_DEFAULT, force: bool = False, renew: bool = False) -> dict:
     """One account's quota, with persistent shared admission for real endpoint callers.
 
     Injected fetches remain uncached unless cache_dir is supplied (offline fixtures); cache_dir=None
     explicitly disables caching. Failure keeps same-identity last-good windows marked stale, not current.
+    ``force`` shortens request TTL only; ``renew`` is the separate deliberate-native-call signal.
     """
     missing_account = {"label": None, "epoch": None, "identity": None}
     try:
@@ -554,8 +646,10 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: 
         cache_dir = CLAUDE_CACHE_DIR if fetch is http_json else None
     if cache_dir is not None:
         return _shared_claude_usage(fetch, path, time.time() if now is None else now, cli_version,
-                                    selected, Path(cache_dir), force, fixed_now=now is not None)
-    return _read_claude_usage(fetch, path, time.time() if now is None else now, cli_version, selected)
+                                    selected, Path(cache_dir), force, fixed_now=now is not None, renew=renew)
+    now = time.time() if now is None else now
+    oauth, failure, _ = claude_login(path, selected, now, renew=renew)
+    return failure if failure is not None else _read_claude_usage(fetch, path, now, cli_version, selected, _oauth=oauth)
 
 
 def _retired_five_hour(window: dict, now: float) -> bool:
@@ -570,18 +664,15 @@ def _retired_five_hour(window: dict, now: float) -> bool:
 
 
 def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
-                       selected: dict, _banked: dict | None = None) -> dict:
-    """Primary quota first; its 429 stops further GETs, while secondary banked limits cannot hide healthy quota."""
+                       selected: dict, _banked: dict | None = None, _oauth: dict | None = None) -> dict:
+    """Read with a locally valid login; primary 429 stops GETs, banked-only limits keep healthy quota."""
     summary = oc_backend.account_summary(selected)
-    try:
-        oauth = json.loads(path.read_text())["claudeAiOauth"]
-        token = oauth["accessToken"]
-    except Exception as e:  # noqa: BLE001
-        return {"ok": False, "error": f"no Claude Code login in {path} ({type(e).__name__})", "account": summary}
-    expires = oauth.get("expiresAt")
-    if isinstance(expires, (int, float)) and expires / 1000 <= now:
-        return {"ok": False, "error": f"Claude Code's OAuth token expired at {when(expires / 1000)} "
-                                      "(Claude Code renews it on its next call)", "account": summary}
+    oauth = _oauth
+    if oauth is None:
+        oauth, failure, _ = claude_login(path, selected, now)
+        if failure is not None:
+            return failure
+    token = oauth['accessToken']
     headers = {"Authorization": f"Bearer {token}", "anthropic-beta": "oauth-2025-04-20",
                "Accept": "application/json", "Content-Type": "application/json"}
     quota_error = None
@@ -665,11 +756,11 @@ def claude_frame_line(rows: list[dict] | None = None, account: dict | None = Non
 #   id=oc-usage@account_usage,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Named Claude quota without selection or ChatGPT reads: resolve the label against native logins, then reuse the same identity-keyed cache and 429 backoff as the active view and CLI; force requests the existing 30s minimum only outside provider backoff; failed reads fall back only to that account's host frames.,
+#   comment=Resolve one named Claude login without selection/GPT reads and reuse its shared cache/backoff; force only shortens read TTL, explicit renew alone invokes native /context. Failed or missing renewal is account-named needs login, and fallback frames belong only to that account.,
 # ]
 def account_usage(label: str, fetch: Fetch = http_json, now: float | None = None,
                   cli_version: str | None = None, rows: list[dict] | None = None, *,
-                  force: bool = False) -> tuple[dict, str | None]:
+                  force: bool = False, renew: bool = False) -> tuple[dict, str | None]:
     """(reading, frame_line) for ONE named Claude account, whether or not it is selected.
 
     The label is resolved against the live native logins, then `claude_usage` reads that account's own login folder
@@ -678,8 +769,12 @@ def account_usage(label: str, fetch: Fetch = http_json, now: float | None = None
     try:
         account = oc_backend.account_for_label(label)
     except oc_backend.SeatError as e:
+        if 'no enrolled native Max login currently holds' in str(e):
+            return {'ok': False, 'needs_login': True, 'local_auth_error': True,
+                    'error': f'Claude account {label} needs login: no usable enrolled native login',
+                    'account': {'label': label, 'epoch': None, 'identity': None}}, None
         return {"ok": False, "error": str(e), "account": {"label": label, "epoch": None, "identity": None}}, None
-    reading = claude_usage(fetch, now=now, cli_version=cli_version, account=account, force=force)
+    reading = claude_usage(fetch, now=now, cli_version=cli_version, account=account, force=force, renew=renew)
     frame = None if reading.get("ok") else claude_frame_line(rows=rows, account=account)
     return reading, frame
 
@@ -1085,7 +1180,7 @@ def _list_accounts(json_output: bool) -> int:
 #   id=oc-usage@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Subscription quota CLI: any enrolled Claude label shares its identity-keyed private cache and provider backoff with pane readers; --refresh requests a deliberate Claude refresh (30s minimum, never bypasses 429). ChatGPT account/renewal/list behavior remains independent; --json retains provenance and stale age, never tokens or OpenCode credential changes.,
+#   comment=Subscription quota CLI: --refresh deliberately renews a due Claude login with native zero-turn /context before reading; --refresh-only is the non-renewing force read for automatic callers. Shared endpoint TTLs/backoff and account provenance remain; GPT's independent Codex renewal and OpenCode credentials are untouched.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh usage", description=__doc__.split("\n\n")[0],
@@ -1103,10 +1198,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="with --provider chatgpt: list the configured accounts and OpenCode's live active one, "
                          "reading no quota")
     ap.add_argument("--json", action="store_true", help="print one JSON object instead of lines")
-    ap.add_argument("--refresh", action="store_true", help="deliberately refresh Claude quota/banked resets (30s minimum; returns cached during provider backoff)")
+    ap.add_argument("--refresh", action="store_true", help="deliberately renew a due Claude login with native /context and refresh quota/banked resets; never bypasses provider backoff")
+    ap.add_argument("--refresh-only", action="store_true", help="refresh Claude readings (30s minimum) without starting Claude or renewing its login; for automatic readers")
     ap.add_argument("--refresh-codex", action="store_true",
                     help="renew the Codex OAuth of the ChatGPT account being read (ignored by a Claude-only read)")
     args = ap.parse_args(argv)
+    claude_options = ({'force': True, **({'renew': True} if args.refresh else {})}
+                      if args.refresh or args.refresh_only else {})
     if args.list_accounts:
         if args.provider != "chatgpt":
             ap.error("--list-accounts needs --provider chatgpt")
@@ -1124,9 +1222,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if reading.get("ok") else 1
     if args.provider == "claude" or (args.provider is None and args.account is not None):
         if args.account is not None:
-            claude, frame = account_usage(args.account, **({"force": True} if args.refresh else {}))
+            claude, frame = account_usage(args.account, **claude_options)
         else:
-            claude = claude_usage(**({"force": True} if args.refresh else {}))
+            claude = claude_usage(**claude_options)
             frame = None if claude.get("ok") else claude_frame_line()
         if args.json:
             payload = {"claude": claude, "chatgpt": None, "claude_frame_line": frame}
@@ -1136,7 +1234,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("\n".join(render(claude, None, frame)))
         return 0 if claude.get("ok") else 1
-    claude, chatgpt = claude_usage(**({"force": True} if args.refresh else {})), chatgpt_account_usage(force_refresh=args.refresh_codex)
+    claude, chatgpt = claude_usage(**claude_options), chatgpt_account_usage(force_refresh=args.refresh_codex)
     frame = None if claude.get("ok") else claude_frame_line()
     if args.json:
         print(json.dumps({"claude": claude, "chatgpt": chatgpt, "claude_frame_line": frame}, indent=1))

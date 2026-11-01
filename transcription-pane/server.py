@@ -19,7 +19,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/focus-request         the current request and its state (pane, or a CodeNomad page with ?watcherId=)
   POST /api/focus-request/claim   CodeNomad text/plain compare-and-claim {nonce, watcherId, visible}
   POST /api/focus-request/report  CodeNomad text/plain outcome {nonce, watcherId, code done|failed|no-tab, ...}
-  GET  /api/usage[?account=LABEL&refresh=1] cached allotments for any enrolled Claude label; one cache per login (the
+  GET  /api/usage[?account=LABEL&refresh=1&renew=1] cached allotments; explicit renew alone starts native Claude /context (the
                                   default view and the same named active label share it) beside an
                                   independent GPT cache; named views read only that Claude login;
                                   same origin policy as /m, read-only
@@ -243,7 +243,7 @@ _activity = PaneActivity()
 #   id=opc-pane@ReadingCache,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One bounded provider cache: refresh after provider plus pane age reaches the freshness threshold, or when a failed read's provider retry gate expires; never more often than MIN_GAP or before retry_at, even when forced. Failures retain the last good reading and its real age.,
+#   comment=One provider read cache with real provider-plus-pane age and shared retry_at. Ordinary/forced reads retain MIN_GAP; only an explicit Claude renewal check may start sooner, coalescing with an in-flight read. No read or renewal bypasses provider backoff; failures keep historical figures.,
 # ]
 class ReadingCache:
     FRESH_SECONDS = 120  # an ordinary poll refreshes a reading older than this
@@ -258,6 +258,7 @@ class ReadingCache:
         self.lock = threading.Lock()
         self.reading, self.observed_at, self.error = None, None, None
         self.refreshing, self.attempted_at, self.retry_at = False, None, None
+        self.renewing, self.renew_pending = False, False
 
     def _refresh(self):
         raise NotImplementedError
@@ -290,22 +291,25 @@ class ReadingCache:
             self.reading, self.observed_at, self.error = reading, self.clock(), None
             self.retry_at = self._retry_time(reading)
 
-    def _body(self, force=False):
+    def _body(self, force=False, renew=False):
         now = self.clock()
         with self.lock:
             age = None if self.observed_at is None else max(0.0, now - self.observed_at)
             sampled = self._sampled_age(age, self.reading)
             retry_due = self.retry_at is not None and now >= self.retry_at
-            due = retry_due or sampled is None or sampled >= (self.FORCE_SECONDS if force else self.FRESH_SECONDS)
+            due = renew or retry_due or sampled is None or sampled >= (self.FORCE_SECONDS if force else self.FRESH_SECONDS)
             backoff = self.retry_at is not None and now < self.retry_at
+            if renew and self.refreshing and not self.renewing and not backoff:
+                self.renew_pending = True  # Dan's click during an ordinary read is not lost or replayed by polling.
             begin = due and not backoff and not self.refreshing and (
-                self.attempted_at is None or now - self.attempted_at >= self.MIN_GAP)
+                renew or self.attempted_at is None or now - self.attempted_at >= self.MIN_GAP)
             if begin:
                 self.refreshing, self.attempted_at = True, now
+                self.renewing = renew
         if begin:
-            # Outside the lock: the refresh takes it to publish its reading. A deliberate read lets the
-            # CLI use its own 30 s minimum, never bypassing a provider backoff.
-            self.start(lambda: self._refresh(force))
+            # A renewal check must reach the CLI even just after a local expiry failure. The CLI
+            # still enforces the real request gap and provider backoff; healthy tokens spawn nothing.
+            self.start(lambda: self._refresh(force, renew=True) if renew else self._refresh(force))
         with self.lock:
             age = None if self.observed_at is None else max(0.0, now - self.observed_at)
             sampled = self._sampled_age(age, self.reading)
@@ -316,11 +320,11 @@ class ReadingCache:
                     "reading": copy.deepcopy(self.reading)}
 
 
-def _usage_script(*args):
-    """One oc_usage.py invocation's parsed JSON payload; it never selects a login or prints a token."""
+def _usage_script(*args, timeout=ReadingCache.TIMEOUT):
+    """One quota child; explicit native renewal gets its own time inside the existing read budget."""
     result = subprocess.run([sys.executable, str(ReadingCache.SCRIPT), *args, '--json'],
                             stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                            encoding="utf-8", errors="replace", timeout=ReadingCache.TIMEOUT)
+                            encoding="utf-8", errors="replace", timeout=timeout)
     try:
         return json.loads(result.stdout)
     except ValueError:
@@ -420,7 +424,7 @@ class ChatGptUsage(ReadingCache):
 #   id=opc-pane@AccountUsage,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The one Claude reading for one login: the selected login (usage --provider claude) or a named label (usage --account LABEL) without selecting anything or touching GPT; a login change during a refresh drops even an existing cached reading, a foreign label/identity never publishes, and the label view and the default view of the same active login share this cache.,
+#   comment=One Claude login's shared active/named reading: passive force reads use --refresh-only; only an explicit renew uses native --refresh, without selection or GPT. A queued deliberate click survives an ordinary in-flight read but not a provider backoff. Foreign login answers never publish; native renewal failure remains account-named needs login.,
 # ]
 class AccountUsage(ReadingCache):
     def __init__(self, run=None, account_reader=None, view_account=None, clock=time.time, start=None):
@@ -444,7 +448,7 @@ class AccountUsage(ReadingCache):
                 self.frame = None
                 self.account_key = key
 
-    def _refresh(self, force=False):
+    def _refresh(self, force=False, renew=False):
         try:
             selected = self.account_reader()
             key = self._key(selected)
@@ -458,21 +462,32 @@ class AccountUsage(ReadingCache):
             else:
                 # The active label reads the selector directly (`--provider claude`), exactly the login
                 # the default view means; an inactive label resolves its own login (`--account LABEL`).
-                args = (['--provider', 'claude'] if self.view_account is None or selected.get('_selected_login')
+                args = (['--provider', 'claude'] if self.view_account is None or (selected.get('_selected_login') and not renew)
                         else ['--account', self.view_account])
-                data = _usage_script(*args, *(['--refresh'] if force else []))
+                options = ['--refresh'] if renew else ['--refresh-only'] if force else []
+                data = _usage_script(*args, *options, **({'timeout': self.TIMEOUT + 45} if renew else {}))
             if (not isinstance(data, dict) or not isinstance(data.get('claude'), dict)
                     or not isinstance(data['claude'].get('ok'), bool)):
                 raise RuntimeError("usage tool returned an unexpected reading")
-            current = self.account_reader()
+            claude = copy.deepcopy(data['claude'])
+            marker = claude.get('account')
+            try:
+                current = self.account_reader()
+            except Exception:
+                # A rejected native renewal can clear its unusable login. Its failed reading is
+                # still about the captured account, not a reason to lose the plain needs-login state.
+                if (claude.get('ok') is False and claude.get('needs_login') and isinstance(marker, dict)
+                        and marker.get('label') == selected.get('label')
+                        and marker.get('identity') in (None, selected.get('identity'))):
+                    current = selected
+                else:
+                    raise
             if key != self._key(current):
                 if self.view_account:
                     with self.lock:
                         self.reading, self.observed_at, self.error, self.retry_at, self.frame = None, None, None, None, None
                         self.account_key = self._key(current)
                 return  # a completed reading from the account just left is not current quota
-            claude = copy.deepcopy(data['claude'])
-            marker = claude.get('account')
             if isinstance(marker, dict):
                 if self.view_account is not None and marker.get('label') != self.view_account:
                     raise RuntimeError('usage tool returned another account; reading not published')
@@ -493,13 +508,22 @@ class AccountUsage(ReadingCache):
             self._publish(claude)
         except Exception as error:  # noqa: BLE001 — the last good reading stays, with the failure beside it
             with self.lock:
-                self.error = (str(error) or type(error).__name__)[:300]
+                detail = str(error) or type(error).__name__
+                if self.view_account and 'no enrolled native Max login currently holds' in detail:
+                    detail = f'Claude account {self.view_account} needs login: no usable enrolled native login'
+                self.error = detail[:300]
         finally:
             with self.lock:
-                self.refreshing = False
+                follow = self.renew_pending and not (self.retry_at is not None and self.clock() < self.retry_at)
+                self.renew_pending = False
+                self.refreshing, self.renewing = bool(follow), bool(follow)
+                if follow:
+                    self.attempted_at = self.clock()
+            if follow:
+                self.start(lambda: self._refresh(True, renew=True))
 
-    def snapshot_body(self, force=False):
-        body = self._body(force)
+    def snapshot_body(self, force=False, renew=False):
+        body = self._body(force, renew=renew)
         reading = body.pop("reading")
         with self.lock:
             frame = self.frame
@@ -514,7 +538,7 @@ class AccountUsage(ReadingCache):
 #   id=opc-pane@UsageReadings,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The usage facade shares active/named caches per Claude login and per native GPT quota binding; GPT named reads never select or read Claude and optional mapping failures stay unknown. Active GPT publication rechecks native selection; the separate legacy Codex reading remains UNVERIFIED.,
+#   comment=Share active/named caches per Claude login and native GPT binding; forward explicit renewal only to the requested Claude account, never GPT. Passive reads remain non-renewing, foreign active-GPT answers are rechecked, and missing mapping/legacy Codex reads retain honest unknown/UNVERIFIED provenance.,
 # ]
 class UsageReadings:
     FRESH_SECONDS = ReadingCache.FRESH_SECONDS
@@ -628,12 +652,12 @@ class UsageReadings:
                 self.named[label] = cache
             return cache
 
-    def snapshot(self, force=False, account=None):
+    def snapshot(self, force=False, account=None, renew=False):
         if account is not None:
             if not claude_accounts.valid_label(account):
                 raise ReaderError(400, 'schema', 'usage account must be an enrolled lowercase label')
             return {"schemaVersion": 1, "backend": "usage", "account": account,
-                    **self._account(account).snapshot_body(force=force)}
+                    **self._account(account).snapshot_body(force=force, renew=renew)}
         try:
             selected = self.account_reader()
         except Exception:
@@ -641,7 +665,7 @@ class UsageReadings:
         label = selected.get('label') if isinstance(selected, dict) else None
         cache = self._account(label) if claude_accounts.valid_label(label) else self.selected
         cache.check_selected(selected)  # a login change drops its reading before anything is shown
-        claude_body = cache.snapshot_body(force=force)
+        claude_body = cache.snapshot_body(force=force, renew=renew)
         gpt_body = self.chatgpt_snapshot(force=force)
         claude = claude_body.pop('claude', None)
         gpt = gpt_body.pop('chatgpt', None)
@@ -2993,7 +3017,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._usage_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Read-only cached usage under the /m origin policy: optional account=LABEL views read any enrolled Claude login (personal, work, third or later) without selection or GPT access; the default view shares the active label's one account cache and composes it with the independent GPT cache. Strict optional refresh=1 is a deliberate read the cache still bounds, and it never bypasses a provider backoff.,
+    #   comment=Cached usage under the same origin policy: named Claude views never select or read GPT; refresh=1 alone never renews. Only explicit renew=1 with refresh=1 asks that login's native zero-turn /context, and provider backoff still wins. Default/active views retain the same per-login caches and independent GPT composition.,
     # ]
     def _usage_route(self, query):
         try:
@@ -3001,14 +3025,17 @@ class Handler(BaseHTTPRequestHandler):
             if self.command != "GET":
                 raise ReaderError(405, "method", "read-only usage route")
             try:
-                q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=2)
-                if (set(q) - {'refresh', 'account'} or any(len(v) != 1 for v in q.values())
+                q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=3)
+                if (set(q) - {'refresh', 'account', 'renew'} or any(len(v) != 1 for v in q.values())
                         or ('refresh' in q and q['refresh'] != ['1'])
+                        or ('renew' in q and (q['renew'] != ['1'] or q.get('refresh') != ['1']))
                         or ('account' in q and not claude_accounts.valid_label(q['account'][0]))):
                     raise ValueError()
             except ValueError:
-                raise ReaderError(400, 'schema', 'usage takes optional account=LABEL (lowercase letters, digits, hyphens) and refresh=1') from None
+                raise ReaderError(400, 'schema', 'usage takes optional account=LABEL, refresh=1, and deliberate renew=1 with refresh=1') from None
             args = {'force': q.get('refresh') == ['1']}
+            if 'renew' in q:
+                args['renew'] = True
             if 'account' in q:
                 args['account'] = q['account'][0]
             return self._json(200, getattr(self.server, 'usage_readings', _usage).snapshot(**args))

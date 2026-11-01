@@ -797,6 +797,28 @@ class HttpTests(SwitchFixture):
                       'account=work&path=x', 'refresh=1&refresh=1'):
             self.assertEqual(self.call('/api/usage?' + query)[0], 400)
 
+    def test_usage_route_separates_deliberate_renewal_from_force_only_reads(self):
+        calls = []
+
+        class Capture:
+            def snapshot(_, **kw):
+                calls.append(kw)
+                return {'schemaVersion': 1, 'backend': 'usage', 'called': kw}
+
+        self.httpd.usage_readings = Capture()
+        code, body = self.call('/api/usage?account=work&refresh=1&renew=1')
+        self.assertEqual(code, 200)
+        self.assertEqual(body['called'], {'account': 'work', 'force': True, 'renew': True})
+        self.assertEqual(self.call('/api/usage?account=work&refresh=1')[0], 200)
+        self.assertEqual(calls[-1], {'account': 'work', 'force': True})
+        self.assertEqual(self.call('/api/usage?account=work')[0], 200)
+        self.assertEqual(calls[-1], {'account': 'work', 'force': False})
+        for query in ('account=work&renew=1', 'account=work&refresh=1&renew=0',
+                      'refresh=1&renew=1&renew=1'):
+            self.assertEqual(self.call('/api/usage?' + query)[0], 400)
+        self.assertEqual(self.machine.selected, 'personal')
+        self.assertEqual(self.machine.spawns, [])
+
     def test_a_third_label_is_read_and_cached_by_the_usage_route(self):
         self.machine.labels = ['personal', 'work', 'third']
         code, body = self.call('/api/usage?account=third&refresh=1')
@@ -1091,12 +1113,12 @@ class NamedUsageTests(unittest.TestCase):
             jobs.pop(0)()
         self.assertEqual(sorted(c.args[0] for c in run.call_args_list),
                          sorted([[sys.executable, str(cache.SCRIPT), '--provider', 'chatgpt', '--json'],
-                                 [sys.executable, str(cache.SCRIPT), '--provider', 'claude', '--refresh', '--json']]))
+                                  [sys.executable, str(cache.SCRIPT), '--provider', 'claude', '--refresh-only', '--json']]))
         cache.snapshot(account='work', force=True)
         with patch.object(server.subprocess, 'run', side_effect=scripted) as run:
             jobs.pop(0)()
         self.assertEqual(run.call_args.args[0],
-                          [sys.executable, str(cache.SCRIPT), '--account', 'work', '--refresh', '--json'])
+                          [sys.executable, str(cache.SCRIPT), '--account', 'work', '--refresh-only', '--json'])
 
     def test_short_provider_retry_resumes_before_normal_ttl_without_another_manual_click(self):
         now, jobs = [1000.0], []
@@ -1130,7 +1152,7 @@ class NamedUsageTests(unittest.TestCase):
         with patch.object(server.subprocess, 'run', side_effect=scripted) as run:
             jobs.pop(0)()  # the active label's one Claude cache; GPT stays queued
         self.assertEqual(run.call_args.args[0],
-                         [sys.executable, str(cache.SCRIPT), '--provider', 'claude', '--refresh', '--json'])
+                          [sys.executable, str(cache.SCRIPT), '--provider', 'claude', '--refresh-only', '--json'])
         self.assertEqual(cache.snapshot(account='personal')['claude']['account'], {'label': 'personal'})
 
     def test_login_change_during_refresh_also_drops_an_existing_cached_reading(self):
@@ -1148,6 +1170,90 @@ class NamedUsageTests(unittest.TestCase):
         cache.snapshot(account='work')
         jobs.pop(0)()
         self.assertNotIn('claude', cache.snapshot(account='work'))
+
+    def test_deliberate_renewal_reaches_cli_despite_the_panes_30_second_gap(self):
+        now, jobs = [1000.0], []
+        selected = {'label': 'work', 'identity': 'work-private', 'epoch': 4}
+        cache = server.UsageReadings(account_reader=lambda: selected,
+                                     clock=lambda: now[0], start=jobs.append)
+        expired = self.reading('work', 85)
+        expired['claude'].update(ok=False, stale=True, error='expired token', local_auth_error=True,
+                                 observed_at=1, age_seconds=999)
+        cache.snapshot(account='work')
+        with patch.object(server, '_usage_script', return_value=expired) as child:
+            jobs.pop(0)()
+        self.assertNotIn('--refresh', child.call_args.args)
+        now[0] += 1
+        # Even a just-returned failed read must not suppress Dan's native renewal request.
+        cache.snapshot(account='work', force=True, renew=True)
+        self.assertEqual(len(jobs), 1)
+        with patch.object(server, '_usage_script', return_value=self.reading('work', 12)) as child:
+            jobs.pop(0)()
+        self.assertEqual(child.call_args.args, ('--account', 'work', '--refresh'))
+        self.assertEqual(child.call_args.kwargs, {'timeout': server.ReadingCache.TIMEOUT + 45})
+        body = cache.snapshot(account='work')
+        self.assertEqual(body['claude']['windows'][0]['percent'], 12)
+        self.assertTrue(body['claude']['ok'])
+        self.assertIsNone(body['error'])
+        self.assertEqual(selected['label'], 'work', 'renewing never selects a login')
+
+    def test_deliberate_click_during_an_ordinary_inflight_read_is_coalesced_once(self):
+        jobs = []
+        cache = self.cache(start=jobs.append, label_reader=lambda label:
+                           {'label': label, 'identity': label + '-private', 'epoch': 4})
+        cache.snapshot(account='work')
+        cache.snapshot(account='work', force=True, renew=True)
+        cache.snapshot(account='work', force=True, renew=True)
+        self.assertEqual(len(jobs), 1)
+        with patch.object(server, '_usage_script', return_value=self.reading('work', 85)) as child:
+            jobs.pop(0)()
+        self.assertEqual(child.call_args.args, ('--account', 'work'))
+        self.assertEqual(len(jobs), 1, 'only the explicit pending click follows the ordinary read')
+        cache.snapshot(account='work', force=True, renew=True)  # join the renewal already queued
+        with patch.object(server, '_usage_script', return_value=self.reading('work', 12)) as child:
+            jobs.pop(0)()
+        self.assertEqual(child.call_args.args, ('--account', 'work', '--refresh'))
+        self.assertEqual(jobs, [])
+        self.assertFalse(cache.snapshot(account='work')['refreshing'])
+
+    def test_backoff_drops_a_pending_renewal_and_polling_never_recreates_it(self):
+        now, jobs = [1000.0], []
+        cache = self.cache(start=jobs.append, clock=lambda: now[0], label_reader=lambda label:
+                           {'label': label, 'identity': label + '-private', 'epoch': 4})
+        limited = self.reading('work', 85)
+        limited['claude'].update(ok=False, stale=True, rate_limited=True, retry_at=1600)
+        cache.snapshot(account='work')
+        cache.snapshot(account='work', force=True, renew=True)
+        with patch.object(server, '_usage_script', return_value=limited):
+            jobs.pop(0)()
+        self.assertEqual(jobs, [])
+        cache.snapshot(account='work', force=True, renew=True)
+        self.assertEqual(jobs, [], 'known provider backoff stops even a deliberate renewal')
+        now[0] = 1600
+        cache.snapshot(account='work')
+        with patch.object(server, '_usage_script', return_value=self.reading('work', 12)) as child:
+            jobs.pop(0)()
+        self.assertNotIn('--refresh', child.call_args.args, 'a later automatic retry cannot spend a retained intent')
+
+    def test_failed_native_renewal_keeps_needs_login_when_native_status_then_loses_auth(self):
+        reads = []
+
+        def account():
+            reads.append(1)
+            if len(reads) > 1:
+                raise RuntimeError('no enrolled native Max login currently holds work')
+            return {'label': 'work', 'identity': 'work-private', 'epoch': 4}
+
+        failed = self.reading('work', 85)
+        failed['claude'].update(ok=False, stale=True, needs_login=True,
+                                 error='Claude account work needs login: native renewal failed')
+        cache = server.AccountUsage(run=lambda: failed, account_reader=account,
+                                     view_account='work', start=lambda job: job())
+        body = cache.snapshot_body(force=True, renew=True)
+        self.assertTrue(body['claude']['needs_login'])
+        self.assertIn('work needs login', body['claude']['error'])
+        self.assertEqual(body['claude']['windows'][0]['percent'], 85)
+        self.assertIsNone(body['error'])
 
 
 if __name__ == '__main__':
