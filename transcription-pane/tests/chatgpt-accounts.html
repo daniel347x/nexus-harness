@@ -118,7 +118,7 @@
       if(kind==='desktop')cpart('details').open=true;
       cbutton('work').click();await until(()=>!claude.state.quotaBusy.size);
       check(prefix+'Claude shares the same orange comparison treatment without mislabelling running logins',claudeRoot.dataset.viewingInactive==='true'&&
-        cpart('viewing').textContent.includes('NOT the default for new work')&&w.getComputedStyle(cbutton('personal')).outlineColor==='rgb(95, 208, 111)'&&
+        cpart('viewing').textContent.includes('NOT the default for new work')&&w.getComputedStyle(cbutton('personal')).outlineColor===(kind==='desktop'?'rgb(76, 217, 100)':'rgb(95, 208, 111)')&&
         w.getComputedStyle(cbutton('work')).outlineColor==='rgb(255, 180, 84)'&&w.getComputedStyle(cpart('viewing')).color==='rgb(255, 180, 84)'&&
         parseFloat(w.getComputedStyle(cpart('viewing')).fontSize)>=18&&cpart('quotas').textContent.includes('1% used'));
       claude.select('personal');f.claudeSelected='work';await claude.refresh(false);await until(()=>!claude.state.quotaBusy.size);
