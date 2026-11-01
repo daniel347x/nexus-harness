@@ -257,9 +257,12 @@
       return await save(open) ? 'saved' : 'not saved';
     } finally { release(); }
   }
-  // A Refine & Save away from its window: the note's key, the caller's save and the saved note it began over are captured
-  // at the tap; the refined note replaces this device's copy before the save, and the copy goes only once the save
-  // succeeded. A stop toasts, naming the note, with Open to bring its window back (the text offered back from here).
+  // @beacon[
+  //   id=opc-pane@noteEditorInBackground,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A Refine & Save away from its window, one per note key (runs; open refuses that note meanwhile, saying so over the page): the note's key, the caller's save, the saved note it began over and the begun passage are captured at the tap; the caller's afterSave runs and the window closes at once, its text already kept on this device (keepText); cleanPassage refines with the window's own pipeline and context, the refined note replaces this device's copy, then the captured save; the copy goes only once that save succeeded. A failed Refine or save toasts (notify: an error naming the note, kept until ×, with Open to reopen it with its text offered back); a reload or a closed page simply ends it, the text kept. Holds the page's screen hold (configure awake) until it lands.,
+  // ]
   function inBackground(open, job) {
     const { key, saver, saved: base, name } = open, controller = new AbortController(), release = holdAwake(), run = { controller, name };
     const reopen = () => globalThis.opcNoteEditor.open({ ...open.args, afterSave: null });
