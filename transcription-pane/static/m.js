@@ -4870,7 +4870,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMaximize,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Independent text box/chat/programs maximize toggles reuse mounted DOM over the visual viewport without moving the reader; maximized Chat, Programs and View cover the composer (m.css), and the text box's own maximize works from every view (its ⌨ hidden, its margin doing that job); Programs synchronizes its Show-row restore button and hides header extras including live scope. View/card hooks retain their whole-screen ownership and the text box its scroll runway and thumb margin.,
+  //   comment=Independent text box/chat/programs maximize toggles reuse mounted DOM over the visual viewport without moving the reader; maximized Chat, Programs and View's image lightbox cover the composer (m.css; View's own maximize is phoneViewMaximized, which keeps it), and the text box's own maximize works from every view (its ⌨ hidden, its margin doing that job); Programs synchronizes its Show-row restore button and hides header extras including live scope. The lightbox/card hooks retain their whole-screen ownership and the text box its scroll runway and thumb margin.,
   // ]
   function setMaximized(kind) {
     const previous=state.maximized;
@@ -4884,7 +4884,7 @@ const phoneManager = (() => {
       $(panels[name]).classList.toggle('m-maximized-panel',on); button.innerHTML=on ? RESTORE : MAXIMIZE;
       button.setAttribute('aria-pressed',String(on)); button.setAttribute('aria-label',label); button.title=label;
     }
-    $('glimpse').classList.toggle('m-maximized-panel',kind === 'glimpse' || kind === 'view');
+    $('glimpse').classList.toggle('m-maximized-panel',kind === 'glimpse');
     try { $('programs-frame').contentWindow?.opcSidebar?.compactHeader?.(kind==='programs'); } catch (_) { /* lazy frame load synchronizes it */ }
     if (kind !== 'draft') $('composer').scrollTop=0;
     updatePhoneViewport();
@@ -4904,12 +4904,15 @@ const phoneManager = (() => {
     else if (state.maximized === 'glimpse') setMaximized(null);
     return state.maximized === 'glimpse';
   }
-  // View maximized by its own button (its frame calls parent.opcViewMaximized): the whole screen too, on View's own
-  // background, until it restores; the lightbox may take it meanwhile, and View asks again when it closes.
+  // @beacon[
+  //   id=opc-pane@phoneViewMaximized,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=View maximized by its own button (its frame calls parent.opcViewMaximized): body data-view-max, so while View is the tab the top bar and tabs go (m.css) and View takes their room, with the text box and its buttons kept under it, Dan's dictation box while reading. Not a panel maximize (setMaximized): the page keeps its ordinary layout and keyboard shell. The lightbox's whole screen (opcViewImmersive) may take over meanwhile; View asks again when it closes and whenever the View tab is shown.,
+  // ]
   function phoneViewMaximized(on) {
-    if (on) { if (state.view === 'glimpse' && !state.maximized) setMaximized('view'); }
-    else if (state.maximized === 'view') setMaximized(null);
-    return state.maximized === 'view';
+    if (on) document.body.dataset.viewMax = 'true'; else delete document.body.dataset.viewMax;
+    return document.body.dataset.viewMax === 'true';
   }
   const starsOpen=()=>!!globalThis.opcItemStars?.listOpen?.();
   // @beacon[

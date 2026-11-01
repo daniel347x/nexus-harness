@@ -2574,25 +2574,23 @@ header's fifth pane toggle), in OpenCode mode as a sheet over the pane with **Cl
 below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
 opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
-- **Layout:** at the very top, always, the two history rows (below, under *View history*); under them one thin
-  **Controls** bar (a hairline with ▸ Controls and, dimmer, what it holds: *choose · source · find · copy · options*; a
-  finger's height of target around the hairline) that folds everything else above the document: **Choose**
-  (itself still foldable), the toolbar (Rendered | Source, Copy MD, Refresh, Find; on the page opened on its own
-  also the ☀) and the as-of line. Every fold in View (Choose, the two pickers, Spec, Rows) shows the bar's own chevron,
-  ▸ closed and ▾ open. Open or closed is remembered on the device (`localStorage`
-  `pane_view_controls_open_v1:‹phone|desktop|page|framed›`); it stands open by itself while nothing is shown yet,
-  a new root chosen in Choose (a picker row, a pasted handle, a spec) folds it, and a root from outside View never
-  opens it. Outside it, never folded: *Compact view* with **Full**, errors, the daemon's notices, the archives
-  line, the catalog's errors and short notes such as *Copied*. Phone and desktop share this; the desktop is denser.
-- **Dividers:** two horizontal grips (a hairline with an iOS-style pill, 26 px tall for a thumb): one under the open
-  Controls (how tall they may get; past that they scroll inside themselves, 62% of the page until dragged), one between
-  the row list and the document. Drag either with a thumb or a mouse (pointer capture, `touch-action: none` on the
-  grip), or focus it and press Up/Down (5% of the page) or Home/End. Each sets a maximum height: a drag stops at the
-  content's own height and always leaves the document 64 px, so a short list or a folded chooser takes only its own
-  height. Remembered per device as a fraction of the page height (`localStorage` `pane_view_splits_v1:‹embed›`), so a
-  rotation keeps the proportion; a grip shows only beside what it sizes (open Controls, an unfolded row list).
-- **Choose:** two pickers, as the Workflowy Chrome extension shows them (`static/view-pickers.js`,
-  from one catalog read when the page opens; one open at a time). **Favorite Docks**: every favorite
+- **Layout (2026-11-01, one header row):** one row of controls at the very top, in every mode and width: ‹ · *the name of
+  what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
+  up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **⋯** · maximize (below, under *View history*).
+  Everything else is one tap away in **⋯**, each item its own sheet or panel, never a fold inside a fold: 🕘 Recent roots,
+  ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
+  Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). A *★ Save this view* belongs first in that second
+  part. Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
+  daemon's notices, the archives line, the catalog's errors, short notes such as *Copied*), the **Outline**, the document.
+  Nothing shown yet, there is no header row: the empty View offers Recent roots (with its count), Docks, Slice groups and
+  Paste, one tap each. Phone and desktop share this; the desktop is denser.
+- **Divider:** a horizontal grip (a hairline with an iOS-style pill, 26 px tall for a thumb) between the outline and the
+  document. Drag it with a thumb or a mouse (pointer capture, `touch-action: none` on the grip), or focus it and press
+  Up/Down (5% of the page) or Home/End. It sets the outline's maximum height: a drag stops at the content's own height and
+  always leaves the document 64 px. Remembered per device as a fraction of the page height (`localStorage`
+  `pane_view_splits_v1:‹embed›`), so a rotation keeps the proportion; it shows only beside an unfolded outline.
+- **Docks and Slice groups (⋯, or the empty View):** two pickers, each its own sheet over the whole frame, as the Workflowy
+  Chrome extension shows them (`static/view-pickers.js`, from one catalog read when the page opens). **Docks**: every favorite
   Dock nested under its parent Docks with a faint guide per level, its `[ap:…]` dimmed after the name.
   **Slice groups**: the extension's pipe-delimited hierarchy by its own code (`parseSliceGroupName`,
   `buildNestedDisplayItems`, copied verbatim; `tests/view-pickers.test.cjs` runs the extension's copy
@@ -2600,20 +2598,17 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   siblings, a leading `[n]` names a dummy expander (a section kept even when empty, ordered by its `[n]`),
   unindexed entries last and alphabetical; a section without an expander of its own still shows, a
   duplicate expander shows empty with the extension's warning. Sections start closed and stay as left
-  on this device; a group shows its short name. Both lists use one compact row per entry, never
-  wrapped (a long name scrolls sideways), the chooser's full width; **tap a row** to render it (the
-  current one is marked). **Full screen:** **⚓ Docks** and **Groups** on the Choose line (there even while Choose is
-  folded) and **⤢** on each picker open the same list over the whole frame (the whole phone screen): big rows wrapping
-  to two lines, scrolled to the current one, a **Filter by name** box (a Dock keeps the Docks it nests under, dimmed;
+  on this device; a group shows its short name (its label *Slice group · ‹name›*). Big rows wrapping to two lines,
+  scrolled to the current one (marked), a **Filter by name** box (a Dock keeps the Docks it nests under, dimmed; slice
   groups open every section), and a tap renders and closes it (**Close**, the backdrop or Escape close it too). The
   Docks there have two switches, as `anchor.dock.list` has them: **All Docks** (not just ⭐ favorites:
   `favorites_only: false`) and **Local Docks Ⓛ** (`include_local`); a list with them marks ⭐ and Ⓛ after each name,
-  the compact picker follows (its title says *All + local Docks*), and the choice is remembered per device
+  its title says *All + local Docks*, and the choice is remembered per device
   (`pane_view_dock_list_v1:‹embed›`), read again after the catalog on the next load. A failed read keeps the list on
-  screen and says so. Slice groups have **Open every section** (the extension's expand-all). **Paste a handle** reads it as **Node** (its note), **Subtree** or **Dock**;
-  **Spec** sends a parcel or formal specification (JSON or a group name) as **Parcel**, or a named
-  estate / estate payload as **Estate**, as chosen. An odd spec goes to the pane as typed, and its
-  refusal is shown. After a render the chooser folds to one line naming the document.
+  screen and says so. Slice groups have **Open every section** (the extension's expand-all). **Paste a handle or spec…**
+  (⋯) drops a panel under the header row: a handle read as **Node** (its note), **Subtree** or **Dock**; or a spec, a
+  parcel or formal specification (JSON or a slice-group name) as **Parcel**, or a named estate / estate payload as
+  **Estate**, as chosen. An odd spec goes to the pane as typed, and its refusal is shown. A render from it closes it.
 - **Compact on a phone:** in `/m` or on a narrow screen a Dock, group, subtree or parcel spec
   starts with **Headings only** (the daemon's own option), labelled *Compact view* with **Full**,
   which renders the same scope without headings-only or a recent window. A node or symbols render
@@ -2622,18 +2617,18 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   `{dock}` headings); the as-of line says *each parcel's own read*. A row tap on the phone's default compact view
   also shows the note's full text.
   The desktop opens full. A ticked/unticked **Headings only** holds for later choices.
-  **Options** (Headings only; **Include archives 📦**; order: **Saved order** = the scope's own, a slice group's saved sort else the
+  **Options…** (⋯, a panel under the header row: the as-of line first, then Headings only; **Include archives 📦**; order: **Saved order** = the scope's own, a slice group's saved sort else the
   outline, **Document order** = the outline whatever was saved, or By created / By modified with a
-  direction; recent) re-render the current document at once. **Include archives** (off by default; sent only when on)
+  direction; recent) re-render the current document at once, the panel staying open. **Include archives** (off by default; sent only when on)
   renders the current request again with `include_archives: true` (a tapped row stays that row) and holds for later
   choices; the export archives' subtrees then appear read-only, marked 📦. **Full** also drops a pasted
   specification's own `since` window (the history keeps the spec as pasted); a pasted `content_format:
   'raw_text'` specification is painted as plain text, as the dock paints it.
-- **Rendered | Source**, **Find in source** (the dock's grammar: words, "quoted phrases", `*`/`?`
-  globs; ‹ › wrap; Enter / Shift+Enter; typing in Rendered switches to Source), **Copy MD** (the whole
-  Markdown as returned, whatever is mounted) and **Refresh** (the same request again) never touch
-  Workflowy's cache.
-- The as-of line (in Controls) names the document and says *Rendered at ‹time› · daemon cache snapshot*
+- **Source ⇄ Rendered**, **Find** (⋯: a bar under the header row, kept in Maximized; the dock's grammar: words, "quoted
+  phrases", `*`/`?` globs; ‹ › wrap; Enter / Shift+Enter; typing switches to Source; **Done** or Escape clears it and goes
+  back to Rendered when Find had shown Source), **Copy MD** (the whole Markdown as returned, whatever is mounted) and
+  **Refresh** (the same request again) never touch Workflowy's cache.
+- The as-of line (in Options) names the document and says *Rendered at ‹time› · daemon cache snapshot*
   with the applied options and its size: the render time, not the cache's age. The daemon's status lines
   for the document (an archived node, a corrected handle) show above the document; its archives-left-out footer
   becomes one plain line, *📦 N archived subtrees were left out* with **Include them** (one tap turns Include archives
@@ -2641,7 +2636,7 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   of a plain Markdown reply such as an estate's). A
   failed render keeps the previous document, labelled *Last successful*, with the error in plain words
   (and *Still showing the last successful: …*), in a band that scrolls inside a fifth of the screen.
-- **Rows** (above the document): the dock's row list, its table of contents, painted by the
+- **Outline** (above the document; *Outline · N nodes*): the dock's row list, its table of contents, painted by the
   extension's own `GlimpseMd.renderRowList` from the daemon's rows: the same names, indent, guides,
   order, hover times and day lines (under a date sort) as the dock. **Tap a row** to read that
   occurrence alone: the held render spec goes back to the daemon with its focus set to the row;
@@ -2649,16 +2644,16 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   **Headings only** or a wide page keeps the spec's setting. A repeated node's other occurrence is its
   own row, and the whole list returns with it, the tapped
   row marked. Options and Full then apply to the chosen document again; Refresh repeats the focused
-  view. The region folds to one line; it scrolls inside a band (a fifth of a phone's screen, a third of the page
+  view. The region folds to one line: folded by default on a phone (a frame under 600 px wide), open on the iPad and the
+  desktop; it scrolls inside a band (a fifth of a phone's screen, a third of the page
   elsewhere, until the divider under it is dragged) so the document stays readable. Ctrl/Cmd/Shift multi-row
-  selection is not wired here: a modified tap reads that one row like a plain tap. Past 200 rows it shows the first 200 with *Showing 200 of N rows* and **Show all** (and
+  selection is not wired here: a modified tap reads that one row like a plain tap. Past 200 rows it shows the first 200 with *Showing 200 of N nodes* and **Show all** (and
   back), display only: every row is painted and held, nothing is fetched. The phone shows no
   📘/bullet/halo icons: those come from Workflowy's live page, which the daemon's rows do not carry.
   An estate has no list; a daemon or renderer checkout from before the row list shows the document
   alone, as before.
 - **Where it lives:** while one node is on screen (a Node, Subtree or Dock handle, a picked Dock, a tapped row, a
-  formal spec's raw root; never a slice group, tag/symbol selection or estate) a **where** button (a small tree icon)
-  sits between the root card and ⤢. It opens a pop-up with that node's ancestors, `node.ancestors`' own text (the F3
+  formal spec's raw root; never a slice group, tag/symbol selection or estate) ⋯ offers **Where it lives**. It opens a pop-up with that node's ancestors, `node.ancestors`' own text (the F3
   chain: H1 = the Workflowy root, one heading per level, the node as the last • line, ⚓ ⭐ Ⓛ ✓ 🗺️ 📄 markers and the
   size metrics), painted by the shared renderer; **Leaf UUID** (F3, the default) or **Every level** (a UUID under each
   ancestor), **Copy** (the Markdown), **Close** / backdrop / Escape. A handle in it opens in View as a new entry and
@@ -2809,7 +2804,7 @@ often, and the same handle is one tap away in the conversation the jump lands on
   works there); a handle split across syntax-highlight tokens is not found; browsers without the Highlight API
   (before Chrome 105 / iOS 17.2) show no tint but the gesture works.
 
-### View history and the root widget
+### View history and the header row
 
 View keeps its history in two layers (`static/view-history.js`), named on screen **inner history** and **Recent roots**;
 neither is the sidebar's **📦 History** (the archive of ended conversations).
@@ -2862,26 +2857,26 @@ The **inner history**, browser-style:
   before. A conversation-turn root opened on the other device keeps its card; its *Show in conversation* says so when that
   page cannot show the turn.
 
-**The strip** sits at the very top of View, above the Controls bar, and never folds:
-- **row 1** is the root widget, with where and ⤢ (the whole inner history, near full screen);
-- **row 2** is ‹ the current entry › (whenever there is a root), then **⋯** and **maximize** at its right. **⋯** (`toggleMenu`
-  in `glimpse.js`) drops a menu from its button: 🕘 Recent roots, ⚓ Docks and Slice groups (the full-screen pickers), Where it
-  lives (one node shown), Source ⇄ Rendered and Copy MD (both keep the menu open to show what they did), Refresh, and
-  Controls (opens them, leaving Maximized). A tap outside, Escape or ⋯ again closes it; Up/Down move between items;
-- **row 3** is **🕘 Recent roots · N ▾**: one tap drops the list down over the document. With nothing shown yet it is the
-  strip's only row, so a cold start can go straight back to a root.
+**The header row** (2026-11-01; it replaced the three-row strip and the Controls bar) sits at the very top of View whenever
+there is a root, and never folds: ‹ · the name of the entry on screen (a root's real name, however it was opened; under it,
+dimmer, n/N while there is more than one entry, and its description, else its source) · › · 🕘 Recent roots (where the row
+has room) · **⋯** · **maximize**. A tap on the name opens the inner-history sheet; its root card opens the root's pop-up.
+**⋯** (`toggleMenu` in `glimpse.js`) drops a menu from its button (Layout, above); a tap outside, Escape or ⋯ again closes
+it; Up/Down move between items. 🕘 (or ⋯'s first item, or the empty View's button) drops Recent roots under the row. In a
+short frame (the phone's keyboard up) the row folds away, as the strip did.
 
-**Three modes:** **Full** (the Controls open), **Collapsed** (the Controls folded: the three rows, then the document) and
-**Maximized**: the maximize button keeps only row 2 (naming the root itself while the root is showing, its ⋯ still reaching
-every control) and the document,
-hiding the row list and the status lines too (a render error still shows); in `/m` the View frame takes the whole screen,
-top bar and tabs away (`opcViewMaximized`, as the image lightbox's `opcViewImmersive` does; asked again when the View tab
-is shown or the lightbox closes). The same button, in the same place, restores. Kept per device (`pane_view_max_v1:‹embed›`),
-applied while a document is shown.
+**Two modes:** View as it is (the header row, the outline, the status lines, the document) and **Maximized**: the maximize
+button keeps only the header row (⋯ still reaching every control, an open Find bar kept) and the document, hiding the
+outline and the status lines (a render error still shows). In `/m` View also takes the room of the top bar and tabs and
+keeps the text box under it (`opcViewMaximized` → `phoneViewMaximized`: `body[data-view-max]`, not a panel maximize, so the
+dictation box and its keyboard shell stay as they are; the image lightbox still takes the whole screen, `opcViewImmersive`;
+asked again when the View tab is shown or the lightbox closes). The same button, in the same place, restores. Kept per
+device (`pane_view_max_v1:‹embed›`), applied while a document is shown.
 
 Strip and sheet cards are whole targets: handles inside them are not decorated (`[data-opc-no-handles]`).
 
-**The root widget** names the root first, whatever route opened it. Its secondary line keeps the description then source:
+**The root** is named first, whatever route opened it (on the header row and on the inner-history sheet's root card, whose
+secondary lines keep the description then source):
 - **A session's socket** (from Programs, or found to be one): its handle, role, session count and session's name.
 - **A program's root:** `[ap:CORE]`, program title and Conductor count; the Conductor rows show `[ap:CORE]-NNN`.
 - **A plain handle:** its id (a UUID as its 8 hex) and whether it was tapped or pasted.
@@ -2901,7 +2896,7 @@ Strip and sheet cards are whole targets: handles inside them are not decorated (
   rows before it, Paused; ↓ Latest returns to the newest), and the turn is scrolled into view and flashed. Kept like the
   other roots.
 
-**Tapping the root widget opens its pop-up.**
+**The sheet's root card opens the root's pop-up** (the name, then that card).
 - **Show** returns to the root, history kept.
 - **For a socket,** the pop-up is the sidebar's own tree pruned to the sessions on that socket: the program line once,
   then one card per session, each its branch (Conductor → seat → helper …). The session tapped in Programs comes first,
@@ -3610,7 +3605,7 @@ home (`--m-composer-block`, published by the shell's `fit()`): the keyboard open
 the frame's top line stays put, and nothing ever scrolls a frame. The views row stays above, slid back into view
 by a slide on the text box's rows as in Chat. **⌄** at the bottom of the box's reserved right column (the room it
 always keeps for the strip; dock only) hides the keyboard, as the strip's tap does in Chat. A short View frame
-(under 300 px) folds its history rows and Controls bar away so the document keeps the room (`glimpse.css`), and
+(under 300 px) folds its header row away so the document keeps the room (`glimpse.css`), and
 Programs hides its caption row. **⌨ Keyboard at the end** sits in the same spot while the keyboard is down, in
 every view (not in the maximized text box, whose margin does that job): one tap puts the caret at the very end of
 the active draft, scrolls the box to its end and raises the keyboard, keeping the end in view as it rises. The focus
@@ -4292,8 +4287,10 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
 - **the turn root:** its card, Show in conversation handing the turn back, and a reload keeping it;
 - **storage and reload:** a reload restoring the same entry; a `?handle=…&from=…&active=…` start (its earlier digging back
   ahead of it from Recent roots); the 50-entry bound; a corrupt store set aside;
-- **Recent roots and maximize** (over `tests/view-roots-fake.js`, the store in memory): row 3's count, the list dropped down
-  under it, the root on screen first with its badge, a card picked, a note typed and saved, the filter, the note rendered
+- **Recent roots, ⋯ and maximize** (over `tests/view-roots-fake.js`, the store in memory): the one header row (thumb-tall,
+  on one line at 390 px, 🕘 left to ⋯ there), the name opening the inner-history sheet and its root card the pop-up, ⋯'s
+  items in order each reaching its function (Recent roots, Docks, Slice groups, Paste, where it lives, Find, Source, Copy
+  MD, Refresh, Options) while maximized, the empty View's choices, the list dropped down under the row, the root on screen first with its badge, a card picked, a note typed and saved, the filter, the note rendered
   as Markdown (a heading at the note's size, a kept line break, a list, a link left to the browser that never picks the
   card, a selection holding the tap, a plain tap still picking it, the exact text without the renderer); maximize keeping
   only ‹ › and the document and asking the page around for the whole screen, and the same button restoring; ⋯ on that
@@ -4321,8 +4318,8 @@ query inlined), with an inert transport and a 140-row conversation. Real presses
 - **the editor around it:** a handle in the inspector (no held call; then the held call's turn, its row paged away and
   on screen, Show in conversation flashing its bar with no new Inspect); the header's 📄 View toggle; OpenCode mode's sheet (loaded once, the
   stored history taken up, a reroot, Close, Escape); the pane taking up the history the sheet changed;
-- **layout:** the history rows on top and the thin Controls bar folded under them (a root from outside never opens
-  it); opened, mouse-sized View controls; 13 px reading type, no sideways page; no page errors.
+- **layout:** one header row on top, no Controls bar; ⋯'s mouse-sized menu; 13 px reading type, no sideways page; no page
+  errors.
 
 `?shot=turn|view-open|popup|socket|reveal|sheet` stops the run at that state for a Chrome screenshot (`--window-size=1400,1000`).
 `glimpse-view.html` loads the actual View page (`static/glimpse.html`/`.js`/`.css`) with the extension's actual
@@ -4338,9 +4335,9 @@ catalog and a missing renderer file; and the row list from the daemon's real `in
 its row DOM equal to the extension's row oracle (case `canonical-no-icons`, America/New_York), no icons, a tap's exact
 focused spec, a repeated node's two occurrences, taps A/B answered in both orders, a failed tap's labelled snapshot, an
 old daemon's late reply, old→new daemon, the 200-row bound and Show all without a request, fold, 390/375 px and wide,
-touch-only taller rows and glare on the painter's inline day labels; the layout (no header, the history rows on top,
-the thin Controls bar open while empty, folded by a pick, opening above a pushed-down document; `?shot=layout-collapsed|
-layout-open|layout-open-chooser`); then the two pickers with Dan's real favorite Docks
+touch-only taller rows and glare on the painter's inline day labels, the outline's default (folded at 390 px, open at 744
+and 1280); the layout (no page header, the empty View's choices, one header row after a pick, ⋯'s Find bar, Paste and
+Options panels; `?shot=layout-collapsed|layout-menu|layout-options|layout-paste`); then the two pickers' sheets with Dan's real favorite Docks
 and slice-group names (`tests/fixtures/view-pickers-catalog.json`) at 390/375 px and in the desktop embed: one unwrapped
 row each, the chooser's width, sideways scroll, the Docks' nesting, closed sections, a section's [n] order and a pick
 (`?shot=pickers-docks|pickers-groups|pickers-desktop` stops there for a screenshot; `capture_phone_shots.py` has
@@ -4405,8 +4402,9 @@ two taps of its control, and three sessions viewed read-only (a Conductor, a wor
 OpenCode helper), a busy worker's open glance and its ⤢ Large sheet, and the View tab (`glimpse`: a Dock after Full;
 `glimpse-compact`: its cold headings-only default; `glimpse-rows`: its row list by modified with a row tapped;
 `glimpse-source`: Source with find; `glimpse-large`: a large group at its
-200-block bound; `glimpse-wide`: the page on its own, run with `--size 1280,900`; `glimpse-layout-full|collapsed|max|menu|roots|
-chooser|options`: View's top region in each mode with Recent roots from the fixture's in-memory store, not in the default set;
+200-block bound; `glimpse-wide`: the page on its own, run with `--size 1280,900`; `glimpse-layout-collapsed|outline|max|menu|
+roots|paste|options|find|docks|empty`: View's header row as it is, maximized, and what ⋯ opens, with Recent roots from the
+fixture's in-memory store, not in the default set;
 `--frame 744,1133 --size 744,1133 --prefix ipad-` for an iPad Mini, `--embed desktop --frame 640,1000 --size 640,1000` for the
 desktop View pane's column) on the actual View page and the extension's
 shared renderer, from the offline fixture

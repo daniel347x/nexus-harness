@@ -5,7 +5,7 @@
 // root comes from outside View (a session row's socket in Programs or the sidebar, a handle tapped in Chat or the
 // conversation) or from View's own pickers (a Dock, a slice group, a pasted handle, a spec), and starts a fresh inner
 // history; a handle tapped inside the document adds an entry. Earlier entries re-render without dropping the later
-// ones; only a new handle opened from there cuts them. The root widget names the root first; the retained source and
+// ones; only a new handle opened from there cuts them. The header row names the root first; the retained source and
 // its pop-up say where a session's socket sits in its program, from the sidebar's own tree (the page around this frame
 // answers; nothing here reads the inventory), one card per session.
 // The outer history, "Recent roots": the roots shown lately, each kept with its own inner history and Dan's note, on
@@ -148,7 +148,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns View's inner history and shared Recent roots: name and one-line description each use a smart 256-character middle cut; outer cards keep source/digging/time on one truncated action-row line and grow around names and Dan's notes (rendered as Markdown, viewRootCard). Inner cards share the caps and the strip stays fixed-height. Full available metadata remains searchable; render/picker facts and asynchronous cache-only enrichment never change notes or digging. Navigation, root pop-up, depth badges, note buttons and ordered saves remain shared by desktop and phone.,
+  //   comment=Owns View's inner history and shared Recent roots, and paints View's one header row (‹ · the entry's name with n/N and its description below · › · 🕘 Recent roots): a tap on the name opens the inner-history sheet, whose root card opens the root's pop-up; 🕘 (and the empty View's button, and ⋯) drops Recent roots under the row. Name and one-line description each use a smart 256-character middle cut; outer cards keep source/digging/time on one truncated action-row line and grow around names and Dan's notes (rendered as Markdown, viewRootCard). Inner cards share the caps and the header row stays fixed-height. Full available metadata remains searchable; render/picker facts and asynchronous cache-only enrichment never change notes or digging. Navigation, root pop-up, depth badges, note buttons and ordered saves remain shared by desktop and phone.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null}) {
     const $ = id => doc.getElementById('g-' + id);
@@ -459,7 +459,7 @@ const opcViewHistory = (() => {
     // live: the root on screen, perhaps still looking itself up; a card in Recent roots says only what it knows.
     function rootText(entry, live = true) {
       const description = middle(entry.description || '', DESC_MAX);
-      if (entry.selection) return {title: middle(entry.name || entry.selection.name || entry.label?.replace(/^(Dock|Group|Estate|Parcel) · /, '') || parcelName(entry.selection.value)),
+      if (entry.selection) return {title: middle(entry.name || entry.selection.name || entry.label?.replace(/^(Dock|Slice group|Group|Estate|Parcel) · /, '') || parcelName(entry.selection.value)),
         sub: description, source: middle('picked in View · ' + (PICK[entry.pick] || 'Spec') + ' · ' + (entry.label || '') + ' · ' + parcelName(entry.selection.value), 1024)};
       const h = shortHandle(entry.handle), pos = entry.position;
       let source = [HOW[entry.how] || 'Node', h, whereText(entry)].filter(Boolean).join(' · '), fallback = h;
@@ -477,10 +477,6 @@ const opcViewHistory = (() => {
       return {title: middle(entry.name || fallback), sub: description, source: middle(source, 1024)};
     }
     function innerText(entry) { return {title: middle(entry.name || shortHandle(entry.handle)), sub: middle(entry.description || '', DESC_MAX), source: (HOW[entry.how] || 'Node') + ' · ' + shortHandle(entry.handle) + ' · opened in View'}; }
-    function entryText(entry, index) {
-      const t = index === 0 ? rootText(entry) : innerText(entry);
-      return [t.title, t.sub, t.source].filter(Boolean).join(' · ');
-    }
     function whereText(entry) {
       return {programs: 'tapped in ' + revealPlace, outside: 'tapped' + (entry.where ? ' in ' + entry.where : ''), pasted: 'pasted', position: 'opened from a position card', view: 'opened in View'}[entry.from] || 'opened';
     }
@@ -492,41 +488,42 @@ const opcViewHistory = (() => {
       return '';
     }
 
-    // ---- the strip: row 1 the root widget (with where and ⤢ the whole inner history), row 2 ‹ the current entry › with
-    // maximize at its right (glimpse.js wires it), row 3 Recent roots; shown with a root, or row 3 alone when nothing is
-    // shown yet and the list has a root to go back to
+    // ---- the header row, View's one row of controls: ‹ · what is on screen · › with 🕘 Recent roots, ⋯ and maximize
+    // at its right (glimpse.js wires those two). The name is the entry's own (a root's real name first, however it was
+    // opened), with n/N (while there is more than one entry) and its description or source dimmer below; a tap opens the
+    // inner-history sheet, whose root card opens the root's pop-up. Shown with a root; nothing shown yet, the empty View
+    // (glimpse.js) offers Recent roots instead.
     function paint() {
       const strip = $('hist'); if (!strip) return;
       const first = root();
-      paintOuter();  // row 3, and whether the strip shows at all
-      $('hist-row').hidden = !first; $('hist-nav').hidden = !first;
+      paintOuter();  // the row shown with a root; 🕘 and the empty View's Recent roots
       if (!first) { closeInner(); return; }
-      const t = rootText(first), card = $('root');
-      card.replaceChildren(el('span', 'g-hcard-title', t.title), el('span', 'g-hcard-sub', [t.sub, t.source].filter(Boolean).join(' · ')));
-      card.dataset.kind = first.kind; card.setAttribute('aria-current', String(state.cursor === 0));
-      card.title = [t.title, t.sub, t.source, 'Tap: where this root sits, and Show'].filter(Boolean).join('\n');
-      $('hist-count').textContent = String(state.entries.length);
-      const now = current();
-      $('back').disabled = state.cursor === 0; $('fwd').disabled = state.cursor >= state.entries.length - 1;
-      const label = (state.cursor + 1) + '/' + state.entries.length + ' · ' + entryText(now, state.cursor);
-      $('now').textContent = label; $('now').title = label + '\nTap: this root\'s whole inner history';
+      const now = current(), t = state.cursor === 0 ? rootText(first) : innerText(now), n = state.entries.length;
+      $('back').disabled = state.cursor === 0; $('fwd').disabled = state.cursor >= n - 1;
+      const sub = [n > 1 ? (state.cursor + 1) + '/' + n : null, t.sub || t.source].filter(Boolean).join(' · ');
+      $('now-title').textContent = t.title; $('now-sub').textContent = sub;
+      $('now').dataset.kind = state.cursor === 0 ? first.kind : 'entry';
+      $('now').title = [(state.cursor + 1) + '/' + n + ' · ' + t.title, t.sub, t.source, 'Tap: this root\'s whole inner history (its root card: where the root sits, and Show)'].filter(Boolean).join('\n');
       if (!$('hist-sheet').hidden) paintSheet();
       if (!$('pos').hidden) paintPosition();
     }
-    // Row 3: 🕘 Recent roots · N ▾ (the list drops down); a pane server from before the list says it needs its restart.
+    // The header row shown with a root (from the start, before anything renders); 🕘 on it (where it has room) and the
+    // empty View's Recent roots: how many roots the list holds; a pane server from before the list says it needs its restart.
     function paintOuter() {
-      const row = $('roots'); if (!row) return;
+      const button = $('roots-open'); if (!button) return;
       const first = root(), key = first ? rootKey(first) : null;
+      $('hist').hidden = $('hist-nav').hidden = !first;
       const count = outer.list.length + (key && !outer.list.some(c => c.key === key) ? 1 : 0);
-      row.hidden = outer.status === 'off' || (!first && !outer.list.length);
-      row.dataset.status = outer.status;
-      $('hist').hidden = !first && row.hidden;
-      $('roots-count').textContent = outer.status === 'missing' ? 'need the pane server restarted once' : outer.status === 'loading' ? '· …' :
-        outer.status === 'error' ? '· ⚠ unavailable' : '· ' + count;
+      const said = outer.status === 'missing' ? 'need the pane server restarted once' : outer.status === 'loading' ? '…' : outer.status === 'error' ? '⚠ unavailable' : String(count);
+      button.hidden = outer.status === 'off'; button.dataset.status = outer.status;
+      $('roots-count').textContent = outer.status === 'missing' || outer.status === 'error' ? '⚠' : said;
+      const empty = $('empty-roots');
+      if (empty) { empty.hidden = outer.status === 'off' || (outer.status === 'ready' && !count); $('empty-roots-count').textContent = '· ' + said; }
       const open = !$('roots-panel').hidden;
-      $('roots-open').setAttribute('aria-expanded', String(open));
-      $('roots-open').title = outer.status === 'missing' ? 'Recent roots need the pane server restarted once (bash transcription-pane/start.sh restart); the inner history works as before.' :
-        'Recent roots (the outer history): the roots you opened lately on the phone and the desktop, each with its own inner history and your note. Tap one to go back to where its digging went.';
+      button.setAttribute('aria-expanded', String(open));
+      button.title = outer.status === 'missing' ? 'Recent roots need the pane server restarted once (bash transcription-pane/start.sh restart); the inner history works as before.' :
+        'Recent roots · ' + said + ' (the outer history): the roots you opened lately on the phone and the desktop, each with its own inner history and your note. Tap one to go back to where its digging went.';
+      button.setAttribute('aria-label', 'Recent roots · ' + said);
       if (open) paintPanel();
     }
     // ---- the sheet: every entry as a card; the one showing marked, the ones ahead of it dimmed
@@ -549,7 +546,7 @@ const opcViewHistory = (() => {
         list.append(b);
       });
     }
-    // ---- Recent roots, dropped down from row 3 over the document: one card per root, the root widget's own words, a
+    // ---- Recent roots, dropped down under the header row over the document: one card per root, the root's own words, a
     // badge for digging depth and Dan's note/editor. Source, digging and when/device share ONE truncated line beside
     // the action buttons; its complete text stays in the DOM and on hover, not several competing fine-print rows.
     function depthBadge(count) {
@@ -633,9 +630,9 @@ const opcViewHistory = (() => {
     function openRoots() {
       if (outer.status === 'off') return;
       closeInner();
-      // Dropped from row 3; from View's ⋯ menu while maximized (row 3 away), from the ‹ › row it keeps.
-      const panel = $('roots-panel'), own = $('roots').getBoundingClientRect?.(), row = own?.height ? own : $('hist-nav').getBoundingClientRect?.();
-      panel.style?.setProperty?.('--g-roots-top', Math.round((row?.bottom || 0) + 4) + 'px');
+      // Dropped under the header row (🕘 or ⋯ on it); from the empty View, with no header row, from the top.
+      const panel = $('roots-panel'), row = $('hist-nav').getBoundingClientRect?.();
+      panel.style?.setProperty?.('--g-drop-top', Math.round((row?.height ? row.bottom : 4) + 4) + 'px');
       outer.filter = ''; outer.editing = null; outer.note = ''; $('roots-filter').value = '';
       panel.hidden = false; paintOuter();
       void readOuter();  // the list again: the other device may have added to it
@@ -738,8 +735,6 @@ const opcViewHistory = (() => {
       }, () => note?.('That conversation turn could not be shown.', true));
     }
     function wire2() {
-      $('root').addEventListener('click', openRoot);
-      $('hist-open').addEventListener('click', openSheet);
       $('now').addEventListener('click', openSheet);
       $('back').addEventListener('click', () => void go(state.cursor - 1));
       $('fwd').addEventListener('click', () => void go(state.cursor + 1));
@@ -755,8 +750,8 @@ const opcViewHistory = (() => {
       $('pos-body').addEventListener('click', event => revealLine(event.target));
       $('pos-body').addEventListener('keydown', event => { if ((event.key === 'Enter' || event.key === ' ') && revealLine(event.target)) event.preventDefault(); });
       for (const id of ['hist-sheet', 'pos']) $(id).addEventListener('click', event => { if (event.target === $(id)) $(id).hidden = true; });
-      // Recent roots: the row drops the list down (the backdrop, Close or Escape fold it); a card goes back to that root,
-      // its buttons note or remove it
+      // Recent roots: 🕘 drops the list down (the backdrop, Close or Escape fold it); a card goes back to that root, its
+      // buttons note or remove it
       $('roots-panel').addEventListener('click', event => { if (event.target === $('roots-panel')) closeRoots(); });
       $('roots-open').addEventListener('click', () => { if ($('roots-panel').hidden) openRoots(); else closeRoots(); });
       $('roots-close').addEventListener('click', closeRoots);

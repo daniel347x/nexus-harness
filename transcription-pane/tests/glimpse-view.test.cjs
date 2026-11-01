@@ -85,10 +85,12 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
   vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(pickersSource,win);vm.runInContext(source,win);
   return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},setDocks:f=>{docksReply=f;},setAncestors:f=>{ancestorsReply=f;},
     settle:()=>new Promise(r=>setTimeout(r,5)),
-    // A tap on the picker row of catalog entry i (view-pickers.js paints one button per entry; expanders open first).
-    pick:(id,i)=>{const row=el('g-'+id).children[0]?.children.find(b=>b.title===(id==='dock'?win.opcGlimpseView.state.catalog.docks:win.opcGlimpseView.state.catalog.groups)[i].name&&b.className.includes('g-pleaf'));
+    // A tap on catalog entry i's row on its picker's sheet (⋯ → Docks / Slice groups; view-pickers.js paints one button per
+    // entry; every slice-group section opened first), and a sheet's rows.
+    pick:(id,i)=>{const api=win.opcGlimpseView;api.openSheet(id);if(id==='group'){el('g-groups-open').checked=true;el('g-groups-open').fire('change');}
+      const row=(el('g-psheet-list').children[0]?.children||[]).find(b=>b.title===(id==='dock'?api.state.catalog.docks:api.state.catalog.groups)[i].name&&b.className.includes('g-pleaf'));
       if(!row)throw new Error('no picker row for '+id+' '+i);row.click();},
-    rows:id=>el('g-'+id).children[0]?.children||[]};
+    rows:id=>{win.opcGlimpseView.openSheet(id);const out=el('g-psheet-list').children[0]?.children||[];win.opcGlimpseView.closeSheet();return out;}};
 }
 const flush=()=>new Promise(r=>setTimeout(r,5));
 const descendant=(el,cls)=>{
@@ -106,9 +108,8 @@ test('cold start: one Recent roots read and one catalog read, nothing rendered, 
   assert.deepEqual(p.log.fetches,[['/api/view/roots','GET'],['/api/glimpse/catalog','GET']]);
   assert.deepEqual(p.rows('dock').map(o=>o.textContent),['⭐ Pane Views Dock']);
   assert.deepEqual(p.rows('group').map(o=>o.textContent),['opc pane']);
-  assert.equal(p.el('g-dock-count').textContent,'1');assert.equal(p.el('g-group-count').textContent,'1');
   assert.equal(p.el('g-catalog-errors').textContent,'');
-  assert.equal(p.el('g-ctl-body').hidden,false,'nothing shown yet: the controls stand open by themselves');
+  assert.equal(p.el('g-empty').hidden,false,'nothing shown yet: the empty View offers its choices');
 });
 
 test('exact B2 requests: a phone Dock is compact; a node renders its body; desktop opens full',async()=>{
@@ -159,45 +160,31 @@ test('options: sort with direction only for a date sort, recent; Full clears hea
 test('Refresh re-sends the current request exactly; nothing on the page refreshes the daemon\'s cache',async()=>{
   const p=page();await flush();p.pick('dock',0);await flush();
   const before=JSON.stringify(p.log.renders.at(-1));
-  p.el('g-refresh').click();await flush();p.el('g-full').click();await flush();p.el('g-source').click();p.el('g-rendered').click();
+  p.api.menuAct('refresh');await flush();p.el('g-full').click();await flush();p.api.menuAct('source');p.api.menuAct('source');
   assert.equal(JSON.stringify(p.log.renders[1]),before);
   assert.equal(p.log.fetches.filter(([u])=>u==='/api/glimpse/cache-refresh').length,0);
   assert.equal(p.api.refreshCache,undefined,'the Refresh cache button is gone');
   assert.doesNotMatch(pageHtml,/g-cache|Refresh cache|g-catalog-status|<header/);
 });
 
-test('the Controls bar: open by itself while nothing is shown, folded by a pick, remembered per device, never forced open from outside',async()=>{
+test('the panels: ⋯ opens Paste or Options (one at a time, the menu closed); a chosen root closes them; the empty View while nothing is shown; nothing stored for them',async()=>{
   const store=()=>{const m=new Map(),sets=[];return {sets,getItem:k=>m.has(k)?m.get(k):null,setItem:(k,v)=>{sets.push([k,v]);m.set(k,String(v));},removeItem:k=>m.delete(k)};};
   const s1=store(),p=page({storage:s1});await flush();
-  const shown=x=>!x.el('g-ctl-body').hidden&&x.el('g-ctl-toggle').getAttribute('aria-expanded')==='true';
-  assert.ok(shown(p),'empty View: open');assert.equal(s1.sets.length,0,'an automatic open is not remembered');
-  p.pick('dock',0);await flush();
-  assert.ok(!shown(p),'a pick folds it and the document takes the room');
-  p.el('g-ctl-toggle').click();
-  assert.ok(shown(p));assert.deepEqual(s1.sets.at(-1),['pane_view_controls_open_v1:page','1']);
-  p.el('g-find').value='doc';p.el('g-find').fire('input');p.el('g-refresh').click();await flush();
-  assert.ok(shown(p),'the toolbar\'s own work (find, Refresh, options) keeps it open');
-  p.api.openHandle('[ap:OUT1]','node',{from:'outside'});await flush();
-  assert.ok(shown(p),'opened by hand: a root from outside leaves it open');
-  p.el('g-handle').value='3f3754e2';p.el('g-handle-form').fire('submit');await flush();
-  assert.ok(!shown(p),'a pasted handle folds it too');assert.deepEqual(s1.sets.at(-1),['pane_view_controls_open_v1:page','0']);
-  // a new page on this device: closed, and a root from outside does not force it open
-  const q=page({storage:s1});q.api.openHandle('[ap:OUT2]','node',{from:'outside'});await flush();
-  assert.ok(!shown(q));
-  // remembered open: stays open after a root from outside
-  s1.setItem('pane_view_controls_open_v1:page','1');
-  const r=page({storage:s1});r.api.openHandle('[ap:OUT3]','node',{from:'outside'});await flush();
-  assert.ok(shown(r));
-  // empty View, a tap closes it and it stays closed; a first render that fails with nothing held opens it again (tap or not)
-  const s2=store(),e=page({storage:s2});await flush();
-  e.el('g-ctl-toggle').click();assert.ok(!shown(e));e.api.showStatus?.();assert.ok(!shown(e));
+  assert.equal(p.el('g-empty').hidden,false,'empty View: its choices');
+  p.api.toggleMenu(true);p.api.menuAct('paste');
+  assert.equal(p.el('g-paste').hidden,false);assert.equal(p.el('g-menu').hidden,true,'the menu closed');
+  p.api.menuAct('options');
+  assert.equal(p.el('g-opts').hidden,false);assert.equal(p.el('g-paste').hidden,true,'one panel at a time');assert.equal(p.api.panelOpen(),'opts');
+  p.el('g-opts-close').click();assert.equal(p.el('g-opts').hidden,true);
+  p.api.menuAct('paste');p.el('g-handle').value='3f3754e2';p.el('g-handle-form').fire('submit');await flush();
+  assert.equal(p.el('g-paste').hidden,true,'a pasted handle closes its panel');assert.equal(p.el('g-empty').hidden,true,'a document shown: the empty View goes');
+  p.api.menuAct('options');p.el('g-headings').checked=true;p.el('g-headings').fire('change');await flush();
+  assert.equal(p.el('g-opts').hidden,false,'an option re-renders and the panel stays');assert.equal(p.log.renders.at(-1).options.headings_only,true);
+  p.pick('dock',0);await flush();assert.equal(p.el('g-opts').hidden,true,'a pick closes it');
+  assert.ok(s1.sets.every(([k])=>/^pane_view_history_v1:/.test(k)),'nothing remembered but the history: '+JSON.stringify(s1.sets.map(([k])=>k)));
   const f=page({storage:store()});f.setReply(()=>({status:502,body:{schemaVersion:1,status:'daemon',error:'no tab'}}));
-  f.api.openHandle('[ap:BAD]','node',{from:'outside'});assert.ok(!shown(f),'in flight: folded');await flush();
-  assert.ok(shown(f),'failed with nothing to show: open, so the chooser is there');
-  // the desktop keys its own
-  const s3=store(),dsk=page({storage:s3,embedded:true,narrow:false});await flush();
-  dsk.el('g-ctl-toggle').click();dsk.el('g-ctl-toggle').click();
-  assert.ok(s3.sets.every(([k])=>k==='pane_view_controls_open_v1:framed'),'keyed by the page around');
+  f.api.openHandle('[ap:BAD]','node',{from:'outside'});assert.equal(f.el('g-empty').hidden,true,'in flight: no empty View');await flush();
+  assert.equal(f.el('g-empty').hidden,false,'failed with nothing to show: the empty View\'s choices are there');
 });
 
 test('the newest choice wins: an older reply arriving later is dropped',async()=>{
@@ -224,7 +211,7 @@ test('as-of is the render time with the applied options; a failure keeps the las
   assert.equal(p.el('g-asof').dataset.last,'true');
   assert.equal(p.el('g-error').hidden,false);
   assert.match(p.el('g-error').textContent,/^⚠ Dock · ⭐ Pane Views Dock · Open a Workflowy tab/);
-  p.el('g-copy').click();await flush();
+  p.api.menuAct('copy');await flush();
   assert.equal(p.log.clipboard.at(-1),held.markdown);
 });
 
@@ -238,7 +225,7 @@ test('painting is the shared GlimpseMd output, assigned as returned; never the p
   assert.equal(call.opts.view,'rendered');assert.equal(call.opts.contentFormat,'markdown');
   assert.equal(p.api.state.painted,'<section data-shared>'+big+'</section>');
   assert.equal(p.log.marked,0,'no second Markdown renderer');
-  p.el('g-copy').click();await flush();
+  p.api.menuAct('copy');await flush();
   assert.equal(p.log.clipboard.at(-1),big);
   assert.notEqual(p.log.clipboard.at(-1),p.el('g-doc').textContent);
 });
@@ -255,15 +242,15 @@ test('Source and find use the shared compiler and the shared count/current; Rend
   p.el('g-find').value='"open';p.el('g-find').fire('input');
   assert.equal(p.el('g-count').textContent,'unbalanced quotes');
   assert.equal(p.el('g-count').dataset.error,'true');
-  p.el('g-rendered').click();
+  p.api.setView('rendered');
   assert.equal(p.log.toHtml.at(-1).opts.view,'rendered');
   assert.equal(p.log.renders.length,renders);
 });
 
 test('a catalog failure is a line, not a blocker; a pasted node still renders',async()=>{
   const p=page({catalog:[502,{schemaVersion:1,status:'daemon',error:'daemon unreachable'}]});await flush();
-  assert.equal(p.el('g-catalog-errors').textContent,'Docks and groups unavailable (a pasted handle still works) · daemon unreachable');
-  assert.match(pageHtml,/<div id="g-status"[\s\S]*<div id="g-catalog-errors"><\/div>[\s\S]*<\/div>\s*<!-- The dock's row list/,'outside the Controls bar');
+  assert.equal(p.el('g-catalog-errors').textContent,'Docks and slice groups unavailable (a pasted handle still works) · daemon unreachable');
+  assert.match(pageHtml,/<div id="g-status"[\s\S]*<div id="g-catalog-errors"><\/div>[\s\S]*<\/div>\s*<!-- The outline: the dock's row list/,'on the status lines, in view');
   p.el('g-handle').value='3f3754e2';p.el('g-handle-form').fire('submit');await flush();
   assert.equal(p.api.state.held.label,'Node · 3f3754e2');
   const partial=page({catalog:[200,{schemaVersion:1,docks:[{handle:'d',name:'D'}],groups:[],errors:[{source:'groups',error:'Open a Workflowy tab … no tab'}]}]});await flush();
@@ -344,7 +331,7 @@ test('rows arrive with the document and are painted only by GlimpseMd.renderRowL
   assert.equal(call.rows,p.api.state.held.rows,'the held canonical array itself, unchanged and unsliced');
   assert.deepEqual({sortBy:call.opts.sortBy,sortDir:call.opts.sortDir,selected:call.opts.selected,primary:call.opts.primary},{sortBy:'modified',sortDir:'desc',selected:[],primary:-1});
   assert.equal(p.el('g-rows-box').hidden,false);
-  assert.equal(p.el('g-rows-count').textContent,'7 rows');
+  assert.equal(p.el('g-rows-count').textContent,'7 nodes');
   assert.deepEqual(p.api.state.held.spec,env.render_spec);
   assert.equal(p.api.state.held.markdown,env.markdown);
   assert.equal(p.log.toHtml.at(-1).md,env.markdown);
@@ -356,8 +343,8 @@ test('no rows (an old daemon) is no list and no warning; [] is an empty list; an
   assert.equal(p.el('g-rows-box').hidden,true);assert.equal(p.log.rowLists.length,0);
   assert.equal(p.el('g-error').hidden,true);assert.equal(p.el('g-note').textContent,'');
   assert.equal(p.api.state.held.rows,null);
-  p.setReply(body=>ok(body,{markdown:'(empty)',rows:[],render_spec:envelope('anchor_dock').render_spec}));p.el('g-refresh').click();await flush();
-  assert.equal(p.el('g-rows-box').hidden,false);assert.deepEqual(p.log.rowLists.at(-1).rows,[]);assert.equal(p.el('g-rows-count').textContent,'0 rows');
+  p.setReply(body=>ok(body,{markdown:'(empty)',rows:[],render_spec:envelope('anchor_dock').render_spec}));p.api.menuAct('refresh');await flush();
+  assert.equal(p.el('g-rows-box').hidden,false);assert.deepEqual(p.log.rowLists.at(-1).rows,[]);assert.equal(p.el('g-rows-count').textContent,'0 nodes');
   const old=page({rowPainter:false});await flush();
   old.setReply(body=>ok(body,envelope('anchor_dock')));old.pick('dock',0);await flush();
   assert.equal(old.el('g-rows-box').hidden,true);
@@ -380,7 +367,7 @@ test('a tap sends a deep copy of the held spec with only focus replaced, through
   assert.match(p.api.state.held.label,/^Dock · ⭐ Pane Views Dock › Child Dock #wfy-ns$/);
   assert.equal(p.log.fetches.filter(([u])=>u==='/api/glimpse/render').length,2,'one fetch per tap, no row fetch of its own');
   // Refresh repeats the focused request exactly; options and Full go back to the chosen document (its whole list)
-  p.el('g-refresh').click();await flush();
+  p.api.menuAct('refresh');await flush();
   assert.deepEqual(p.log.renders.at(-1),sent);
   p.el('g-sort').value='created';p.el('g-sort').fire('change');await flush();
   assert.deepEqual(p.log.renders.at(-1),{kind:'parcel',value:{dock:'[ap:DOCK01]'},options:{headings_only:true,sort_by:'created',sort_direction:'desc',include_rows:true}});
@@ -407,7 +394,7 @@ test('W1 phone default: a compact echoed spec opens the note body, labels it ful
     assert.equal(p.el('g-compact').hidden,true);
     assert.equal(p.el('g-headings').checked,true,'checkbox remains the base document option');
     assert.equal(p.log.renders.length,2,'one fetch per tap');
-    p.el('g-refresh').click();await flush();assert.deepEqual(p.log.renders.at(-1),sent);
+    p.api.menuAct('refresh');await flush();assert.deepEqual(p.log.renders.at(-1),sent);
     p.el('g-full').click();await flush();
     assert.deepEqual(p.log.renders.at(-1),{kind:'parcel',value:{dock:'[ap:DOCK01]'},options:{headings_only:false,include_rows:true}},'Full still returns to the base');
   }
@@ -469,7 +456,7 @@ test('§7 an old-daemon document-only reply overlapping a newer render never rep
   p.pick('dock',0);await flush();p.pick('group',0);await flush();
   assert.equal(p.api.state.held.rows.length,4);
   p.pending[0](ok(p.log.renders[0],{markdown:'# old daemon dock\n'}));await flush();
-  assert.equal(p.api.state.held.label,'Group · opc pane');assert.equal(p.el('g-rows-box').hidden,false);
+  assert.equal(p.api.state.held.label,'Slice group · opc pane');assert.equal(p.el('g-rows-box').hidden,false);
   assert.equal(p.log.rowLists.length,1);assert.equal(p.api.state.held.markdown,envelope('slice_group').markdown);
 });
 
@@ -498,10 +485,10 @@ test('§6.3 bound: every row painted; rows after the 200th hidden with an exact 
   assert.equal(visible(p).filter(n=>'rowIndex' in n).at(-1).rowIndex,199);
   assert.ok(list.children.filter(n=>n.daysep&&n.hidden).length>0,'day lines past the bound are hidden too');
   assert.equal(p.el('g-rows-more').hidden,false);
-  assert.equal(p.el('g-rows-more-text').textContent,'Showing 200 of 450 rows');
+  assert.equal(p.el('g-rows-more-text').textContent,'Showing 200 of 450 nodes');
   p.el('g-rows-all').click();
   assert.equal(visible(p).length,list.children.length);
-  assert.equal(p.el('g-rows-more-text').textContent,'Showing all 450 rows');assert.equal(p.el('g-rows-all').textContent,'Show first 200');
+  assert.equal(p.el('g-rows-more-text').textContent,'Showing all 450 nodes');assert.equal(p.el('g-rows-all').textContent,'Show first 200');
   p.el('g-rows-all').click();
   assert.equal(visible(p).filter(n=>'rowIndex' in n).length,200);
   assert.equal(p.log.renders.length,renders,'Show all never fetches');
@@ -514,7 +501,7 @@ test('§7 Show all, fold or a Source/find repaint during or after a new reply ap
   const many=Array.from({length:260},(_,i)=>({uuid:'m'+i,ancestor_path:[],occurrence:0,depth:0,name:'M'+i}));
   p.setReply(body=>ok(body,{markdown:'# many\n',rows:many,render_spec:envelope('anchor_dock').render_spec}));p.pick('dock',0);await flush();
   p.setReply(()=> 'defer');p.pick('group',0);await flush();
-  p.el('g-rows-all').click();p.el('g-rows-box').open=false;p.el('g-source').click();p.el('g-find').value='M1';p.el('g-find').fire('input');p.el('g-rendered').click();
+  p.el('g-rows-all').click();p.el('g-rows-box').open=false;p.api.setView('source');p.el('g-find').value='M1';p.el('g-find').fire('input');p.api.setView('rendered');
   assert.equal(p.log.rowLists.length,1,'view, find, fold and Show all never repaint the list');
   assert.equal(p.log.renders.length,2);
   p.pending[0](ok(p.log.renders[1],envelope('slice_group')));await flush();
@@ -527,7 +514,7 @@ test('§7 old → new daemon between renders: the next render gains rows with no
   const p=page();await flush();
   p.setReply(body=>ok(body,{markdown:'# old\n'}));p.pick('dock',0);await flush();
   assert.equal(p.el('g-rows-box').hidden,true);
-  p.setReply(body=>ok(body,envelope('anchor_dock')));p.el('g-refresh').click();await flush();
+  p.setReply(body=>ok(body,envelope('anchor_dock')));p.api.menuAct('refresh');await flush();
   assert.equal(p.el('g-rows-box').hidden,false);
   assert.ok(p.log.renders.every(r=>r.options.include_rows===true));
   const seg=p.el('g-spec-box').querySelector('.g-seg');seg.fire('click',{target:{closest:()=>({dataset:{kind:'estate'}})}});
@@ -591,7 +578,7 @@ test('Favorite Docks: one row per Dock in the daemon\'s order, indented by its d
 
 test('slice groups: the extension\'s pipe hierarchy — [n] order, dummy expanders, a synthetic category, a duplicate; collapsed until opened',async()=>{
   const p=page({catalog:[200,PICKER_CATALOG]});await flush();
-  assert.equal(p.el('g-group-count').textContent,'5','expanders are sections, not groups');
+  p.api.openSheet('group');assert.equal(p.el('g-psheet-count').textContent,'5','expanders are sections, not groups');
   const shown=()=>p.rows('group').map(b=>'  '.repeat(Number(b.dataset.depth))+label(b));
   assert.deepEqual(shown(),['▸Work','▸Nexus','·Nexus (duplicate expander — empty; delete or renumber)','Loose','▸Misc']);
   const dup=p.rows('group')[2];assert.equal(dup.disabled,true);assert.ok(dup.className.includes('g-pdup'));
@@ -604,7 +591,7 @@ test('slice groups: the extension\'s pipe hierarchy — [n] order, dummy expande
   assert.equal(p.log.renders.length,0,'opening a section renders nothing');
   p.rows('group').find(b=>label(b)==='    ONBOARDING'.trim()).click();await flush();
   assert.deepEqual(p.log.renders.at(-1),{kind:'parcel',value:{group:'g-rec'},options:{headings_only:true,include_rows:true}});
-  assert.equal(p.api.state.held.label,'Group · ONBOARDING','the short name, as the extension\'s compact surfaces name a group');
+  assert.equal(p.api.state.held.label,'Slice group · ONBOARDING','the short name, as the extension\'s compact surfaces name a group');
   assert.equal(p.rows('group').find(b=>b.getAttribute('aria-current')==='true').title,'Work|Onboarding|ONBOARDING[0]');
   p.rows('group')[0].click();
   assert.deepEqual(shown().slice(0,2),['▸Work','▾Nexus'],'a section closes again; the others stay as they were');
@@ -636,9 +623,9 @@ test('L11 the daemon\'s status lines show as notices beside the document, never 
   p.pick('dock',0);await flush();
   assert.equal(p.el('g-notices').hidden,false);assert.equal(p.el('g-notices').textContent,lines.join('\n'));
   assert.equal(p.log.toHtml.at(-1).md,'# Doc\n');
-  p.el('g-copy').click();await flush();assert.equal(p.log.clipboard.at(-1),'# Doc\n');
+  p.api.menuAct('copy');await flush();assert.equal(p.log.clipboard.at(-1),'# Doc\n');
   p.setReply(body=>({status:200,body:{schemaVersion:1,markdown:'# Other\n',bytes:8,renderedAt:'2026-10-23T07:01:00Z',request:body}}));
-  p.el('g-refresh').click();await flush();
+  p.api.menuAct('refresh');await flush();
   assert.equal(p.el('g-notices').hidden,true);
 });
 
@@ -647,7 +634,7 @@ test('L12 a long fault scrolls inside a bounded #g-error; L8 the phone tabs fit;
   assert.match(css,/#g-error \{[^}]*max-height: 20svh;[^}]*overflow-y: auto;/);
   assert.match(fs.readFileSync(path.join(root,'m.css'),'utf8'),/@media \(max-width: 440px\) \{ #m-views button \{ flex: 1 1 auto; min-width: 0; padding: 5px 4px; \} \}/);
   assert.match(fs.readFileSync(path.join(root,'diff-view.js'),'utf8'),/controls\.hidden = !value\?\.files\?\.length;/);
-  assert.match(pageHtml,/<div id="g-dock" class="g-picker-list" aria-label="Favorite Docks" data-opc-no-handles><\/div>/);
+  assert.match(pageHtml,/<div id="g-psheet-list" class="g-picker-list" aria-label="Choose one" data-opc-no-handles><\/div>/);
   assert.ok(pageHtml.indexOf('/view-pickers.js')<pageHtml.indexOf('/glimpse.js'),'the pickers load before the page script');
 });
 
@@ -706,8 +693,7 @@ test('the Dock switches: All / Local re-read the Docks alone, mark ⭐ and Ⓛ, 
   p.el('g-docks-all').checked=true;p.el('g-docks-all').fire('change');await flush();
   assert.deepEqual(p.log.docks.at(-1),{all:true,local:false});
   assert.deepEqual(s.sets.at(-1),['pane_view_dock_list_v1:page','{"all":true,"local":false}']);
-  assert.equal(p.el('g-psheet-title').textContent,'All Docks');assert.equal(p.el('g-dock-label').textContent,'All Docks');
-  assert.equal(p.el('g-dock-count').textContent,'3');
+  assert.equal(p.el('g-psheet-title').textContent,'All Docks');assert.equal(p.el('g-psheet-count').textContent,'3');
   const sheetRows=()=>p.el('g-psheet-list').children[0].children;
   assert.deepEqual(sheetRows().map(b=>b.textContent),['⭐ Pane Views Dock⭐','Local child','Plain Dock'],'⭐ on an all-Docks list');
   p.el('g-docks-local').checked=true;p.el('g-docks-local').fire('change');await flush();
@@ -717,14 +703,14 @@ test('the Dock switches: All / Local re-read the Docks alone, mark ⭐ and Ⓛ, 
   // a new page on this device reads the remembered list after the catalog
   const q=page({storage:s});await flush();await flush();
   assert.deepEqual(q.log.fetches.map(f=>f[0]),['/api/view/roots','/api/glimpse/catalog','/api/glimpse/docks']);
-  assert.equal(q.el('g-dock-label').textContent,'All + local Docks');
+  q.api.openSheet('dock');assert.equal(q.el('g-psheet-title').textContent,'All + local Docks');
   // a pane server not restarted yet (404): the list shown stays, the switches go back to it, and it says so
   const r=page();await flush();r.api.openSheet('dock');
   r.setDocks(()=>({status:404,body:{schemaVersion:1,status:'request',error:'unknown glimpse route'}}));
   r.el('g-docks-all').checked=true;r.el('g-docks-all').fire('change');await flush();
   assert.equal(r.el('g-docks-all').checked,false);
   assert.match(r.el('g-psheet-status').textContent,/^⚠ All Docks unavailable, still showing Favorite Docks: unknown glimpse route \(this list needs the pane server restarted once\)$/);
-  assert.equal(r.el('g-dock-count').textContent,'1');
+  assert.equal(r.el('g-psheet-count').textContent,'1');
 });
 
 test('the full-screen picker: a filter keeps a match\'s parent Docks, a tap closes it and renders a fresh root; groups open every section',async()=>{
@@ -743,7 +729,7 @@ test('the full-screen picker: a filter keeps a match\'s parent Docks, a tap clos
   assert.equal(p.api.history().root().selection.label,'Dock · [ap:NEEDLE] Needle Dock');
   p.api.openSheet('group');
   assert.equal(p.el('g-psheet-docks').hidden,true);assert.equal(p.el('g-psheet-groups').hidden,false);
-  assert.deepEqual(rows().map(b=>b.textContent),['▸Pane','Top'],'sections closed, as in the compact picker');
+  assert.deepEqual(rows().map(b=>b.textContent),['▸Pane','Top'],'sections closed, as in the extension');
   p.el('g-groups-open').checked=true;p.el('g-groups-open').fire('change');
   assert.deepEqual(rows().map(b=>b.textContent),['▾Pane','View','Send','Top']);
   p.el('g-psheet-filter').value='send';p.el('g-psheet-filter').fire('input');
@@ -751,24 +737,24 @@ test('the full-screen picker: a filter keeps a match\'s parent Docks, a tap clos
   p.el('g-psheet-filter').value='zzz';p.el('g-psheet-filter').fire('input');
   assert.equal(p.el('g-psheet-status').textContent,'Nothing matches “zzz”.');
   p.el('g-psheet-close').click();assert.equal(p.el('g-psheet').hidden,true);
-  // the Choose line's buttons and each compact picker's ⤢ open it, never toggling their details
-  let prevented=0;const ev={preventDefault(){prevented++;},stopPropagation(){}};
-  p.el('g-pick-groups').fire('click',ev);assert.equal(p.el('g-psheet').hidden,false);assert.equal(p.el('g-psheet-title').textContent,'Slice groups');
-  p.el('g-dock-full').fire('click',ev);assert.equal(p.el('g-psheet-title').textContent,'Favorite Docks');assert.equal(prevented,2);
+  // ⋯'s Slice groups and Docks open it, and so do the empty View's own buttons
+  p.api.menuAct('groups');assert.equal(p.el('g-psheet').hidden,false);assert.equal(p.el('g-psheet-title').textContent,'Slice groups');assert.equal(p.el('g-menu').hidden,true);
+  p.api.menuAct('docks');assert.equal(p.el('g-psheet-title').textContent,'Favorite Docks');
+  p.el('g-psheet-close').click();p.el('g-empty-groups').click();assert.equal(p.el('g-psheet').hidden,false);assert.equal(p.el('g-psheet-title').textContent,'Slice groups');
 });
 
-test('where it lives: one node on screen shows the button; it reads node.ancestors once per chain and a handle in it opens in View',async()=>{
+test('where it lives: one node on screen shows ⋯\'s item; it reads node.ancestors once per chain and a handle in it opens in View',async()=>{
   const p=page();await flush();
   p.pick('group',0);await flush();
-  assert.equal(p.el('g-where').hidden,true,'a slice group is no one node');
+  assert.equal(p.el('g-menu-where').hidden,true,'a slice group is no one node');
   p.el('g-handle').value='[ap:LEAF01]';p.el('g-handle-form').fire('submit');await flush();
-  assert.equal(p.el('g-where').hidden,false);
-  p.el('g-where').click();await flush();
+  assert.equal(p.el('g-menu-where').hidden,false);
+  p.api.menuAct('where');await flush();
   assert.deepEqual(p.log.ancestors,[{handle:'[ap:LEAF01]',uuids:'leaf'}]);
   assert.equal(p.el('g-anc').hidden,false);assert.equal(p.el('g-anc-title').textContent,'Where [ap:LEAF01] lives');
   assert.equal(p.log.toHtml.at(-1).md,'# ⦿ Root\n## • [ap:LEAF01] Leaf\n','painted by the shared renderer');
   assert.equal(p.el('g-anc-doc').innerHTML,'<section data-shared># ⦿ Root\n## • [ap:LEAF01] Leaf\n</section>');
-  p.el('g-anc-close').click();p.el('g-where').click();await flush();
+  p.el('g-anc-close').click();p.api.menuAct('where');await flush();
   assert.equal(p.log.ancestors.length,1,'the same chain is not read twice');
   p.el('g-anc').querySelector('.g-seg').fire('click',{target:{closest:()=>({dataset:{uuids:'every-level'}})}});await flush();
   assert.deepEqual(p.log.ancestors.at(-1),{handle:'[ap:LEAF01]',uuids:'every-level'});
@@ -787,7 +773,7 @@ test('where it lives: one node on screen shows the button; it reads node.ancesto
   assert.equal(p.api.nodeHandle({selection:{kind:'parcel',value:{tags:['t'],root:'x'}}}),null);
   // a failure says why
   p.setAncestors(()=>({status:404,body:{schemaVersion:1,status:'request',error:'unknown glimpse route'}}));
-  p.el('g-where').click();await flush();
+  p.api.menuAct('where');await flush();
   assert.equal(p.el('g-anc-status').textContent,'⚠ Could not read where it lives: unknown glimpse route (this needs the pane server restarted once)');
 });
 
@@ -807,27 +793,28 @@ test('the dividers: a drag or the keys set the list\'s max-height, bounded by it
   assert.deepEqual(s.sets.at(-1),['pane_view_splits_v1:page','{"rows":0.715}'],'a fraction of the page (286 / 400)');
   divider.fire('keydown',{key:'ArrowDown'});assert.equal(style['--g-rows-max'],'120px','Down: 5% of the page more than the list is now (100 + 20)');
   divider.fire('keydown',{key:'Home'});assert.equal(style['--g-rows-max'],'40px');
-  p.el('g-ctl-split').fire('keydown',{key:'End'});assert.ok('--g-ctl-max' in style);
   // a new page on this device starts from the stored fractions
   const q=page({storage:s,prep});await flush();
   assert.equal(q.el('g-page').style['--g-rows-max'],'40px');
-  // each divider shows only beside what it sizes
-  assert.equal(q.el('g-ctl-split').hidden,false,'empty View: the controls stand open');
+  // the divider shows only beside what it sizes: an outline shown and open (on a phone it starts folded)
   q.setReply(body=>ok(body,envelope('anchor_dock')));q.pick('dock',0);await flush();
-  assert.equal(q.el('g-ctl-split').hidden,true,'folded controls: no divider under them');
-  assert.equal(q.el('g-rows-split').hidden,false,'a row list: its divider');
+  assert.equal(q.el('g-rows-box').open,false,'a phone: the outline starts folded to one line');
+  assert.equal(q.el('g-rows-split').hidden,true,'folded: no divider');
+  q.el('g-rows-box').open=true;q.el('g-rows-box').fire('toggle');assert.equal(q.el('g-rows-split').hidden,false,'opened: its divider');
   q.el('g-rows-box').open=false;q.el('g-rows-box').fire('toggle');assert.equal(q.el('g-rows-split').hidden,true);
-  q.el('g-rows-box').open=true;q.el('g-rows-box').fire('toggle');assert.equal(q.el('g-rows-split').hidden,false);
+  const wide=page({narrow:false});await flush();assert.equal(wide.el('g-rows-box').open,true,'wider than a phone (an iPad, the desktop): the outline starts open');
 });
 
-test('the page carries the dividers, the archives switch and line, both sheets and the where button; touch-action none on the handles',()=>{
+test('the page carries the divider, the archives switch and line, the sheets and panels ⋯ opens and the empty View; touch-action none on the handle; no Controls bar',()=>{
   const css=fs.readFileSync(path.join(root,'glimpse.css'),'utf8');
-  for(const id of ['g-ctl-split','g-rows-split','g-archives','g-arch','g-arch-toggle','g-psheet','g-psheet-filter','g-docks-all','g-docks-local','g-groups-open','g-pick-docks','g-pick-groups','g-dock-full','g-group-full','g-where','g-anc','g-anc-doc'])
+  for(const id of ['g-rows-split','g-archives','g-arch','g-arch-toggle','g-psheet','g-psheet-filter','g-docks-all','g-docks-local','g-groups-open','g-anc','g-anc-doc',
+    'g-menu-roots','g-menu-docks','g-menu-groups','g-menu-paste','g-menu-where','g-menu-find','g-menu-source','g-menu-copy','g-menu-refresh','g-menu-options','g-paste','g-opts','g-findbar','g-empty','g-roots-open'])
     assert.match(pageHtml,new RegExp('id="'+id+'"'),id);
+  for(const id of ['g-ctl','g-ctl-toggle','g-ctl-body','g-ctl-split','g-pick','g-bar','g-dock','g-group','g-hist-row','g-root','g-where','g-hist-open','g-roots','g-menu-controls'])
+    assert.doesNotMatch(pageHtml,new RegExp('id="'+id+'"'),id+' is gone');
   assert.match(pageHtml,/<div id="g-rows-split" class="g-split" role="separator" aria-orientation="horizontal" tabindex="0"/);
   assert.ok(pageHtml.indexOf('id="g-rows-box"')<pageHtml.indexOf('id="g-rows-split"')&&pageHtml.indexOf('id="g-rows-split"')<pageHtml.indexOf('id="g-scroll"'));
   assert.match(css,/\.g-split \{[^}]*touch-action: none;/);
-  assert.match(css,/#g-ctl-body \{[^}]*max-height: var\(--g-ctl-max, 62svh\); overflow-y: auto;/);
   assert.match(css,/#g-rows \{ max-height: var\(--g-rows-max, 34vh\);/);
   assert.match(pageHtml,/<section id="g-psheet" class="g-sheet g-sheet-full"[^>]*data-opc-no-handles hidden>/);
   assert.doesNotMatch(pageHtml.match(/<section id="g-anc"[^>]*>/)[0],/data-opc-no-handles/,'handles in the chain are live');
@@ -867,7 +854,7 @@ test('a gallery: local paths map to /files/ (each segment encoded), one meta rea
   assert.equal(p.el('g-images').hidden,false);assert.equal(p.el('g-images-text').textContent,'4 images · 2 groups');
   // Back (the lightbox closes): the page gets its screen back; Refresh of the same gallery stays on its contact sheet
   p.log.controller.close();assert.deepEqual(immersive,[true,false]);
-  p.el('g-refresh').click();await flush();await flush();
+  p.api.menuAct('refresh');await flush();await flush();
   assert.equal(p.log.lb.filter(e=>e[0]==='open').length,1,'Refresh never reopens it');
   assert.equal(p.log.meta.length,2,'a fresh reply reads every size again (a regenerated screenshot)');
   // a tap on an image (wire's onOpen) or the chip opens it there; an open lightbox just moves
@@ -885,10 +872,10 @@ test('a document with images and prose: the chip and taps open it, nothing opens
   assert.equal(p.el('g-images-text').textContent,'4 images · 2 groups');
   p.el('g-images-open').click();assert.deepEqual(p.log.lb.at(-1),['open',0,2,1500]);
   p.log.controller.close();
-  p.el('g-source').click();await flush();
+  p.api.setView('source');await flush();
   assert.equal(p.el('g-images').hidden,true,'Source: no images, no chip');
   assert.equal(p.log.lb.filter(e=>e[0]==='map').length,1,'Source is never mapped');
-  p.el('g-rendered').click();await flush();
+  p.api.setView('rendered');await flush();
   assert.equal(p.el('g-images').hidden,false);
   assert.equal(p.log.meta.length,1,'repainting the same document reads no size twice');
 });
@@ -951,15 +938,15 @@ test('a live folder: one listing per document, painted again with its files, siz
   assert.equal(p.api.state.imageMeta.get('/mnt/e/shots/s1.png').width,800);
   p.log.controller.close();
   // Refresh lists again (a folder an agent has added to): the same files paint nothing more; new ones repaint
-  p.el('g-refresh').click();await flush();await flush();await flush();
+  p.api.menuAct('refresh');await flush();await flush();await flush();
   assert.equal(p.log.list.length,2);assert.equal(p.log.toHtml.length,3,'the same listing: no second paint');
   files={...listedFiles,'/mnt/e/shots/':[...listedFiles['/mnt/e/shots/'],'/mnt/e/shots/s3.png']};
-  p.el('g-refresh').click();await flush();await flush();await flush();
+  p.api.menuAct('refresh');await flush();await flush();await flush();
   assert.equal(p.log.list.length,3);assert.equal(p.log.toHtml.length,5,'a new file: painted again');
   assert.deepEqual(p.log.lb.filter(e=>e[0]==='expand').at(-1),['expand',[3,1]]);
   assert.equal(p.log.lb.filter(e=>e[0]==='open').length,1,'Refresh never reopens it');
   // Source and back: no listing again, the held listings expand at once
-  p.el('g-source').click();await flush();p.el('g-rendered').click();await flush();
+  p.api.setView('source');await flush();p.api.setView('rendered');await flush();
   assert.equal(p.log.list.length,3);assert.deepEqual(p.log.lb.filter(e=>e[0]==='expand').at(-1),['expand',[3,1]]);
 });
 
@@ -1018,11 +1005,11 @@ test('a tapped handle whose note lists parcels renders as that estate (each parc
   assert.deepEqual([p.log.renders.length,p.log.renders[2].kind,JSON.stringify(p.log.renders[2].value)],[3,'parcel','{"node":"[ap:ESTAT1]"}'],'the node itself, its note as written');
   assert.equal(p.el('g-estate-text').textContent,'🏛️ This node is a named estate (its note lists 2 parcels)');
   assert.equal(p.el('g-estate-toggle').textContent,'Show the estate');
-  p.el('g-refresh').click();await flush();
+  p.api.menuAct('refresh');await flush();
   assert.deepEqual([p.log.renders.length,p.log.renders[3].kind],[4,'parcel'],'Refresh keeps the node');
   p.el('g-estate-toggle').click();await flush();
   assert.deepEqual([p.log.renders.length,p.log.renders[4].kind,p.log.renders[4].value],[5,'estate',ESTATE_UUID],'back to the estate in one request');
-  p.el('g-refresh').click();await flush();
+  p.api.menuAct('refresh');await flush();
   assert.deepEqual([p.log.renders.length,p.log.renders[5].kind],[6,'estate'],'Refresh of the estate is the estate again');
   // history: back to it later reads the node, then shows the estate again
   await p.api.history().go(0);await flush();
@@ -1080,11 +1067,11 @@ test('Recent roots: a fresh root is a visit, the inner history is saved there in
   const roots=viewRootsFake(),p=page({roots,narrow:false});await flush();
   const h=p.api.history();
   assert.deepEqual(roots.log,[{op:'read'}],'one read at the start, nothing written');
-  assert.equal(p.el('g-roots').hidden,true,'nothing listed and nothing shown: no row');
+  assert.deepEqual([p.el('g-hist').hidden,p.el('g-empty-roots').hidden],[true,true],'nothing listed and nothing shown: no header row, no Recent roots in the empty View');
   await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside',where:'Chat'});await flush();
   assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1']);
   assert.equal(roots.log[1].device,'page');assert.equal(roots.log[1].root.where,'Chat');
-  assert.deepEqual([p.el('g-roots').hidden,p.el('g-roots-count').textContent,p.el('g-hist-nav').hidden],[false,'· 1',false],'row 2 shows at a lone root (maximize lives there)');
+  assert.deepEqual([p.el('g-roots-open').hidden,p.el('g-roots-count').textContent,p.el('g-hist-nav').hidden],[false,'1',false],'the header row shows at a lone root, 🕘 counting the list');
   await p.api.openFromPage('[ap:LINKA1]',{node:null});await flush();
   assert.deepEqual(ops(roots),['visit:node:ap:ROOTA1'],'a tap is saved after a pause, not at once');
   await sleep(760);await h.settled();
@@ -1097,7 +1084,7 @@ test('Recent roots: a fresh root is a visit, the inner history is saved there in
   assert.deepEqual(ops(roots).slice(2),['save:node:ap:ROOTA1','visit:node:hex:3f3754e2']);
   assert.equal(roots.db.roots.find(r=>r.key==='node:ap:ROOTA1').cursor,0,'where A was left: back at its root');
   assert.deepEqual(roots.list().roots.map(r=>r.key),['node:hex:3f3754e2','node:ap:ROOTA1'],'most recently used first');
-  assert.equal(p.el('g-roots-count').textContent,'· 2');
+  assert.equal(p.el('g-roots-count').textContent,'2');assert.equal(p.el('g-roots-open').getAttribute('aria-label'),'Recent roots · 2');
 });
 
 test('Recent roots: a root opened again brings its digging back ahead of it; a card picked from the list goes back to where it stood',async()=>{
@@ -1110,7 +1097,7 @@ test('Recent roots: a root opened again brings its digging back ahead of it; a c
   // A again from outside (another chat link): the root shown, the four entries back, ahead of it
   await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside',where:'Chat'});await flush();await h.settled();await flush();
   assert.deepEqual(plain([h.state.entries.map(e=>e.handle),h.state.cursor]),[['[ap:ROOTA1]','[ap:LINKA1]','[ap:LINKB2]','[ap:LINKC3]'],0]);
-  assert.equal(p.el('g-fwd').disabled,false);assert.equal(p.el('g-hist-count').textContent,'4');
+  assert.equal(p.el('g-fwd').disabled,false);assert.equal(p.el('g-now-sub').textContent.startsWith('1/4'),true);
   assert.equal(p.log.renders.at(-1).value.node,'[ap:ROOTA1]');
   // the cards: the root on screen first, its badge from this page; B with its own
   const cards=h.cards();
@@ -1121,7 +1108,7 @@ test('Recent roots: a root opened again brings its digging back ahead of it; a c
   assert.deepEqual(plain([h.state.entries.length,h.root().handle,p.log.renders.at(-1).value.node]),[1,'[ap:ROOTB2]','[ap:ROOTB2]']);
   await h.selectRoot('node:ap:ROOTA1');await flush();
   assert.deepEqual(plain([h.state.cursor,h.state.entries.length,p.log.renders.at(-1).value.node]),[2,4,'[ap:LINKB2]']);
-  assert.equal(p.el('g-now').textContent.startsWith('3/4 · '),true);
+  assert.equal(p.el('g-now-sub').textContent.startsWith('3/4 · '),true);
   // the card of a root left at its root says where its digging went on to
   await h.selectRoot('node:ap:ROOTB2');await flush();p.api.history().go(0);
   await h.selectRoot('node:ap:ROOTA1');await flush();p.el('g-back').click();p.el('g-back').click();await flush();
@@ -1139,9 +1126,9 @@ test('Recent roots: a cold start with roots listed and nothing shown offers them
   const roots=viewRootsFake();
   roots.handle('POST',{schemaVersion:1,op:'save',key:'dock:ap:DOCK01',entries:[{id:3,root:true,kind:'pick',pick:'dock',selection:{label:'Dock · ⭐ Pane Views Dock',kind:'parcel',value:{dock:'[ap:DOCK01]'},body:false},label:'Dock · ⭐ Pane Views Dock',from:'view'},{id:4,handle:'[ap:INDOCK]',how:'node',name:'[ap:INDOCK] Inside'}],cursor:1});
   const p=page({roots,narrow:true});await flush();const h=p.api.history();
-  assert.deepEqual([p.el('g-hist').hidden,p.el('g-hist-row').hidden,p.el('g-hist-nav').hidden,p.el('g-roots').hidden],[false,true,true,false],'row 3 alone');
-  assert.equal(p.el('g-roots-count').textContent,'· 1');
-  p.el('g-roots-open').click();await flush();
+  assert.deepEqual([p.el('g-hist').hidden,p.el('g-hist-nav').hidden,p.el('g-empty').hidden,p.el('g-empty-roots').hidden],[true,true,false,false],'no header row; the empty View offers Recent roots');
+  assert.equal(p.el('g-empty-roots-count').textContent,'· 1');
+  p.el('g-empty-roots').click();await flush();
   assert.equal(p.el('g-roots-panel').hidden,false);assert.equal(p.el('g-roots-title').textContent,'Recent roots · 1');
   const [card]=h.cards();assert.deepEqual(plain([card.key,card.count,card.cursor,card.at.handle]),['dock:ap:DOCK01',2,1,'[ap:INDOCK]']);
   await h.selectRoot('dock:ap:DOCK01');await flush();
@@ -1176,26 +1163,27 @@ test('Recent roots: a pane server from before the list (its 404, a 405 for a cha
   await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await p.api.openFromPage('[ap:LINKA1]',{node:null});await h.flushOuter();await flush();
   assert.deepEqual(calls,['GET'],'nothing is written to a server that cannot keep it');
   assert.deepEqual([h.state.entries.length,h.state.cursor],[2,1]);
-  assert.deepEqual([p.el('g-roots').hidden,p.el('g-roots-count').textContent],[false,'need the pane server restarted once']);
+  assert.deepEqual([p.el('g-roots-open').hidden,p.el('g-roots-count').textContent,p.el('g-roots-open').getAttribute('aria-label')],[false,'⚠','Recent roots · need the pane server restarted once']);
 });
 
-test('the three modes: maximize keeps only ‹ › and the document, per device and only while a document is shown; Controls stay Full or Collapsed underneath',async()=>{
+test('the two modes: maximize keeps only the header row and the document, per device and only while a document is shown',async()=>{
   const s=memory(),p=page({storage:s,narrow:false});await flush();const root=p.win.document.documentElement.dataset;
   p.el('g-max').click();
   assert.deepEqual([root.viewMax,p.el('g-max').getAttribute('aria-pressed')],['false','true'],'nothing shown: the chooser stays in reach');
   assert.deepEqual(s.sets.at(-1),['pane_view_max_v1:page','1']);
   await p.api.openHandle('[ap:ROOTA1]','node',{from:'outside'});await flush();
   assert.equal(root.viewMax,'true');
-  assert.match(p.el('g-now').textContent,/^1\/1 · Doc for /,'row 2 leads with the root name while its widget is away');
+  assert.match(p.el('g-now-title').textContent,/^Doc for /,'the header row names the root');
   assert.match(p.el('g-max').getAttribute('aria-label'),/^Restore/);
   p.el('g-max').click();
-  assert.equal(root.viewMax,'false');assert.match(p.el('g-now').textContent,/^1\/1 · Doc for /);
+  assert.equal(root.viewMax,'false');assert.match(p.el('g-now-title').textContent,/^Doc for /);
   // another page on this device starts maximized once something is shown
   const q=page({storage:s,narrow:false});q.el('g-max').click();await flush();
   await q.api.openHandle('[ap:ROOTB2]','node',{from:'outside'});await flush();
   assert.equal(q.win.document.documentElement.dataset.viewMax,'true');
-  // the Controls' own toggle still switches Full and Collapsed
-  q.el('g-max').click();q.el('g-ctl-toggle').click();assert.equal(q.el('g-ctl-body').hidden,false);q.el('g-ctl-toggle').click();assert.equal(q.el('g-ctl-body').hidden,true);
+  // ⋯ reaches every panel without leaving Maximized
+  q.api.menuAct('options');assert.equal(q.el('g-opts').hidden,false);assert.equal(q.win.document.documentElement.dataset.viewMax,'true');
+  q.api.menuAct('find');assert.equal(q.el('g-findbar').hidden,false);assert.equal(q.win.document.documentElement.dataset.viewMax,'true');
 });
 
 test('maximize in /m: the page around takes the whole screen, asks again when the tab is shown, and after the lightbox gives it back',async()=>{
@@ -1223,15 +1211,15 @@ test('Recent roots: AP-ID, UUID, chat and socket all lead with the node name, th
     assert.equal(words[0],'Real node '+handle);assert.equal(words[1],'A useful first line');
     assert.ok(words[2].includes(p.win.opcViewHistory.shortHandle(handle)));
     if(origin.turn)assert.match(words[2],/Manager-Session-227 · assistant/);
-    assert.equal(p.el('g-root').children[0].textContent,'Real node '+handle);
-    assert.match(p.el('g-now').textContent,/^1\/1 · Real node /);
+    assert.equal(p.el('g-now-title').textContent,'Real node '+handle);
+    assert.equal(p.el('g-now-sub').textContent,'A useful first line','at 1/1 no n/N: the description');
   }
   await p.api.history().push('[ap:INNER1]');p.api.history().openSheet();
   const entry=p.el('g-hist-list').children[1];
   assert.equal(descendant(entry,'g-hcard-title').textContent,'Real node [ap:INNER1]');
   assert.equal(descendant(entry,'g-hcard-sub').textContent,'A useful first line');
   assert.equal(descendant(entry,'g-hcard-source').textContent,'Node · [ap:INNER1] · opened in View');
-  assert.match(p.el('g-now').textContent,/^2\/2 · Real node \[ap:INNER1\] · A useful first line · Node/);
+  assert.equal(p.el('g-now-title').textContent,'Real node [ap:INNER1]');assert.equal(p.el('g-now-sub').textContent,'2/2 · A useful first line');
   const position={kind:'socket',total:2,cards:[{id:'seat',active:true,chain:[{role:'Lead seat',name:'old session label'}]}]};
   await p.api.openHandle('[ap:SOCKET]','node',{from:'programs',position});await p.api.history().settled();p.api.history().openRoots();await flush();
   const words=cardText(p,'node:ap:SOCKET');assert.equal(words[0],'Real node [ap:SOCKET]');assert.match(words[2],/Lead seat · 2 sessions · old session label/);

@@ -227,6 +227,12 @@
     press(hw,at(hd,rowOf(131).node,'[ap:TURN31]'));
     await until(()=>he('desktop-view-frame').contentWindow?.opcGlimpseView?.history()?.root()?.kind==='turn','the View page rooted at the turn');
     let gw=he('desktop-view-frame').contentWindow,gd=gw.document,g=id=>gd.getElementById('g-'+id),view=gw.opcGlimpseView,hist=view.history();
+    // The root as the inner-history sheet's root card shows it (the name opens the sheet; read, closed again), and the
+    // root's pop-up as Dan reaches it (the name, then that root card).
+    const rootCard=()=>{const shut=g('hist-sheet').hidden;if(shut)g('now').click();const c=g('hist-list').querySelector('[data-index="0"]');
+      const out={title:c.querySelector('.g-hcard-title').textContent,sub:[...c.querySelectorAll('.g-hcard-sub,.g-hcard-source')].map(n=>n.textContent).join(' · ')};
+      if(shut)g('hist-close').click();return out;};
+    const openPos=()=>{if(g('hist-sheet').hidden)g('now').click();g('hist-list').querySelector('[data-index="0"]').click();};
     await until(()=>!view.state.busy,'the root name rendered');
     await until(()=>!view.state.busy&&hist.root().name,'the first render');
     const src=fx.viewSrcs[0]?.[1]||'',turnQ=JSON.parse(new URLSearchParams(src.slice(src.indexOf('?'))).get('turn')||'null');
@@ -243,7 +249,7 @@
     const clock=new Date((TIME+131*60)*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
     check('the View page knows it is the desktop\'s (data-view-embed="desktop", history key …:desktop) and its root is the turn: 💬 Manager-Session-185 · assistant · time',
       gd.documentElement.dataset.viewEmbed==='desktop'&&fx.viewStore.has('pane_view_history_v1:desktop')&&hist.state.entries.length===1&&
-      g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:TURN31] 📋')&&g('root').querySelector('.g-hcard-sub').textContent.includes('💬 Manager-Session-185 · assistant · '+clock));
+      rootCard().title.startsWith('[ap:TURN31] 📋')&&rootCard().sub.includes('💬 Manager-Session-185 · assistant · '+clock)&&g('now-title').textContent.startsWith('[ap:TURN31] 📋'));
     await hist.settled();hist.openRoots();await sleep(20);
     const recent=g('roots-list').querySelector('.g-rcard'),rt=recent.querySelector('.g-hcard-title'),rd=recent.querySelector('.g-hcard-sub'),rs=recent.querySelector('.g-hcard-source');
     check('desktop Recent roots: real node name first, its description smaller on the second line, Manager source and handle third',
@@ -254,17 +260,17 @@
       [...recent.querySelectorAll('*')].every(n=>!n.getClientRects().length||inside(box(n),box(recent)))&&
       gw.getComputedStyle(rd).whiteSpace==='nowrap'&&gw.getComputedStyle(rs).whiteSpace==='nowrap'&&rs.parentElement.classList.contains('g-rcard-foot'));
     hist.closeRoots();
-    const bar=box(g('ctl-toggle')),strip=box(g('hist')),shown=()=>!g('ctl-body').hidden;
-    check('the desktop layout: the history rows at the top, one thin Controls bar ('+Math.round(bar.height)+' px) under them, folded (a root from outside never opens it), then the document',
-      !gd.querySelector('header,#g-cache,#g-catalog-status')&&!shown()&&strip.top<=12&&bar.height<=20&&bar.top>=strip.bottom&&bar.top-strip.bottom<=8&&
-      box(g('scroll')).top-bar.bottom<=10&&!g('bar').getClientRects().length);
+    const nav=box(g('hist-nav'));
+    check('the desktop layout: one header row at the top ('+Math.round(nav.height)+' px: ‹ the name › ⋯ maximize, mouse-sized), no Controls bar, then the document',
+      !gd.querySelector('header,#g-cache,#g-catalog-status,#g-ctl,#g-ctl-toggle,#g-hist-row,#g-roots')&&nav.top<=12&&nav.height<=40&&nav.height>=28&&
+      box(g('scroll')).top>=nav.bottom&&[g('back'),g('now'),g('fwd'),g('menu-open'),g('max')].every(b=>Math.abs(box(b).top-box(g('back')).top)<2));
     shot('turn');
-    g('ctl-toggle').click();await sleep(20);
-    check('desktop density: the bar opens the controls; they are mouse-sized (Refresh '+Math.round(box(g('refresh')).height)+' px), the document reads at 13 px, no sideways page; kept for the desktop',
-      shown()&&box(g('refresh')).height>0&&box(g('refresh')).height<=36&&box(g('bar')).top>=box(g('pick')).bottom&&gw.getComputedStyle(g('doc')).fontSize==='13px'&&
-      gd.documentElement.scrollWidth<=gd.documentElement.clientWidth+1&&fx.viewStore.get('pane_view_controls_open_v1:desktop')==='1');
+    g('menu-open').click();await sleep(20);
+    const items=[...g('menu').querySelectorAll('[role^="menuitem"]')].filter(b=>b.getClientRects().length);
+    check('desktop density: ⋯ drops its menu, mouse-sized items (min '+gw.getComputedStyle(items[0]).minHeight+', 14 px names), the document reads at 13 px, no sideways page',
+      !g('menu').hidden&&items.length>=9&&items.every(b=>gw.getComputedStyle(b).minHeight==='32px'&&gw.getComputedStyle(b).fontSize==='14px')&&gw.getComputedStyle(g('doc')).fontSize==='13px'&&gd.documentElement.scrollWidth<=gd.documentElement.clientWidth+1);
     shot('view-open');
-    g('ctl-toggle').click();await sleep(20);
+    g('menu-open').click();await sleep(20);
     // ---- View never covers the conversation: hiding View leaves it exactly as it was left; Following survives View too
     viewToggle.click();await sleep(30);
     check('📄 View toggled off: View goes (still loaded), the conversation exactly where it was left (scrollTop '+leftAt+'), still Paused, never inert',
@@ -278,7 +284,7 @@
     he('nav-start').click();
     await until(()=>api.state.order.length&&api.state.rows.get(api.state.order[0]).seq===0&&!api.state.loading,'⤒ First');
     check('⤒ First moved the conversation to its start: row 131 is not on screen',!rowOf(131));
-    g('root').click();
+    openPos();
     check('the turn root\'s pop-up offers Show in conversation and says where it was tapped',!g('pos').hidden&&!g('pos-turn').hidden&&
       g('pos-body').textContent.includes('tapped in the Manager\'s conversation · its assistant'));
     shot('popup');
@@ -292,8 +298,8 @@
     press(hw,at(hd,think,'[ap:THINK1]'));
     await until(()=>hist.root()?.handle==='[ap:THINK1]'&&!view.state.busy,'the thinking root');
     check('a handle in thinking: a fresh root, the turn\'s kind thinking; the frame already loaded is told, not reloaded',hist.root().kind==='turn'&&hist.root().turn.kind==='thinking'&&
-      fx.viewSrcs.length===1&&viewOn()&&g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:THINK1] 📋')&&g('root').querySelector('.g-hcard-sub').textContent.includes(' · thinking · '));
-    think.open=false;g('root').click();g('pos-turn').click();
+      fx.viewSrcs.length===1&&viewOn()&&rootCard().title.startsWith('[ap:THINK1] 📋')&&rootCard().sub.includes(' · thinking · '));
+    think.open=false;openPos();g('pos-turn').click();
     await until(()=>think.classList.contains('reveal-flash')||rowOf(135).node.classList.contains('reveal-flash'),'the thinking turn shown');
     check('Show in conversation for a thinking turn opens its thinking again and flashes the turn; View stays',think.open&&inside(box(rowOf(135).node),box(viewport))&&viewOn());
     // ---- the sidebar: a session row's socket is a Programs root; a card's line is shown in the sidebar while View stays
@@ -305,8 +311,8 @@
     await until(()=>hist.root()?.handle==='[ap:SOCKQW]'&&hist.root().kind==='socket'&&!view.state.busy,'the socket root');
     check('a session row\'s socket in the sidebar: View shows a Programs root with that session active (⌂ [ap:SOCKQW] · Quick worker); the conversation untouched',
       viewOn()&&hist.root().from==='programs'&&hist.root().active===qw.executionId&&
-      g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:SOCKQW] 📋')&&g('root').querySelector('.g-hcard-sub').textContent.includes('Quick worker')&&api.state.session?.executionId===t.executionId);
-    g('root').click();await sleep(10);
+      rootCard().title.startsWith('[ap:SOCKQW] 📋')&&rootCard().sub.includes('Quick worker')&&api.state.session?.executionId===t.executionId);
+    openPos();await sleep(10);
     const leaf=g('pos-body').querySelector('.g-pos-leaf');
     check('its pop-up: the sidebar\'s tree pruned to the socket (Quick workers and helpers, one card, you came from here), "show it in the sidebar"',
       !!leaf&&g('pos-body').querySelector('.g-pos-program').textContent==='Quick workers and helpers'&&g('pos-body').querySelectorAll('.g-pos-card').length===1&&
@@ -331,9 +337,9 @@
     w.opcOpenInView('[ap:INSP01]',{node:el('inspector-output')});
     await until(()=>hist.root()?.handle==='[ap:INSP01]'&&!view.state.busy,'the inspector root');
     check('a handle in the inspector (the editor page) opens in the View pane, "tapped in the inspector"; no tab, no sheet',
-      viewOn()&&hist.root().where==='the inspector'&&el('view-sheet').hidden&&fx.viewSrcs.length===1&&(g('root').click(),true)&&
+      viewOn()&&hist.root().where==='the inspector'&&el('view-sheet').hidden&&fx.viewSrcs.length===1&&(openPos(),true)&&
       g('pos-body').textContent.includes('tapped in the inspector'));
-    g('pos-close').click();
+    g('pos-close').click();g('hist-close').click();
     // ---- the inspector holding a call: its handles root View at that call's turn, remembered when the row is paged away
     await until(()=>rowOf(137)?.calls[0]?.node,'row 137\'s tool bar');
     const bar137=()=>rowOf(137).calls[0].node;bar137().click();  // a deliberate Inspect (the fixture never ACKs it)
@@ -346,9 +352,9 @@
     const clock137=new Date((TIME+137*60)*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
     check('a handle in the inspector holding a call roots View at that call\'s turn (remembered at Inspect, its row paged away): 💬 Manager-Session-185 · Bash call · time',
       viewOn()&&hist.root().kind==='turn'&&hist.root().turn.seq===137&&hist.root().turn.kind==='tool'&&hist.root().turn.call==='toolu_137'&&
-      g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:INSP02] 📋')&&g('root').querySelector('.g-hcard-sub').textContent.includes('💬 Manager-Session-185 · Bash call · '+clock137)&&fx.viewSrcs.length===1);
+      rootCard().title.startsWith('[ap:INSP02] 📋')&&rootCard().sub.includes('💬 Manager-Session-185 · Bash call · '+clock137)&&fx.viewSrcs.length===1);
     const inspects=fx.requests.filter(u=>u.includes('/api/claude/inspect')).length;
-    g('root').click();g('pos-turn').click();
+    openPos();g('pos-turn').click();
     await until(()=>rowOf(137)?.calls[0]?.node.classList.contains('reveal-flash'),'the tool turn shown');
     check('its Show in conversation: that call\'s row beside View, read from its position, the tool bar in view and flashed; never a new Inspect',
       viewOn()&&inside(box(bar137()),box(viewport))&&fx.requests.filter(u=>u.includes('/api/claude/inspect')).length===inspects);

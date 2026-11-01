@@ -485,7 +485,8 @@ body.m-program-cards #m-programs-frame { border:0; border-radius:0; }
    reusing its mounted DOM; the same button restores the combined view. */
 body.m-maximized { overflow: hidden; }
 body.m-maximized #m-top, body.m-maximized #m-extras { display: none; }
-/* Maximized Chat, Programs and View cover the composer; the text box's own maximize works from every view. */
+/* Maximized Chat, Programs and View's image lightbox cover the composer (View's own maximize keeps it, below); the text
+   box's own maximize works from every view. */
 body[data-maximized="draft"] #m-chat, body.m-maximized:not([data-maximized="draft"]) #m-composer { display: none; }
 #m-chat.m-maximized-panel, #m-composer.m-maximized-panel, #m-programs.m-maximized-panel, #m-glimpse.m-maximized-panel {
   position: fixed; z-index: 10; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh);
@@ -494,8 +495,9 @@ body[data-maximized="draft"] #m-chat, body.m-maximized:not([data-maximized="draf
 /* View's image lightbox (m.js opcViewImmersive): its frame edge to edge on black, only the notch and home bar kept clear. */
 #m-glimpse.m-maximized-panel { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: #000; }
 #m-glimpse.m-maximized-panel #m-glimpse-frame { border: 0; border-radius: 0; background: #000; }
-/* View maximized by its own button (m.js opcViewMaximized): the same whole-screen frame on View's own background. */
-body[data-maximized="view"] #m-glimpse.m-maximized-panel, body[data-maximized="view"] #m-glimpse.m-maximized-panel #m-glimpse-frame { background: #151922; }
+/* View maximized by its own button (m.js phoneViewMaximized): while View is the tab, the top bar and tabs go and View takes
+   their room; the text box and its buttons stay under it (the ordinary layout and keyboard shell, not a panel maximize). */
+body[data-view="glimpse"][data-view-max="true"]:not(.m-maximized) #m-top { display: none; }
 body[data-keyboard="true"] #m-composer.m-maximized-panel { padding-bottom: 6px; }
 #m-composer.m-maximized-panel #m-draft { flex: 1 1 0; height: auto; max-height: none; min-height: 0; min-width: 0; }
 /* The maximized text box is its own scroll container: its body fills the screen exactly as before, and a

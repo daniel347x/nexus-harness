@@ -146,7 +146,6 @@ const glimpseView = (() => {
     const sized = paintHeld(true);
     if (!shownAgain) void autoOpen(seq, sized);
     paintRows(!!selection.base);  // a tap keeps the list where it was; a new document starts it at the top
-    $('pick').open = false;  // the chooser folds to its one-line summary (the current document); a tap reopens it
     return true;
   }
   // Refresh: the current request again, exactly (no cache refresh, no new options).
@@ -404,7 +403,7 @@ const glimpseView = (() => {
       sortDir: held.spec?.sort_direction || held.request.options?.sort_direction || 'asc',
       selected: new Set(index < 0 ? [] : [index]), primary: index, onClick: i => tapRow(held, i)});
     box.hidden = false;
-    $('rows-count').textContent = fmt(rows.length) + (rows.length === 1 ? ' row' : ' rows');
+    $('rows-count').textContent = fmt(rows.length) + (rows.length === 1 ? ' node' : ' nodes');
     list.scrollTop = top;
     boundRows();
     paintSplits();
@@ -415,7 +414,7 @@ const glimpseView = (() => {
     let after = false;
     for (const node of $('rows').children) { node.hidden = after; if (node === cut) after = true; }
     $('rows-more').hidden = !over;
-    $('rows-more-text').textContent = state.rowsAll ? 'Showing all ' + fmt(rows.length) + ' rows' : 'Showing ' + fmt(ROW_BOUND) + ' of ' + fmt(rows.length) + ' rows';
+    $('rows-more-text').textContent = state.rowsAll ? 'Showing all ' + fmt(rows.length) + ' nodes' : 'Showing ' + fmt(ROW_BOUND) + ' of ' + fmt(rows.length) + ' nodes';
     $('rows-all').textContent = state.rowsAll ? 'Show first ' + fmt(ROW_BOUND) : 'Show all';
   }
   function toggleAllRows() { state.rowsAll = !state.rowsAll; boundRows(); }
@@ -435,13 +434,13 @@ const glimpseView = (() => {
       {kind: 'parcel', value, options: {include_rows: true, ...($('archives').checked ? {include_archives: true} : {})}});
   }
 
-  // ---- Rendered | Source and Source find (the shared compiler's grammar; marks and count from sourceHtml)
+  // ---- Rendered | Source (⋯) and Source find (its bar; the shared compiler's grammar; marks and count from sourceHtml)
   function setView(view) {
     if (view !== 'rendered' && view !== 'source') return;
     state.view = view;
-    $('rendered').setAttribute('aria-pressed', String(view === 'rendered')); $('source').setAttribute('aria-pressed', String(view === 'source'));
+    if (view === 'rendered') state.find.toSource = false;  // chosen by hand: closing Find leaves it be
     $('scroll').scrollTop = 0;
-    paintHeld(); showFind();
+    paintHeld(); showFind(); paintMenu();
     if (view === 'source') revealCurrent();
   }
   function setFind(query) {
@@ -450,9 +449,24 @@ const glimpseView = (() => {
     state.find.error = compiled.ok ? '' : (compiled.error || 'bad query');
     state.find.regex = compiled.ok ? compiled.regex : null;
     state.find.count = 0; state.find.current = -1;
-    if (state.view !== 'source' && query.trim()) setView('source');  // find is Source find
+    if (state.view !== 'source' && query.trim()) { setView('source'); state.find.toSource = true; }  // find is Source find
     else { paintHeld(); revealCurrent(); }
     showFind();
+  }
+  // @beacon[
+  //   id=opc-pane@glimpseFind,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Opens or closes View's Find bar (⋯ → Find), the one row under the header row (kept in Maximized): its query typed switches to Source with the shared find marks, ‹ › and Enter / Shift+Enter step through the matches with a count; Done or Escape closes it, clearing the query and going back to Rendered when Find was what showed Source.,
+  // ]
+  function openFind(open = true) {
+    $('findbar').hidden = !open;
+    if (open) { $('find').focus?.(); return true; }
+    const back = state.find.toSource;
+    $('find').value = ''; setFind('');
+    if (back) setView('rendered');
+    applySplits();
+    return false;
   }
   function navigate(dir) {
     const f = state.find;
@@ -488,7 +502,7 @@ const glimpseView = (() => {
     $('prev').disabled = $('next').disabled = !(f.regex && (state.view !== 'source' || f.count > 0));
   }
 
-  // ---- status: what is shown, from which request, and when; never a stale document passed off as new
+  // ---- status: what is shown, from which request, and when (the as-of line, in Options); never a stale document passed off as new
   function showStatus() {
     const held = state.held, asof = $('asof');
     if (held) {
@@ -499,10 +513,9 @@ const glimpseView = (() => {
       const compact = [o.headings_only && 'headings only', o.recent && 'recent ' + o.recent].filter(Boolean);
       $('compact').hidden = !compact.length;
       $('compact-text').textContent = 'Compact view: ' + compact.join(' · ') + ', not the whole document.';
-      $('current').textContent = held.label;
     } else if (!state.error && !state.busy) asof.textContent = 'Choose a Dock or a slice group, or paste a handle.';
     else asof.textContent = '';
-    // The as-of line sits in the controls; with them closed, the error itself says the document is the last successful one.
+    // The as-of line sits in Options; the error itself says the document on screen is the last successful one.
     $('error').hidden = !state.error;
     $('error').textContent = state.error ? '⚠ ' + state.error.label + ' · ' + state.error.message + (held ? '\nStill showing the last successful: ' + held.label : '') : '';
     // The daemon's status lines, but its agent-facing archives footer becomes the plain line with its one tap below.
@@ -520,10 +533,7 @@ const glimpseView = (() => {
     $('estate-text').textContent = estate ? '🏛️ Estate · ' + estate.name + ' · ' + parcels(estate.parcels)
       : rawEstate ? '🏛️ This node is a named estate (its note lists ' + parcels(held.parcels) + ')' : '';
     $('estate-toggle').textContent = estate ? 'Show the node' : 'Show the estate';
-    $('where').hidden = !nodeHandle();
-    $('copy').disabled = !held;
-    $('refresh').disabled = !state.current;
-    paintControls();
+    paintEmpty();
     paintMax();
     paintMenu();
   }
@@ -545,34 +555,40 @@ const glimpseView = (() => {
       () => note('Copy unavailable in this browser · use Source and select the text', true));
   }
 
-  // ---- the controls: one thin bar over the chooser, the toolbar and the as-of line (the history rows above it never
-  // fold). Open or closed is remembered on this device; while nothing is shown (and no render is on its way) it stands
-  // open by itself, until a tap says otherwise. A root from outside View never opens it.
-  const CTL_KEY = 'pane_view_controls_open_v1:' + embed;
-  const ctl = {open: (() => { try { return globalThis.localStorage?.getItem(CTL_KEY) === '1'; } catch (_) { return false; } })(), tappedEmpty: false};
-  const empty = () => !state.held && !state.busy;
-  function controlsShown() { return ctl.open || (empty() && !ctl.tappedEmpty); }
-  function paintControls() {
-    const shown = controlsShown();
-    $('ctl-body').hidden = !shown;
-    $('ctl-toggle').setAttribute('aria-expanded', String(shown));
-    paintSplits();
+  // ---- the panels ⋯ opens (Paste a handle or spec, Options), each its own sheet dropped under the header row; and the
+  // empty View: nothing shown yet, its main choices one tap each. One level of folding at most: no fold inside a panel.
+  const PANELS = ['paste', 'opts'];
+  // Under the header row (or the top of the frame while it is away): a dropped sheet's panel starts there.
+  function dropTop() { const row = $('hist-nav').getBoundingClientRect?.(); return Math.round((row?.height ? row.bottom : 4) + 4); }
+  // @beacon[
+  //   id=opc-pane@glimpseOpenPanel,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Opens one of the panels View's ⋯ menu (and the empty View) leads to, dropped under the header row over the document: paste (a handle read as Node, Subtree or Dock, or a parcel or estate spec; rendering one closes it) or opts (Options: the as-of line, then Headings only, Include archives, order, direction and recent, which re-render at once while it stays open). Opening one closes the menu, the other panel and Recent roots; Close, the backdrop or Escape close it. On a keyboard device the panel's first field takes the focus.,
+  // ]
+  function openPanel(name) {
+    if (!PANELS.includes(name)) return false;
+    toggleMenu(false); history?.closeAll(); closePanels();
+    const panel = $(name);
+    panel.style?.setProperty?.('--g-drop-top', dropTop() + 'px');
+    panel.hidden = false;
+    if (!globalThis.matchMedia?.('(pointer: coarse)').matches) (name === 'paste' ? $('handle') : $('headings')).focus?.();  // a keyboard at hand; never a phone's
+    return true;
   }
-  function toggleControls(open = !controlsShown()) {
-    ctl.open = !!open;
-    if (empty()) ctl.tappedEmpty = true;
-    try { globalThis.localStorage?.setItem(CTL_KEY, ctl.open ? '1' : '0'); } catch (_) { /* not remembered */ }
-    paintControls();
-    return ctl.open;
-  }
-  // A new root chosen in the chooser (a picker row, a pasted handle, a spec): what is rendered was changed by hand, so
-  // the bar folds away and the document takes the room (the chooser itself folds after every render, as before).
-  function chosenHere(rendering) { if (ctl.open) toggleControls(false); else paintControls(); return rendering; }
+  const panelOpen = () => PANELS.find(name => !$(name).hidden) || null;
+  function closePanels() { for (const name of PANELS) $(name).hidden = true; }
+  // A new root chosen by hand (a picker row, a pasted handle, a spec): its panel closes and the document takes the room.
+  function chosenHere(rendering) { closePanels(); return rendering; }
+  // Nothing shown yet (no document, none on its way): the empty View offers Recent roots, Docks, Slice groups and Paste.
+  function paintEmpty() { $('empty').hidden = !!state.held || state.busy; }
+  // The outline's default: folded to one line on a phone (a frame or screen under 600 px wide), open on the iPad and the
+  // desktop; a tap on its line folds or opens it for the rest of the page's life.
+  const phoneWidth = () => !!globalThis.matchMedia?.('(max-width: 599px)').matches;
 
-  // ---- the three modes: Full (the Controls open), Collapsed (the Controls folded) and Maximized (the document fills View;
-  // only ‹ the current entry › stays, with its restore button). Maximize sits at the right of the ‹ › row in every mode,
-  // kept on this device; it applies while a document is shown (an empty View keeps its chooser in reach). In /m it asks
-  // the page around for the whole screen (opcViewMaximized), as the image lightbox does (opcViewImmersive).
+  // ---- the two modes: View as it is (the header row, the outline, the status lines, the document) and Maximized (the
+  // document fills View; only the header row stays, ⋯ and Find included). Maximize sits at the right of the header row,
+  // kept on this device; it applies while a document is shown. In /m it asks the page around for its own screen
+  // (opcViewMaximized: the top bar and tabs away, the text box kept), as the image lightbox does (opcViewImmersive).
   const MAX_KEY = 'pane_view_max_v1:' + embed;
   const MAXIMIZE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
   const RESTORE = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
@@ -581,21 +597,20 @@ const glimpseView = (() => {
   function paintMax() {
     const now = maximizedNow(), button = $('max'), page = document.documentElement;
     if (page?.dataset) page.dataset.viewMax = String(now);
-    const label = maxed.on ? 'Restore: the root, Recent roots and the Controls again' : 'Maximize: only the document and ‹ ›';
+    const label = maxed.on ? 'Restore: the outline and the status lines again' : 'Maximize: only this row and the document';
     if (button.getAttribute('aria-pressed') !== String(maxed.on)) button.innerHTML = maxed.on ? RESTORE : MAXIMIZE;
     button.setAttribute('aria-pressed', String(maxed.on)); button.setAttribute('aria-label', label);
     button.title = label + (maxed.on ? '' : ' (the same button brings everything back)');
     if (now === maxed.shown) return;
     maxed.shown = now;
     if (embed === 'phone') aroundFn('opcViewMaximized')?.(now);
-    history?.paint();  // row 2 names the root itself while the root widget is away
     applySplits();
   }
   // @beacon[
   //   id=opc-pane@glimpseToggleMaximized,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's maximize button (at the right of the ‹ current entry › row, in every mode): Maximized hides the root widget, Recent roots, the Controls, the row list and the status lines (a render error still shows) so the document fills View, the ‹ › row naming the root itself and keeping ⋯ (toggleMenu: every control still one tap away); the same button restores Full or Collapsed as the Controls were. Kept per device (pane_view_max_v1:‹embed›), applied while a document is shown; in /m the page around takes the whole screen (opcViewMaximized: top bar and tabs away), asked again when the View tab is shown (shown) and after the image lightbox gives the screen back.,
+  //   comment=View's maximize button (at the right of the header row, in every mode): Maximized hides the outline and the status lines (a render error still shows) so the document fills View under the header row, which keeps ‹ ›, the name, ⋯ (toggleMenu: every control still one tap away) and an open Find bar; the same button restores. Kept per device (pane_view_max_v1:‹embed›), applied while a document is shown; in /m the page around gives View its own screen (opcViewMaximized: top bar and tabs away, the text box under View kept), asked again when the View tab is shown (shown) and after the image lightbox gives the screen back.,
   // ]
   function toggleMaximized(on = !maxed.on) {
     maxed.on = !!on;
@@ -607,9 +622,10 @@ const glimpseView = (() => {
   // /m shows the View tab again (its whole-screen frame may have been given back meanwhile): a maximized View asks again.
   function shown() { maxed.shown = null; paintMax(); }
 
-  // ---- ⋯ View's menu, on the ‹ › row beside maximize, so in every mode (Maximized too) every control is one tap away:
-  // Recent roots, the two full-screen pickers, where it lives, Source, Copy MD, Refresh and the Controls themselves. A
-  // switch (Source) and Copy MD keep the menu open to show what they did; the others close it and act.
+  // ---- ⋯ View's menu, on the header row beside maximize, so in every mode (Maximized too) every control is one tap
+  // away: where to go (Recent roots, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, Find,
+  // Source, Copy MD, Refresh, Options). A switch (Source) and Copy MD keep the menu open to show what they did; the
+  // others close it and open their own sheet or panel.
   const menuOpen = () => !$('menu').hidden;
   function paintMenu() {
     const source = state.view === 'source', outer = history?.outer?.status;
@@ -618,20 +634,19 @@ const glimpseView = (() => {
     $('menu-where').hidden = !nodeHandle();
     $('menu-source').setAttribute('aria-checked', String(source));
     $('menu-source-label').textContent = source ? 'Rendered' : 'Source';
-    $('menu-source-note').textContent = source ? 'back to the rendered document' : 'the Markdown itself (Find works there)';
-    $('menu-copy').disabled = !state.held;
+    $('menu-source-note').textContent = source ? 'back to the rendered document' : 'the Markdown itself';
+    $('menu-find').disabled = $('menu-copy').disabled = !state.held;
     $('menu-refresh').disabled = !state.current;
-    $('menu-controls-note').textContent = 'choose, paste a handle or spec, find, options' + (maxed.on ? ' (leaves maximize)' : '');
   }
   // @beacon[
   //   id=opc-pane@glimpseToggleMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's ⋯ menu, dropped from its button on the ‹ › row (the row a maximized View keeps), so every control is one tap away in every mode: Recent roots, ⚓ Docks and Slice groups full screen, where it lives, Source ⇄ Rendered and Copy MD (both keep the menu open to show what they did), Refresh, and Controls (opens them, leaving Maximized). A tap outside, Escape or ⋯ again closes it; Up/Down move between items.,
+  //   comment=View's ⋯ menu, dropped from its button on the header row (the row a maximized View keeps), so every control is one tap away in every mode, each item its own sheet or panel: Recent roots, ⚓ Docks and Slice groups (the pickers' sheets), Paste a handle or spec… (openPanel paste); then this view: where it lives, Find (its bar), Source ⇄ Rendered and Copy MD (both keep the menu open to show what they did), Refresh, Options… (openPanel opts), and ☀ on the page opened on its own. A tap outside, Escape or ⋯ again closes it; Up/Down move between items.,
   // ]
   function toggleMenu(open = !menuOpen(), {focus = false} = {}) {
     if (open) {
-      history?.closeAll();
+      history?.closeAll(); closePanels();
       // Dropped from the ⋯ button: the panel starts just under its row and lines up with its right edge.
       const button = $('menu-open').getBoundingClientRect?.(), page = document.documentElement?.clientWidth || globalThis.innerWidth || 0;
       $('menu').style?.setProperty?.('--g-menu-top', Math.round((button?.bottom || 0) + 4) + 'px');
@@ -644,12 +659,16 @@ const glimpseView = (() => {
     if (!open && focus) $('menu-open').focus?.();
     return open;
   }
+  // What ⋯ (and the empty View's buttons) lead to.
   function menuAct(act) {
     const close = () => toggleMenu(false);
-    if (act === 'roots') { close(); history?.openRoots(); }
-    else if (act === 'docks' || act === 'groups') { close(); openSheet(act === 'docks' ? 'dock' : 'group'); }
+    if (act === 'roots') { close(); closePanels(); history?.openRoots(); }
+    else if (act === 'docks' || act === 'groups') { close(); closePanels(); openSheet(act === 'docks' ? 'dock' : 'group'); }
+    else if (act === 'paste') openPanel('paste');
+    else if (act === 'options') openPanel('opts');
     else if (act === 'where') { close(); void showAncestors(); }
-    else if (act === 'source') { setView(state.view === 'source' ? 'rendered' : 'source'); paintMenu(); }
+    else if (act === 'find') { close(); openFind(true); }
+    else if (act === 'source') setView(state.view === 'source' ? 'rendered' : 'source');
     else if (act === 'copy') {
       const held = state.held, said = $('menu-copy-note');
       if (!held) return;
@@ -657,7 +676,6 @@ const glimpseView = (() => {
         () => { said.textContent = 'Copy unavailable here: use Source and select the text'; });
     }
     else if (act === 'refresh') { close(); void refresh(); }
-    else if (act === 'controls') { close(); if (maxed.on) toggleMaximized(false); toggleControls(true); }
   }
   function wireMenu() {
     $('menu-open').addEventListener('click', event => toggleMenu(!menuOpen(), {focus: event.detail === 0}));
@@ -666,6 +684,12 @@ const glimpseView = (() => {
       const item = event.target.closest?.('[id^="g-menu-"]');
       if (item && !item.disabled) menuAct(item.id.slice('g-menu-'.length));
     });
+    // The empty View's own buttons: the same places, one tap each
+    for (const act of ['roots', 'docks', 'groups', 'paste']) $('empty-' + act).addEventListener('click', () => menuAct(act));
+    for (const name of PANELS) {
+      $(name + '-close').addEventListener('click', closePanels);
+      $(name).addEventListener('click', event => { if (event.target === $(name)) closePanels(); });
+    }
     $('menu').addEventListener('keydown', event => {
       if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return;
       const items = [...$('menu').querySelectorAll('[role^="menuitem"]')].filter(b => !b.hidden && !b.disabled), at = items.indexOf(document.activeElement);
@@ -674,13 +698,12 @@ const glimpseView = (() => {
     });
   }
 
-  // ---- the two dividers: under the open Controls (how tall they may get before scrolling inside themselves) and between
-  // the row list and the document. A thumb or a mouse drags each (pointer capture; touch-action none on the handle), the
-  // keys move it (Up/Down 5%, Home/End). Each sets a max-height, so a short list or folded chooser takes only its own
-  // height and the document the rest; a drag stops at the content's own height and keeps the document 64 px. Remembered
-  // on this device as a fraction of the page's height (localStorage pane_view_splits_v1:‹embed›).
+  // ---- the divider between the outline and the document. A thumb or a mouse drags it (pointer capture; touch-action none
+  // on the handle), the keys move it (Up/Down 5%, Home/End). It sets the outline's max-height, so a short outline takes only
+  // its own height and the document the rest; a drag stops at the content's own height and keeps the document 64 px.
+  // Remembered on this device as a fraction of the page's height (localStorage pane_view_splits_v1:‹embed›).
   const SPLIT_KEY = 'pane_view_splits_v1:' + embed, MIN_PART = 40, MIN_DOC = 64;
-  const SPLITS = {ctl: {target: 'ctl-body', prop: '--g-ctl-max'}, rows: {target: 'rows', prop: '--g-rows-max'}};
+  const SPLITS = {rows: {target: 'rows', prop: '--g-rows-max'}};
   const splits = (() => { try { const v = JSON.parse(globalThis.localStorage?.getItem(SPLIT_KEY) || '{}'); return v && typeof v === 'object' && !Array.isArray(v) ? v : {}; } catch (_) { return {}; } })();
   const pageHeight = () => $('page').clientHeight || 0;
   const boxHeight = node => node.getBoundingClientRect?.().height || 0;
@@ -691,20 +714,19 @@ const glimpseView = (() => {
     for (const name of Object.keys(SPLITS)) { const f = Number(splits[name]); if (f > 0 && f < 1) setSplit(name, Math.max(MIN_PART, f * h)); }
     fitSplits();
   }
-  // The row list gives way first, then the controls; nothing stored changes.
+  // The outline gives way; nothing stored changes.
   function fitSplits() {
     let deficit = MIN_DOC - boxHeight($('scroll'));
     if (!pageHeight() || deficit <= 0) return;
-    for (const name of ['rows', 'ctl']) {
+    for (const name of Object.keys(SPLITS)) {
       const target = $(SPLITS[name].target), h = boxHeight(target), cut = Math.min(deficit, Math.max(0, h - MIN_PART));
       if (target.hidden || cut <= 0) continue;
       setSplit(name, h - cut); deficit -= cut;
       if (deficit <= 0) break;
     }
   }
-  // A divider shows only beside what it sizes: the open Controls; a row list shown and unfolded.
+  // The divider shows only beside what it sizes: an outline shown and unfolded.
   function paintSplits() {
-    $('ctl-split').hidden = $('ctl-body').hidden;
     $('rows-split').hidden = $('rows-box').hidden || !$('rows-box').open;
     fitSplits();
   }
@@ -712,7 +734,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseSplitDivider,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One of View's two horizontal dividers (below the open Controls, between the row list and the document) for a thumb on iOS WebKit or a mouse: pointer capture on a 26 px handle with touch-action none, the drag setting its target's max-height in px (at least 40, at most the content's own height and what keeps the document 64 px), Up/Down 5% steps and Home/End; the result is remembered per device as a fraction of the page height.,
+  //   comment=View's horizontal divider between the outline and the document, for a thumb on iOS WebKit or a mouse: pointer capture on a 26 px handle with touch-action none, the drag setting the outline's max-height in px (at least 40, at most the content's own height and what keeps the document 64 px), Up/Down 5% steps and Home/End; the result is remembered per device as a fraction of the page height.,
   // ]
   function splitDivider(name) {
     const divider = $(name + '-split'), target = () => $(SPLITS[name].target);
@@ -758,8 +780,8 @@ const glimpseView = (() => {
   }
 
   // ---- the catalog (favorite Docks, slice groups): read once; a failure never blocks a pasted handle. Its errors show
-  // under the document's status lines, outside the controls bar, so a closed bar never hides them. The Dock list's two
-  // switches (All Docks, Local Docks; the full-screen picker) are remembered on this device and re-read the Docks alone.
+  // under the document's status lines. The Dock list's two switches (All Docks, Local Docks, on its sheet) are remembered
+  // on this device and re-read the Docks alone.
   const DOCKS_KEY = 'pane_view_dock_list_v1:' + embed;
   const dockList = (() => { try { const v = JSON.parse(globalThis.localStorage?.getItem(DOCKS_KEY) || '{}'); return {all: v?.all === true, local: v?.local === true}; } catch (_) { return {all: false, local: false}; } })();
   state.docksShown = {all: false, local: false};  // what the Dock list on screen is (the catalog's: the favorites)
@@ -774,16 +796,10 @@ const glimpseView = (() => {
       errors.textContent = (data.errors || []).map(e => (e.source === 'groups' ? 'Slice groups' : 'Docks') + ' unavailable: ' + e.error).join('\n');
     } catch (e) {
       state.catalog = {docks: [], groups: []};
-      errors.textContent = 'Docks and groups unavailable (a pasted handle still works) · ' + e.message;
+      errors.textContent = 'Docks and slice groups unavailable (a pasted handle still works) · ' + e.message;
     }
-    paintCounts();
     paintPickers();
     if (dockList.all || dockList.local) await readDocks();
-  }
-  function paintCounts() {
-    $('dock-count').textContent = fmt(state.catalog.docks.length);
-    $('dock-label').textContent = dockLabel(state.docksShown); $('dock').setAttribute('aria-label', dockLabel(state.docksShown));
-    $('group-count').textContent = fmt(state.catalog.groups.filter(g => !opcViewPickers.parseSliceGroupName(g.name).isExpander).length);
   }
   // @beacon[
   //   id=opc-pane@glimpseReadDocks,
@@ -808,14 +824,15 @@ const glimpseView = (() => {
     }
     if (error) { Object.assign(dockList, state.docksShown); saveDockList(); }
     sheet.status = error ? '⚠ ' + dockLabel(asked) + ' unavailable, still showing ' + dockLabel(state.docksShown) + ': ' + error : '';
-    if (state.catalog) { paintCounts(); paintPickers(); } else paintSheet();
+    if (state.catalog) paintPickers(); else paintSheet();
     return !error;
   }
   function saveDockList() { try { globalThis.localStorage?.setItem(DOCKS_KEY, JSON.stringify(dockList)); } catch (_) { /* this page only */ } }
   function setDockList(key, on) { dockList[key] = !!on; saveDockList(); return readDocks(); }
 
-  // ---- the two pickers (view-pickers.js): Docks nested under their parent Docks, slice groups in the extension's pipe
-  // hierarchy; the open slice-group sections are remembered on this device, as the extension remembers them per session
+  // ---- the two pickers (view-pickers.js), each its own sheet (⋯ → Docks, Slice groups): Docks nested under their parent
+  // Docks, slice groups in the extension's pipe hierarchy; the open slice-group sections are remembered on this device, as
+  // the extension remembers them per session
   const OPEN_KEY = 'pane_view_group_sections_v1';
   const openSections = (() => { try { const v = JSON.parse(globalThis.localStorage?.getItem(OPEN_KEY) || '[]'); return new Set(Array.isArray(v) ? v.filter(p => typeof p === 'string') : []); } catch (_) { return new Set(); } })();
   function toggleSection(path) {
@@ -825,27 +842,21 @@ const glimpseView = (() => {
   }
   // The chosen document's Dock or group (its base, after a row tap), marked in its picker.
   function chosen(key) { const s = state.selection?.base || state.selection, v = s?.value; return v && typeof v === 'object' && typeof v[key] === 'string' ? v[key] : null; }
-  // @beacon[
-  //   id=opc-pane@glimpsePaintPickers,
-  //   slice_labels=opc-pane,
-  //   kind=ast,
-  //   comment=Repaints View's two pickers, and the full-screen one when open, from the catalog (view-pickers.js paintDocks/paintGroups; the Docks as the switches last read them, ⭐ marked on an all-Docks list and Ⓛ on a local one): the current Dock or group marked, the remembered open slice-group sections; a row tap picks (pick), an expander tap opens or closes its section (toggleSection, kept in localStorage). Opening one compact picker closes the other.,
-  // ]
+  // The picker's sheet, when open, from the catalog (paintSheet; the catalog read, the Dock switches and a section opened
+  // or closed all come through here).
   function paintPickers() {
     if (!state.catalog || !globalThis.opcViewPickers) return;
-    opcViewPickers.paintDocks($('dock'), state.catalog.docks, {selected: chosen('dock'), marks: {favorite: state.docksShown.all, local: state.docksShown.local}, onPick: i => pick('dock', i)});
-    opcViewPickers.paintGroups($('group'), state.catalog.groups, {selected: chosen('group'), expanded: openSections, onPick: i => pick('group', i), onToggle: toggleSection});
     paintSheet();
   }
 
-  // ---- a picker full screen (the whole frame, so the whole phone screen): the same list in big rows, a filter, for the
-  // Docks the two switches; a tap renders it and closes the sheet (Close, the backdrop or Escape close it too)
+  // ---- a picker's sheet (the whole frame, so the whole phone screen): the list in big rows, a filter, for the Docks the
+  // two switches; a tap renders it and closes the sheet (Close, the backdrop or Escape close it too)
   const sheet = {kind: 'dock', filter: '', expandAll: false, reads: 0, status: ''};
   // @beacon[
   //   id=opc-pane@glimpsePickerSheet,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens View's Dock or slice-group picker over the whole frame (⚓ Docks / Groups on the Choose line, ⤢ on each compact picker): the catalog's list in big wrapped rows scrolled to the current one, a name filter (a Dock keeps the Docks it nests under; groups open every section), the Dock switches All Docks and Local Docks (readDocks) and Open every section for groups; a row tap closes it and renders that pick as a fresh root.,
+  //   comment=Opens View's Dock or slice-group picker over the whole frame (⋯ → Docks / Slice groups, or the empty View's buttons), painted by view-pickers.js paintDocks/paintGroups as the Chrome extension nests them (the Docks as the switches last read them, ⭐ marked on an all-Docks list and Ⓛ on a local one; the remembered open slice-group sections, toggleSection): big wrapped rows scrolled to the current Dock or group, a name filter (a Dock keeps the Docks it nests under; groups open every section), the Dock switches All Docks and Local Docks (readDocks) and Open every section for groups; a row tap closes it and renders that pick as a fresh root.,
   // ]
   function openSheet(kind) {
     sheet.kind = kind === 'group' ? 'group' : 'dock'; sheet.filter = ''; $('psheet-filter').value = '';
@@ -884,7 +895,7 @@ const glimpseView = (() => {
     const metadata = {name: opcViewHistory.middle(row.name, opcViewHistory.NAME_MAX), description: opcViewHistory.descriptionLine(row.description),
       ...(typeof row.description === 'string' ? {metadataVersion: 1} : {})};
     return chosenHere(history.reroot({pick: kind, selection: kind === 'dock' ? {...metadata, label: 'Dock · ' + row.name, kind: 'parcel', value: {dock: row.handle}, body: false}
-      : {...metadata, label: 'Group · ' + opcViewPickers.groupLabel(row.name), kind: 'parcel', value: {group: row.handle}, body: false}}));
+      : {...metadata, label: 'Slice group · ' + opcViewPickers.groupLabel(row.name), kind: 'parcel', value: {group: row.handle}, body: false}}));
   }
 
   // ---- the shared renderer's files: a plain message naming what failed, never a substitute renderer
@@ -1140,7 +1151,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, /api/view/roots, read once at the start and flushed on leaving the page; its three rows always at the top) and the maximize button at the right of its ‹ › row (toggleMaximized: Full, Collapsed or Maximized), and wires the thin Controls bar folding the chooser, toolbar and as-of line (remembered per device, open by itself while nothing is shown), the two draggable dividers (below the open Controls, between the row list and the document; remembered per device), the chooser (the two pickers, one open at a time, each also full screen with the Dock switches and a filter), options (Include archives too, and the one tap beside the archives footer), the where button's ancestors pop-up, Rendered/Source, Source find, Copy MD, Refresh, Full, the document's Show all and the row list's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); a ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, /api/view/roots, read once at the start and flushed on leaving the page; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. A ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
@@ -1152,9 +1163,7 @@ const glimpseView = (() => {
     // Leaving the page (a reload, the tab closed or hidden): the inner history's last change still reaches Recent roots.
     globalThis.addEventListener?.('pagehide', () => void history.flushOuter(true));
     document.addEventListener?.('visibilitychange', () => { if (document.hidden) void history.flushOuter(true); });
-    // One picker open at a time: the list gets the room.
-    for (const [box, other] of [['dock-box', 'group-box'], ['group-box', 'dock-box']])
-      $(box).addEventListener('toggle', () => { if ($(box).open) $(other).open = false; });
+    $('rows-box').open = !phoneWidth();  // the outline: one line on a phone, open on the iPad and the desktop
     $('handle-form').addEventListener('submit', event => { event.preventDefault(); void renderHandle(); });
     $('handle-form').querySelector('.g-seg').addEventListener('click', event => {
       const how = event.target.closest?.('[data-how]')?.dataset.how; if (how) { state.how = how; radio($('handle-form'), 'how', how); }
@@ -1167,27 +1176,23 @@ const glimpseView = (() => {
     $('sort').addEventListener('change', applyOptions);
     $('direction').addEventListener('change', applyOptions);
     $('recent').addEventListener('change', applyOptions);
-    $('rendered').addEventListener('click', () => setView('rendered'));
-    $('source').addEventListener('click', () => setView('source'));
     $('find').addEventListener('input', () => setFind($('find').value));
-    $('find').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); navigate(event.shiftKey ? -1 : 1); } });
+    $('find').addEventListener('keydown', event => {
+      if (event.key === 'Enter') { event.preventDefault(); navigate(event.shiftKey ? -1 : 1); }
+      else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation?.(); openFind(false); }
+    });
     $('prev').addEventListener('click', () => navigate(-1));
     $('next').addEventListener('click', () => navigate(1));
-    $('copy').addEventListener('click', copy);
-    $('refresh').addEventListener('click', () => void refresh());
-    $('ctl-toggle').addEventListener('click', () => toggleControls());
+    $('find-close').addEventListener('click', () => openFind(false));
     $('full').addEventListener('click', () => void full());
     $('show-all').addEventListener('click', () => void showAll());
     $('rows-all').addEventListener('click', toggleAllRows);
     $('archives').addEventListener('change', () => void setArchives($('archives').checked));
     $('arch-toggle').addEventListener('click', () => void setArchives(!state.held?.archives));
-    // The two dividers, kept in their place when the frame changes size (a rotation, the desktop pane's column)
+    // The divider, kept in its place when the frame changes size (a rotation, the desktop pane's column)
     $('rows-box').addEventListener('toggle', paintSplits);
-    splitDivider('ctl'); splitDivider('rows');
+    splitDivider('rows');
     globalThis.addEventListener?.('resize', () => { applySplits(); showImages(); });  // ⧉ only while the page is wide
-    // The pickers full screen: from the Choose line (even folded) and from each compact picker's ⤢ (never its toggle)
-    for (const [id, kind] of [['pick-docks', 'dock'], ['pick-groups', 'group'], ['dock-full', 'dock'], ['group-full', 'group']])
-      $(id).addEventListener('click', event => { event.preventDefault(); event.stopPropagation?.(); openSheet(kind); });
     $('psheet-close').addEventListener('click', closeSheet);
     $('psheet').addEventListener('click', event => { if (event.target === $('psheet')) closeSheet(); });
     $('psheet-filter').addEventListener('input', () => { sheet.filter = $('psheet-filter').value; paintSheet(); });
@@ -1201,12 +1206,15 @@ const glimpseView = (() => {
     $('images-compare').addEventListener('click', () => openCompare());
     // A named estate: one tap to the node itself, or back
     $('estate-toggle').addEventListener('click', () => void toggleEstate());
-    $('where').addEventListener('click', () => void showAncestors());
     $('anc-close').addEventListener('click', closeAncestors);
     $('anc-copy').addEventListener('click', copyAncestors);
     $('anc').addEventListener('click', event => { if (event.target === $('anc')) closeAncestors(); });
     $('anc').querySelector('.g-seg').addEventListener('click', event => { const uuids = event.target.closest?.('[data-uuids]')?.dataset.uuids; if (uuids) void showAncestors(uuids); });
-    document.addEventListener?.('keydown', event => { if (event.key !== 'Escape') return; if (menuOpen()) toggleMenu(false, {focus: true}); else if (!$('anc').hidden) closeAncestors(); else if (!$('psheet').hidden) closeSheet(); });
+    document.addEventListener?.('keydown', event => {
+      if (event.key !== 'Escape') return;
+      if (menuOpen()) toggleMenu(false, {focus: true}); else if (!$('anc').hidden) closeAncestors(); else if (!$('psheet').hidden) closeSheet();
+      else if (panelOpen()) closePanels(); else if (!$('findbar').hidden && !event.defaultPrevented) openFind(false);
+    });
     showFind(); showStatus(); applySplits();
     const search = globalThis.location?.search || '', asked = search ? new URLSearchParams(search) : null;
     if (asked?.get('handle')) {
@@ -1218,7 +1226,7 @@ const glimpseView = (() => {
     void history.startOuter();  // Recent roots, read once: a cold start can go straight back to one
     return readCatalog();
   }
-  return {start: glimpseStart, state, choose, render, refresh, full, toggleControls, controlsShown, toggleMaximized, maximized: () => maxed.on, shown, toggleMenu, menuOpen, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
+  return {start: glimpseStart, state, choose, render, refresh, full, openPanel, closePanels, panelOpen, openFind, menuAct, toggleMaximized, maximized: () => maxed.on, shown, toggleMenu, menuOpen, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
     nodeHandle, applySplits, openLightbox, openCompare, toggleEstate, estateLines, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
