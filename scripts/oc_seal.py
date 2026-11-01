@@ -540,7 +540,8 @@ def actor_of(args) -> tuple[str, str, str]:
     return f"program_manager {args.nnn}", f"Manager-Session{args.nnn.replace('(Manager-Session', '').replace(')', '')}", args.authority
 
 
-def app_account(parsed: dict, card: dict | None, outcome: str, finished: bool, root_archived: bool) -> str:
+def app_account(parsed: dict, card: dict | None, outcome: str, finished: bool, root_archived: bool,
+                ledger: tuple[int, list[str]] = (0, [])) -> str:
     """The account the Manager App composes: the card, else the record's own words; says nobody reviewed it."""
     out = ["*Composed by the Manager App at the moment of the press; nobody reviewed the program for this seal.*", ""]
     if card and card.get("purpose"):
@@ -563,7 +564,12 @@ def app_account(parsed: dict, card: dict | None, outcome: str, finished: bool, r
         newest = max(rows, key=lambda r: int(r.get("number") or 0), default=None)
         out.append(f"**Full program:** {len(rows)} registry row(s)"
                    + (f"; the newest, -{int(newest.get('number') or 0):03d}, reports {newest.get('report') or 'nothing'}"
-                      if newest else "") + ". That is all this press read: its Ledger was not read.")
+                      if newest else "") + ". That, the card and its Ledger are all this press read.")
+    total, unfated = ledger
+    if total:
+        out.append(f"**Ledger:** {total} item(s)" + (
+            f"; {len(unfated)} have no fate and stay open: {', '.join(unfated)}. Named here so nothing is silently "
+            "lost; a Manager can give them fates later." if unfated else "; every one has a fate."))
     if outcome == "stopped" and finished and not (card and card.get("result")):
         out.append("**Outcome:** the program's record says done; closed without review; no verdict.")
     elif outcome == "stopped" and not finished:
@@ -713,7 +719,18 @@ def resolve_outcome(args, parsed: dict, card: dict | None, reply: Reply) -> tupl
     return requested, finished
 
 
-async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | None, reply: Reply) -> list[dict]:
+def ledger_open(children: list[dict]) -> tuple[int, list[str]]:
+    """(items, ids needing a fate) of the root's #prog-ledger child, from the child read already made."""
+    import oc_ledger
+    for child in children:
+        if re.search(r"#prog-ledger\b", child.get("name") or ""):
+            items = oc_ledger.parse(oc_seal_status.unescape(child.get("note")))
+            return len(items), [i["id"] for i in items if i["state"] == oc_ledger.NEEDS_FATE]
+    return 0, []
+
+
+async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | None, reply: Reply,
+                         children: list[dict]) -> list[dict]:
     """Every seal note this program has: the root pointer's, typed direct children, a seals-Dock child named with
     the core (archived roots), and the index line's. → [{handle, state, archived, under_root, error}] by handle."""
     found: dict[str, dict] = {}
@@ -722,14 +739,11 @@ async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | N
         if handle and handle not in found:
             found[handle] = {"handle": handle, **facts}
 
-    try:
-        for child in await root_children(wf, core):
-            block = seal_block(child.get("note") or "")
-            if block is not None:
-                add(handle_of(child.get("name") or "", child.get("id") or ""), state=block.get("state"),
-                    archived=root["archived"], under_root=True, error=None)
-    except Exception as error:  # noqa: BLE001
-        raise Refusal("transient", f"Workflowy didn't answer the child read ({str(error)[:160]}). Nothing written.")
+    for child in children:
+        block = seal_block(child.get("note") or "")
+        if block is not None:
+            add(handle_of(child.get("name") or "", child.get("id") or ""), state=block.get("state"),
+                archived=root["archived"], under_root=True, error=None)
     if root["archived"]:
         dock = oc_history_settings.load().seals_dock
         try:
@@ -782,7 +796,11 @@ async def run_seal(args, reply: Reply) -> int:
         latest = oc_seal_ledger.latest()
         line = latest.get(core)
         in_force = bool(line and line.get("state") != "reopened")
-        seals = await existing_seals(wf, core, root, parsed, line, reply)
+        try:
+            children = await root_children(wf, core)
+        except Exception as error:  # noqa: BLE001
+            raise Refusal("transient", f"Workflowy didn't answer the child read ({str(error)[:160]}). Nothing written.")
+        seals = await existing_seals(wf, core, root, parsed, line, reply, children)
         live = [s for s in seals if s.get("state") in ("sealed", "reopened") and not (
             s.get("state") == "reopened" and s.get("archived"))]
         odd = [s for s in seals if s.get("error") == "untyped"]
@@ -840,7 +858,8 @@ async def run_seal(args, reply: Reply) -> int:
             result = "resealed"
         else:
             account = (read_text_source(args.account) if args.account else
-                       app_account(parsed, card, outcome, finished, root["archived"]) if args.via.startswith("app:")
+                       app_account(parsed, card, outcome, finished, root["archived"], ledger_open(children))
+                       if args.via.startswith("app:")
                        else "*(no account supplied — `--account FILE` carries the sealing account)*")
             note = compose_seal(program, args, parsed["rows"], account, outcome)
             if args.dry_run:

@@ -147,6 +147,8 @@ def env(monkeypatch):
         return parsed
 
     def run(*extra):
+        library = oc_history_settings.load().library_dir   # never the real Manager Library
+        assert 'ManagerLibrary' not in library and library == oc_history_settings.DEFAULTS['library_dir']
         return asyncio.run(oc_seal.run(args(*extra)))
 
     return SimpleNamespace(wf=wf, state=state, run=run, root=f'[ap:{CORE}]', args=args)
@@ -229,15 +231,13 @@ def test_child_killed_at_every_step_then_one_press_finishes_with_one_seal(env, c
     def dead_append(*a, **k):
         calls.append(a)
         raise OSError('killed')
+    real_append = oc_seal.oc_seal_ledger.append
     monkeypatch.setattr(oc_seal.oc_seal_ledger, 'append', dead_append)
     assert env.run() == 3
     r = reply(capsys)
     assert r['writes'] == ['pointer'] and r['refusal']['class'] == 'transient' and calls
-    monkeypatch.undo()
-    monkeypatch.setitem(oc_history_settings.DEFAULTS, 'seals_dock', DOCK)
-    monkeypatch.setattr(oc_seal, 'client', lambda: env.wf)
-    monkeypatch.setattr(oc_seal, 'quiescence', lambda rows, program: (True, [], []))
-    monkeypatch.setattr(oc_seal, 'start_archive_child', lambda core: None)
+    # Never monkeypatch.undo(): it would also undo conftest's Library isolation.
+    monkeypatch.setattr(oc_seal.oc_seal_ledger, 'append', real_append)
     # 4. the press after that adds only the line
     assert env.run() == 0
     r = reply(capsys)
@@ -386,6 +386,8 @@ def test_unseal_refused_on_an_archived_seal_note_with_nothing_written(env, capsy
 def test_full_program_board_row_anchored_and_star_cleared_for_undo(env, capsys):
     from oc_pins import SessionPins
     env.wf.nodes[env.root]['note'] = root_note(quick=None)
+    env.wf.add('[ap:LEDGR1]', 'Ledger #prog-ledger', '| ID | Kind | Summary | Status |\n|---|---|---|---|\n'
+               '| CF-171 | defect | one | open |\n| CF-172 | defect | two | open |\n', env.root)
     env.wf.add(BOARD, 'Board', f'- [ap:{CORE}] the program\n- [ap:OTHER1] mentions [ap:{CORE}]\n')
     SessionPins().set(f'program:{CORE}')
     assert env.run('--clear-star') == 0
@@ -393,6 +395,7 @@ def test_full_program_board_row_anchored_and_star_cleared_for_undo(env, capsys):
     assert 'board' in r['writes'] and r['star']['key'] == f'program:{CORE}' and r['writes'][-1] == 'star'
     assert env.wf.nodes[BOARD]['note'] == f'- [ap:OTHER1] mentions [ap:{CORE}]\n'
     assert f'program:{CORE}' not in SessionPins().all()
+    assert 'CF-171, CF-172' in env.wf.nodes[r['seal']]['note']        # unfated Ledger items named in the seal
 
 
 def test_locked_program_refuses_after_the_poll(env, capsys, monkeypatch):
