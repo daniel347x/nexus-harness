@@ -4073,7 +4073,7 @@ const phoneManager = (() => {
   //   id=opc-pane@renderPhoneContext,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Context composes Manager meters active-Claude banked resets and each provider controller's own viewed-account quota; the default usage poll never paints GPT quota plan or banked labels. A stale default reading is a boxed 18px orange warning in its foot, and stale banked resets are boxed orange above their grants. No selection or native action.,
+  //   comment=Phone Context composes Manager meters active-Claude banked resets and each provider controller's own viewed-account quota; the default poll never paints GPT quota plan or banked labels. Stale or failed-current readings have a boxed 18px orange foot, and stale banked resets are boxed orange above their grants. No selection or native action.,
   // ]
   function renderContext() {
     if (state.view !== 'context') return;
@@ -4091,7 +4091,7 @@ const phoneManager = (() => {
     $('usage-status').parentNode.dataset.stale=String(!!(old || failed));
     text($('usage-status'),u?.refreshing && age === null ? 'Reading the providers…' :
       age === null ? (failed ? 'Not read: '+failed : '') :
-      (old ? 'STALE · do not trust this as current · reading is '+ago(age).replace(/ ago$/,'')+' old' : 'Updated '+ago(age))+(u.refreshing ? ' · updating…' : '')+
+      (old || failed ? 'STALE · do not trust this as current · reading is '+ago(age).replace(/ ago$/,'')+' old' : 'Updated '+ago(age))+(u.refreshing ? ' · updating…' : '')+
       (wait !== null ? ' · waiting out the Claude rate limit · next read in '+span(wait) : '')+(failed ? ' · last refresh failed: '+failed : ''));
   }
   async function poll() {

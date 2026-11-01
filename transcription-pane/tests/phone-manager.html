@@ -965,7 +965,7 @@
         meters('claude')[2].querySelector('.m-meter-sub').textContent.startsWith('Resets in 3d 0h · ')&&
         a('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&w.getComputedStyle(personal).outlineColor===personalRing&&
-        w.getComputedStyle(work).outlineStyle==='solid'&&w.getComputedStyle(work).outlineColor==='rgb(255, 157, 61)'&&phoneFixture.accountPosts.length===0&&phoneFixture.accountCancels.length===0&&
+        w.getComputedStyle(work).outlineStyle==='solid'&&w.getComputedStyle(work).outlineColor==='rgb(255, 180, 84)'&&phoneFixture.accountPosts.length===0&&phoneFixture.accountCancels.length===0&&
         switcher.textContent==='Move everything now (restart) · Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='work'&&q.refresh===undefined));
       switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting);
       const posted=phoneFixture.accountPosts[0];

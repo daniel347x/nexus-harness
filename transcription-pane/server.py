@@ -22,7 +22,7 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   GET  /api/usage[?account=LABEL&refresh=1&renew=1] cached allotments; explicit renew alone starts native Claude /context (the
                                   default view and the same named active label share it) beside an
                                   independent GPT cache; named views read only that Claude login;
-                                  same origin policy as /m, read-only
+                                  same origin policy as /m, no account selection or session action
   GET  /api/telemetry?program=CORE | ?sid=ID[&sid=ID…]
                                   oc.sh telemetry's numbers for the program views' session rows (pane_telemetry.py);
                                   same origin policy as /m, read-only, local records only
@@ -424,7 +424,7 @@ class ChatGptUsage(ReadingCache):
 #   id=opc-pane@AccountUsage,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=One Claude login's shared active/named reading: passive force reads use --refresh-only; only an explicit renew uses native --refresh, without selection or GPT. A queued deliberate click survives an ordinary in-flight read but not a provider backoff. Foreign login answers never publish; native renewal failure remains account-named needs login.,
+#   comment=One Claude login's shared active/named reading: passive force uses --refresh-only, explicit renew alone uses native --refresh without selection/GPT. A deliberate click survives an ordinary in-flight read but not backoff. Foreign answers never publish; needs-login failure retains this account's historical windows and true age even when native auth disappears.,
 # ]
 class AccountUsage(ReadingCache):
     def __init__(self, run=None, account_reader=None, view_account=None, clock=time.time, start=None):
@@ -499,6 +499,13 @@ class AccountUsage(ReadingCache):
                 if claude.get('ok'):
                     raise RuntimeError('usage tool did not identify the reading account')
                 claude['account'] = {'label': self.view_account}
+            if claude.get('needs_login') and not claude.get('ok') and not claude.get('windows'):
+                with self.lock:
+                    previous = self.reading
+                    if self.account_key == key and isinstance(previous, dict) and previous.get('windows'):
+                        age = None if self.observed_at is None else max(0.0, self.clock() - self.observed_at)
+                        claude = {**copy.deepcopy(previous), **claude, 'stale': True,
+                                  'age_seconds': self._sampled_age(age, previous)}
             frame = data.get("claude_frame_line")
             if isinstance(frame, str):
                 frame = re.sub(r'login [a-fA-F0-9]+,?\s*', '', frame)
@@ -3023,7 +3030,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._claude_origin()
             if self.command != "GET":
-                raise ReaderError(405, "method", "read-only usage route")
+                raise ReaderError(405, "method", "usage route requires GET")
             try:
                 q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True, max_num_fields=3)
                 if (set(q) - {'refresh', 'account', 'renew'} or any(len(v) != 1 for v in q.values())

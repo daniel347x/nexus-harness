@@ -1255,6 +1255,32 @@ class NamedUsageTests(unittest.TestCase):
         self.assertEqual(body['claude']['windows'][0]['percent'], 85)
         self.assertIsNone(body['error'])
 
+    def test_needs_login_without_cli_windows_retains_this_accounts_historical_numbers_and_age(self):
+        now, reads = [1000.0], []
+
+        def account():
+            reads.append(1)
+            if len(reads) > 1:
+                raise RuntimeError('no enrolled native Max login currently holds work')
+            return {'label': 'work', 'identity': 'work-private', 'epoch': 4}
+
+        failed = {'claude': {'ok': False, 'needs_login': True,
+                             'error': 'Claude account work needs login: no usable enrolled native login',
+                             'account': {'label': 'work', 'identity': None}}}
+        cache = server.AccountUsage(run=lambda: failed, account_reader=account, clock=lambda: now[0],
+                                     view_account='work', start=lambda job: job())
+        previous = self.reading('work', 85)['claude']
+        previous.update(observed_at=600, age_seconds=400)
+        cache.account_key = ('work-private', None)
+        cache._publish(previous)
+        now[0] += 1
+        body = cache.snapshot_body(force=True, renew=True)
+        self.assertTrue(body['claude']['needs_login'])
+        self.assertTrue(body['claude']['stale'])
+        self.assertEqual(body['claude']['windows'][0]['percent'], 85)
+        self.assertEqual(body['claude']['observed_at'], 600)
+        self.assertEqual(body['ageSeconds'], 401, 'a failed lookup cannot restamp old quota as current')
+
 
 if __name__ == '__main__':
     unittest.main()

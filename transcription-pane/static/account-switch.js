@@ -48,7 +48,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=Claude quota follows changed new-work defaults; deliberate comparisons are orange while the default stays green and running logins stay separate. A stale reading is a boxed 18px orange warning above its numbers; only the explicit Refresh carries renew=1 and a passive read already in flight queues at most one renewal. Use never waits on restart receipts or quota; full restart/cancel and lost replies keep same-ID read-only recovery with latest-status ordering.,
+  //   comment=Claude quota follows changed new-work defaults; comparisons and historical readings have separate prominent orange notices, with historical numbers retained even when a login needs renewal. Only explicit Refresh carries renew=1 and an in-flight passive read queues it once. Use never waits on restart receipts or quota; full restart/cancel and lost replies retain same-ID read-only recovery and latest-status ordering.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -229,7 +229,7 @@
       const stale = (age !== null && age > 300) || Boolean(reading?.stale) || Boolean(reading && failed);
       const known = view.status?.accounts?.find(row => row.label === label);
       if (!label) add('Choose an account to view its quota.');
-      else if (view.status?.available && (!known || known.enrolled === false)) add(say(label) + ' is not signed in/enrolled.');
+      else if (view.status?.available && (!known || known.enrolled === false) && !reading) add(say(label) + ' needs login.');
       else if (!reading) add(view.quotaErrors.get(label) ? 'Quota unavailable: ' + view.quotaErrors.get(label) : 'Reading ' + say(label) + ' quota…');
       else if (!reading.ok && !reading.stale) add('Quota unavailable: ' + (reading.note || reading.error || data.error || 'no reading') +
         (retryAt ? ' · next read in ' + untilText(retryAt - Date.now()) : ''));

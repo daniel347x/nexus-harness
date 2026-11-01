@@ -1,6 +1,6 @@
 /* Desktop and phone: green identifies the active/default login; the one orange means
    "do not trust this as current", whether the account is inactive or its reading is stale. */
-:root { --account-attention: #ff9d3d; --account-attention-bg: #302417; }
+:root { --account-attention: #ffb454; --account-attention-bg: #302417; }
 [data-oc-accounts] [hidden] { display: none !important; }
 [data-account-viewing] { display: block; font-size: 14px; line-height: 1.5; color: #d8e8ff; }
 .account-details { position: relative; }

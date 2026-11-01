@@ -404,7 +404,7 @@ textarea[readonly] { background: #181e2a; }
 .m-meter-amount { display: block; font-size: 12.5px; color: var(--dim); }
 .m-meter[data-selected="true"] { box-shadow: inset 3px 0 0 #91baff; }
 .m-meter[data-selected="true"] .m-meter-label { color: #fff; }
-.m-meter[data-flag="stale"] .m-meter-sub { color: var(--account-attention, #ff9d3d); }
+.m-meter[data-flag="stale"] .m-meter-sub { color: var(--account-attention, #ffb454); }
 .m-gauge { width: 20px; height: 20px; border-radius: 50%; box-shadow: 0 0 0 1px var(--gauge-ring);
   --gauge-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-orange-at)) / (var(--gauge-red-at) - var(--gauge-orange-at)), 1) * 100%),
     color-mix(in oklch, var(--gauge-orange) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-green-until)) / (var(--gauge-orange-at) - var(--gauge-green-until)), 1) * 100%), var(--gauge-green)));
@@ -419,8 +419,8 @@ textarea[readonly] { background: #181e2a; }
 .m-note { padding: 7px 12px; font-size: 12.5px; line-height: 1.35; color: var(--dim); overflow-wrap: anywhere; }
 .m-note[data-flag="warn"] { color: var(--running-text); background: var(--running-bg); }
 .m-note[data-flag="stale"] {
-  color: var(--account-attention, #ff9d3d); background: var(--account-attention-bg, #302417);
-  border: 2px solid var(--account-attention, #ff9d3d); border-radius: 7px;
+  color: var(--account-attention, #ffb454); background: var(--account-attention-bg, #302417);
+  border: 2px solid var(--account-attention, #ffb454); border-radius: 7px;
   font-size: 18px; font-weight: 750; line-height: 1.4;
 }
 .m-note[data-flag="error"] { color: #ffbdad; }
@@ -428,11 +428,11 @@ textarea[readonly] { background: #181e2a; }
 .m-usage-foot { display: flex; align-items: center; gap: 10px; margin: 0; font-size: 12.5px; color: var(--faint); }
 .m-usage-foot > span { flex: 1; min-width: 0; }
 .m-usage-foot[data-stale="true"] {
-  background: var(--account-attention-bg, #302417); border: 2px solid var(--account-attention, #ff9d3d);
+  background: var(--account-attention-bg, #302417); border: 2px solid var(--account-attention, #ffb454);
   border-radius: 7px; padding: 8px 10px;
 }
 .m-usage-foot[data-stale="true"] > span {
-  color: var(--account-attention, #ff9d3d); font-size: 18px; font-weight: 750; line-height: 1.4;
+  color: var(--account-attention, #ffb454); font-size: 18px; font-weight: 750; line-height: 1.4;
 }
 
 /* Programs: the desktop sidebar page, read-only, in a frame of its own */

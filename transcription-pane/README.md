@@ -1630,6 +1630,8 @@ public identity). The app offers every label that status reports and one durable
   button an **orange outline** and a large orange **NOT the default for new work** heading above its quota.
   A changed default (from the app, CLI or Manager) moves the quota view to it on the next status read;
   ordinary polls preserve a deliberate comparison. Viewing never switches, even while another switch waits.
+  Both providers' stale readings have a separate boxed **18px orange warning** above their numbers,
+  using the same orange as an inactive comparison; both notices remain readable together. GPT's foot also says stale.
 - **Desktop header:** the same active label/email and read-only account buttons, behind the header's **Usage**
   (collapsed by default). Tapping an account opens **Quota & switching**, with that account's readings and the
   separate action buttons.
@@ -1685,7 +1687,13 @@ loopback behave the same, and no login-folder path or secret ever reaches a brow
 dispatched as a `oc-account-switch` document event for a page that wants to refresh its Claude rows.
 
 `GET /api/usage?account=‹label›[&refresh=1]` reads any enrolled label's own native login without selecting
-it or reading/renewing GPT credentials. There is **one bounded background cache per Claude login**: the
+it or reading/renewing GPT credentials. Only the account panel's deliberate **Refresh** adds `&renew=1`:
+when the token is expired or within five minutes of expiry, `oc_usage.py` runs that account's native
+Claude Code `-p /context` with sanitized account-local auth, safe mode, no MCP/tools and no saved session.
+It uses Claude Code's own renewal lock/CAS, not our own credential writer or OAuth POST. This local command
+uses **zero model turns/quota** (verified on 2.1.300); missing/failed renewal says **LABEL needs login**, never
+opens a login or changes the default/running sessions. Opening, account taps, polling and `refresh=1` alone
+never start it. There is **one bounded background cache per Claude login**: the
 default `/api/usage` of the active label and that label's named view share it, so the active account's
 endpoint is read once, while GPT has its own independent cache (a Claude backoff never holds GPT back,
 and a GPT read never reads Claude). A primary quota 429 keeps the last good windows visible with their
@@ -1698,8 +1706,10 @@ current. Phone banked Claude resets are explicitly labelled **active account**, 
 quota view toggle.
 `scripts/oc_usage.py` also shares that endpoint snapshot/backoff with CLI readers under an identity-keyed
 interprocess lock (`$XDG_STATE_HOME/opencode-companion/claude-usage/`, default `~/.local/state/…`). Ordinary
-quota TTL is 120 s, banked resets 1 h (their own age is shown); deliberate Refresh / `oc.sh usage --refresh`
-can refresh both after the existing 30 s minimum. A 429 honours `Retry-After` (seconds or HTTP date), else
+quota TTL is 120 s, banked resets 1 h (their own age is shown); deliberate Refresh / `oc.sh usage --account LABEL --refresh`
+can renew the due login and refresh both. Automatic force reads use `--refresh-only`, keeping the existing 30 s
+request minimum without a native spawn. A local expiry check never stamps a request attempt, and a renewed login
+is read immediately rather than replaying that error through the 120/30 s gates. A 429 honours `Retry-After` (seconds or HTTP date), else
 waits 2 min, growing to 30 min on repeats; no reader bypasses the failing endpoint's gate. Quota is read
 first, so banked-reset throttling cannot starve it. `requests.jsonl` there records actual
 endpoint attempts, account label, parent caller and status only (bounded 1 MiB, no credentials or bodies).

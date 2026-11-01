@@ -402,6 +402,25 @@ test('viewing either account never forces a provider read; only the Refresh butt
   assert.ok(page.requests.some(r => r.url === '/api/usage?account=work&refresh=1&renew=1'), 'the one deliberate Refresh asks');
 });
 
+test('a needs-login status retains historical Claude numbers and its account-named failure', async () => {
+  const body = accounts();
+  body.accounts.find(row => row.label === 'work').enrolled = false;
+  const page = boot({ body, quotaRoute: label => {
+    const data = quota(label);
+    if (label === 'work') Object.assign(data.claude, {ok:false, stale:true, needs_login:true,
+      error:'Claude account work needs login: native renewal failed'});
+    return data;
+  }});
+  await tick();
+  page.api.get(page.ui.root).select('work');
+  await tick();
+  assert.equal(page.ui.work.disabled, false, 'historical viewing stays available');
+  assert.match(page.ui.quotas.outerHTML, /12% used/);
+  assert.match(page.ui.quotas.outerHTML, /work needs login/);
+  assert.match(page.ui.quotas.children[0].className, /account-quota-stale/);
+  assert.equal(page.requests.filter(r => r.method === 'POST').length, 0);
+});
+
 test('stale Claude quota is a prominent orange warning readable beside an inactive comparison', async () => {
   const page = boot({ quotaRoute: label => ({ status: 200, body: quotaLimited(label) }) });
   await tick();

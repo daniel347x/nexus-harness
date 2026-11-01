@@ -106,7 +106,7 @@
       const gptStale=part('quotas').querySelector('.account-quota-stale');
       check(prefix+'GPT stale reading keeps its number under a boxed orange 18px warning and a stale foot',
         root.dataset.viewingInactive==='true'&&part('viewing').textContent.includes('NOT the active account')&&
-        gptStale&&gptStale.textContent.includes('STALE')&&w.getComputedStyle(gptStale).color==='rgb(255, 157, 61)'&&
+        gptStale&&gptStale.textContent.includes('STALE')&&w.getComputedStyle(gptStale).color==='rgb(255, 180, 84)'&&
         parseFloat(w.getComputedStyle(gptStale).fontSize)>=18&&parseFloat(w.getComputedStyle(gptStale).borderTopWidth)>=2&&
         part('quotas').textContent.includes('100% used')&&part('quota-status').textContent.includes('stale')&&f.posts.length===0);
       f.gptStale=false;f.mappedB=false;button(A).click();await until(()=>!api.snapshot().quotaBusy&&!part('quotas').textContent.includes('STALE'));
@@ -118,8 +118,8 @@
       button(A).click();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'inactive comparison keeps the active green ring and gives the viewed row and heading a prominent orange outline',
         root.dataset.viewingInactive==='true'&&part('viewing').textContent.includes('NOT the active account')&&
-        w.getComputedStyle(button(B)).outlineColor==='rgb(95, 208, 111)'&&w.getComputedStyle(button(A)).outlineColor==='rgb(255, 157, 61)'&&
-        w.getComputedStyle(part('viewing')).color==='rgb(255, 157, 61)'&&parseFloat(w.getComputedStyle(part('viewing')).fontSize)>=18&&
+        w.getComputedStyle(button(B)).outlineColor==='rgb(95, 208, 111)'&&w.getComputedStyle(button(A)).outlineColor==='rgb(255, 180, 84)'&&
+        w.getComputedStyle(part('viewing')).color==='rgb(255, 180, 84)'&&parseFloat(w.getComputedStyle(part('viewing')).fontSize)>=18&&
         part('quotas').textContent.includes('39% used')&&f.posts.length===0);
       await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'ordinary polls do not erase a deliberate comparison',api.snapshot().shown===A&&root.dataset.viewingInactive==='true');
@@ -133,13 +133,13 @@
       cbutton('work').click();await until(()=>!claude.state.quotaBusy.size);
       check(prefix+'Claude shares the same orange comparison treatment without mislabelling running logins',claudeRoot.dataset.viewingInactive==='true'&&
         cpart('viewing').textContent.includes('NOT the default for new work')&&w.getComputedStyle(cbutton('personal')).outlineColor===(kind==='desktop'?'rgb(76, 217, 100)':'rgb(95, 208, 111)')&&
-        w.getComputedStyle(cbutton('work')).outlineColor==='rgb(255, 157, 61)'&&w.getComputedStyle(cpart('viewing')).color==='rgb(255, 157, 61)'&&
+        w.getComputedStyle(cbutton('work')).outlineColor==='rgb(255, 180, 84)'&&w.getComputedStyle(cpart('viewing')).color==='rgb(255, 180, 84)'&&
         parseFloat(w.getComputedStyle(cpart('viewing')).fontSize)>=18&&cpart('quotas').textContent.includes('1% used'));
       f.claudeStale=true;await claude.refresh(false);await until(()=>!claude.state.quotaBusy.size);
       const claudeStale=cpart('quotas').querySelector('.account-quota-stale');
       check(prefix+'Claude stale reading stays readable beside the inactive warning, in the same boxed orange 18px treatment',
         claudeRoot.dataset.viewingInactive==='true'&&cpart('viewing').textContent.includes('NOT the default for new work')&&
-        claudeStale&&claudeStale.textContent.includes('Stale: the last reading')&&w.getComputedStyle(claudeStale).color==='rgb(255, 157, 61)'&&
+        claudeStale&&claudeStale.textContent.includes('Stale: the last reading')&&w.getComputedStyle(claudeStale).color==='rgb(255, 180, 84)'&&
         parseFloat(w.getComputedStyle(claudeStale).fontSize)>=18&&parseFloat(w.getComputedStyle(claudeStale).borderTopWidth)>=2&&
         cpart('quotas').textContent.includes('1% used')&&cpart('quota-status').textContent.includes('stale'));
       const renewBefore=f.requests.filter(r=>r.url.includes('renew=1')).length;
@@ -176,9 +176,15 @@
         const phoneFoot=d.getElementById('m-usage-status'),phoneBanked=d.querySelector('#m-banked .m-note[data-flag="stale"]');
         check(prefix+'phone default and banked stale notices carry the same boxed orange 18px warning',
           phoneFoot.parentNode.dataset.stale==='true'&&phoneFoot.textContent.includes('STALE · do not trust this as current')&&
-          w.getComputedStyle(phoneFoot).color==='rgb(255, 157, 61)'&&parseFloat(w.getComputedStyle(phoneFoot).fontSize)>=18&&
-          phoneBanked&&phoneBanked.textContent.includes('as of the last reading')&&w.getComputedStyle(phoneBanked).color==='rgb(255, 157, 61)'&&
+          w.getComputedStyle(phoneFoot).color==='rgb(255, 180, 84)'&&parseFloat(w.getComputedStyle(phoneFoot).fontSize)>=18&&
+          phoneBanked&&phoneBanked.textContent.includes('as of the last reading')&&w.getComputedStyle(phoneBanked).color==='rgb(255, 180, 84)'&&
           parseFloat(w.getComputedStyle(phoneBanked).fontSize)>=18);
+        f.defaultUsage={...f.defaultUsage,ageSeconds:1,error:'Fixture current read failed',
+          claude:{...f.defaultUsage.claude,stale:false}};
+        await w.fixturePhone.readUsage(true);
+        check(prefix+'a failed-current phone read never says Updated beside its orange stale warning',
+          phoneFoot.parentNode.dataset.stale==='true'&&phoneFoot.textContent.includes('STALE · do not trust this as current')&&
+          !phoneFoot.textContent.startsWith('Updated'));
       }
       f.losePost=true;part('switch').click();part('switch').click();await until(()=>f.posts.length===1&&!api.snapshot().submitting&&!api.snapshot().statusBusy);
       const posted=f.posts[0];

@@ -534,7 +534,8 @@ def test_claude_usage_names_the_account_and_login_when_the_credential_is_missing
     monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: account)
     monkeypatch.setattr(oc_usage.oc_backend, "credentials_path", lambda chosen=None: missing)
     claude = oc_usage.claude_usage(lambda *a: pytest.fail("no token to send"), now=NOW)
-    assert not claude["ok"] and str(missing) in claude["error"]
+    assert not claude["ok"] and claude['needs_login'] and 'work needs login' in claude['error']
+    assert str(missing) not in claude['error'], 'the reading names the account, not a private login path'
     assert claude["account"] == {"label": "work", "epoch": 2, "identity": account["identity"]}
     text = "\n".join(oc_usage.render(claude, {"ok": False, "error": "x"}))
     assert "unavailable:" in text and "account work (login aaaaaaaa, epoch 2)" in text
