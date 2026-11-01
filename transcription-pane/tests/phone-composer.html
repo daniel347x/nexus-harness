@@ -15,8 +15,8 @@
   let seq=0;
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,diffCss,glareCss,toastCss,marked,purify,markdown,defaults,core,refineView,previews,records,reading,seenLatest,highlighter,diffView,quotaHalt,statusToast,app]=await Promise.all([
-      'm.html','m.css','diff-view.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js',
+    const [html,css,diffCss,glareCss,toastCss,glimpseCss,marked,purify,markdown,defaults,core,refineView,previews,records,reading,seenLatest,highlighter,diffView,quotaHalt,statusToast,app]=await Promise.all([
+      'm.html','m.css','diff-view.css','glare.css','status-toast.css','glimpse.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js',
       'refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
       'tool-reading.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','quota-halt.js','status-toast.js','m.js'].map(read));
     check('the fixture loaded the actual production m.js, m.css and the status-toast module',app.length>1000&&statusToast.length>1000&&toastCss.includes('.pane-toast')&&html.includes('/status-toast.js'));
@@ -245,6 +245,71 @@
       }
       if(maximized)el('draft-max').click();
     }
+    // ---- [ap:BT7Y7E] ⌨ keyboard at the end, in Chat: in the box's reserved column while the keyboard is down
+    const kbd=el('kbd'),hide=el('kbd-hide'),shown=n=>w.getComputedStyle(n).display!=='none'&&n.getClientRects().length>0;
+    const touch=n=>n.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch',isPrimary:true}));
+    await edit(longDraft);
+    const column=rect(box).right-(parseFloat(w.getComputedStyle(box).paddingRight)||0);
+    check('⌨ sits in the box\'s reserved right column with the keyboard down (⌄ hidden), never over the text column ['+[rect(kbd).left,column,rect(kbd).width].map(Math.round).join(' / ')+']',
+      shown(kbd)&&!shown(hide)&&rect(kbd).left>=column&&rect(kbd).right<=rect(box).right-1&&rect(kbd).bottom<=rect(box).bottom-1&&rect(kbd).width>=40&&rect(kbd).height>=40);
+    // A keyboard measured down while iOS keeps the draft focused: the shell is dismissed, and only a fresh press reopens it.
+    box.focus();w.__keyboard(true);await sleep(180);w.__keyboard(false);await sleep(180);
+    box.setSelectionRange(20,20);box.scrollTop=0;
+    check('a measured keyboard dismissal with focus kept ends the shell and brings ⌨ back',d.activeElement===box&&d.body.dataset.thumb!=='on'&&shown(kbd));
+    let focusEvents=0;box.addEventListener('focus',()=>focusEvents++);
+    kbd.click();const focusedInTap=focusEvents;
+    check('⌨ after that dismissal, the caret mid-text: one tap puts it at the very end, scrolls the box to its end, focuses inside the tap and opens the shell (⌨ then hidden)',
+      focusedInTap===1&&d.activeElement===box&&box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&atDraftEnd()&&d.body.dataset.thumb==='on'&&!shown(kbd));
+    box.scrollTop-=lh*2;w.__keyboard(true);await sleep(220);
+    check('⌨ · the keyboard rising keeps the end in view, home as ever, the strip covering the column (no ⌨, no ⌄ in Chat)',atDraftEnd()&&box.selectionStart===box.value.length&&
+      Math.abs(rect(composer()).bottom-442)<=1&&w.getComputedStyle(el('thumb')).display!=='none'&&!shown(kbd)&&!shown(hide));
+    box.blur();w.__keyboard(false);await sleep(150);
+    el('draft-max').click();await sleep(80);
+    check('the maximized text box has no ⌨ or ⌄ (its margin does that job)',!shown(kbd)&&!shown(hide));
+    el('draft-max').click();await sleep(80);
+    // ---- [ap:BT7Y7E] the dock: the keyboard up under View; a long document of our own stands in for the View page
+    const gframe=el('glimpse-frame'),viewDoc=lines=>'<!doctype html><style>body{margin:0;font:16px/20px sans-serif;color:#fff;background:#151922}p{margin:0;height:20px}</style>'+
+      Array.from({length:lines},(_,i)=>'<p id="l'+i+'">View line '+i+'</p>').join('');
+    gframe.setAttribute('src','about:blank');gframe.srcdoc=viewDoc(200);
+    await until(()=>gframe.contentDocument?.getElementById('l199'),'the stand-in View document');
+    el('view-glimpse').click();await until(()=>!api.state.pollBusy,'View');await sleep(80);
+    const gw=gframe.contentWindow;gw.scrollTo(0,400);await sleep(40);
+    const frameWidth=rect(gframe).width,boxAt=rect(box),topLine=gw.scrollY;
+    check('View: the composer under the frame, ⌨ shown, the target chip naming the selected Manager',api.state.view==='glimpse'&&shown(composer())&&rect(composer()).top>rect(gframe).bottom&&
+      shown(kbd)&&!shown(hide)&&!el('target').hidden&&el('target').querySelector('.m-name').textContent==='Newest Manager');
+    touch(box);box.focus();await sleep(100);
+    check('the dock · focus in View leaves the box where it was, the frame\'s width and the box\'s text column unchanged, no strip, ⌄ in the column ['+[boxAt.top,rect(box).top,frameWidth,rect(gframe).width].map(Math.round).join(' / ')+']',
+      d.body.dataset.thumb==='on'&&w.getComputedStyle(page()).position==='fixed'&&Math.abs(rect(box).top-boxAt.top)<=1&&Math.abs(rect(gframe).width-frameWidth)<=.5&&
+      Math.abs(rect(box).width-boxAt.width)<=.5&&parseFloat(w.getComputedStyle(box).paddingRight)>40&&w.getComputedStyle(el('thumb')).display==='none'&&shown(hide)&&!shown(kbd));
+    w.__keyboard(true);await sleep(240);
+    const dockFrame=rect(gframe),dockComposer=rect(composer());
+    check('the dock · the keyboard resize brings it home: the frame exactly fills the screen above the composer and View\'s top line stays ['+
+      [dockFrame.top,dockFrame.bottom,dockComposer.top,dockComposer.bottom,gw.scrollY,topLine].map(Math.round).join(' / ')+']',
+      Math.abs(dockFrame.top)<=1&&Math.abs(dockComposer.top-dockFrame.bottom-8)<=1&&Math.abs(dockComposer.bottom-442)<=1&&Math.abs(dockFrame.width-frameWidth)<=.5&&
+      gw.scrollY===topLine&&gw.document.elementFromPoint(5,1)?.id==='l20');
+    touch(hide);hide.click();await sleep(60);
+    check('the dock · ⌄ blurs the box, the shell going with it (dictation itself is Wispr\'s, untouched)',d.activeElement!==box&&d.body.dataset.thumb!=='on');
+    w.__keyboard(false);await sleep(200);
+    check('the dock · the keyboard gone: an ordinary page again, ⌨ back, View\'s top line unchanged',w.getComputedStyle(page()).position!=='fixed'&&shown(kbd)&&!shown(hide)&&gw.scrollY===topLine);
+    box.setSelectionRange(5,5);box.scrollTop=0;kbd.click();
+    check('the dock · ⌨ in View: the caret at the end, focused inside the tap, the dock open with ⌄',d.activeElement===box&&box.selectionStart===box.value.length&&atDraftEnd()&&
+      d.body.dataset.thumb==='on'&&shown(hide)&&!shown(kbd));
+    box.scrollTop-=lh*2;w.__keyboard(true);await sleep(220);
+    check('the dock · then the keyboard: home, the end in view, View\'s top line where it was',atDraftEnd()&&Math.abs(rect(composer()).bottom-442)<=1&&gw.scrollY===topLine);
+    box.blur();w.__keyboard(false);await sleep(150);
+    // View's short-frame fold: the actual glimpse.css in the frame, its history rows and Controls bar folding away when short.
+    gframe.srcdoc='<!doctype html><style>'+glimpseCss+'</style><main id="g-page"><section id="g-hist">history rows</section><section id="g-ctl"><button id="g-ctl-toggle">Controls</button></section>'+
+      '<div id="g-scroll">'+viewDoc(60).replace(/^<!doctype html>/,'')+'</div></main>';
+    await until(()=>gframe.contentDocument?.getElementById('g-hist')&&gframe.contentDocument.getElementById('l59'),'the fold document');
+    const fold=()=>{const g=gframe.contentDocument,cs=g.defaultView.getComputedStyle;return [cs(g.getElementById('g-hist')).display,cs(g.getElementById('g-ctl')).display].join('|');};
+    const tallFold=fold(),tallHeight=rect(gframe).height;
+    kbd.click();w.__keyboard(true);await sleep(240);
+    const shortFold=fold(),shortHeight=rect(gframe).height;
+    box.blur();w.__keyboard(false);await sleep(200);
+    check('View\'s short-frame fold: the history rows and Controls bar show in a tall frame, fold away in the dock\'s short frame and come back ['+[tallFold,Math.round(tallHeight),shortFold,Math.round(shortHeight),fold()].join(' / ')+']',
+      !tallFold.includes('none')&&tallHeight>300&&shortFold==='none|none'&&shortHeight<300&&!fold().includes('none'));
+    el('view-chat').click();await until(()=>!api.state.pollBusy,'back to Chat');await sleep(80);
+    check('back in Chat: the composer as it was, the target chip hidden, ⌨ in the column',api.state.view==='chat'&&el('target').hidden&&shown(kbd)&&Math.abs(rect(box).height-shortH)<=1);
     // ---- rotation: 844×390 is still a phone layout (its smaller LAYOUT dimension is 390)
     await device(844,390);
     await edit(longDraft);

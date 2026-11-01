@@ -21,6 +21,7 @@ function fixture(phone=true) {
   const status=make(phone?'m-status':'status'),recall=make(phone?'m-status-history':'status-history'),originalParent=new Node(),body=new Node();
   originalParent.append(status);body.append(originalParent);
   const conv=make('m-conversation'),margin=make('m-draft-margin'),draft=make('m-draft');make('m-chat-view');make('m-composer');make('m-app');
+  make('m-programs').hidden=true;make('m-programs-frame').rect={left:10,right:338,top:60,bottom:500,width:328,height:440};
   conv.rect={left:10,right:338,top:-400,bottom:330,width:328,height:730};
   margin.rect={left:346,right:390,top:8,bottom:360,width:44,height:352};
   const doc={body,activeElement:draft,getElementById:id=>ids.get(id)||null,createElement:tag=>new Node(tag),createTextNode:text=>new Node('#text',text),events:{},
@@ -60,13 +61,16 @@ test('the full page-local safe-text log retains notes and appended thinking remi
   f.tick(3000);f.recall.fire('click',{detail:0});assert.equal(f.log.hidden,false);assert.equal(f.status.textContent,long+warning.textContent);
   f.log.childNodes[0].childNodes[1].fire('click');assert.equal(f.log.hidden,true);
 });
-test('phone toast uses only visible conversation space; maximized draft badge lives in its non-editable margin',()=>{
+test('phone toast uses only the visible panel (the conversation, or another view\'s panel); maximized draft badge lives in its non-editable margin',()=>{
   const f=fixture();f.set('Ready');assert.equal(f.toast.style['--toast-top'],'8px');assert.equal(f.toast.style['--toast-left'],'18px');
   assert.equal(f.toast.style['--toast-width'],'312px');assert.equal(f.toast.style.maxHeight,'318px');
   f.doc.body.dataset.maximized='draft';f.layout();assert.equal(f.toast.dataset.compact,'true');
   assert.equal(f.toast.style['--toast-width'],'34px');assert.equal(f.toast.style['--toast-left'],'351px');assert.equal(f.toast.childNodes[1].textContent,'i');
   f.set('Send failed',true);assert.equal(f.toast.childNodes[1].textContent,'!');
-  f.doc.getElementById('m-chat-view').hidden=true;f.layout();assert.equal(f.toast.style.display,'none');
+  // Another view: the composer sits under it, so its notes show over that view's visible panel (here Programs' frame).
+  f.doc.body.dataset.maximized='';f.doc.getElementById('m-chat-view').hidden=true;f.doc.getElementById('m-programs').hidden=false;f.layout();
+  assert.notEqual(f.toast.style.display,'none');assert.equal(f.toast.dataset.compact,'false');assert.equal(f.toast.style['--toast-top'],'68px');
+  assert.equal(f.toast.style['--toast-left'],'18px');assert.equal(f.toast.style['--toast-width'],'312px');assert.equal(f.toast.style.maxHeight,'378px');
 });
 test('phone touch controls keep dictation focus; keyboard history activation has a focusable Close and restores it',()=>{
   const f=fixture();f.set('Reading context…');let prevented=false;

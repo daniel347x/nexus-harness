@@ -3125,8 +3125,9 @@ seats, workers, helpers and subagents on either backend) open read-only from **P
 the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
 minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its limits, the same for every chip of a model family: top half the weekly window (crimson), bottom half the five-hour window (orange-red), fading in from 65% used to full at 95%; Claude Code chips from the Claude reading, OpenCode `openai/*` chips from the ChatGPT plan's, any other model none. It takes the same cached `GET /api/usage` reading the Context view uses: Chat reads it itself once on load and then every 90 s while the page is visible (`STRIP_USAGE_MS`; Context reads it every 15 s), one request per read and never one per chip, and never `refresh=1`. That costs no provider calls of its own: the pane's one shared cache per login (`ReadingCache`) lets an ordinary read start a provider read only once its reading is 2 minutes old, one at a time, and none inside a 429 backoff, and `oc_usage.py`'s cross-process snapshot, shared with `oc.sh usage`, gates it again. The selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
-conversation filling the middle, and the text box with its five buttons at the bottom. One scroll
-below, **Refine setup** and **Last original** share one row of toggles; each opens its panel below the row.
+conversation filling the middle, and the text box with its five buttons at the bottom, under every view
+(*The text box under every view* below). One scroll below, **Refine setup** and **Last original** share one
+row of toggles; each opens its panel below the row.
 
 **Outdoor glare mode: tap ☀.** For reading in the sun: every dim grey on every view turns bright,
 near white, and the small print grows (role labels and times, tool names and previews, status lines,
@@ -3413,10 +3414,11 @@ open that session in **Chat**, in the same conversation view as a Manager: Markd
 desktop colours, labelled with the session's role (*Conductor*, *Quick worker*, *Helper*, *Subagent* …;
 a subagent's prompt reads *Prompt*), tool bars that open their stored input and output, thinking,
 ⤒ First and ↓ Latest. It gets its own chip at the start of the chip strip (role, name, ✕), and the
-state line names it in full, e.g. *Read-only · Conductor: ⚡ Phone page round 2 · Working*. The text box gives way to one line, *Read-only ·
-Send goes to Managers*: these sessions have no Send, Refine or Re-check, by design (they take their
-instructions through their sockets, and the host refuses a Send to anything but a Manager). Your
-Manager stays selected underneath, its chip dashed, with its draft, Send receipts and Refine untouched;
+state line names it in full, e.g. *Read-only · Conductor: ⚡ Phone page round 2 · Working*. The text box stays
+yours and writable: it keeps talking to your selected Manager, and the target chip at the right end of the draft
+chips says so (*The text box under every view* below). The viewed sessions themselves never receive a Send,
+Refine or Re-check, by design (they take their instructions through their sockets, and the host refuses a Send
+to anything but a Manager). Your Manager stays selected underneath, its chip dashed, with its draft, Send receipts and Refine untouched;
 tapping that chip or ✕ brings it back as it was, and another Manager chip selects that Manager.
 Read › on a Manager simply selects it. A Claude session is read through `/api/claude/events` (checked by
 its host execution, else by the transcript handle it was opened with) and its tools through
@@ -3433,7 +3435,8 @@ session across a page reload.
 **View** is the View page (*View: NEXUS documents*, above) in a frame of its own, loaded on the
 first tap and kept while you switch tabs (its document, scroll and choices stay); the frame is a
 page container, not a sandbox. It follows ☀ at once, and reads nothing until you choose and nothing
-while hidden; meanwhile the phone page polls only Send receipts and controls, as for Programs. On a
+while hidden; meanwhile the phone page polls only Send receipts, controls and the selected Manager's state (for
+the text box under it), as for Programs. On a
 390 or 375 px phone all four tabs, **View** included, are in view at once.
 
 **Context** shows four sections, in this order. **Manager context**: one line each, the desktop's
@@ -3474,7 +3477,8 @@ retry time rather than a red error.
 Chat, the text box and Programs each have their own **maximize** icon (four outward corners).
 The text box fills the visible phone screen with just its compact button row
 below; the Manager chips, setup and chat stay hidden until you restore. Chat can independently
-fill the screen, as can Programs. The same icon (now four inward corners) returns to the normal
+fill the screen, as can Programs (and View, by its own button); each covers the text box under it. The
+text box's own maximize works from every view. The same icon (now four inward corners) returns to the normal
 combined view. Nothing is remounted or cleared, and maximizing never opens the keyboard by
 itself. The maximized text box follows the keyboard-visible viewport, keeping its buttons above
 the iPhone keyboard. Beside it, on the right edge, is a thumb-wide margin with a grip line that is
@@ -3493,9 +3497,37 @@ notes do not keep them alive. Red errors stay until × or a replacement. The ful
 inside the toast, and **History** or **⋯ → Status messages** opens every note from this page load,
 including a high-thinking reminder. The log is page-local, not saved across a reload. With the text
 box maximized, the toast is an **i** (or red **!**) in its non-editable thumb margin; tap it for the full
-notes, so an automatic notice never covers dictated text or the action buttons. Other phone views
-do not pop composer notices over their own controls; the notes remain in Status messages on return.
+notes, so an automatic notice never covers dictated text or the action buttons. In Programs, View and
+Context the notes show the same way over that view's panel, above the text box under it.
 These browser-only changes activate with a page reload after merge, no server restart.
+
+**The text box under every view.** The one text box (the same box, drafts, chips and buttons) is the last block
+of the page, under **Chat, Programs, View and Context**, so you can talk about what is on screen without going
+back to Chat. It always talks to the **selected Manager** (the lit chip in Chat): Send, Refine, RA&S, Interrupt and
+Re-check act on it from every view, and outside Chat the page reads that Manager's state every 3 s
+(`OBSERVE_AWAY_MS` in `m.js`) so Interrupt stays honest (Send re-reads it before it posts anyway). Outside Chat, and
+in Chat while another session is viewed, a small **target chip** at the right end of the draft chips shows that
+Manager as the strip does (gauge, bold Manager-Session index, name elided; `renderTarget`); a tap goes to Chat, and
+in Chat brings that Manager's own conversation back. Chat itself looks and behaves as before. Switching views
+lowers the keyboard (Wispr keeps listening). **With the keyboard up outside Chat ("the dock")** the keyboard shell
+runs its same lifecycle (focus where the box is, measured contraction and dismissal, home, the draft end-pin), but
+the page keeps its width and has no strip, and the view's panel exactly fills the screen above the text box at
+home (`--m-composer-block`, published by the shell's `fit()`): the keyboard opening shrinks it from its bottom, so
+the frame's top line stays put, and nothing ever scrolls a frame. The views row stays above, slid back into view
+by a slide on the text box's rows as in Chat. **⌄** at the bottom of the box's reserved right column (the room it
+always keeps for the strip; dock only) hides the keyboard, as the strip's tap does in Chat. A short View frame
+(under 300 px) folds its history rows and Controls bar away so the document keeps the room (`glimpse.css`), and
+Programs hides its caption row. **⌨ Keyboard at the end** sits in the same spot while the keyboard is down, in
+every view (not in the maximized text box, whose margin does that job): one tap puts the caret at the very end of
+the active draft, scrolls the box to its end and raises the keyboard (a fresh press inside the tap, so a remembered
+keyboard dismissal never keeps it closed), keeping the end in view as it rises. A finger tap in the box still places
+the caret where it lands. **Keyboard-free dictation:** tap ⌨ (or the box) and start Wispr's mic; hide the keyboard
+(the strip in Chat, ⌄ elsewhere) and read or scroll any view while you talk, since Wispr's recording lives in the
+Wispr app, not in its keyboard; tap ⌨ and Wispr's ✓ types the transcript at the end. The page never opens the
+microphone and shows no recording indicator: whether Wispr is still listening is whatever iOS and Wispr themselves
+show. Wispr's own limits apply (a single dictation stops at five minutes; a phone call or a Bluetooth change stops
+it). The real-phone check: `/m?thumbdebug=1`, the box in View (tap, keyboard up, ⌄, keyboard down, ⌨, keyboard up
+with the caret at the end), then ⋯ → Copy strip diagnostics.
 
 The combined view has the same way out over the whole screen. A fresh draft tap starts the keyboard
 shell without moving the text under that tap; while the keyboard is up, the page stops scrolling as a document: it becomes a frame over exactly the
@@ -3983,7 +4015,17 @@ as on iOS. `?app=`/`?css=` load another `m.js`/`m.css`: the code before this rul
 390×844, rotated 844×390 and iPad Mini 744×1133. A mocked 450px visual viewport stands in for the keyboard,
 without shrinking the layout viewport. It checks the compact phone versus growing tablet draft, keyboard-shell
 home and visible conversation room, maximize/restore, layout-free toasts, three-second fading, sticky errors and
-the full-note log, retaining numbered JSON checks. Normal and maximized draft checks also model a stale inner
+the full-note log, retaining numbered JSON checks. It also checks ⌨ (in the reserved column, not over the text;
+after a measured dismissal with focus kept and a caret mid-text, one tap: the caret at the end, the box at its end,
+focus inside the tap, the shell open, the end kept as the keyboard rises; hidden while the keyboard is up and in the
+maximized box) and the dock under View against a stand-in document (focus leaving the box and the frame's width
+alone, the keyboard bringing it home with the frame exactly above the composer and its top line unchanged, ⌄ and the
+measured dismissal, ⌨ there) and the actual `glimpse.css` short-frame fold. `phone-manager` checks the composer under
+Programs, View and Context (the same node and draft, the target chip, Send from Programs and View and Refine from View
+reaching the selected Manager with the exact request, the toast over that view, Interrupt following that Manager's
+state outside Chat); `phone-viewer` the box staying writable while a session is viewed, its Send going to the
+selected Manager; `phone-no-microphone.test.cjs` that no script the page or its frames load references
+`getUserMedia` or `MediaRecorder`. Normal and maximized draft checks also model a stale inner
 scroll offset during focus: keyboard resizes restore the previously visible end without a focus-time scroll,
 while an already scrolled-up draft, a deliberate inner scroll, range selection or mid-text edit releases/avoids
 the pin. A compact box's opening tap may land short of the final character; a tall box's earlier caret is left native.

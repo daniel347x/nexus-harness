@@ -335,3 +335,7 @@ html[data-view-embed="desktop"] :is(.g-pick-full, .g-picker-full, #g-arch-toggle
 html[data-view-embed="desktop"] #g-psheet-list .g-prow { min-height: 32px; padding-top: 4px; padding-bottom: 4px; font-size: 14px; }
 html[data-view-embed="desktop"] #g-where { flex-basis: 46px; }
 html[data-view-embed="desktop"] #g-anc-doc { font-size: 13px; }
+/* A short frame (on the phone, View above the text box with the keyboard up): the history rows and the Controls bar fold
+   away so the document keeps the room, and come back as the frame grows. The frame is its own viewport, so this is the
+   frame's height; no script, nothing stored. Not the desktop's column. */
+@media (max-height: 300px) { html:not([data-view-embed="desktop"]) :is(#g-hist, #g-ctl, #g-ctl-split) { display: none !important; } }

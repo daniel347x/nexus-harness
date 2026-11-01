@@ -884,12 +884,14 @@
     const viewBefore=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|');
     el('view-glimpse').click();
     check('View switches to the View page frame, loaded once on this first tap, unsandboxed; the Manager and the draft stay',api.state.view==='glimpse'&&!el('glimpse').hidden&&
-      el('chat-view').hidden&&el('programs').hidden&&el('context').hidden&&el('extras').hidden&&el('view-glimpse').getAttribute('aria-pressed')==='true'&&
+      el('chat-view').hidden&&el('programs').hidden&&el('context').hidden&&!el('extras').hidden&&w.getComputedStyle(el('composer')).display!=='none'&&el('view-glimpse').getAttribute('aria-pressed')==='true'&&
       phoneFixture.viewLoads.join()==='/glimpse.html'&&!el('glimpse-frame').hasAttribute('sandbox')&&api.state.selected===A.executionId&&box.value==='Maximize keeps this exact draft 雪');
-    check('the View frame fills the view below the tab row',el('glimpse-frame').getBoundingClientRect().height>w.innerHeight-120&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    const viewFrame=el('glimpse-frame').getBoundingClientRect(),underView=el('composer').getBoundingClientRect();
+    check('the View frame fills the view between the tab row and the composer under it',viewFrame.top<el('top').getBoundingClientRect().bottom+12&&
+      Math.abs(underView.top-viewFrame.bottom-8)<=2&&underView.bottom<=w.innerHeight+1&&viewFrame.height>w.innerHeight-120-underView.height&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
     const viewReads=phoneFixture.requests.length;await api.poll();await api.poll();
-    const hiddenWork=phoneFixture.requests.slice(viewReads).map(([u])=>u.split('?')[0]).filter(u=>!/\/api\/claude\/(receipt|control-receipt)$/.test(u));
-    check('while View shows, the phone page polls only receipts and controls: no conversation, list or daemon reads ['+hiddenWork.join(', ')+']',!hiddenWork.length);
+    const hiddenWork=phoneFixture.requests.slice(viewReads).map(([u])=>u.split('?')[0]).filter(u=>!/\/api\/claude\/(receipt|control-receipt|state)$/.test(u));
+    check('while View shows, the phone page polls only receipts, controls and the selected Manager\'s state (the composer under it): no conversation, list or daemon reads ['+hiddenWork.join(', ')+']',!hiddenWork.length);
     el('view-chat').click();await until(()=>!api.state.pollBusy);
     check('back in Chat: the same conversation and draft, nothing sent',api.state.view==='chat'&&el('glimpse').hidden&&!el('chat-view').hidden&&el('messages')===mountedMessages&&
       box.value==='Maximize keeps this exact draft 雪'&&[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|')===viewBefore);
@@ -931,7 +933,7 @@
     await settle('context view: reads ['+JSON.stringify({ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads})+']',()=>phoneFixture.contextReads.length>=1&&el('context-managers').querySelector('.m-meter-percent')?.textContent==='41%'&&meters('claude').length===3&&el('chatgpt').querySelector('.account-quota-percent')?.textContent==='39% used');
     const managerLine=meters('context-managers')[0];
     check('Context opens its own view: one line per live or selected Manager with the desktop gauge, percent and current / allowed; no Send, control or reconnect',
-      api.state.view==='context'&&!el('context').hidden&&el('chat-view').hidden&&el('programs').hidden&&el('extras').hidden&&
+      api.state.view==='context'&&!el('context').hidden&&el('chat-view').hidden&&el('programs').hidden&&!el('extras').hidden&&
       el('view-context').getAttribute('aria-pressed')==='true'&&meters('context-managers').length===1&&
       managerLine.querySelector('.m-meter-label').textContent==='Newest Manager · login personal'&&managerLine.dataset.selected==='true'&&
       managerLine.querySelector('.m-meter-amount').textContent==='412K / 1M'&&managerLine.querySelector('.m-gauge').dataset.known==='true'&&
@@ -1118,6 +1120,29 @@
     const mf=JSON.parse(manifest);check('standalone manifest starts at /m without service worker',mf.start_url==='/m'&&mf.scope==='/m'&&mf.display==='standalone'&&!app.includes('serviceWorker'));
     edit('Send needs no Refine key.');await click('send',()=>!api.state.sending&&box.value==='');
     check('actual Send works before any Refine key or setup',phoneFixture.posts.at(-1).body.original==='Send needs no Refine key.'&&!phoneFixture.store.has('refine_openrouter_api_key'));
+    // The one composer under every view ([ap:BT7Y7E] §1): the same node and draft, the target chip naming the selected Manager
+    // (hidden in Chat), Send from Programs and from View reaching that Manager with the exact request, its note over that view.
+    const composerNode=el('composer'),targetChip=el('target'),toastNode=d.querySelector('.pane-toast');
+    check('in Chat the composer is the last block of the page and the target chip is hidden',composerNode.parentNode===el('app')&&el('app').lastElementChild===composerNode&&targetChip.hidden);
+    for (const view of ['programs','glimpse','context']) {
+      el('view-'+view).click();await until(()=>!api.state.pollBusy);
+      const panel=el(view==='programs'?'programs':view==='glimpse'?'glimpse':'context').getBoundingClientRect(),under=composerNode.getBoundingClientRect();
+      check(view+': the same composer and draft under the view, the view above it, the target chip naming the selected Manager',api.state.view===view&&el('composer')===composerNode&&el('draft')===box&&
+        w.getComputedStyle(composerNode).display!=='none'&&under.bottom<=w.innerHeight+1&&Math.abs(under.top-panel.bottom-8)<=2&&!targetChip.hidden&&
+        targetChip.querySelector('.m-name').textContent==='Newest Manager'&&targetChip.title.startsWith('Send, Refine and RA&S go to Newest Manager')&&!el('kbd').hidden&&w.getComputedStyle(el('kbd')).display!=='none');
+    }
+    for (const view of ['programs','glimpse']) {
+      el('view-'+view).click();await until(()=>!api.state.pollBusy);
+      // A note identical to the last one never renews the toast (status-toast.js): another note first, as a real Send's would be.
+      el('status').textContent='About to send from '+view+'.';await sleep(40);
+      edit('Sent from '+view+' 雪.');await click('send',()=>!api.state.sending&&box.value==='');
+      const sent=phoneFixture.posts.at(-1).body,top=parseFloat(toastNode.style.getPropertyValue('--toast-top')),frameBox=el(view+'-frame').getBoundingClientRect();
+      check('Send from '+view+' reaches the selected Manager with the exact request, and its note shows over '+view+'\'s frame',api.state.view===view&&
+        sent.original==='Sent from '+view+' 雪.'&&sent.executionId===A.executionId&&sent.targetRef===api.state.target.targetRef&&
+        toastNode.dataset.visible==='true'&&w.getComputedStyle(toastNode).display!=='none'&&top>=frameBox.top&&top<frameBox.bottom);
+    }
+    targetChip.click();await until(()=>!api.state.pollBusy);
+    check('a tap on the target chip goes to Chat, where it hides again',api.state.view==='chat'&&!el('chat-view').hidden&&targetChip.hidden);
 
     // One pasted PC export, including dictionary and overrides; no PC keys/cost touched.
     phoneFixture.store.set('pane_draft','PC draft');phoneFixture.store.set('refine_total_cost','PC cost');
@@ -1342,6 +1367,13 @@
     phoneFixture.refineOutput=null;
     edit('before whitespace after');box.setSelectionRange(6,7);await api.refine();
     check('tapping Refine again clears its done cue even on an empty selection refusal',!box.classList.contains('m-refined'));
+    // Refine from View reads the selected Manager's own context (the exact request) and refines the box under View.
+    el('view-glimpse').click();await until(()=>!api.state.pollBusy);
+    const ctxBeforeView=phoneFixture.requests.length;edit('Refine from View.');await api.refine();
+    const viewCtx=phoneFixture.requests.slice(ctxBeforeView).map(([u])=>u).find(u=>u.startsWith('/api/claude/context?'));
+    check('Refine from View reads the selected Manager\'s context with its exact targetRef and refines the box there',api.state.view==='glimpse'&&!!viewCtx&&
+      new URLSearchParams(viewCtx.split('?')[1]).get('targetRef')===api.state.target.targetRef&&box.value!=='Refine from View.');
+    el('view-chat').click();await until(()=>!api.state.pollBusy);
     check('phone never reads or writes PC draft/target/journal keys',!phoneFixture.storage.some(x=>x[1].startsWith('pane_')&&!x[1].startsWith('pane_m_v1')));
     edit('  Before edit.\n\nUnicode 雪  ');phoneFixture.onSend=()=>edit('Written while Send awaited ACK.');await api.send();phoneFixture.onSend=null;
     check('real edit interleaved inside Send POST-to-ACK window survives exact ACK; boundaries alone trim',box.value==='Written while Send awaited ACK.'&&
@@ -1772,6 +1804,12 @@
     // A stale busy menu must not interrupt a new idle turn; fresh state wins.
     phoneFixture.live=idle();interruptedBefore=interruptCount();await api.interrupt();
     check('busy-to-idle race reads fresh state and makes no interrupt request',interruptCount()===interruptedBefore&&el('interrupt').disabled&&el('status').textContent.includes('Nothing to interrupt'));
+    // Outside Chat the composer's Interrupt follows the selected Manager's own state, read every few seconds there.
+    el('view-programs').click();phoneFixture.live=running();api.state.observeNext=0;await api.poll();await until(()=>!el('interrupt').disabled);
+    check('outside Chat Interrupt stays honest: the selected Manager working enables it',api.state.view==='programs'&&el('interrupt-caption').textContent==="Stop the Manager's current turn now");
+    phoneFixture.live=idle();api.state.observeNext=0;await api.poll();await until(()=>el('interrupt').disabled);
+    check('… and that Manager idle disables it again, read from Programs',el('interrupt-caption').textContent==='Nothing to interrupt: the Manager is idle');
+    el('view-chat').click();await until(()=>!api.state.pollBusy);
     phoneFixture.live=running();await api.observeState();phoneFixture.controlRefusal='fixture host: exact generation no longer current';await api.interrupt();phoneFixture.controlRefusal=null;
     check('host HTTP refusal is a visible error in its own words, draft intact',el('status').dataset.error==='true'&&
       el('status').textContent.includes('fixture host: exact generation no longer current')&&box.value===keptDraft);

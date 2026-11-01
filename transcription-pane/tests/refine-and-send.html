@@ -300,7 +300,8 @@
       record('a session opened read-only meanwhile does not stop RA&S: it sends to its own Manager',
         fx.claudePosts.at(-1).original==='Sent while reading another session.'&&fx.claudePosts.at(-1).executionId===A.executionId);
       await sleep(200);box.value='Typed somewhere';await api.send();await sleep(100);
-      record('Send itself still refuses while a session is viewed (unchanged)',fx.claudePosts.length===posts+1&&/^Read-only · Send goes to Managers/.test(status()));
+      record('Send while a session is viewed goes to the selected Manager too (the box always talks to it)',fx.claudePosts.length===posts+2&&
+        fx.claudePosts.at(-1).original==='Typed somewhere'&&fx.claudePosts.at(-1).executionId===A.executionId);
       await api.leaveViewer();await until(()=>!api.state.viewing,'back to the Manager');await edit('');await sleep(200);
     });
 

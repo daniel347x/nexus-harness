@@ -149,13 +149,19 @@
     const roles=[...el('messages').querySelectorAll('.m-role')].filter(n=>!n.closest('.m-head').hidden).map(n=>n.textContent).join('|');
     check('its turns carry the desktop colours and name the Conductor; its tool is a bar ['+roles+']',roles==='You|Conductor'&&
       !!el('messages').querySelector('.m-final strong')&&!!el('messages').querySelector('.m-tool')&&!text().includes('MANAGER_ANSWER'));
-    check('the Conductor is read by its handle and checked by its host execution; the Manager is not observed meanwhile',
+    check('the Conductor is read by its handle and checked by its host execution, never state-read as a Manager',
       reqs('/api/claude/events?sessionRef=session-c&scopeRef=main-c').length>=1&&!reqs('/api/claude/state').some(([u])=>u.includes('cc-ccc')));
-    check('the composer is one read-only line; the Manager’s draft, selection and revisions are untouched',!el('readonly').hidden&&
-      el('readonly').textContent==='Read-only · Send goes to Managers'&&!box.getClientRects().length&&!el('send').getClientRects().length&&!el('paste').getClientRects().length&&
+    // The viewed-session rule (Dan, Manager-Session-243): the box stays writable and talks to the selected Manager, the target
+    // chip saying so; the old read-only line is gone.
+    const target=el('target');
+    check('the composer stays the Manager’s and writable while the Conductor is viewed: draft, selection and revisions untouched, the target chip naming that Manager',
+      !el('readonly')&&!target.hidden&&target.dataset.index==='196'&&target.querySelector('.m-name').textContent==='Manager-Session-196 · phone viewer'&&
+      !!box.getClientRects().length&&!!el('send').getClientRects().length&&
       box.value==='My unsent draft for the Manager 雪'&&api.state.selected===selected&&api.state.selectionRevision===revision&&api.state.draftRevision===draftRevision);
-    await api.send();await api.refine();await api.recheck();
-    check('Send, Refine and Re-check do nothing for a viewed session',fx.posts.length===0&&!reqs('/api/claude/context').length&&box.value==='My unsent draft for the Manager 雪');
+    await api.send();
+    check('Send while a session is viewed goes once to the selected Manager, never the viewed one, and the view stays',fx.posts.length===1&&fx.posts[0][0]==='/api/claude/send'&&
+      fx.posts[0][1].executionId===selected&&fx.posts[0][1].original==='My unsent draft for the Manager 雪'&&box.value===''&&!!api.state.viewing&&text().includes('CONDUCTOR_ANSWER'));
+    box.value='My unsent draft for the Manager 雪';box.dispatchEvent(new w.Event('input',{bubbles:true}));
     const tool=el('messages').querySelector('.m-tool');tool.querySelector('summary').click();
     await until(()=>tool.querySelectorAll('pre.m-io')[1]?.textContent==='CLAUDE_TOOL_OUTPUT','Conductor tool');
     check('its tool opens through the Claude tool-record by callRef and fileEpoch',reqs('/api/claude/tool-record?callRef=call-conductor&fileEpoch=epoch-session-c').length===1);
@@ -229,7 +235,7 @@
       !d.getElementById('m-glimpse').hidden&&d.getElementById('m-chat-view').hidden);
     d.getElementById('m-view-chat').click();await until(()=>!api.state.pollBusy,'back to Chat');
     check('back in Chat: the same read-only session, its open tool and its Diff reader, never remounted',api.state.view==='chat'&&!!api.state.viewing&&
-      !d.getElementById('m-readonly').hidden&&ocTool.isConnected&&ocTool.open&&ocTool.querySelector('.m-diff .opc-diff')===openDiff&&
+      !d.getElementById('m-target').hidden&&ocTool.isConnected&&ocTool.open&&ocTool.querySelector('.m-diff .opc-diff')===openDiff&&
       [diffStats.mounts,diffStats.destroys].join('|')===lifetimes&&fx.viewLoads.length===1);
     fx.ocDiff={files:[{path:'/fixture/notes.md',status:'modified',additions:2,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:2,lines:['+# Notes','+kept']}]}],
       source:'recorded-new-content',complete:false,reason:'new content; previous content not recorded'};
@@ -262,11 +268,11 @@
     held.click();await until(()=>!api.state.viewing&&text().includes('MANAGER_ANSWER'),'back to the Manager');
     check('tapping the Manager chip leaves the viewer: the same Manager, selection and draft, its composer back',!el('managers').querySelector('.m-viewer')&&
       held.getAttribute('aria-pressed')==='true'&&held.dataset.held==='false'&&api.state.selected===selected&&api.state.selectionRevision===revision&&
-      box.value==='My unsent draft for the Manager 雪'&&el('readonly').hidden&&w.getComputedStyle(box).display!=='none'&&el('state').textContent.startsWith('Live'));
+      box.value==='My unsent draft for the Manager 雪'&&el('target').hidden&&w.getComputedStyle(box).display!=='none'&&el('state').textContent.startsWith('Live'));
     check('leaving the viewer stopped every diff reader it had',diffStats.destroys===diffStats.mounts&&diffStats.mounts===2);
     await api.send();
-    check('Send then goes to the Manager once, exactly as before',fx.posts.length===1&&fx.posts[0][0]==='/api/claude/send'&&fx.posts[0][1].executionId===selected&&
-      fx.posts[0][1].original==='My unsent draft for the Manager 雪'&&box.value==='');
+    check('Send then goes to the Manager once, exactly as before',fx.posts.length===2&&fx.posts[1][0]==='/api/claude/send'&&fx.posts[1][1].executionId===selected&&
+      fx.posts[1][1].original==='My unsent draft for the Manager 雪'&&box.value==='');
     el('view-programs').click();readRow(item('Conductor:'));
     await until(()=>api.state.viewing&&text().includes('CONDUCTOR_ANSWER'),'second view');
     el('managers').querySelector('.m-viewer-close').click();await until(()=>!api.state.viewing&&text().includes('MANAGER_ANSWER'),'✕');

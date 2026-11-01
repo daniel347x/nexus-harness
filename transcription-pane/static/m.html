@@ -17,7 +17,7 @@
   <link rel="stylesheet" href="/glare.css">
   <script src="/glare.js"></script>
 </head>
-<body>
+<body data-view="chat">
   <main id="m-page">
     <!-- The page's content: a plain block, except while the text box has the keyboard, when it is the scroller
          inside the keyboard shell (m.css; m.js wireThumbStrip). -->
@@ -105,46 +105,6 @@
             <div id="m-conversation" tabindex="0" aria-label="Recent messages"><div id="m-messages"></div></div>
             <button id="m-latest" type="button" hidden>↓ Latest</button>
           </section>
-          <section id="m-composer" aria-label="Message">
-            <div id="m-readonly" role="status" hidden>Read-only · Send goes to Managers</div>
-            <div id="m-composer-body">
-              <!-- The drafts: one colour chip per draft, then ＋ (drafts.js mounts it; m.js switches the box). -->
-              <div id="m-drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
-              <div id="m-draft-row">
-                <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
-                <!-- The maximized text box's rounds pill (m.css shows it there only; m.js offerLatest paints it): its tap opens the rounds sheet. -->
-                <button id="m-rounds-pill" type="button" hidden></button>
-                <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
-              </div>
-              <div class="m-compose-footer">
-                <div id="m-actions">
-                  <button id="m-refine" type="button">Refine</button>
-                  <button id="m-refine-break" type="button" aria-disabled="false" title="Refine only the text after the last --- line">After ---</button>
-                  <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
-                  <button id="m-refine-send" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send">RA&amp;S</button>
-                  <button id="m-send" type="button">Send</button>
-                </div>
-                <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
-                <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
-                  <button id="m-interrupt" type="button" role="menuitem" disabled>Interrupt<small id="m-interrupt-caption">Stop the Manager's current turn now</small></button>
-                  <button id="m-paste" type="button" role="menuitem" title="Paste: the clipboard, selected so Refine cleans just that passage">Paste<small>The clipboard, selected for Refine</small></button>
-                  <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
-                  <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
-                  <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
-                  <button id="m-strip-log" type="button" role="menuitem" title="Strip diagnostics: record what the thumb strip and the screen do, then copy it for the Manager">Strip diagnostics<small>Record the thumb strip for the Manager</small></button>
-                  <button id="m-stars-open" type="button" role="menuitem" hidden title="★ Starred: the messages and tool calls you starred, here and in every conversation">★ Starred<small>Your starred messages and tool calls</small></button>
-                  <button id="m-status-history" type="button" role="menuitem">Status messages<small>Full Send, Refine and other notes from this page</small></button>
-                </div>
-                <!-- RA&S's two choices, each refining and then sending the whole box (m.js setRasMenu, phoneRefineAndSend). -->
-                <div id="m-ras-menu" role="menu" aria-label="Refine or After ---, then Send" hidden>
-                  <button id="m-ras-refine" type="button" role="menuitem">Refine, then Send<small>The selection, else the whole box</small></button>
-                  <button id="m-ras-break" type="button" role="menuitem">After ---, then Send<small>The text after the last ---, else the whole box</small></button>
-                </div>
-              </div>
-              <div id="m-status" role="status" aria-live="polite"></div>
-              <div id="m-release"></div>
-            </div>
-          </section>
         </div>
         <section id="m-programs" aria-label="Programs and sessions" hidden>
           <div class="m-bar"><span class="m-caption">Programs and sessions · live, read-only</span>
@@ -193,6 +153,55 @@
           </div>
           <h2 class="m-section">OpenCode Managers</h2>
           <div id="m-context-opencode" class="m-meters"></div>
+        </section>
+        <!-- The one composer, under whichever view is showing (Chat, Programs, View or Context): it always talks to the selected
+             Manager. With the keyboard up outside Chat the shell runs as "the dock" (m.css; m.js wireThumbStrip). -->
+        <section id="m-composer" aria-label="Message">
+          <div id="m-composer-body">
+            <!-- The drafts: one colour chip per draft, then ＋ (drafts.js mounts it; m.js switches the box). At the row's right end
+                 the selected Manager's chip (m.js renderTarget), outside Chat or while Chat shows another session: a tap goes to Chat. -->
+            <div id="m-chips-row">
+              <div id="m-drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
+              <button id="m-target" type="button" class="m-manager" hidden></button>
+            </div>
+            <div id="m-draft-row">
+              <textarea id="m-draft" rows="3" placeholder="Dictate, type or paste" aria-label="Your message" spellcheck="true" data-teams-break></textarea>
+              <!-- The box's reserved right column (the room it always keeps for the thumb strip): ⌨ with the keyboard down (the
+                   caret at the end, then the keyboard), ⌄ with the keyboard up outside Chat (hide it). m.js wireThumbStrip. -->
+              <button id="m-kbd" type="button" aria-label="Keyboard at the end" title="Keyboard at the end: the caret at the very end of this draft, then the keyboard">⌨</button>
+              <button id="m-kbd-hide" type="button" aria-label="Hide keyboard" title="Hide the keyboard (dictation carries on)">⌄</button>
+              <!-- The maximized text box's rounds pill (m.css shows it there only; m.js offerLatest paints it): its tap opens the rounds sheet. -->
+              <button id="m-rounds-pill" type="button" hidden></button>
+              <div id="m-draft-margin" aria-hidden="true" title="Tap: hide the keyboard · drag: scroll"></div>
+            </div>
+            <div class="m-compose-footer">
+              <div id="m-actions">
+                <button id="m-refine" type="button">Refine</button>
+                <button id="m-refine-break" type="button" aria-disabled="false" title="Refine only the text after the last --- line">After ---</button>
+                <button id="m-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-more-menu" aria-label="More: Interrupt, Paste, what Refine sends, Re-check settings" title="More: Interrupt · Paste · what Refine sends · Re-check settings"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="2.1"/><circle cx="12" cy="12" r="2.1"/><circle cx="19" cy="12" r="2.1"/></svg></button>
+                <button id="m-refine-send" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="m-ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send">RA&amp;S</button>
+                <button id="m-send" type="button">Send</button>
+              </div>
+              <button id="m-draft-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize text box" title="Maximize text box"></button>
+              <div id="m-more-menu" role="menu" aria-label="More actions" hidden>
+                <button id="m-interrupt" type="button" role="menuitem" disabled>Interrupt<small id="m-interrupt-caption">Stop the Manager's current turn now</small></button>
+                <button id="m-paste" type="button" role="menuitem" title="Paste: the clipboard, selected so Refine cleans just that passage">Paste<small>The clipboard, selected for Refine</small></button>
+                <button id="m-refine-view" type="button" role="menuitem">What Refine sends<small>Its context and the full prompt</small></button>
+                <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
+                <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
+                <button id="m-strip-log" type="button" role="menuitem" title="Strip diagnostics: record what the thumb strip and the screen do, then copy it for the Manager">Strip diagnostics<small>Record the thumb strip for the Manager</small></button>
+                <button id="m-stars-open" type="button" role="menuitem" hidden title="★ Starred: the messages and tool calls you starred, here and in every conversation">★ Starred<small>Your starred messages and tool calls</small></button>
+                <button id="m-status-history" type="button" role="menuitem">Status messages<small>Full Send, Refine and other notes from this page</small></button>
+              </div>
+              <!-- RA&S's two choices, each refining and then sending the whole box (m.js setRasMenu, phoneRefineAndSend). -->
+              <div id="m-ras-menu" role="menu" aria-label="Refine or After ---, then Send" hidden>
+                <button id="m-ras-refine" type="button" role="menuitem">Refine, then Send<small>The selection, else the whole box</small></button>
+                <button id="m-ras-break" type="button" role="menuitem">After ---, then Send<small>The text after the last ---, else the whole box</small></button>
+              </div>
+            </div>
+            <div id="m-status" role="status" aria-live="polite"></div>
+            <div id="m-release"></div>
+          </div>
         </section>
       </div>
       <section id="m-extras" aria-label="Refine setup and recovery">

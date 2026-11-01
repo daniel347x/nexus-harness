@@ -4,7 +4,7 @@
 //   id=opc-pane@statusToast,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Presentation-only upgrade of the phone and desktop's existing status owners: a zero-layout toast fades after three seconds (identical polling notes never renew it), errors persist until dismissed/replaced, and full page-local notes remain in Status messages. The phone toast occupies only visible conversation space and respects the frame's safe-area padding; a maximized draft gets a badge in its non-editable thumb margin's content width, never over dictation or action buttons. Existing status text/classes/subjects and receipt logic are untouched.,
+//   comment=Presentation-only upgrade of the phone and desktop's existing status owners: a zero-layout toast fades after three seconds (identical polling notes never renew it), errors persist until dismissed/replaced, and full page-local notes remain in Status messages. The phone toast occupies only the visible panel's space (Chat's conversation, or the Programs, View or Context panel over which the composer now sits) and respects the frame's safe-area padding; a maximized draft gets a badge in its non-editable thumb margin's content width, never over dictation or action buttons. Existing status text/classes/subjects and receipt logic are untouched.,
 // ]
 function createStatusToast(node, doc = document) {
   const win=doc.defaultView, phone=node.id === 'm-status', recall=doc.getElementById(phone ? 'm-status-history' : 'status-history');
@@ -35,7 +35,7 @@ function createStatusToast(node, doc = document) {
     open.title=node.textContent;
     let left=s.left+12, top=s.top+safeTop, width=Math.min(480,s.width-24);
     if (phone) {
-      const region=doc.getElementById(compact ? 'm-draft-margin' : 'm-conversation'), area=region?.getBoundingClientRect();
+      const region=compact ? doc.getElementById('m-draft-margin') : shownPanel(), area=region?.getBoundingClientRect();
       if (compact && area?.width) {
         // Its right padding extends into the safe-area inset; the badge belongs in the 44px content strip, not that inset.
         const usable=area.width-(parseFloat(win.getComputedStyle(region).paddingRight) || 0);
@@ -51,8 +51,13 @@ function createStatusToast(node, doc = document) {
     if (compact || !phone) toast.style.maxHeight='';
     toast.style.setProperty('--toast-left',left+'px'); toast.style.setProperty('--toast-top',top+'px');
     toast.style.setProperty('--toast-width',Math.max(0,width)+'px');
-    // With another phone view selected there is no conversation to overlay. Its Status menu retains the notes.
-    toast.style.display=phone && doc.getElementById('m-chat-view')?.hidden ? 'none' : '';
+  }
+  // The phone's visible panel, where the toast goes: Chat's conversation, else the Programs, View or Context panel.
+  function shownPanel() {
+    for (const [view,panel] of [['m-chat-view','m-conversation'],['m-programs','m-programs-frame'],['m-glimpse','m-glimpse-frame'],['m-context','m-context']]) {
+      const node=doc.getElementById(view); if (node && !node.hidden) return doc.getElementById(panel);
+    }
+    return doc.getElementById('m-conversation');
   }
   const schedule=()=>{if (!frame) frame=win.requestAnimationFrame(position);};
   function capture() {
@@ -87,10 +92,10 @@ function createStatusToast(node, doc = document) {
   toast.addEventListener('focusin',clear); toast.addEventListener('focusout',expire);
   const observer=new win.MutationObserver(capture);
   observer.observe(node,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['class','data-error']});
-  new win.MutationObserver(schedule).observe(doc.body,{attributes:true,attributeFilter:['class','data-maximized']});
+  new win.MutationObserver(schedule).observe(doc.body,{attributes:true,attributeFilter:['class','data-maximized','data-view']});
   if (typeof win.ResizeObserver === 'function') {
     const resize=new win.ResizeObserver(schedule);
-    for (const n of [doc.getElementById('m-conversation'),doc.getElementById('m-draft-margin'),doc.getElementById('m-composer')].filter(Boolean)) resize.observe(n);
+    for (const id of ['m-conversation','m-draft-margin','m-composer','m-programs-frame','m-glimpse-frame','m-context']) { const n=doc.getElementById(id); if (n) resize.observe(n); }
   }
   win.addEventListener('resize',schedule); win.addEventListener('scroll',schedule,true);
   win.visualViewport?.addEventListener('resize',schedule); win.visualViewport?.addEventListener('scroll',schedule);
