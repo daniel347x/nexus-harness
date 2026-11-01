@@ -31,6 +31,10 @@ def socket_names(monkeypatch):
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Implementer · fixture task", raising=False)
     monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (
         "Implementer · fixture task", "dispatch:\n  role: IMPLEMENTER\n", ""))
+    monkeypatch.setattr(oc_seat, "seal_warning", lambda program: None)   # its own test below; never live Workflowy
+
+
+REAL_SEAL_WARNING = oc_seat.seal_warning
 
 
 def run(fn, *args, **kw):
@@ -265,6 +269,43 @@ def test_dispatch_then_wait_info_and_socket_on_a_claude_seat(host, monkeypatch):
     assert code == 0 and eid in out
     code, out = cli(monkeypatch, "socket", "[ap:JOB]")
     assert code == 0 and out.startswith(f"{eid} · idle · seat · fresh worker · Claude Code")
+
+
+def test_a_sealed_program_warns_once_and_the_dispatch_proceeds(host, monkeypatch):
+    """Warning only: the index answers with no Workflowy read; else the root pointer's note; a failed read is silent."""
+    import oc_seal_ledger
+    monkeypatch.setattr(oc_seat, "seal_warning", REAL_SEAL_WARNING)
+    reads = []
+
+    class WF:
+        def __init__(self, notes):
+            self.notes = notes
+        async def __aenter__(self): return self
+        async def __aexit__(self, *exc): return False
+        async def read_note(self, handle):
+            reads.append(handle)
+            if isinstance(self.notes, Exception):
+                raise self.notes
+            return handle, self.notes[handle]
+
+    root = '```yaml\nprogram_interface:\n  seal: "[ap:SEAL01]"\n  sessions: []\n```'
+    sealed_note = "```yaml\nprogram_seal:\n  state: sealed\n```"
+    for i, (notes, warned) in enumerate((
+            ({"[ap:PROG01]": root, "[ap:SEAL01]": sealed_note}, True),
+            ({"[ap:PROG01]": root, "[ap:SEAL01]": sealed_note.replace("sealed", "reopened")}, False),
+            (RuntimeError("daemon down"), False))):
+        monkeypatch.setattr(oc_seat, "Workflowy", lambda: WF(notes))
+        code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", f"[ap:JOB{i}]", "--program",
+                        "[ap:PROG01]", "--no-wait")
+        assert code == 0 and "--no-wait" in out
+        assert out.count("is sealed") == (1 if warned else 0), out
+        if warned:
+            assert "the root points at seal [ap:SEAL01]" in out and "oc.sh seal [ap:PROG01] --reopen" in out
+    oc_seal_ledger.append("PROG01", 1, None, "oc_seal")   # sealed in the Dock: the index alone answers
+    reads.clear()
+    code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", "[ap:JOB3]", "--program", "[ap:PROG01]",
+                    "--no-wait")
+    assert code == 0 and out.count("is sealed") == 1 and "seal index" in out and reads == []
 
 
 def test_the_cli_requires_agent_socket_and_program():

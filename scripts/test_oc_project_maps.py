@@ -19,6 +19,12 @@ UUID_A, UUID_B = "aaaaaaaa-1111-1111-1111-111111111111", "bbbbbbbb-2222-2222-222
 MOUNT = "/mnt/z/project-map-fixture"
 
 
+@pytest.fixture(autouse=True)
+def no_live_seal_reads(monkeypatch):
+    """oc_seat's sealed-program warning reads Workflowy; these tests never reach the live daemon."""
+    monkeypatch.setattr(oc_seat, "seal_warning", lambda program: None)
+
+
 @pytest.fixture
 def repos(tmp_path, monkeypatch):
     """Use real tmp_path directories/.git walks, mounted lexically at a fixture WSL drive (no system mount writes)."""

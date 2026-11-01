@@ -25,6 +25,7 @@ def offline_titles(monkeypatch):
     monkeypatch.setattr(oc_seat, "socket_name", lambda socket: "Prompt fork · fixture task", raising=False)
     monkeypatch.setattr(oc_seat, "program_title_source", lambda socket: (
         "Prompt fork · fixture task", "session_role: PROMPT_AUTHOR\n", ""))
+    monkeypatch.setattr(oc_seat, "seal_warning", lambda program: None)   # never live Workflowy
 
 
 @pytest.fixture

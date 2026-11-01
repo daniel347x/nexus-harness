@@ -100,6 +100,7 @@ import oc_claude  # noqa: E402  — start / status of a Claude Code Conductor
 from oc_pins import star_new_program
 from oc_card import validate_birth, write_birth, resume_card
 from program_cards import render_note
+from oc_seal_status import sealed_now
 
 RULE = "=" * 96
 THIN = "-" * 96
@@ -338,7 +339,7 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend; before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; dry-run only prints; registry/title/one-active/ignition rules stay unchanged.,
+#   comment=Seat either Conductor backend; before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints; registry/title/one-active/ignition rules stay unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind; validate/card only the unclaimed first full seeded birth,
@@ -381,6 +382,18 @@ async def run(args: argparse.Namespace) -> int:
         if args.quick and not qp:
             raise SystemExit(f"--quick: {program}'s root note has no `policy:` block with `profile: quick` — not a quick program")
         quick_job = (str(qp[0].get("job") or "").strip() or None) if qp else None
+        # A resume of a program sealed NOW refuses before anything is written; the seal's state decides, never the
+        # pointer's presence (a reopened program keeps its pointer and always resumes). Unknown warns and proceeds.
+        if args.resume:
+            try:
+                seal_state, seal_why = await sealed_now(core.upper(), root_note, wf.read_note)
+            except Exception as e:  # noqa: BLE001
+                seal_state, seal_why = "unknown", f"the seal state could not be read ({str(e)[:120]})"
+            if seal_state == "sealed":
+                raise SystemExit(f"{program}: the program is sealed ({seal_why}); Unseal it first (the Manager App's "
+                                 f"🔓 Unseal, or `oc.sh seal [ap:{core.upper()}] --reopen`); nothing written")
+            if seal_state == "unknown":
+                print(f"⚠️ seal state unknown: {seal_why}; resuming anyway")
         numbers = [int(r.get("number") or 0) for r in rows]
         # Pure birth admission precedes even a quota-refusal recovery write.
         reservations = [r for r in rows if is_reservation(r)]

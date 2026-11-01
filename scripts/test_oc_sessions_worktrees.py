@@ -98,3 +98,34 @@ def test_parse_worktree_list():
     assert [w["worktree"] for w in ws] == ["/r/p", "/r/p-wt", "/r/p-x"]
     assert ws[1]["branch"] is None and "detached" in ws[1] and ws[1]["locked"] == "busy"
     assert ws[2]["branch"] == "exp/x" and "prunable" in ws[2]
+
+
+def test_sealed_comes_from_the_seal_index_not_the_root_pointer(monkeypatch):
+    """Sealed now = a core in oc_seal_ledger.read(); seal_handle and sealed_at from its line, no Workflowy peek."""
+    import asyncio
+    import oc_seal_ledger
+    oc_seal_ledger.append("SEALAA", 1_700_000_000_000, "[ap:SEAL0A]", "oc_seal")   # pointer and index line
+    oc_seal_ledger.append("REOPEN", 1_600_000_000_000, "[ap:SEAL0B]", "oc_seal")
+    oc_seal_ledger.append("REOPEN", 1_600_000_000_000, "[ap:SEAL0B]", "oc_seal", state="reopened")
+    oc_seal_ledger.append("DOCKSL", 1_650_000_000_000, "[ap:SEAL0C]", "oc_seal")   # sealed in the Dock: no pointer
+    pointers = {"SEALAA": '"[ap:SEAL0A]"', "REOPEN": '"[ap:SEAL0B]"', "DOCKSL": "null", "OPENPR": "null"}
+
+    class WF:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def read_note(self, handle):
+            core = handle[4:10]
+            return f"{handle} Test", f"```yaml\nprogram_interface:\n  seal: {pointers[core]}\n  sessions: []\n```"
+        async def call(self, *args):
+            raise AssertionError("the snapshot peeked Workflowy for a seal")
+
+    monkeypatch.setattr(S, "Workflowy", WF)
+    monkeypatch.setattr(S, "oc_messages", lambda sid: [])
+    sessions = [{"id": f"ses_{c.lower()}", "title": f"ses_{c.lower()}", "time": {"created": 1, "updated": 2},
+                 "cost": 0, "metadata": {"kind": "seat", "program": f"[ap:{c}]"}} for c in pointers]
+    progs, _ = asyncio.run(S.build_view(sessions))
+    by_core = {p.core: p for p in progs}
+    assert {c for c, p in by_core.items() if p.sealed} == {"SEALAA", "DOCKSL"}
+    assert (by_core["SEALAA"].seal_handle, by_core["SEALAA"].sealed_at) == ("[ap:SEAL0A]", 1_700_000_000_000)
+    assert (by_core["DOCKSL"].seal_handle, by_core["DOCKSL"].sealed_at) == ("[ap:SEAL0C]", 1_650_000_000_000)
+    assert (by_core["REOPEN"].seal_handle, by_core["REOPEN"].sealed_at) == ("", 0)

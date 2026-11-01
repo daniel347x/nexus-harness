@@ -467,5 +467,47 @@ class Parser(unittest.TestCase):
             self.assertEqual(seen, [], argv)
 
 
+class SealState(unittest.TestCase):
+    """`oc.sh view` shows the seal's STATE (oc_seal_status.sealed_now), never the pointer's presence."""
+
+    class WF:
+        def __init__(self, pointer, seal_note):
+            self.pointer, self.seal_note, self.reads = pointer, seal_note, []
+
+        async def read_note(self, handle):
+            self.reads.append(handle)
+            if handle == "[ap:SEAL01]":
+                if isinstance(self.seal_note, Exception):
+                    raise self.seal_note
+                return "🔒 Program Seal", self.seal_note
+            return ("[ap:PROG01] Program",
+                    f"```yaml\nprogram_interface:\n  seeded_by: human\n  seal: {self.pointer}\n  sessions: []\n```")
+
+        async def children(self, handle):
+            return []
+
+    def seal_line(self, wf):
+        info = asyncio.run(V.load_program(wf, "[ap:PROG01]"))
+        return next(l for l in info["state_lines"] if l.startswith("interface:")).split(" seal=", 1)[1]
+
+    def test_sealed_reopened_dock_sealed_and_unreadable(self):
+        import oc_seal_ledger
+        sealed = "```yaml\nprogram_seal:\n  state: sealed\n```"
+        wf = self.WF('"[ap:SEAL01]"', sealed)
+        self.assertEqual(self.seal_line(wf), "[ap:SEAL01]")
+        self.assertEqual(wf.reads, ["[ap:PROG01]", "[ap:SEAL01]"])          # one extra read: pointer, no index line
+        wf = self.WF('"[ap:SEAL01]"', sealed.replace("sealed", "reopened"))
+        self.assertEqual(self.seal_line(wf), "none (unsealed; pointer [ap:SEAL01])")
+        self.assertEqual(self.seal_line(self.WF("null", sealed)), "none")
+        self.assertTrue(self.seal_line(self.WF('"[ap:SEAL01]"', RuntimeError("down"))).startswith("unknown ("))
+        oc_seal_ledger.append("PROG01", 1, "[ap:SEAL02]", "oc_seal")     # sealed in the seals Dock: no pointer
+        wf = self.WF("null", sealed)
+        self.assertEqual(self.seal_line(wf), "[ap:SEAL02]")
+        self.assertEqual(wf.reads, ["[ap:PROG01]"])                         # the index answers; no extra read
+        oc_seal_ledger.append("PROG01", 1, "[ap:SEAL01]", "oc_seal", state="reopened")
+        self.assertEqual(self.seal_line(self.WF('"[ap:SEAL01]"', sealed.replace("sealed", "reopened"))),
+                         "none (unsealed; pointer [ap:SEAL01])")
+
+
 if __name__ == "__main__":
     unittest.main()

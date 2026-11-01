@@ -153,6 +153,20 @@ class ArchiveCut(unittest.TestCase):
         self.assertEqual(set(stays), {fixture["uuid"], ledger["uuid"], open_wave["uuid"]})
         self.assertIn("open scope, no accepted FINAL", stays[open_wave["uuid"]])
 
+    def test_seal_and_card_stay_as_fixtures(self):
+        root = {"uuid": "root"}
+        seal = row(1, "[ap:SEAL01] 🔒 Program Seal · completed 2026-11-01", ap="[ap:SEAL01]")
+        card = row(2, "📇 Card · Builder #prog-card")
+        card_by_tags = row(3, "📇 Card", tags=["#prog-card"])
+        mention = row(4, "notes on #prog-card handling")   # a mid-title mention is not the tag
+        postfix = row(5, "Card #prog-card--expand")
+        old = row(6, "Conductor Report · 001")
+        plan = A.plan_cut(root, [seal, card, card_by_tags, mention, postfix, old], {}, {}, finished=True)
+        stays = {e["row"]["uuid"]: e["reasons"] for e in plan["stays"]}
+        self.assertEqual(set(stays), {seal["uuid"], card["uuid"], card_by_tags["uuid"]})
+        self.assertTrue(all("fixture" in r for r in stays.values()))
+        self.assertEqual([e["row"]["uuid"] for e in plan["program"]], [mention["uuid"], postfix["uuid"], old["uuid"]])
+
     def test_apply_then_move_root(self):
         root = {"uuid": "root", "name": "Program", "ap_id": "[ap:ROOT]", "tags": []}
         parent = {"id": "parent", "name": "Manager-Session-001"}

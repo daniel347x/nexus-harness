@@ -464,6 +464,31 @@ def conductor_of(program: str | None) -> tuple[str, int] | None:
         return None
 
 
+def seal_warning(program: str | None) -> None:
+    """One ⚠️ line when the program is sealed now (oc_seal_status.sealed_now); a warning only, never a refusal: any
+    read failure, or a read slower than 15 s, just skips it. The index answers without Workflowy; only a core it lacks reads the root (and the
+    note its seal pointer names)."""
+    core = (ap_core(program or "") or "").upper()
+    if not core:
+        return
+    try:
+        import oc_seal_ledger
+        from oc_seal_status import sealed_now
+
+        async def _check() -> tuple[str, str]:
+            if core in oc_seal_ledger.read():
+                return await sealed_now(core, None, None)
+            async with Workflowy() as wf:
+                _, note = await wf.read_note(f"[ap:{core}]")
+                return await sealed_now(core, note, wf.read_note)
+        state, why = asyncio.run(asyncio.wait_for(_check(), 15))   # a slow daemon never holds up a start
+    except (Exception, SystemExit):  # noqa: BLE001
+        return
+    if state == "sealed":
+        print(f"⚠️  {program} is sealed ({why}); proceeding. Unseal it first if this work should change it (the "
+              f"Manager App's 🔓 Unseal, or `oc.sh seal [ap:{core}] --reopen`)", flush=True)
+
+
 def seat_number(program: str | None, cond: tuple[str, int] | None, conductor_n: int | None) -> tuple | None:
     """The (Conductor id, number) a seat is stamped with: the looked-up Conductor, else an explicit number with no id
     (oc_quick's worker starts before its Conductor, whose registry row is 001), else none. A number needs a program."""
@@ -2592,7 +2617,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context. No stdin; its one Workflowy write is the fork's pre-created result AP. start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own shared fork_doorbell or forklift_wait.,
+#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context. No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own shared fork_doorbell or forklift_wait.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -2689,6 +2714,7 @@ def cmd_quick(a) -> int:
                 map_handles = program_quick_maps(program)
             except (Exception, SystemExit):
                 map_handles = []
+        seal_warning(program)
         sid = start_quick_fork(source=source, before=before, socket=socket, program=program, title=title,
                                 model=model, map_handles=map_handles, force=force)
     else:
@@ -2704,6 +2730,7 @@ def cmd_quick(a) -> int:
                 pass   # an unavailable default map never prevents a start
             if not map_handles:
                 map_handles = asyncio.run(infer_maps(socket=socket))
+        seal_warning(program)
         sid = start_quick(agent=agent, socket=socket, program=program, title=title, model=model,
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
                           map_handles=map_handles)
@@ -2885,9 +2912,10 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat dispatch`: starts fresh program workers and lead pre-passes on either backend through start_dispatch; then wait, or return with --no-wait; independent author jobs fork the completed pre-pass.,
+#   comment=`oc_seat dispatch`: starts fresh program workers and lead pre-passes on either backend through start_dispatch, after one seal_warning line if the program is sealed now (never a refusal); then wait, or return with --no-wait; independent author jobs fork the completed pre-pass.,
 # ]
 def cmd_dispatch(a) -> int:
+    seal_warning(a.program)
     sid = start_dispatch(agent=a.agent, socket=a.socket, program=a.program, lead=a.lead, title=a.title, model=a.model,
                          variant=a.variant, target=a.target, force=a.force,
                          pre_pass=getattr(a, "pre_pass", False))
@@ -3524,7 +3552,7 @@ def follow_up_prompt(sid: str, socket: str) -> str:
 #   role=cmd_resume,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat resume`: same-session follow-up/context/busy behavior and native level reporting, never a cast-default guess; marked OpenCode pre-passes extend only with --extend (check-only read-only), retaining original socket/identity; cc keeps its native owner.,
+#   comment=`oc_seat resume`: same-session follow-up/context/busy behavior and native level reporting, never a cast-default guess; marked OpenCode pre-passes extend only with --extend (check-only read-only), retaining original socket/identity; warns once (never refuses) when the session's program is sealed now; cc keeps its native owner.,
 # ]
 def cmd_resume(a) -> int:
     """Existing follow-up owner; --extend deliberately adds background in place and reports the native level,
@@ -3572,6 +3600,7 @@ def cmd_resume(a) -> int:
         before = len(split_session_turns(session, msgs)[0])
     except ValueError as e:
         raise SystemExit(f"❌ {a.sid}: {e}; cannot separate the follow-up's turns") from e
+    seal_warning((session.get("metadata") or {}).get("program"))
     if variant != prior:
         set_model(a.sid, {"providerID": provider, "id": model_id, **({"variant": variant} if variant else {})})
     send(a.sid, follow_up_prompt(a.sid, a.socket))
@@ -3587,7 +3616,7 @@ def cmd_resume(a) -> int:
 #   id=oc-seat@cmd_resume_claude,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat resume cc-…`: the follow-up to an idle Claude seat through oc_claude.follow_up (context check, exit 3 at/past its target; quota guard; host resume of the same conversation when its process was collected; --model/--variant switch its model/level first, verified by native readback; send, acknowledged), then wait; --window/--land-by refuse (the host's target); a pre-pass is resumed only with --extend, to extend its reading on purpose.,
+#   comment=`oc_seat resume cc-…`: the follow-up to an idle Claude seat through oc_claude.follow_up (context check, exit 3 at/past its target; quota guard; host resume of the same conversation when its process was collected; --model/--variant switch its model/level first, verified by native readback; send, acknowledged), then wait; one seal_warning line first when its program is sealed now (never a refusal); --window/--land-by refuse (the host's target); a pre-pass is resumed only with --extend, to extend its reading on purpose.,
 # ]
 def cmd_resume_claude(a) -> int:
     """`resume` for a Claude seat. Its target is the launch target or its role profile, so --window and --land-by
@@ -3618,6 +3647,7 @@ def cmd_resume_claude(a) -> int:
             raise SystemExit(f"❌ {eid} is a pre-pass: each author job forks it "
                              f"(`{SEAT_HINT} fork --base {eid} --socket \"[ap:JOB]\"`). "
                              "To extend its reading on purpose, pass --extend. Nothing sent.")
+        seal_warning(status.get("program") or (status.get("labels") or {}).get("program"))
         oc_claude.follow_up(eid, follow_up_prompt(eid, a.socket), force=a.force,   # prints its own 📨 line
                             switch=switch if (switch["model"] or switch["effort"]) else None)
         print(f"   socket {a.socket} · clause {FOLLOW_UP_CLAUSE}")

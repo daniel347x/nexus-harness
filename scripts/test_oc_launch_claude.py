@@ -678,6 +678,58 @@ def test_failed_bind_does_not_stamp_resume(env, monkeypatch):
     assert launch()[0] == 1 and not stamps
 
 
+# ------------------------------------------------------------------------------------ the seal state on resume
+
+SEAL = "[ap:SEAL01]"
+
+
+def seal_pointer(env, monkeypatch, state):
+    """The root points at SEAL, whose own note says `state: <state>`."""
+    env.wf.note = env.wf.note.replace("seal: null", f'seal: "{SEAL}"')
+    root_read = env.wf.read_note
+    async def read_note(handle):
+        if handle == SEAL:
+            return "🔒 Program Seal", f"```yaml\nprogram_seal:\n  state: {state}\n```\n"
+        return await root_read(handle)
+    monkeypatch.setattr(env.wf, "read_note", read_note)
+
+
+@pytest.mark.parametrize("pointer", [True, False])   # pointer set, or Dock-sealed (index line, no pointer)
+@pytest.mark.parametrize("mode", ["resume", "self-resume"])
+def test_a_resume_of_a_program_sealed_now_refuses_and_sends_nothing(env, monkeypatch, pointer, mode):
+    import oc_seal_ledger
+    if pointer:
+        seal_pointer(env, monkeypatch, "sealed")
+    oc_seal_ledger.append("PROG01", 1, SEAL if pointer else None, "oc_seal")
+    kw = dict(self_resume=True, model=None, variant=None, authority=None) if mode == "self-resume" else {}
+    code, out = refused(**kw)
+    assert "the program is sealed" in str(code) and "Unseal it first" in str(code)
+    assert "oc.sh seal [ap:PROG01] --reopen" in str(code) and "seal index" in str(code)
+    assert not env.wf.edits and not env.host.records and not getattr(env.host, "sent", [])
+
+
+def test_a_reopened_program_keeps_its_pointer_and_resumes(env, monkeypatch):
+    import oc_seal_ledger
+    seal_pointer(env, monkeypatch, "reopened")
+    oc_seal_ledger.append("PROG01", 1, SEAL, "oc_seal")
+    oc_seal_ledger.append("PROG01", 1, SEAL, "oc_seal", state="reopened")
+    code, out = launch()
+    assert code == 0, out
+    assert oc_binding.row_binding(rows_of(env.wf.note)[2])[0] == "claude"
+
+
+def test_an_unreadable_seal_note_warns_and_resumes(env, monkeypatch):
+    env.wf.note = env.wf.note.replace("seal: null", f'seal: "{SEAL}"')
+    root_read = env.wf.read_note
+    async def read_note(handle):
+        if handle == SEAL:
+            raise RuntimeError("daemon unreachable")
+        return await root_read(handle)
+    monkeypatch.setattr(env.wf, "read_note", read_note)
+    code, out = launch()
+    assert code == 0 and "seal state unknown" in out and "daemon unreachable" in out
+
+
 # ------------------------------------------------------------------------------------ the other readers
 
 def test_oc_steer_targets_a_claude_current_conductor_and_never_falls_back(env, monkeypatch):

@@ -12,8 +12,9 @@
     oc.sh sessions --prune --to-dock    # delete them, then write a fresh snapshot
 
 Sealed programs (Dan, Manager-Session-056): the --recent-sealed N (default 3) most recently sealed appear in full,
-like live programs; all older ones collapse into ONE table node (seal date, sessions, cost, totals). "Sealed when"
-is the Program Seal node's creation time (last session activity, marked ≈, if the seal node can't be found).
+like live programs; all older ones collapse into ONE table node (seal date, sessions, cost, totals). A program is
+sealed when the Library's seal index says so (oc_seal_ledger.read(): a reopened one is not); "Sealed when" is its
+index line's sealed_at (last session activity, marked ≈, when the line carries none).
 
 --prune is a front end on oc_history.trim_plan/prune, not the snapshot's seal-age rule. It reports and trims
 both backends, archive first: still-sealed programs older than trim_sealed_days (or --older-than), nothing live,
@@ -230,8 +231,8 @@ class Program:
         self.core = core
         self.name = f"[ap:{core}]"
         self.sealed = False
-        self.seal_handle = ""                       # program_interface.seal: the Program Seal AP
-        self.sealed_at = 0                          # ms: the seal node's creation time (0 = unknown)
+        self.seal_handle = ""                       # the seal index line's seal: the Program Seal AP
+        self.sealed_at = 0                          # ms: the seal index line's sealed_at (0 = unknown)
         self.persisted = False                      # root carries #oc-persist: never pruned
         self.registry: dict[str, int] = {}          # sid -> conductor number
         self.max_n = 0
@@ -259,7 +260,7 @@ class Program:
         return max([n.last() for n in self.nodes()] or [0])
 
     def seal_time(self) -> int:
-        """When it was sealed (ms): the seal node's creation time, else its last session activity (an estimate)."""
+        """When it was sealed (ms): its seal index line's sealed_at, else its last session activity (an estimate)."""
         return self.sealed_at or self.last()
 
 
@@ -310,10 +311,17 @@ async def build_view(sessions: list[dict], only_programs: list[str] | None = Non
         cores = set(wants)
 
     programs: dict[str, Program] = {c: Program(c) for c in sorted(cores)}
+    import oc_seal_ledger
+    seals = oc_seal_ledger.read()   # sealed now: the index (reopened programs dropped), never the root pointer
     async with Workflowy() as wf:
         sem = asyncio.Semaphore(READ_CONCURRENCY)
 
         async def read_root(core: str, p: Program) -> None:
+            entry = seals.get(core.upper())
+            p.sealed = bool(entry)
+            if entry:
+                p.seal_handle = str(entry.get("seal") or "")
+                p.sealed_at = int(entry.get("sealed_at") or 0)
             async with sem:
                 try:
                     name_line, note = await wf.read_note(f"[ap:{core}]")
@@ -323,11 +331,6 @@ async def build_view(sessions: list[dict], only_programs: list[str] | None = Non
             p.name = program_short_name(name_line, f"[ap:{core}]")
             p.persisted = bool(PERSIST_RE.search(name_line or ""))
             iface, rows = registry_from_note(note)
-            p.sealed = bool((iface or {}).get("seal"))
-            if p.sealed:
-                p.seal_handle = str(iface.get("seal"))
-                async with sem:
-                    p.sealed_at = await seal_created_ms(wf, core, p.seal_handle)
             for r in rows:
                 n = int(r.get("number") or 0)
                 p.max_n = max(p.max_n, n)

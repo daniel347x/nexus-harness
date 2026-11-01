@@ -94,6 +94,11 @@ def plan_cut(root, rows, interface, state, finished=False):
     for row in direct:
         if title(row).startswith(("⚙️ ConductorState", "📒 Ledger", "📚 Doctrine pointers")) or title(row) == WORKING:
             mark(row, "fixture")
+        # the program's seal and its 📇 Card stay with the root, never with the old record
+        trailing = re.search(r"(?:\s+#[\w-]+)+\s*\Z", row.get("name") or "")
+        tags = row.get("tags") or (trailing.group().split() if trailing else [])
+        if re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or any(t.lstrip("#") == "prog-card" for t in tags):
+            mark(row, "fixture")
     mark_handles(state.get("stage_configuration"), "fixture")
     seed = interface.get("seed") or {}
     mark_handles(seed.get("stage_configuration"), "fixture")

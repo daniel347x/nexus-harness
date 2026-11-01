@@ -761,7 +761,7 @@ def recent_lines(sid: str, n: int, width: int, purpose: bool = False) -> tuple[l
 #   role=load_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read one program's registry and state/pointers without a modal push; quick roots show every policy.maps entry with legacy scalar policy.map fallback.,
+#   comment=Read one program's registry and state/pointers without a modal push; the seal shows its state (oc_seal_status.sealed_now: index, else the pointer's note), never the pointer's presence; quick roots show every policy.maps entry with legacy scalar policy.map fallback.,
 # ]
 async def load_program(wf: Workflowy, program: str, compact: bool = False, pointers: bool = True) -> dict[str, Any]:
     """Registry + state for one root, including all quick Project Maps (+ compact pointers). Never pushes the modal."""
@@ -787,10 +787,26 @@ async def load_program(wf: Workflowy, program: str, compact: bool = False, point
             info["registry"] = iface.get("sessions") or []
             seed = iface.get("seed")
             seal = iface.get("seal")
+            # The seal's STATE (oc_seal_status.sealed_now): the index, else the pointer's note (one read, only when a
+            # pointer is set and the index has no line). Dock-sealed shows sealed; a reopened pointer shows none.
+            try:
+                import oc_seal_ledger
+                from oc_seal_status import sealed_now
+                core = str(info["ap_core"] or "").upper()
+                seal_state, seal_why = await sealed_now(core, root_note, wf.read_note)
+                entry = oc_seal_ledger.read().get(core) or {}
+            except Exception as e:  # noqa: BLE001
+                seal_state, seal_why, entry = "unknown", str(e)[:120], {}
+            if seal_state == "sealed":
+                seal_text = entry.get("seal") or seal or "sealed"
+            elif seal_state == "unknown":
+                seal_text = f"unknown ({seal_why})"
+            else:
+                seal_text = "none" if not seal else f"none (unsealed; pointer {seal})"
             info["state_lines"].append(
                 f"interface: seeded_by={iface.get('seeded_by')!s} "
                 f"seed={'none' if not seed else seed.get('state', '?') if isinstance(seed, dict) else seed} "
-                f"seal={'none' if not seal else seal}"
+                f"seal={seal_text}"
             )
         else:
             info["state_lines"].append(

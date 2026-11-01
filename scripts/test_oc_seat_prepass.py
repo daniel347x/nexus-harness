@@ -43,6 +43,11 @@ def resume_args(sid=BASE, **kw):
                               "no_wait": True, "timeout": 1, **kw})
 
 
+@pytest.fixture(autouse=True)
+def no_seal_reads(monkeypatch):
+    monkeypatch.setattr(S, "seal_warning", lambda program: None)   # never live Workflowy
+
+
 @pytest.fixture
 def native(monkeypatch):
     first = call("msg_cold", 10, input=100, write=0, text="reading tools", cost=.1)
