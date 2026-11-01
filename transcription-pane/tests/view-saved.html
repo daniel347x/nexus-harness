@@ -110,8 +110,8 @@
     // --- ⋯ → ★ Save this view, then Keep the last N and ✕ (neither ever reaches a saved view)
     await api.openHandle('[ap:ROOT00]','node',{from:'outside'});await settled(P);
     g('menu-open').click();
-    check('⋯ offers ★ Save this view for the root on screen (no saved copy yet), first in the menu',!g('menu').hidden&&!g('menu-save').hidden&&
-      g('menu-save-label').textContent==='Save this view'&&g('menu-save-icon').textContent==='★'&&g('menu').querySelector('[role="menuitem"]:not([hidden])')===g('menu-save'));
+    check('⋯ offers ★ Save this view for the root on screen (no saved copy yet), first in the menu\'s part for this view (right under the line)',!g('menu').hidden&&!g('menu-save').hidden&&
+      g('menu-save-label').textContent==='Save this view'&&g('menu-save-icon').textContent==='★'&&g('menu').querySelector('.g-menu-sep').nextElementSibling===g('menu-save'));
     g('menu-save').click();
     await until(()=>fx.saved.entries['view:'+R0],'⋯ saved');
     check('⋯ → Save this view saves the root on screen (its one entry) and closes the menu',g('menu').hidden&&fx.saved.entries['view:'+R0].entries.length===1&&fx.saved.entries['view:'+R0].note==='');
