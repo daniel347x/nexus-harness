@@ -1975,14 +1975,13 @@
     //   id=opc-pane@foldFavorites,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared program/global ★ paths through foldSubtree and minimalOpen: collapse first otherwise reveal starred sessions; global also shows bookmarked roots collapsed. History reads marked keys/ancestors and whole units through existing routes before folding, including unpaged bookmarks. Source switches discard late reads; no mark or target mutation.,
+    //   comment=Shared program/global ★ paths through foldSubtree and minimalOpen. The global ★ is one tap: every scope folds to exactly the starred-session paths (anything else closes), sections without one fold, bookmarked roots show collapsed; the phone toggle then reads Collapse and the ★ stays lit until the folds move (starredView). A program ★ still collapses an open program first. History reads marked keys/ancestors and whole units through existing routes before folding, including unpaged bookmarks. Source switches discard late reads; no mark or target mutation.,
     // ]
     async function foldFavorites(root=null,entry=root) {
       if(!state.tree)return;
       const reset=!root && ($('sessions-role').value || 'all')!=='all';
       if(reset){$('sessions-role').value='all';inventory(true);}
-      const collapse=!reset && (root?viewOpen(root.key,root.live || root.active,entry):treeExpanded());
-      if(collapse){if(root)foldSubtree(root,entry,false);else foldTree(true,sidebarOnly);return;}
+      if(root && viewOpen(root.key,root.live || root.active,entry)){foldSubtree(root,entry,false);return;}
       const h=state.archive;
       if(h) {
         // A page holds only the newest units. Read the marked conversations and then their units,
@@ -2031,8 +2030,24 @@
         }
         for(const key of state.groupKeys || [])if(groups.has(key))state.sections.collapsed.delete(key);else state.sections.collapsed.add(key);
         state.sections.collapsed.delete('programs:running');state.sections.collapsed.delete('programs:showcase');
+        // The phone's Collapse / Show running says what its next tap does: Collapse while anything starred is shown.
+        state.treeCycle=leaves.shown.size?'running':'collapsed';cycleLabel();
       }
       for(const key of groups)state.sections.collapsed.delete(key);storeSections();inventory(true);
+      if(!root){state.starredView=foldSignature();favoritesLabel();}
+    }
+    // @beacon[
+    //   id=opc-pane@foldSignature,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The global ★'s lit state: one string of everything that decides which rows are open (remembered and overlay folds, section folds, native lists, each program root as drawn, filter, source, stars and bookmarks). foldFavorites keeps it as state.starredView; favoritesLabel lights ★ only while it still matches, so any later fold, Collapse / Show running or auto opening unlights it.,
+    // ]
+    function foldSignature() {
+      const list=items=>[...items].map(String).sort(),pairs=map=>list([...map].map(([key,open])=>key+'='+open));
+      return JSON.stringify([state.view,!!state.archive,$('sessions-role').value || 'all',pairs(state.lineageOpen),pairs(state.foldOpen),
+        list(state.sections.collapsed),list(state.sections.activeOnly),[...state.activeOnly].filter(([,o])=>o.open.size).map(([key,o])=>[key,pairs(o.open)]).sort(),
+        list(state.expanded),list(state.collapsed),!!state.pinnedOpen,(state.tree?.programs || []).filter(p=>viewOpen(p.key,p.live || p.active,p)).map(p=>p.key).sort(),
+        Object.keys(state.stars).sort(),Object.keys(state.bookmarks).sort()]);
     }
     function activeOverlay(entry) {
       if(!entry)return null;
@@ -2255,13 +2270,15 @@
       button.textContent=running?'Show running':'Collapse';button.dataset.next=running?'running':'collapse';
       button.title=running?'Open only what is busy or waiting: the smallest tree that shows it':'Close every top-level row and fold the home sections (Running now stays); inner rows keep their state';
     }
+    // The global ★ is lit while the list still shows exactly what its last tap folded to (foldSignature).
     function favoritesLabel() {
       const button=$('sessions-favorites');if(!button)return;
       button.hidden=false;
-      const collapse=($('sessions-role').value || 'all')==='all' && treeExpanded();
-      button.title=collapse?'Starred sessions: collapse open trees first; press again for starred-session paths and bookmarked program roots':
-        'Show starred sessions and bookmarked programs: minimal session paths and collapsed bookmarked roots, including unpaged History units (program stars do not count)';
-      button.setAttribute('aria-label',collapse?'Starred sessions: collapse trees first':'Show starred sessions');button.dataset.next=collapse?'collapse':'favorites';
+      if(state.starredView && state.starredView!==foldSignature())state.starredView=null;
+      const lit=!!state.starredView;button.setAttribute('aria-pressed',String(lit));
+      button.title=lit?'Showing starred sessions: only the paths to them are open, bookmarked programs collapsed. Any fold or expand turns this off; tap ★ again to come back':
+        'Show starred sessions and bookmarked programs: one tap closes everything else and opens only the minimal paths to starred sessions, with bookmarked programs as collapsed roots, including unpaged History units (program stars do not count)';
+      button.setAttribute('aria-label',lit?'Showing starred sessions':'Show starred sessions');button.dataset.next=lit?'shown':'favorites';
     }
     // Selecting a session opens its program, Conductor and lead seat (a remembered choice, like a click);
     // a freestanding one opens its lead, in the view (its section or Running now) where its tree is drawn.

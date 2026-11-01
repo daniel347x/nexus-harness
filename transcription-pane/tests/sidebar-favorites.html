@@ -61,13 +61,25 @@
         api.state.foldOpen.get('s:cc-00000001-0000-4000-8000-000000000000')===true&&api.state.foldOpen.get('s:cc-00000003-0000-4000-8000-000000000000')===false);
       program().querySelector('.program-fold').click();await sleep(20);
       check(prefix+': ◉ still selects busy work alone and clears the favorite path',!!row('busy unstarred')&&!row('marked helper'));
-      el('sessions-favorites').click();el('sessions-favorites').click();await sleep(30);
-      check(prefix+': global ★ includes freestanding sessions and ignores program stars',!!row('marked helper')&&!!row('free starred root')&&
+      const star=el('sessions-favorites'),gold='rgb(232, 189, 88)',lit=()=>star.getAttribute('aria-pressed')==='true'&&w.getComputedStyle(star).backgroundColor===gold;
+      check(prefix+': ★ starts unlit',!lit());
+      // The phone's toggle after its Collapse offers Show running; a row opened by hand then leaves a tree open under that label.
+      if(mobile){el('sessions-cycle').click();await sleep(20);program().querySelector('.program-fold').click();await sleep(20);}
+      check(prefix+': a tree is open before ★',!!row('busy unstarred')&&(!mobile || el('sessions-cycle').textContent==='Show running'));
+      star.click();await sleep(30);
+      check(prefix+': ONE global ★ tap from an open tree shows the starred paths (freestanding too), closes the busy branch and ignores program stars',
+        !!row('marked helper')&&!!row('free starred root')&&!row('busy unstarred')&&fold()==='true'&&
         (!d.querySelector('.program-head[data-anchor="p:OTHER1"]') || d.querySelector('.program-head[data-anchor="p:OTHER1"]').getAttribute('aria-expanded')==='false'));
+      check(prefix+(mobile?': after ★ the phone toggle reads Collapse':': after ★ the desktop ⊟ offers collapse'),
+        mobile?el('sessions-cycle').textContent==='Collapse':el('sessions-collapse').dataset.next==='collapse');
+      check(prefix+': ★ is lit (solid gold) right after its tap and through a redraw',lit()&&(api.inventory(true),lit()));
       // A stored native subagent star reveals its own parent/list by the existing summary lane.
       api.state.stars['session:claude:cc-00000001-0000-4000-8000-000000000000/agent-marked']={pinned_at:4};
+      api.inventory(true);check(prefix+': a star added since unlights ★',!lit());
       api.foldFavorites();api.foldFavorites();await sleep(100);
       check(prefix+': native subagent star opens its known parent list through existing child discovery',!!d.querySelector('[data-anchor="a:host:cc-00000001-0000-4000-8000-000000000000:marked"]'));
+      check(prefix+': the child list arriving keeps ★ lit',lit());
+      program().click();await sleep(20);check(prefix+': a later fold by hand unlights ★',fold()==='false'&&!lit()&&w.getComputedStyle(star).backgroundColor!==gold);
       const freeItem=()=>row('free starred root').closest('.session-item'),freeStar=()=>freeItem().querySelector('.session-star'),mark=()=>freeItem().querySelector('.session-star-mark');
       const beforeName=freeItem().querySelector('.role-word').offsetLeft;
       check(prefix+': session star is display-only and outdented; its original toggle is in the menu',!!mark()&&
@@ -83,7 +95,7 @@
       api.compactHeader(true);await sleep(20);check(prefix+': compact/maximized hides the scope row without losing Show',!el('sessions-view-row').checkVisibility()&&el('sessions-role').checkVisibility());
       el('sessions-actions').querySelector('.sidebar-menu-toggle').click();await sleep(10);
       check(prefix+': global menu has no special History or live-scope shortcuts',!d.querySelector('.sidebar-view-choice')&&
-        d.querySelectorAll('body > .sidebar-menu-panel [role="menuitem"]').length===2);
+        [...d.querySelectorAll('body > .sidebar-menu-panel [role="menuitem"]')].filter(n=>!n.hidden).length===2); // Refresh, Cards (★ Starred items waits for its store)
       d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));api.compactHeader(false);
       el('sessions-view').value='history';el('sessions-view').dispatchEvent(new w.Event('change'));await sleep(50);
       check(prefix+': restored header uses the ordinary selector to reach History',api.state.view==='history'&&!!api.state.archive&&

@@ -701,18 +701,56 @@ for(const sidebarOnly of [false,true])test('session favorites: minimal mixed-bac
   await f.api.list();await f.api.ocList();f.el('sessions-role').value='all';
   f.api.state.stars={'program:OTHER1':{pinned_at:1},['session:opencode:'+helper.id]:{pinned_at:2},['session:opencode:'+free.id]:{pinned_at:3}};
   f.api.inventory();const before=JSON.stringify(f.api.state.stars);
-  f.api.foldFavorites();f.api.foldFavorites(); // first closes the initially active program, second opens favorite paths
+  const star=f.el('sessions-favorites'),cycle=f.el('sessions-cycle'),lit=()=>star.getAttribute('aria-pressed');
+  // The phone's toggle first collapses (it then offers Show running); the desktop starts from the initially open active program.
+  if(sidebarOnly){cycle.onclick();assert.equal(cycle.textContent,'Show running');}
+  assert.equal(f.api.state.lineageOpen.get('p:FAV001') ?? true,!sidebarOnly);
+  star.onclick();await f.flush(); // ONE tap: straight to the starred paths, from an open tree or a collapsed one
   const opened=f.api.state.foldOpen;
   assert.equal(opened.get('p:FAV001'),true);assert.equal(opened.get('s:'+c1.executionId),true);assert.equal(opened.get('s:'+lead.executionId),true);
   assert.equal(opened.get('s:'+c2.executionId),false,'busy unstarred branch is not a favorite path');assert.equal(opened.get('p:OTHER1'),false,'a program star is not a session favorite');
   const names=find(f.el('sessions-list'),'session-open').map(n=>n.textContent);
   assert.ok(names.some(n=>n.includes('favorite helper')));assert.ok(names.some(n=>n.includes('freestanding favorite')));
+  assert.ok(!names.some(n=>n.includes('busy unstarred')),'only the starred paths open: the busy unstarred branch stays closed');
   assert.equal(JSON.stringify(f.api.state.stars),before);assert.equal(f.pinRequests.filter(([,opts])=>opts?.method==='POST').length,0);
+  if(sidebarOnly)assert.equal(cycle.textContent,'Collapse','after ★ the phone toggle offers Collapse');
+  else assert.equal(f.el('sessions-collapse').dataset.next,'collapse','after ★ the desktop ⊟ offers collapse');
+  assert.equal(lit(),'true','★ is lit right after its tap');assert.match(star.title,/^Showing starred sessions/);
+  f.api.inventory();assert.equal(lit(),'true','a redraw alone keeps ★ lit');
   const program=find(f.el('sessions-list'),'program').find(p=>find(p,'program-head')[0].dataset.anchor==='p:FAV001');
   find(program,'program-fold')[0].onclick();
   assert.equal(f.api.state.foldOpen.get('s:'+c1.executionId),false,'◉ ignores quiet favorites');assert.equal(f.api.state.foldOpen.get('s:'+c2.executionId),true,'◉ keeps its busy-only leaf set');
-  f.api.foldFavorites();assert.equal(f.api.state.foldOpen.get('p:FAV001'),false,'global favorites first closes an open root');
-  assert.equal(f.api.state.lineageOpen.get('p:FAV001'),false);
+  assert.equal(lit(),'false','a later fold unlights ★');
+  star.onclick();await f.flush();
+  assert.equal(f.api.state.foldOpen.get('p:FAV001'),true,'one global tap from an open tree folds straight to the starred paths');
+  assert.equal(f.api.state.foldOpen.get('s:'+c2.executionId),false,'the busy branch ◉ opened closes');assert.equal(f.api.state.foldOpen.get('s:'+c1.executionId),true);
+  assert.equal(lit(),'true');
+  // The two-tap toggle is unchanged: its Collapse closes the tops (and unlights ★), then Show running.
+  if(sidebarOnly){cycle.onclick();assert.equal(cycle.textContent,'Show running');}else f.el('sessions-collapse').onclick();
+  assert.equal(f.api.state.lineageOpen.get('p:FAV001'),false);assert.equal(lit(),'false','Collapse unlights ★');
+  if(sidebarOnly){cycle.onclick();assert.equal(cycle.textContent,'Collapse');}else f.el('sessions-collapse').onclick();
+  assert.equal(f.api.state.lineageOpen.get('p:FAV001'),true,'Show running opens the busy program');assert.equal(f.api.state.lineageOpen.get('s:'+c2.executionId),true);
+  // A program's own ★ keeps its collapse-first step.
+  const head=()=>find(find(f.el('sessions-list'),'program').find(p=>find(p,'program-head')[0].dataset.anchor==='p:FAV001'),'program-favorites')[0];
+  head().onclick();await f.flush();assert.equal(f.api.state.lineageOpen.get('p:FAV001'),false,'a program ★ first closes its open program');
+  head().onclick();await f.flush();assert.equal(f.api.state.foldOpen.get('p:FAV001'),true);assert.equal(lit(),'false','a program ★ never lights the global ★');
+});
+test('session favorites: a program\'s live auto opening newly busy work unlights the global ★; no stars leaves the phone on Show running',async()=>{
+  const core='FAVAUT',c1=cond(960,core,1,quietLive),c2=cond(963,core,2,quietLive);
+  const lead=seat(961,{program:core,kind:'seat',conductorN:1,title:'starred lead'},quietLive),later=seat(962,{program:core,kind:'seat',conductorN:2,title:'soon busy'},quietLive);
+  for(const sidebarOnly of [false,true]){
+    const f=fixture(sessionsOf(c1,c2,lead,later),{sidebarOnly});await f.api.list();
+    const star=f.el('sessions-favorites'),cycle=f.el('sessions-cycle'),lit=()=>star.getAttribute('aria-pressed');
+    find(programOf(f,core),'program-auto')[0].onclick();assert.ok(f.api.state.auto.has('p:'+core));
+    star.onclick();await f.flush();assert.equal(lit(),'true','nothing starred: ★ still lit, a tap would change nothing');
+    if(sidebarOnly)assert.equal(cycle.textContent,'Show running','nothing shown: the phone toggle offers Show running');
+    f.api.state.stars={[f.api.starKey(lead)]:{pinned_at:1}};f.api.inventory();assert.equal(lit(),'false','a star added since unlights ★');
+    star.onclick();await f.flush();
+    assert.equal(lit(),'true');assert.equal(f.api.state.foldOpen.get('s:'+c1.executionId),true);assert.equal(f.api.state.foldOpen.get('s:'+c2.executionId),false);
+    assert.ok(treeOf(f,lead));assert.equal(treeOf(f,later),undefined);if(sidebarOnly)assert.equal(cycle.textContent,'Collapse');
+    ownState(f,later,true);f.api.inventory();
+    assert.ok(treeOf(f,later),'auto still opens newly busy work after ★');assert.equal(lit(),'false','an auto opening unlights ★');
+  }
 });
 
 test('session favorites: native-star paths, active-only overlay and old-page admission use the existing fold/detail owners',async()=>{

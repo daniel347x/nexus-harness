@@ -479,7 +479,7 @@ Refine, Inspect or context target. Before the first sweep the list says the arch
 History session rows show the same lit **★** margin mark and **⋯ → Star / Unstar** as their live counterparts,
 trimmed or not: one conversation, one `session:` + `archived.key` in `SessionPins` through `/api/pins`.
 The per-program **★ Starred sessions** and global button work across the whole archive, not just loaded pages:
-after collapsing open trees, they reveal the minimal paths to every starred session. The existing
+they reveal the minimal paths to every starred session (the per-program one collapses an open program first). The existing
 `/api/history/sessions?keys=` reads (at most 80 keys and 4096 query characters per batch), then whole-unit reads,
 bring unpaged units and ancestors in first without moving the ordinary Show more cursor. A key not archived yet
 is quietly absent. Globally, bookmarked programs also appear as collapsed roots with their small 🔖, even with no
@@ -3274,14 +3274,17 @@ by tap count rather than read from what is open: **Collapse** closes every top-l
 row (programs, freestanding trees, root rows' subagent lists; inner states kept) and folds the
 home sections, keeping Running now open; **Show running** then opens only what is busy
 or waiting, by the desktop's own per-program fold-to-active rule, applied to every program and
-freestanding tree, with only the sections that draw that work left open.
+freestanding tree, with only the sections that draw that work left open. After the global ★ shows
+starred sessions it reads **Collapse** (Show running when nothing starred is shown), so Show running is two taps away.
 Program and session **⋯** menus share **⊞** expand-all and the existing scoped folds on both devices.
 Session rows show a lit ★ in the margin; **Star / Unstar** and **Read ›** are touch-sized actions in **⋯**.
 **★ Starred sessions** stays exposed globally and beside **◉** on every program root. It reads the
 existing session stars (Conductors, workers, lead seats, helpers and native subagents), never
-the program's own favorite star. Like the row ◉ toggle: with trees open, the first press collapses;
-press again to open only the minimal paths to the starred sessions, leaving quiet subtrees collapsed.
-The global button works across programs and freestanding trees, unfolding their sections and reaching
+the program's own favorite star. The global ★ takes one tap: it closes everything that holds no starred
+session and opens only the minimal paths to the starred ones (their siblings at those levels stay as closed rows or
+quiet bars), folding every home section without one; it stays lit (solid gold) while the list still shows exactly
+that, and any later fold or expand, Collapse / Show running or an auto opening unlights it. A program's ★ keeps the
+row ◉ rhythm: with its tree open, the first press collapses; press again for the paths. The global button works across programs and freestanding trees, unfolding their sections and reaching
 older paged entries, including archived units not yet read in 📦 History; from any narrower Show filter it returns
 to Show: every session and reveals the paths. Globally it also shows bookmarked program roots collapsed, even
 without a starred member; per-program folds still select session stars only. Active-only uses its existing page-only overlay. Quiet bars never swallow a
