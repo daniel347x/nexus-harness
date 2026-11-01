@@ -12,7 +12,7 @@
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','m.webmanifest','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','index.html','seen-latest.js',
       'vendor/highlight.min.js','diff-view.js','diff-view.css','status-toast.css','status-toast.js','read-aloud.css','read-aloud.js'].map(read));
-    const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js'].map(read));
+    const [quotaHalt,accountsJS,accountsCSS,gptAccountsJS,managerOrderJS,glareCSS]=await Promise.all(['quota-halt.js','account-switch.js','account-switch.css','chatgpt-accounts.js','manager-order.js','glare.css'].map(read));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const uuidA='11111111-1111-4111-8111-111111111111',uuidB='22222222-2222-4222-8222-222222222222';
     const row=(uuid,title,createdAt,lifecycle='live')=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
@@ -231,7 +231,7 @@
     let w,d,api,box;
     const frame=document.getElementById('phone');
     const mount=async()=>{
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style></head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+readAloudCss+'</style><style>'+glareCSS+'</style></head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,readAloud,refineView,coreProbe,seenLatest,quotaHalt,managerOrderJS,accountsJS,gptAccountsJS,statusToast,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;api=phoneFixture.api;box=d.getElementById('m-draft');
       await until(()=>api&&!api.state.pollBusy&&!api.state.listBusy);
@@ -268,6 +268,26 @@
       style(mixed.querySelector('.m-prose'),'borderLeftColor')==='rgba(230, 150, 90, 0.55)');
     check('only thinking with stored text gets a disclosure; the state line reads Live · idle',mixed.querySelectorAll('.m-thinking').length===1&&
       el('state').textContent.startsWith('Live · idle')&&el('state').dataset.busy==='false');
+    // Include the optional star and a real-width time in the actual head's CSS geometry (the inert reader has neither).
+    const targetSpeak=finalRow.querySelector('.m-speak'),targetHead=targetSpeak.closest('.m-head');
+    const targetTime=targetHead.querySelector('.m-time'),savedTime=targetTime.textContent;
+    const targetStar=d.createElement('button');targetStar.className='m-star';targetStar.textContent='☆';
+    targetSpeak.before(targetStar);targetTime.textContent='19:42';
+    const targetFacts=[];
+    for(const width of [375,390,744])for(const glare of ['off','on']){
+      frame.style.width=width+'px';d.documentElement.dataset.glare=glare;targetHead.scrollIntoView({block:'center'});
+      const neighbours=[targetHead.querySelector('.m-role'),targetTime,targetStar,targetSpeak,targetHead.querySelector('.m-copy')];
+      const rects=neighbours.map(n=>n.getBoundingClientRect()),r=rects[3],head=targetHead.getBoundingClientRect(),row=finalRow.getBoundingClientRect(),copy=rects[4];
+      const size=parseFloat(w.getComputedStyle(targetSpeak).fontSize),apart=rects.every((b,i)=>!i||rects[i-1].right<=b.left+.1);
+      const hit=(x,y,node)=>node.contains(d.elementFromPoint(x,y));
+      const hits=hit(r.right-1,r.top+r.height/2,targetSpeak)&&hit(copy.left+1,copy.top+copy.height/2,neighbours[4]);
+      targetSpeak.hidden=true;const compact=targetHead.getBoundingClientRect().height;targetSpeak.hidden=false;
+      targetFacts.push({width,glare,height:r.height,widthPx:r.width,glyph:size,head:head.height,compact,apart,hits,
+        ok:r.height>=44&&r.width>=44&&size>=22&&head.height>=r.height&&compact<30&&apart&&hits&&
+          rects.every(b=>b.left>=row.left-.1&&b.right<=row.right+.1)});
+    }
+    frame.style.width='390px';delete d.documentElement.dataset.glare;targetStar.remove();targetTime.textContent=savedTime;
+    check('Read Aloud: 44px thumb target and 22px glyph, head really grows, neighbours stay separate on iPhone/iPad and in glare '+JSON.stringify(targetFacts),targetFacts.every(f=>f.ok));
     finalRow.querySelector('.m-copy').click();await until(()=>phoneFixture.clipboardWrites.length===1);
     check('a message copy button copies that message’s own Markdown source',phoneFixture.clipboardWrites[0]==='Final **answer** after the tools.');
     phoneFixture.clipboardWrites.length=0;

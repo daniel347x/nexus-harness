@@ -202,8 +202,9 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 .m-time { margin-left: auto; font-weight: 400; letter-spacing: 0; color: var(--faint); white-space: nowrap; }
 .m-copy, .m-speak { padding: 1px 7px; font-size: 12px; line-height: 1.5; border-color: transparent; background: transparent; color: var(--faint); }
 .m-head .m-copy { margin-right: -6px; }
-/* 🔊 Read aloud, just before the copy button: its own class, never .m-copy, which means Copy to code and tests. */
-.m-head .m-speak { margin-right: -10px; padding: 1px 6px; }
+/* 🔊 Read aloud: a real thumb target, with its full height in the row and a gap before Copy (no negative margins).
+   Its own class, never .m-copy, which means Copy to code and tests; hidden buttons leave the compact head alone. */
+.m-head .m-speak { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 8px 10px; font-size: 22px; line-height: 1; }
 .m-head .m-speak[hidden] { display: none; }
 /* ☆ star this message or call (item-stars.js): thumb-sized, its extra height lent by negative margins so no head or bar
    grows; gold once starred. Hidden where the reader stamped no star (still streaming, thinking, notices). */
