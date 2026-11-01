@@ -1,34 +1,72 @@
 #!/usr/bin/env python3
-"""oc_seal.py — seal a program Manager-direct: quiescence checked live, seal written, pointer set.
+"""oc_seal.py — seal, finish, seal again or unseal a program; list unsealed programs. One script for the Manager and
+the Manager App: quiescence checked live, the seal note written under the root (or, for a Workflowy-archived root, in
+the 🔒 Seals of archived programs Dock), the root pointer set, the Library seal index appended.
 
-    oc.sh seal "[ap:PROG]" --authority "Dan, Manager-Session-NNN, <date> — '…'"
-                              [--outcome completed|stopped] [--evidence "[ap:X]" ...]
-                              [--account FILE] [--session NNN] [--board "[ap:QHUADA]"] [--dry-run]
+THE CLI CONTRACT (locked; docs/session-history.md § *The seal script's interface* says the same)
 
-What it does — the four steps of [ap:TE9FXV] § *Manager-direct sealing*, which is the cheapest of the
-three routes in [ap:EKJFXW] and needs no conductor turn at all:
-  1. reads the program root LIVE and parses `program_interface` + the `sessions` registry
-  2. QUIESCENCE, checked live and never from stored words: every registry session, every worker child of one, and
-     every seat, helper or warm the program forked (top-level sessions whose metadata names the program) must be idle
-     on the server (`/api/session/active`). A busy session stops the seal. Across BOTH backends: a Claude Code
-     Conductor row and every Claude Code seat, worker or helper of the program (host records naming the program, or
-     started by one of its sessions) must be quiet on the Claude host; running, waiting on background tasks, a
-     scheduled recovery or unknown ownership is not quiet, and a host that does not answer stops the seal too.
-  3. refuses if the root carries no `program_interface`, or if `seal:` is already set (a sealed
-     program is not sealed twice; reopening is a deliberate Manager edit, not this script)
-  4. captures the `Program Seal` AP at the program root — the YAML block, a Manager/human guidance
-     section, and the sealing account supplied with `--account` — then points the root's
-     `program_interface.seal` at it, and (with `--board`) removes the program's Board row
+    oc.sh seal ‹program› [--via manager|app:phone|app:desktop] [--outcome completed|stopped|auto]
+                         [--authority TEXT] [--evidence H …] [--account FILE] [--session NNN] [--board H]
+                         [--clear-star] [--no-archive] [--json] [--dry-run]
+    oc.sh seal ‹program› --reopen [--via …] [--authority TEXT] [--session NNN] [--json]
+    oc.sh seal ‹program› --root-missing --authority TEXT [--outcome …] [--json]            (Manager only)
+    oc.sh seal --unsealed [--under ‹handle› …] [--json]                                     (read-only)
 
-Flags that matter: `--outcome stopped` seals stopped or incomplete work honestly (never laundered
-into `completed`); `--dry-run` prints the whole seal and writes nothing.
+‹program› is `[ap:CORE]` or `CORE`.
 
-It does NOT: invoke a conductor, edit `ConductorState`, fabricate a Conductor Report, write a Ledger,
-or reopen anything. Those are deliberate non-goals — see [ap:TE9FXV], [ap:EKJFXW], [ap:O2QNOF] §6
-(a seal is not a session: no new registry row, no `-NNN+1`, no resume sentence).
+  --via        who pressed. `manager` (default): a Manager acting on Dan's word; `--authority` required; the
+               Manager-session stamp is checked as before. `app:phone` / `app:desktop`: Dan's own press in the
+               Manager App; actor "Dan via the Manager App", no session stamp (`.oc_config.json` is never read or
+               written), the account composed automatically, the outcome rule enforced.
+  --outcome    `completed` (Manager default) · `stopped` · `auto` (app default): completed when the record says
+               finished and its card owes nothing, else stopped. With `app:*` a `completed` request on a record that
+               does not say finished is sealed `stopped` with a warning: unfinished work is never `completed`.
+  --clear-star after a confirmed seal, remove the program ★; the removed entry comes back for Undo.
+  --no-archive do not start the History archive child (Seal all runs one sweep at its end).
+  --reopen     Unseal: the seal note goes to `state: reopened` plus a transition, then a reopen index line.
+  --root-missing  Manager only: the root is in neither Workflowy nor any archive; the seal note goes into the seals
+               Dock, composed from History's facts. Refused with `--via app:*`.
+  --unsealed   list unsealed programs with their status; `--under` keeps those whose root sits beneath one of the
+               given handles (Manager Session Docks), and warns when the seals Dock sits beneath one.
+  --json       one JSON object on stdout; the human transcript goes to stderr.
+  --dry-run    Manager only: print the seal, write nothing.
 
-Doctrine: [ap:EKJFXW] (the three routes) · [ap:TE9FXV] (the recipe both seats read) · the Manager
-Sessions description § *Sealing a program*. Windows-side, from the repo root, like every oc_ tool.
+JSON reply (seal and reopen; schema 1):
+    {"schema": 1, "action": "seal"|"reopen", "core": "CORE", "program": "[ap:CORE]", "via": "…", "ok": bool,
+     "result": "sealed"|"resealed"|"finished"|"already_sealed"|"reopened"|"already_open"|"refused",
+     "outcome": "completed"|"stopped"|null, "seal": "[ap:…]"|null, "placement": "root"|"dock"|null,
+     "root_archived": bool|null, "writes": [...], "warnings": [...], "notes": [...],
+     "refusal": null | {"class": CLASS, "message": "…"}, "star": null | {"key": "program:CORE", "entry": {…}},
+     "message": "one plain line for a toast"}
+  result: sealed = a new seal · resealed = a reopened seal put back to sealed (Seal again, same note) ·
+          finished = an existing seal completed (missing pointer and/or index line added) · already_sealed /
+          already_open = nothing to do · reopened = Unseal done · refused = see refusal.
+  writes, in the order they landed: capture (under the root) · capture_dock · note_edit · pointer · index ·
+          archive_child · board · star.
+JSON reply (--unsealed; schema 1): {"schema": 1, "action": "list", "ok": true, "as_of": epoch s, "programs": [status
+    rows, see oc_seal_status.scan], "warnings": [...]}
+
+Refusal classes:
+  running     something of the program is running or waiting (Seal only). Nothing written.
+  unreadable  the root is in neither Workflowy nor any archive file (Seal), or the seal note the index names cannot
+              be read (Unseal).
+  transient   Workflowy, OpenCode or the Claude host did not answer, or the daemon deferred the write. Press again.
+  account     Workflowy refused for the account (WFB, blocked writes, a rate limit, an unexpected 403). Pause
+              everything until Dan resumes; never re-send.
+  uncertain   a write's reply was lost; the next press looks before writing.
+  conflict    the record needs a Manager: two typed seals, an index line whose seal note is missing on a live root,
+              a pointer to an unreadable note, a root that is not a program.
+  locked      the same program stayed locked by another seal for 60 s ("Still sealing elsewhere").
+  archived    Unseal of a seal note that was archived with its program; nothing written.
+  dock        the seals Dock is missing, archived or refused the write.
+  usage       bad arguments.
+
+Exit codes: 0 done (including already_sealed, already_open and the listing) · 1 refused, nothing written ·
+2 usage · 3 refused or failed after some writes landed (`writes` names them; pressing again finishes from there).
+
+Doctrine: Block · PROGRAM SEAL [ap:TE9FXV] (both routes: Manager-direct and the Manager App) · the Manager Sessions
+description § *Sealing a program*. It never invokes a conductor, edits `ConductorState`, fabricates a Conductor Report
+or writes a Ledger; a seal is not a session (no registry row, no resume sentence).
 """
 from __future__ import annotations
 
