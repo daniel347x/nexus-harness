@@ -3873,7 +3873,9 @@ still selecting) and, without the renderer, the exact text with its line breaks.
 `/api/item-stars/note-context`: the head-and-tail cuts (bytes, never a split character), the item as a message or a call,
 the history before and after in reading order, the budget split, the saved position as a checked hint, the 📦 History
 copy, the item alone when nothing reads, and the refusals; and the `session:` form: the whole conversation in order with
-no tool rows or thinking, budgeted with the whole budget, the History copy, unavailable, bad keys. `refine-core.test.cjs`
+no tool rows or thinking, budgeted with the whole budget, the History copy, unavailable, bad keys; and a reader still
+indexing (a cold native transcript, or a page re-verified mid-scan: no rows yet) asked again, never read as an empty
+conversation. `refine-core.test.cjs`
 holds a session note's block order and its cache prefix equal to the main box's.
 `sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.
 `sidebar-folds` checks program ⊞, both states of the desktop row ◉, row ⊞ and compact action-rail

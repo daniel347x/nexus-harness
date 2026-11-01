@@ -1,10 +1,11 @@
-"""A starred item's note context, for the Edit Note window's Refine (GET /api/item-stars/note-context).
+"""A note's Refine context, for the Edit Note window (GET /api/item-stars/note-context): a starred item's, or a session's.
 
 The noted item comes from the star's own saved copy (``ItemStars.body``); its neighbours from the item's OWN
 conversation, never the current Manager's, read through the same events readers star capture and Show in conversation
 use (``Handler._item_read_page``): the live copy first, else its 📦 History copy, the key located by scanning that reader
 (``item_stars.locate_item``) unless the saved position still holds it. So it works alike for live OpenCode, live Claude
-(Managers, Conductors, workers, native subagents) and History.
+(Managers, Conductors, workers, native subagents) and History. A session's note (``session``) reads that session's
+whole conversation through the same readers, as the main Refine sends its own: no item, nothing after it.
 
 Sizes are cut here, server-side, so a phone never downloads a huge tool output to throw most of it away:
 
@@ -127,20 +128,32 @@ def _prose(row):
 
 
 def _rows(read_page, backend, address, start, stop=None, limit=None):
-    """Rows with start <= seq (< stop), in order, following the reader's cursors; at most ``limit`` rows."""
-    rows, seen, page, cursors = [], set(), read_page(backend, address, start), set()
+    """Rows with start <= seq (< stop), in order, following the reader's cursors; at most ``limit`` rows.
+
+    A native transcript still indexing (cold, or re-verifying a grown prefix: the reader indexes in bounded steps, one
+    per request) answers no rows yet; that page is asked again (or its indexingContinuation), as locate_item does,
+    within the same page guard."""
+    def ask(cursor, epoch):
+        return read_page(backend, address, None, cursor=cursor, file_epoch=epoch) if cursor else read_page(backend, address, start)
+    rows, seen, cursors, asked = [], set(), set(), None
+    page = ask(None, None)
     for _ in range(MAX_PAGES):
         events = [row for row in page.get('events') or [] if isinstance(row, dict) and type(row.get('seq')) is int]
         for row in events:
             if row['seq'] >= start and (stop is None or row['seq'] < stop) and row['seq'] not in seen:
                 seen.add(row['seq'])
                 rows.append(row)
+        if not events and not page.get('hasMore') and page.get('status') in ('indexing', 'validating'):
+            asked = page.get('indexingContinuation') or asked
+            page = ask(asked, page.get('fileEpoch') if asked else None)
+            continue
         cursor = page.get('nextCursor') if page.get('hasMore') else None
         if (not events or cursor is None or cursor in cursors or (stop is not None and max(r['seq'] for r in events) >= stop - 1)
                 or (limit is not None and len(rows) >= limit)):
             break
         cursors.add(cursor)
-        page = read_page(backend, address, None, cursor=cursor, file_epoch=page.get('fileEpoch'))
+        asked = cursor
+        page = ask(cursor, page.get('fileEpoch'))
     rows.sort(key=lambda row: row['seq'])
     return rows[:limit] if limit is not None else rows
 

@@ -101,9 +101,14 @@ class Route(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.root, True)
         self.store = ItemStars(self.root / 'library' / 'item-favorites', self.root / 'state' / 'item-favorites.lock')
         self.rows, self.history_rows, self.reads, test = [], None, [], self
+        self.indexing, self.asks = set(), 0  # which reads answer as a native transcript still indexing (no rows yet)
 
         def page(rows, start, cursor, backend):
             begin = int(cursor) if cursor else start or 0
+            test.asks += 1
+            if test.asks - 1 in test.indexing:
+                test.reads.append(('indexing', begin))
+                return {'events': [], 'fileEpoch': 'e', 'hasMore': False, 'nextCursor': None, 'status': 'indexing'}
             chosen = [dict(r) for r in rows if r['seq'] >= begin][:100]
             more = bool(chosen) and chosen[-1]['seq'] < rows[-1]['seq']
             test.reads.append((backend, begin))
@@ -256,6 +261,25 @@ class Route(unittest.TestCase):
         self.assertEqual(data['historyBoundaries'][-1]['end'], len(data['history']))
         self.assertEqual(self.reads[0], ('opencode', 0))  # read from its start, every page to its end
         self.assertEqual(len(self.store.all()), 0)  # no star, note or store is read or written for it
+
+    def test_a_reader_still_indexing_is_asked_again_never_read_as_an_empty_conversation(self):
+        # A native transcript indexes in bounded steps, one per request: a cold first read and a re-verified page in the
+        # middle answer no rows yet. The session's note still gets the whole conversation, and an item's note its history.
+        key = self.session_rows(200)
+        whole = self.request({'key': key})[1]
+        self.reads.clear()
+        self.indexing, self.asks = {0, 1, 3}, 0
+        code, data = self.request({'key': key})
+        self.assertEqual((code, data['history'], data['historyTurns']), (200, whole['history'], 200))
+        self.assertEqual(self.reads[:5], [('indexing', 0), ('indexing', 0), ('opencode', 0), ('indexing', 100), ('opencode', 100)])
+        item = self.conversation(40, 20)
+        self.star(item, {'kind': 'message', 'role': 'user', 'text': 'noted'}, seq=20)
+        self.indexing, self.asks = set(), 0
+        plain = self.request({'key': item})[1]
+        self.indexing, self.asks = {0}, 0
+        cold = self.request({'key': item})[1]
+        self.assertEqual((cold['history'], cold['after'], cold['conversation']), (plain['history'], plain['after'], plain['conversation']))
+        self.assertTrue(cold['history'])
 
     def test_a_session_note_budgeted_uses_the_whole_budget_newest_first(self):
         key = self.session_rows(400, turn_bytes=1000)
