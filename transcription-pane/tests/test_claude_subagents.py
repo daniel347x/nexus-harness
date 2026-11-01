@@ -41,6 +41,24 @@ class SubagentTests(unittest.TestCase):
         path.with_suffix(".meta.json").write_text(json.dumps({"agentType": "manager-quick", "description": "fixture job"}))
         return path
 
+    def test_live_address_finds_a_transcript_by_its_key_and_refuses_what_is_gone(self):
+        # A ☆ on a 📦 History row has no listed row to start from: a fresh reader, nothing listed first.
+        self.write_child()
+        reader = ClaudeReader([{"id": "native", "root": str(self.root), "native": True}])
+
+        def read(address):
+            for _ in range(8):
+                page = reader.events(sessionRef=address[0], scopeRef=address[1])
+                if page["status"] not in ("indexing", "validating"):
+                    return page
+            self.fail("still indexing")
+        self.assertEqual([row["text"] for row in read(reader.live_address(SESSION))["events"]], ["parent only"])
+        self.assertEqual(len(read(reader.live_address(SESSION, "a123456789abcdef0"))["events"]), 1)
+        self.assertIsNone(reader.live_address(SESSION, "not-there"))
+        self.assertIsNone(reader.live_address("99999999-2222-4333-8444-555555555555"))
+        self.main.unlink()
+        self.assertIsNone(reader.live_address(SESSION))
+
     def test_round5_subagent_context_is_its_own_last_call_with_the_learned_window(self):
         def call(n, agent, usage, at):
             return child_record(n, agent, kind="assistant", content=[{"type": "text", "text": "work"}], timestamp=at,

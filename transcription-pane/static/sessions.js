@@ -955,11 +955,13 @@
       button.setAttribute('aria-label',(on?'Unstar':'Star')+' '+(program?'program':'session'));button.setAttribute('aria-pressed',String(on));
       pressable(button,()=>void toggleStar(key));return button;
     }
-    // A display-only margin mark, not another toggle or star store. The original control goes in ⋯.
-    function sessionStar(line,key) {
+    // A display-only margin mark and the row's small yellow border (holder: the whole row, sessions.css session-starred),
+    // not another toggle or star store. The original control goes in ⋯.
+    function sessionStar(line,key,holder) {
       const control=starButton(key);
       if(control?.classList.contains('starred')){
         const mark=element('span','★','session-star-mark');mark.title='Starred session · Unstar in ⋯';mark.setAttribute('aria-label','Starred session');line.prepend(mark);
+        holder.classList.add('session-starred');
       }
       return control;
     }
@@ -1316,7 +1318,7 @@
       button.setAttribute('aria-pressed',String(isSelected(row)));
       if(activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy'){button.classList.add('active');button.title+=' · running now';}
       button.dataset.anchor='a:'+identityOf(parent)+':'+(row.agentId || row.sessionRef);
-      const star=sessionStar(button.children[0],starKey(row));
+      const star=sessionStar(button.children[0],starKey(row),button);
       // Native subagents have no children here: only their icon opens the desktop conversation.
       if(!sidebarOnly)button.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row)));
       const copy=element('span','⧉','session-copy');copy.title='Copy session ID';pressable(copy,()=>copyText(copy,row.uuid || row.agentId || row.sessionRef));
@@ -2913,7 +2915,7 @@
       }
       actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
       const pin=!crumb && it.home.forest && !it.parent?showcaseButton('session:opencode:'+r.id):null;if(pin)actions.append(pin);
-      const star=sessionStar(line,'session:opencode:'+r.id);if(star)actions.append(star);
+      const star=sessionStar(line,'session:opencode:'+r.id,item);if(star)actions.append(star);
       sessionActions(actions);item.append(actions);
       const links=waitLinks(waits);if(links)item.append(links);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
@@ -3199,7 +3201,7 @@
         open.title=[halted?.line,claudeTurnTimes(row),name,'UUID '+(row.uuid || 'unknown'),row.title && row.title!==row.uuid && row.title!==name?row.title:null,row.cwd,roleLabel(row)+' · '+roleSource(row),node?.note,hostActivityFailure(row)?'Activity last known: '+hostActivityFailure(row):null].filter(Boolean).join('\n');
         open.dataset.role=role(row);open.dataset.anchor=activityKey;
         if(sidebarOnly)open.setAttribute('aria-pressed',String(isSelected(row)));item.append(open);
-        const star=sessionStar(line,starKey(row));
+        const star=sessionStar(line,starKey(row),item);
         const visualPin=!crumb && (!node || node.home.forest && !node.parent)?showcaseButton(starKey(row)):null;
         const links=waitLinks(waits);if(links)item.append(links);
         const detail=treeRow?teleDetail(row.executionId,entry.own!=='quiet'):null;if(detail){detail.dataset.anchor=activityKey+':tele';item.append(detail);}
@@ -5571,7 +5573,7 @@
       // The model/thinking label is part of the signature: a child is first listed before its
       // transcript records a turn, so without it a running child kept its label-less first render.
       const parent=state.childParent,signature=JSON.stringify(state.children.map(row=>{const f=factsParts(row.turnFacts);
-        return [row.sessionRef,row.title,activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy',f?f.models:null,f?f.levels:null,row.turnFacts?.firstAt ?? null,row.turnFacts?.lastAt ?? null];}));
+        return [row.sessionRef,row.title,activityOf('a:'+identityOf(parent)+':'+row.agentId).own==='busy',f?f.models:null,f?f.levels:null,row.turnFacts?.firstAt ?? null,row.turnFacts?.lastAt ?? null,Object.hasOwn(state.stars,starKey(row))];}));
       if(signature===state.childSignature) {
         for(let i=0;i<state.children.length;i++) {
           const node=list.children[i],selected=String(isSelected(state.children[i]));node?.setAttribute('aria-pressed',selected);

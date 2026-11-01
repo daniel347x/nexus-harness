@@ -647,7 +647,7 @@ Claude and OpenCode rows, with a common left gutter; every line of the entry und
 twin, glance) starts `--row-cont-indent` (16px) further right, just past a child session's name, so an entry's details
 read as its own. The second line is one point larger and a little brighter
 (phone Programs and glare follow). Only starred sessions show a lit **★**, hung in the left margin so names still line up;
-**⋯ → Star / Unstar** uses the same session star on desktop and phone, in the live list and 📦 History.
+**⋯ → Star / Unstar** uses the same session star on desktop and phone, in the live list and 📦 History. A starred session's whole row wears a small yellow border wherever the row is drawn.
 The desktop **▤** conversation opener stays exposed; on phone, use **⋯ → Read ›**. The right-hand **⋯** also holds **✎ Rename** (desktop Claude only),
 **⧉ Copy**, **💬 Glance**, and **◉ · ⊞** on every row with sessions beneath it (both backends,
 programs and freestanding trees). The row's **◉** first
@@ -2181,6 +2181,10 @@ A ☆ saves one exact item for good: one tap, no confirmation, the whole item as
 permanent id (`item_keys.py`; the store and routes are under `/api/item-stars` above). It is independent of session ★,
 program ★ and trimming: a starred item never keeps its program or conversation from being trimmed.
 
+- **Starred from 📦 History.** History keeps only a tool call's 120-character preview, so a ☆ on a History tool row saves the
+  whole call from the conversation's live copy while one exists (`live_snapshot`, `Handler._item_live_reader`), found there by
+  its key, never by position. With no live copy (a trimmed conversation), or one that no longer holds the call, it saves the
+  labelled preview, and the first saved copy stands. A message is saved whole from History either way.
 - **Where the ☆ is.** On `/m`: in each message head beside 🔊 ⧉, on each tool bar (its tap never opens or closes the
   bar) and in an opened tool's top row beside Wrap and Refresh. A row still streaming, thinking, notices and an old pane
   server show none. Gold ★ once starred; a second tap unstars. With the keyboard up a ☆ tap keeps the keyboard and the
@@ -3648,7 +3652,7 @@ home/favorite stubs (also in Pinned only), empty guidance, keyboard toggles and 
 Running now/Pinned, ordinary leading and starred chronological home stubs, section folds, paging,
 active-only and compact/one-line headings. Focused `section filters:` Node cases also cover every
 freestanding home, mixed-backend helper trees, Manager-family placement, scoped controls and reveal.
-`sidebar-favorites` checks program/global minimal session-star paths on both devices, quiet-bar
+`sidebar-favorites` checks program/global minimal session-star paths on both devices, starred rows' yellow border, quiet-bar
 visibility, freestanding and native-subagent favorites, unchanged ◉/star writes, and the ordinary
 History/live-scope selector after restoring the header (no scope shortcuts in the global menu).
 `sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.

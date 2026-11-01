@@ -544,6 +544,75 @@ class Routes(unittest.TestCase):
         self.assertEqual((code, reply['entry']['kind'], reply['entry']['tool']), (200, 'call', 'shell'), reply)
         self.assertEqual(self.store.body(star['key'])['output'], 'out')
 
+    # ---- a ☆ on a 📦 History tool row: the whole call from the live copy while one exists, else the labelled preview
+    def history_star(self, key):
+        """A History page holding one preview-only call under `key`, and the star a History row would send."""
+        class Archive:
+            def route(self, path, query):
+                return {'events': [{'seq': 3, 'kind': 'assistant', 'calls': [{'id': 'prt_tool1', 'name': 'shell', 'status': 'stored',
+                                    'previewData': {'schemaVersion': 1, 'text': 'make'}, 'star': {'key': key}}]}], 'fileEpoch': 'h_epoch'}
+        self.httpd.history_archive = Archive()
+        return {'key': key, 'ref': item_keys.make_ref('history', [item_keys.parse(key)[0]], 3)}
+
+    def oc_call_key(self):
+        return next(r for r in build_rows(SID, oc_conversation()) if r['calls'] and r['calls'][0]['id'] == 'prt_tool1')['calls'][0]['star']['key']
+
+    def test_a_call_starred_from_history_saves_the_live_copys_whole_call(self):
+        star = self.history_star(self.oc_call_key())
+        code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})
+        self.assertEqual((code, reply['saved'], reply['entry']['availability'], reply['entry']['excerpt']), (200, 'captured', 'full', 'in'), reply)
+        saved = self.store.body(star['key'])
+        self.assertEqual((saved['input'], saved['output'], saved['name']), ('in', 'out', 'shell'))
+
+    def test_a_call_starred_from_history_with_no_live_copy_keeps_its_labelled_preview(self):
+        def gone(**params):
+            raise ReaderError(404, 'missing', 'trimmed')
+        star = self.history_star(self.oc_call_key())
+        self.httpd.opencode_conversation.events = gone
+        code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})
+        self.assertEqual((code, reply['saved'], reply['entry']['availability']), (200, 'captured', 'preview'), reply)
+        saved = self.store.body(star['key'])
+        self.assertEqual(saved['previewData'], {'schemaVersion': 1, 'text': 'make'})
+        self.assertNotIn('input', saved)
+
+    def test_a_call_the_live_copy_no_longer_holds_keeps_its_preview_never_a_neighbour(self):
+        star = self.history_star('item:' + OC + '@msg_rewritten/prt_gone')
+        code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})
+        self.assertEqual((code, reply['entry']['availability']), (200, 'preview'), reply)
+        self.assertNotIn('output', self.store.body(star['key']))
+
+    def test_a_claude_call_starred_from_history_reads_its_transcript_or_keeps_the_preview(self):
+        key = 'item:' + CLAUDE + '/agent-a1b2@msg_native/toolu_target'
+        test = self
+
+        class Claude:
+            address = ['native_session', 'agent_scope']
+
+            def live_address(self, uuid, agent):
+                test.assertEqual((uuid, agent), (UUID, 'a1b2'))
+                return self.address
+
+            def events(self, **params):
+                test.assertEqual((params['sessionRef'], params['scopeRef']), tuple(self.address))
+                return {'events': [{'seq': 7, 'kind': 'assistant', 'calls': [{'callRef': 'call_ref', 'star': {'key': key}}]}],
+                        'fileEpoch': 'c_epoch', 'status': 'complete', 'hasMore': False}
+
+            def snapshot(self, callRef, fileEpoch):
+                test.assertEqual((callRef, fileEpoch), ('call_ref', 'c_epoch'))
+                return {'input': 'whole input', 'output': 'whole output', 'status': 'stored', 'inputFinal': True}
+
+        self.httpd.claude_reader = Claude()
+        star = self.history_star(key)
+        code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})
+        self.assertEqual((code, reply['entry']['availability']), (200, 'full'), reply)
+        self.assertEqual(self.store.body(key)['output'], 'whole output')
+        # A later star of the same conversation's other call, its transcript gone (trimmed): the preview, labelled.
+        Claude.address = None
+        other = key.replace('toolu_target', 'toolu_other')
+        star = self.history_star(other)
+        code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})
+        self.assertEqual((code, reply['entry']['availability']), (200, 'preview'), reply)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -140,7 +140,7 @@ from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootM
 from showcase import Showcase  # noqa: E402  (the visual-only 📌 store beside the one ★ store)
 from bookmarks import Bookmarks  # noqa: E402  (🔖 find-again programs, independent of live membership)
 import item_keys  # noqa: E402  (the one ☆ item-key grammar the readers stamp)
-from item_stars import CaptureError, ItemStars, capture_item, locate_item  # noqa: E402  (☆ items in the Manager Library)
+from item_stars import CaptureError, ItemStars, capture_item, live_snapshot, locate_item  # noqa: E402  (☆ items in the Manager Library)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -2548,6 +2548,12 @@ class Handler(BaseHTTPRequestHandler):
         return getattr(self.server, 'history_archive', _history_archive).route(
             '/api/history/events', urlencode({'key': address[0], **params}))
 
+    # @beacon[
+    #   id=opc-pane@Handler._item_capture,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Reads one newly starred item through the reader its ref names (capture_item does the matching). A call starred from a 📦 History row holds only a preview there, so its whole record comes from the conversation's live copy (_item_live_reader, live_snapshot); no live copy, an unreadable one or one that no longer holds the call saves the row's labelled preview as before, never a failed star.,
+    # ]
     def _item_capture(self, key, ref, label):
         """Read one starred item again through the reader its ref names (capture_item does the matching)."""
         claude = getattr(self.server, 'claude_reader', _claude_reader)
@@ -2555,7 +2561,12 @@ class Handler(BaseHTTPRequestHandler):
 
         def read_snapshot(backend, address, page, call):
             if backend == 'history':
-                return None  # an archived call is its one-line preview: saved as the row has it
+                # History holds an archived call's one-line preview: the live copy holds the whole call while it exists.
+                live = self._item_live_reader(key)
+                try:
+                    return live_snapshot(key, *live, self._item_read_page, read_snapshot) if live else None
+                except ReaderError:
+                    return None
             try:
                 if backend == 'claude':
                     return self._claude_history_read(claude, claude.snapshot, call['callRef'], page['fileEpoch'])
@@ -2574,6 +2585,15 @@ class Handler(BaseHTTPRequestHandler):
         except ReaderError as error:
             raise CaptureError(409 if error.code in (404, 409) else error.code, error.status,
                                'the item could not be read again (' + str(error) + '); reopen its conversation and star it there') from error
+
+    def _item_live_reader(self, key):
+        """(backend, address) of an item's live conversation, or None: OpenCode by session id, Claude by its transcript file."""
+        session, _, _ = item_keys.parse(key)
+        if session.startswith('opencode:'):
+            return 'opencode', [session.split(':', 1)[1]]
+        uuid, _, agent = session[len('claude:cc-'):].partition('/agent-')
+        address = getattr(self.server, 'claude_reader', _claude_reader).live_address(uuid, agent or None)
+        return ('claude', address) if address else None
 
     # @beacon[
     #   id=opc-pane@Handler._item_resolve,

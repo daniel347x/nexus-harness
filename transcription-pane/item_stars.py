@@ -90,10 +90,29 @@ def locate_item(key, backend, address, read_page):
 
 
 # @beacon[
+#   id=opc-pane@live_snapshot,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=A ☆ on a 📦 History tool row while its conversation is still live: find the same key in the live reader by scanning it (never a saved position) and return that call's whole snapshot, so the star saves the full call instead of the 120-character preview. None when that reader does not hold the call; a star never takes a neighbour.,
+# ]
+def live_snapshot(key, backend, address, read_page, read_snapshot):
+    """One call's whole record from its live reader, located afresh by key; None when that reader does not hold it."""
+    seq = locate_item(key, backend, address, read_page)['seq']
+    if seq is None:
+        return None
+    page = read_page(backend, address, seq)
+    for row in page.get('events') or []:
+        for call in row.get('calls') or []:
+            if (call.get('star') or {}).get('key') == key:
+                return read_snapshot(backend, address, page, call)
+    return None
+
+
+# @beacon[
 #   id=opc-pane@capture_item,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Reads one starred item again through its own reader (the ref's conversation address and position) and returns its index fields plus the whole saved copy: a message is every row carrying its key (its text parts joined, never cropped; oversize stays labelled); a call is its reader snapshot (input, output, recorded diff, sizes), an archived or oversize call its row facts labelled. A key not found where the ref points fails the star, never a neighbour.,
+#   comment=Reads one starred item again through its own reader (the ref's conversation address and position) and returns its index fields plus the whole saved copy: a message is every row carrying its key (its text parts joined, never cropped; oversize stays labelled); a call is its reader snapshot (input, output, recorded diff, sizes; from a History row, the live copy's snapshot while one exists), an archived call with no live copy or an oversize call its row facts labelled. A key not found where the ref points fails the star, never a neighbour.,
 # ]
 def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.time):
     """(entry fields, body) for one item read fresh. `read_page(backend, address, from_seq)` is the reader's events

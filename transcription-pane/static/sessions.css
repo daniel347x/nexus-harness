@@ -435,6 +435,9 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 /* Session-only display mark: hangs in the existing nesting gutter, never shifts a name or toggles a star. */
 .session-name,.child-title { position:relative; }
 .session-star-mark { position:absolute; left:-1.15em; top:0; width:1em; color:#e8bd58; font-size:14px; line-height:inherit; text-align:center; pointer-events:none; }
+/* A starred session's whole row at a glance: a small border in the star's yellow. An outline inside its box, so nothing moves;
+   a selected row keeps its own outline. Earlier than .child-list's selected rule, which wins on a selected subagent row. */
+.session-item.session-starred,.sidebar-child.session-starred,.child-list > button.session-starred { outline:1px solid #e8bd58; outline-offset:-1px; }
 .session-star.starred[data-card-group=needs_you] { color:#ff8d8d; }
 .session-star.starred[data-card-group=forgettable] { color:#7bdba1; }
 .session-star.starred[data-card-group=unjudged] { color:var(--side-meta); }

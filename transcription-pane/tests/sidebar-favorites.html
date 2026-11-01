@@ -55,6 +55,7 @@
       const program=()=>d.querySelector('.program-head[data-anchor="p:FAV001"]'),favorites=()=>program().querySelector('.program-favorites');
       const row=text=>[...el('sessions-list').querySelectorAll('.session-open')].find(n=>n.textContent.includes(text));
       const fold=()=>program().getAttribute('aria-expanded');
+      const yellow=n=>{const s=w.getComputedStyle(n);return s.outlineStyle==='solid'&&s.outlineWidth==='1px'&&s.outlineColor==='rgb(232, 189, 88)';};
       favorites().click();await sleep(60);
       const paths=()=>fold()==='true'&&!!row('marked helper')&&!row('busy unstarred')&&
         api.state.foldOpen.get('s:cc-00000001-0000-4000-8000-000000000000')===true&&api.state.foldOpen.get('s:cc-00000003-0000-4000-8000-000000000000')===false;
@@ -81,6 +82,7 @@
       api.inventory(true);check(prefix+': a star added since unlights ★',!lit());
       api.foldFavorites();api.foldFavorites();await sleep(100);
       check(prefix+': native subagent star opens its known parent list through existing child discovery',!!d.querySelector('[data-anchor="a:host:cc-00000001-0000-4000-8000-000000000000:marked"]'));
+      check(prefix+': a starred native subagent row wears the small yellow border too',yellow(d.querySelector('[data-anchor="a:host:cc-00000001-0000-4000-8000-000000000000:marked"]')));
       check(prefix+': the child list arriving keeps ★ lit',lit());
       program().click();await sleep(20);check(prefix+': a later fold by hand unlights ★',fold()==='false'&&!lit()&&w.getComputedStyle(star).backgroundColor!==gold);
       const freeItem=()=>row('free starred root').closest('.session-item'),freeStar=()=>freeItem().querySelector('.session-star'),mark=()=>freeItem().querySelector('.session-star-mark');
@@ -89,12 +91,17 @@
         mark().getBoundingClientRect().right<=freeItem().querySelector('.role-word').getBoundingClientRect().left&&
         !mark().hasAttribute('tabindex')&&freeStar().closest('.sidebar-menu-panel')&&freeStar().dataset.menuLabel==='Unstar'&&
         ![...d.querySelectorAll('.session-name > .session-star, .child-title > .session-star')].length);
+      const rowsWorn=()=>[...d.querySelectorAll('#sessions-list .session-item')].every(n=>yellow(n)===!!n.querySelector(':scope > .session-open .session-star-mark')),beforeHeight=freeItem().getBoundingClientRect().height;
+      check(prefix+': a starred session row wears the small yellow border around the whole row, and only a starred one does',yellow(freeItem())&&rowsWorn()&&
+        freeItem().contains(freeStar().closest('.session-actions') || freeItem().querySelector('.session-open')));
       freeItem().querySelector('.sidebar-menu-toggle').click();d.querySelector('body > .sidebar-menu-panel > .session-star').click();await sleep(40);
       check(prefix+': menu Unstar removes the visible mark without moving the name; Star remains available',!mark()&&freeStar().dataset.menuLabel==='Star'&&
         freeItem().querySelector('.role-word').offsetLeft===beforeName);
+      check(prefix+': Unstar takes the yellow border away and the row keeps its height',!yellow(freeItem())&&freeItem().getBoundingClientRect().height===beforeHeight);
       freeItem().querySelector('.sidebar-menu-toggle').click();d.querySelector('body > .sidebar-menu-panel > .session-star').click();await sleep(40);
       check(prefix+': menu Star restores the same session key and lit mark without changing the program star',!!mark()&&freeStar().dataset.star==='session:opencode:ses_freestarred01'&&
         !!api.state.stars['program:OTHER1']&&freeStar().dataset.menuLabel==='Unstar');
+      check(prefix+': Star brings the yellow border back',yellow(freeItem()));
       api.compactHeader(true);await sleep(20);check(prefix+': compact/maximized hides the scope row without losing Show',!el('sessions-view-row').checkVisibility()&&el('sessions-role').checkVisibility());
       el('sessions-actions').querySelector('.sidebar-menu-toggle').click();await sleep(10);
       check(prefix+': global menu has no special History or live-scope shortcuts',!d.querySelector('.sidebar-view-choice')&&

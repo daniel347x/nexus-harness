@@ -1059,6 +1059,20 @@ class ClaudeReader:
                 continue
         return None, None
 
+    def live_address(self, uuid, agent=None):
+        """[sessionRef, scopeRef] of one session's native transcript (a subagent's by its id), or None when no such file is
+        under the configured roots (a trimmed conversation's is deleted). What ☆ reads for the full call of a History row."""
+        sid, path = self.transcript_path(uuid)
+        if path is None:
+            return None
+        scope = "main"
+        if agent:
+            path, scope = path.with_suffix("") / "subagents" / ("agent-" + agent + ".jsonl"), "agent:" + agent
+            if not AGENT_FILE.fullmatch(path.name) or path.is_symlink() or not path.is_file():
+                return None
+        with self.lock:
+            return [self._ref("session", (sid, path)), self._ref("scope", (sid, path, scope))]
+
     # @beacon[
     #   id=opc-pane@ClaudeReader.session_label,
     #   slice_labels=opc-pane,
