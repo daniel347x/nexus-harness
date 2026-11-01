@@ -161,6 +161,14 @@ const REFINE_DEFAULT_SYSTEM_PROMPT = [
   '  move list appear in the chat history), a transcription in which the speaker takes their turn',
   '  counts as directly asking for your reply, with no need to ask again. Answer with your turn in',
   '  that same final emoji line, by the game\'s own emoji rules, unless the speaker says otherwise.',
+  '  A DIRECT QUESTION TO YOU, BY NAME, also counts as asking for this emoji line, with no emoji',
+  '  mentioned: when the speaker addresses YOU, the cleanup step, by name ("refinement agent",',
+  '  "transcription agent", or a plain variant such as "Refine agent" or "cleanup agent") and asks you',
+  '  a question, answer it in that same final emoji line: one or a few emojis, a handful at most, and',
+  '  emojis only. This is granted by default, so use it without hesitating; you may still leave the',
+  '  line out if you choose. The question stays in the cleaned text, cleaned like any other words, and',
+  '  is never answered in prose. A mention of some other agent, or a question to anyone else, is not',
+  '  this.',
   '- PRESERVE MEANING, VOICE, AND STYLE. Fix formatting, punctuation, capitalization, junk words, and',
   '  technical terms — but do NOT change the SUBSTANCE of what was said, and do NOT rephrase clean',
   '  prose for style. An unnecessary STYLE rewrite is a bug; but so is the reverse — leaving an',
@@ -178,8 +186,8 @@ const REFINE_DEFAULT_SYSTEM_PROMPT = [
   '- OUTPUT MARKDOWN, formatted like a well-edited document: the headings, bold, and italic REQUESTED',
   '  in 5), and bullet/numbered lists and backticks where they belong. Do not over-format, and never',
   '  restructure the substance: headings are the only words you add.',
-  '- Output ONLY the cleaned text itself (plus, solely in the emoji case above, that one final',
-  '  emoji line). No preamble, no explanation, no code fences around the whole thing, no notes about what',
+  '- Output ONLY the cleaned text itself (plus, solely in the emoji case above, whether asked for,',
+  '  standing, or a direct question to you by name, that one final emoji line). No preamble, no explanation, no code fences around the whole thing, no notes about what',
   '  you changed.',
 ].join('\n');
 
@@ -247,7 +255,8 @@ const REFINE_DEFAULT_FINAL_FENCE = [
   'user can then send that cleaned text to a different agent. Output ONLY the cleaned transcription',
   'as Markdown — no preamble, no answer, no commentary, nothing else. The single exception is the one',
   'your system instructions define: a final line of a few emojis, only when the speaker directly asked',
-  'you for it (a standing request counts, as your system instructions describe).',
+  'you for it (a standing request counts, and so does a question the speaker asks you by name, as',
+  'your system instructions describe; even then the question is never answered in prose).',
 ].join('\n');
 
 // ===== Read Aloud: the same four-part structure, its own prompt =====

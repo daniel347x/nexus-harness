@@ -2000,7 +2000,11 @@ it formats the selected region fully in the light of the whole draft, gives a le
 starts the draft, continues the heading hierarchy
 or paragraph above rather than restarting it, and never edits the surrounding draft. It also allows **one bounded
 exception** to the anti-injection rule: when the speaker directly asks the cleanup for an emoji sign-off, a final
-line of a few emojis (a handful at most) after the unchanged cleaned text. The final fence names that same exception.
+line of a few emojis (a handful at most) after the unchanged cleaned text. A standing emoji game in the chat (chess)
+counts as asking, and so does a **question put to the cleanup by name** ("refinement agent", "transcription agent",
+or a plain variant such as "Refine agent"), with no emoji mentioned: by default it answers in that emoji line, emojis
+only, and may still leave the line out; the question stays in the cleaned text and is never answered in prose.
+The final fence names that same exception.
 A saved override of a prompt part (Prompt editor, shown as "your override") keeps replacing that part's default;
 **Restore default** picks up the new text. *Import settings* from the widget also imports its system prompt, which
 then counts as an override of the pane's default.
