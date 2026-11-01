@@ -409,7 +409,7 @@ test('a needs-login status retains historical Claude numbers and its account-nam
     const data = quota(label);
     if (label === 'work') Object.assign(data.claude, {ok:false, stale:true, needs_login:true,
       error:'Claude account work needs login: native renewal failed'});
-    return data;
+    return {status:200, body:data};
   }});
   await tick();
   page.api.get(page.ui.root).select('work');
