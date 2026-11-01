@@ -3508,7 +3508,7 @@ always keeps for the strip; dock only) hides the keyboard, as the strip's tap do
 Programs hides its caption row. **⌨ Keyboard at the end** sits in the same spot while the keyboard is down, in
 every view (not in the maximized text box, whose margin does that job): one tap puts the caret at the very end of
 the active draft, scrolls the box to its end and raises the keyboard, keeping the end in view as it rises. The focus
-happens synchronously inside the tap's own trusted touchend (and its click, if iOS sends one): WebKit raises the
+happens synchronously inside the tap's own trusted pointerup as the finger lifts (and its click, if iOS sends one): WebKit raises the
 keyboard only for a focus made while a tap is handled. The draft is never blurred (⌨'s press is cancelled, so the tap
 cannot take its focus either), and the page switches to its keyboard-up layout only once the visual viewport has
 shrunk below its height at the tap, never on a focus alone: on Dan's iPhone iOS re-sends a still-focused draft's focus
@@ -3998,7 +3998,7 @@ without shrinking the layout viewport. It checks the compact phone versus growin
 home and visible conversation room, maximize/restore, layout-free toasts, three-second fading, sticky errors and
 the full-note log, retaining numbered JSON checks. It also checks ⌨ (in the reserved column, not over the text;
 a trusted CDP touch tap, with the draft kept focused after a measured dismissal and with it blurred: every focus()
-made inside a trusted event of that tap on ⌨, the first in its touchend, on a focusable visible draft, never a blur of
+made inside a trusted event of that tap on ⌨, the first in its pointerup, on a focusable visible draft, never a blur of
 it, the tap hitting ⌨ and not the strip, the caret and the box at the end, ⌨ and no strip until a keyboard is measured
 (iOS's own re-sent focus moving nothing), then the shell at home with the end kept, also with `innerHeight` shrinking
 along with the keyboard as on Chrome for iOS; hidden while the keyboard is up and in the maximized box) and the dock under View against a stand-in document (focus leaving the box and the frame's width

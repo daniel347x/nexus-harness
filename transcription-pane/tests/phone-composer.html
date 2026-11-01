@@ -266,10 +266,10 @@
     const trustedTap=async node=>{const f=frame.getBoundingClientRect(),r=rect(node);window.tapped=false;
       window.tapAt={x:Math.round(f.left+r.left+r.width/2),y:Math.round(f.top+r.top+r.height/2),kind:'touch'};await until(()=>window.tapped===true,'the trusted tap');await sleep(150);};
     const hitsKbd=()=>{const r=rect(kbd),hit=d.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return hit===kbd&&hit!==el('thumb');};
-    // Every focus() inside a trusted event of the tap on ⌨ (its touchend, the tap's earliest end, then its click if one comes),
-    // the first in the touchend: iOS may send no click at all (Dan's capture, 2026-11-01T20:10Z).
-    const focusCalls=()=>calls.filter(c=>c.kind==='focus'),inTap=c=>['touchend','click'].includes(c.type)&&c.trusted===true&&c.target==='m-kbd'&&c.prevented===false&&c.visible&&c.focusable;
-    const tapFocus=()=>focusCalls().length>=1&&focusCalls()[0].type==='touchend'&&focusCalls().every(inTap);
+    // Every focus() inside a trusted event of the tap on ⌨ (its pointerup as the finger lifts, then its click if one comes),
+    // the first in the pointerup: iOS may send no click at all (Dan's capture, 2026-11-01T20:10Z).
+    const focusCalls=()=>calls.filter(c=>c.kind==='focus'),inTap=c=>['pointerup','click'].includes(c.type)&&c.trusted===true&&c.target==='m-kbd'&&c.prevented===false&&c.visible&&c.focusable;
+    const tapFocus=()=>focusCalls().length>=1&&focusCalls()[0].type==='pointerup'&&focusCalls().every(inTap);
     // 1 · Hidden by iOS or Wispr's own keyboard control: a measured dismissal while the draft keeps its focus.
     box.focus();w.__keyboard(true);await sleep(180);w.__keyboard(false);await sleep(180);
     box.setSelectionRange(20,20);box.scrollTop=0;
@@ -280,7 +280,7 @@
       tapFocus()&&!calls.some(c=>c.kind==='blur')&&blurEvents===0&&d.activeElement===box&&
       box.selectionStart===box.value.length&&box.selectionEnd===box.value.length&&atDraftEnd());
     check('⌨ · until a keyboard is measured the page stays honest: ⌨ still shown, no strip, no shell',d.body.dataset.thumb!=='on'&&shown(kbd)&&w.getComputedStyle(el('thumb')).display==='none');
-    // Dan's capture: iOS re-sent the draft's focus by itself 26 ms after the touchend (no trusted event), and that focus alone
+    // Dan's capture: iOS re-sent the draft's focus by itself 26 ms after the lift (no trusted event), and that focus alone
     // opened the keyboard-up layout, hiding ⌨ under the finger, so iOS sent no click. It must move nothing now.
     box.dispatchEvent(new w.FocusEvent('focus'));await sleep(60);
     check('⌨ · iOS re-sending the draft\'s focus by itself after the tap moves nothing: ⌨ still under the finger, no strip',d.body.dataset.thumb!=='on'&&shown(kbd)&&hitsKbd());
