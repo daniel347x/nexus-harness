@@ -1064,6 +1064,17 @@ handling; no cross-origin OPTIONS grant; no-store):
   The key-only reply's saved `seq` is evidence, never a destination coordinate. Same `/m` origin policy as stars; no cap, expiry,
   rate limit or confirmation. Keys come only from the readers: every events page stamps `star:{key,ref}` on each
   settled prose row and each call with final input (`item_keys.py`); see ☆ Starred items below.
+- `GET|POST /api/marks/<kind>` — the marks layer's one route: every kind `marks.py` declares (`KINDS`) is served here
+  under the same `/m` origin policy and envelopes as stars, so a new mark is a declaration, not a route (unknown kind
+  404 `missing`, 405 `method`, 413 `body-limit`, 502 `read-failure`). U1 serves **`round-reads`**, Dan's explicit
+  read/unread per round (`round_reads.py`): `GET ?of=<any stamped item key of the conversation>[&rev=R]` answers
+  `{schemaVersion:1,kind,session,since,revision,reads:{"<reply item key>":{read,at}}}` (`{…,revision,unchanged:true}`
+  while R matches); `POST {schemaVersion:1,session,set:{"<item key>":true|false|null}}` (1–2000 keys of that session,
+  `null` removes the entry: Undo; body ≤ 512 KiB) answers the same reply. One Library file per conversation,
+  `app-marks/round-reads/<sha256 of session key>.json`, plus `since.json`, the baseline written once by the first
+  request (a round whose reply is older counts as read); locks in WSL `lock_dir/round-reads/`. An unreadable or
+  unparseable file answers a GET 502 (the page keeps its state); a write fails on unreadable bytes and copies
+  unparseable ones aside. No cap, expiry or confirmation; never read by trimming, Cards or the universe.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -3723,6 +3734,9 @@ History/live-scope selector after restoring the header (no scope shortcuts in th
 note on the row (yellow, whole, outside the tap target, surviving Unstar and Star) and the selection hold on redraws;
 `sidebar-folds` and `phone-programs` check a noted row against quiet bars, and `phone-programs` the reading position around a
 tall note. `test_session_notes.py` and `test_session_note_routes.py` hold the store, the route and its life cycle.
+`test_round_reads.py` holds the `round-reads` store (absent, unreadable and unparseable shards and `since`, shard naming,
+foreign keys, Undo's `null`, a 2000-key batch, revisions, locks only under `lock_dir`); `test_marks_route.py` the
+`/api/marks/<kind>` route (origin and Serve policy, schemas, `of=`, `rev`, unknown kind, body limit, the 502 envelope).
 `sidebar-favorites` also holds the Edit Note window on session rows, desktop and phone (✎ and ⋯ → 📝 Note, the window in the
 editor page or around the Programs frame over the whole visible screen, redraws while it is open, Save end to end with a
 read started before the save unable to bring the old note back, an empty note clearing it). `note-editor` checks the window

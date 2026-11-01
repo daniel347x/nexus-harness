@@ -277,6 +277,11 @@ select these files and WSL locks (lock paths are relative to `lock_dir`):
 | View's recent roots | `view-roots.json` | `view-roots.json.lock` |
 | Program card projections | `program-cards/<CORE>.json` | `program-cards/<CORE>.lock` |
 | Seal ledger | `program-seals.jsonl` | `program-seals.jsonl.lock` |
+| Rounds read/unread (`/api/marks/round-reads`) | `round-reads/<sha256 of session key>.json`, `round-reads/since.json` | `round-reads/<sha256>.lock`, `round-reads/since.lock` |
+
+`round-reads/` holds only the reads Dan set himself, one file per conversation keyed by each round's reply
+item key (so live and 📦 History share them), `read: false` included; `since.json` is the baseline written once
+by the first request, before which a round counts as read. Only `<64 hex>.json` names are conversation files.
 
 Mutations read fresh under their WSL flock. An unreadable file fails the change
 with its bytes unchanged; an unparseable or empty JSON file is copied aside as
