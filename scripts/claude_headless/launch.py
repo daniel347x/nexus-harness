@@ -170,6 +170,7 @@ _PARENT_SESSION_ENV_NAMES = (
     "CLAUDE_CODE_EXECPATH",
     "CLAUDE_CODE_MESSAGING_SOCKET",
     "CLAUDE_CODE_MESSAGING_TOKEN",
+    "CLAUDE_CODE_RESUME_SOURCE_ALIVE",  # one fork's own boundary; the host sets it on that fork alone (fork_notice.py)
     "CLAUDE_CODE_SESSION_ATTENDED",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_EFFORT",

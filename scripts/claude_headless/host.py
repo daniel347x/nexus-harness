@@ -26,6 +26,7 @@ from .supervision import Supervisor, clear_stale_native_markers, usage_lockout, 
 from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page, ROW_PAGE_EVENTS
 from .root_search import judge as judge_root_search
+from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -918,7 +919,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Projects exact primary turn and task/run lifecycles while isolating Agent scopes; retains observation terminal evidence independently of registry removal, and never equates waiter exit with watched-worker completion. Tracks main-thread Bash calls between tool_use and tool_result for the root-search hook, and checks every main-thread Bash/Grep/Glob result against the hook's answers (root_search_witness).,
+    #   comment=Projects exact primary turn and task/run lifecycles while isolating Agent scopes; retains observation terminal evidence independently of registry removal, and never equates waiter exit with watched-worker completion. Tracks main-thread Bash calls between tool_use and tool_result for the root-search hook, and checks every main-thread Bash/Grep/Glob result against the hook's answers (root_search_witness). A task notice on a fixed fork before its first input is recorded (fork_notice_witness).,
     # ]
     def project(self, event, text, cursor):
         typ = event.get('type')
@@ -1212,6 +1213,8 @@ class NativeSession:
         if typ == 'system' and event.get('subtype') in ('task_started', 'task_updated', 'task_progress', 'task_notification', 'background_tasks_changed'):
             if getattr(self.host, 'observations', None) is not None:
                 self.host.observations.task_event(self, event, cursor)
+            if event['subtype'] == 'task_notification':
+                self.fork_notice_witness(event, cursor)
             tasks = dict(self.record.get('background_tasks') or {})
             sub = event['subtype']
             task_id = event.get('task_id')
@@ -1504,6 +1507,16 @@ class NativeSession:
                                          not isinstance(hook_input.get('cwd'), str) and not others_running) else None)
         self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
 
+    def fork_notice_witness(self, event, cursor):
+        """The outcome check on the fork notice fix: a task notice before a freshly forked process's first input can only
+        name something it inherited, since it has no tasks of its own yet, so the boundary did not hold. Recorded for one
+        line in `wait` and `info`; never a refusal or a hold. Rare otherwise: a launch landing in the moment the fork loads."""
+        notice = self.record.get('fork_notice') or {}
+        if notice.get('state') != 'on' or not notice.get('fresh') or self.record.get('last_input_uuid'):
+            return
+        self.update(fork_notice={**notice, 'came_back': notice.get('came_back', 0) + 1})
+        self.event('fork_notice_came_back', {'task_id': event.get('task_id'), 'frame_cursor': cursor})
+
     # @beacon[
     #   id=opc@NativeSession.root_search_witness,
     #   slice_labels=opc-claude-seats,
@@ -1794,7 +1807,7 @@ class Host:
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
                  collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
-                 operation_id=None, start_token=None, ready_probe=None):
+                 operation_id=None, start_token=None, ready_probe=None, fork_probe=None):
         import math
         if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
                 not math.isfinite(collection_cadence) or collection_cadence <= 0):
@@ -1829,6 +1842,10 @@ class Host:
         self.store.rows_writer = self.append_rows
         self.changed = asyncio.Event()
         self.launch_builder, self.auth_check = launch_builder, auth_check
+        # The proof a fork's notice fix rests on (fork_notice.probe). A host handed a test auth check or builder has no
+        # real CLI to prove, so it proves nothing, and its forks keep today's behaviour, unless a test hands it a probe.
+        self.fork_probe = fork_probe or (None if auth_check or launch_builder else fork_notice_probe)
+        self.fork_notice_proof = None
         self.launch_lock = asyncio.Lock()
         self.account_admissions = {}  # short-lived caller admissions, consumed once by their exact UUID launch
         self.server = None
@@ -2633,7 +2650,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture one account before asynchronous launch serialization or consume the client's exact quota admission; keep it through auth/spawn, forks and same-UUID resumes while default choices proceed independently. Retain transition/UUID/tombstone/snapshot proofs, task coverage, Manager self-fork and root-search witnesses.,
+    #   comment=Capture one account before asynchronous launch serialization or consume the client's exact quota admission; keep it through auth/spawn, forks and same-UUID resumes while default choices proceed independently. Retain transition/UUID/tombstone/snapshot proofs, task coverage, Manager self-fork and root-search witnesses. A fork's launch environment alone carries the source-alive boundary, frozen at its creation and reused on every resume, when this binary has passed fork_notice.probe; otherwise it keeps today's notice and warns.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -2652,7 +2669,10 @@ class Host:
         its registered snapshot/UUID; only a free owner lock proves launch_failed. A possible
         child keeps uncertain ownership, never permission to create a second native owner.
         admission_id binds the client's quota check to this UUID/account/revision; otherwise
-        this entry captures the default before its first await, never after a queued launch."""
+        this entry captures the default before its first await, never after a queued launch.
+        A fork's process, and only a fork's, gets the source-alive boundary (claude_headless/fork_notice.py): taken once
+        just before a fresh fork's process exists, stored on the record, reused unchanged by every resume, and used only
+        while the current binary has passed its proof. A fork from before this has no boundary and keeps today's behaviour."""
         from .launch import build_launch
         from .context import validate_target
         from .accounts import launch_gate, capture_selection
@@ -2736,6 +2756,7 @@ class Host:
                         raise ValueError('resume cannot change execution labels')
                     labels = old.get('labels')
                 auth = await self.auth_check() if self.auth_check else await subscription_preflight(account)
+                fork_proof = await self.prove_fork_notice() if base is not None or (old or {}).get('forked_from') else None
                 if old:
                     refuse_archived(self.store.get('sessions', sid))
                 if base:
@@ -2766,6 +2787,15 @@ class Host:
                 context_binding = secrets.token_urlsafe(32)
                 spec['env'].update(CC_CONTEXT_EXECUTION_ID='cc-' + sid,
                     CC_CONTEXT_BINDING=context_binding, CC_CONTEXT_HOST_SOCKET=str(self.socket_path))
+                fork_fields = {}
+                if fork_proof is not None:
+                    boundary = boundary_now() if base is not None else old.get('fork_boundary_at')
+                    if boundary and fork_proof['ok']:
+                        spec['env'][SOURCE_ALIVE_ENV] = source_alive_value(sid, boundary)
+                    fork_fields = {'fork_boundary_at': boundary, 'fork_notice': {
+                        'state': 'no_boundary' if not boundary else 'on' if fork_proof['ok'] else 'off',
+                        'reason': fork_proof['reason'], 'claude_code_version': auth.get('cli_version'),
+                        'fresh': base is not None}}
                 snapshot = old or base   # a resume's own previous generation, or a fresh fork's base
                 if snapshot:
                     endpoint_change = None
@@ -2832,7 +2862,7 @@ class Host:
                     # CLAUDE_CODE_GLOB_NO_IGNORE=false: launch.FORCED_PROFILE_ENV on a fresh launch; a resume
                     # keeps its stored profile, which may predate it). The root-search guard reads it.
                     'glob_honours_gitignore': ((spec.get('profile') or {}).get('env') or {}).get(
-                        GLOB_IGNORE_ENV) == 'false'}
+                        GLOB_IGNORE_ENV) == 'false', **fork_fields}
                 self.store.put('sessions', sid, record)
                 with self.store.batch():
                     self.store.mark_task_inputs_complete(sid, generation)
@@ -2883,6 +2913,16 @@ class Host:
                     self.supervisor.incident(prior, 'launch_failure', 'alert_no_retry',
                         detail={'failure': type(error).__name__, 'automatic_respawn': False}, attention=True)
                 raise
+
+    async def prove_fork_notice(self):
+        """This binary's fork_notice.probe verdict, kept until the launcher's target changes; None with no probe."""
+        if self.fork_probe is None:
+            return None
+        from .launch import CLI
+        identity = binary_identity(CLI)
+        if identity is None or (self.fork_notice_proof or {}).get('identity') != identity:
+            self.fork_notice_proof = {**await self.fork_probe(CLI), 'identity': identity}
+        return self.fork_notice_proof
 
     async def resume_snapshot(self, execution_id, admission_id=None):
         """Resume the stored conversation on its admitted account or the current new-work default."""
@@ -3514,6 +3554,8 @@ class Host:
                     # Any Claude Code version: each process's own native proof, never a version pin.
                     'collection_gate': 'native_capabilities',
                     'collection_native_proof': list(NATIVE_PROOF),
+                    # The current binary's verdict on the fork notice fix (None until its first fork).
+                    'fork_notice_proof': self.fork_notice_proof,
                     # Current only: an unattributable tick failure, cleared by the next clean tick (the last one
                     # stays as history). One session's failing part is its own supervision_attention.
                     'supervision_error': self.supervision_error,

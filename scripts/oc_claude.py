@@ -794,7 +794,7 @@ def account_admission(host, eid):
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under the global seat lock with one host-captured account/revision shared by quota guard and exact launch, even while the default changes; then announce, wait ready and acknowledge Send. Preserve Manager-fork startup completion, exact unsent-failure release and account-labelled five-hour refusal alarms.,
+#   comment=Start under the global seat lock with one host-captured account/revision shared by quota guard and exact launch, even while the default changes; then announce (with fork_notice_line when a fork's notice fix is off), wait ready and acknowledge Send. Preserve Manager-fork startup completion, exact unsent-failure release and account-labelled five-hour refusal alarms.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -864,6 +864,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     else:
         out(f"🚀 CLAUDE {role.upper()} {eid} · {agent or '—'} ({model} · {effort}) · socket {socket or '—'}"
             + (f" · parent {parent}" if parent else "") + (f" · fork of {fork_from}" if fork_from else ""))
+    if line := fork_notice_line(record):
+        out(line)
     if fork_self_binding is not None:
         ready, receipt = _start_manager_fork_input(host, eid, prompt, ready_budget=ready_budget,
                                                   ack_budget=ack_budget, out=out, poll=poll, sleep=sleep, clock=clock)
@@ -876,6 +878,21 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
 
 
 # ------------------------------------------------------------------------------------ wait / info
+
+def fork_notice_line(record: dict) -> str | None:
+    """The one warning when a fork's false "tasks stopped" notice was not prevented, else None: the fix is off on this
+    binary (it failed its check, claude_headless/fork_notice.py), or the notice came anyway. Both are harmless: the fork's
+    first message explains the notice. A host without the fix writes no fork_notice and gets no line."""
+    notice = record.get("fork_notice") or {}
+    version = str(notice.get("claude_code_version") or "unknown").split(" ")[0]
+    if notice.get("state") == "off":
+        return (f"⚠️  fork notice fix off: Claude Code {version} failed its check ({notice.get('reason')}), so this fork "
+                "may show the false \"tasks stopped\" notice. Harmless: its first message explains it. Tell Dan.")
+    if notice.get("came_back"):
+        return (f"⚠️  fork notice: this fork got the false \"tasks stopped\" notice with the fix on (Claude Code {version}). "
+                "Harmless: its first message explains it. Tell Dan if forks keep showing this.")
+    return None
+
 
 def _escalation_lines(host: HostConnection, eid: str, record: dict) -> list[str]:
     lines = []
@@ -946,7 +963,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`wait cc-…`: done/running/attention/unknown/handed-over with the generation's actual account quota, result, escalations and fork cache; never substitutes the new-work default for an old process's login or treats unknown ownership as done.,
+#   comment=`wait cc-…`: done/running/attention/unknown/handed-over with the generation's actual account quota, result, escalations, fork cache and fork_notice_line; never substitutes the new-work default for an old process's login or treats unknown ownership as done.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
          poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -987,6 +1004,8 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             out("   " + _quota(host, record))
             if fork := fork_cache(record):
                 out("   " + fork["line"])
+            if notice := fork_notice_line(record):
+                out("   " + notice)
             for line in _escalation_lines(host, eid, record) + _result_lines(result, tail, record):
                 out(line)
             return EXIT_DONE
@@ -1048,7 +1067,7 @@ def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`info cc-…`: phase/provenance/model/context and actual generation login/quota, with the new-work default separately labelled; retain fork cache, escalation/recovery and last-result evidence.,
+#   comment=`info cc-…`: phase/provenance/model/context and actual generation login/quota, with the new-work default separately labelled; retain fork cache and fork_notice_line, escalation/recovery and last-result evidence.,
 # ]
 def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = None, out: Callable = print) -> dict:
     """Describe the conversation's actual process account separately from the future-start default."""
@@ -1064,6 +1083,8 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
         f"{hhmm(record.get('first_launched_at'))} · last input {hhmm(record.get('last_input_at'))}")
     if fork := fork_cache(record):
         out("   " + fork["line"])
+    if notice := fork_notice_line(record):
+        out("   " + notice)
     extra = {k: v for k, v in labels.items() if k not in ("title",)}
     if extra:
         out("   labels: " + ", ".join(f"{k}={v}" for k, v in sorted(extra.items())))

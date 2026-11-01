@@ -218,6 +218,39 @@ def test_wait_done_prints_result_quota_and_open_escalations(tmp_path):
     assert "🔋 Max quota" in text and "permission denial" in text and "no per-call charge" in text
 
 
+FORK_NOTICE_OFF = {"state": "off", "reason": "its check failed", "claude_code_version": "9.9.9"}
+
+
+def test_wait_and_info_carry_the_fork_notice_warning_only_when_it_applies(tmp_path):
+    for record, shown in ((live(fork_notice=FORK_NOTICE_OFF), "fork notice fix off"),
+                          (live(fork_notice={"state": "on", "came_back": 2}), "with the fix on"),
+                          (live(fork_notice={"state": "on"}), None), (live(), None)):
+        host = FakeHost(tmp_path, record)
+        eid = eid_of()
+        done_receipt(host, eid)
+        waited, informed = [], []
+        assert oc_claude.wait(eid, host=host, out=waited.append, sleep=nosleep, clock=Clock()) == 0
+        oc_claude.info(eid, host=host, out=informed.append)
+        for lines in (waited, informed):
+            warnings = [line for line in lines if "fork notice" in line]
+            assert ([shown in warnings[0]] if warnings else []) == ([True] if shown else [])
+            assert len(warnings) == (1 if shown else 0)
+
+
+def test_start_prints_a_forks_fix_off_warning_on_either_announce_path(tmp_path):
+    class OffHost(FakeHost):
+        def m_launch(self, native_uuid, **p):
+            return {**super().m_launch(native_uuid, **p), "fork_notice": FORK_NOTICE_OFF}
+    plain, called = [], []
+    start(OffHost(tmp_path), tmp_path, out=plain.append)
+    start(OffHost(tmp_path), tmp_path, out=called.append, on_id=lambda eid, rec: None)   # how a Manager fork starts
+    for lines in (plain, called):
+        assert sum("fork notice fix off" in line for line in lines) == 1
+    quiet = []
+    start(FakeHost(tmp_path), tmp_path, out=quiet.append)
+    assert not any("fork notice" in line for line in quiet)
+
+
 def test_wait_running_then_done_and_max_returns_2(tmp_path):
     host = FakeHost(tmp_path, live(pending_message_uuids=["m"], native_session_state="running"))
     eid = eid_of()

@@ -529,6 +529,21 @@ refusal has an old system prompt from before the merge, and a fresh Manager Sess
 seat cap. Run in the foreground by mistake, it forks and returns with a warning instead of waiting.
 `--fork-from` remains OpenCode-only.
 
+**The false "tasks stopped" notice.** Claude Code's resume scan reports every background launch with no
+completion record as stopped, without checking that its process is alive, so a fork's copy of a live
+conversation would be told the Manager's doorbells died. The host gives a fork's process, and only a fork's,
+Claude Code's undocumented `CLAUDE_CODE_RESUME_SOURCE_ALIVE=<fork id>|<boundary>`, which limits that scan to rows
+after the boundary and leaves what the model is sent, and so the cache, untouched. The boundary is taken once, just
+before a fresh fork's process starts, stored on its record (`fork_boundary_at`) and reused on every resume, so a
+fork still hears when its own tasks die; Claude Code strips the variable from its children. Nothing trusts a version:
+once per binary, the first fork runs `claude_headless/fork_notice.py` `probe`, a sealed run of about 0.3 s (scratch
+home, no login, no user message, so no model call) that must hide a launch before the boundary and report one after
+it. A binary that fails, or anything uncertain, keeps today's behaviour: the notice, the first message's sentence
+(which stays regardless, since it also covers the copied "you will be notified" text and a host without this), and
+one `⚠️` line at launch and in `wait`/`info`. The same line appears if a notice reaches a fixed fork anyway
+(`fork_notice_witness`). Host health's `fork_notice_proof` shows the current binary's verdict. A launch landing in the
+moment a fork loads can still be reported; that is rare and harmless.
+
 Native task completion is the doorbell; then read the socket's `## Result` and judge actual
 postconditions. Do not launch a foreground waiting Agent or poll in a foreground Bash loop just
 to collect it. After the Manager's launching turn ends, background work does **not** block pane
