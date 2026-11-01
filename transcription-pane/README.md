@@ -170,8 +170,10 @@ none under way), `historyOutline`; in a Manager conversation each finished reply
 target bringing the first one into view; the round you last jumped to marked ↩; opened, and placed again at a ★
 click, where you are in the conversation as on the phone (the row nearest at or above the one across the middle of
 the viewport, else the first below, focused), else at its newest; a ☆ per row and the ★ filter as on the phone, which
-never hides an unread round): a row jumps straight to its message or round (`showTurn`, an instant scroll, no read
-state changed); its **↓ Latest** does what the toggle does (the newest turn, Following; ⟳ Reconnect on a view that
+never hides an unread round; each row's item note under it with its ✎, and a starred item's 📝 under its ☆, as on the
+phone): a row jumps straight to its message or round (`showTurn`, an instant scroll, no read state changed), a handle in
+its preview included; a **press-and-hold or right-click** on a row opens that whole message in the ★ list's large reader
+over the viewer (`roundWhole`, as on the phone, below), the panel left open under it; its **↓ Latest** does what the toggle does (the newest turn, Following; ⟳ Reconnect on a view that
 stopped updating); **Mark all read** (a Manager conversation, once its outline is in) marks every unread round read,
 with **Undo** in a toast for about 10 s; ✕, Escape or a click outside only close it. The Paused label carries the same
 counts (*Paused · ↑1 ↓2*). In a Manager conversation a finished reply also carries its round's **●** just before its
@@ -2251,7 +2253,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
   and the note line then takes its place. Reading, selecting or tapping the note or the 📝 never opens or closes the bar.
   The lines and 📝 repaint from the ★ store's own reads (no request per row, no scan of the conversation; a row with no note
   is one hidden element), and a note or 📝 appearing, changing or leaving keeps Following pinned and the line being read in
-  place (`holdReading`). The ★ Starred list is unchanged.
+  place (`holdReading`). The ★ Starred list is unchanged. The rounds list shows the same note line, ✎ and 📝 under each
+  row's item, and its press-and-hold reader the same with the item's ☆ (both devices, below).
 - **★ Starred list.** `/m` Chat ⋯ → ★ Starred (opening at This conversation), Programs' global ⋯ → ★ Starred (All, in
   /m's sheet), the desktop ribbon's ★ Starred (This conversation) and its global ⋯ (All): a full-screen sheet on the
   phone, a pop-over on the desktop (`item-stars.js` `openList`, one renderer). This conversation / This program / All
@@ -2263,7 +2266,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   its Markdown rendered. On top: **Readable · Pretty · Raw** (a call, where they change something) or **Rendered ·
   Source** (a message), **Wrap**, **Copy** (the exact saved copy) and **⤢ Expand** (`expandSaved`: the same reader full
   screen in the phone's sheet, a large panel over the desktop pop-over; Close, Escape or a press outside returns to the
-  list). The choices are the entry's while the list is open: a repaint keeps them and each reader's scroll, and waits for
+  list; the rounds list's press-and-hold opens a whole message in this same reader, `readWhole`). The choices are the entry's while the list is open: a repaint keeps them and each reader's scroll, and waits for
   a text selection in the list to end. Below: **Show** (in conversation); **⧉ Manager** copies a Markdown block (what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key, the
   excerpt); **Note** opens the Edit Note window (`editNote`, below); **★ Unstar** keeps the entry listed, dimmed, until the
@@ -2285,7 +2288,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
 ### The Edit Note window (session notes and starred items)
 
 One window edits every note (`static/note-editor.js` and `.css`, `opcNoteEditor.open`): a session's (⋯ → 📝 Note or the
-note's ✎ in Programs) and a starred or unstarred item's (Note in the ★ list, or the ✎ on its note in the conversation). It is created on the page's body when it
+note's ✎ in Programs) and a starred or unstarred item's (Note in the ★ list, the ✎ on its note or the 📝 in the conversation, in the rounds list
+or in its press-and-hold reader). It is created on the page's body when it
 opens and removed when it closes, so it is never left hidden over the page and no redraw of the Programs tree or the ★ list
 touches its text. **Phone:** the whole visible screen, on the same `--m-viewport-top` / `--m-viewport-height` that keep the
 ★ sheet and the maximized text box above the keyboard; the Programs frame asks `/m` to open it (as it does for ★ Starred),
@@ -2756,8 +2760,9 @@ it never rewrites a renderer's DOM. Handles get a faint tint and a dotted underl
 point, so selection, copying a whole message, streaming repaints and the readers' selection rules are unchanged.
 **Not in the rounds list** (↓ Latest's sheet on `/m`, its panel on the desktop; `data-opc-no-handles` on the list, as on
 View's history strip and sheet): each row there is one target, so a tap on a handle in a round's preview jumps to that
-round like any other tap on the row, with no tint, no View and no hold menu. Round previews name Anchor Points often,
-and the same handle is one tap away in the conversation the jump lands on.
+round like any other tap on the row, with no tint, no View and no hold menu (a hold there opens the row's whole message
+instead), and a handle in a row's note is plain text too; a link in a note still opens. Round previews name Anchor Points
+often, and the same handle is one tap away in the conversation the jump lands on.
 
 - **What counts:** `[ap:XXXXXX]` always; a standalone six-character uppercase-letter/digit AP core (`HV018A`,
   all-letter `QHUADA`, digits-only `123456`); a whole lowercase UUID; any standalone 8-character lowercase-hex token,
@@ -3284,7 +3289,19 @@ sheet's head a **★** filter listing only individually starred rows, never thei
 except that an unread round always stays listed (open threads: the filter, remembered until the page reloads, never
 hides what the pill counts); a row unstarred while it is open stays listed until the filter is toggled or the sheet reopened; with no store,
 neither shows. In History these are the same native-id item stars and
-the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. A tap on a row closes
+the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. **Notes:** each row with a
+starrable item shows that item's note under it exactly as the conversation shows it under the item (`item-stars.js`
+`noteLine`: yellow, whole, Markdown, a link opening in a new tab; a retained note on an unstarred item too) with its
+**✎**, and a starred item with no note yet has a **📝** under its ★; both open the Edit Note window, and neither, nor a tap
+on the note, ever jumps (the row grid keeps the dot, the row and the ☆ where they are as a note or 📝 comes and goes).
+**Press and hold** a row (450 ms, `seen-latest.js` `wireHold`, handle-links.js's gesture: a moving finger or a scroll
+cancels, the iOS callout and selection held off for that press only, the click that ends it swallowed) to read that whole
+message, Dan's or the round's reply: the ★ list's reader (`item-stars.js` `readWhole`, the same layer as ⤢ Expand) full
+screen over the sheet (`#m-stars`, lent for it), **Rendered · Source**, **Wrap**, **Copy**, the item's ☆, 📝 and note
+with ✎, so adding or editing a note is comfortable there; **Close** or **Escape** (the Edit Note window's Escape first)
+returns to the list exactly as it was. Its text is the row on the page, else one ordinary page read from its position
+(`phoneRoundWhole`; the lean outline cuts long text); the round under way before any prose has nothing to hold. Its taps
+keep the keyboard and the keyboard shell as the ★ sheet's do. A tap on a row closes
 the sheet and jumps straight to it
 (`phoneShowTurn`): an instant scroll that puts that message of yours, or the round's final reply (no final reply: its last row; the round
 under way: its first reply row) in the middle of what is on screen of the conversation, a reply taller than
@@ -4026,7 +4043,18 @@ unread, a grey pill and its ☆, and the store is never asked about it. R1–R3 
 `note-editor.js` against inert readers and an in-memory `/api/item-stars`: no handle in the rounds list is tinted; a tap
 (phone) or click (desktop) on an `[ap:…]` handle, a bare AP core or a short UUID in a round's preview jumps to that message
 or reply and never opens View; a hold or right-click on one opens no handle menu; the same handle in the conversation still
-opens View. Its checks fail on the code before it (the lists without `data-opc-no-handles`).
+opens View. B: a starred reply's note under its row (Markdown, a link to a new tab, outside the jump, ✎), a starred message
+with no note its 📝 under its ★, an unstarred message's retained note; taps on a note or its link never jump; ✎ and 📝 open
+the Edit Note window over the list and Save repaints the row; a ☆ tap only stars (with its ref), its 📝 appearing and the
+★ unmoved; on the desktop a press in the Edit Note window never closes the panel. C: a press-and-hold (phone) or
+right-click and mouse hold (desktop) opens that whole message in the ★ list's reader over the list (full screen on the
+phone, a panel over 800 px wide on the desktop): Rendered · Source, Wrap, Copy of the exact text, no ⤢ Expand; the click
+ending the hold never jumps; a reply above the loaded window reads whole past the lean cut from one ordinary page at its
+position; the item's note, ★ and ✎ (Escape closing the Edit Note window first, then the reader); an unstarred reply's ☆
+and then 📝 from the reader, its note shown in the reader and the list; Dan's own message; a moving finger opens nothing;
+Close, Escape or a press outside return to the list as it was (the host hidden and empty again, the list's scroll
+unchanged; the desktop row focused). Every piece fails on the code before it (A: the lists without
+`data-opc-no-handles`; B and C: A's code).
 `marks.test.cjs` (node, offline) checks the marks client and the rounds engine's read state.
 `history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
 an earlier outline marker replacing provisional cuts, re-archiving, unchanged live receipts and exact item-star payloads.

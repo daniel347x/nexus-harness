@@ -491,13 +491,13 @@
     const {readKey, read, store} = dot; if (!readKey || !store?.available) return;
     void store.set(readKey, !read);
   }
+  const HOLD_MS = 450, SLOP = 10, SWALLOW_MS = 500;  // handle-links.js's hold, finger slop and swallowed click
   // @beacon[
-  //   id=opc-pane@roundsHold,
+  //   id=opc-pane@wireHold,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
   //   comment=Press-and-hold on a rounds-list row (phone sheet and desktop panel alike), wired once per list: handle-links.js's proven gesture. A primary press on a row's jump (a mouse with no modifier) arms a HOLD_MS timer; for a finger, that one button's text selection and iOS callout are off for the press only (data-round-press; nothing blocked on touchstart, so a scroll that starts on a row still scrolls). Movement past SLOP, pointercancel (a scroll) or the list itself moving past SLOP under the press cancels; fired, it calls the page's open(li) (paintRounds' hold: the row's whole message), and the click that ends the press is swallowed (held) so the row never also jumps. A right-click, Android's long-press menu or the context-menu key on a row opens the same (its browser menu held back). A row with nothing to read whole (the round under way before any prose) is never armed.,
   // ]
-  const HOLD_MS = 450, SLOP = 10, SWALLOW_MS = 500;
   function wireHold(list) {
     if (list.roundsHold) return list.roundsHold;
     const doc = list.ownerDocument, win = doc.defaultView, h = list.roundsHold = {press: null, until: 0, open: null};
