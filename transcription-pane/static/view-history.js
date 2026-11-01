@@ -5,17 +5,20 @@
 // root comes from outside View (a session row's socket in Programs or the sidebar, a handle tapped in Chat or the
 // conversation) or from View's own pickers (a Dock, a slice group, a pasted handle, a spec), and starts a fresh inner
 // history; a handle tapped inside the document adds an entry. Earlier entries re-render without dropping the later
-// ones; only a new handle opened from there cuts them. The root widget names the root first; the retained source and
+// ones; only a new handle opened from there cuts them. The header row names the root first; the retained source and
 // its pop-up say where a session's socket sits in its program, from the sidebar's own tree (the page around this frame
 // answers; nothing here reads the inventory), one card per session.
 // The outer history, "Recent roots": the roots shown lately, each kept with its own inner history and Dan's note, on
 // the pane server (view_roots.py, through the store glimpse.js hands in), so the phone and the desktop share one list.
 // Opening a root that is already listed brings its digging back; picking one from the list goes back to where it stood.
+// Saved views: a ★ on a Recent-roots card (or ⋯ → ★ Save this view) saves a frozen copy of that root's whole inner
+// history and cursor, with its own note, permanently, on the marks layer (marks.js kind view-saved, keyed view:‹root key›),
+// so a later dig from the same root never changes it; the list's All ⇄ ★ Saved switch shows them.
 const opcViewHistory = (() => {
   const VERSION = 1, MAX_ENTRIES = 50, NAME_MAX = 2048, TITLE_MAX = 256, DESC_MAX = 256, LINE_MAX = 300, CARDS_MAX = 12, STORE_MAX = 96 * 1024;
   // Presentation is shorter than stored metadata: filtering still sees the whole available name/description.
   const METADATA_DESC_MAX = 320;
-  const OUTER_BYTES = 120 * 1024, NOTE_MAX = 4000, SAVE_MS = 700;
+  const OUTER_BYTES = 120 * 1024, NOTE_MAX = 4000, SAVE_MS = 700, SAVED_NOTE_MAX = 16000, UNDO_MS = 10000;
   const AP = /^\[ap:([A-Za-z0-9]{3,16})\]$/, HEX = /^([0-9a-f]{8})(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
   const PICK = Object.freeze({dock: 'Dock', group: 'Slice group', parcel: 'Parcel', estate: 'Estate'});
   const HOW = Object.freeze({node: 'Node', subtree: 'Subtree', dock: 'Dock'});
@@ -148,9 +151,10 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns View's inner history and shared Recent roots: name and one-line description each use a smart 256-character middle cut; outer cards keep source/digging/time on one truncated action-row line and grow around names and Dan's notes (rendered as Markdown, viewRootCard). Inner cards share the caps and the strip stays fixed-height. Full available metadata remains searchable; render/picker facts and asynchronous cache-only enrichment never change notes or digging. Navigation, root pop-up, depth badges, note buttons and ordered saves remain shared by desktop and phone.,
+  //   comment=Owns View's inner history and shared Recent roots, and paints View's one header row (‹ · the entry's name with n/N and its description below · › · 🕘 Recent roots): a tap on the name opens the inner-history sheet, whose root card opens the root's pop-up; 🕘 (and the empty View's button, and ⋯) drops Recent roots under the row. Name and one-line description each use a smart 256-character middle cut; outer cards keep source/digging/time on one truncated action-row line and grow around names and Dan's notes (rendered as Markdown, viewRootCard). Inner cards share the caps and the header row stays fixed-height. Full available metadata remains searchable; render/picker facts and asynchronous cache-only enrichment never change notes or digging. Navigation, root pop-up, depth badges, note buttons and ordered saves remain shared by desktop and phone.,
   // ]
-  function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null}) {
+  function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null,
+    saved = null, editor = null, closeMenu = null}) {
     const $ = id => doc.getElementById('g-' + id);
     const state = {entries: [], cursor: 0, n: 0, lookups: 0};
     const pendingNames = new Set(), described = new Set();
@@ -435,6 +439,12 @@ const opcViewHistory = (() => {
     }
     async function saveNote() {
       const editing = outer.editing; if (!editing) return false;
+      if (editing.saved) {
+        const vkey = savedKey(editing.key), now = saved?.get(vkey);
+        const ok = now ? await saved.set(vkey, {...now, note: editing.text.slice(0, SAVED_NOTE_MAX)}) : false;
+        if (ok && outer.editing === editing) outer.editing = null;
+        paintPanel(!!ok); return !!ok;
+      }
       // A note on the root on screen before its visit was answered: listed first, then noted.
       if (!outer.list.some(c => c.key === editing.key)) { const snap = snapshot(); if (snap?.key === editing.key) await writeOuter({op: 'save', ...snap, ...(device ? {device} : {})}); }
       const reply = await writeOuter({op: 'note', key: editing.key, note: editing.text.slice(0, NOTE_MAX)});
@@ -455,11 +465,141 @@ const opcViewHistory = (() => {
       return [here, ...rest];
     }
 
+    // ---- Saved views (the marks layer's view-saved kind, which glimpse.js hands in as `saved`): one frozen copy per root
+    // of its whole inner history and cursor, with its own note, kept until unstarred and shared by the phone and the
+    // desktop. Keyed view:‹root key›, so a Recent-roots card's ★ is lit by a join at read time, never a second copy of
+    // its state. A ★ copies the card's note once; after that the two notes are independent.
+    const SHOW_KEY = 'pane_view_roots_show_v1:' + (device || 'page');
+    const savedKey = key => 'view:' + key, savedOn = () => !!saved?.available;
+    const views = {show: (() => { try { return storage()?.getItem(SHOW_KEY) === 'saved' ? 'saved' : 'all'; } catch (_) { return 'all'; } })(),
+      busy: new Set(), undo: null, undoTimer: null};
+    const savedMode = () => views.show === 'saved' && savedOn();
+    // A saved view as a card: the same shape as a Recent-roots card (cleanCard's), from its frozen copy.
+    function savedCard(key, value) {
+      const entries = Array.isArray(value?.entries) ? value.entries.slice(0, MAX_ENTRIES) : [];
+      const first = cleanEntry({...(entries[0] && typeof entries[0] === 'object' ? entries[0] : {}), id: 0}, true); if (!first) return null;
+      const count = entries.length, cursor = Number.isSafeInteger(value.cursor) ? Math.min(Math.max(0, value.cursor), count - 1) : 0;
+      const brief = e => e && typeof e === 'object' && typeof e.handle === 'string' && e.handle.trim() ? {handle: e.handle.slice(0, 200), how: HOW[e.how] ? e.how : 'node', name: str(e.name, NAME_MAX)} : null;
+      const time = v => Number.isFinite(v) ? v : null;
+      return {key, root: first, count, cursor, at: cursor ? brief(entries[cursor]) : null, last: count > 1 ? brief(entries[count - 1]) : null,
+        note: typeof value.note === 'string' ? value.note : '', device: DEVICE[value.device] ? value.device : null, saved: time(value.saved),
+        here: !!root() && rootKey(root()) === key, isSaved: true};
+    }
+    // ★ Saved: the most recently saved first.
+    function savedCards() {
+      if (!savedOn()) return [];
+      return Object.entries(saved.entries()).filter(([k]) => k.startsWith('view:')).map(([k, v]) => savedCard(k.slice(5), v)).filter(Boolean)
+        .sort((a, b) => (b.saved || 0) - (a.saved || 0));
+    }
+    // What a ★ on a card saves: the root on screen from this page's own inner history (what its card shows, newer than
+    // the list's copy); any other card from Recent roots' copy, read without a visit (GET ?key=, no reordering).
+    async function trailOf(card) {
+      if (card.here) { const snap = snapshot(); return snap ? {entries: snap.entries, cursor: snap.cursor} : null; }
+      let reply = null;
+      try { reply = await roots?.get?.(card.key); } catch (_) { reply = null; }
+      const opened = reply?.data?.opened;
+      return opened?.key === card.key && Array.isArray(opened.entries) && opened.entries.length
+        ? {entries: opened.entries, cursor: Number.isSafeInteger(opened.cursor) ? opened.cursor : 0} : null;
+    }
+    // @beacon[
+    //   id=opc-pane@viewSavedStar,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=A ★ on a Recent-roots card: unlit, saves a frozen copy (view-saved, keyed view:‹root key›) of that root's whole inner history and cursor (the root on screen from this page's own history, any other from Recent roots' copy read without a visit) with the card's note copied once; lit, unstars it with a ten-second Undo (unstarSaved, undoUnstar) that writes the copy back whole.,
+    // ]
+    async function starRoot(key) {
+      if (!savedOn() || views.busy.has(key)) return false;
+      if (saved.has(savedKey(key))) return unstarSaved(key);
+      const card = cards().find(c => c.key === key); if (!card) return false;
+      views.busy.add(key); paintPanel();
+      try {
+        const trail = await trailOf(card);
+        if (!trail) { outer.note = 'That root could not be read back to save it; open it, then ★ Save this view in ⋯.'; return false; }
+        return await saved.set(savedKey(key), {...trail, note: card.note || '', ...(device ? {device} : {})});
+      } finally { views.busy.delete(key); paintPanel(); }
+    }
+    // ⋯ → ★ Save this view, or ↻ Save again (⋯, or the saved card of the root on screen): from where you are now. A first
+    // save copies the root's Recent-roots note once; Save again keeps the saved view's own note.
+    function saveView() {
+      const first = root(), key = first ? rootKey(first) : null, snap = snapshot();
+      if (!savedOn() || !key || !snap) return Promise.resolve(false);
+      const had = saved.get(savedKey(key)), listed = outer.list.find(c => c.key === key);
+      const value = {...(had || {note: listed?.note || ''}), entries: snap.entries, cursor: snap.cursor, ...(device ? {device} : {})};
+      return saved.set(savedKey(key), value).then(ok => {
+        if (ok) note?.(had ? 'Saved again: this view now keeps where you are.' : 'Saved: this view stays in Recent roots → ★ Saved until you unstar it.');
+        return ok;
+      });
+    }
+    function unstarSaved(key) {
+      const vkey = savedKey(key), was = saved?.get(vkey); if (!was) return Promise.resolve(true);
+      clearTimeout(views.undoTimer);
+      views.undo = {key: vkey, value: was, name: rootText(savedCard(key, was)?.root || {handle: key}, false).title};
+      views.undoTimer = setTimeout(() => { views.undo = null; paintUndo(); }, UNDO_MS);
+      paintUndo();
+      return saved.remove(vkey);
+    }
+    function undoUnstar() {
+      const undo = views.undo; if (!undo) return Promise.resolve(false);
+      views.undo = null; clearTimeout(views.undoTimer); paintUndo();
+      return saved.set(undo.key, undo.value);  // the copy back whole: its trail, note and times
+    }
+    // Unstarred · Undo, above the list for ten seconds.
+    function paintUndo() {
+      const list = $('roots-list'); if (!list) return;
+      let box = $('roots-undo');
+      if (!box) {
+        box = el('div', 'g-roots-undo'); box.id = 'g-roots-undo'; box.setAttribute('role', 'status'); list.before(box);
+        box.addEventListener('click', event => { if (event.target.closest?.('button')) void undoUnstar(); });
+      }
+      box.hidden = !views.undo;
+      if (!views.undo) { box.replaceChildren(); return; }
+      const undo = el('button', 'g-rcard-act', 'Undo'); undo.type = 'button';
+      box.replaceChildren(el('span', 'g-roots-undo-text', 'Unstarred: ' + views.undo.name), undo);
+    }
+    // A saved card picked: its frozen trail back at its cursor, rendered; it becomes this root's place in Recent roots.
+    function openSaved(key) {
+      const value = saved?.get(savedKey(key)); if (!value) return Promise.resolve(false);
+      void flushSave();  // the root leaving: its last change goes to Recent roots first
+      outer.note = '';
+      const done = adopt({entries: value.entries, cursor: value.cursor});
+      outer.pending = true; void flushSave();
+      return done;
+    }
+    // A saved view's own note: the Edit Note window (note-editor.js, from this page or the page around it, with its
+    // Refine), else the card's note box. Never the Recent-roots note of the same root.
+    function noteSaved(key) {
+      const vkey = savedKey(key), value = saved?.get(vkey); if (!value) return false;
+      const ed = (() => { try { return editor?.() || null; } catch (_) { return null; } })();
+      if (ed?.open) {
+        const t = rootText(savedCard(key, value)?.root || {handle: key}, false);
+        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Saved view · ' + t.source, text: value.note || '', key: vkey,
+          save: text => { const now = saved.get(vkey); if (!now) throw new Error('that view is no longer saved'); return saved.set(vkey, {...now, note: text}); }});
+      }
+      outer.editing = {key, text: value.note || '', saved: true}; paintPanel(true);
+      const area = $('roots-list')?.querySelector?.('textarea');
+      area?.focus?.(); try { area?.setSelectionRange?.(area.value.length, area.value.length); } catch (_) { /* the caret where it lands */ }
+      return true;
+    }
+    function setShow(show) {
+      views.show = show === 'saved' ? 'saved' : 'all';
+      try { storage()?.setItem(SHOW_KEY, views.show); } catch (_) { /* this page only */ }
+      outer.editing = null; paintPanel(true);
+    }
+    // ⋯'s item for the root on screen: ★ Save this view, or ↻ Save again once it has a saved copy.
+    function paintSaveItem() {
+      const item = $('menu-save'); if (!item) return;
+      const first = root(), key = first ? rootKey(first) : null, had = !!key && savedOn() && saved.has(savedKey(key));
+      item.hidden = !savedOn() || !key;
+      if ($('menu-save-icon')) $('menu-save-icon').textContent = had ? '↻' : '★';
+      if ($('menu-save-label')) $('menu-save-label').textContent = had ? 'Save again' : 'Save this view';
+      if ($('menu-save-note')) $('menu-save-note').textContent = had ? 'its saved copy, from where you are now' : 'a frozen copy of this inner history, in Recent roots → ★ Saved';
+    }
+
     // ---- what the cards say
     // live: the root on screen, perhaps still looking itself up; a card in Recent roots says only what it knows.
     function rootText(entry, live = true) {
       const description = middle(entry.description || '', DESC_MAX);
-      if (entry.selection) return {title: middle(entry.name || entry.selection.name || entry.label?.replace(/^(Dock|Group|Estate|Parcel) · /, '') || parcelName(entry.selection.value)),
+      if (entry.selection) return {title: middle(entry.name || entry.selection.name || entry.label?.replace(/^(Dock|Slice group|Group|Estate|Parcel) · /, '') || parcelName(entry.selection.value)),
         sub: description, source: middle('picked in View · ' + (PICK[entry.pick] || 'Spec') + ' · ' + (entry.label || '') + ' · ' + parcelName(entry.selection.value), 1024)};
       const h = shortHandle(entry.handle), pos = entry.position;
       let source = [HOW[entry.how] || 'Node', h, whereText(entry)].filter(Boolean).join(' · '), fallback = h;
@@ -477,10 +617,6 @@ const opcViewHistory = (() => {
       return {title: middle(entry.name || fallback), sub: description, source: middle(source, 1024)};
     }
     function innerText(entry) { return {title: middle(entry.name || shortHandle(entry.handle)), sub: middle(entry.description || '', DESC_MAX), source: (HOW[entry.how] || 'Node') + ' · ' + shortHandle(entry.handle) + ' · opened in View'}; }
-    function entryText(entry, index) {
-      const t = index === 0 ? rootText(entry) : innerText(entry);
-      return [t.title, t.sub, t.source].filter(Boolean).join(' · ');
-    }
     function whereText(entry) {
       return {programs: 'tapped in ' + revealPlace, outside: 'tapped' + (entry.where ? ' in ' + entry.where : ''), pasted: 'pasted', position: 'opened from a position card', view: 'opened in View'}[entry.from] || 'opened';
     }
@@ -492,41 +628,42 @@ const opcViewHistory = (() => {
       return '';
     }
 
-    // ---- the strip: row 1 the root widget (with where and ⤢ the whole inner history), row 2 ‹ the current entry › with
-    // maximize at its right (glimpse.js wires it), row 3 Recent roots; shown with a root, or row 3 alone when nothing is
-    // shown yet and the list has a root to go back to
+    // ---- the header row, View's one row of controls: ‹ · what is on screen · › with 🕘 Recent roots, ⋯ and maximize
+    // at its right (glimpse.js wires those two). The name is the entry's own (a root's real name first, however it was
+    // opened), with n/N (while there is more than one entry) and its description or source dimmer below; a tap opens the
+    // inner-history sheet, whose root card opens the root's pop-up. Shown with a root; nothing shown yet, the empty View
+    // (glimpse.js) offers Recent roots instead.
     function paint() {
       const strip = $('hist'); if (!strip) return;
       const first = root();
-      paintOuter();  // row 3, and whether the strip shows at all
-      $('hist-row').hidden = !first; $('hist-nav').hidden = !first;
+      paintOuter();  // the row shown with a root; 🕘 and the empty View's Recent roots
       if (!first) { closeInner(); return; }
-      const t = rootText(first), card = $('root');
-      card.replaceChildren(el('span', 'g-hcard-title', t.title), el('span', 'g-hcard-sub', [t.sub, t.source].filter(Boolean).join(' · ')));
-      card.dataset.kind = first.kind; card.setAttribute('aria-current', String(state.cursor === 0));
-      card.title = [t.title, t.sub, t.source, 'Tap: where this root sits, and Show'].filter(Boolean).join('\n');
-      $('hist-count').textContent = String(state.entries.length);
-      const now = current();
-      $('back').disabled = state.cursor === 0; $('fwd').disabled = state.cursor >= state.entries.length - 1;
-      const label = (state.cursor + 1) + '/' + state.entries.length + ' · ' + entryText(now, state.cursor);
-      $('now').textContent = label; $('now').title = label + '\nTap: this root\'s whole inner history';
+      const now = current(), t = state.cursor === 0 ? rootText(first) : innerText(now), n = state.entries.length;
+      $('back').disabled = state.cursor === 0; $('fwd').disabled = state.cursor >= n - 1;
+      const sub = [n > 1 ? (state.cursor + 1) + '/' + n : null, t.sub || t.source].filter(Boolean).join(' · ');
+      $('now-title').textContent = t.title; $('now-sub').textContent = sub;
+      $('now').dataset.kind = state.cursor === 0 ? first.kind : 'entry';
+      $('now').title = [(state.cursor + 1) + '/' + n + ' · ' + t.title, t.sub, t.source, 'Tap: this root\'s whole inner history (its root card: where the root sits, and Show)'].filter(Boolean).join('\n');
       if (!$('hist-sheet').hidden) paintSheet();
       if (!$('pos').hidden) paintPosition();
     }
-    // Row 3: 🕘 Recent roots · N ▾ (the list drops down); a pane server from before the list says it needs its restart.
+    // The header row shown with a root (from the start, before anything renders); 🕘 on it (where it has room) and the
+    // empty View's Recent roots: how many roots the list holds; a pane server from before the list says it needs its restart.
     function paintOuter() {
-      const row = $('roots'); if (!row) return;
+      const button = $('roots-open'); if (!button) return;
       const first = root(), key = first ? rootKey(first) : null;
+      $('hist').hidden = $('hist-nav').hidden = !first;
       const count = outer.list.length + (key && !outer.list.some(c => c.key === key) ? 1 : 0);
-      row.hidden = outer.status === 'off' || (!first && !outer.list.length);
-      row.dataset.status = outer.status;
-      $('hist').hidden = !first && row.hidden;
-      $('roots-count').textContent = outer.status === 'missing' ? 'need the pane server restarted once' : outer.status === 'loading' ? '· …' :
-        outer.status === 'error' ? '· ⚠ unavailable' : '· ' + count;
+      const said = outer.status === 'missing' ? 'need the pane server restarted once' : outer.status === 'loading' ? '…' : outer.status === 'error' ? '⚠ unavailable' : String(count);
+      button.hidden = outer.status === 'off'; button.dataset.status = outer.status;
+      $('roots-count').textContent = outer.status === 'missing' || outer.status === 'error' ? '⚠' : said;
+      const empty = $('empty-roots');
+      if (empty) { empty.hidden = outer.status === 'off' || (outer.status === 'ready' && !count); $('empty-roots-count').textContent = '· ' + said; }
       const open = !$('roots-panel').hidden;
-      $('roots-open').setAttribute('aria-expanded', String(open));
-      $('roots-open').title = outer.status === 'missing' ? 'Recent roots need the pane server restarted once (bash transcription-pane/start.sh restart); the inner history works as before.' :
-        'Recent roots (the outer history): the roots you opened lately on the phone and the desktop, each with its own inner history and your note. Tap one to go back to where its digging went.';
+      button.setAttribute('aria-expanded', String(open));
+      button.title = outer.status === 'missing' ? 'Recent roots need the pane server restarted once (bash transcription-pane/start.sh restart); the inner history works as before.' :
+        'Recent roots · ' + said + ' (the outer history): the roots you opened lately on the phone and the desktop, each with its own inner history and your note. Tap one to go back to where its digging went.';
+      button.setAttribute('aria-label', 'Recent roots · ' + said);
       if (open) paintPanel();
     }
     // ---- the sheet: every entry as a card; the one showing marked, the ones ahead of it dimmed
@@ -549,7 +686,7 @@ const opcViewHistory = (() => {
         list.append(b);
       });
     }
-    // ---- Recent roots, dropped down from row 3 over the document: one card per root, the root widget's own words, a
+    // ---- Recent roots, dropped down under the header row over the document: one card per root, the root's own words, a
     // badge for digging depth and Dan's note/editor. Source, digging and when/device share ONE truncated line beside
     // the action buttons; its complete text stays in the DOM and on hover, not several competing fine-print rows.
     function depthBadge(count) {
@@ -561,7 +698,8 @@ const opcViewHistory = (() => {
     }
     function noteEditor() {
       const box = el('div', 'g-rnote'), area = el('textarea', 'g-rnote-text'), row = el('div', 'g-rnote-row');
-      area.rows = 3; area.maxLength = NOTE_MAX; area.value = outer.editing.text; area.setAttribute('aria-label', 'Your note on this root');
+      area.rows = 3; area.maxLength = outer.editing.saved ? SAVED_NOTE_MAX : NOTE_MAX; area.value = outer.editing.text;
+      area.setAttribute('aria-label', outer.editing.saved ? 'Your note on this saved view' : 'Your note on this root');
       area.placeholder = 'Why this root matters (the grouped screenshots, the bake-off, …)';
       area.addEventListener('input', () => { if (outer.editing) outer.editing.text = area.value; });
       const save = el('button', 'g-go', 'Save note'), cancel = el('button', null, 'Cancel');
@@ -581,11 +719,12 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootCard,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One Recent-roots card: the root's name and depth badge, its one-line description, Dan's note whole and rendered as Markdown (noteBody: the shared message renderer with breaks, opc-note-md; the exact text without it) or the note box while editing, then source/digging/when on one truncated line beside 📝 Note and ✕. The whole card is the tap target (a link in the note opens in a new tab instead, and selected note text holds the tap).,
+    //   comment=One Recent-roots card, or (isSaved) one saved view's card: the root's name and depth badge, its one-line description, its note whole and rendered as Markdown (noteBody: the shared message renderer with breaks, opc-note-md; the exact text without it) or the note box while editing, then source/digging/when (a saved view: when it was saved) on one truncated line beside ★ (lit while a saved copy of that root exists: a join by key; a tap saves or unstars), ↻ Save again (a saved view of the root on screen), 📝 Note and ✕ (never on a saved card). The whole card is the tap target (a link in the note opens in a new tab instead, and selected note text holds the tap).,
     // ]
     function cardNode(card) {
       const t = rootText(card.root, false), box = el('div', 'g-hcard g-hroot g-rcard');
       box.dataset.key = card.key; box.dataset.kind = card.root.kind; box.setAttribute('role', 'button'); box.tabIndex = 0;
+      if (card.isSaved) box.dataset.saved = 'true';
       if (card.here) box.setAttribute('aria-current', 'true');
       if (outer.opening === card.key) box.dataset.busy = 'true';
       const head = el('div', 'g-rcard-head');
@@ -596,13 +735,24 @@ const opcViewHistory = (() => {
       if (editing) box.append(noteEditor());
       else if (card.note) { const note = el('div', 'g-rcard-note'); note.append(noteBody(card.note)); box.append(note); }
       const foot = el('div', 'g-rcard-foot');
-      const meta = [t.source, digText(card), card.here ? 'showing now' : outer.opening === card.key ? 'opening…' : null, DEVICE[card.device] || null,
-        card.here ? null : whenText(Math.max(card.visited || 0, card.saved || 0))].filter(Boolean).join(' · ');
+      const meta = (card.isSaved ? [t.source, digText(card), card.here ? 'root showing now' : null, card.saved ? 'saved ' + whenText(card.saved) : null, DEVICE[card.device] || null]
+        : [t.source, digText(card), card.here ? 'showing now' : outer.opening === card.key ? 'opening…' : null, DEVICE[card.device] || null,
+          card.here ? null : whenText(Math.max(card.visited || 0, card.saved || 0))]).filter(Boolean).join(' · ');
       const source = el('span', 'g-hcard-source', meta); source.title = meta; foot.append(source);
       if (!editing) {
+        if (savedOn()) {
+          const on = !!card.isSaved || saved.has(savedKey(card.key)), star = el('button', 'g-rcard-act g-rcard-star', on ? '★' : '☆');
+          star.type = 'button'; star.dataset.act = 'star'; star.setAttribute('aria-pressed', String(on)); star.disabled = views.busy.has(card.key);
+          star.title = on ? 'Saved view: tap to unstar it (Undo for a few seconds)' : 'Save this view: a frozen copy of its inner history and where it stands, kept in ★ Saved until you unstar it';
+          star.setAttribute('aria-label', on ? 'Unstar this saved view' : 'Save this view'); foot.append(star);
+        }
+        if (card.isSaved && card.here) {
+          const again = el('button', 'g-rcard-act', '↻ Save again'); again.type = 'button'; again.dataset.act = 'again';
+          again.title = 'Replace this saved copy with where you are now in this root'; foot.append(again);
+        }
         const edit = el('button', 'g-rcard-act', card.note ? '📝 Edit note' : '📝 Note'); edit.type = 'button'; edit.dataset.act = 'note';
-        edit.title = 'A note on why this root matters; a root with a note stays in the list'; foot.append(edit);
-        if (!card.here) {
+        edit.title = card.isSaved ? 'This saved view\'s own note (the Recent-roots note of its root is separate)' : 'A note on why this root matters; a root with a note stays in the list'; foot.append(edit);
+        if (!card.here && !card.isSaved) {
           const x = el('button', 'g-rcard-act g-rcard-x', '✕'); x.type = 'button'; x.dataset.act = 'remove';
           x.title = 'Remove from Recent roots (the node itself is untouched)'; x.setAttribute('aria-label', x.title); foot.append(x);
         }
@@ -615,10 +765,22 @@ const opcViewHistory = (() => {
     // note in progress keeps its box, and only the head, status and limit change under the finger.
     function paintPanel(force = false) {
       const list = $('roots-list'); if (!list) return;
-      const all = cards(), q = outer.filter.trim().toLowerCase(), shown = q ? all.filter(c => cardWords(c).includes(q)) : all;
-      $('roots-title').textContent = 'Recent roots · ' + all.length;
+      const only = savedMode(), all = only ? savedCards() : cards(), q = outer.filter.trim().toLowerCase(), shown = q ? all.filter(c => cardWords(c).includes(q)) : all;
+      $('roots-title').textContent = (only ? '★ Saved views · ' : 'Recent roots · ') + all.length;
+      const show = $('roots-show');
+      if (show) {
+        show.hidden = !savedOn();
+        for (const b of show.querySelectorAll?.('[data-show]') || []) b.setAttribute('aria-pressed', String((b.dataset.show === 'saved') === only));
+      }
+      if ($('roots-foot')) $('roots-foot').hidden = only;
+      paintUndo();
       const typing = outer.editing && list.querySelector?.('textarea') && !force;
       if (!typing) list.replaceChildren(...shown.map(cardNode));
+      if (only) {
+        $('roots-status').textContent = outer.note ? outer.note : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.'
+          : !all.length ? 'No saved views yet: ★ a card under All, or ⋯ → ★ Save this view. A saved view keeps its whole inner history until you unstar it.' : '';
+        return;
+      }
       $('roots-status').textContent = outer.status === 'missing' ? 'Recent roots need the pane server restarted once (bash transcription-pane/start.sh restart). Until then View keeps only the inner history, as before.'
         : outer.status === 'loading' && !all.length ? 'Reading Recent roots…' : outer.error ? '⚠ ' + outer.error
         : outer.note ? outer.note : q && !shown.length ? 'Nothing matches “' + outer.filter.trim() + '”.' : !all.length ? 'No roots yet: whatever you open in View lands here.' : '';
@@ -633,9 +795,9 @@ const opcViewHistory = (() => {
     function openRoots() {
       if (outer.status === 'off') return;
       closeInner();
-      // Dropped from row 3; from View's ⋯ menu while maximized (row 3 away), from the ‹ › row it keeps.
-      const panel = $('roots-panel'), own = $('roots').getBoundingClientRect?.(), row = own?.height ? own : $('hist-nav').getBoundingClientRect?.();
-      panel.style?.setProperty?.('--g-roots-top', Math.round((row?.bottom || 0) + 4) + 'px');
+      // Dropped under the header row (🕘 or ⋯ on it); from the empty View, with no header row, from the top.
+      const panel = $('roots-panel'), row = $('hist-nav').getBoundingClientRect?.();
+      panel.style?.setProperty?.('--g-drop-top', Math.round((row?.height ? row.bottom : 4) + 4) + 'px');
       outer.filter = ''; outer.editing = null; outer.note = ''; $('roots-filter').value = '';
       panel.hidden = false; paintOuter();
       void readOuter();  // the list again: the other device may have added to it
@@ -738,8 +900,6 @@ const opcViewHistory = (() => {
       }, () => note?.('That conversation turn could not be shown.', true));
     }
     function wire2() {
-      $('root').addEventListener('click', openRoot);
-      $('hist-open').addEventListener('click', openSheet);
       $('now').addEventListener('click', openSheet);
       $('back').addEventListener('click', () => void go(state.cursor - 1));
       $('fwd').addEventListener('click', () => void go(state.cursor + 1));
@@ -755,12 +915,16 @@ const opcViewHistory = (() => {
       $('pos-body').addEventListener('click', event => revealLine(event.target));
       $('pos-body').addEventListener('keydown', event => { if ((event.key === 'Enter' || event.key === ' ') && revealLine(event.target)) event.preventDefault(); });
       for (const id of ['hist-sheet', 'pos']) $(id).addEventListener('click', event => { if (event.target === $(id)) $(id).hidden = true; });
-      // Recent roots: the row drops the list down (the backdrop, Close or Escape fold it); a card goes back to that root,
-      // its buttons note or remove it
+      // Recent roots: 🕘 drops the list down (the backdrop, Close or Escape fold it); a card goes back to that root, its
+      // buttons note or remove it
       $('roots-panel').addEventListener('click', event => { if (event.target === $('roots-panel')) closeRoots(); });
       $('roots-open').addEventListener('click', () => { if ($('roots-panel').hidden) openRoots(); else closeRoots(); });
       $('roots-close').addEventListener('click', closeRoots);
       $('roots-filter').addEventListener('input', () => { outer.filter = $('roots-filter').value; paintPanel(true); });
+      $('roots-show')?.addEventListener('click', event => { const b = event.target.closest?.('[data-show]'); if (b) setShow(b.dataset.show); });
+      // ⋯ → ★ Save this view / ↻ Save again (glimpse.js's menu closes; the item is this module's)
+      $('menu-open')?.addEventListener('click', paintSaveItem);
+      $('menu-save')?.addEventListener('click', () => { closeMenu?.(); void saveView(); });
       $('roots-limit').addEventListener('change', () => void setLimit($('roots-limit').value));
       const hit = event => {
         const card = event.target.closest?.('[data-key]'); if (!card) return null;
@@ -780,12 +944,14 @@ const opcViewHistory = (() => {
       $('roots-list').addEventListener('click', event => {
         if (inNote(event)) return;
         const h = hit(event); if (!h || h.what === 'typing') return;
-        const key = h.card.dataset.key;
-        if (h.what === 'note') startNote(key);
+        const key = h.card.dataset.key, isSaved = h.card.dataset.saved === 'true';
+        if (h.what === 'note') { if (isSaved) noteSaved(key); else startNote(key); }
         else if (h.what === 'save') void saveNote();
         else if (h.what === 'cancel') cancelNote();
         else if (h.what === 'remove') void removeRoot(key);
-        else void select(key);
+        else if (h.what === 'star') void (isSaved ? unstarSaved(key) : starRoot(key));
+        else if (h.what === 'again') void saveView();
+        else void (isSaved ? openSaved(key) : select(key));
       });
       $('roots-list').addEventListener('keydown', event => {
         const h = hit(event); if (!h) return;
@@ -794,7 +960,9 @@ const opcViewHistory = (() => {
           else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation?.(); cancelNote(); }
           return;
         }
-        if (!h.what && (event.key === 'Enter' || event.key === ' ') && event.target === h.card) { event.preventDefault(); void select(h.card.dataset.key); }
+        if (!h.what && (event.key === 'Enter' || event.key === ' ') && event.target === h.card) {
+          event.preventDefault(); void (h.card.dataset.saved === 'true' ? openSaved(h.card.dataset.key) : select(h.card.dataset.key));
+        }
       });
       doc.addEventListener?.('keydown', event => {
         if (event.key !== 'Escape') return;
@@ -803,6 +971,8 @@ const opcViewHistory = (() => {
       });
     }
     wire2();
+    // Saved views change here or on the other device (marks.js's cadence): the open list, the cards' ★ and ⋯'s item follow.
+    saved?.subscribe?.(() => { paintSaveItem(); if ($('roots-panel') && !$('roots-panel').hidden) paintPanel(); });
     // The list once at the start (a cold start can go straight back to a recent root); the root on screen, restored from
     // this page's own store and not listed yet (the list is new, or it fell off on another device), is listed again.
     async function startOuter() {
@@ -815,6 +985,7 @@ const opcViewHistory = (() => {
     return {state, outer, reroot, push, go, back: () => go(state.cursor - 1), forward: () => go(state.cursor + 1), rendered, restore, sync, current, root, openRoot, openSheet, closeAll,
       inPosition: node => !!node?.closest?.('#g-pos'), positionSession: node => node?.closest?.('[data-pos-id]')?.dataset.posId || null, paint,
       startOuter, readOuter, flushOuter: keepalive => flushSave(keepalive), openRoots, closeRoots, selectRoot: select, saveNote, startNote, cards, settled: () => outer.chain,
+      saved: {star: starRoot, save: saveView, unstar: unstarSaved, undo: undoUnstar, open: openSaved, note: noteSaved, cards: savedCards, show: setShow, views},
       metadataSettled: () => outer.describing || Promise.resolve()};
   }
   return Object.freeze({create, handleKey, shortHandle, rootKey, nameFrom, descriptionFrom, descriptionLine, middle, parcelName, cleanPosition, whenText, depthOf, MAX_ENTRIES, NAME_MAX, TITLE_MAX, DESC_MAX, STORE_MAX});

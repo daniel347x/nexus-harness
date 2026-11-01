@@ -75,22 +75,30 @@
       api=w.opcGlimpseView;await until(()=>api&&api.history()&&api.state.catalog,'View page');hist=api.history();};
     const settled=()=>until(()=>!api.state.busy,'render');
     const last=()=>fx.renders.at(-1),stored=()=>JSON.parse(fx.store.get(KEY));
+    // The root as the inner-history sheet's root card shows it (the header row names only what is on screen): the name
+    // opens the sheet, read, closed again. And the root's pop-up as Dan reaches it: the name, then the sheet's root card.
+    const rootCard=()=>{const shut=g('hist-sheet').hidden;if(shut)g('now').click();const c=g('hist-list').querySelector('[data-index="0"]');
+      const out={title:c.querySelector('.g-hcard-title').textContent,sub:[...c.querySelectorAll('.g-hcard-sub,.g-hcard-source')].map(n=>n.textContent).join(' · '),tip:c.title};
+      if(shut)g('hist-close').click();return out;};
+    const openPos=()=>{if(g('hist-sheet').hidden)g('now').click();g('hist-list').querySelector('[data-index="0"]').click();};
     // A tap as the browser delivers it: pointerdown, pointerup, then the click (which handle-links.js swallows).
     const tapAt=(x,y)=>{const t=d.elementFromPoint(x,y);for(const type of ['pointerdown','pointerup'])t.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,clientX:x,clientY:y,pointerId:9,isPrimary:true,pointerType:'touch',button:0,buttons:type==='pointerup'?0:1}));
       t.dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true,clientX:x,clientY:y}));};
     const textBox=(el,text)=>{const walker=d.createTreeWalker(el,w.NodeFilter.SHOW_TEXT);for(let n=walker.nextNode();n;n=walker.nextNode()){const i=n.data.indexOf(text);
       if(i>=0){const r=d.createRange();r.setStart(n,i);r.setEnd(n,i+text.length);const b=r.getBoundingClientRect();return {x:b.left+b.width/2,y:b.top+b.height/2};}}return null;};
     await load();
-    check('the frame keys its history as the phone\'s (data-view-embed="phone"); no history yet: the strip is hidden, nothing rendered, nothing asked',
-      d.documentElement.dataset.viewEmbed==='phone'&&g('hist').hidden&&fx.renders.length===0&&fx.positions.length===0&&!fx.store.has(KEY));
+    check('the frame keys its history as the phone\'s (data-view-embed="phone"); no history yet: no header row, the empty View\'s choices instead, nothing rendered, nothing asked',
+      d.documentElement.dataset.viewEmbed==='phone'&&g('hist').hidden&&!g('empty').hidden&&['roots','docks','groups','paste'].every(k=>g('empty-'+k))&&
+      fx.renders.length===0&&fx.positions.length===0&&!fx.store.has(KEY));
     // --- a Programs root: a session row's socket, its position worked out by the sidebar already
     await api.openHandle('[ap:SEAT01]','node',{from:'programs',active:'cc-seat-31',where:'Programs',position:TWO});await settled();
     check('a socket from Programs: one entry, the root, rendered as Node; its position came with it (no lookup)',hist.state.entries.length===1&&hist.state.cursor===0&&
       JSON.stringify(last())==='{"kind":"parcel","value":{"node":"[ap:SEAT01]"},"options":{"headings_only":false,"include_rows":true}}'&&fx.positions.length===0&&
       hist.root().kind==='socket'&&hist.root().active==='cc-seat-31');
-    check('the root widget leads with the node name, description before its program source; row 2 names the root; ⤢ 1',!g('hist').hidden&&
-      g('root').querySelector('.g-hcard-title').textContent==='[ap:SEAT01] 📋 The node called [ap:SEAT01] #prog-tag'&&g('root').querySelector('.g-hcard-sub').textContent.includes('Lead seat · 2 sessions · RECON · Pre-pass · Waypoint 2')&&
-      !g('hist-nav').hidden&&g('now').textContent.startsWith('1/1 · [ap:SEAT01] 📋')&&g('back').disabled&&g('fwd').disabled&&g('hist-count').textContent==='1'&&g('root').dataset.kind==='socket');
+    check('one header row names the root (its node name; at 1/1 no n/N, its description below; the program source on its sheet card and hover), both arrows dead; the empty View gone',!g('hist').hidden&&!g('hist-nav').hidden&&g('empty').hidden&&
+      g('now-title').textContent==='[ap:SEAT01] 📋 The node called [ap:SEAT01] #prog-tag'&&g('now-sub').textContent.startsWith('Body of [ap:SEAT01]')&&g('now').title.includes('Lead seat · 2 sessions · RECON · Pre-pass · Waypoint 2')&&
+      !/^1\/1/.test(g('now-sub').textContent)&&g('back').disabled&&g('fwd').disabled&&g('now').dataset.kind==='socket'&&
+      rootCard().title==='[ap:SEAT01] 📋 The node called [ap:SEAT01] #prog-tag'&&rootCard().sub.includes('Lead seat · 2 sessions'));
     check('the history is stored under the phone\'s key with the root\'s kind, active session and cards',stored().entries[0].kind==='socket'&&stored().entries[0].active==='cc-seat-31'&&
       stored().entries[0].position.cards.length===2&&stored().cursor===0);
     // --- handles tapped in the document add entries; the entry is named from the reply's first heading
@@ -99,8 +107,9 @@
     const a=textBox(doc,'[ap:LINKA1]');tapAt(a.x,a.y);await until(()=>hist.state.entries.length===2&&!api.state.busy,'entry 2');
     check('a handle tapped in the document (a real tap through handle-links.js) adds entry 2 and renders it',hist.state.cursor===1&&last().value.node==='[ap:LINKA1]'&&
       hist.state.entries[1].name==='[ap:LINKA1] 📋 The node called [ap:LINKA1] #prog-tag');
-    check('row 2 shows ‹ 2/2 · the full name, tags and all › before description/source, back enabled, forward not',!g('hist-nav').hidden&&g('now').textContent.startsWith('2/2 · [ap:LINKA1] 📋 The node called [ap:LINKA1] #prog-tag · Body of ')&&
-      !g('back').disabled&&g('fwd').disabled&&g('hist-count').textContent==='2');
+    check('the header row names entry 2 by its full name, tags and all, with 2/2 and its description below; back enabled, forward not',!g('hist-nav').hidden&&
+      g('now-title').textContent==='[ap:LINKA1] 📋 The node called [ap:LINKA1] #prog-tag'&&g('now-sub').textContent.startsWith('2/2 · Body of ')&&g('now').dataset.kind==='entry'&&
+      !g('back').disabled&&g('fwd').disabled);
     await api.openFromPage('3f3754e2',{node:doc});await settled();
     check('a short UUID is an entry too, its name from the reply',hist.state.entries.length===3&&hist.state.entries[2].handle==='3f3754e2'&&hist.state.entries[2].name.startsWith('3f3754e2 📋'));
     const renders=fx.renders.length;
@@ -109,23 +118,24 @@
     // --- back re-renders without dropping; a new handle from there cuts the later ones
     g('back').click();await settled();
     check('‹ goes back to entry 2: rendered again, entry 3 kept, forward enabled',hist.state.cursor===1&&hist.state.entries.length===3&&last().value.node==='[ap:LINKA1]'&&!g('fwd').disabled&&
-      g('now').textContent.startsWith('2/3 · '));
-    g('hist-open').click();
+      g('now-sub').textContent.startsWith('2/3 · '));
+    g('now').click();
     const cards=()=>[...g('hist-list').querySelectorAll('.g-hcard')];
-    check('⤢ opens the sheet: every entry a card, the root first, the one showing marked, the one ahead dimmed',!g('hist-sheet').hidden&&cards().length===3&&
+    check('a tap on the name opens the inner-history sheet: every entry a card, the root first, the one showing marked, the one ahead dimmed',!g('hist-sheet').hidden&&cards().length===3&&
       cards()[0].classList.contains('g-hroot')&&cards()[1].getAttribute('aria-current')==='true'&&cards()[2].dataset.ahead==='true'&&
       cards()[1].querySelector('.g-hcard-n').textContent==='2 · showing'&&g('hist-title').textContent==='Inner history · 3');
-    check('the sheet and the strip are whole-card targets: a handle in them is not a handle (no decoration, no hit)',(()=>{const p=textBox(cards()[1],'[ap:LINKA1]');
+    check('the sheet and the header row are whole-card targets: a handle in them is not a handle (no decoration, no hit)',(()=>{const p=textBox(cards()[1],'[ap:LINKA1]');
       return p&&!w.opcHandleLinks.handleAt(p.x,p.y)&&![...w.CSS.highlights.get('opc-handle')].some(r=>g('hist').contains(r.startContainer)||g('hist-sheet').contains(r.startContainer));})());
     cards()[2].click();await settled();
     check('a card in the sheet renders its entry and closes the sheet; nothing dropped',g('hist-sheet').hidden&&hist.state.cursor===2&&last().value.node==='3f3754e2'&&hist.state.entries.length===3);
     g('back').click();await settled();
     await api.openFromPage('[ap:LINKB2]',{node:doc});await settled();
     check('a new handle opened from an earlier entry cuts the entries after it, then appends',hist.state.entries.map(e=>e.handle).join()==='[ap:SEAT01],[ap:LINKA1],[ap:LINKB2]'&&hist.state.cursor===2);
-    // --- the root's pop-up: the cards, the tapped session first; a handle there reroots; a line shows it in Programs
-    g('root').click();
+    // --- the root's pop-up (the name, then the sheet's root card): the cards, the tapped session first; a handle there
+    // reroots; a line shows it in Programs
+    openPos();
     const pos=g('pos'),posCards=()=>[...g('pos-body').querySelectorAll('.g-pos-card')];
-    check('tapping the root opens its pop-up: "Where [ap:SEAT01] sits · 2 sessions", Show, the shared program line once, two cards, the tapped one first with "you came from here"',!pos.hidden&&
+    check('the sheet\'s root card opens the root\'s pop-up: "Where [ap:SEAT01] sits · 2 sessions", Show, the shared program line once, two cards, the tapped one first with "you came from here"',!pos.hidden&&
       g('pos-title').textContent==='Where [ap:SEAT01] sits · 2 sessions'&&g('pos-show').textContent==='Show [ap:SEAT01]'&&g('pos-body').querySelectorAll('.g-pos-program').length===1&&
       posCards().length===2&&posCards()[0].classList.contains('g-pos-active')&&posCards()[0].querySelector('.g-pos-here').textContent==='● you came from here'&&!posCards()[1].querySelector('.g-pos-here'));
     check('each card is its branch: Conductor [ap:TREE01]-031 → Lead seat [ap:SEAT01] with its name and status',posCards()[0].querySelectorAll('.g-pos-line').length===2&&
@@ -135,72 +145,81 @@
     check('opening the pop-up asks the page around once for fresh cards (the snapshot may be old)',JSON.stringify(fx.positions[0])==='["[ap:SEAT01]","cc-seat-31"]');
     const leaf=posCards()[1].querySelector('.g-pos-leaf');leaf.querySelector('.g-pos-name').click();
     check('tapping a line (not its handle) shows that session in Programs (s:id) and closes the pop-up; View keeps its place',fx.reveals.join()==='s:cc-seat-32'&&pos.hidden&&hist.state.cursor===2);
-    g('root').click();
+    openPos();
     g('pos-show').click();await settled();
-    check('Show goes back to the root without dropping the entries',hist.state.cursor===0&&hist.state.entries.length===3&&last().value.node==='[ap:SEAT01]'&&pos.hidden);
-    g('root').click();await sleep(20);
+    check('Show goes back to the root without dropping the entries (the sheet closed too)',hist.state.cursor===0&&hist.state.entries.length===3&&last().value.node==='[ap:SEAT01]'&&pos.hidden&&g('hist-sheet').hidden);
+    openPos();await sleep(20);
     const conductorLine=posCards()[1].querySelector('.g-pos-line'),h=textBox(conductorLine,'[ap:TREE01]');
     check('the pop-up\'s handles are live: decorated and hit by handle-links',!!h&&w.opcHandleLinks.handleAt(h.x,h.y)?.handle==='[ap:TREE01]');
     fx.position=PROGRAM_ROOT;tapAt(h.x,h.y);await until(()=>hist.state.entries.length===1&&hist.root().handle==='[ap:TREE01]'&&hist.root().kind==='program'&&!api.state.busy,'reroot at program');
     check('a handle tapped in a card reroots there (the pop-ups close), its card\'s session the new root\'s active one; a program root asks the page around',
       pos.hidden&&hist.root().active==='cc-cond-32'&&JSON.stringify(fx.positions.at(-1))==='["[ap:TREE01]","cc-cond-32"]'&&last().value.node==='[ap:TREE01]');
-    check('a program root\'s widget: real node name, program title and Conductor count secondary',g('root').querySelector('.g-hcard-title').textContent==='[ap:TREE01] 📋 The node called [ap:TREE01] #prog-tag'&&
-      g('root').querySelector('.g-hcard-sub').textContent.includes('Program · MCI · single server · 32 Conductors')&&g('root').dataset.kind==='program');
-    g('root').click();await sleep(10);
+    check('a program root: real node name, program title and Conductor count secondary',rootCard().title==='[ap:TREE01] 📋 The node called [ap:TREE01] #prog-tag'&&
+      rootCard().sub.includes('Program · MCI · single server · 32 Conductors')&&g('now').dataset.kind==='program'&&g('now').title.includes('32 Conductors'));
+    openPos();await sleep(10);
     check('its pop-up: "Program [ap:TREE01] · 32 Conductors", 8 cards, "… 24 more Conductors"',g('pos-title').textContent==='Program [ap:TREE01] · 32 Conductors'&&posCards().length===8&&
       g('pos-body').querySelector('.g-pos-more').textContent==='… 24 more Conductors in Programs');
     const rootHandle=textBox(g('pos-body').querySelector('.g-pos-program'),'[ap:TREE01]');const before=fx.renders.length;tapAt(rootHandle.x,rootHandle.y);await settled();
     check('the root\'s own handle in its pop-up shows the root again (no new root, nothing wiped)',hist.state.entries.length===1&&hist.root().handle==='[ap:TREE01]'&&fx.renders.length===before+1&&pos.hidden);
     // --- a freestanding quick worker: the forest line, its Manager Session
     await api.openHandle('[ap:FREE01]','node',{from:'programs',active:'cc-free',position:{...FREE,cards:[{...FREE.cards[0],active:true}]}});await settled();
-    g('root').click();
+    openPos();
     check('a freestanding quick worker: "Quick workers and helpers", its card, "for Manager-Session-208"',g('pos-body').querySelector('.g-pos-program').textContent==='Quick workers and helpers'&&
-      posCards().length===1&&posCards()[0].textContent.includes('for Manager-Session-208')&&g('root').querySelector('.g-hcard-title').textContent==='[ap:FREE01] 📋 The node called [ap:FREE01] #prog-tag');
-    g('pos-close').click();
+      posCards().length===1&&posCards()[0].textContent.includes('for Manager-Session-208')&&g('now-title').textContent==='[ap:FREE01] 📋 The node called [ap:FREE01] #prog-tag');
+    g('pos-close').click();g('hist-close').click();
     // --- roots from elsewhere: a tap in Chat that is a socket, a plain Anchor Point, a pasted UUID, a Dock, a spec
     fx.position=TWO;await api.openHandle('[ap:SEAT01]','node',{from:'outside',where:'Chat'});
     await until(()=>hist.root().kind==='socket','lookup');await settled();
     check('a socket tapped in Chat: a fresh root, its position looked up through the page around, no active card',hist.state.entries.length===1&&hist.root().from==='outside'&&
-      JSON.stringify(fx.positions.at(-1))==='["[ap:SEAT01]",null]'&&(g('root').click(),true)&&!g('pos-body').querySelector('.g-pos-active'));
-    g('pos-close').click();
+      JSON.stringify(fx.positions.at(-1))==='["[ap:SEAT01]",null]'&&(openPos(),true)&&!g('pos-body').querySelector('.g-pos-active'));
+    g('pos-close').click();g('hist-close').click();
     fx.position=()=>null;
     await api.openHandle('[ap:PLAIN1]','node',{from:'outside',where:'Chat'});await settled();await until(()=>hist.root().lookup==='done','plain lookup');
     check('a plain Anchor Point from Chat: ⌂ its handle, its node\'s full name; the pop-up says tapped in Chat · not a listed session\'s socket',hist.root().kind==='node'&&
-      g('root').querySelector('.g-hcard-title').textContent==='[ap:PLAIN1] 📋 The node called [ap:PLAIN1] #prog-tag'&&g('root').querySelector('.g-hcard-sub').textContent.startsWith('Body of [ap:PLAIN1]')&&
-      (g('root').click(),true)&&g('pos-body').querySelector('.g-pos-status').textContent==='tapped in Chat · not a listed session\'s socket');
-    g('pos-close').click();
+      rootCard().title==='[ap:PLAIN1] 📋 The node called [ap:PLAIN1] #prog-tag'&&rootCard().sub.startsWith('Body of [ap:PLAIN1]')&&g('now-sub').textContent.startsWith('Body of [ap:PLAIN1]')&&
+      (openPos(),true)&&g('pos-body').querySelector('.g-pos-status').textContent==='tapped in Chat · not a listed session\'s socket');
+    g('pos-close').click();g('hist-close').click();
+    g('menu-open').click();g('menu-paste').click();
+    check('⋯ → Paste a handle or spec…: its panel dropped under the header row, the handle box and the spec box in it',!g('paste').hidden&&g('menu').hidden&&
+      g('paste').querySelector('.g-sheet-panel').getBoundingClientRect().top>=g('hist-nav').getBoundingClientRect().bottom&&g('handle').getClientRects().length>0&&g('spec').getClientRects().length>0);
     g('handle').value='3f3754e2-1111-4222-8333-444455556666';d.querySelector('[data-how="node"]').click();g('handle-render').click();await settled();
-    check('a pasted whole UUID: a fresh root named by the node, source handle shown as its 8 hex, "pasted"',hist.state.entries.length===1&&g('root').querySelector('.g-hcard-title').textContent.startsWith('3f3754e2-1111-4222-8333-444455556666 📋')&&
-      hist.root().from==='pasted'&&last().value.node==='3f3754e2-1111-4222-8333-444455556666');
-    g('dock-box').open=true;g('dock').querySelector('.g-pleaf').click();await settled();
-    check('a Dock picked in View: a fresh root saying what was chosen (⌂ Dock · its name), compact on the phone',hist.state.entries.length===1&&hist.root().kind==='pick'&&
-      g('root').querySelector('.g-hcard-title').textContent==='🎙️ TRANSCRIPTION PANE #wfy-ns--fav'&&g('root').querySelector('.g-hcard-sub').textContent.startsWith('Dictation and Manager conversations · picked in View · Dock')&&
+    check('a pasted whole UUID: a fresh root named by the node, source handle shown as its 8 hex, "pasted"; the panel closed',hist.state.entries.length===1&&rootCard().title.startsWith('3f3754e2-1111-4222-8333-444455556666 📋')&&
+      hist.root().from==='pasted'&&last().value.node==='3f3754e2-1111-4222-8333-444455556666'&&g('paste').hidden);
+    g('menu-open').click();g('menu-docks').click();
+    check('⋯ → Docks: the Docks\' sheet, the favorite Docks in it',g('menu').hidden&&!g('psheet').hidden&&g('psheet-title').textContent==='Favorite Docks'&&g('psheet-list').querySelectorAll('.g-pleaf').length===1);
+    g('psheet-list').querySelector('.g-pleaf').click();await settled();
+    check('a Dock picked in View: a fresh root saying what was chosen (⌂ Dock · its name), compact on the phone; the sheet closed',hist.state.entries.length===1&&hist.root().kind==='pick'&&g('psheet').hidden&&
+      rootCard().title==='🎙️ TRANSCRIPTION PANE #wfy-ns--fav'&&rootCard().sub.startsWith('Dictation and Manager conversations · picked in View · Dock')&&
       JSON.stringify(last())==='{"kind":"parcel","value":{"dock":"[ap:DOCK01]"},"options":{"headings_only":true,"include_rows":true}}');
-    g('root').click();
+    openPos();
     check('its pop-up: Dock, its name, "chosen in View" with the handle; Show it',g('pos-title').textContent==='Dock'&&g('pos-show').textContent==='Show it'&&
       g('pos-body').textContent.includes('chosen in View · {"dock":"[ap:DOCK01]"}'));
-    g('pos-close').click();
+    g('pos-close').click();g('hist-close').click();
+    g('menu-open').click();g('menu-groups').click();
+    check('⋯ → Slice groups: the slice groups\' sheet',!g('psheet').hidden&&g('psheet-title').textContent==='Slice groups'&&g('psheet-list').querySelectorAll('.g-pleaf').length===1);
+    g('psheet-list').querySelector('.g-pleaf').click();await settled();
+    check('a slice group picked: a fresh root, labelled Slice group (one term), never Group',hist.root().pick==='group'&&api.state.held.label==='Slice group · opc · pane slice group'&&last().value.group==='grp-1a2b3c4d');
     await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();
-    g('spec-box').open=true;g('spec').value='{"tags":["opc-pane"],"root":"25a49a99"}';g('spec-render').click();await settled();
-    check('a spec sent as Parcel: a fresh root (the Dock\'s history wiped), the actual spec before its source',hist.state.entries.length===1&&g('root').querySelector('.g-hcard-title').textContent==='{"tags":["opc-pane"],"root":"25a49a99"}'&&
-      g('root').querySelector('.g-hcard-sub').textContent.startsWith('picked in View · Parcel'));
+    api.menuAct('paste');g('spec').value='{"tags":["opc-pane"],"root":"25a49a99"}';g('spec-render').click();await settled();
+    check('a spec sent as Parcel: a fresh root (the earlier history wiped), the actual spec before its source',hist.state.entries.length===1&&rootCard().title==='{"tags":["opc-pane"],"root":"25a49a99"}'&&
+      rootCard().sub.startsWith('picked in View · Parcel')&&g('paste').hidden);
     // --- a conversation turn: the handle tapped in a Manager's message roots the history at that turn
     const TURN={session:{kind:'manager',executionId:'cc-mgr-208',title:'Manager-Session-208',label:'Manager'},seq:41,uuid:'u-41',role:'assistant',kind:'assistant',
       call:null,tool:null,part:null,time:Date.UTC(2026,9,22,15,2)/1000};
     fx.position=()=>null;await api.openHandle('[ap:TURN01]','node',{from:'outside',where:'Chat',turn:TURN});await settled();
     const clock=new Date(TURN.time*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'});
     check('a handle tapped in a conversation: the root is that turn — 💬 the session · assistant · its time, the handle and node name below',hist.root().kind==='turn'&&
-      g('root').querySelector('.g-hcard-title').textContent==='[ap:TURN01] 📋 The node called [ap:TURN01] #prog-tag'&&
-      g('root').querySelector('.g-hcard-sub').textContent.includes('💬 Manager-Session-208 · assistant · '+clock)&&g('root').dataset.kind==='turn');
+      rootCard().title==='[ap:TURN01] 📋 The node called [ap:TURN01] #prog-tag'&&
+      rootCard().sub.includes('💬 Manager-Session-208 · assistant · '+clock)&&g('now').dataset.kind==='turn');
     await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();
-    g('root').click();
+    openPos();
     check('its pop-up: Show in conversation, where it was tapped; later entries unchanged',!g('pos-turn').hidden&&g('pos-title').textContent.startsWith('💬 Manager-Session-208')&&
       g('pos-body').textContent.includes('tapped in the Manager\'s conversation · its assistant')&&hist.state.entries.length===2);
     g('pos-turn').click();
     check('Show in conversation hands the turn back to the page around (session, position, kind) and closes the pop-up',fx.turns.length===1&&fx.turns[0].seq===41&&
-      fx.turns[0].session.executionId==='cc-mgr-208'&&fx.turns[0].uuid==='u-41'&&g('pos').hidden);
+      fx.turns[0].session.executionId==='cc-mgr-208'&&fx.turns[0].uuid==='u-41'&&g('pos').hidden&&g('hist-sheet').hidden);
     await load();await settled();
-    check('a reload keeps the turn root, name first and source retained',hist.root().kind==='turn'&&hist.root().turn.seq===41&&g('root').querySelector('.g-hcard-title').textContent.startsWith('[ap:TURN01] 📋')&&g('root').title.includes('💬 Manager-Session-208'));
+    check('a reload keeps the turn root, name first and source retained',hist.root().kind==='turn'&&hist.root().turn.seq===41&&rootCard().title.startsWith('[ap:TURN01] 📋')&&rootCard().tip.includes('💬 Manager-Session-208'));
     // --- reload: the same history, the same entry shown again (one render), the root's kind kept
     fx.position=TWO;await api.openHandle('[ap:SEAT01]','node',{from:'programs',active:'cc-seat-31',position:TWO});await settled();
     await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();await api.openFromPage('[ap:LINKB2]',{node:doc});await settled();
@@ -209,7 +228,7 @@
     await load();await until(()=>fx.renders.length===count+1&&!api.state.busy,'restored render');
     check('a reload keeps the history: 3 entries, entry 2 current and rendered once, the root\'s kind, active session and cards',hist.state.entries.length===3&&hist.state.cursor===1&&
       last().value.node==='[ap:LINKA1]'&&fx.renders.length===count+1&&hist.root().kind==='socket'&&hist.root().active==='cc-seat-31'&&
-      g('root').querySelector('.g-hcard-title').textContent==='[ap:SEAT01] 📋 The node called [ap:SEAT01] #prog-tag'&&g('now').textContent.startsWith('2/3 · [ap:LINKA1]')&&fx.positions.length===0);
+      rootCard().title==='[ap:SEAT01] 📋 The node called [ap:SEAT01] #prog-tag'&&g('now-title').textContent.startsWith('[ap:LINKA1]')&&g('now-sub').textContent.startsWith('2/3 · ')&&fx.positions.length===0);
     // --- a handle tapped before the View page loaded: ?handle=…&from=…&active=… is a fresh root, its position looked up
     fx.positions.length=0;await load('handle=%5Bap%3ASEAT01%5D&from=programs&active=cc-seat-32');await until(()=>hist.root()?.lookup==='done'&&!api.state.busy,'url root');
     await hist.settled();await sleep(20);
@@ -223,31 +242,34 @@
       hist.state.entries[1].handle==='[ap:BULK11]'&&hist.state.cursor===49&&stored().entries.length===50&&fx.store.get(KEY).length<=w.opcViewHistory.STORE_MAX);
     // --- a corrupt store is set aside, never a broken page
     fx.store.set(KEY,'{"v":1,"entries":[{"id":"x"}]');await load();
-    check('an unreadable stored history: no root rows (Recent roots may still offer the list), no error, the page works',g('hist-row').hidden&&g('hist-nav').hidden&&!fx.errors.length&&(g('handle').value='[ap:AFTER1]',g('handle-render').click(),true));
+    check('an unreadable stored history: no header row, the empty View (Recent roots offered from the list), no error, the page works',g('hist-nav').hidden&&g('hist').hidden&&!g('empty').hidden&&
+      !fx.errors.length&&(g('empty-paste').click(),!g('paste').hidden)&&(g('handle').value='[ap:AFTER1]',g('handle-render').click(),true));
     await settled();check('… and the next root starts a fresh one',hist.state.entries.length===1&&stored().entries[0].handle==='[ap:AFTER1]');
     // --- 390 px: no sideways page, thumb-sized strip controls; glare lifts the strip's small print
     await api.openFromPage('[ap:LINKA1]',{node:doc});await settled();
     const noSideways=()=>d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&d.body.scrollWidth<=d.body.clientWidth+1;
-    const strip=[g('root'),g('hist-open'),g('back'),g('now'),g('fwd'),g('menu-open'),g('max'),g('roots-open')];
-    check('at 390 px: no sideways page; root card and ⤢ ≥ 44 px, ‹ › the current entry, ⋯, maximize and Recent roots ≥ 36 px; the strip is three rows ('+Math.round(g('hist').getBoundingClientRect().height)+' px)',
-      noSideways()&&strip.slice(0,2).every(b=>b.getBoundingClientRect().height>=44)&&strip.slice(2).every(b=>b.getBoundingClientRect().height>=36)&&g('hist').getBoundingClientRect().height<=140&&
-      g('max').getBoundingClientRect().right>=g('now').getBoundingClientRect().right&&g('roots').getBoundingClientRect().top>=g('hist-nav').getBoundingClientRect().bottom);
-    g('hist-open').click();
+    const strip=[g('back'),g('now'),g('fwd'),g('menu-open'),g('max')],top=b=>b.getBoundingClientRect().top;
+    check('at 390 px: no sideways page; one header row ‹ the name › ⋯ maximize, every button a thumb\'s height (≥ 44 px), all on one line; 🕘 left to ⋯ (no room for it) ('+Math.round(g('hist').getBoundingClientRect().height)+' px)',
+      noSideways()&&strip.every(b=>b.getBoundingClientRect().height>=44&&Math.abs(top(b)-top(strip[0]))<1)&&g('hist').getBoundingClientRect().height<=50&&
+      g('max').getBoundingClientRect().right>=g('now').getBoundingClientRect().right&&cs('#g-roots-open','display')==='none'&&!d.querySelector('#g-hist-row,#g-roots,#g-root,#g-hist-open,#g-ctl'));
+    g('now').click();
     const sheet=g('hist-sheet').querySelector('.g-sheet-panel').getBoundingClientRect();
     check('the sheet is near full screen over View',sheet.height>=w.innerHeight*0.85&&sheet.width>=w.innerWidth*0.9);
     g('hist-close').click();
     const normal=cs('.g-hcard-sub','fontSize');w.opcGlare.apply(true);await sleep(10);
-    check('glare: the strip\'s small print and the cards\' source line bright and larger ('+normal+' → '+cs('.g-hcard-sub','fontSize')+')',cs('.g-hcard-sub','fontSize')==='14px'&&cs('.g-hcard-sub','color')==='rgb(225, 233, 245)'&&
-      cs('.g-hcard-source','fontSize')==='14px'&&cs('.g-hcard-source','color')==='rgb(225, 233, 245)'&&cs('#g-now','fontSize')==='15.5px');
+    check('glare: the header row\'s name and small print and the cards\' source line bright and larger ('+normal+' → '+cs('.g-hcard-sub','fontSize')+')',cs('.g-hcard-sub','fontSize')==='14px'&&cs('.g-hcard-sub','color')==='rgb(225, 233, 245)'&&
+      cs('.g-hcard-source','fontSize')==='14px'&&cs('.g-hcard-source','color')==='rgb(225, 233, 245)'&&cs('.g-now-title','fontSize')==='15.5px'&&cs('.g-now-sub','fontSize')==='14px'&&cs('.g-now-sub','color')==='rgb(225, 233, 245)');
     w.opcGlare.apply(false);
-    // --- Recent roots (the outer history): row 3 under ‹ ›, its list dropped down over the document, a card back to its root, a note
+    // --- Recent roots (the outer history): ⋯'s first item on a phone, its list dropped down under the header row over the
+    // document, a card back to its root, a note
     await hist.settled();await sleep(30);
     const listed=fx.roots.db.roots.length,rcards=()=>[...g('roots-list').querySelectorAll('.g-rcard')];
-    check('row 3: 🕘 Recent roots · '+listed+' (every root this test opened, from the store)',listed>=5&&!g('roots').hidden&&g('roots-count').textContent==='· '+listed);
-    g('roots-open').click();await until(()=>!g('roots-panel').hidden&&rcards().length===listed,'Recent roots dropped down');
+    check('🕘 Recent roots · '+listed+' (every root this test opened, from the store): on a phone ⋯\'s first item',listed>=5&&g('roots-open').getAttribute('aria-label')==='Recent roots · '+listed&&
+      g('menu').querySelector('[role^="menuitem"]')===g('menu-roots'));
+    g('menu-open').click();g('menu-roots').click();await until(()=>!g('roots-panel').hidden&&rcards().length===listed,'Recent roots dropped down');
     const panel=g('roots-panel').querySelector('.g-sheet-panel').getBoundingClientRect();
-    const rowBottom=g('roots').getBoundingClientRect().bottom,wide=Math.max(...rcards().map(c=>c.scrollWidth-c.clientWidth));
-    check('the list drops down from row 3 over the document (panel '+Math.round(panel.top)+'–'+Math.round(panel.bottom)+' px, row 3 ends at '+Math.round(rowBottom)+', the frame '+w.innerHeight+'), no sideways page or card ('+wide+')',
+    const rowBottom=g('hist-nav').getBoundingClientRect().bottom,wide=Math.max(...rcards().map(c=>c.scrollWidth-c.clientWidth));
+    check('the list drops down under the header row over the document (panel '+Math.round(panel.top)+'–'+Math.round(panel.bottom)+' px, the row ends at '+Math.round(rowBottom)+', the frame '+w.innerHeight+'), no sideways page or card ('+wide+')',
       panel.top>=rowBottom&&panel.bottom<=w.innerHeight+1&&noSideways()&&wide<=1);
     check('one card per root, the root on screen first and marked, its badge '+rcards()[0].querySelector('.g-rdepth')?.textContent+' = its '+hist.state.entries.length+' entries, a badge on each',
       rcards()[0].getAttribute('aria-current')==='true'&&rcards()[0].querySelector('.g-rdepth').textContent===String(hist.state.entries.length)&&rcards().every(c=>c.querySelector('.g-rdepth')));
@@ -256,7 +278,7 @@
     await until(()=>g('roots-panel').hidden&&w.opcViewHistory.rootKey(hist.root())===key&&!api.state.busy,'a card picked');
     check('a card goes back to that root: the list folds, the root rendered at where it stood',g('roots-panel').hidden&&w.opcViewHistory.rootKey(hist.root())===key&&
       fx.roots.log.at(-1).op==='open'&&fx.roots.log.at(-1).key===key);
-    g('roots-open').click();await until(()=>!g('roots-panel').hidden&&rcards().length,'the list again');
+    hist.openRoots();await until(()=>!g('roots-panel').hidden&&rcards().length,'the list again');
     rcards()[0].querySelector('[data-act="note"]').click();
     const area=g('roots-list').querySelector('textarea');
     check('📝 Note opens its box inside the card, focused, at 16 px (no iOS zoom)',!!area&&d.activeElement===area&&cs(area,'fontSize')==='16px');
@@ -296,26 +318,26 @@
     await until(()=>g('roots-panel').hidden,'a plain tap on the note picks its card');
     check('a plain tap on the note still picks its card (the whole card is the target)',g('roots-panel').hidden);
     g('roots-close').click();
-    // --- maximize: only ‹ the current entry › and the document; the page around asked for the whole screen; the same button restores
+    // --- maximize: only the header row and the document; the page around asked (/m keeps its text box); the same button restores
     const gone=sel=>cs(sel,'display')==='none';
     g('max').click();await sleep(30);
-    check('maximize: the root widget, Recent roots and the Controls away, ‹ › kept and naming the root at the root, the document right under it; /m asked for the whole screen',
-      d.documentElement.dataset.viewMax==='true'&&gone('#g-hist-row')&&gone('#g-roots')&&gone('#g-ctl')&&!gone('#g-hist-nav')&&fx.max.at(-1)===true&&
+    check('maximize: the header row kept (‹ the name › ⋯ restore), the document right under it; the page around asked',
+      d.documentElement.dataset.viewMax==='true'&&!gone('#g-hist-nav')&&fx.max.at(-1)===true&&
       g('max').getAttribute('aria-pressed')==='true'&&g('scroll').getBoundingClientRect().top-g('hist-nav').getBoundingClientRect().bottom<=12&&noSideways());
-    // --- ⋯ on the kept row: every control one tap away without leaving Maximized
-    const menuItems=()=>[...g('menu').querySelectorAll('[role^="menuitem"]')].filter(b=>!b.hidden),label=b=>b.querySelector('.g-menu-label').textContent;
-    check('maximized: ⋯ on the kept row, just left of the restore button, a thumb\'s size',!gone('#g-menu-open')&&g('menu-open').getBoundingClientRect().height>=36&&
+    // --- ⋯ on the header row: every control one tap away without leaving Maximized, each its own sheet or panel
+    const menuItems=()=>[...g('menu').querySelectorAll('[role^="menuitem"]')].filter(b=>b.getClientRects().length),label=b=>b.querySelector('.g-menu-label').textContent;
+    check('maximized: ⋯ on the header row, just left of the restore button, a thumb\'s size',!gone('#g-menu-open')&&g('menu-open').getBoundingClientRect().height>=44&&
       g('menu-open').getBoundingClientRect().width>=44&&g('menu-open').getBoundingClientRect().right<=g('max').getBoundingClientRect().left+1);
     g('menu-open').click();await sleep(20);
-    const menuPanel=g('menu').querySelector('.g-sheet-panel').getBoundingClientRect();
-    check('⋯ drops its menu under the row, inside the frame, every item a thumb\'s height ('+menuItems().map(label).join(', ')+')',!g('menu').hidden&&
-      g('menu-open').getAttribute('aria-expanded')==='true'&&['Recent roots','Docks','Slice groups','Source','Copy MD','Refresh','Controls'].every(n=>menuItems().map(label).includes(n))&&
-      menuItems().map(label).includes('Where it lives')===!!api.nodeHandle()&&
+    const menuPanel=g('menu').querySelector('.g-sheet-panel').getBoundingClientRect(),ORDER=['Recent roots','Docks','Slice groups','Paste a handle or spec…','Where it lives','Find','Source','Copy MD','Refresh','Options…'];
+    check('⋯ drops its menu under the row, inside the frame: where to go, a line, then this view, in that order, every item a thumb\'s height ('+menuItems().map(label).join(', ')+')',!g('menu').hidden&&
+      g('menu-open').getAttribute('aria-expanded')==='true'&&JSON.stringify(menuItems().map(label))===JSON.stringify(ORDER)&&!!api.nodeHandle()&&
+      g('menu').querySelector('.g-menu-sep').previousElementSibling===g('menu-paste')&&!d.querySelector('#g-menu-controls')&&
       menuItems().every(b=>b.getBoundingClientRect().height>=44)&&menuPanel.top>=g('hist-nav').getBoundingClientRect().bottom&&menuPanel.bottom<=w.innerHeight+1&&
-      menuPanel.right<=w.innerWidth+1&&noSideways()&&/leaves maximize/.test(g('menu-controls-note').textContent));
+      menuPanel.right<=w.innerWidth+1&&noSideways());
     g('menu-source').click();await sleep(20);
     check('Source from the menu: the document shows its source, the menu stays open and now offers Rendered',api.state.view==='source'&&!g('menu').hidden&&
-      g('menu-source-label').textContent==='Rendered'&&g('menu-source').getAttribute('aria-checked')==='true'&&g('source').getAttribute('aria-pressed')==='true');
+      g('menu-source-label').textContent==='Rendered'&&g('menu-source').getAttribute('aria-checked')==='true');
     g('menu-source').click();await sleep(20);
     let copied=null;Object.defineProperty(w.navigator,'clipboard',{configurable:true,value:{writeText:async t=>{copied=t;}}});
     g('menu-copy').click();await sleep(20);
@@ -329,18 +351,37 @@
     g('roots-close').click();
     g('menu-open').click();await sleep(20);g('menu').click();await sleep(20);
     check('a tap outside the menu closes it',g('menu').hidden);
-    g('menu-open').click();await sleep(20);g('menu-controls').click();await sleep(30);
-    check('Controls from the menu: Maximized left, the Controls open, the root widget and Recent roots back',g('menu').hidden&&d.documentElement.dataset.viewMax==='false'&&
-      fx.max.at(-1)===false&&!g('ctl-body').hidden&&g('ctl-toggle').getAttribute('aria-expanded')==='true'&&!gone('#g-hist-row')&&!gone('#g-roots'));
-    api.toggleControls(false);g('max').click();await sleep(30);
+    // Each of this view's items reaches its function, still maximized
+    const rendersBefore=fx.renders.length;g('menu-open').click();g('menu-refresh').click();await settled();
+    check('Refresh from the menu: the same request rendered again, the menu closed, still maximized',fx.renders.length===rendersBefore+1&&JSON.stringify(last())===JSON.stringify(fx.renders.at(-2))&&
+      g('menu').hidden&&d.documentElement.dataset.viewMax==='true');
+    g('menu-open').click();g('menu-options').click();await sleep(20);
+    check('Options… from the menu: its panel under the header row, the as-of line naming the document first; still maximized',!g('opts').hidden&&g('menu').hidden&&
+      g('opts').querySelector('.g-sheet-panel').getBoundingClientRect().top>=g('hist-nav').getBoundingClientRect().bottom&&g('asof').textContent.startsWith(api.state.held.label+' · Rendered at ')&&
+      g('headings').getClientRects().length>0&&d.documentElement.dataset.viewMax==='true');
+    g('headings').click();await settled();
+    check('an option applies at once (Headings only: rendered again with it) and the panel stays open',last().options.headings_only===true&&!g('opts').hidden);
+    g('headings').click();await settled();
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(10);
+    check('Escape closes the Options panel',g('opts').hidden);
+    g('menu-open').click();g('menu-find').click();await sleep(20);
+    check('Find from the menu: its bar under the header row, kept while maximized, the query box focused',!g('findbar').hidden&&!gone('#g-findbar')&&d.activeElement===g('find')&&
+      g('findbar').getBoundingClientRect().top>=g('hist-nav').getBoundingClientRect().bottom-1&&d.documentElement.dataset.viewMax==='true');
+    g('find').value='Body';g('find').dispatchEvent(new w.Event('input',{bubbles:true}));await sleep(20);
+    check('typing finds in the source: Source shown, the first match counted ('+g('count').textContent+')',api.state.view==='source'&&/^1 \/ \d+$/.test(g('count').textContent));
+    g('find-close').click();await sleep(20);
+    check('Done closes Find: the bar gone, the query cleared, back to Rendered',g('findbar').hidden&&api.state.view==='rendered'&&!api.state.find.query);
+    g('menu-open').click();g('menu-where').click();await sleep(20);
+    check('Where it lives from the menu: the ancestors pop-up for the node on screen',!g('anc').hidden&&g('menu').hidden&&g('anc-title').textContent.startsWith('Where '));
+    g('anc-close').click();
     g('max').click();await sleep(30);
-    check('… and the same button, in the same place, brings everything back',d.documentElement.dataset.viewMax==='false'&&!gone('#g-hist-row')&&!gone('#g-roots')&&
+    check('… and the same button, in the same place, brings everything back',d.documentElement.dataset.viewMax==='false'&&
       fx.max.at(-1)===false&&g('max').getAttribute('aria-pressed')==='false');
     // --- concise cards: a wrapping name, one description line and one source/action line, at most 256 characters each
-    const stripHeight=g('hist-row').getBoundingClientRect().height,longName='START '+ 'long root name '.repeat(60)+' END #tag';
+    const stripHeight=g('hist-nav').getBoundingClientRect().height,longName='START '+ 'long root name '.repeat(60)+' END #tag';
     fx.md=()=> '# '+longName+'\n\nDescription first '+ 'about this report '.repeat(40)+' LAST DESCRIPTION\n';
     await api.openHandle('[ap:LONG01]','node',{from:'outside',where:'Chat',turn:TURN});await settled();await hist.settled();
-    g('roots-open').click();await sleep(20);
+    hist.openRoots();await sleep(20);
     const named=rcards()[0],title=named.querySelector('.g-hcard-title'),desc=named.querySelector('.g-hcard-sub'),source=named.querySelector('.g-hcard-source');
     check('Recent roots at 390×844: name and description ≤256 characters, smart middle ellipsis keeps both ends; description then conversation source',
       w.innerWidth===390&&w.innerHeight===844&&Array.from(title.textContent).length<=256&&title.textContent.startsWith('START ')&&title.textContent.endsWith(' END #tag')&&title.textContent.includes('…')&&
@@ -351,13 +392,13 @@
     check('source, digging, when/device share one truncated line beside Note/✕, full text retained on hover',
       !named.querySelector('.g-rcard-at,.g-rcard-when')&&source.parentElement.classList.contains('g-rcard-foot')&&cs(source,'whiteSpace')==='nowrap'&&
       source.title===source.textContent&&source.title.includes('phone')&&source.getBoundingClientRect().height<=parseFloat(cs(source,'lineHeight'))+1);
-    check('the strip has not grown taller for the long name and description',g('hist-row').getBoundingClientRect().height===stripHeight);
-    g('roots-close').click();g('hist-open').click();
+    check('the header row has not grown taller for the long name and description',g('hist-nav').getBoundingClientRect().height===stripHeight);
+    g('roots-close').click();g('now').click();
     const inner=cards()[0];check('inner-history root card: the same name, description, source order, wrapping allowed',
       inner.querySelector('.g-hcard-title').textContent===title.textContent&&inner.querySelector('.g-hcard-sub').textContent===desc.textContent&&source.textContent.startsWith(inner.querySelector('.g-hcard-source').textContent));
     g('hist-close').click();
     fx.roots.handle('POST',{op:'visit',key:'node:ap:OLDONE',root:{id:1,handle:'[ap:OLDONE]',how:'node',root:true},device:'desktop'});
-    await hist.readOuter();await hist.metadataSettled();g('roots-open').click();await sleep(20);
+    await hist.readOuter();await hist.metadataSettled();hist.openRoots();await sleep(20);
     g('roots-filter').value='Backfilled description';g('roots-filter').dispatchEvent(new w.Event('input',{bubbles:true}));
     check('an old nameless card is backfilled and persisted without opening it; the filter matches its description',rcards().length===1&&
       rcards()[0].querySelector('.g-hcard-title').textContent==='Previously nameless report'&&fx.roots.db.roots.find(r=>r.key==='node:ap:OLDONE').entries[0].metadataVersion===1);
@@ -405,7 +446,7 @@
     hist.closeRoots();hist.openSheet();await sleep(20);
     check('desktop: inner-history cards contain every child too',scrolls('hist-list')&&!containment(cards()).length&&caps(cards())&&oneLine(cards()));
     g('hist-close').click();frame.style.width='390px';d.documentElement.dataset.viewEmbed='phone';await sleep(20);
-    check('both strip rows stay their short-name height after long names, descriptions, sources and many entries',g('hist-row').getBoundingClientRect().height===stripHeight&&g('hist-nav').getBoundingClientRect().height===36);
+    check('the header row stays its one-row thumb height after long names, descriptions, sources and many entries',g('hist-nav').getBoundingClientRect().height===stripHeight&&stripHeight===44);
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

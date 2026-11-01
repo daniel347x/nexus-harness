@@ -143,3 +143,93 @@ test('the rounds engine: unread only through reads, never by being on screen; no
   const previous=await reads.setMany({[key('r2')]:true});
   assert.equal(count({reads}).total,0);assert.deepEqual(plain(previous),{[key('r2')]:null});
 });
+
+// ---- the single-document shape (view-saved, the first; U2's marks next): one document of valued entries, read whole.
+function documentServer({status=200}={}) {
+  const entries={},requests=[];let revision=0,fail=null,hold=null;
+  const doc=()=>({schemaVersion:1,kind:'view-saved',revision:String(revision),entries:JSON.parse(JSON.stringify(entries))});
+  async function fetch(url,init={}) {
+    const u=new URL(url,'http://pane.test');requests.push({method:init.method || 'GET',url:u.pathname+u.search,body:init.body?JSON.parse(init.body):null});
+    if(hold)await hold;
+    const reply=(code,data)=>({ok:code<400,status:code,text:async()=>JSON.stringify(data)});
+    if(status!==200)return reply(status,{schemaVersion:1,status:'missing',error:'no such route'});
+    if(fail)return reply(fail,{schemaVersion:1,status:'read-failure',error:'store write failed'});
+    if((init.method || 'GET')==='GET') {
+      if(u.searchParams.get('rev')===String(revision))return reply(200,{schemaVersion:1,kind:'view-saved',revision:String(revision),unchanged:true});
+      return reply(200,doc());
+    }
+    for(const [k,v] of Object.entries(JSON.parse(init.body).set)){if(v===null)delete entries[k];else entries[k]={...v,saved:v.saved ?? 300};}
+    revision++;return reply(200,doc());
+  }
+  return {fetch,requests,entries,set fail(v){fail=v;},set hold(v){hold=v;},bump(){revision++;}};
+}
+const VIEW='view:node:ap:ROOT01',trailOf=(...h)=>[{id:1,root:true,handle:'[ap:ROOT01]'},...h.map((x,i)=>({id:i+2,handle:x}))];
+
+test('a single-document kind reads its whole document at once; get answers copies; the round-reads client is untouched',async()=>{
+  const fake=documentServer();fake.entries[VIEW]={entries:trailOf('[ap:A1]'),cursor:1,note:'',saved:100};
+  const {marks}=load(fake),saved=marks.kind('view-saved');let notices=0;saved.subscribe(()=>notices++);
+  assert.equal(saved.shape,'document');assert.equal(saved.available,false);
+  assert.equal(typeof saved.watch,'undefined','no conversation to watch');
+  await settle();
+  assert.equal(saved.available,true);assert.ok(notices>=1);
+  assert.deepEqual(fake.requests.map(r=>r.url),['/api/marks/view-saved'],'one read, no query');
+  assert.equal(saved.has(VIEW),true);assert.deepEqual(plain(saved.keys()),[VIEW]);
+  const got=saved.get(VIEW);got.cursor=0;
+  assert.equal(saved.get(VIEW).cursor,1,'get answers a copy');assert.equal(saved.get('view:node:ap:NONE01'),null);
+  assert.deepEqual(plain(saved.entries()),{[VIEW]:{entries:trailOf('[ap:A1]'),cursor:1,note:'',saved:100}});
+  assert.equal(marks.kind('view-saved'),saved,'one client per kind');
+  assert.equal(marks.kind('round-reads').shape,undefined,'round-reads keeps its sharded client');
+  assert.equal(typeof marks.kind('round-reads').watch,'function');
+});
+
+test('set and remove are optimistic, post {schemaVersion, set}, adopt the reply; rev answers unchanged',async()=>{
+  const fake=documentServer(),{marks}=load(fake),saved=marks.kind('view-saved');await settle();
+  const view={entries:trailOf('[ap:A1]','[ap:B2]'),cursor:2,note:'why',device:'phone'};
+  const done=saved.set(VIEW,view);
+  assert.equal(saved.get(VIEW).cursor,2,'at once');assert.equal(saved.get(VIEW).saved,undefined);
+  assert.equal(await done,true);
+  assert.deepEqual(fake.requests.at(-1),{method:'POST',url:'/api/marks/view-saved',body:{schemaVersion:1,set:{[VIEW]:view}}});
+  assert.equal(saved.get(VIEW).saved,300,'the server\'s value adopted');
+  await saved.refresh();
+  assert.match(fake.requests.at(-1).url,/\?rev=\d+$/);
+  assert.equal(saved.get(VIEW).note,'why','unchanged keeps what it holds');
+  const removing=saved.remove(VIEW);assert.equal(saved.has(VIEW),false,'at once');
+  assert.equal(await removing,true);assert.deepEqual(fake.requests.at(-1).body,{schemaVersion:1,set:{[VIEW]:null}});
+  assert.equal(await saved.remove(VIEW),true,'removing what is not there posts nothing');
+  assert.equal(fake.requests.filter(r=>r.method==='POST').length,2);
+  assert.equal(await saved.set('node:ap:ROOT01',view),false,'a key outside the kind\'s prefix is refused');
+  assert.equal(await saved.set(VIEW,null),false);assert.equal(await saved.set(VIEW,[1]),false);
+});
+
+test('a failed write restores the previous value and says so once; writes stay in order; pending stays on top of a refresh',async()=>{
+  const fake=documentServer(),{marks,ctx}=load(fake),saved=marks.kind('view-saved');await settle();
+  const notes=[];ctx.document.body.append=node=>{notes.push(node);};
+  await saved.set(VIEW,{entries:trailOf(),cursor:0,note:'first'});
+  fake.fail=502;
+  assert.equal(await saved.remove(VIEW),false);
+  assert.equal(saved.get(VIEW).note,'first','rolled back');
+  assert.equal(notes.length,1);assert.match(notes[0].textContent,/^Saved view change not saved: store write failed/);
+  fake.fail=null;
+  let release;fake.hold=new Promise(r=>{release=r;});
+  const one=saved.set(VIEW,{entries:trailOf(),cursor:0,note:'two'}),two=saved.set(VIEW,{entries:trailOf(),cursor:0,note:'three'});
+  const reading=saved.refresh();
+  assert.equal(saved.get(VIEW).note,'three','the later change shows at once');
+  release();fake.hold=null;
+  assert.deepEqual([await one,await two],[true,true]);await reading;
+  const posts=fake.requests.filter(r=>r.method==='POST').slice(-2).map(r=>r.body.set[VIEW].note);
+  assert.deepEqual(posts,['two','three'],'in the order made');
+  assert.equal(saved.get(VIEW).note,'three');
+});
+
+test('a 404 makes a single-document kind unavailable for good; another device\'s change arrives on the cadence',async()=>{
+  const gone=documentServer({status:404}),{marks:m1}=load(gone),saved=m1.kind('view-saved');await settle();
+  assert.equal(saved.available,false);assert.equal(await saved.set(VIEW,{entries:trailOf(),cursor:0}),false);
+  await saved.refresh();assert.equal(gone.requests.length,1,'never asked again');
+  const fake=documentServer(),{marks,timers,listeners}=load(fake),here=marks.kind('view-saved');await settle();
+  let notices=0;here.subscribe(()=>notices++);
+  fake.entries[VIEW]={entries:trailOf(),cursor:0,note:'from the phone',saved:400};fake.bump();
+  timers[0]();await settle();
+  assert.equal(here.get(VIEW).note,'from the phone');assert.ok(notices>=1);
+  listeners.visibilitychange();await settle();
+  assert.match(fake.requests.at(-1).url,/\?rev=/,'becoming visible reads again, with rev');
+});

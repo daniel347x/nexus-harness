@@ -18,37 +18,20 @@ button { min-height: 44px; padding: 8px 12px; cursor: pointer; touch-action: man
 button:disabled { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
 
-/* One screen: the two history rows (always), one thin Controls bar folding the chooser, the document toolbar and the
-   as-of line, the status lines, then the document filling the rest and scrolling inside itself, never the page. */
+/* One screen: the header row, the Find bar while it is open, the status lines, the outline, then the document filling
+   the rest and scrolling inside itself, never the page. Everything else is behind ⋯, each in its own sheet or panel. */
 #g-page { height: 100vh; height: 100svh; max-width: 1100px; margin: auto; display: flex; flex-direction: column; gap: 6px;
   padding: max(8px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
 html[data-glare-follow] #g-page { padding: 4px 2px 2px; }
-/* The Controls bar: a hairline with a small chevron, its word and what it holds, hardly there; the whole width is the
-   target, and a finger's height of it (::before reaches into the gaps above and below without taking layout). Open, its
-   body is the chooser (scrolling inside itself), the toolbar and the as-of line, pushing the document down. */
-#g-ctl { flex: 0 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-#g-ctl-toggle { position: relative; flex: 0 0 auto; display: flex; align-items: center; gap: 6px; width: 100%; height: 22px; min-height: 0; margin: -2px 0; padding: 0 4px;
-  border: 0; border-radius: 6px; background: transparent; color: var(--faint); font-size: 12px; line-height: 1; letter-spacing: .02em; }
-#g-ctl-toggle::before { content: ''; position: absolute; inset: -7px 0; }
-#g-ctl-toggle::after { content: ''; flex: 1; min-width: 12px; height: 1px; background: var(--line); }
-#g-ctl-toggle:hover, #g-ctl-toggle[aria-expanded="true"] { color: var(--dim); }
-.g-ctl-chev { display: inline-block; width: 1em; text-align: center; transition: transform .12s; }
-#g-ctl-toggle[aria-expanded="true"] .g-ctl-chev { transform: rotate(90deg); }
-.g-ctl-label { flex: 0 0 auto; }
-.g-ctl-what { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--faint); font-size: 11px; }
-/* Every fold inside View says it folds, as the Controls bar does: a chevron turning down when open (a flex summary drops
-   the browser's own marker; on WebKit it is hidden, never doubled). */
-:is(#g-pick, .g-picker, #g-spec-box, #g-rows-box) > summary { list-style: none; }
-:is(#g-pick, .g-picker, #g-spec-box, #g-rows-box) > summary::-webkit-details-marker { display: none; }
-:is(#g-pick, .g-picker, #g-spec-box, #g-rows-box) > summary::before { content: '▸'; flex: 0 0 auto; width: 1em; margin-right: -2px; text-align: center; color: var(--dim);
+/* The outline says it folds: a chevron turning down when open (a flex summary drops the browser's own marker; on WebKit it
+   is hidden, never doubled). */
+#g-rows-box > summary { list-style: none; }
+#g-rows-box > summary::-webkit-details-marker { display: none; }
+#g-rows-box > summary::before { content: '▸'; flex: 0 0 auto; width: 1em; margin-right: -2px; text-align: center; color: var(--dim);
   font-size: 15px; font-weight: 400; transition: transform .12s; }
-:is(#g-pick, .g-picker, #g-spec-box, #g-rows-box)[open] > summary::before { transform: rotate(90deg); }
-/* The open Controls scroll inside themselves past --g-ctl-max (the divider below them sets it; 62% of the page until
-   then), so the chooser, toolbar and as-of line never push the document off the screen. */
-#g-ctl-body { flex: 0 1 auto; min-height: 0; max-height: var(--g-ctl-max, 62svh); overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-#g-ctl-body > * { flex-shrink: 0; }
-/* The two dividers (below the open Controls; between the row list and the document): a hairline with an iOS-style grip,
-   26 px tall for a thumb but only 6 px of layout (it overlaps its neighbours' gaps); the whole height is the target. */
+#g-rows-box[open] > summary::before { transform: rotate(90deg); }
+/* The divider between the outline and the document: a hairline with an iOS-style grip, 26 px tall for a thumb but only
+   6 px of layout (it overlaps its neighbours' gaps); the whole height is the target. */
 .g-split { flex: 0 0 auto; position: relative; z-index: 3; height: 26px; margin: -10px 0; display: grid; place-items: center; cursor: row-resize;
   touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; outline: none; }
 .g-split::before { content: ''; position: absolute; left: 6px; right: 6px; top: 50%; height: 1px; background: var(--line); }
@@ -58,32 +41,16 @@ html[data-glare-follow] #g-page { padding: 4px 2px 2px; }
 .g-split.dragging::before, .g-split:focus-visible::before { background: #5d86c4; }
 body.g-dragging { cursor: row-resize; user-select: none; -webkit-user-select: none; }
 #g-asof { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; padding: 0 2px; }
-/* ☀ (the page on its own only): at the toolbar's end. In /m and the desktop pane the page around carries it. */
-#g-glare { flex: 0 0 46px; min-height: 40px; padding: 0; display: grid; place-items: center; border-color: var(--line); border-radius: 10px; background: #1b212c; color: var(--dim); }
-#g-glare svg { width: 22px; height: 22px; }
-#g-glare[aria-pressed="true"] { border-color: #ffe9a3; background: #ffd75e; color: #2a1d00; }
+/* ☀ (the page on its own only): an item at the foot of ⋯, lit while on. In /m and the desktop pane the page around carries it. */
+#g-glare[aria-pressed="true"] .g-menu-icon { color: #ffd75e; }
 html[data-glare-follow] #g-glare { display: none; }
 #g-assets { padding: 8px 10px; border: 1px solid #ff8a7a; border-radius: 8px; background: rgba(255,107,97,.1); color: #ffd0c8; font-size: 14px; white-space: pre-wrap; overflow-wrap: anywhere; }
 
-#g-pick { min-height: 0; border: 1px solid var(--line); border-radius: 10px; background: #1b212c; }
-#g-pick > summary { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 6px 6px 6px 12px; font-size: 15px; cursor: pointer; }
-.g-pick-label { font-weight: 600; }
-#g-current { flex: 1; min-width: 0; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* ⚓ Docks / Groups on the Choose line, and ⤢ on each compact picker: the full-screen pickers, one tap away. */
-.g-pick-full { flex: 0 0 auto; min-height: 36px; padding: 4px 10px; border-color: #5d86c4; background: #1f3050; color: #fff; font-size: 14px; font-weight: 600; }
-.g-pick-full + .g-pick-full { margin-left: -4px; }
-.g-picker-full { flex: 0 0 auto; min-height: 34px; min-width: 44px; padding: 0 10px; font-size: 18px; line-height: 1; }
-.g-pick-body { display: grid; gap: 6px; padding: 0 10px 10px; min-width: 0; }
-.g-pick-body label, #g-options legend { font-size: 13px; color: var(--dim); }
-.g-pick-body small { color: var(--faint); }
-/* The two pickers (view-pickers.js): the Chrome extension's lists. One compact row per entry, never wrapped; the list
-   scrolls both ways inside itself (sideways for a long name), the whole width of the chooser; the indent is the depth,
-   with a faint guide per level. A row is the target (a tap renders, an expander opens its section). */
-.g-picker { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: #151922; }
-.g-picker > summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 10px; font-size: 15px; cursor: pointer; }
-.g-picker-label { font-weight: 600; }
+/* The Paste and Options panels' fields: a label above each, never a fold. */
+:is(#g-paste, #g-opts) label:not(.g-check), #g-options legend { font-size: 13px; color: var(--dim); }
+/* The pickers (view-pickers.js), on their sheets: the Chrome extension's lists, nested by depth with a faint guide per
+   level. A row is the target (a tap renders, an expander opens its section). */
 .g-picker-count { color: var(--dim); font-size: 13px; }
-.g-picker > summary small { flex: 1; min-width: 0; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .g-picker-list { max-height: 52svh; overflow: auto; overscroll-behavior: contain; border-top: 1px solid var(--line); padding: 2px 0; }
 .g-plist { display: flex; flex-direction: column; width: max-content; min-width: 100%; }
 .g-prow { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 0; margin: 0; padding: 5px 12px 5px 8px; border: 0; border-radius: 0;
@@ -102,35 +69,30 @@ html[data-glare-follow] #g-glare { display: none; }
 .g-pnote { color: #ffbdad; font-size: .85em; font-weight: 400; }
 .g-pmark { flex: 0 0 auto; margin-left: 2px; color: #f0d39a; font-size: .9em; }
 .g-pctx { color: var(--dim); }  /* a Dock kept only as the parent of a filter match */
-/* A phone: the pickers run nearly edge to edge (the chooser's own padding given back). */
-@media (max-width: 700px) { .g-picker { margin-inline: -7px; } }
-html[data-glare-follow] .g-picker { margin-inline: -7px; }
 #g-catalog-errors { font-size: 13px; color: #ffbdad; overflow-wrap: anywhere; }
 #g-catalog-errors:empty { display: none; }
-#g-handle-form { display: grid; gap: 6px; min-width: 0; }
+#g-handle-form, #g-spec-box { display: grid; gap: 6px; min-width: 0; }
+#g-spec-box { padding-top: 8px; border-top: 1px solid var(--line); }
 .g-seg { display: flex; gap: 3px; padding: 3px; border: 1px solid var(--line); border-radius: 10px; background: #151922; min-width: 0; }
 .g-seg button { flex: 1 1 0; min-height: 40px; padding: 6px 10px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
 .g-seg button:is([aria-checked="true"], [aria-pressed="true"]) { background: #2d3a4f; color: #fff; font-weight: 600; }
 .g-go { background: #24406a; border-color: #5d86c4; color: #fff; font-weight: 600; }
-#g-spec-box > summary { display: flex; align-items: center; min-height: 44px; font-size: 15px; color: var(--dim); cursor: pointer; }
-#g-spec-box[open] { display: grid; gap: 6px; }
 #g-options { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; margin: 0; padding: 4px 8px 8px; border: 1px solid var(--line); border-radius: 8px; }
 #g-options > :not(legend) { flex: 1 1 140px; }
 .g-check { display: flex; align-items: center; gap: 8px; min-height: 44px; font-size: 15px; color: inherit; }
-.g-pick-body .g-check { color: inherit; }
 .g-check input { flex: 0 0 auto; width: 22px; height: 22px; }
+/* The Paste and Options panels: dropped under the header row, their content scrolling inside if the screen is short. */
+:is(#g-paste, #g-opts) .g-sheet-panel { overflow-y: auto; overscroll-behavior: contain; }
+:is(#g-paste, #g-opts) .g-sheet-panel > * { flex-shrink: 0; }
 
-/* On a phone: Rendered|Source, Copy MD and Refresh on one row, find on the next; wide, all on one row. */
-#g-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
-#g-bar > .g-seg { flex: 0 0 auto; }
-#g-bar > .g-seg button { flex: 0 0 auto; padding: 6px 8px; }
-#g-findbox { flex: 1 1 240px; display: flex; align-items: center; gap: 4px; min-width: 0; }
+/* Find (⋯ → Find): one row under the header row, the query, ‹ count ›, Done. */
+#g-findbar { flex: 0 0 auto; display: flex; align-items: center; gap: 4px; min-width: 0; }
 #g-find { flex: 1 1 auto; }
 #g-prev, #g-next { flex: 0 0 44px; padding: 0; font-size: 21px; }
 #g-count { flex: 0 0 auto; min-width: 3.6em; font-size: 13px; text-align: center; color: var(--dim); }
 #g-count:empty { display: none; }
 #g-count[data-error="true"] { color: #ffbdad; }
-#g-bar > :is(#g-copy, #g-refresh) { flex: 1 0 auto; padding: 8px 10px; }
+#g-find-close { flex: 0 0 auto; padding: 8px 12px; font-weight: 600; }
 
 #g-status { display: grid; gap: 3px; font-size: 13px; color: var(--dim); min-width: 0; overflow-wrap: anywhere; }
 /* Nothing to say: no line, and no gap for it either. */
@@ -169,7 +131,14 @@ html[data-glare-follow] .g-picker { margin-inline: -7px; }
 #g-doc[data-busy="true"] { opacity: .55; }
 #g-more { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; padding: 8px 14px 14px; border-top: 1px solid var(--line); font-size: 13px; color: var(--dim); }
 #g-show-all { font-weight: 600; }
-/* The row list above the document: the extension's own rows (glimpse-md-render.css's .glimpse-md-row-list rules), in a
+/* Nothing shown yet: the main choices as big rows, the menu's own look (an icon, the name, one line saying what it is). */
+#g-empty { display: grid; gap: 6px; padding: 12px; }
+.g-empty-what { margin: 2px 4px 4px; font-size: 15px; font-weight: 600; color: var(--dim); }
+.g-empty-act { display: grid; grid-template-columns: 28px 1fr; column-gap: 8px; align-items: center; width: 100%; min-height: 52px; padding: 8px 12px 8px 6px;
+  border-radius: 10px; background: #1b212c; text-align: left; white-space: normal; font-size: 16px; font-weight: 600; }
+.g-empty-act small { grid-column: 2; display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
+#g-empty-roots-count { font-weight: 400; color: var(--dim); }
+/* The outline above the document: the extension's own rows (glimpse-md-render.css's .glimpse-md-row-list rules), in a
    foldable region whose list scrolls both ways inside itself; a phone keeps both list and document in view. */
 #g-rows-box { flex: 0 0 auto; min-width: 0; border: 1px solid var(--line); border-radius: 10px; background: #14181c; }
 #g-rows-box > summary { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 4px 12px; font-size: 14px; color: var(--dim); cursor: pointer; }
@@ -188,11 +157,10 @@ html[data-glare-follow] #g-rows { max-height: var(--g-rows-max, 22svh); }
 @media (max-width: 700px) { #g-doc { padding: 10px 12px; font-size: 15px; } }
 html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 
-/* History (view-history.js): a three-row strip above the Controls; whole cards are the targets. Row 1 the root widget,
-   where and ⤢ the whole inner history; row 2 ‹ the current entry › with maximize at its right; row 3 Recent roots (the
-   outer history), one button dropping its list down, alone when nothing is shown yet. */
+/* The header row (view-history.js paints it): ‹ · the name of what is on screen (n/N and its description dimmer below)
+   · › · 🕘 (where the row has room) · ⋯ · maximize. Thumb-tall on a touch screen; the name takes what the buttons leave. */
 #g-hist { flex: 0 0 auto; display: grid; gap: 4px; min-width: 0; }
-#g-hist-row, #g-hist-nav, #g-roots { display: flex; align-items: stretch; gap: 4px; min-width: 0; }
+#g-hist-nav { display: flex; align-items: stretch; gap: 4px; min-width: 0; }
 .g-hcard { display: flex; flex-direction: column; gap: 1px; min-width: 0; min-height: 44px; padding: 4px 10px; border: 1px solid var(--line); border-radius: 12px; background: #1b212c;
   text-align: left; white-space: normal; color: inherit; font-size: 14px; line-height: 1.3; }
 .g-hcard > * { flex-shrink: 0; min-width: 0; }
@@ -204,21 +172,30 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-hcard-source { color: var(--faint); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .g-hcard-wrap { white-space: normal; overflow-wrap: anywhere; color: inherit; font-size: 14px; }
 .g-hcard-n { color: var(--faint); font-size: 12px; }
-#g-hist-open { flex: 0 0 52px; padding: 0 6px; border-radius: 12px; font-size: 18px; display: grid; place-items: center; line-height: 1; }
-/* where: the ancestors of the node on screen (a small tree with the node at its foot). */
-#g-where { flex: 0 0 52px; padding: 2px 4px; border-radius: 12px; display: grid; place-items: center; align-content: center; gap: 1px; line-height: 1; color: #cfe0ff; border-color: #4f6b96; }
-#g-where svg { width: 22px; height: 22px; }
-#g-where span { font-size: 11px; color: var(--dim); }
-#g-hist-count { display: block; font-size: 12px; color: var(--dim); }
-#g-back, #g-fwd { flex: 0 0 44px; min-height: 36px; padding: 0; font-size: 21px; border-radius: 10px; }
-#g-now { flex: 1 1 auto; min-width: 0; min-height: 36px; padding: 4px 10px; border-radius: 10px; text-align: left; font-size: 13px; color: var(--dim);
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* Maximize, at the right of row 2 in every mode (the phone page's own maximize icons); pressed while maximized. */
-#g-max { flex: 0 0 44px; min-height: 36px; padding: 0; display: grid; place-items: center; border-radius: 10px; color: var(--dim); }
+#g-back, #g-fwd { flex: 0 0 44px; min-height: 44px; padding: 0; font-size: 21px; border-radius: 10px; }
+/* The name: what is on screen (the root's real name, or the entry dug to), and under it, dimmer, n/N and its description. */
+#g-now { flex: 1 1 auto; min-width: 0; min-height: 44px; padding: 3px 10px; border-radius: 10px; text-align: left; display: flex; flex-direction: column;
+  justify-content: center; gap: 1px; line-height: 1.25; white-space: nowrap; }
+#g-now > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.g-now-title { font-size: 14.5px; font-weight: 600; color: #e4e8ef; }
+.g-now-sub { font-size: 12px; color: var(--dim); }
+.g-now-sub:empty { display: none; }
+#g-now:is([data-kind="socket"], [data-kind="program"]) { border-color: #8a72c8; background: #221d33; }
+#g-now[data-kind="turn"] { border-color: #4f9a7a; background: #1a2a25; }
+#g-now[data-kind="pick"], #g-now[data-kind="node"] { border-color: #4f6b96; background: #1c2535; }
+/* 🕘 Recent roots, beside ⋯ where the row has room (an iPad, the desktop column); on a phone it is ⋯'s first item. */
+#g-roots-open { flex: 0 0 auto; min-width: 44px; min-height: 44px; padding: 0 8px; display: flex; align-items: center; justify-content: center; gap: 4px;
+  border-radius: 10px; font-size: 13px; color: var(--dim); }
+.g-roots-icon { font-size: 17px; line-height: 1; }
+#g-roots-open[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
+#g-roots-open:is([data-status="missing"], [data-status="error"]) #g-roots-count { color: var(--running-text); }
+@media (max-width: 599px) { #g-roots-open { display: none; } }
+/* Maximize, at the right of the header row in every mode (the phone page's own maximize icons); pressed while maximized. */
+#g-max { flex: 0 0 44px; min-height: 44px; padding: 0; display: grid; place-items: center; border-radius: 10px; color: var(--dim); }
 #g-max svg { width: 19px; height: 19px; }
 #g-max[aria-pressed="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
 /* ⋯ View's menu, just left of maximize on the same row, so it stays in every mode; lit while its menu is open. */
-#g-menu-open { flex: 0 0 44px; min-height: 36px; padding: 0; display: grid; place-items: center; border-radius: 10px; color: var(--dim); }
+#g-menu-open { flex: 0 0 44px; min-height: 44px; padding: 0; display: grid; place-items: center; border-radius: 10px; color: var(--dim); }
 #g-menu-open svg { width: 20px; height: 20px; }
 #g-menu-open[aria-expanded="true"] { color: #fff; border-color: #91baff; background: #283d5b; }
 /* The menu: dropped from ⋯ (--g-menu-top/--g-menu-right from its button), over a light backdrop that closes it; one
@@ -231,17 +208,11 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-menu-icon { grid-row: 1 / span 2; display: grid; place-items: center; font-size: 19px; font-weight: 400; line-height: 1; }
 .g-menu-icon svg { width: 20px; height: 20px; }
 #g-menu small { grid-column: 2; display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--dim); }
-/* Row 3: 🕘 Recent roots · N ▾, the whole row one button. */
-#g-roots-open { flex: 1 1 auto; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 36px; padding: 4px 10px; border-radius: 10px;
-  text-align: left; font-size: 14px; color: var(--dim); }
-#g-roots-label { flex: 0 0 auto; color: #e4e8ef; font-weight: 600; }
-#g-roots-count { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.g-roots-icon, .g-roots-chev { flex: 0 0 auto; }
-#g-roots-open[aria-expanded="true"] { border-color: #9ac3ff; }
-#g-roots-open[aria-expanded="true"] .g-roots-chev { display: inline-block; transform: rotate(180deg); }
-#g-roots:is([data-status="missing"], [data-status="error"]) #g-roots-count { color: var(--running-text); }
-/* Recent roots dropped down: a sheet whose panel starts just under row 3 (--g-roots-top) and runs to the foot. */
-.g-sheet.g-drop { align-items: flex-start; padding-top: var(--g-roots-top, 120px); background: rgba(6, 8, 12, .45); }
+/* Between where to go and this view's own items. */
+.g-menu-sep { flex: 0 0 auto; height: 1px; margin: 3px 8px; background: var(--line); }
+/* Recent roots, Paste and Options dropped down: a sheet whose panel starts just under the header row (--g-drop-top) and runs
+   to the foot. */
+.g-sheet.g-drop { align-items: flex-start; padding-top: var(--g-drop-top, 60px); background: rgba(6, 8, 12, .45); }
 .g-drop .g-sheet-panel { width: min(1100px, 100%); max-height: 100%; }
 /* Grid's auto rows shrank toward the cards' explicit min-height when this flex scroller ran out of room, leaving
    their wrapped contents outside the boxes. Non-shrinking flex items keep their natural height on WebKit too. */
@@ -273,12 +244,21 @@ html[data-glare-follow] #g-doc { padding: 10px 12px; font-size: 15px; }
 .g-rcard-foot .g-hcard-source { flex: 1 1 0; min-width: 0; }
 .g-rcard-act { flex: 0 0 auto; min-height: 34px; padding: 2px 10px; font-size: 13px; }
 .g-rcard-x { min-width: 40px; color: var(--dim); }
+/* Saved views: the card's ★ (lit while a saved copy of that root exists), the All ⇄ ★ Saved switch in the list's head
+   (the .g-seg segmented look, compact), and the Unstarred · Undo line above the list. */
+.g-rcard-star { min-width: 40px; color: var(--dim); }
+.g-rcard-star[aria-pressed="true"] { color: #f5c542; }
+#g-roots-show { flex: 0 0 auto; }
+#g-roots-show button { flex: 0 0 auto; min-height: 34px; padding: 4px 10px; }
+.g-roots-undo { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dim); }
+.g-roots-undo-text { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-view-embed="desktop"] #g-roots-show button { min-height: 24px; padding: 2px 8px; }
 .g-rnote { display: grid; gap: 6px; cursor: auto; }
 .g-rnote-text { font-family: inherit; }
 .g-rnote-row { display: flex; flex-wrap: wrap; gap: 6px; }
-/* Maximized (glimpse.js toggleMaximized): the document fills View and only row 2 stays (‹ the current entry ›, its
-   restore button); a render error still shows. */
-html[data-view-max="true"] :is(#g-hist-row, #g-roots, #g-ctl, #g-rows-box, #g-rows-split) { display: none !important; }
+/* Maximized (glimpse.js toggleMaximized): the document fills View under the header row (and an open Find bar); the outline
+   and the status lines go; a render error still shows. */
+html[data-view-max="true"] :is(#g-rows-box, #g-rows-split) { display: none !important; }
 html[data-view-max="true"] #g-status > :not(#g-error) { display: none !important; }
 html[data-view-max="true"] #g-status:not(:has(> #g-error:not([hidden]))) { display: none; }
 /* The sheet and the pop-up: near-full-screen over View, the page behind them still. */
@@ -340,32 +320,30 @@ html[data-view-max="true"] #g-status:not(:has(> #g-error:not([hidden]))) { displ
 html[data-view-embed="desktop"] :is(textarea, input, select, button) { font-size: 14px; }
 html[data-view-embed="desktop"] button { min-height: 32px; padding: 4px 10px; }
 html[data-view-embed="desktop"] :is(textarea, input, select) { padding: 5px 8px; }
-html[data-view-embed="desktop"] :is(#g-bar > #g-copy, #g-bar > #g-refresh) { padding: 4px 10px; }
-html[data-view-embed="desktop"] #g-ctl-toggle { height: 18px; font-size: 11.5px; }
-html[data-view-embed="desktop"] :is(#g-pick > summary, #g-spec-box > summary, .g-check) { min-height: 32px; font-size: 14px; }
+html[data-view-embed="desktop"] .g-check { min-height: 32px; font-size: 14px; }
 html[data-view-embed="desktop"] .g-seg button { min-height: 28px; }
 html[data-view-embed="desktop"] .g-hcard { min-height: 36px; padding: 3px 10px; font-size: 13.5px; }
-html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-now, #g-max, #g-menu-open, #g-roots-open) { min-height: 28px; }
-html[data-view-embed="desktop"] :is(#g-max, #g-menu-open) { flex-basis: 34px; }
+html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-max, #g-menu-open, #g-roots-open) { min-height: 34px; }
+html[data-view-embed="desktop"] #g-now { min-height: 34px; padding: 2px 10px; }
+html[data-view-embed="desktop"] .g-now-title { font-size: 13.5px; }
+html[data-view-embed="desktop"] .g-now-sub { font-size: 11.5px; }
+html[data-view-embed="desktop"] :is(#g-back, #g-fwd, #g-max, #g-menu-open) { flex-basis: 34px; }
 html[data-view-embed="desktop"] #g-menu button { min-height: 32px; padding-top: 4px; padding-bottom: 4px; font-size: 14px; }
 html[data-view-embed="desktop"] #g-menu small { font-size: 12px; }
-html[data-view-embed="desktop"] #g-roots-open { font-size: 13px; }
+html[data-view-embed="desktop"] .g-empty-act { min-height: 40px; padding-top: 5px; padding-bottom: 5px; font-size: 14px; }
 html[data-view-embed="desktop"] .g-rcard-act { min-height: 26px; }
-html[data-view-embed="desktop"] #g-hist-open { flex-basis: 46px; }
 html[data-view-embed="desktop"] :is(#g-prev, #g-next) { flex-basis: 34px; font-size: 18px; }
+html[data-view-embed="desktop"] #g-find-close { padding: 4px 10px; }
 html[data-view-embed="desktop"] #g-full { min-height: 28px; }
 html[data-view-embed="desktop"] :is(#g-images-open, #g-images-compare) { min-height: 28px; font-size: 13px; }
 html[data-view-embed="desktop"] #g-rows-box > summary { min-height: 30px; }
 html[data-view-embed="desktop"] #g-rows { max-height: var(--g-rows-max, 30vh); }
 html[data-view-embed="desktop"] #g-doc { padding: 10px 14px; font-size: 13px; }
-html[data-view-embed="desktop"] .g-picker > summary { min-height: 30px; font-size: 14px; }
 html[data-view-embed="desktop"] .g-prow { min-height: 0; padding-top: 2px; padding-bottom: 2px; font-size: 13px; }
-html[data-view-embed="desktop"] .g-picker-list { max-height: 46vh; }
-html[data-view-embed="desktop"] :is(.g-pick-full, .g-picker-full, #g-arch-toggle, #g-estate-toggle) { min-height: 28px; font-size: 13px; }
+html[data-view-embed="desktop"] :is(#g-arch-toggle, #g-estate-toggle) { min-height: 28px; font-size: 13px; }
 html[data-view-embed="desktop"] #g-psheet-list .g-prow { min-height: 32px; padding-top: 4px; padding-bottom: 4px; font-size: 14px; }
-html[data-view-embed="desktop"] #g-where { flex-basis: 46px; }
 html[data-view-embed="desktop"] #g-anc-doc { font-size: 13px; }
-/* A short frame (on the phone, View above the text box with the keyboard up): the history rows and the Controls bar fold
-   away so the document keeps the room, and come back as the frame grows. The frame is its own viewport, so this is the
-   frame's height; no script, nothing stored. Not the desktop's column. */
-@media (max-height: 300px) { html:not([data-view-embed="desktop"]) :is(#g-hist, #g-ctl, #g-ctl-split) { display: none !important; } }
+/* A short frame (on the phone, View above the text box with the keyboard up): the header row folds away so the document
+   keeps the room, and comes back as the frame grows. The frame is its own viewport, so this is the frame's height; no
+   script, nothing stored. Not the desktop's column. */
+@media (max-height: 300px) { html:not([data-view-embed="desktop"]) #g-hist { display: none !important; } }

@@ -373,7 +373,8 @@
       sort_by:'none',sort_direction:'asc',since:null,recent_by:null,headings_only:false,ancestor_notes:false,full_uuids:false,as_markdown:true,content_format:'markdown',tree_mode:'render_tree'};
     const focused='# ⭐ Pane Views · program Dock\n\n## ⚖️ RESULT · S · Leg 3 (S3) · done\n\nView shows the dock\u2019s row list above the document; a tap on a row shows that row\u2019s focused view, by the extension\u2019s own painter.';
     const large=['# MCI ledger · all entries',...Array.from({length:640},(_,i)=>'## Entry '+(i+1)+' · ledger item\n\nRecorded change '+(i+1)+': **reviewed**, see [ap:L'+(1000+i)+'].')].join('\n\n');
-    // The layout shots (glimpse-layout-full|collapsed|max|roots|chooser|options): View's top region in each of its modes,
+    // The layout shots (glimpse-layout-collapsed|outline|max|menu|roots|paste|options|find|docks|empty): View's header row,
+    // as it is, maximized, and what ⋯ opens,
     // with Recent roots answered by the in-memory store (view-roots-fake.js) holding the kind of roots Dan keeps.
     const layout=shot.startsWith('glimpse-layout-'),rootsFake=layout?await read('../tests/view-roots-fake.js'):'';
     const seedRoots=(()=>{const t=now,node=(handle,name,description,extra={})=>({id:1,root:true,kind:'node',handle,how:'node',name,description,metadataVersion:1,from:'outside',where:'Chat',position:null,lookup:'done',...extra});
@@ -420,25 +421,30 @@
       frame.style.display='none';document.body.prepend(view);}
     const viewed=new Promise(r=>view.onload=r);view.srcdoc=viewPage;if(!wide&&!desk)el('view-glimpse').click();await viewed;
     const gw=view.contentWindow,gd=view.contentDocument,g=id=>gd.getElementById('g-'+id);
-    check('the View page loads the shared renderer and the catalog',await until(()=>gw.GlimpseMd&&gw.opcGlimpseView&&g('dock').querySelectorAll('.g-pleaf').length===catalog.docks.length));
-    const gapi=gw.opcGlimpseView,pick=async(id,i,label)=>{g(id+'-box').open=true;[...g(id).querySelectorAll('.g-pleaf')].find(b=>b.title===catalog[id+'s'][i].name).click();
+    check('the View page loads the shared renderer and the catalog',await until(()=>gw.GlimpseMd&&gw.opcGlimpseView&&gw.opcGlimpseView.state.catalog?.docks.length===catalog.docks.length));
+    // A pick as Dan makes one: the picker's sheet (⋯ → Docks or Slice groups), every section open for a group, its row tapped.
+    const gapi=gw.opcGlimpseView,pick=async(id,i,label)=>{gapi.openSheet(id);if(id==='group'){g('groups-open').checked=true;g('groups-open').dispatchEvent(new gw.Event('change'));}
+      [...g('psheet-list').querySelectorAll('.g-pleaf')].find(b=>b.title===catalog[id+'s'][i].name).click();
       return until(()=>!gapi.state.busy&&gapi.state.held?.label.startsWith(label));};
     if(pickers){
-      // The chooser open on one picker: the Docks nested as the extension nests them, or the slice groups' sections with
-      // Work, its Research-Notes section and OpenCode opened (one row per entry, the long names scrolling sideways).
-      g('pick').open=true;g(shot==='glimpse-docks'?'dock-box':'group-box').open=true;
-      const open=label=>[...g('group').querySelectorAll('.g-pexp')].find(b=>b.textContent.endsWith(label)&&b.getAttribute('aria-expanded')==='false')?.click();
+      // A picker's sheet (⋯ → Docks or Slice groups): the Docks nested as the extension nests them, or the slice groups'
+      // sections with Work, its Research-Notes section and OpenCode opened.
+      gapi.openSheet(shot==='glimpse-docks'?'dock':'group');
+      const open=label=>[...g('psheet-list').querySelectorAll('.g-pexp')].find(b=>b.textContent.endsWith(label)&&b.getAttribute('aria-expanded')==='false')?.click();
       if(shot==='glimpse-groups'){open('Work');open('Research-Notes');open('OpenCode');}
-      const rows=[...g(shot==='glimpse-docks'?'dock':'group').querySelectorAll('.g-prow')],list=g(shot==='glimpse-docks'?'dock':'group');
-      check('one unwrapped row per entry, the list the chooser\'s full width, long names scrolling sideways ('+rows.length+' rows)',rows.length>=12&&
-        rows.every(b=>b.getBoundingClientRect().height<40)&&list.scrollWidth>list.clientWidth&&gd.documentElement.scrollWidth<=gd.documentElement.clientWidth+1&&
-        list.getBoundingClientRect().width>=g('pick').getBoundingClientRect().width-24);
+      const rows=[...g('psheet-list').querySelectorAll('.g-prow')];
+      check('one row per entry on the sheet, no sideways page ('+rows.length+' rows)',rows.length>=12&&gd.documentElement.scrollWidth<=gd.documentElement.clientWidth+1);
       if(shot==='glimpse-docks')check('nested: a Dock under its parent Dock sits further right',Number(rows[1].dataset.depth)===1&&
         rows[1].getBoundingClientRect().left===rows[0].getBoundingClientRect().left&&parseFloat(rows[1].style.paddingLeft)>parseFloat(rows[0].style.paddingLeft));
     }
     else if(shot==='glimpse-large'){check('a large group rendered',await pick('group',0,'Group'));
       const box=g('scroll');box.scrollTop=box.scrollHeight;await sleep(30);
       check('its first bound and Show all ('+g('more-text').textContent+')',!g('more').hidden&&/^Showing 200 of [\d,]+ blocks/.test(g('more-text').textContent));}
+    else if(shot==='glimpse-layout-empty'){
+      // Nothing shown yet: no header row, the empty View's choices (Recent roots from the store, its count).
+      const hist=gapi.history();await hist.readOuter();await sleep(30);
+      check('the empty View: Recent roots, Docks, Slice groups and Paste, one tap each ('+g('empty-roots-count').textContent+')',!g('empty').hidden&&g('hist').hidden&&
+        !g('empty-roots').hidden&&/\u00b7 [1-9]/.test(g('empty-roots-count').textContent));}
     else {check('a favorite Dock rendered',await pick('dock',1,'Dock'));
       if(!wide&&!desk)check('compact by default on the phone, labelled, with Full',!g('compact').hidden&&gapi.state.held.request.options.headings_only===true);
       if(shot!=='glimpse-compact'&&!wide&&!desk){g('full').click();check('Full renders the whole Dock',await until(()=>!gapi.state.busy&&gapi.state.held.request.options.headings_only===false&&g('compact').hidden));}
@@ -450,8 +456,8 @@
         [...gd.querySelectorAll('#g-rows .glimpse-md-dock-row')].find(r=>r.textContent.includes('Leg 3')).click();
         check('a tapped row: its focused view, the row selected in the whole list',await until(()=>!gapi.state.busy&&/› ⚖️ RESULT · S · Leg 3/.test(gapi.state.held.label)&&
           gd.querySelector('#g-rows .glimpse-md-dock-row.selected')?.textContent.includes('Leg 3')));}
-      if(shot==='glimpse-source'){const f=g('find');f.value='Dan';f.dispatchEvent(new gw.Event('input'));
-        check('Source with find: count and current ('+g('count').textContent+')',gapi.state.view==='source'&&/^1 \/ \d+$/.test(g('count').textContent));}
+      if(shot==='glimpse-source'){gapi.menuAct('find');const f=g('find');f.value='Dan';f.dispatchEvent(new gw.Event('input'));
+        check('Source with find: count and current ('+g('count').textContent+')',!g('findbar').hidden&&gapi.state.view==='source'&&/^1 \/ \d+$/.test(g('count').textContent));}
       // History: a lead seat's socket tapped in Programs (resumed under a later Conductor: two sessions on one socket),
       // then two handles tapped in its document; the strip, the sheet, or the root's pop-up.
       if(shot.startsWith('glimpse-history')||shot==='glimpse-root'||layout){
@@ -464,19 +470,24 @@
         await gapi.openFromPage('[ap:BPQUKH]',{node:g('doc')});await until(()=>!gapi.state.busy);
         await gapi.openFromPage('[ap:XGEX2E]',{node:g('doc')});await until(()=>!gapi.state.busy);
         g('back').click();await until(()=>!gapi.state.busy);
-        check('the history strip: the root widget and ‹ 2/3 ›',!g('hist').hidden&&!g('hist-nav').hidden&&g('now').textContent.startsWith('2/3'));
-        if(shot==='glimpse-history-sheet'){g('hist-open').click();check('the sheet lists three cards',gd.querySelectorAll('#g-hist-list .g-hcard').length===3);}
-        if(shot==='glimpse-root'){g('root').click();check('the root\u2019s pop-up: two cards, the tapped one first',gd.querySelectorAll('#g-pos-body .g-pos-card').length===2&&
+        check('the header row: one row, ‹ the name with 2/3 ›',!g('hist').hidden&&!g('hist-nav').hidden&&g('now-sub').textContent.startsWith('2/3'));
+        if(shot==='glimpse-history-sheet'){g('now').click();check('the name opens the inner-history sheet: three cards',!g('hist-sheet').hidden&&gd.querySelectorAll('#g-hist-list .g-hcard').length===3);}
+        if(shot==='glimpse-root'){g('now').click();gd.querySelector('#g-hist-list [data-index="0"]').click();
+          check('the sheet\u2019s root card opens the root\u2019s pop-up: two cards, the tapped one first',gd.querySelectorAll('#g-pos-body .g-pos-card').length===2&&
           gd.querySelector('#g-pos-body .g-pos-card').classList.contains('g-pos-active'));}
         if(layout){
           const hist=gapi.history();await hist.settled();await hist.readOuter();
-          check('Recent roots listed from the store ('+g('roots-count').textContent+')',/\u00b7 [1-9]/.test(g('roots-count').textContent));
-          const mode=shot.slice('glimpse-layout-'.length);
-          if(mode==='max'||mode==='menu'){gapi.toggleMaximized(true);check('maximized: only \u2039 \u203a and the document',gd.documentElement.dataset.viewMax==='true');}
-          if(mode==='menu'){g('menu-open').click();check('\u22ef open on the kept row',!g('menu').hidden);}
-          else{gapi.toggleMaximized(false);gapi.toggleControls(mode==='full'||mode==='chooser'||mode==='options');}
-          if(mode==='chooser'||mode==='options'){g('pick').open=true;if(mode==='chooser')g('dock-box').open=true;await sleep(30);
-            if(mode==='options'){const body=g('ctl-body');body.scrollTop+=g('spec-box').getBoundingClientRect().top-body.getBoundingClientRect().top-4;}}
+          check('Recent roots listed from the store ('+g('roots-open').getAttribute('aria-label')+')',/\u00b7 [1-9]/.test(g('roots-open').getAttribute('aria-label')));
+          // The modes: as it is (the outline folded on a phone, open wider), maximized, and what ⋯ opens.
+          const mode=shot.slice('glimpse-layout-'.length),max=mode==='max'||mode==='menu';
+          gapi.toggleMaximized(max);
+          check('maximized '+max+': the header row stays',!g('hist-nav').hidden&&gd.documentElement.dataset.viewMax===String(max));
+          if(mode==='outline'){g('rows-box').open=true;g('rows-box').dispatchEvent(new gw.Event('toggle'));}
+          if(mode==='menu'){g('menu-open').click();check('\u22ef open on the header row',!g('menu').hidden);}
+          if(mode==='paste')gapi.menuAct('paste');
+          if(mode==='options')gapi.menuAct('options');
+          if(mode==='find'){gapi.menuAct('find');const f=g('find');f.value='Dan';f.dispatchEvent(new gw.Event('input'));}
+          if(mode==='docks')gapi.menuAct('docks');
           if(mode==='roots'){hist.openRoots();check('the Recent roots list dropped down',await until(()=>gd.querySelectorAll('#g-roots-list .g-rcard').length>=6));}
           await sleep(60);
         }

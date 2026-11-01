@@ -126,6 +126,21 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(Missing):
             self.store.apply(change('note', key='node:ap:GONE01', note='x'))
 
+    def test_read_with_a_key_answers_its_inner_history_and_changes_nothing(self):
+        dug = [node('[ap:ROOT01]'), entry('[ap:LINKA1]'), entry('[ap:LINKB2]', i=3)]
+        self.store.apply(change('save', key='node:ap:ROOT01', entries=dug, cursor=1, device='phone'))
+        self.visit('node:ap:ROOT02', '[ap:ROOT02]')
+        before = self.path.read_bytes()
+        reply = self.store.read('node:ap:ROOT01')
+        self.assertEqual(reply['opened'], {'key': 'node:ap:ROOT01', 'entries': dug, 'cursor': 1, 'note': ''})
+        self.assertEqual([r['key'] for r in reply['roots']], ['node:ap:ROOT02', 'node:ap:ROOT01'], 'no visit: the order stays')
+        self.assertEqual(self.path.read_bytes(), before, 'a read never writes')
+        self.assertNotIn('opened', self.store.read())
+        with self.assertRaises(Missing):
+            self.store.read('node:ap:GONE01')
+        with self.assertRaises(ValueError):
+            self.store.read('nope')
+
     def test_save_creates_a_missing_root(self):
         reply = self.store.apply(change('save', key='node:hex:3f3754e2', entries=[node('3f3754e2')], cursor=0))
         self.assertEqual(reply['roots'][0]['key'], 'node:hex:3f3754e2')
@@ -348,7 +363,10 @@ class RouteTests(unittest.TestCase):
         code, reply = self.request('POST', change('open', key='node:ap:GONE01'))
         self.assertEqual((code, reply['status'], reply['roots']), (404, 'missing', []), 'a root no longer listed: 404 with the list')
         self.assertEqual(self.request('POST', change('remove', key='node:ap:ROOT01'), content_type='text/plain')[0], 403)
-        self.assertEqual(self.request(route='/api/view/roots?x=1')[0], 400)
+        for route in ('/api/view/roots?x=1', '/api/view/roots?key=nope', '/api/view/roots?key=node:ap:ROOT01&key=node:ap:ROOT02',
+                      '/api/view/roots?key=node:ap:ROOT01&x=1', '/api/view/roots?key'):
+            self.assertEqual(self.request(route=route)[0], 400, route)
+        self.assertEqual(self.request('POST', change('remove', key='node:ap:ROOT01'), route='/api/view/roots?key=node:ap:ROOT01')[0], 400)
         self.assertEqual(self.request('PUT', change('remove', key='node:ap:ROOT01'))[0], 405)
         self.assertEqual(self.request('POST', raw=b'x' * (300 * 1024))[0], 413)
         self.assertEqual(self.request('POST', raw=b'{not json')[0], 400)
@@ -356,6 +374,18 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(self.request(headers=[('Host', 'pane.example.ts.net')])[0], 403, 'no remote origin configured')
         self.assertEqual(self.request(headers=[('Sec-Fetch-Site', 'cross-site')])[0], 403)
         self.assertEqual(self.request('OPTIONS')[0], 403, 'no cross-origin preflight')
+
+    def test_get_with_a_key_answers_that_roots_inner_history_without_a_visit(self):
+        dug = [node('[ap:ROOT01]'), entry('[ap:LINKA1]')]
+        self.request('POST', change('save', key='node:ap:ROOT01', entries=dug, cursor=1))
+        self.request('POST', change('visit', key='node:ap:ROOT02', root=node('[ap:ROOT02]')))
+        before = self.httpd.view_roots.path.read_bytes()
+        code, reply = self.request(route='/api/view/roots?key=node%3Aap%3AROOT01')
+        self.assertEqual((code, reply['opened']['entries'], reply['opened']['cursor']), (200, dug, 1))
+        self.assertEqual([r['key'] for r in reply['roots']], ['node:ap:ROOT02', 'node:ap:ROOT01'])
+        self.assertEqual(self.httpd.view_roots.path.read_bytes(), before, 'GET changes nothing')
+        code, reply = self.request(route='/api/view/roots?key=node:ap:GONE01')
+        self.assertEqual((code, reply['status'], len(reply['roots'])), (404, 'missing', 2))
 
     def test_describe_uses_only_root_cache_scry_or_group_config_and_get_never_calls_daemon(self):
         calls = []

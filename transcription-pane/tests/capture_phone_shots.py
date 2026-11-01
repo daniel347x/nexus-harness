@@ -22,9 +22,10 @@ VIEWS = ('chat', 'chat-new', 'chat-board', 'tool', 'tool-readable', 'tool-markdo
          'programs-collapsed', 'programs-running', 'viewer-conductor', 'viewer-worker', 'viewer-opencode', 'tune', 'programs-glance', 'glance-large',
          'glimpse', 'glimpse-compact', 'glimpse-rows', 'glimpse-source', 'glimpse-large', 'glimpse-wide', 'glimpse-docks', 'glimpse-groups',
          'glimpse-history', 'glimpse-history-sheet', 'glimpse-root',
-         # View's top region in each mode, Recent roots from the fixture's in-memory store (not in the default set)
-         'glimpse-layout-full', 'glimpse-layout-collapsed', 'glimpse-layout-max', 'glimpse-layout-menu', 'glimpse-layout-roots', 'glimpse-layout-chooser',
-         'glimpse-layout-options')
+         # View's header row as it is, maximized and what ⋯ opens, Recent roots from the fixture's in-memory store (not in the
+         # default set)
+         'glimpse-layout-collapsed', 'glimpse-layout-outline', 'glimpse-layout-max', 'glimpse-layout-menu', 'glimpse-layout-roots',
+         'glimpse-layout-paste', 'glimpse-layout-options', 'glimpse-layout-find', 'glimpse-layout-docks', 'glimpse-layout-empty')
 # Any view as glare-‹view›: outdoor glare mode on (the ☀ switch tapped first), its text swept for anything left dim.
 GLARE = tuple('glare-' + view for view in VIEWS)
 DEFAULT = VIEWS + tuple('glare-' + view for view in ('chat', 'chat-new', 'tool', 'tool-diff', 'thinking', 'more-menu', 'context', 'programs', 'programs-glance', 'glance-large', 'viewer-worker', 'tune',
