@@ -184,14 +184,14 @@
         p.rowOf('Sixth answer').querySelector('.m-star')?.nextElementSibling===p.rowOf('Sixth answer').querySelector('.m-read'));
       p.pill.click();await sleep(40);
       check('phone R1: the list says the same ['+p.items()+'] '+p.el('rounds-summary').textContent,
-        p.items()==='read:Opening,read:Second,read:Third,first:Fourth,unread:Fifth,unread:Sixth'&&p.el('rounds-summary').textContent.startsWith('3 unread'));
+        p.items()==='read:Opening,read:Second,read:Third,first:Fourth,unread:Fifth,unread:Sixth'&&p.el('rounds-summary').textContent==='●3');
       p.el('rounds-close').click();await sleep(40);
       check('phone R1: no write and no error on the way ['+F.errors.join('; ')+']',RR.posts.length===0&&F.errors.length===0);
       // Only an unread round on screen (the other two marked read): the pill stays red, "●1"; the list says where.
       await p.w.opcMarks.kind('round-reads').setMany({[C.keyOf('Fourth')]:true,[C.keyOf('Fifth')]:true});await sleep(20);
       p.pill.click();await sleep(20);const only=p.el('rounds-summary').textContent;p.el('rounds-close').click();await sleep(20);
       check('phone R1: with only the round on screen unread, the pill is still red: "●1" ['+only+'] '+p.say(),p.rounds().total===1&&p.rounds().above===0&&p.rounds().below===0&&
-        p.pill.dataset.unseen==='final'&&p.pill.textContent==='●1'&&/^1 unread round on screen: /.test(p.pill.getAttribute('aria-label'))&&only==='1 unread on screen');
+        p.pill.dataset.unseen==='final'&&p.pill.textContent==='●1'&&/^1 unread round on screen: /.test(p.pill.getAttribute('aria-label'))&&only==='●1');
     });
     await scenario('desktop R1',async()=>{
       const C=fresh();await blank();const q=await desktop();await q.open('s1','Third answer');
@@ -221,7 +221,7 @@
       await q.dw.opcMarks.kind('round-reads').setMany({[C.keyOf('Fourth')]:true,[C.keyOf('Fifth')]:true});await sleep(20);
       q.badge.click();await sleep(30);const only=q.de('history-rounds-summary').textContent;q.de('history-rounds-close').click();await sleep(20);
       check('desktop R1: with only the round on screen unread, the pill is still red: "●1" ['+only+'] '+q.dsay(),q.drounds().total===1&&q.drounds().above===0&&q.drounds().below===0&&
-        q.badge.dataset.unseen==='final'&&q.badge.textContent==='●1'&&/^1 unread round on screen: /.test(q.badge.getAttribute('aria-label'))&&only==='1 unread on screen');
+        q.badge.dataset.unseen==='final'&&q.badge.textContent==='●1'&&/^1 unread round on screen: /.test(q.badge.getAttribute('aria-label'))&&only==='●1');
     });
 
     // ================================================================ R2 · a jump to an unread round, then scrolling past it

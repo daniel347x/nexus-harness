@@ -306,11 +306,33 @@
   }
   function stopPulse(button) { clearTimeout(pulses.get(button)); pulses.delete(button); delete button.dataset.pulse; }
   const clock = t => Number.isFinite(t) ? new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '';
-  // The rounds list's one-line summary: "2 unread below · one under way", "2 unread · ↑1 ●1"… or "Nothing unread".
+  // The conversation's unread rounds in one line, by the pill's places: "2 unread below · one under way", "2 unread ·
+  // ↑1 ●1"… or "Nothing unread". (The rounds list's head counts the list itself: listSummary.)
   function summary(rounds) {
     const s = rounds || none, here = onScreen(s), kinds = [s.above && '↑' + s.above, here && '●' + here, s.below && '↓' + s.below].filter(Boolean);
     const where = kinds.length > 1 ? ' · ' + kinds.join(' ') : s.above ? ' above' : s.below ? ' below' : here ? ' on screen' : '';
     return [s.total ? s.total + ' unread' + where : 'Nothing unread', s.streaming && 'one under way'].filter(Boolean).join(' · ');
+  }
+  // @beacon[
+  //   id=opc-pane@listSummary,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the ↓ Latest pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Reads the painted rows' layout only; the pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
+  // ]
+  function listSummary(list, rounds) {
+    const s = rounds || none, spans = new Map(), v = typeof list?.getBoundingClientRect === 'function' ? list.getBoundingClientRect() : null;
+    if (v && v.height > 0) for (const li of list.children) {
+      if (!(li.dataset.state === 'first' || li.dataset.state === 'unread' || li.dataset.unread)) continue;
+      const r = li.getBoundingClientRect(), span = spans.get(li.dataset.round);
+      spans.set(li.dataset.round, span ? {top: Math.min(span.top, r.top), bottom: Math.max(span.bottom, r.bottom)} : {top: r.top, bottom: r.bottom});
+    }
+    let above = 0, here = 0, below = 0;
+    for (const r of spans.values()) if (r.bottom <= v.top + 1) above++; else if (r.top >= v.bottom - 1) below++; else here++;
+    const parts = [above && '↑' + above, here && '●' + here, below && '↓' + below].filter(Boolean), say = n => n + (n === 1 ? ' unread round' : ' unread rounds');
+    const text = (parts.length ? parts.join(' ') : s.total ? s.total + ' unread' : 'Nothing unread') + (s.streaming ? ' ⋯' : '');
+    const where = parts.length ? [above && say(above) + ' above in this list', here && say(here) + ' in view', below && say(below) + ' below in this list'].filter(Boolean) :
+      [s.total ? say(s.total) : 'Nothing unread'];
+    return {text, label: [...where, s.streaming && 'a round under way'].filter(Boolean).join(', ')};
   }
   // Mark all read's Undo: a short toast ("Marked N read · Undo") for about UNDO_MS; Undo calls undo() once and closes it.
   // One at a time per page; the page's CSS styles .rounds-toast.
@@ -562,5 +584,5 @@
     if (Math.abs(list.scrollTop - to) >= 1) list.scrollTop = to;
     return row;
   }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, placeRounds, summary, markAllRead, undoToast, firstLine, PULSE_MS, UNDO_MS});
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, placeRounds, summary, listSummary, markAllRead, undoToast, firstLine, PULSE_MS, UNDO_MS});
 })();

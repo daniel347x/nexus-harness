@@ -166,8 +166,8 @@ conversation, each of your messages its own row above its round's reply row and 
 message's start and end, the rounds above the loaded rows read from its lean outline (in a Manager conversation in
 the background as it opens, so the pill counts them too; 📦 History uses ordinary archive pages when the panel opens,
 none under way), `historyOutline`; in a Manager conversation each finished reply row's read dot in a left gutter
-(● unread, ○ read, a click toggles it) and an unread round ringed red as on the phone, the head's red count a click
-target bringing the first one into view; the round you last jumped to marked ↩; opened, and placed again at a ★
+(● unread, ○ read, a click toggles it) and an unread round ringed red as on the phone, the head counting the panel's own
+list as on the phone (↑N ●N ↓N, below) and a click target bringing the first unread one into view; the round you last jumped to marked ↩; opened, and placed again at a ★
 click, where you are in the conversation as on the phone (the row nearest at or above the one across the middle of
 the viewport, else the first below, focused), else at its newest; a ☆ per row and the ★ filter as on the phone, which
 never hides an unread round; each row's item note under it with its ✎, and a starred item's 📝 under its ☆, as on the
@@ -3264,8 +3264,12 @@ lines there) its first three lines, a very small ⋯ row and its last three (a m
 36 px gutter at its left, the row's full height (**●** red while unread, **○** dim while read; one tap toggles it;
 every other row keeps the gutter empty, so the rows stay aligned). An unread round is marked as one unit: its reply
 row a full red ring and a deep red ground (the first unread's ring thicker and brighter), and your message row in that
-round keeps its green but wears the same red ring; read rows have neither, and the head says how many in red (*1
-unread above*). So it never reads as an ordinary answer's faint red bar. The round you last jumped to shows a thin
+round keeps its green but wears the same red ring; read rows have neither. So it never reads as an ordinary answer's
+faint red bar. **The head counts the list itself** (`seen-latest.js` `listSummary`, `roundsHead` on each page), in red
+while any round is unread and in the pill's look: **↑N** unread rounds above the list's visible area, **●N** in its view,
+**↓N** below it (a round in view when any of its rows is), recounted at each paint, as the sheet is fitted and placed,
+and as the list scrolls; *Nothing unread* with none, and ⋯ while a round is under way. It never counts the conversation
+behind the sheet: that is the ↓ Latest pill's job, unchanged (its ● is the rounds on screen in the conversation). The round you last jumped to shows a thin
 blue edge and ↩ before its time (this page's memory, per conversation).
 **It opens where you are** (`seen-latest.js` `placeRounds`, at `m.js` `readingPlace`): on the listed row nearest
 at or above the conversation row across the middle of what you read (where a round tapped in the sheet lands), else
@@ -3995,8 +3999,8 @@ Dan's marks changes a round: reading a reply to its end, ↓ Latest, Follow on, 
 round with no reply has no read key (never unread, no dot). The ● after a reply's ☆ (phone) and a reply row's dot in the
 list (both devices) toggle a round both ways, one exact write each. The pill's tap opens the rounds sheet (phone) or panel
 (desktop): every round, the first unread ringed, exactly the rounds the pill counts with a red ●; on the desktop at your
-place (a row of the last rounds focused at the newest), the head's red "1 unread above" a click target bringing it into
-view; at the end with "↑1" and the ★ filter left on, the unread round still listed whole, on both devices; what woke each
+place (a row of the last rounds focused at the newest), the head counting the list itself ("↑1": the unread round above
+the list's view) a click target bringing it into view, the head then "●1"; at the end with "↑1" and the ★ filter left on, the unread round still listed whole, on both devices; what woke each
 (a doorbell by its pending task's command from the live state, a timer by its task row's run id, an unknown task as
 "Background task", your message); Close, Escape, a tap outside leave everything exactly as it was; a round finishing
 while it is open is listed unread and moves nothing in it; a round tapped lands at the top (a tall reply) and flashes a
@@ -4015,8 +4019,9 @@ a tap shows that message, flashing a brighter green of its own, one older than t
 way row), readable on 390 px in ☀ glare; every row's preview (a short message whole with no ⋯, five lines included; a
 longer one its first three lines, a small ⋯ row and its last three lines, Dan's as tall as a reply's; an outline row past 2000 characters with its
 true end from textEnd, and from a server without textEnd its start and the ⋯ alone); the list opening where Dan is (◎:
-scrolled to the conversation's top, it opens there, not on the first unread round, and a tap on the head's red count
-brings that round into view; scrolled to a middle round, its row near the list's top with the next round's rows below,
+scrolled to the conversation's top, it opens there, not on the first unread round, the head counting the list itself
+("↓2": both unread rounds below the list's view), and a tap on the head's red count brings that round into view, the head
+then "●2" and "↓2" again when the list is scrolled back to its top, the pill still "↓2"; scrolled to a middle round, its row near the list's top with the next round's rows below,
 on both devices, the desktop's focused; a round tapped, read and the sheet reopened on that round again; ★-only with
 him on an unstarred round, the nearest starred row above it, and a ★ tap with none above, the first starred row below;
 the maximized text box's pill at the place the conversation had as the box was maximized); a long Manager conversation's rounds above

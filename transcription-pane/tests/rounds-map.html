@@ -321,17 +321,22 @@
       ring(mine('Fifth'))==='rgb(255, 143, 135) 0px 0px 0px 3px inset'&&mine('Fifth').querySelector('.round-wake').textContent==='💬 You'&&
       /^In an unread round: 💬 You\. Fifth\. /.test(mine('Fifth').querySelector('.round-jump').getAttribute('aria-label'))&&
       !mine('Fourth').dataset.unread&&ring(mine('Fourth'))==='rgba(63, 207, 122, 0.55) 0px 0px 0px 1px inset');
-    check('phone: the list agrees with the pill: as many red dots as it counts, and the head says how many, in red ['+
+    check('phone: the list agrees with the pill: as many red dots as it counts; the head counts the LIST itself, in red: both unread rounds below its view ['+
       el('rounds-summary').textContent+' | '+rgb(w,el('rounds-summary'),'color')+']',
-      list.querySelectorAll('button.round-read[aria-pressed="false"]').length===2&&rounds().total===2&&pill.textContent==='↓2'&&el('rounds-summary').textContent==='2 unread below'&&
+      list.querySelectorAll('button.round-read[aria-pressed="false"]').length===2&&rounds().total===2&&pill.textContent==='↓2'&&el('rounds-summary').textContent==='↓2'&&
       el('rounds-summary').dataset.unseen==='true'&&rgb(w,el('rounds-summary'),'color')==='rgb(255, 154, 146)');
     // Where Dan is wins at opening: scrolled to the conversation's top, the list opens there, not on the first unread round;
     // the head's red count is the way to it.
     check('phone ◎: opened where Dan is (the conversation\'s top), not on the first unread round: Opening\'s reply in view, Fifth below the list\'s view ['+listAt()+']',
       inList(li('Opening'))&&!inList(mine('Fifth'))&&!inList(li('Fifth'))&&w.getComputedStyle(el('rounds-summary')).cursor==='pointer');
     el('rounds-summary').click();await sleep(30);
-    check('phone ◎: a tap on the head\'s red "2 unread below" brings the first unread round into view from Dan\'s message that opened it ['+listAt()+']',
+    check('phone ◎: a tap on the head\'s red "↓2" brings the first unread round into view from Dan\'s message that opened it ['+listAt()+']',
       inList(mine('Fifth'))&&inList(li('Fifth'))&&!inList(li('Opening'))&&!sheet.hidden);
+    // D · the head counts the list itself, recounted as the list scrolls (the pill, counting the conversation, unchanged).
+    const headNow=el('rounds-summary').textContent;list.scrollTop=0;list.dispatchEvent(new w.Event('scroll'));await sleep(30);
+    check('phone D: the head follows the LIST: with both unread rounds in its view "●2", scrolled back to its top "↓2"; the pill still "↓2" ['+headNow+' → '+el('rounds-summary').textContent+']',
+      headNow==='●2'&&el('rounds-summary').textContent==='↓2'&&pill.textContent==='↓2'&&/^2 unread rounds below in this list/.test(el('rounds-summary').getAttribute('aria-label')));
+    el('rounds-summary').click();await sleep(30);
     // ☀ glare mode: the same list readable in the sun: the meta grows, the green stripe brightens, the marking kept.
     d.documentElement.dataset.glare='on';await sleep(30);
     check('phone ☀: in glare the rounds list stays readable on 390 px: brighter stripe text, the meta at 14 px, the marking and the 20 px dot kept '+
@@ -395,7 +400,7 @@
     pill.click();await until(()=>replies().length===8&&list.querySelector('.round-read'),'phone Manager History rounds');await sleep(40);
     check('phone 📦 Manager: its History copy shows the same read state as live for the same keys (Second unread, the rest read), its dots and its pill too '+
       JSON.stringify(statesOf(rounds()))+' '+items()+' '+[dotOf('Second'),dotOf('Fourth')],JSON.stringify(statesOf(rounds()))===JSON.stringify(liveStates)&&rounds().total===1&&gutter(li('Second')).textContent==='●'&&
-      gutter(li('Fifth')).textContent==='○'&&li('Second').dataset.state==='first'&&el('rounds-summary').textContent.startsWith('1 unread')&&!el('rounds-seen').hidden&&
+      gutter(li('Fifth')).textContent==='○'&&li('Second').dataset.state==='first'&&/^[↑●↓]1$/.test(el('rounds-summary').textContent)&&!el('rounds-seen').hidden&&
       dotOf('Second')==='●'&&dotOf('Fourth')==='○');
     el('rounds-close').click();await sleep(40);
 
@@ -671,8 +676,8 @@
       dyours().every(n=>dgutter(n)?.tagName==='SPAN'));
     dgutter(dli('Beta')).click();await sleep(40);
     const dliveStates=statesOf(drounds());
-    check('desktop: Beta marked unread by its dot: ●, its write, the head "1 unread" '+JSON.stringify(dliveStates),dgutter(dli('Beta')).textContent==='●'&&dliveStates.Beta===false&&
-      dliveStates.Gamma===true&&drounds().total===1&&de('history-rounds-summary').textContent.startsWith('1 unread')&&
+    check('desktop: Beta marked unread by its dot: ●, its write, the head counting it in the list ['+de('history-rounds-summary').textContent+'] '+JSON.stringify(dliveStates),dgutter(dli('Beta')).textContent==='●'&&dliveStates.Beta===false&&
+      dliveStates.Gamma===true&&drounds().total===1&&/^[↑●↓]1$/.test(de('history-rounds-summary').textContent)&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[D.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('Beta answer')).star.key]:false}));
     dmine('Beta').querySelector('.round-jump').click();await sleep(120);
     const dask=[...de('history-events').children].find(n=>n.classList.contains('turn-user')&&n.textContent.includes('Dan asks about Beta.'));
