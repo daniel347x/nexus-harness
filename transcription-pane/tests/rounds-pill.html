@@ -145,7 +145,7 @@
     const place=()=>JSON.stringify({top:conv.scrollTop,follow:api.state.follow,pill:pill.textContent,lit:pill.dataset.unseen||'',total:rounds().total});
     let before=place();pill.click();await sleep(40);
     check('phone: the pill\'s tap opens the rounds sheet: every round, the first unread ringed, the next, oldest first ['+items()+'] '+el('rounds-summary').textContent,
-      !sheet.hidden&&items()==='read:Opening,read:Second,read:Third,read:Fourth,first:Fifth,unread:Sixth'&&el('rounds-summary').textContent==='2 unread below'&&
+      !sheet.hidden&&items()==='read:Opening,read:Second,read:Third,read:Fourth,first:Fifth,unread:Sixth'&&el('rounds-summary').textContent==='↓2'&&
       li('Fifth').querySelector('.round-jump').getAttribute('aria-label').startsWith('First unread round:'));
     const gutter=n=>n?.firstElementChild?.classList.contains('round-read')?n.firstElementChild:null;
     check('phone: each finished reply row has its read dot in the gutter before the jump (● unread, ○ read); a message row an empty gutter, its round\'s unread marked on it ['+
@@ -284,7 +284,7 @@
     check('phone: shown again, its end on screen: still unread; the only unread round, on screen, keeps the pill red: "●1" '+say(),rounds().total===1&&state('Eleventh')===false&&
       pill.dataset.unseen==='final'&&pill.textContent==='●1'&&/^1 unread round on screen: /.test(pill.getAttribute('aria-label')));
     pill.click();await sleep(20);
-    check('phone: its list head says where: "1 unread on screen", in red',el('rounds-summary').textContent==='1 unread on screen'&&el('rounds-summary').dataset.unseen==='true');
+    check('phone: its list head says where in the list: "●1" (in its view), in red ['+el('rounds-summary').textContent+']',el('rounds-summary').textContent==='●1'&&el('rounds-summary').dataset.unseen==='true');
     el('rounds-close').click();await sleep(20);
     dotOf('Eleventh').click();await sleep(20);
 
@@ -300,9 +300,9 @@
     // The list's dot toggles a round both ways: Thirteenth ○ read, ● unread again, ○ read.
     pill.click();await sleep(20);
     const listDot=word=>gutter(li(word));listDot('Thirteenth').click();await sleep(20);
-    check('phone: a tap on a reply row\'s ● in the list marks its round read: ○, its write, the sheet open, the row in place '+say(),
+    check('phone: a tap on a reply row\'s ● in the list marks its round read: ○, its write, the sheet open, the row in place ['+el('rounds-summary').textContent+'] '+say(),
       !sheet.hidden&&listDot('Thirteenth').textContent==='○'&&listDot('Thirteenth').getAttribute('aria-pressed')==='true'&&li('Thirteenth').dataset.state==='read'&&
-      state('Thirteenth')===true&&rounds().total===1&&el('rounds-summary').textContent==='1 unread above'&&JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Thirteenth')]:true}));
+      state('Thirteenth')===true&&rounds().total===1&&el('rounds-summary').textContent==='●1'&&JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Thirteenth')]:true}));
     listDot('Thirteenth').click();await sleep(20);
     check('phone: tapped again, unread again: ●, its message row marked with it '+say(),listDot('Thirteenth').textContent==='●'&&li('Thirteenth').dataset.state==='unread'&&
       mine('Thirteenth').dataset.unread==='true'&&rounds().total===2&&JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Thirteenth')]:false}));
@@ -317,7 +317,7 @@
     check('phone ★: reopened with favorites-only still on, the unread round above stays listed whole, its ● red, in view; nothing read and unstarred ['+listed()+'] '+el('rounds-summary').textContent+' '+say(),
       el('rounds-starred').getAttribute('aria-pressed')==='true'&&listed()==='you:Twelfth,first:Twelfth'&&lead.dataset.unread==='first'&&
       gutter(li('Twelfth'))?.textContent==='●'&&gutter(lead)?.tagName==='SPAN'&&
-      el('rounds-empty').hidden&&el('rounds-summary').textContent==='1 unread above'&&el('rounds-summary').dataset.unseen==='true'&&pill.textContent==='↑1'&&
+      el('rounds-empty').hidden&&el('rounds-summary').textContent==='●1'&&el('rounds-summary').dataset.unseen==='true'&&pill.textContent==='↑1'&&
       li('Twelfth').getBoundingClientRect().bottom<=lr.bottom+1&&lead.getBoundingClientRect().top>=lr.top-1);
     el('rounds-starred').click();await sleep(40);el('rounds-close').click();await sleep(40);delete w.opcItemStars;
 
@@ -326,7 +326,7 @@
     pill.click();await sleep(40);
     check('phone: at the bottom the pill\'s tap opens the sheet too: the unread round above ringed among all the others ['+items()+'] '+el('rounds-summary').textContent,
       !sheet.hidden&&items().endsWith(',read:Coda,read:Eleventh,first:Twelfth,read:Thirteenth')&&replies().length===16&&rounds().rounds.length===16&&
-      el('rounds-summary').textContent==='1 unread above');
+      el('rounds-summary').textContent==='●1');
     check('phone: the list agrees with the pill "↑1": exactly one red ● (its reply row), its message row marked with it, the one the store counts',
       pill.textContent==='↑1'&&rounds().total===1&&list.querySelectorAll('button.round-read[aria-pressed="false"]').length===1&&gutter(li('Twelfth')).textContent==='●'&&
       mine('Twelfth')?.dataset.unread==='first'&&gutter(li('Thirteenth')).textContent==='○'&&!mine('Thirteenth')?.dataset.unread);
@@ -469,13 +469,13 @@
     const focusedRow=dd.activeElement?.closest?.('#history-rounds-list > li');
     check('desktop: the pill\'s click opens the rounds panel above it at your place (the newest: a row of its last rounds focused), the unread round ringed ['+ditems()+'] '+
       de('history-rounds-summary').textContent+' '+(focusedRow?.querySelector('.round-line')?.textContent.slice(0,14) || 'no row focused'),
-      !dpanel.hidden&&ditems()==='read:Alpha,read:Beta,read:Gamma,first:Delta,read:Epsilon,read:Zeta'&&de('history-rounds-summary').textContent==='1 unread above'&&
+      !dpanel.hidden&&ditems()==='read:Alpha,read:Beta,read:Gamma,first:Delta,read:Epsilon,read:Zeta'&&de('history-rounds-summary').textContent==='↑1'&&
       !!focusedRow&&dinList(focusedRow)&&[dli('Epsilon').dataset.round,dli('Zeta').dataset.round].includes(focusedRow.dataset.round)&&
       dd.activeElement===focusedRow.querySelector('.round-jump')&&dli('Delta').querySelector('.round-wake').textContent==='⚙ Background task'&&
       dpanel.getBoundingClientRect().bottom<=badge.getBoundingClientRect().top&&dplace()===dbefore);
     de('history-rounds-summary').click();await sleep(40);
-    check('desktop ◎: a click on the head\'s red "1 unread above" (a click target: pointer, focusable) brings the first unread round (Delta) into the list\'s view, nothing else moved '+dplace(),
-      dinList(dli('Delta'))&&!dinList(dli('Alpha'))&&!dpanel.hidden&&dplace()===dbefore&&dw.getComputedStyle(de('history-rounds-summary')).cursor==='pointer'&&
+    check('desktop ◎: a click on the head\'s red "↑1" (a click target: pointer, focusable) brings the first unread round (Delta) into the list\'s view, nothing else moved; D: the head then counts it in view, "●1" ['+de('history-rounds-summary').textContent+'] '+dplace(),
+      dinList(dli('Delta'))&&!dinList(dli('Alpha'))&&de('history-rounds-summary').textContent==='●1'&&!dpanel.hidden&&dplace()===dbefore&&dw.getComputedStyle(de('history-rounds-summary')).cursor==='pointer'&&
       de('history-rounds-summary').tabIndex===0);
     const dring=n=>dw.getComputedStyle(n.querySelector('.round-jump')).boxShadow,reddish=c=>{const [r,g,b]=(c.match(/[\d.]+/g)||[]).map(Number);return r>g+80&&r>b+80;};
     check('desktop: the unread round is marked as one unit: its red ● in the gutter, a thicker red ring on a deep red ground; the read rows ○ and neither, the head in red ['+

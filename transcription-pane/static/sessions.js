@@ -4571,7 +4571,7 @@
     //   id=opc-pane@historyRoundsPanel,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row, and the one under way, every row previewing its message's start and end; in a Manager conversation each finished reply row's read dot in a left gutter (● unread, ○ read, one click toggling it), an unread round marked as one unit (ringed red on a deep red ground) and the head's "N unread" red while any is, a click on it (or Enter) bringing the first unread round into view; the round last jumped to marked ↩; opened where you are in the conversation (placeRounds at readingPlace), else at its newest with ↓ Latest focused; a ★ tap places it there again. A row jumps to its message or round (jumpRound through showTurn; no read state changes); with an item-stars store each row has its own ☆ and the head a ★-only filter (only individually starred rows, plus every unread round's rows: open threads), repainted on the stores' notices; ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all read (with a store, once the outline is in) marks every unread round read with a 10 s Undo toast; ✕, Escape or a press outside only close it. Closed by any reset (another conversation, a reconnect),
+    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row, and the one under way, every row previewing its message's start and end; in a Manager conversation each finished reply row's read dot in a left gutter (● unread, ○ read, one click toggling it), an unread round marked as one unit (ringed red on a deep red ground) and the head counting the list itself (roundsHead: ↑N ●N ↓N unread rounds above, in and below the list's view, recounted as it scrolls; red while any round is unread), a click on it (or Enter) bringing the first unread round into view; the round last jumped to marked ↩; opened where you are in the conversation (placeRounds at readingPlace), else at its newest with ↓ Latest focused; a ★ tap places it there again. A row jumps to its message or round (jumpRound through showTurn; no read state changes); with an item-stars store each row has its own ☆ and the head a ★-only filter (only individually starred rows, plus every unread round's rows: open threads), repainted on the stores' notices; ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all read (with a store, once the outline is in) marks every unread round read with a 10 s Undo toast; ✕, Escape or a press outside only close it. Closed by any reset (another conversation, a reconnect),
     // ]
     function roundsPanel(open,back=false) {
       const panel=$('history-rounds');if(!panel?.setAttribute || open===!!state.roundsShown)return;
@@ -4585,7 +4585,7 @@
       if(open) {
         // The list's own scroll, never the conversation's: at your place (the row nearest at or above it, else the first
         // below), that row focused; no place known, the newest and ↓ Latest focused.
-        const placed=globalThis.opcSeenLatest?.placeRounds?.(list,state.roundsPlace);
+        const placed=globalThis.opcSeenLatest?.placeRounds?.(list,state.roundsPlace);roundsHead();
         (placed?.querySelector('.round-jump') || $('history-rounds-latest')).focus?.({preventScroll:true});
       }
       else if(back && !$('history-latest-badge').hidden)$('history-latest-badge').focus?.({preventScroll:true});
@@ -4620,14 +4620,22 @@
       const reads=roundReads(),key=row.starData?.key,entry=key && state.readKeys?.get(key);
       if(reads && entry)void reads.set(key,!entry.read);
     }
+    // The panel's head counts the list itself (seen-latest.js listSummary): its unread rounds above, in and below the list's
+    // view, in the pill's look (↑N ●N ↓N), recounted at each paint, at its placing and as the list scrolls.
+    function roundsHead(s=state.rounds || NO_ROUNDS) {
+      const lib=globalThis.opcSeenLatest,head=$('history-rounds-summary');if(!head)return;
+      const said=lib?.listSummary?lib.listSummary($('history-rounds-list'),s):{text:lib?lib.summary(s):'',label:''};
+      text(head,said.text);if(typeof head.setAttribute==='function'){if(said.label)head.setAttribute('aria-label',said.label);else head.removeAttribute('aria-label');}
+    }
     function paintRoundsPanel() {
       const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
       const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
       const reads=roundReads(),opened=state.roundsOpened?.key===roundsKey()?state.roundsOpened.id:null;
-      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You'}):0;
+      const shown=lib?lib.paintRounds($('history-rounds-list'),s,{shown:state.roundsShown,jump:jumpRound,stars:{store,only},reads,opened,you:role(state.session || {})==='subagent'?'Prompt':'You',
+        hold:globalThis.opcItemStars?.readWhole && $('item-stars')?roundWhole:null}):0;
       // Mark all read: only with a store, once the whole conversation's rounds are in (its outline arrived or failed).
       const all=$('history-rounds-seen');if(all){all.hidden=!reads;all.disabled=!reads || !outlineSettled() || !s.total;}
-      $('history-rounds-empty').hidden=shown>0;text($('history-rounds-summary'),lib?lib.summary(s):'');
+      $('history-rounds-empty').hidden=shown>0;roundsHead(s);
       // Red while any round is unread, and then a click target (Enter too) that brings the first unread round into view.
       const sum=$('history-rounds-summary');if(sum?.dataset){if(s.total)sum.dataset.unseen='true';else delete sum.dataset.unseen;
         if(typeof sum.removeAttribute==='function'){if(s.total){sum.tabIndex=0;sum.title='Show the first unread round';}else{sum.removeAttribute('tabindex');sum.removeAttribute('title');}}}
@@ -4647,6 +4655,26 @@
       if(!state.session || !at)return;
       const any=node?.isConnected?node:state.order.map(key=>state.rows.get(key)?.node).find(n=>n?.isConnected),turn=any && turnAt(any);
       if(turn)void showTurn({...turn,seq:at.seq,uuid:at.uuid || null,call:null});
+    }
+    // @beacon[
+    //   id=opc-pane@historyRoundWhole,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=A press-and-hold or right-click on a rounds-panel row (seen-latest.js paintRounds' hold): that message whole (yours, or the round's reply) in the ★ list's large reader over the viewer (item-stars.js readWhole lent #item-stars: Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note with ✎), the panel left open under it as it was (a press in the reader or the Edit Note window never counts as outside the panel); Close, a press outside or Escape returns to it, the row focused again. Its text: the row on the page when resident, else one ordinary page read from its position (the lean outline cuts long text), checked by its uuid.,
+    // ]
+    function roundWhole(target) {
+      const stars=globalThis.opcItemStars,host=$('item-stars'),item=target?.item,session=state.session,scope=state.scope,epoch=state.epoch;
+      if(!session || !stars?.readWhole || !host || !item)return;
+      const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq),resident=row?.speakEvent?.text;
+      const read=async()=>{
+        const data=await json(address({fromSeq:item.seq}));envelope(data,archived(session)?'history':isOpenCode(session)?'opencode':'claude');
+        const event=data.sessionRef===session.sessionRef && data.scopeRef===scope?.scopeRef && Array.isArray(data.events)?
+          data.events.find(e=>item.uuid?e?.uuid===item.uuid:e?.seq===item.seq && data.fileEpoch===epoch):null;
+        if(typeof event?.text!=='string')throw new Error('that message is not in this conversation any more');
+        return event.text;
+      };
+      stars.readWhole({host,text:typeof resident==='string'?resident:read(),star:item.star,entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},
+        back:'Back to the rounds list (Escape)',onClose:()=>{if(target.li?.isConnected)target.li.querySelector('.round-jump')?.focus?.({preventScroll:true});}});
     }
     function ribbon() {
       const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
@@ -6005,12 +6033,17 @@
         // every unseen round, which the filter never hides), or all, placed again at your place (seen-latest.js placeRounds).
         if($('history-rounds-starred'))$('history-rounds-starred').onclick=()=>{state.roundsStarred=!state.roundsStarred;
           if(state.roundsShown){state.roundsShown=new Set();$('history-rounds-list').replaceChildren();paintRoundsPanel();
-            globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),state.roundsPlace);}};
+            globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),state.roundsPlace);roundsHead();}};
         // The head's red "N unseen": a click (or Enter / Space on it) brings the first unseen round into the list's view.
-        const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total)globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');};
+        const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total){globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');roundsHead();}};
+        // The head counts the list itself, so it follows the list's own scroll.
+        $('history-rounds-list').addEventListener?.('scroll',()=>{if(state.roundsShown)roundsHead();},{passive:true});
         if($('history-rounds-summary')){$('history-rounds-summary').onclick=firstUnseen;
           $('history-rounds-summary').onkeydown=event=>{if(event.key==='Enter' || event.key===' '){event.preventDefault?.();firstUnseen();}};}
-        doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target))roundsPanel(false);},true);
+        // A press in a row's whole-message reader (#item-stars, lent while the panel is open) or the Edit Note window over
+        // it is not outside: the panel stays as it was under them.
+        doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target) &&
+          !(globalThis.opcItemStars?.readerOpen?.() && $('item-stars')?.contains(event.target)) && !event.target?.closest?.('.opc-note-editor'))roundsPanel(false);},true);
         doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape'){event.preventDefault?.();roundsPanel(false,true);}});
       }
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};

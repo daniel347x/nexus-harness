@@ -71,8 +71,8 @@
   // (the last settled assistant prose with no tool call, and no message of Dan's, after it), the row it is judged and
   // jumped by (the final; without one, its last displayed row; a streaming round's first reply row, else its first row),
   // Dan's messages in it (each its own row in the list, with its star and its start and end), the reply's start and end
-  // (the final, else the last assistant prose), what woke it, its tool calls and its times. The same judgement by
-  // position whether or not a row is on the page.
+  // (the final, else the last assistant prose) with its place and star (where its whole text is read from), what woke
+  // it, its tool calls and its times. The same judgement by position whether or not a row is on the page.
   function summarize(rows, end, whole, tasks, history = false) {
     const content = rows.filter(row => row.node || row.shown);
     let final = null;
@@ -87,7 +87,8 @@
     return {final, target: final || (end ? content.at(-1) : content.find(row => row.kind !== 'user') || content[0]) || null, whole,
       readKey, readTime: readKey && Number.isFinite(spoke.time) ? spoke.time : null,
       you: content.filter(row => row.kind === 'user' && said(row.text)).map(row => ({seq: row.seq, uuid: row.uuid || null, time: row.time, star: row.star || null, ...clip(row)})),
-      reply: spoke ? clip(spoke) : null, wake: wakeOf(whole ? rows[0] : null, rows, end, tasks, history),
+      reply: spoke ? {...clip(spoke), seq: spoke.seq, uuid: spoke.uuid || null, time: spoke.time ?? null, star: spoke.star || null} : null,
+      wake: wakeOf(whole ? rows[0] : null, rows, end, tasks, history),
       tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
       end: Number.isFinite(end?.time) ? end.time : times.length ? Math.max(...times) : null,
       outcome: !end ? 'streaming' : final ? 'done' : end.turnEnd || end.receipt?.subtype || (end.receipt?.is_error ? 'error' : 'ended')};
@@ -305,11 +306,33 @@
   }
   function stopPulse(button) { clearTimeout(pulses.get(button)); pulses.delete(button); delete button.dataset.pulse; }
   const clock = t => Number.isFinite(t) ? new Date(t * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) : '';
-  // The rounds list's one-line summary: "2 unread below · one under way", "2 unread · ↑1 ●1"… or "Nothing unread".
+  // The conversation's unread rounds in one line, by the pill's places: "2 unread below · one under way", "2 unread ·
+  // ↑1 ●1"… or "Nothing unread". (The rounds list's head counts the list itself: listSummary.)
   function summary(rounds) {
     const s = rounds || none, here = onScreen(s), kinds = [s.above && '↑' + s.above, here && '●' + here, s.below && '↓' + s.below].filter(Boolean);
     const where = kinds.length > 1 ? ' · ' + kinds.join(' ') : s.above ? ' above' : s.below ? ' below' : here ? ' on screen' : '';
     return [s.total ? s.total + ' unread' + where : 'Nothing unread', s.streaming && 'one under way'].filter(Boolean).join(' · ');
+  }
+  // @beacon[
+  //   id=opc-pane@listSummary,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the ↓ Latest pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Reads the painted rows' layout only; the pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
+  // ]
+  function listSummary(list, rounds) {
+    const s = rounds || none, spans = new Map(), v = typeof list?.getBoundingClientRect === 'function' ? list.getBoundingClientRect() : null;
+    if (v && v.height > 0) for (const li of list.children) {
+      if (!(li.dataset.state === 'first' || li.dataset.state === 'unread' || li.dataset.unread)) continue;
+      const r = li.getBoundingClientRect(), span = spans.get(li.dataset.round);
+      spans.set(li.dataset.round, span ? {top: Math.min(span.top, r.top), bottom: Math.max(span.bottom, r.bottom)} : {top: r.top, bottom: r.bottom});
+    }
+    let above = 0, here = 0, below = 0;
+    for (const r of spans.values()) if (r.bottom <= v.top + 1) above++; else if (r.top >= v.bottom - 1) below++; else here++;
+    const parts = [above && '↑' + above, here && '●' + here, below && '↓' + below].filter(Boolean), say = n => n + (n === 1 ? ' unread round' : ' unread rounds');
+    const text = (parts.length ? parts.join(' ') : s.total ? s.total + ' unread' : 'Nothing unread') + (s.streaming ? ' ⋯' : '');
+    const where = parts.length ? [above && say(above) + ' above in this list', here && say(here) + ' in view', below && say(below) + ' below in this list'].filter(Boolean) :
+      [s.total ? say(s.total) : 'Nothing unread'];
+    return {text, label: [...where, s.streaming && 'a round under way'].filter(Boolean).join(', ')};
   }
   // Mark all read's Undo: a short toast ("Marked N read · Undo") for about UNDO_MS; Undo calls undo() once and closes it.
   // One at a time per page; the page's CSS styles .rounds-toast.
@@ -363,19 +386,23 @@
   //   id=opc-pane@paintRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike), in conversation order: for every round of the whole conversation (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, a row for each message of Dan's in it (data-wake="you", his messages' green, "💬 You" and its time; a tap jumps to that message: jump(id, {seq, uuid})) and then its reply row (what woke it, ↳ Reply after his message, ⋯ Under way, its tool calls and time; a tap jumps to the round: jump(id)). With a round-reads store (reads: marks.js, a Manager conversation only) each finished round's reply row has its read dot in a left gutter (a sibling before the jump, never inside it: ● red while unread, ○ while read, one tap toggling it through reads.set; every other row an empty gutter); an unread round reads as one unit: its reply row data-state unread (the first one first), each of its message rows data-unread (true or first), ringed red over a deeper red ground by the pages' CSS. The round Dan last jumped to (opened) carries data-opened and ↩ before its time. Every row previews its message's start and end (fill: a short one whole, up to six lines, else three lines, a small ⋯ row and the last three) and keeps its position in the conversation (li.at: {seq, epoch}), by which placeRounds finds Dan's place in the list. While it stays open the set of rows only grows and each row is updated in place under its key; rows placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger. With an item-stars store (stars.store: opcItemStars, available) each row with a starrable item (Dan's message; a finished round's final reply) has its own ☆ beside it, starring that item alone (toggleStar), and stars.only admits each row by its own item star, never its question's or reply's, except that an unread round's rows are always listed (open threads), so the ★ view never hides a round the pill counts (an unstarred row stays only until the list is re-read); with none, neither. Display only: no request of its own, no scroll of the conversation.,
+  //   comment=The rounds pop-up's list (phone sheet and desktop panel alike), in conversation order: for every round of the whole conversation (every round its ledger knows: on the page, left behind by paging, or read from the outline) and the one under way, a row for each message of Dan's in it (data-wake="you", his messages' green, "💬 You" and its time; a tap jumps to that message: jump(id, {seq, uuid})) and then its reply row (what woke it, ↳ Reply after his message, ⋯ Under way, its tool calls and time; a tap jumps to the round: jump(id)). With a round-reads store (reads: marks.js, a Manager conversation only) each finished round's reply row has its read dot in a left gutter (a sibling before the jump, never inside it: ● red while unread, ○ while read, one tap toggling it through reads.set; every other row an empty gutter); an unread round reads as one unit: its reply row data-state unread (the first one first), each of its message rows data-unread (true or first), ringed red over a deeper red ground by the pages' CSS. The round Dan last jumped to (opened) carries data-opened and ↩ before its time. Every row previews its message's start and end (fill: a short one whole, up to six lines, else three lines, a small ⋯ row and the last three) and keeps its position in the conversation (li.at: {seq, epoch}), by which placeRounds finds Dan's place in the list. While it stays open the set of rows only grows and each row is updated in place under its key; rows placed above the first one in the list's view keep that one where it was (the list's own scroll, written only when it moved), so nothing moves under a finger. With an item-stars store (stars.store: opcItemStars, available) each row with a starrable item (Dan's message; a finished round's final reply) has its own ☆ beside it, starring that item alone (toggleStar), and stars.only admits each row by its own item star, never its question's or reply's, except that an unread round's rows are always listed (open threads), so the ★ view never hides a round the pill counts (an unstarred row stays only until the list is re-read); with none, neither. With the real store (noteLine/noteButton) each such row also shows that item's note under it as the conversation does (yellow, whole, Markdown, ✎ to the Edit Note window) and, while the item is starred with no note yet, its 📝 under the ☆; siblings of the jump, so their taps never jump. With the page's hold (its whole-message reader), a press-and-hold or right-click on a row (wireHold) opens that row's message whole (li.whole: {seq, uuid, time, star, role}: Dan's message, or the reply's final, else last, prose) and its click jumps nowhere. The pages mark the list data-opc-no-handles, so a tap on a handle in a preview is a tap on the row. Display only: no request of its own, no scroll of the conversation.,
   // ]
-  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You'}) {
+  function paintRounds(list, rounds, {shown, jump, stars = null, reads = null, opened = null, you = 'You', hold = null}) {
     const s = rounds || none, doc = list.ownerDocument, keep = new Map([...list.children].map(li => [li.dataset.key, li]));
     const store = stars?.store?.available ? stars.store : null, only = !!(store && stars.only), marks = reads?.available ? reads : null;
+    const notes = !!store && typeof store.noteLine === 'function' && typeof store.noteButton === 'function';
+    const press = wireHold(list); press.open = typeof hold === 'function' ? li => hold({round: li.dataset.round, message: li.message, item: li.whole, what: li.what, li}) : null;
     const listed = s.rounds.map(entry => ({id: entry.id, info: entry.info, read: entry.read,
       state: entry.id === s.first ? 'first' : entry.read === false ? 'unread' : 'read'}));
     if (s.live) listed.push({id: 'live', info: s.live, state: 'live'});
-    // Each round's rows: Dan's messages in it, then its reply (for the round under way, what it is doing).
+    // Each round's rows: Dan's messages in it, then its reply (for the round under way, what it is doing). whole: where
+    // the row's message is, for a hold to read it whole (Dan's message, or the reply's final, else last, prose).
+    const wholeAt = (said, role) => said && Number.isSafeInteger(said.seq) ? {seq: said.seq, uuid: said.uuid || null, time: said.time ?? null, star: said.star || null, role} : null;
     const rows = listed.flatMap(round => [
-      ...(round.info.you || []).map(message => ({round, message, item: message.star,
+      ...(round.info.you || []).map(message => ({round, message, item: message.star, whole: wholeAt(message, 'user'),
         key: 'you:' + (message.uuid || round.info.epoch + ':' + message.seq)})),
-      {round, key: round.id, item: round.state !== 'live' ? round.info.star : null}
+      {round, key: round.id, item: round.state !== 'live' ? round.info.star : null, whole: wholeAt(round.info.reply, 'assistant')}
     ]);
     // Admission and open-list retention are per ROW: a starred reply must not keep an unstarred question listed. An
     // unread round is always listed whole: the ★ view must never hide what the ↓ Latest pill counts (open threads).
@@ -385,7 +412,7 @@
     const view = list.getBoundingClientRect?.(), anchor = view && [...list.children].find(li => li.getBoundingClientRect().bottom > view.top);
     const at = anchor?.getBoundingClientRect().top, width = list.clientWidth, measure = [];
     const text = (node, value) => { if (node.textContent !== value) node.textContent = value; };
-    const nodes = rows.filter(row => shown.has(row.key)).map(({round: {id, info, state, read}, message, key, item}) => {
+    const nodes = rows.filter(row => shown.has(row.key)).map(({round: {id, info, state, read}, message, key, item, whole}) => {
       let li = keep.get(key);
       if (!li) {
         li = doc.createElement('li'); li.dataset.key = key;
@@ -396,9 +423,10 @@
         body.className = 'round-text'; line.className = 'round-line'; gap.className = 'round-gap'; end.className = 'round-end';
         gap.textContent = '⋯'; gap.setAttribute('aria-hidden', 'true'); end.append(doc.createElement('span'));
         head.append(wake, meta); body.append(line, gap, end); button.append(head, body); li.append(button); li.jumpButton = button;
-        button.addEventListener('click', () => jump(li.dataset.round, li.message || null));
+        // The click a hold already answered (it opened the whole message) jumps nowhere.
+        button.addEventListener('click', () => { if (!held(list)) jump(li.dataset.round, li.message || null); });
       }
-      li.dataset.round = id; li.at = {seq: message ? message.seq : info.seq, epoch: info.epoch ?? null};
+      li.dataset.round = id; li.at = {seq: message ? message.seq : info.seq, epoch: info.epoch ?? null}; li.whole = whole;
       const button = li.jumpButton, [wake, meta] = button.firstChild.children, unread = fresh(state);
       // The round Dan last jumped to in this conversation (page memory): its rows carry a thin edge and ↩ before the time.
       const last = opened != null && opened === id;
@@ -419,8 +447,9 @@
         li.dataset.state = state; delete li.dataset.wake; delete li.dataset.unread; li.message = null;
         called = ({live: 'Round under way', read: 'Read round', first: 'First unread round'}[state] || 'Unread round') + ': ';
       }
-      text(wake, what); fill(button.lastChild, said, width, measure);
-      button.setAttribute('aria-label', called + what + '. ' + (firstLine(said.head) || '—') + '. ' + meta.textContent + '. Jump to it');
+      text(wake, what); fill(button.lastChild, said, width, measure); li.what = what;
+      button.setAttribute('aria-label', called + what + '. ' + (firstLine(said.head) || '—') + '. ' + meta.textContent + '. Jump to it' +
+        (press.open && whole ? '; press and hold (or the context menu) to read it whole' : ''));
       // The read dot, a sibling in a left gutter before the jump (never inside it): with a store, on a finished round's
       // reply row with a read key, ● while unread and ○ while read, one tap toggling it; every other row keeps an empty
       // gutter so the rows stay aligned. Without a store, no gutter at all.
@@ -449,6 +478,18 @@
         star.setAttribute('aria-label', (on ? 'Unstar' : 'Star') + (message ? ' this message: ' : ' this reply: ') + what);
         star.item = item; star.store = store;
       } else star?.remove();
+      // The note of that same item, as the conversation shows it under the item (item-stars.js noteLine: yellow, whole,
+      // Markdown, its ✎ to the Edit Note window), and while the item is starred with no note yet its 📝 under the ☆
+      // (noteButton); siblings of the jump, never inside it, so their taps never jump. Each repaints itself from the
+      // store by its key; only the real store has them (a store without notes shows neither).
+      if (notes && item) {
+        li.noteItem = item; li.noteHint = {kind: 'message', role: message ? 'user' : 'assistant'};
+        if (!li.noteLine) {
+          li.noteAdd = store.noteButton(() => li.noteItem, () => li.noteHint, 'opc-item-note-add round-note-add');
+          li.noteLine = store.noteLine(() => li.noteItem, () => li.noteHint, 'round-note');
+          li.append(li.noteAdd, li.noteLine);
+        } else { store.paintNote?.(li.noteAdd); store.paintNote?.(li.noteLine); }
+      } else if (li.noteLine) { li.noteAdd.remove(); li.noteLine.remove(); li.noteAdd = li.noteLine = null; }
       return li;
     });
     const used = new Set(nodes);
@@ -472,6 +513,55 @@
     const {readKey, read, store} = dot; if (!readKey || !store?.available) return;
     void store.set(readKey, !read);
   }
+  const HOLD_MS = 450, SLOP = 10, SWALLOW_MS = 500;  // handle-links.js's hold, finger slop and swallowed click
+  // @beacon[
+  //   id=opc-pane@wireHold,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=Press-and-hold on a rounds-list row (phone sheet and desktop panel alike), wired once per list: handle-links.js's proven gesture. A primary press on a row's jump (a mouse with no modifier) arms a HOLD_MS timer; for a finger, that one button's text selection and iOS callout are off for the press only (data-round-press; nothing blocked on touchstart, so a scroll that starts on a row still scrolls). Movement past SLOP, pointercancel (a scroll) or the list itself moving past SLOP under the press cancels; fired, it calls the page's open(li) (paintRounds' hold: the row's whole message), and the click that ends the press is swallowed (held) so the row never also jumps. A right-click, Android's long-press menu or the context-menu key on a row opens the same (its browser menu held back). A row with nothing to read whole (the round under way before any prose) is never armed.,
+  // ]
+  function wireHold(list) {
+    if (list.roundsHold) return list.roundsHold;
+    const doc = list.ownerDocument, win = doc.defaultView, h = list.roundsHold = {press: null, until: 0, open: null};
+    const rowOf = target => { const button = target?.closest?.('.round-jump'); return button && list.contains(button) && button.parentElement?.whole ? button.parentElement : null; };
+    const release = () => {
+      const p = h.press; if (!p) return;
+      clearTimeout(p.timer); p.button.removeAttribute('data-round-press'); h.press = null;
+      if (p.fired) h.until = performance.now() + SWALLOW_MS;  // the click this press still ends in
+    };
+    list.addEventListener('pointerdown', event => {
+      release();
+      const li = h.open && event.isPrimary && event.button === 0 && !(event.pointerType === 'mouse' && (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey)) ? rowOf(event.target) : null;
+      if (!li) return;
+      const p = h.press = {id: event.pointerId, x: event.clientX, y: event.clientY, touch: event.pointerType !== 'mouse', button: li.jumpButton, li, fired: false, scroll: list.scrollTop};
+      if (p.touch) p.button.setAttribute('data-round-press', '');
+      p.timer = setTimeout(() => {
+        if (h.press !== p || !h.open) return;
+        p.fired = true; h.until = performance.now() + SWALLOW_MS;
+        if (p.touch) { try { win.navigator.vibrate?.(10); } catch (_) { /* optional */ } doc.getSelection?.()?.removeAllRanges(); }
+        h.open(p.li);
+      }, HOLD_MS);
+    });
+    win.addEventListener('pointermove', event => {
+      const p = h.press; if (p && event.pointerId === p.id && !p.fired && Math.hypot(event.clientX - p.x, event.clientY - p.y) > SLOP) release();
+    }, true);
+    for (const type of ['pointerup', 'pointercancel']) win.addEventListener(type, event => { if (h.press && event.pointerId === h.press.id) release(); }, true);
+    // The list moving under the press (not a scroll event left over from before it) cancels it.
+    list.addEventListener('scroll', () => { const p = h.press; if (p && !p.fired && Math.abs(list.scrollTop - p.scroll) > SLOP) release(); }, {passive: true});
+    list.addEventListener('contextmenu', event => {
+      const li = h.open ? rowOf(event.target) : null; if (!li) return;
+      event.preventDefault();
+      if (h.press?.fired) return;  // the hold still down already opened it (Android's own long-press menu)
+      release(); h.until = 0; h.open(li);
+    });
+    return h;
+  }
+  // Whether a row's click is the end of a hold that already opened its whole message (then it jumps nowhere).
+  function held(list) {
+    const h = list.roundsHold;
+    if (!h || performance.now() >= h.until) return false;
+    h.until = 0; return true;
+  }
   // @beacon[
   //   id=opc-pane@placeRounds,
   //   slice_labels=opc-pane,opc-rounds,
@@ -494,5 +584,5 @@
     if (Math.abs(list.scrollTop - to) >= 1) list.scrollTop = to;
     return row;
   }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, placeRounds, summary, markAllRead, undoToast, firstLine, PULSE_MS, UNDO_MS});
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, placeRounds, summary, listSummary, markAllRead, undoToast, firstLine, PULSE_MS, UNDO_MS});
 })();

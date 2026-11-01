@@ -1,10 +1,14 @@
-<!doctype html><meta charset="utf-8"><title>Rounds list: a tap anywhere on a row (a handle included) jumps to it — actual /m page and desktop viewer, actual handle-links.js and item-stars.js, inert stores</title>
+<!doctype html><meta charset="utf-8"><title>Rounds list: a tap anywhere on a row (a handle included) jumps to it, notes in the rows, press-and-hold for the whole message — actual /m page and desktop viewer, actual handle-links.js and item-stars.js, inert stores</title>
 <style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1100px;height:760px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
 <script>
 // A · the rounds list takes no handle taps (data-opc-no-handles on both lists): a handle in a round's preview is neither
 // tinted nor a tap target, so a tap on it jumps to that round like the rest of the row, never opening View, and a hold on
-// it opens no handle menu; the same handle in the conversation still opens View.
+// it opens no handle menu; the same handle in the conversation still opens View. B · each row shows its item's note as the
+// conversation does (item-stars.js noteLine, ✎) and a starred item's 📝, all to the Edit Note window, never jumping.
+// C · a press-and-hold (desktop: also a right-click) opens that whole message in the ★ list's reader (readWhole): full
+// screen on the phone, a large panel on the desktop, Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note; read by
+// position when its row is above the loaded window; Close, Escape or a press outside return to the list as it was.
 (async()=>{
   const checks=[],progress=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,running:true,checks},null,2);},record=(name,ok)=>{checks.push({name,passed:!!ok});progress();},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -40,12 +44,20 @@
     };
     return {E,add,round,session};};
   // 40 rounds (200 rows): the opening read holds the last 100, the rounds above come from the lean outline. R38's message
-  // and reply name handles in their previews.
+  // and reply name handles in their previews. R02's reply is longer than a lean row (its middle past the cut and before
+  // its textEnd). Notes: R39's reply starred with a Markdown note, R39's message starred with none (its 📝), R37's
+  // message unstarred with a retained note, R02's reply starred with a note.
+  const MIDDLE='MIDDLE-MARKER-past-the-lean-cut',NOTE39='# Why it matters\n- first point\n\nsee [the docs](https://example.com/docs)';
+  const longReply=word=>word+' answer. '+'Early words past the lean cut. '.repeat(80)+MIDDLE+' '+'More early words. '.repeat(40)+word+' closing words.';
   const build=(S,uuid,label)=>{
     const C=conversation(uuid,label),R={};
     for(let i=1;i<=40;i++){const word=label+String(i).padStart(2,'0');
-      R[i]=C.round(word,i===38?{ask:'# '+word+'\nDan asks about [ap:HV018A] and its socket today.',answer:word+' answer names QHUADA and 1edcc8a4 for you.'}:{});}
+      R[i]=C.round(word,i===38?{ask:'# '+word+'\nDan asks about [ap:HV018A] and its socket today.',answer:word+' answer names QHUADA and 1edcc8a4 for you.'}:
+        i===2?{answer:longReply(word)}:i===39?{answer:word+' answer. **Bold** words and a list:\n\n- one\n- two\n\nThe end of '+word+'.'}:{});}
     for(const e of C.E)if(e.star)S.meta[e.star.key]={kind:'message',role:e.kind};
+    const entry=(e,extra={})=>({kind:'message',role:e.kind,session:C.session,label:{title:label+' Manager'},pinned_at:1760000500,excerpt:e.text.slice(0,40),...extra});
+    S.stars[R[39].reply.star.key]=entry(R[39].reply,{note:NOTE39});S.stars[R[39].you.star.key]=entry(R[39].you);
+    S.retained[R[37].you.star.key]=entry(R[37].you,{note:'kept note on an unstarred message'});S.stars[R[2].reply.star.key]=entry(R[2].reply,{note:'early note'});
     return {C,R};
   };
   const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -78,14 +90,14 @@
       scopes:[{label:'main',scopeRef:'main-'+ua}],title:'Rounds list Manager',createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
     const {C:PC,R:PR}=build(PS,ua,'P');
     window.notesPhone=(url,init)=>route(PS,url,init);
-    window.phoneFixture={A,E:PC.E,requests:[],errors:[],opened:[]};
+    window.phoneFixture={A,E:PC.E,requests:[],errors:[],opened:[],copied:[]};
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
       addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,300)));
       const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
       Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});
-      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{fixture.copied.push(text);}}});
       const store=new Map();
       Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
         setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
@@ -155,6 +167,109 @@
     check('phone A control: the same handle tapped in the conversation still opens View '+JSON.stringify(phoneFixture.opened),
       JSON.stringify(phoneFixture.opened)==='["[ap:HV018A]"]');
     phoneFixture.opened.length=0;
+    // Each piece below records its own failure and lets the next run (each fails on the code before it).
+    const piece=async(name,fn)=>{try{await fn();}catch(e){if(!checks.some(c=>c.name===e.message))record(name+' stopped: '+e.message,false);}};
+    const noteText=line=>line?.querySelector('.opc-item-note-text')?.innerText.replace(/\n+$/,'') ?? null;
+    const shownNode=node=>!!node&&!node.hidden&&node.getBoundingClientRect().height>0;
+    const editor=()=>d.querySelector('.opc-note-editor'),flashes=()=>el('messages').querySelectorAll('.m-flash').length;
+    const typeNote=(text)=>{const box=editor().querySelector('textarea');box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));};
+    // ---- B · notes in the rounds list: the conversation's note line under a row's item, its ✎ and 📝 to the Edit Note window
+    await piece('phone B',async()=>{
+    for(const n of el('messages').querySelectorAll('.m-flash'))n.classList.remove('m-flash');
+    if(sheet.hidden)pill.click();await until(()=>!sheet.hidden&&li('P39')&&replies().length===40,'the sheet for notes');await sleep(40);
+    const r39=show(list,li('P39')),n39=r39.querySelector(':scope > .round-note'),m39=mine('P39'),add39=m39.querySelector(':scope > .round-note-add');
+    check('phone B: a starred reply\'s note shows under its row, yellow, whole, as Markdown (a heading, a list, a link to a new tab), outside the jump, with its ✎ '+JSON.stringify({text:noteText(n39)}),
+      shownNode(n39)&&n39.classList.contains('opc-item-note')&&!r39.querySelector('.round-jump').contains(n39)&&n39.getBoundingClientRect().top>=r39.querySelector('.round-jump').getBoundingClientRect().bottom-1&&
+      n39.querySelector('.opc-item-note-text').dataset.rendering==='markdown'&&!!n39.querySelector('h1')&&n39.querySelectorAll('li').length===1&&n39.querySelector('a')?.getAttribute('target')==='_blank'&&
+      w.getComputedStyle(n39).color==='rgb(255, 227, 163)'&&shownNode(n39.querySelector('.opc-item-note-edit')));
+    check('phone B: a starred message with no note has its 📝 under its ★ and no note line; a row with nothing noted shows neither',
+      shownNode(add39)&&!shownNode(m39.querySelector(':scope > .round-note'))&&Math.abs(add39.getBoundingClientRect().left-m39.querySelector('.round-star').getBoundingClientRect().left)<=1&&
+      add39.getBoundingClientRect().top>=m39.querySelector('.round-star').getBoundingClientRect().bottom-1&&!shownNode(li('P36').querySelector(':scope > .round-note'))&&!shownNode(li('P36').querySelector(':scope > .round-note-add')));
+    check('phone B: an unstarred message keeps its retained note in the list (☆, the note shown)',mine('P37').querySelector('.round-star').textContent==='☆'&&
+      noteText(mine('P37').querySelector(':scope > .round-note'))==='kept note on an unstarred message');
+    // Taps on a note, its link or its ✎ never jump (the sheet stays, nothing flashed); a link opens in a new tab.
+    const opened=[],realOpen=w.open;w.open=(...args)=>{opened.push(args);return null;};
+    tap(at(w,n39,'first point'),'touch');await sleep(40);
+    n39.querySelector('a').click();await sleep(30);w.open=realOpen;
+    check('phone B: a tap on the note or its link never jumps; the link opens in a new tab '+JSON.stringify(opened),!sheet.hidden&&flashes()===0&&opened.length===1&&opened[0][0]==='https://example.com/docs');
+    n39.querySelector('.opc-item-note-edit').click();await sleep(30);
+    check('phone B: ✎ opens the Edit Note window on that note, over the sheet, never jumping',!!editor()&&editor().querySelector('textarea').value===NOTE39&&!sheet.hidden&&flashes()===0);
+    const posts=PS.posts.length;typeNote('edited from the list');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved');await sleep(40);
+    check('phone B: Save posts that reply\'s note once and the row shows it at once; the sheet still open',
+      PS.posts.length===posts+1&&PS.posts.at(-1).key===PR[39].reply.star.key&&PS.posts.at(-1).note==='edited from the list'&&noteText(li('P39').querySelector(':scope > .round-note'))==='edited from the list'&&
+      !sheet.hidden);
+    add39.click();await sleep(30);
+    check('phone B: 📝 opens the Edit Note window, empty, titled for Dan\'s message '+JSON.stringify(editor()?.querySelector('.opc-note-title')?.textContent),
+      !!editor()&&editor().querySelector('textarea').value===''&&editor().querySelector('.opc-note-title').textContent==='📝 Note · 💬 You'&&!sheet.hidden);
+    typeNote('his message noted');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved 📝');await sleep(40);
+    check('phone B: Save shows the note under his row and the 📝 leaves',PS.posts.at(-1).key===PR[39].you.star.key&&noteText(mine('P39').querySelector(':scope > .round-note'))==='his message noted'&&
+      !shownNode(mine('P39').querySelector(':scope > .round-note-add')));
+    const r36=show(list,li('P36')),s36=r36.querySelector('.round-star');await sleep(20);const x36=s36.getBoundingClientRect();
+    s36.click();await until(()=>PS.stars[PR[36].reply.star.key],'P36 starred');await sleep(40);
+    check('phone B: ☆ on a row only stars it (with its ref); its 📝 appears under the ★, the ★ unmoved, no window, no jump '+JSON.stringify({dy:s36.getBoundingClientRect().top-x36.top}),
+      PS.posts.at(-1).starred===true&&PS.posts.at(-1).ref===PR[36].reply.star.ref&&s36.textContent==='★'&&shownNode(r36.querySelector(':scope > .round-note-add'))&&
+      s36.getBoundingClientRect().top===x36.top&&s36.getBoundingClientRect().left===x36.left&&!editor()&&!sheet.hidden&&flashes()===0);
+
+    });
+    // ---- C · press-and-hold: that whole message full screen, in the ★ list's reader, back to the list as it was
+    await piece('phone C',async()=>{
+    for(const n of el('messages').querySelectorAll('.m-flash'))n.classList.remove('m-flash');
+    d.querySelector('.opc-note-editor .opc-note-cancel')?.click();
+    if(sheet.hidden)pill.click();await until(()=>!sheet.hidden&&li('P38')&&replies().length===40,'the sheet for C');await sleep(40);
+    const big=()=>el('stars').querySelector('.opc-stars-expanded'),reader=()=>big()?.querySelector('.opc-stars-reader');
+    const pointOf=row=>{const b=row.querySelector('.round-jump').getBoundingClientRect();return {x:b.left+24,y:b.top+12};};
+    const hold=async(row,ms=520)=>{await sleep(150);const p=pointOf(row);fire(p,'pointerdown','touch');await sleep(ms);return p;};  // after the list's own scroll event
+    const R38=PR[38].reply.text;show(list,li('P38'));const listAt=list.scrollTop;
+    const p38=await hold(li('P38'));
+    check('phone C: a press-and-hold on a reply row opens that whole message full screen over the sheet: the ★ list\'s reader and its toggles (Rendered · Source, Wrap, Copy; no ⤢ Expand) '+
+      JSON.stringify({hidden:el('stars').hidden,what:big()?.querySelector('.opc-stars-what')?.textContent,height:big()?.getBoundingClientRect().height}),
+      !el('stars').hidden&&!!big()&&!sheet.hidden&&Math.abs(big().getBoundingClientRect().height-w.innerHeight)<=1&&
+      [...big().querySelectorAll('.opc-stars-modes button')].map(b=>b.textContent).join()==='Rendered,Source'&&!!big().querySelector('.opc-stars-wrap')&&!!big().querySelector('.opc-stars-copy-saved')&&
+      !big().querySelector('.opc-stars-expand')&&reader()?.textContent.includes('answer names QHUADA'));
+    fire(p38,'pointerup','touch');li('P38').querySelector('.round-jump').dispatchEvent(new w.MouseEvent('click',{bubbles:true,cancelable:true}));await sleep(40);
+    check('phone C: the click that ends the hold never jumps: the sheet stays open under the reader, nothing flashed',!sheet.hidden&&flashes()===0&&!!big());
+    big().querySelector('.opc-stars-modes button[data-mode="source"]').click();await sleep(20);
+    const src=reader().textContent;big().querySelector('.opc-stars-wrap').click();await sleep(20);
+    const wrapOff=big().querySelector('.opc-stars-reading').dataset.wrap;big().querySelector('.opc-stars-copy-saved').click();await sleep(30);
+    check('phone C: Source shows the exact text, Wrap turns off, Copy copies the whole message exactly',src===R38&&wrapOff==='off'&&phoneFixture.copied.at(-1)===R38);
+    big().querySelector('.opc-stars-modes button[data-mode="rendered"]').click();big().querySelector('.opc-stars-wrap').click();await sleep(20);
+    big().querySelector('.opc-stars-expanded-close').click();await sleep(30);
+    check('phone C: Close returns to the rounds list exactly as it was (the ★ host hidden again and empty, the list where it was)',
+      el('stars').hidden&&!el('stars').children.length&&!sheet.hidden&&list.scrollTop===listAt&&flashes()===0);
+    // A reply above the loaded window (its row from the lean outline, cut at 2000 characters): read whole by position.
+    const reads0=phoneFixture.requests.length,p02=await hold(show(list,li('P02')));fire(p02,'pointerup','touch');
+    await until(()=>reader()?.textContent.includes('P02 closing words'),'the whole P02');await sleep(20);
+    const fetched=phoneFixture.requests.slice(reads0).filter(u=>u.startsWith('/api/claude/events')&&!u.includes('cursor='));
+    check('phone C: a reply above the loaded window reads whole (past the lean cut) from one ordinary page at its position '+JSON.stringify(fetched),
+      reader().textContent.includes(MIDDLE)&&fetched.length===1&&!fetched[0].includes('lean')&&new URL(fetched[0],location.href).searchParams.get('fromSeq')===String(PR[2].reply.seq));
+    check('phone C: the reader shows that item\'s note (✎) and its ★',noteText(big().querySelector('.opc-whole-note'))==='early note'&&big().querySelector('.opc-whole-star').textContent==='★'&&
+      shownNode(big().querySelector('.opc-whole-note .opc-item-note-edit')));
+    big().querySelector('.opc-whole-note .opc-item-note-edit').click();await sleep(30);
+    check('phone C: ✎ in the reader opens the Edit Note window over it',!!editor()&&editor().querySelector('textarea').value==='early note'&&!!big());
+    d.body.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(30);
+    check('phone C: Escape closes only the Edit Note window; the reader stays',!editor()&&!!big());
+    d.body.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(30);
+    check('phone C: Escape again closes the reader; the rounds sheet is still open as it was',!big()&&el('stars').hidden&&!sheet.hidden);
+    // An unstarred reply: its ☆ stars it from the reader, its 📝 then adds the note, shown in the reader and in the list.
+    const p35=await hold(show(list,li('P35')));fire(p35,'pointerup','touch');await sleep(20);
+    check('phone C: an unstarred reply\'s reader has its ☆, no 📝 and no note',big()?.querySelector('.opc-whole-star').textContent==='☆'&&!shownNode(big().querySelector('.opc-whole-note-add'))&&
+      !shownNode(big().querySelector('.opc-whole-note')));
+    big().querySelector('.opc-whole-star').click();await until(()=>PS.stars[PR[35].reply.star.key],'P35 starred');await sleep(30);
+    check('phone C: the reader\'s ☆ stars it (its ref posted) and its 📝 appears',PS.posts.at(-1).ref===PR[35].reply.star.ref&&big().querySelector('.opc-whole-star').textContent==='★'&&
+      shownNode(big().querySelector('.opc-whole-note-add')));
+    big().querySelector('.opc-whole-note-add').click();await sleep(30);typeNote('noted in the reader');editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'saved in the reader');await sleep(40);
+    check('phone C: 📝 → Save shows the note in the reader and under the row in the list',noteText(big().querySelector('.opc-whole-note'))==='noted in the reader'&&
+      noteText(li('P35').querySelector(':scope > .round-note'))==='noted in the reader'&&!shownNode(big().querySelector('.opc-whole-note-add')));
+    big().querySelector('.opc-stars-expanded-close').click();await sleep(20);
+    // Dan's own message reads whole too; a finger that moves (a scroll) opens nothing.
+    const p39=await hold(show(list,mine('P39')));fire(p39,'pointerup','touch');await sleep(20);
+    check('phone C: a hold on Dan\'s message row opens his whole message, its note shown',big()?.querySelector('.opc-stars-what')?.textContent==='💬 You'&&
+      reader()?.textContent.includes('Dan asks about P39')&&noteText(big().querySelector('.opc-whole-note'))==='his message noted');
+    big().querySelector('.opc-stars-expanded-close').click();await sleep(20);
+    show(list,li('P34'));await sleep(150);const pm=pointOf(li('P34'));fire(pm,'pointerdown','touch');fire({x:pm.x,y:pm.y+20},'pointermove','touch');await sleep(520);fire({x:pm.x,y:pm.y+20},'pointerup','touch');await sleep(20);
+    check('phone C: a finger that moves past 10 px (a scroll) opens nothing',!big()&&el('stars').hidden&&!sheet.hidden);
+    });
+    if(!sheet.hidden)el('rounds-close').click();await sleep(30);
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
 
     // ================================================================ the desktop viewer (sessions.html)
@@ -162,12 +277,12 @@
     const DS=store(),u1='11111111-1111-4111-8111-111111111111';
     const {C:DC,R:DR}=build(DS,u1,'D');
     window.notesDesk=(url,init)=>route(DS,url,init);
-    window.deskFixture={E1:DC.E,errors:[],requests:[],opened:[]};
+    window.deskFixture={E1:DC.E,errors:[],requests:[],opened:[],copied:[]};
     const dmock=`
       window.fixture=parent.deskFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
       addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
-      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>{fixture.copied.push(text);}}});
       const envelope=x=>({schemaVersion:1,backend:'claude',...x});
       const S=[{sessionRef:'s1',uuid:'${u1}',title:'Manager-Session-1',sessionLabel:'Manager-Session-1',cwd:'/work',source:'host',role:'Manager',state:'ready',lifecycle:'live',
         executionId:'cc-${u1}',generation:1,createdAt:1002,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]}];
@@ -228,6 +343,52 @@
     if(!dpanel.hidden)de('history-rounds-close').click();deskFixture.opened.length=0;await sleep(40);dp.tap(at(dw,show(de('history-viewport'),drow('Dan asks about [ap:HV018A]')),'[ap:HV018A]'),'mouse');await sleep(40);
     check('desktop A control: the same handle clicked in the conversation still opens View '+JSON.stringify(deskFixture.opened),JSON.stringify(deskFixture.opened)==='["[ap:HV018A]"]');
     deskFixture.opened.length=0;
+    // ---- B · notes in the panel; C · press-and-hold or right-click: the whole message in a large panel
+    const dnoteText=line=>line?.querySelector('.opc-item-note-text')?.innerText.replace(/\n+$/,'') ?? null;
+    const dshown=node=>!!node&&!node.hidden&&node.getBoundingClientRect().height>0;
+    const deditor=()=>dd.querySelector('.opc-note-editor'),dbig=()=>de('item-stars').querySelector('.opc-stars-expanded'),dreader=()=>dbig()?.querySelector('.opc-stars-reader');
+    const press=(node,type)=>node.dispatchEvent(new dw.PointerEvent(type,{bubbles:true,cancelable:true,composed:true,isPrimary:true,pointerId:1,button:0,pointerType:'mouse'}));
+    await piece('desktop B',async()=>{
+    if(dpanel.hidden)badge.click();await until(()=>!dpanel.hidden&&dli('D39')&&dreplies().length===40,'desktop panel for notes');await sleep(40);
+    const d39=show(dlist,dli('D39')),dn39=d39.querySelector(':scope > .round-note');
+    check('desktop B: the starred reply\'s note shows under its row as Markdown, outside the jump, with its ✎; Dan\'s starred message without one its 📝',
+      dshown(dn39)&&dnoteText(dn39).includes('first point')&&!!dn39.querySelector('h1')&&!d39.querySelector('.round-jump').contains(dn39)&&dshown(dmine('D39').querySelector(':scope > .round-note-add')));
+    dn39.querySelector('.opc-item-note-edit').click();await sleep(30);
+    press(deditor().querySelector('textarea'),'pointerdown');await sleep(20);
+    check('desktop B: ✎ opens the Edit Note window; a press in it is not outside the rounds panel',!!deditor()&&deditor().querySelector('textarea').value===NOTE39&&!dpanel.hidden);
+    deditor().querySelector('textarea').value='desktop edit';deditor().querySelector('textarea').dispatchEvent(new dw.Event('input',{bubbles:true}));
+    deditor().querySelector('.opc-note-save').click();await until(()=>!deditor(),'desktop saved');await sleep(40);
+    check('desktop B: Save repaints the row\'s note; the panel still open',DS.posts.at(-1).key===DR[39].reply.star.key&&dnoteText(dli('D39').querySelector(':scope > .round-note'))==='desktop edit'&&!dpanel.hidden);
+    });
+    await piece('desktop C',async()=>{
+    dd.querySelector('.opc-note-editor .opc-note-cancel')?.click();
+    if(dpanel.hidden)badge.click();await until(()=>!dpanel.hidden&&dli('D38')&&dreplies().length===40,'desktop panel for C');await sleep(40);
+    show(dlist,dli('D38'));await sleep(150);const rp=(()=>{const b=dli('D38').querySelector('.round-jump').getBoundingClientRect();return {x:b.left+24,y:b.top+10};})();
+    const menuEvent=dp.fire(rp,'contextmenu','mouse');await sleep(30);
+    check('desktop C: a right-click on a row opens that whole message in a large panel over the viewer (its browser menu held back), the rounds panel still open under it '+
+      JSON.stringify({width:dbig()?.querySelector('.opc-stars-expanded-panel').getBoundingClientRect().width}),
+      menuEvent.defaultPrevented&&!!dbig()&&!de('item-stars').hidden&&!dpanel.hidden&&dreader()?.textContent.includes('answer names QHUADA')&&
+      [...dbig().querySelectorAll('.opc-stars-modes button')].map(b=>b.textContent).join()==='Rendered,Source'&&!!dbig().querySelector('.opc-stars-wrap')&&
+      dbig().querySelector('.opc-stars-expanded-panel').getBoundingClientRect().width>800);
+    press(dreader(),'pointerdown');press(dreader(),'pointerup');await sleep(20);
+    check('desktop C: a press in the reader is not outside the rounds panel',!dpanel.hidden&&!!dbig());
+    const layer=dbig();press(layer,'pointerdown');layer.dispatchEvent(new dw.MouseEvent('click',{bubbles:true,cancelable:true}));await sleep(30);
+    check('desktop C: a press outside the reader\'s panel closes only the reader; the rounds panel stays, the row focused again',
+      !dbig()&&de('item-stars').hidden&&!de('item-stars').children.length&&!dpanel.hidden&&dd.activeElement===dli('D38').querySelector('.round-jump'));
+    dp.fire(rp,'pointerdown','mouse');await sleep(520);dp.fire(rp,'pointerup','mouse');await sleep(20);
+    check('desktop C: a mouse press-and-hold opens the same reader',!!dbig()&&dreader()?.textContent.includes('answer names QHUADA')&&!dpanel.hidden);
+    dd.body.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(30);
+    check('desktop C: Escape closes only the reader; the rounds panel stays open',!dbig()&&!dpanel.hidden);
+    show(dlist,dli('D02'));await sleep(150);const dreads0=deskFixture.requests.length,b02=dli('D02').querySelector('.round-jump').getBoundingClientRect();
+    dp.fire({x:b02.left+24,y:b02.top+10},'contextmenu','mouse');
+    await until(()=>dreader()?.textContent.includes('D02 closing words'),'the whole D02');await sleep(20);
+    const dfetched=deskFixture.requests.slice(dreads0).filter(u=>String(u).startsWith('/api/claude/events')&&!String(u).includes('cursor='));
+    check('desktop C: a reply above the loaded window reads whole (past the lean cut) from one ordinary page at its position, its note and ★ shown '+JSON.stringify(dfetched),
+      dreader().textContent.includes(MIDDLE)&&dfetched.length===1&&!String(dfetched[0]).includes('lean')&&new URL(dfetched[0],location.href).searchParams.get('fromSeq')===String(DR[2].reply.seq)&&
+      dnoteText(dbig().querySelector('.opc-whole-note'))==='early note'&&dbig().querySelector('.opc-whole-star').textContent==='★');
+    dbig().querySelector('.opc-stars-expanded-close').click();await sleep(20);
+    check('desktop C: Close returns to the rounds panel as it was',!dbig()&&de('item-stars').hidden&&!dpanel.hidden);
+    });
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);
