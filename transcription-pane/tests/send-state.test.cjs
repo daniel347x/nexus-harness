@@ -1,6 +1,7 @@
 // The desktop's Send state on the text box, through the actual app.js with drafts.js and status-toast.js's own cue (offline VM;
 // inert Claude host, OpenCode Manager and provider): the routine Refine and Send notes reach the status line marked quiet (Status
-// messages, no toast; status-toast.test.cjs shows the toast honouring it), errors and kept drafts never quiet; the box wears
+// messages, no toast; status-toast.test.cjs shows the toast honouring it), errors and kept drafts never quiet, and the
+// costly-thinking reminder (xhigh/max) never un-quiets the line it sits beneath; the box wears
 // data-send-state="sending" from the press until the Send's acknowledgement (or a busy Manager's queued steer), then
 // "delivered" until its timer, then nothing, and the draft's colour ring is never touched. On the code before it: no quiet mark
 // and no data-send-state at all.
@@ -195,4 +196,57 @@ test('Refine: its progress and a clean result are quiet; a failure and a cancel 
   cancelled.ctx.fetch = async (url, options) => { if (url.startsWith('https://')) await vm.runInContext('refine()', cancelled.ctx); return fetch(url, options); };
   cancelled.type('Cancel me'); await cancelled.api.refine();
   assert.match(cancelled.writes.at(-1).text, /refine canceled/); assert.equal(cancelled.writes.at(-1).quiet, false);
+});
+
+// Refine at a costly thinking level (Dan's max): the status line gains a real append (the fixture's has none, so remindThinking
+// would skip it), and each reminder is recorded with the line it sits beneath and that line's toast class at that moment.
+function costly(f, level) {
+  f.storage.set('refine_think_level', level);
+  const node = f.el('status'); let text = ''; f.reminded = []; node.appended = [];
+  Object.defineProperty(node, 'textContent', { configurable: true, get: () => text + node.appended.map(n => n.textContent).join(''),
+    set: value => { text = String(value); node.appended = []; } });
+  node.append = child => { node.appended.push(child); f.reminded.push({ under: text, text: child.textContent, cls: child.className, quiet: node.dataset.toast === 'quiet' }); };
+  f.ctx.document.createElement = tag => ({ tagName: tag, className: '', textContent: '' });
+  return f;
+}
+const offline = f => {
+  f.api.state.target = { id: 'ses_offline', title: 'Offline Manager', agent: 'manager' };
+  vm.runInContext('refreshContext = async () => ({text:"[USER]\\nEarlier.", bytes:16, turns:1});', f.ctx);
+  return f;
+};
+
+test('Refine at max thinking: the reminder beneath a clean refined note is quiet with it; beneath a caveat or an error it toasts', async () => {
+  const cleaned = { stop_reason: 'end_turn', content: [{ type: 'text', text: 'Cleaned.' }] };
+  const ok = costly(offline(page(pane({ response: cleaned }))), 'max');
+  ok.type('Refine me'); await ok.api.refine();
+  assert.deepEqual(ok.reminded.map(r => [r.text, r.cls, r.quiet]), [['Reminder: you are currently set to max', 'think-warn', true]],
+    'one reminder, beneath a quiet line');
+  assert.match(ok.el('status').textContent, /^✨ refined ✓.*Reminder: you are currently set to max$/);
+  assert.equal(ok.el('status').dataset.toast, 'quiet', 'the line stays quiet with its reminder: Status messages, no toast');
+  assert.ok(ok.writes.every(w => w.quiet), 'nothing un-quiets it: ' + JSON.stringify(ok.writes.map(w => [w.text.slice(0, 30), w.quiet])));
+  const caveat = costly(offline(page(pane({ response: cleaned, clipboardFails: true }))), 'xhigh');
+  caveat.type('Refine me'); await caveat.api.refine();
+  assert.match(caveat.el('status').textContent, /clipboard unavailable.*Reminder: you are currently set to extra high$/);
+  assert.equal(caveat.el('status').dataset.toast, '', 'a caveat toasts, its reminder with it'); assert.equal(caveat.reminded[0].quiet, false);
+  let edited;
+  edited = costly(offline(page(pane({ response: cleaned, fetchHook: (ctx, url) => { if (url.startsWith('https://')) edited.type('Edited meanwhile'); } }))), 'max');
+  edited.type('Refine me'); await edited.api.refine();
+  assert.match(edited.writes.at(-1).text, /^input changed meanwhile/); assert.match(edited.writes.at(-1).kind, /err/);
+  assert.deepEqual(edited.reminded.map(r => [r.under.slice(0, 22), r.quiet]), [['input changed meanwhil', false]], 'beneath the error, in its toast');
+});
+
+test('OpenCode Manager RA&S at max thinking: the reminder beneath the refined note pops no toast; the Send goes on as ever', async () => {
+  const f = costly(opencode(), 'max'); await f.api.acceptOpenCodeManager(f.sid); await tick();
+  f.type('rough dictation at max, um, for the OpenCode Manager');
+  f.writes.length = 0; f.server.defer = true;
+  const chain = f.run("refineAndSend('refine')");
+  for (let i = 0; i < 50 && !f.server.release; i++) await tick();
+  assert.equal(typeof f.server.release, 'function', 'the refined Send is posted and held');
+  assert.equal(f.cue(), 'sending');
+  assert.deepEqual(f.reminded.map(r => [r.text, r.quiet]), [['Reminder: you are currently set to max', true]]);
+  assert.match(f.reminded[0].under, /✨ refined ✓/);
+  assert.ok(f.writes.every(w => w.quiet), 'no write un-quiets a note: ' + JSON.stringify(f.writes.map(w => [w.text.slice(0, 30), w.quiet])));
+  f.server.release(); await chain;
+  assert.equal(f.cue(), 'delivered'); assert.equal(f.writes.at(-1).quiet, true);
+  assert.equal(f.calls.filter(c => c.path === '/api/opencode/send').length, 1);
 });

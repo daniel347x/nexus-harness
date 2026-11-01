@@ -62,7 +62,8 @@ following Send's own hold and its receipts, never a timer, on both backends; sti
 motion). It is a background layer inside the border, so the draft's colour ring and its refining pulse
 are untouched and nothing moves. Errors and anything to act on still toast: a refused, failed,
 uncertain, released or cancelled Send, a delivered Send whose draft was kept (it WAS sent), a cancelled
-or failed Refine, a settings warning, the costly-thinking reminder, every RA&S stop.
+or failed Refine, a settings warning, every RA&S stop. The costly-thinking reminder (xhigh/max) goes the
+way of the note it sits beneath: quiet under a refined or Send note, in the toast of a caveat or an error.
 **Status** in the desktop header, or **⋯ → Status messages** on the phone, retains the full notes
 for this page load, quiet ones included; a quiet note that replaces an error leaves it red. **History**
 on a toast opens the same log. This changes presentation only, not receipt ownership, draft clearing or
@@ -3609,7 +3610,8 @@ to see more of a long draft; there is no text-length limit.
 
 **Status never takes space from the conversation or editor.** The routine Refine and Send notes
 (reading context, refining, refined, reconnecting, accepted and waiting for the acknowledgement, queued
-for a busy Manager, delivered) never pop up over what you read: they go to **⋯ → Status messages**
+for a busy Manager, delivered), with the costly-thinking reminder beneath them at xhigh or max, never
+pop up over what you read: they go to **⋯ → Status messages**
 only, and the text box itself shows the Send. From the press until the Manager acknowledges it (or a
 busy Manager's queued steer is in), light dashes march along the box's inner bottom edge; then the edge
 is solid green for two seconds; then nothing. It follows the Send's real receipt (a lost reply keeps it
@@ -3618,7 +3620,7 @@ went), and works with the keyboard up or down and maximized, moving nothing and 
 draft's colour ring or its refining pulse. Other notes appear over the visible conversation, fading
 after about three seconds; repeated identical polling notes do not keep them alive. Red errors stay
 until × or a replacement; a refused, failed, uncertain or released Send, a delivered one whose draft
-was kept, a cancelled or failed Refine, every RA&S stop and the high-thinking reminder still toast. The
+was kept, a cancelled or failed Refine and every RA&S stop still toast (with the reminder beneath, if any). The
 full text is scrollable inside the toast, and **History** or **⋯ → Status messages** opens every note
 from this page load, quiet ones included. The log is page-local, not saved across a reload. With the text
 box maximized, the toast is an **i** (or red **!**) in its non-editable thumb margin; tap it for the full
@@ -4239,12 +4241,16 @@ Refine's notes and a Send's (accepted, waiting, queued, delivered) reach the sta
 toast; the box wears `data-send-state="sending"` (its dashed band) from the Send until the exact ACK, through a three-second
 wait and a receipt poll, then `delivered` (green), then nothing, the draft ring (colour, border, box-shadow) and the box's
 geometry unchanged throughout; an RA&S from one draft while another is in the box, that draft's own refining pulse beside
-the band; a busy Manager's queued steer; an empty RA&S, a refused Send and a lost reply (the band kept until its receipt)
-still toasting; the keyboard up and maximized; an OpenCode Manager's Send held for its native evidence; the reduced-motion
-rule. `send-state.test.cjs` (`node --test`, the actual `app.js` with `drafts.js` and the real cue) holds the desktop's: the
-quiet mark on each routine Refine and Send note and never on an error, a kept draft or an uncertain reply, the cue from the
-press to the ACK (Claude, a busy Manager's steer, an OpenCode Manager's RA&S), the ring untouched; `status-toast.test.cjs` the
-toast honouring the mark and the cue's own states; `desktop-toast` the band on the actual `#transcript` beside the ring.
+the band; a busy Manager's queued steer; a Refine and an RA&S at max thinking, the reminder in the status node and Status
+messages with no toast, and beneath a refused RA&S Send in its error toast; an empty RA&S, a refused Send and a lost reply
+(the band kept until its receipt) still toasting; the keyboard up and maximized; an OpenCode Manager's Send held for its
+native evidence; the reduced-motion rule. `send-state.test.cjs` (`node --test`, the actual `app.js` with `drafts.js` and the
+real cue) holds the desktop's: the quiet mark on each routine Refine and Send note and never on an error, a kept draft or an
+uncertain reply, the costly-thinking reminder keeping its line's mark (a clean Refine and an OpenCode Manager's RA&S at max
+quiet, a caveat and an edited draft toasting), the cue from the press to the ACK (Claude, a busy Manager's steer, an
+OpenCode Manager's RA&S), the ring untouched; `status-toast.test.cjs` the toast honouring the mark, each page's own
+`remindThinking` under a quiet note, an error and a caveat, and the cue's own states; `desktop-toast` the band on the actual
+`#transcript` beside the ring.
 The desktop's ✨📤 RA&S is `refine-and-send.test.cjs` (`node --test`, the actual `app.js` offline): the button beside
 Send with its menu (opened by a click, closed by a click outside, Escape or RA&S again, a click while a Refine runs
 cancelling it) and following Send's availability, one send of the refined box by either choice (the passage each
