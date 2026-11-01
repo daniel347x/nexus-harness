@@ -207,7 +207,7 @@
   // saved) from the row's own hint.
   function editFrom(entry) {
     const star = entry.star(), held = validStar(star) ? stars.get(star.key) : null;
-    if (validStar(star)) editNote(star.key, held && !held.pending ? held : describe(entry));
+    if (validStar(star)) editNote(star.key, held && !held.pending ? held : describe(entry), entry.afterSave);
   }
   // What titles the Edit Note window for an item the index does not hold (a retained call): the row's own hint, with
   // this conversation's display hints.
@@ -257,10 +257,10 @@
   //   id=opc-pane@opcItemStars.noteLine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A conversation row's or tool bar's note line beside button(star), in one registry with noteButton's 📝: yellow, whole, rendered as Markdown (renderNote: its line breaks kept), shown only while noteOf(key) is non-empty (a starred or retained item; never a call never starred), with a ✎ that opens the Edit Note window (editNote; for a retained call the row's hint {kind, tool, status | role} titles it). Each store change repaints every line by its key; a row that left the page drops out. A row with no note costs one lookup: no request, no scan of the conversation, and one hidden element. A click, a tap or a selection on it never reaches what it sits in (a phone tool bar's summary never opens or closes); a link in it opens in a new tab (openNoteLink). Changes apply under the page's holdReading guard, so Following stays pinned and the line being read stays put; paintNote repaints one line when its row repaints.,
+  //   comment=A conversation row's or tool bar's note line beside button(star), in one registry with noteButton's 📝: yellow, whole, rendered as Markdown (renderNote: its line breaks kept), shown only while noteOf(key) is non-empty (a starred or retained item; never a call never starred), with a ✎ that opens the Edit Note window (editNote; for a retained call the row's hint {kind, tool, status | role} titles it). Optional afterSave belongs to this line alone (readWhole closes its own reader after a successful Save); ordinary conversation and rounds-row lines have none. Each store change repaints every line by its key; a row that left the page drops out. A row with no note costs one lookup: no request, no scan of the conversation, and one hidden element. A click, a tap or a selection on it never reaches what it sits in (a phone tool bar's summary never opens or closes); a link in it opens in a new tab (openNoteLink). Changes apply under the page's holdReading guard, so Following stays pinned and the line being read stays put; paintNote repaints one line when its row repaints.,
   // ]
-  function noteLine(star, hint = null, className = '') {
-    const node = document.createElement('div'), entry = {node, star, hint, seen: false, value: null, text: null};
+  function noteLine(star, hint = null, className = '', afterSave = null) {
+    const node = document.createElement('div'), entry = {node, star, hint, afterSave, seen: false, value: null, text: null};
     node.className = NOTE_LINE + (className ? ' ' + className : ''); node.hidden = true;
     node.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); openNoteLink(event); });
     entry.want = () => lineNote(entry); entry.show = note => paintLine(entry, note);
@@ -270,10 +270,10 @@
   //   id=opc-pane@opcItemStars.noteButton,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The conversation's way to start a note: a 📝 the page places just before a row's or tool bar's ★ (so the ★ never moves), shown only while that item is starred (a star still being saved included) and has no note yet, and where the page has the Edit Note window. One tap opens it (editNote, titled as the ★ list's Note titles it; for a star still being saved, from the row's hint {kind, tool, status | role}); Save waits for that star to land, then the note line appears and the 📝 leaves. Shares noteLine's registry, so a ☆ tap shows it at once, every store change repaints it by its key, and every change applies under holdReading; paintNote repaints it with its row. Its tap never reaches what it sits in (a phone tool bar never opens or closes). A ☆ tap still only toggles the star.,
+  //   comment=The conversation's way to start a note: a 📝 the page places just before a row's or tool bar's ★ (so the ★ never moves), shown only while that item is starred (a star still being saved included) and has no note yet, and where the page has the Edit Note window. One tap opens it (editNote, titled as the ★ list's Note titles it; for a star still being saved, from the row's hint {kind, tool, status | role}); Save waits for that star to land, then the note line appears and the 📝 leaves. Optional afterSave belongs to this button alone (readWhole closes its own reader after a successful Save); ordinary conversation and rounds-row buttons have none. Shares noteLine's registry, so a ☆ tap shows it at once, every store change repaints it by its key, and every change applies under holdReading; paintNote repaints it with its row. Its tap never reaches what it sits in (a phone tool bar never opens or closes). A ☆ tap still only toggles the star.,
   // ]
-  function noteButton(star, hint = null, className = 'opc-item-note-add') {
-    const node = document.createElement('button'), entry = {node, star, hint, seen: false, value: null, add: true};
+  function noteButton(star, hint = null, className = 'opc-item-note-add', afterSave = null) {
+    const node = document.createElement('button'), entry = {node, star, hint, afterSave, seen: false, value: null, add: true};
     node.type = 'button'; node.className = className; node.hidden = true; node.textContent = '📝';
     node.title = 'Add a note: why this matters, for later (the Edit Note window)'; node.setAttribute('aria-label', 'Add a note');
     node.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); editFrom(entry); });
@@ -342,7 +342,7 @@
   //   id=opc-pane@opcItemStars.editNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for a star of that key still being saved (a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply. Only then does the optional afterSave run (the inline list's Note folds just its entry, in the same list); other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. False where the page has no editor or no item store.,
+  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for a star of that key still being saved (a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply. Only then does the optional afterSave run (the inline list's Note folds just its entry; readWhole's own 📝/✎ close just that full view); other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. False where the page has no editor or no item store.,
   // ]
   function editNote(key, entry = null, afterSave = null) {
     const editor = noteEditor();
@@ -587,14 +587,16 @@
     close.addEventListener('click', () => closeExpanded());
     top.append(line);
     // A whole read of a starrable item: its ☆ and 📝 (noteButton) in the top line, its note line (noteLine, ✎) under the
-    // place, all repainting from the store by its key as the conversation's do.
+    // place, all repainting from the store by its key as the conversation's do. Only these controls close this exact
+    // full view on a successful note Save; a late Save must leave a replacement view alone (even for the same item).
     const hint = () => ({kind: 'message', role: entry.role});
-    if (star) top.append(noteButton(() => star, hint, 'opc-item-note-add opc-whole-note-add'), button(() => star, 'opc-star opc-whole-star'));
+    const afterSave = () => { if (bigView === view) closeExpanded(); };
+    if (star) top.append(noteButton(() => star, hint, 'opc-item-note-add opc-whole-note-add', afterSave), button(() => star, 'opc-star opc-whole-star'));
     top.append(close);
     const box = got ? savedReader(key, entry, got, doc, true) : el('div', undefined, 'opc-stars-reading');
     if (!got) box.append(el('p', 'Reading the whole message…', 'opc-stars-saved-note'));
     panel.append(top, el('span', place(entry), 'opc-stars-where'));
-    if (star) panel.append(noteLine(() => star, hint, 'opc-whole-note'));
+    if (star) panel.append(noteLine(() => star, hint, 'opc-whole-note', afterSave));
     panel.append(box); layer.append(panel);
     layer.addEventListener('click', event => { if (event.target === layer) closeExpanded(); });  // a press outside the panel
     const onKey = event => {
@@ -603,7 +605,7 @@
     };
     win?.addEventListener('keydown', onKey, true);
     const lent = host.hidden; if (lent) host.hidden = false;  // a host shown for this reader alone is hidden again on close
-    bigView = {key, layer, box, onKey, win, host, lent, onClose, keyboard};
+    const view = {key, layer, box, onKey, win, host, lent, onClose, keyboard}; bigView = view;
     host.append(layer);
     if (keyboard && got) box.querySelector('.opc-stars-regions')?.focus({preventScroll: true});
   }
@@ -630,7 +632,7 @@
   //   id=opc-pane@opcItemStars.readWhole,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=A whole message read on its own (the rounds list's press-and-hold, phone and desktop) in the ★ list's large reader (openBig, the same layer as ⤢ Expand, lent the page's ★ host: full screen in the phone's #m-stars sheet, a large panel in the desktop's #item-stars pop-over, shown for it alone and hidden again on close): its text (a string, or a promise while the page reads it by position; a placeholder until it lands, a failure said in place) through savedReader with Rendered · Source, Wrap and Copy, choices kept per key while the page lives (wholeReading). With the item's stamped star {key, ref}: its ☆ (one tap stars it with its ref, as the conversation's ☆), its 📝 while starred with no note, and its note line with ✎ (noteLine), all to the one Edit Note window and repainted from the store. Close, a press outside the panel or Escape (not while the Edit Note window is open over it) remove it and leave the page as it was; onClose then runs.,
+  //   comment=A whole message read on its own (the rounds list's press-and-hold, phone and desktop) in the ★ list's large reader (openBig, the same layer as ⤢ Expand, lent the page's ★ host: full screen in the phone's #m-stars sheet, a large panel in the desktop's #item-stars pop-over, shown for it alone and hidden again on close): its text (a string, or a promise while the page reads it by position; a placeholder until it lands, a failure said in place) through savedReader with Rendered · Source, Wrap and Copy, choices kept per key while the page lives (wholeReading). With the item's stamped star {key, ref}: its ☆ (one tap stars it with its ref, as the conversation's ☆), its 📝 while starred with no note, and its note line with ✎ (noteLine), all to the one Edit Note window and repainted from the store. Successful Save from this reader's own 📝/✎ closes this full view exactly as Close does (closeExpanded, onClose runs; the rounds row's new note shows); Cancel, Escape in the window and a failed Save leave it open, and a late Save cannot close a replacement view. Close, a press outside the panel or Escape (not while the Edit Note window is open over it) also remove it and leave the page as it was; onClose then runs.,
   // ]
   function readWhole({host, text, entry = {}, star = null, keyboard = false, back = 'Back (Escape)', onClose = null} = {}) {
     if (!host) return false;

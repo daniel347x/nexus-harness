@@ -4352,13 +4352,16 @@ const phoneManager = (() => {
     } else { state.nextList=0; void poll(); }
     stripLog?.record('view-shown:'+view);
   }
+  // The frame's height as last applied (--m-viewport-height) and when: the strip log shows it, so a paste says whether the
+  // frame still stands at a keyboard's height after the keyboard has gone.
+  let frameSet=null;
   function updatePhoneViewport() {
     const viewport=window.visualViewport, style=document.documentElement.style, height=viewport?.height || window.innerHeight;
     style.setProperty('--m-viewport-top',(viewport?.offsetTop || 0)+'px');
     // Under a pressed text-box button the shell keeps its height (the chat is one screen tall, so a resize would move the
     // button); it follows the screen's top only, and the tap's end applies the rest (wireThumbStrip letGo).
-    if (thumbStrip?.held()) { stripLog?.record('viewport-held'); return; }
-    style.setProperty('--m-viewport-height',height+'px');
+    if (thumbStrip?.held()) { stripLog?.record('viewport-held',undefined,{height,frame:frameSet?.height ?? null}); return; }
+    style.setProperty('--m-viewport-height',height+'px'); frameSet={height,at:performance.now()};
     document.body.dataset.keyboard=String(window.innerHeight-height > 120);
     thumbStrip?.fit();  // the keyboard shell keeps the text box and its buttons at home as the keyboard comes and goes
     stripLog?.record('viewport-fit');
@@ -4369,7 +4372,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume, synchronously inside its tap's own trusted pointerup and click, its pointerdown cancelled so the draft keeps any focus it has): never a blur, the caret and the box's inner scroll go to the draft's end, then focus() for WebKit to raise the keyboard; the shell follows the measured keyboard, not any focus (the dismissal stays remembered, so iOS's own refocus at the tap moves nothing, until fit() sees the visual viewport shrink below its height at the tap, then opens at home with the end pinned), so a tap that brings no keyboard leaves ⌨ and no strip. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ and the ★ sheet's keep geometry through blur and viewport changes until their ordinary click, cancellation or next press elsewhere; wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press/home/hold and scroll writers.,
+  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume, synchronously inside its tap's own trusted pointerup and click, its pointerdown cancelled so the draft keeps any focus it has): never a blur, the caret and the box's inner scroll go to the draft's end, then focus() for WebKit to raise the keyboard; the shell follows the measured keyboard, not any focus (the dismissal stays remembered, so iOS's own refocus at the tap moves nothing, until fit() sees the visual viewport shrink below its height at the tap, then opens at home with the end pinned), so a tap that brings no keyboard leaves ⌨ and no strip. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ or ● and the ★ sheet's keep geometry through blur and viewport changes until their tap is done, and whatever ends the tap always ends the press: its click (heard in the capture phase, before a handler such as ●'s or ☆'s can stop it), the action row's lift (wireTapOnLift acts there or declines it, and a declined lift gets no click), any touch lift beyond a tap's slop (liftStayed, the keyboard's pan reset allowed for), cancellation or the next press elsewhere; so a press whose click never comes no longer holds the keyboard-up frame after the keyboard has gone. A blur during the press that no focus followed ends the shell at its release, even with the draft still reported active. wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press (its control and age)/home/hold and scroll writers.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -4511,6 +4514,7 @@ const phoneManager = (() => {
     box.addEventListener('focus',()=>{
       draftEnd=draftTap ?? draftAtEnd(); draftTap=null;
       draftOpening={viewport:draftViewport(),top:window.visualViewport?.offsetTop || 0,height:box.clientHeight,resized:false};
+      if (press?.blurred) { press.blurred=false; stripLog?.record('press-refocus'); }  // focus came back: no blur to apply
       if (!shell) pageScroll=window.scrollY; sync(true,true);
     });
     box.addEventListener('blur',()=>{
@@ -4518,25 +4522,40 @@ const phoneManager = (() => {
       if (press) { press.blurred=true; stripLog?.record('press-blur'); }
       else { stripLog?.record('blur-off'); off(); }
     });
-    // A finger on a text-box button (or its release link), a top view button, Latest or the rounds sheet holds the shell until that tap's click: no
+    // A finger on a text-box button (or its release link), a top view button, Latest or the rounds sheet holds the shell until that tap is done: no
     // home keeping (the status line changing size), no new frame height (the keyboard resizing; updatePhoneViewport) and
     // no shell going off on a blur moves the button between the touch and the click, which iOS hit-tests again where the
     // finger lifted. With the top row revealed by a native slide, off() would also restore the document's pre-focus scroll
     // and throw that row off screen before Programs/Context got their click. Keep that same press lifetime for both rows;
-    // their ordinary click still owns the action. A cancelled native scroll or the next press elsewhere lets go too.
+    // their ordinary click still owns the action. Whatever ends a tap ends its press: the click (heard before any handler
+    // can stop it, as ● and ☆ do), the action row's lift (wireTapOnLift acts there, and a lift it declines gets no click:
+    // disabled, or the finger moved off), any lift that moved beyond a tap's slop, a cancelled native scroll, or the next
+    // press elsewhere. Otherwise a press whose click never came held the keyboard-up frame after the keyboard had gone
+    // (Dan's RA&S tap after a dictation: a blank band where the keyboard was). A blur during the press that no focus
+    // followed ends the shell then, even if iOS still reports the draft active (as a blur with no press does).
     function letGo(event) {
       const held=press;
-      if (held) stripLog?.record('press-release:'+(event?.type || 'other'));
       press=null; if (!held) return;
-      if (held.blurred && document.activeElement !== box) off();
+      stripLog?.record('press-release:'+(event?.type || 'other'),undefined,{target:held.target,heldMs:Math.round(performance.now()-held.at),blurred:held.blurred});
+      if (held.blurred) off();
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
       if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-rounds, #m-messages .m-star, #m-messages .m-read, #m-stars')) {
-        press=press || {blurred:false}; stripLog?.record('press-start');
+        // A press on a held control while another is held takes the hold over: its own lift or click now ends it.
+        const lift=event.pointerType !== 'mouse' && event.isPrimary && !!event.target.closest('#m-actions > button'), node=event.target.closest('[id]');
+        press={blurred:!!press?.blurred,id:event.pointerId,touch:event.pointerType !== 'mouse',lift,x:event.clientX,y:event.clientY,pan:pressPan(),
+          at:performance.now(),target:node?.id || event.target.tagName?.toLowerCase() || '-'};
+        stripLog?.record('press-start',undefined,{target:press.target,pointerType:event.pointerType,lift});
       } else letGo(event);
     },true);
-    document.addEventListener('click',letGo);
+    document.addEventListener('click',letGo,true);
+    // The lift (after wireTapOnLift's own capture-phase decision): a touch press with no click to come lets go now.
+    document.addEventListener('pointerup',event=>{
+      const held=press; if (!held || !held.touch || event.pointerId !== held.id) return;
+      if (held.lift || !liftStayed(held,event)) letGo(event);
+      else stripLog?.record('press-lift',undefined,{target:held.target,waiting:'click'});
+    });
     for (const node of [$('composer'),$('views'),$('latest'),$('rounds'),$('messages'),$('stars')]) node.addEventListener('pointercancel',letGo);
     // One continuous scroll through the combined view read as one document (+ toward the text box, − toward the oldest
     // message): the shell first brings the chat to fill the screen, then the conversation scrolls to its end, then the
@@ -4707,27 +4726,48 @@ const phoneManager = (() => {
     // line held through the keyboard's coming and going is the one at the top now.
     return {sync:()=>{ stripLog?.record('shell-sync'); sync(document.activeElement === box); },fit,held:()=>!!press,resume,
       part:seenPart,reading:()=>{ if (hold) hold=readingLine(); },
-      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',hold:!!hold,draftEnd,keyboardSeen,keyboardHidden,resumed,resumeFrom})};
+      diagnostics:()=>({shell,home,settle,pageScroll,press:press ? (press.blurred ? 'blurred' : 'held') : '-',pressOn:press?.target ?? null,
+        pressMs:press ? Math.round(performance.now()-press.at) : null,hold:!!hold,draftEnd,keyboardSeen,keyboardHidden,resumed,resumeFrom})};
+  }
+  // Where the screen sat in the page at a press (the visual viewport's offsetTop and pageTop, and window.scrollY), so its
+  // lift can be read against it: as the keyboard hides during a press iOS resets that pan (all three fall back to 0), and a
+  // lift read across the reset can report a point moved by the pan although the finger stayed (Dan's RA&S tap, Chrome on iOS).
+  function pressPan() {
+    const vv=window.visualViewport;
+    return [vv?.offsetTop || 0,Number.isFinite(vv?.pageTop) ? vv.pageTop : window.scrollY,window.scrollY];
+  }
+  // A lift within 12 px of its press, as the events report it or with the pan's measured change since the press undone
+  // (either way: the lift may be read before or after the page moves). No guessed height; a finger that really moved
+  // beyond a tap's slop is not a tap (iOS cancels a touch that pans).
+  function liftStayed(down, event) {
+    const now=pressPan(), dx=event.clientX-down.x, dy=event.clientY-down.y;
+    return [0,...now.map((at,i)=>at-down.pan[i])].some(shift=>Math.hypot(dx,dy-shift) <= 12 || Math.hypot(dx,dy+shift) <= 12);
   }
   // @beacon[
   //   id=opc-pane@phoneTapOnLift,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The text box's action row (Refine, After ---, ⋯, RA&S, Send; any #m-actions > button) acts when a touch lifts on a button, not on the click iOS sends after it (⋯ and RA&S then open their menus, whose items keep the ordinary click): between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A lift within 12 px of its touch and inside the button as it was then clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). wirePasteSelection separately preserves the live-keyboard range and leaves full-height controls' focus native; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a swallowed late click even when its capture listener was enabled after this handler.,
+  //   comment=The text box's action row (Refine, After ---, ⋯, RA&S, Send; any #m-actions > button) acts when a touch lifts on a button, not on the click iOS sends after it (⋯ and RA&S then open their menus, whose items keep the ordinary click): between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A touch that went down on a button and lifts within 12 px of where it went down (liftStayed: as reported, or with the page's pan reset undone, which a keyboard hiding during the press causes, so Dan's RA&S tap after a dictation acts though iOS sends no click) clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). Its click ends the keyboard shell's press hold (wireThumbStrip letGo), and a lift it declines (disabled, or the finger moved off) ends that hold too. wirePasteSelection separately preserves the live-keyboard range and leaves full-height controls' focus native; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a declined lift and a swallowed late click even when the log's capture listener was enabled after this handler.,
   // ]
   function wireTapOnLift() {
     let tap=null, swallowUntil=0;
     document.addEventListener('pointerdown',event=>{
       swallowUntil=0;  // a new touch: the last lift's click is not coming any more
       const button=event.pointerType !== 'mouse' && event.isPrimary ? event.target.closest?.('#m-actions > button') : null;
-      tap=button ? {button,id:event.pointerId,x:event.clientX,y:event.clientY,rect:button.getBoundingClientRect()} : null;
+      tap=button ? {button,id:event.pointerId,x:event.clientX,y:event.clientY,pan:pressPan()} : null;
     },true);
     document.addEventListener('pointercancel',()=>{ tap=null; },true);
     document.addEventListener('pointerup',event=>{
-      const t=tap, x=event.clientX, y=event.clientY; tap=null;
-      if (!t || event.pointerId !== t.id || t.button.disabled || Math.hypot(x-t.x,y-t.y) > 12 ||
-          x < t.rect.left || x > t.rect.right || y < t.rect.top || y > t.rect.bottom) return;
-      t.button.click();  // its own click handler, now, before anything moves; bubbling lets the shell go (letGo)
+      const t=tap; tap=null;
+      if (!t || event.pointerId !== t.id) return;
+      // A touch that went down on the button and lifted in place is a tap on it (iOS cancels one that pans), even where the
+      // finger crossed its edge (iOS's own click would take it) or iOS moved the page under it as the keyboard hid.
+      if (t.button.disabled || !liftStayed(t,event)) {
+        stripLog?.record('action-lift-declined',event.clientY,{target:t.button.id,disabled:t.button.disabled,x:event.clientX,y:event.clientY,downX:t.x,downY:t.y});
+        return;
+      }
+      stripLog?.record('action-lift',event.clientY,{target:t.button.id,x:event.clientX,y:event.clientY,downX:t.x,downY:t.y});
+      t.button.click();  // its own click handler, now, before anything moves; its click lets the shell's press go (letGo)
       swallowUntil=performance.now()+1000;
     },true);
     window.addEventListener('click',event=>{
@@ -4745,7 +4785,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStripLog,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Passive on-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1. Format 2 retains interaction/input/focus/press/view and shell-owner milestones since recording began, with continuous geometry only for the last 10 s, preserving arrival order even at equal clock ticks. Window capture/bubble rows distinguish original target/hit, native event provenance and focus before/after app handlers; snapshots include the actual views/Programs boxes, draft length (never text), selected view, saved page scroll and press/home/hold ownership, beside the existing viewport/scroller/caret columns. Existing shell writes name their from/to and call site. ⌨ records each trusted event that ran it (type, trusted, target, prevented, draft focused before and after, the viewport height at the tap) and, 1.5 s after the first, whether the visual viewport shrank below that height (the keyboard came), the focus, the shell's state and whether ⌨ still shows; the measured reopening says whether ⌨ asked for it. No input/focus/scroll behavior change, request or stored log.,
+  //   comment=Passive on-device keyboard-shell diagnostics, off until ⋯ → Strip diagnostics or ?thumbdebug=1. Format 2 retains interaction/input/focus/press/view and shell-owner milestones since recording began, with continuous geometry only for the last 10 s, preserving arrival order even at equal clock ticks. Window capture/bubble rows distinguish original target/hit, native event provenance and focus before/after app handlers; snapshots include the actual views/Programs boxes, draft length (never text), selected view, saved page scroll and press/home/hold ownership (a held press names its control and how long it has been held), and the frame's height as last applied with the log ms it was set, beside the existing viewport/scroller/caret columns. A press records its start (control, pointer type, whether the action row's lift owns it), each held viewport change, its lift (acted, declined or waiting for the click) and its release (by what, after how long, whether a blur was applied), so a paste says how a press ended or that it never did. Existing shell writes name their from/to and call site. ⌨ records each trusted event that ran it (type, trusted, target, prevented, draft focused before and after, the viewport height at the tap) and, 1.5 s after the first, whether the visual viewport shrank below that height (the keyboard came), the focus, the shell's state and whether ⌨ still shows; the measured reopening says whether ⌨ asked for it. No input/focus/scroll behavior change, request or stored log.,
   // ]
   function phoneStripLog() {
     const recent=[], milestones=[], t0=performance.now(), KEEP_MS=10000, n=v=>Number.isFinite(v) ? String(Math.round(v*10)/10) : '-';
@@ -4756,8 +4796,10 @@ const phoneManager = (() => {
     const record=(kind, finger, detail={}, milestone=false)=>{
       const now=performance.now(), vv=window.visualViewport, view=$('scroll'), conv=$('conversation'), box=$('draft');
       const shellBox=$('page').getBoundingClientRect(), stripBox=$('thumb').getBoundingClientRect();
+      // frame: the height the frame was last given (--m-viewport-height) and this log's ms when it was (a press holds it).
       const info={view:state.view,focus:identity(document.activeElement),draftLength:box.value.length,documentY:document.scrollingElement?.scrollTop,
-        views:bounds($('views')),programs:bounds($('view-programs')),shellState:thumbStrip?.diagnostics(),...detail};
+        views:bounds($('views')),programs:bounds($('view-programs')),shellState:thumbStrip?.diagnostics(),
+        frame:frameSet ? [Math.round(frameSet.height*10)/10,Math.round(frameSet.at-t0)] : null,...detail};
       (milestone ? milestones : recent).push([now,[n(now-t0),kind,n(finger),n(view.scrollTop),n(view.scrollHeight-view.clientHeight),n(conv.scrollTop),n(conv.scrollHeight-conv.clientHeight),
         n(window.scrollY),n(vv?.offsetTop),n(vv?.height),n(vv?.pageTop),n(window.innerHeight),n(shellBox.top),n(shellBox.height),n(stripBox.top),n(stripBox.height),
         state.follow ? 'follow' : '-',document.body.dataset.thumb === 'on' ? (state.maximized ? 'maximized' : 'shell') : '-',
@@ -4803,7 +4845,7 @@ const phoneManager = (() => {
         return ['Thumb strip diagnostics · '+new Date(Date.now()).toISOString()+' · format 2 · '+milestones.length+' interaction rows since recording began; '+recent.length+' geometry rows, the last '+KEEP_MS/1000+' s',navigator.userAgent,
         'screen '+screen.width+'x'+screen.height+' @'+devicePixelRatio+' · window '+innerWidth+'x'+innerHeight+' · standalone '+(navigator.standalone === true)+
           ' · visualViewport '+!!window.visualViewport,
-        'columns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight vvPageTop innerHeight shellTop shellHeight stripTop stripHeight follow mode draftTop draftMax caretStart caretEnd | JSON (view, focus, draftLength, documentY, views/Programs [left,top,width,height], shellState; event target/hit/provenance, input type/length only)',
+        'columns: ms event finger viewTop viewMax convTop convMax windowY vvTop vvHeight vvPageTop innerHeight shellTop shellHeight stripTop stripHeight follow mode draftTop draftMax caretStart caretEnd | JSON (view, focus, draftLength, documentY, views/Programs [left,top,width,height], shellState (press: held/blurred, its control, ms held), frame [height, ms set]; event target/hit/provenance, input type/length only)',
         ...rows.map(row=>row[1])].join('\n');
       }};
   }

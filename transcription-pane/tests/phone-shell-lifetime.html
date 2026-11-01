@@ -14,13 +14,17 @@
     const [html,css,toastCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js',Q.get('app')||'m.js'].map(read));
-    const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script'),fixture=window.shellFixture={errors:[],requests:[],clipboard:[]};
+      'tool-reading.js','marks.js','seen-latest.js','manager-order.js','status-toast.js',Q.get('app')||'m.js'].map(read));
+    const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script'),fixture=window.shellFixture={errors:[],requests:[],clipboard:[],dropClicks:false,dropped:0};
     const uuid='11111111-1111-4111-8111-111111111111',manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
       targetRef:'target',sessionRef:'session',scopes:[{label:'main',scopeRef:'main'}],title:'Manager-Session-236',createdAt:'2026-10-30T04:00:00Z',
       lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    // Read/unread is Dan's marks alone (marks.js over /api/marks/round-reads, round_reads.py): the prose rows carry their
+    // stamped item keys, the 70 turns have no time (read, as rounds before the store's since are), and the reply the red
+    // mode adds arrives after since, so its round is unread and paints the pill red.
+    const SINCE=1760500000,session='claude:'+manager.executionId,star=i=>({key:'item:'+session+'@event-'+i,ref:'ref-'+i});
     const events=Array.from({length:70},(_,i)=>({seq:i,kind:i%2?'assistant':'user',uuid:'event-'+i,recordRef:'record-'+i,scope:'main',calls:[],partial:false,
-      text:'TURN-'+i+' '+('A conversation long enough to rewrap when the shell narrows it. ').repeat(30)}));
+      text:'TURN-'+i+' '+('A conversation long enough to rewrap when the shell narrows it. ').repeat(30),star:star(i)}));
     const mock=`
       const fixture=parent.shellFixture;
       addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
@@ -35,6 +39,9 @@
       for(const key of ['scrollY','pageYOffset'])Object.defineProperty(window,key,{configurable:true,get:()=>vv.pageTop});
       Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
       window.__vv=(height,top=0)=>{vv.height=height;vv.offsetTop=top;vv.dispatchEvent(new Event('resize'));vv.dispatchEvent(new Event('scroll'));};
+      // iOS sending no click for a tap the page moved under (the RA&S scenarios switch it on): the browser's own click
+      // never reaches the page; a click the page makes itself (wireTapOnLift's) still does.
+      addEventListener('click',e=>{if(fixture.dropClicks&&e.isTrusted){fixture.dropped++;e.preventDefault();e.stopImmediatePropagation();}},true);
       fixture.extraEvents=[];
       const env=x=>({schemaVersion:1,backend:'claude',...x}),manager=${JSON.stringify(manager)};
       window.fetch=async(url,options={})=>{
@@ -47,6 +54,9 @@
         else if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
         else if(u.pathname==='/api/claude/receipt')data=env({...manager,receipt:null});
         else if(u.pathname==='/api/claude/control-receipt')data=env({...manager,controlReceipt:null});
+        else if(u.pathname==='/api/marks/round-reads'&&(options.method||'GET')==='GET')data=q.rev==='0'
+          ?{schemaVersion:1,kind:'round-reads',session:'${session}',revision:'0',unchanged:true}
+          :{schemaVersion:1,kind:'round-reads',session:'${session}',since:${SINCE},revision:'0',reads:{}};
         else throw Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };
@@ -114,8 +124,10 @@
       const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(150);if(mode!=='up')p.w.__vv(751,0);await sleep(150);
       await scrollUp(p);
       if(mode==='red'){
-        // A finished round (its final reply, then its end-of-turn receipt) unseen below paints the pill red.
-        fixture.extraEvents.push({seq:70,kind:'assistant',uuid:'event-70',recordRef:'record-70',scope:'main',calls:[],partial:false,text:'A newly arrived final reply. '+('The actual unseen final reply paints the badge red. ').repeat(15)},
+        // A finished round (its final reply, then its end-of-turn receipt) arriving after the store's since is unread, and
+        // paints the pill red.
+        fixture.extraEvents.push({seq:70,kind:'assistant',uuid:'event-70',recordRef:'record-70',scope:'main',calls:[],partial:false,text:'A newly arrived final reply. '+('The actual unread final reply paints the badge red. ').repeat(15),
+          star:star(70),time:SINCE+10},
           {seq:71,kind:'result',uuid:'event-71',recordRef:'record-71',scope:'main',calls:[],partial:false,text:'',receipt:{subtype:'success',is_error:false}});
         await p.api.readChat();await until(()=>p.el('latest').dataset.unseen==='final','red final-reply badge');
       }
@@ -124,8 +136,9 @@
         before.focused&&before.vvHeight===(mode==='up'?411:751)&&!before.following&&!before.latestHidden);
       const {trace,opened,latestTrace}=await bellToEnd(p,kind,mode==='red'),after=p.snapshot();
       record(label+' · FIRST bell tap opens the rounds sheet, jumping nothing',opened.sheet&&!opened.following);
-      record(label+' · ONE tap on its ↓ Latest reaches the actual end, the pill staying on screen in grey',!after.sheet&&after.following&&after.convMax-after.convTop<=1&&
-        !after.latestHidden&&!after.latestLit);
+      // Reaching the end never reads a round (only Dan's marks do): the red mode's unread round, now on screen, keeps it red.
+      record(label+' · ONE tap on its ↓ Latest reaches the actual end, the pill staying on screen '+(mode==='red'?'red (●1: the unread round now on screen)':'in grey'),
+        !after.sheet&&after.following&&after.convMax-after.convTop<=1&&!after.latestHidden&&after.latestLit===(mode==='red'?'final':''));
       const at=fixture.clipboard.length;p.el('strip-log').click();await until(()=>fixture.clipboard.length>at,'diagnostic copy');
       steps.push({scenario:'first bell tap · '+label,before,trace,opened,latestTrace,after,diagnostics:fixture.clipboard.at(-1)});
       // Independent control: naturally end the shell with a neutral trusted tap BEFORE measuring/tapping Latest.
@@ -236,7 +249,45 @@
       steps.push({scenario:'capture 2 browser-focus replay · '+kind,trace,clicks,defaults,appDraftFocus,limits:'Only the control input is trusted where labelled; OS blur/stale activeElement/focus are explicit recorded-event replay, not physical Wispr/iPhone.'});
       p.w.HTMLElement.prototype.focus=focus;
     }
-    record('no real or mutating transport and no page errors ['+fixture.errors.join('; ')+']',!fixture.errors.length&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage)/.test(url)));
+    // Dan's RA&S tap after a dictation (Chrome on iOS 27, Wispr's keyboard): the keyboard up (the shell on, the draft focused,
+    // innerHeight following the keyboard as Chrome on iOS reports it), a press on RA&S, and the keyboard going DURING the
+    // press: the draft's blur (a real blur, or the phone's blur notification with the draft still reported active), the
+    // visual viewport back to full height and its pan reset. iOS sends no click (the page moved under the tap) and no
+    // pointercancel. The lift: a trusted touch ending in place, or replayed with its coordinates moved by the pan, or moved
+    // off the button. RA&S acts (its choices open) when the finger lifted on it, and the frame is the whole screen again
+    // with the shell gone, before any further touch. The code before this rule leaves the press held: the frame stands at
+    // the keyboard's height over a blank band, and RA&S never acts.
+    for(const variant of ['trusted','shifted','stale','off']){
+      if(variant==='trusted'&&!window.nativePressDriver){record('RA&S ghost · the trusted press driver is present',false);continue;}
+      const p=await boot(),{w,d,el,box}=p,rs=el('refine-send'),root=d.documentElement.style,frameNow=()=>root.getPropertyValue('--m-viewport-height').trim();
+      const inner=Object.getOwnPropertyDescriptor(w,'innerHeight');Object.defineProperty(w,'innerHeight',{configurable:true,get:()=>w.visualViewport.height});
+      try{
+        box.value='Dictated words for RA&S.';box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:box.value}));
+        box.focus();w.__vv(411,340);await sleep(150);
+        const r=rs.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2,up=p.snapshot(),frameUp=frameNow();let clicks=0;rs.addEventListener('click',()=>clicks++);
+        record('RA&S ghost · '+variant+' · keyboard up after a dictation: the shell on, the draft focused, the frame at the keyboard-up height, RA&S on screen',
+          up.shell&&up.focused&&frameUp==='411px'&&y>0&&y<411&&!rs.disabled);
+        const ptr=(type,cx,cy)=>rs.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:61,button:0,clientX:cx,clientY:cy}));
+        fixture.dropClicks=true;fixture.dropped=0;
+        if(variant==='trusted'){const outer=frame.getBoundingClientRect();window.touchedDown=false;
+          window.touchDownAt={x:Math.round(outer.left+x),y:Math.round(outer.top+y+w.visualViewport.offsetTop)};await until(()=>window.touchedDown,'trusted RA&S press');}
+        else ptr('pointerdown',x,y);
+        if(variant==='stale')box.dispatchEvent(new w.FocusEvent('blur'));else box.blur();  // the stale one: the draft still reported active
+        w.__vv(751,0);await sleep(60);const during=p.snapshot(),frameDuring=frameNow();
+        if(variant==='trusted'){window.touchedUp=false;window.touchUpAt=true;await until(()=>window.touchedUp,'trusted RA&S lift');}
+        else ptr('pointerup',x+(variant==='off'?40:0),y+340);  // read across the pan reset: moved by the pan (and 40 px off the button)
+        await sleep(250);
+        const after=p.snapshot(),frameAfter=frameNow(),menu=!el('ras-menu').hidden,acts=variant!=='off';
+        record('RA&S ghost · '+variant+' · during the press the keyboard\'s going moved nothing under the finger (the shell held, the frame still '+frameDuring+')',
+          during.shell&&frameDuring==='411px');
+        record('RA&S ghost · '+variant+' · '+(acts?'the finger lifted on RA&S: its choices open, from its lift alone (no click from iOS)':'the finger moved off RA&S: nothing opens')+
+          ' ['+[menu,clicks,fixture.dropped]+']',acts?menu&&clicks===1:!menu&&clicks===0);
+        record('RA&S ghost · '+variant+' · the press ends with its lift: the shell gone and the frame the whole screen again ('+frameAfter+'), no keyboard-height band and no further touch needed',
+          !after.shell&&frameAfter==='751px'&&d.body.dataset.keyboard!=='true'&&(variant==='stale'?after.focused:!after.focused));
+        steps.push({scenario:'RA&S with the keyboard going during the press · '+variant,up,during,after,frames:[frameUp,frameDuring,frameAfter],menu,clicks,dropped:fixture.dropped});
+      }finally{fixture.dropClicks=false;if(inner)Object.defineProperty(w,'innerHeight',inner);else delete w.innerHeight;}
+    }
+    record('no real or mutating transport and no page errors ['+fixture.errors.join('; ')+']',!fixture.errors.length&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage|marks\/round-reads)/.test(url)));
   }catch(e){record(e.stack||e.message,false);}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,steps},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
