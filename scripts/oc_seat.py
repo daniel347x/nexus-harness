@@ -1991,7 +1991,10 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
             "The call that created you is the "
             f"`oc.sh seat quick {call} … --title \"{title}\"` call above (tool call {tool_use_id}): it took effect, and "
             f"you are its result. {bell} Never run it, or any `--fork-self`, again. Your copy may show that call as "
-            "stopped, interrupted or answered with \"No response requested.\": that is your copy, not the Manager's. ")
+            "stopped, interrupted or answered with \"No response requested.\": that is your copy, not the Manager's. "
+            "The same goes for every other background task the Manager started (its timers, doorbells, other fork "
+            "calls): a notice in your copy may mark them stopped, because they run in the Manager's process, not "
+            "yours. They are the Manager's to track: don't report them as stopped, and never re-arm them. ")
     made = ("the local Anchor Point this call already made for it in this session's Dock: keep its one stub line, "
             "write below it (`node.append_note`, then `node.edit`) and never create another")
     first = f", {receipt}," if receipt else ","
