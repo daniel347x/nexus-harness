@@ -946,8 +946,65 @@ body.embedded > header { display: none; }
 #item-stars .opc-stars-note { color:#ffe3a3; overflow-wrap:anywhere; }
 #item-stars :is(.opc-stars-actions, .opc-stars-noteedit) { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
 #item-stars .opc-stars-noteedit input { flex:1 1 16em; cursor:text; }
-#item-stars .opc-stars-saved { display:flex; flex-direction:column; align-items:flex-start; gap:5px; margin-top:6px; }
-#item-stars .opc-stars-saved-text { align-self:stretch; margin:0; max-height:40vh; overflow:auto; padding:7px 8px; border:1px solid var(--line); border-radius:5px; background:#0e1219; font:12px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace; white-space:pre-wrap; overflow-wrap:anywhere; }
+/* An opened entry: its saved copy's reader (item-stars.js savedReader, through the tool inspector's tool-reading.js), the
+   toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
+#item-stars .opc-stars-reading { display:flex; flex-direction:column; gap:5px; min-width:0; margin-top:6px; }
 #item-stars .opc-stars-saved-note { margin:0; color:var(--running-text,#f0d39a); font-size:var(--fs-small,12px); }
+#item-stars .opc-stars-tools { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+#item-stars .opc-stars-tools-end { display:flex; gap:6px; margin-left:auto; }
+#item-stars .opc-stars-modes { display:inline-flex; border:1px solid var(--line-strong); border-radius:6px; overflow:hidden; }
+#item-stars .opc-stars-modes button { border:0; border-radius:0; color:var(--text-2); }
+#item-stars .opc-stars-modes button + button { border-left:1px solid var(--line-strong); }
+#item-stars :is(.opc-stars-modes button, .opc-stars-wrap)[aria-pressed=true] { background:#283d5b; color:var(--text); font-weight:600; }
+#item-stars .opc-stars-regions { display:flex; flex-direction:column; gap:4px; min-width:0; }
+#item-stars .opc-stars-region-head { display:flex; align-items:center; gap:8px; margin-top:2px; font-size:var(--fs-small,12px); color:var(--text-dim); }
+#item-stars .opc-stars-region-label { font-weight:650; letter-spacing:.04em; text-transform:uppercase; color:var(--text-2); }
+#item-stars .opc-stars-region-size { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+#item-stars .opc-stars-region-head button { padding:1px 8px; font-size:12px; }
+#item-stars .opc-stars-caption { font-size:11.5px; color:var(--text-faint); }
+#item-stars .opc-stars-caption:empty { display:none; }
+#item-stars .opc-stars-reader { display:block; margin:0; max-height:40vh; overflow:auto; overscroll-behavior:contain; padding:7px 8px; border:1px solid var(--line); border-radius:5px; background:#0e1219; font:12px/1.45 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; }
+#item-stars .opc-stars-reader[data-missing=true] { color:var(--text-dim); font-family:var(--font); }
+/* tool-reading.js's blocks (the editor's style.css draws them in the inspector; this frame draws its own) */
+#item-stars .inspector-document { display:block; margin:4px 0 4px 10px; padding:7px 9px; border:1px solid var(--line); border-radius:5px; background:#161e2c; white-space:pre-wrap; overflow-wrap:anywhere; }
+#item-stars .inspector-document-index { color:var(--text-faint); font-size:10.5px; user-select:none; }
+#item-stars .inspector-md-modes { float:right; display:inline-flex; gap:2px; margin:-4px -6px 2px 8px; user-select:none; }
+#item-stars .inspector-md-mode { padding:1px 7px; font:11px/1.2 var(--font); border-color:transparent; border-radius:4px; background:transparent; color:var(--text-dim); }
+#item-stars .inspector-md-mode[aria-pressed=true] { color:var(--text); border-color:#4a6ea8; background:#23375a; }
+#item-stars .inspector-md-rendered { white-space:normal; font:13.5px/1.45 var(--font); overflow-wrap:anywhere; }
+#item-stars :is(.inspector-md-rendered, .inspector-md-source)[hidden] { display:none; }
+#item-stars .inspector-md-head { white-space:pre-wrap; font:11px/1.4 var(--mono); color:var(--text-dim); padding-bottom:6px; margin-bottom:6px; border-bottom:1px solid var(--line); }
+#item-stars .inspector-md-head:empty { display:none; }
+#item-stars .inspector-md-rendered > :first-child { margin-top:0; } #item-stars .inspector-md-rendered > :last-child { margin-bottom:0; }
+#item-stars .inspector-md-rendered p { margin:.6em 0; }
+#item-stars .inspector-md-rendered :is(h1,h2,h3,h4,h5,h6) { margin:1em 0 .4em; line-height:1.25; }
+#item-stars .inspector-md-rendered h1 { font-size:1.45em; } #item-stars .inspector-md-rendered h2 { font-size:1.25em; } #item-stars .inspector-md-rendered h3 { font-size:1.1em; }
+#item-stars .inspector-md-rendered :is(ul,ol) { padding-left:1.7em; }
+#item-stars .inspector-md-rendered blockquote { margin:.7em 0; padding:.2em .9em; border-left:3px solid #8392aa; color:#cad8ee; }
+#item-stars .inspector-md-rendered code { font:.9em/1.45 var(--mono); background:var(--bg); padding:.1em .3em; border-radius:3px; }
+#item-stars .inspector-md-rendered pre { white-space:pre; overflow:auto; max-width:100%; padding:10px; background:var(--bg); border:1px solid var(--line); border-radius:4px; }
+#item-stars .inspector-md-rendered pre code { padding:0; background:transparent; }
+#item-stars .inspector-md-rendered table { display:block; overflow:auto; max-width:100%; border-collapse:collapse; margin:.8em 0; }
+#item-stars .inspector-md-rendered :is(th,td) { border:1px solid var(--line-strong); padding:5px 9px; }
+#item-stars .inspector-md-rendered th { background:var(--surface-hi); font-weight:650; }
+#item-stars .inspector-md-rendered hr { border:0; border-top:1px solid var(--line-strong); margin:1em 0; }
+#item-stars .inspector-md-rendered a { color:#9ac3ff; }
+/* A message is one Markdown body, read as the conversation reads it: no block frame; Source is the toggle on top. */
+#item-stars .opc-stars-reader[data-prose=whole] > .inspector-markdown { margin:0; padding:0; border:0; background:none; }
+#item-stars .opc-stars-reader[data-prose=whole] .inspector-md-modes { display:none; }
+#item-stars .opc-stars-reader[data-prose=whole] .inspector-md-rendered { font-size:var(--fs-prose,14.5px); }
+/* Wrap off: lines stay whole and scroll sideways inside their reader; rendered Markdown still flows. */
+#item-stars [data-wrap=off] :is(.opc-stars-reader, .inspector-document) { white-space:pre; overflow-wrap:normal; word-break:normal; }
+#item-stars [data-wrap=off] .inspector-document { width:max-content; min-width:calc(100% - 12px); }
+#item-stars [data-wrap=off] .inspector-markdown[data-view=rendered] { white-space:normal; width:auto; min-width:0; }
+/* ⤢ Expand: the same reader in a large panel over the list; a press outside it, Close or Escape returns to the list.
+   It exists only while open (created and removed, never left [hidden] to cover the frame). */
+#item-stars .opc-stars-expanded { position:absolute; inset:0; z-index:1; display:flex; justify-content:center; padding:3vh 24px; background:rgba(0,0,0,.5); }
+#item-stars .opc-stars-expanded-panel { display:flex; flex-direction:column; gap:6px; width:min(1280px,100%); min-height:0; padding:10px 14px 12px; border:1px solid var(--line-strong); border-radius:10px; background:var(--surface-1,#151922); box-shadow:0 12px 60px #0009; }
+#item-stars .opc-stars-expanded-top { flex:none; display:flex; align-items:center; gap:10px; }
+#item-stars .opc-stars-expanded-top .opc-stars-line { flex:1; }
+#item-stars .opc-stars-expanded .opc-stars-reading { flex:1 1 auto; min-height:0; margin-top:0; }
+#item-stars .opc-stars-expanded .opc-stars-regions { flex:1 1 auto; min-height:0; overflow-y:auto; overscroll-behavior:contain; outline:none; }
+#item-stars .opc-stars-expanded .opc-stars-reader { flex:none; max-height:none; }
 #item-stars .opc-stars-empty { margin:2px; color:var(--text-dim); }
 #history-ribbon #ribbon-stars { color:#ffd75e; }

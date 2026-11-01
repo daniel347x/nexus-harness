@@ -201,12 +201,30 @@
     w.visualViewport.height=w.innerHeight-320;el('draft').focus();
     check('phone: a press on the sheet\'s filter is never held (the field takes the keyboard); its buttons are',!press(filter)&&press(scope('all')));
     d.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true}));el('draft').blur();w.visualViewport.height=w.innerHeight;w.visualViewport.dispatchEvent(new w.Event('resize'));await sleep(10);
-    // A tap shows the saved copy, whole, with Copy.
+    // A collapsed entry is its head alone: its saved copy and its buttons show only once it is opened. The reader's
+    // checks keep going on a red (guarded, recorded), so a run of the code before them records every case.
     const item=key=>items().find(n=>n.dataset.key===key);
-    item(callKey).querySelector('.opc-stars-head').click();await until(()=>item(callKey)?.querySelector('.opc-stars-saved-text'),'saved copy');
-    check('phone: tapping an entry shows its saved copy: the call\'s input and output ['+item(callKey).querySelector('.opc-stars-saved-text').textContent.replace(/\n/g,'⏎')+']',
-      /^Bash · stored⏎⏎INPUT⏎make test⏎⏎OUTPUT⏎all green$/.test(item(callKey).querySelector('.opc-stars-saved-text').textContent.replace(/\n/g,'⏎')));
-    // ⧉ For a Manager: a Markdown block with what, where, when and the key.
+    const settle=async(fn,ms=600)=>{for(let i=0;i<ms/5;i++){if(fn())return true;await sleep(5);}return false;};
+    const texts=(node,sel)=>[...node?.querySelectorAll(sel) || []].map(n=>n.textContent);
+    const openItem=async key=>{if(item(key)?.dataset.open!=='true')item(key)?.querySelector('.opc-stars-head')?.click();
+      await settle(()=>item(key)?.querySelector('.opc-stars-actions')&&!item(key).querySelector('.opc-stars-saved-note:only-child'));await sleep(10);return item(key);};
+    record('phone: a collapsed entry is its head alone: no buttons, no saved copy ['+items().map(n=>n.querySelectorAll('button').length).join()+']',
+      items().every(n=>n.querySelectorAll('button').length===1&&n.querySelector('.opc-stars-head')&&!n.querySelector('.opc-stars-actions, .opc-stars-reading')));
+    // A tap shows the saved copy, read as a tool view reads: a call's Input and Output as two regions, each exactly.
+    await openItem(callKey);
+    const regionText=(node,name)=>node?.querySelector('.opc-stars-reader[data-region="'+name+'"]')?.textContent;
+    record('phone: tapping an entry shows its saved copy: the call\'s Input and Output, two regions, each exact ['+texts(item(callKey),'.opc-stars-region-label')+'|'+regionText(item(callKey),'input')+'|'+regionText(item(callKey),'output')+']',
+      texts(item(callKey),'.opc-stars-region-label').join()==='Input,Output'&&regionText(item(callKey),'input')==='make test'&&regionText(item(callKey),'output')==='all green');
+    record('phone: an opened entry\'s buttons are short, one row: '+JSON.stringify(texts(item(callKey),'.opc-stars-actions button')),texts(item(callKey),'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|★ Unstar'&&
+      new Set([...item(callKey).querySelectorAll('.opc-stars-actions button')].map(b=>Math.round(b.getBoundingClientRect().top))).size===1);
+    record('phone: its toggles sit on top: Wrap, Copy, ⤢ Expand (no Readable/Pretty/Raw where plain text reads the same) ['+texts(item(callKey),'.opc-stars-tools button')+']',
+      texts(item(callKey),'.opc-stars-tools button').join('|')==='Wrap|Copy|⤢ Expand'&&
+      item(callKey).querySelector('.opc-stars-tools')?.compareDocumentPosition(item(callKey).querySelector('.opc-stars-regions'))===w.Node.DOCUMENT_POSITION_FOLLOWING);
+    item(callKey).querySelector('.opc-stars-copy-saved')?.click();await settle(()=>phoneFixture.clip);
+    record('phone: Copy copies the exact saved copy ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',phoneFixture.clip==='Bash · stored\n\nINPUT\nmake test\n\nOUTPUT\nall green');
+    phoneFixture.clip='';
+    // ⧉ Manager: a Markdown block with what, where, when and the key.
+    await openItem(userKey);
     item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
     check('phone: ⧉ For a Manager copies what was flagged, where, when and the key ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',
       phoneFixture.clip.startsWith("**★ Starred message** · Dan's")&&phoneFixture.clip.includes('session `cc-'+ua+'`')&&phoneFixture.clip.includes('`'+userKey+'`')&&
@@ -219,13 +237,80 @@
     // Unstar keeps the entry listed until close; Star again restores it exactly (no ref sent: never read again).
     item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>!w.opcItemStars.isStarred(userKey),'unstar');await sleep(20);
     const after=item(userKey);
-    check('phone: Unstar keeps the entry listed, dimmed, with Star again; the head ☆ goes back to ☆',after?.dataset.unstarred==='true'&&
-      after.querySelector('.opc-stars-toggle').textContent==='☆ Star again'&&starOf('Please check the build').textContent==='☆'&&PS.posts.at(-1).starred===false);
+    check('phone: Unstar keeps the entry listed, dimmed; the head ☆ goes back to ☆',after?.dataset.unstarred==='true'&&
+      starOf('Please check the build').textContent==='☆'&&PS.posts.at(-1).starred===false);
+    record('phone: an unstarred entry offers the short ☆ Star ['+after?.querySelector('.opc-stars-toggle')?.textContent+']',after?.querySelector('.opc-stars-toggle')?.textContent==='☆ Star');
     after.querySelector('.opc-stars-toggle').click();await until(()=>w.opcItemStars.isStarred(userKey),'star again');await sleep(20);
     check('phone: Star again restores it exactly (no ref sent), note kept ',PS.posts.at(-1).starred===true&&!('ref' in PS.posts.at(-1))&&
       item(userKey)?.dataset.unstarred!=='true'&&PS.stars[userKey].note==='ask about flaky tests'&&starOf('Please check the build').textContent==='★');
 
+    // The reader: a message's Markdown rendered (Source shows it exactly); a call's JSON prettified with a multi-line
+    // string as a readable document block; the choices and the reader's scroll kept through the list's repaints.
+    const mdText='# Plan\n\n- **first** step\n- second step\n\nThen `make test`.';
+    const mdKey='item:'+CA.session+'@msg_md',jsonKey='item:'+CA.session+'@msg_json/toolu_json';
+    PS.items[mdKey]={entry:{kind:'message',role:'assistant',time:1760000080,excerpt:'# Plan',availability:'full',seq:8},body:{kind:'message',role:'assistant',text:mdText}};
+    const jsonInput=JSON.stringify({file_path:'/tmp/notes.txt',content:'line one\nline two\n\tindented'});
+    const jsonOutput=JSON.stringify({ok:true,rows:Array.from({length:120},(_,n)=>'row '+n)});
+    PS.items[jsonKey]={entry:{kind:'call',role:'assistant',tool:'Write',status:'stored',time:1760000090,excerpt:jsonInput.slice(0,200),availability:'full',seq:9},
+      body:{kind:'call',name:'Write',status:'stored',input:jsonInput,output:jsonOutput}};
+    pin(PS,mdKey,{title:'Manager A',role:'Manager'});pin(PS,jsonKey,{title:'Manager A',role:'Manager'});PS.rev++;
+    await w.opcItemStars.refresh();await until(()=>item(mdKey)&&item(jsonKey),'reader fixtures listed');
+    const md=await openItem(mdKey),mdReader=()=>item(mdKey)?.querySelector('.opc-stars-reader'),modes=node=>[...node?.querySelectorAll('.opc-stars-modes button') || []].map(b=>b.textContent+':'+b.getAttribute('aria-pressed')).join();
+    record('phone: a starred message\'s Markdown is rendered (heading, list, bold), as the conversation reads it ['+(mdReader()?.innerHTML || md?.innerHTML || '').slice(0,160)+']',
+      mdReader()?.querySelector('h1')?.textContent==='Plan'&&mdReader().querySelectorAll('li').length===2&&mdReader().querySelector('strong')?.textContent==='first'&&
+      mdReader().dataset.prose==='whole'&&modes(md)==='Rendered:true,Source:false');
+    md?.querySelector('.opc-stars-modes [data-mode="source"]')?.click();await sleep(10);
+    record('phone: Source shows the message\'s exact saved text',mdReader()?.textContent===mdText&&!mdReader().querySelector('h1'));
+    item(mdKey)?.querySelector('.opc-stars-modes [data-mode="rendered"]')?.click();await sleep(10);
+    const call=await openItem(jsonKey),callReader=name=>item(jsonKey)?.querySelector('.opc-stars-reader[data-region="'+name+'"]'),readerText=name=>callReader(name)?.textContent;
+    const tapMode=mode=>{item(jsonKey)?.querySelector('.opc-stars-modes [data-mode="'+mode+'"]')?.click();return sleep(10);};
+    record('phone: a starred call\'s JSON is prettified, its multi-line string a readable document block ['+(readerText('input') || call?.textContent || '').replace(/\n/g,'⏎').slice(0,120)+']',
+      /\{\n  "file_path": "\/tmp\/notes.txt",\n  "content": /.test(readerText('input'))&&callReader('input').querySelector('.inspector-document')?.textContent==='line one\nline two\n\tindented'&&
+      modes(call)==='Readable:true,Pretty:false,Raw:false'&&/reading view/.test(call.querySelector('.opc-stars-caption')?.textContent)&&/^\{\n  "ok": true,/.test(readerText('output')));
+    await tapMode('pretty');
+    const prettyNoDocs=!!callReader('input')&&!callReader('input').querySelector('.inspector-document')&&readerText('input').includes('"content": "line one\\nline two\\n\\tindented"');
+    await tapMode('raw');
+    record('phone: Pretty keeps the JSON string escaped (no document block); Raw is the exact saved input',prettyNoDocs&&readerText('input')===jsonInput&&readerText('output')===jsonOutput);
+    await tapMode('pretty');
+    item(jsonKey)?.querySelector('.opc-stars-wrap')?.click();await sleep(10);
+    record('phone: Wrap off keeps each line whole, scrolling inside the reader; on again wraps',item(jsonKey)?.querySelector('.opc-stars-reading')?.dataset.wrap==='off'&&
+      w.getComputedStyle(callReader('input')).whiteSpace==='pre'&&item(jsonKey).querySelector('.opc-stars-wrap').getAttribute('aria-pressed')==='false');
+    item(jsonKey)?.querySelector('.opc-stars-wrap')?.click();await sleep(10);
+    // A repaint (the index changed) rebuilds the list: the entry keeps its choice and its reader its scroll.
+    if(callReader('output'))callReader('output').scrollTop=240;
+    const before=item(jsonKey),scrolled=callReader('output')?.scrollTop || 0,readerBefore=callReader('output');
+    PS.stars[finalKey]={...PS.items[finalKey].entry,session:CA.session,label:{title:'Manager A'},pinned_at:1760000400};PS.bodies[finalKey]=PS.items[finalKey].body;PS.rev++;
+    await w.opcItemStars.refresh();await settle(()=>item(jsonKey)!==before);await sleep(10);
+    record('phone: through a repaint the entry stays open on Pretty, its output reader the same node (nothing rendered again) at the same scroll ['+scrolled+' → '+callReader('output')?.scrollTop+']',
+      item(jsonKey)!==before&&!!readerBefore&&callReader('output')===readerBefore&&scrolled>0&&Math.abs(callReader('output').scrollTop-scrolled)<=1&&
+      item(jsonKey).querySelector('[data-mode="pretty"]')?.getAttribute('aria-pressed')==='true'&&!callReader('input').querySelector('.inspector-document'));
+    // A text selection in the list holds the repaint until it ends.
+    const heldItem=item(jsonKey);d.getSelection().selectAllChildren(callReader('input') || heldItem);await sleep(10);
+    delete PS.stars[finalKey];PS.rev++;await w.opcItemStars.refresh();await sleep(30);
+    const kept=item(jsonKey)===heldItem&&d.getSelection().toString().includes('file_path');
+    d.getSelection().removeAllRanges();await settle(()=>item(jsonKey)!==heldItem);
+    record('phone: a text selection in a reader holds the list\'s repaint until it ends',kept&&item(jsonKey)!==heldItem&&!item(finalKey));
+    // ⤢ Expand: the same reader over the whole sheet, the same choices; Escape closes only it.
+    item(jsonKey)?.querySelector('.opc-stars-expand')?.click();await sleep(20);
+    const layer=sheet.querySelector('.opc-stars-expanded'),lb=layer?.getBoundingClientRect(),out=layer?.querySelector('.opc-stars-reader[data-region="output"]');
+    const expandedView={rect:lb&&[lb.top,lb.height,w.innerHeight],what:layer?.querySelector('.opc-stars-what')?.textContent,
+      tools:[...layer?.querySelectorAll('.opc-stars-tools button') || []].map(b=>b.textContent).join('|'),pretty:layer?.querySelector('[data-mode="pretty"]')?.getAttribute('aria-pressed'),
+      maxHeight:out&&w.getComputedStyle(out).maxHeight,inner:out&&[out.scrollHeight,out.clientHeight]};
+    record('phone: ⤢ Expand lays the saved copy over the whole sheet: full screen, its toggles on top (no Expand), Pretty kept, readers at full height '+JSON.stringify(expandedView),
+      !!layer&&lb.top<=1&&lb.height>=w.innerHeight-2&&expandedView.what==='🔧 Write · stored'&&expandedView.tools==='Readable|Pretty|Raw|Wrap|Copy'&&
+      expandedView.pretty==='true'&&expandedView.maxHeight==='none'&&Math.abs(out.scrollHeight-out.clientHeight)<=1);
+    layer?.querySelector('[data-mode="readable"]')?.click();await sleep(10);
+    record('phone: a choice in the Expand view is the entry\'s choice too',layer?.querySelector('.opc-stars-reader .inspector-document')?.textContent==='line one\nline two\n\tindented'&&
+      item(jsonKey)?.querySelector('[data-mode="readable"]')?.getAttribute('aria-pressed')==='true');
+    if(layer){
+      d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
+      record('phone: Escape closes the Expand view only: the sheet stays, the entry still open',!sheet.querySelector('.opc-stars-expanded')&&!sheet.hidden&&item(jsonKey)?.dataset.open==='true');
+      item(jsonKey)?.querySelector('.opc-stars-expand')?.click();await sleep(20);sheet.querySelector('.opc-stars-expanded-close')?.click();await sleep(20);
+      record('phone: Close closes it as cleanly',!sheet.querySelector('.opc-stars-expanded')&&!sheet.hidden);
+    }else record('phone: Escape and Close (no Expand view to close)',false);
+
     // Show in conversation: an item that is gone says so, never a neighbour.
+    await openItem(ghostKey);
     item(ghostKey).querySelector('.opc-stars-show').click();
     await until(()=>/not in this conversation any more/.test(el('read-status').textContent),'gone item');await sleep(30);
     check('phone: Show in conversation for an item that is no longer there says so, flashes nothing; Send target and draft unchanged',sheet.hidden&&
@@ -233,7 +318,7 @@
     await api.leaveViewer();await until(()=>settled()&&rowOf('The build is green.'),'back to A');
     // Another Manager's star: opened read-only (a viewed session), the starred row itself flashed, Send and the draft untouched.
     api.starred('all');await sleep(30);
-    item(bKey).querySelector('.opc-stars-show').click();
+    await openItem(bKey);item(bKey).querySelector('.opc-stars-show').click();
     await until(()=>settled()&&d.querySelector('.m-flash'),'jump to B');await sleep(30);
     const flashed=d.querySelector('.m-flash');
     check('phone: Show in conversation opens another Manager read-only at exactly the starred row: viewed, not selected, the draft and saved target as they were '+
@@ -265,7 +350,7 @@
     pin(PS,reportKey,{title:ha.title,role:'Session'});PS.rev++;await w.opcItemStars.refresh();
     api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:reportSession,sessionRef:ha.sessionRef,scopeRef:ha.scopeRef,title:ha.title}});
     await until(()=>settled()&&chat().reader.backend==='history','History tail');
-    api.starred('all');await sleep(30);item(reportKey).querySelector('.opc-stars-show').click();await sleep(160);
+    api.starred('all');await sleep(30);await openItem(reportKey);item(reportKey).querySelector('.opc-stars-show').click();await sleep(160);
     record('phone: from the ★ list while reading History, live 443 resolves to History 230, outside its newest page',
       chat()?.reader.backend==='history'&&chat()?.from===210&&d.querySelector('.m-flash .m-prose')?.textContent.trim()==='Annual report: the exact saved item'&&sheet.hidden&&
       PS.readerCalls.some(r=>r.backend==='history'&&r.address[0]===reportSession)&&PS.stars[reportKey].seq===443&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
@@ -318,7 +403,7 @@
     `;
     const desk=document.getElementById('claude-sessions-frame');
     desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,seenLatest,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
+      .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
     const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('item-stars');
@@ -338,8 +423,26 @@
     check('desktop: Escape closes it',pop.hidden);
     dd.querySelector('.global-menu .item-stars-open').click();await sleep(40);
     check('desktop: the global ⋯ entry opens it at All ['+ditems().length+']',!pop.hidden&&dscope('all').getAttribute('aria-checked')==='true'&&ditems().length===2);
+    const ditem=key=>pop.querySelector('.opc-stars-item[data-key="'+key+'"]');
+    record('desktop: a collapsed entry is its head alone',[...pop.querySelectorAll('.opc-stars-item')].every(n=>n.querySelectorAll('button').length===1&&!n.querySelector('.opc-stars-actions')));
+    ditem(d2Key).querySelector('.opc-stars-head').click();
+    for(let i=0;i<120&&!ditem(d2Key)?.querySelector('.opc-stars-reader .inspector-md-rendered, .opc-stars-saved-text');i++)await sleep(5);await sleep(20);
+    const dtexts=sel=>[...ditem(d2Key)?.querySelectorAll(sel) || []].map(b=>b.textContent).join('|');
+    record('desktop: opened, the saved message reads rendered, its buttons short ['+dtexts('.opc-stars-actions button')+' / '+dtexts('.opc-stars-tools button')+']',
+      ditem(d2Key).querySelector('.opc-stars-reader .inspector-md-rendered p')?.textContent==='D2 answer five'&&
+      dtexts('.opc-stars-actions button')==='Show|⧉ Manager|Note|★ Unstar'&&dtexts('.opc-stars-tools button')==='Rendered|Source|Wrap|Copy|⤢ Expand');
+    ditem(d2Key).querySelector('.opc-stars-expand')?.click();await sleep(30);
+    const dlayer=pop.querySelector('.opc-stars-expanded'),dpanel=dlayer?.querySelector('.opc-stars-expanded-panel')?.getBoundingClientRect(),dlist=pop.querySelector('.opc-stars-panel').getBoundingClientRect();
+    record('desktop: ⤢ Expand opens a large panel over the list, wider and taller than it ['+JSON.stringify(dpanel&&[Math.round(dpanel.width),Math.round(dpanel.height),Math.round(dlist.width),Math.round(dlist.height)])+']',
+      !!dlayer&&dpanel.width>dlist.width&&dpanel.height>dlist.height&&dlayer.querySelector('.opc-stars-reader .inspector-md-rendered p')?.textContent==='D2 answer five');
+    if(dlayer){
+      dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
+      record('desktop: Escape closes the Expand view first, the list stays open',!pop.querySelector('.opc-stars-expanded')&&!pop.hidden&&ditem(d2Key)?.dataset.open==='true');
+      ditem(d2Key).querySelector('.opc-stars-expand').click();await sleep(20);pop.querySelector('.opc-stars-expanded').click();await sleep(20);
+      record('desktop: a press outside the Expand panel closes it alone',!pop.querySelector('.opc-stars-expanded')&&!pop.hidden);
+    }else record('desktop: Escape and a press outside (no Expand view to close)',false);
     hellos.length=0;
-    pop.querySelector('.opc-stars-item[data-key="'+d2Key+'"] .opc-stars-show').click();
+    ditem(d2Key).querySelector('.opc-stars-show').click();
     await until(()=>dapi.state.session?.uuid===u2&&!dapi.state.loading&&de('history-events').querySelector('.reveal-flash'),'desktop jump').catch(e=>{throw new Error(e.message+' '+JSON.stringify({uuid:dapi.state.session?.uuid,loading:dapi.state.loading,notice:de('sessions-notice')?.textContent,status:de('history-status')?.textContent,rows:dapi.state.rows.size,viewOnly:dapi.state.viewOnly,errors:deskFixture.errors,req:deskFixture.requests.filter(u=>/events|item-stars/.test(u)).slice(-6)}));});await sleep(300);
     const dflash=[...de('history-events').querySelectorAll('.reveal-flash')];
     check('desktop: Show in conversation opens the other Manager view only at exactly the starred row, with no target action (no hello) '+

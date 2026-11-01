@@ -41,7 +41,7 @@
 :root[data-glare="on"] :is(.m-section, .rv-cap strong, .m-tune-label) { color: #dde3ec; }
 :root[data-glare="on"] #m-tune-model-name { color: #fff; }
 :root[data-glare="on"] .m-tool-preview .m-k { color: #c9d1dc; }
-:root[data-glare="on"] :is(.m-prose, .m-io .inspector-md-rendered) blockquote { color: #eef3fb; }
+:root[data-glare="on"] :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) blockquote { color: #eef3fb; }
 :root[data-glare="on"] .opc-chess figcaption { opacity: 1; }
 :root[data-glare="on"] .m-dot[data-life="sleeping"] { box-shadow: inset 0 0 0 1.5px #d3dae5; }
 :root[data-glare="on"] :is(.account-quota-reset, .account-quota-note, .account-quota-foot, .account-hint, .m-account-status) { color: #f4f6fa; font-size: 14px; }
@@ -58,10 +58,10 @@
 :root[data-glare="on"] :is(.m-tool-top, .m-io-head, .m-modes button, .m-io, .rv-cap, .rv-text, .m-tune-hint, #m-more-menu small, #m-chat-menu small) { font-size: 13.5px; }
 :root[data-glare="on"] .m-io-caption { font-size: 13px; }
 :root[data-glare="on"] .m-diff-note { font-size: 13.5px; }
-:root[data-glare="on"] .m-io .inspector-document-index { font-size: 12px; }
-:root[data-glare="on"] .m-io .inspector-md-mode { font-size: 12.5px; }
-:root[data-glare="on"] .m-io .inspector-md-head { font-size: 12.5px; }
-:root[data-glare="on"] .m-io .inspector-md-rendered { font-size: 14.5px; }
+:root[data-glare="on"] :is(.m-io, .opc-stars-reader) .inspector-document-index { font-size: 12px; }
+:root[data-glare="on"] :is(.m-io, .opc-stars-reader) .inspector-md-mode { font-size: 12.5px; }
+:root[data-glare="on"] :is(.m-io, .opc-stars-reader) .inspector-md-head { font-size: 12.5px; }
+:root[data-glare="on"] :is(.m-io, .opc-stars-reader) .inspector-md-rendered { font-size: 14.5px; }
 :root[data-glare="on"] .m-thinking > summary { font-size: 14px; }
 :root[data-glare="on"] .m-thinking pre { font-size: 15px; }
 :root[data-glare="on"] :is(.m-small, .m-lines, .m-caption, #m-latest, #m-rounds-pill, .m-section, .rv-whole, #m-tune-for, #m-rounds-summary, #m-rounds-list .round-meta,
@@ -77,6 +77,9 @@
 :root[data-glare="on"] .m-viewer-role { font-size: 13px; }
 :root[data-glare="on"] .m-star:not(.opc-starred) { color: #e3e8ef; }
 :root[data-glare="on"] #m-stars :is(.opc-stars-count, .opc-stars-when, .opc-stars-where, .opc-stars-saved-note) { font-size: 14.5px; color: #e3e8ef; }
+:root[data-glare="on"] #m-stars :is(.opc-stars-reader, .opc-stars-region-head) { font-size: 13.5px; }
+:root[data-glare="on"] #m-stars .opc-stars-caption { font-size: 13px; color: #d3dae5; }
+:root[data-glare="on"] #m-stars .opc-stars-reader[data-prose="whole"] .inspector-md-rendered { font-size: 16.5px; }
 :root[data-glare="on"] :is(#m-status, #m-release, #m-tune-note, #m-tune-status) { font-size: 14.5px; }
 :root[data-glare="on"] :is(#m-readonly, #m-extras p, #m-setup-status) { font-size: 15px; }
 

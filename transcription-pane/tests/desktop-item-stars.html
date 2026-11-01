@@ -97,7 +97,7 @@
     d.body.classList.add('claude-mode');el('claude-viewer').hidden=false;
     const inner=el('claude-sessions-frame');
     inner.srcdoc=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(stars)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(reading)}<\/script><script>${safe(stars)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     await new Promise(r=>inner.onload=r);await sleep(150);
     const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api;
     // Open the Manager's conversation as the sidebar does (browse its listed row; the row sits inside its program there).
@@ -196,6 +196,7 @@
     inert.stars[hcall]={session:hs,backend:'claude',seq:455,pinned_at:1761869001,kind:'call',tool:'Read',excerpt:'Annual tool',label:{title:hr.title}};
     inert.revision++;await hw.opcItemStars.refresh();await api.setView('history');
     const writes=inert.posts.length,jumpStart=inert.requests.length;api.openStars('all');await sleep(30);
+    he('item-stars').querySelector('.opc-stars-item[data-key="'+hkey+'"] .opc-stars-head').click();await sleep(60);  // its buttons show once it is opened
     he('item-stars').querySelector('.opc-stars-item[data-key="'+hkey+'"] .opc-stars-show').click();await sleep(200);
     record('desktop: from ★ in History, live 443 lands on History 230, outside the newest page '+JSON.stringify({backend:api.state.session?.backend,key:api.state.session?.key,notice:he('sessions-notice')?.textContent,status:he('history-status')?.textContent,requests:inert.requests.slice(jumpStart),errors:hw.fixture.errors}),!!api.state.archive&&api.state.session?.backend==='history'&&
       api.state.session?.key===hs&&he('history-events').querySelector('.reveal-flash .event-prose')?.textContent.trim()==='Annual report: the exact saved item'&&

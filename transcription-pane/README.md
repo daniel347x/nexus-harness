@@ -2178,10 +2178,16 @@ program ★ and trimming: a starred item never keeps its program or conversation
   /m's sheet), the desktop ribbon's ★ Starred (This conversation) and its global ⋯ (All): a full-screen sheet on the
   phone, a pop-over on the desktop (`item-stars.js` `openList`, one renderer). This conversation / This program / All
   (This program only where the conversation's program is known), a text filter, newest star first. Each entry: 🔧 tool ·
-  status or 💬 who, the excerpt, where and when, its note. Tapping it shows the saved copy with Copy; **Show in
-  conversation**; **⧉ For a Manager** copies a Markdown block (what, where with its session id and program, when, the
-  note, the key, the excerpt); **Note** sets one line; **Unstar** keeps the entry listed, dimmed, until the list closes,
-  and **Star again** restores it exactly (saved copy and note).
+  status or 💬 who, the excerpt, where and when, its note; collapsed, that is all it shows. Tapping it opens the saved
+  copy in the tool inspector's reader (`tool-reading.js`, as the phone's tool view uses it; `item-stars.js`
+  `savedReader`): a call's Input and Output as two regions (size, caption and an exact Copy each), a message's text with
+  its Markdown rendered. On top: **Readable · Pretty · Raw** (a call, where they change something) or **Rendered ·
+  Source** (a message), **Wrap**, **Copy** (the exact saved copy) and **⤢ Expand** (`expandSaved`: the same reader full
+  screen in the phone's sheet, a large panel over the desktop pop-over; Close, Escape or a press outside returns to the
+  list). The choices are the entry's while the list is open: a repaint keeps them and each reader's scroll, and waits for
+  a text selection in the list to end. Below: **Show** (in conversation); **⧉ Manager** copies a Markdown block (what,
+  where with its session id and program, when, the note, the key, the excerpt); **Note** sets one line; **★ Unstar**
+  keeps the entry listed, dimmed, until the list closes, and **☆ Star** restores it exactly (saved copy and note).
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   without ever changing the Send target or the draft: on `/m` another Manager opens as a viewed session (✕ returns; its
   own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
@@ -3795,13 +3801,18 @@ observable) with `item-stars.js` against inert readers whose rows carry stamped 
 ☆ only on settled heads and tool bars (none while streaming), thumb-sized without lifting a head; one tap posts that
 item's key, ref and label, nothing moved; the bar's ☆ never opens the bar and the opened top row shows the same ★; a failed
 save rolls back with its note; with the keyboard up a ☆ press keeps the keyboard and holds the shell until its click; ⋯ →
-★ Starred opens the full-screen sheet at This conversation, All, the filter, the saved copy, ⧉ For a Manager, a note,
-Unstar kept listed and Star again without a ref; Show in conversation for a missing item says so and flashes nothing, for
+★ Starred opens the full-screen sheet at This conversation, All, the filter, a collapsed entry bare (no buttons, no
+saved copy), an opened one's short buttons in one row, its reader (a call's Input and Output regions exact, Copy of
+the exact saved copy, a message's Markdown rendered and Source exact, a JSON call prettified with its multi-line
+string a document block, Pretty and Raw, Wrap, the choice and a reader's scroll kept through a repaint, a text
+selection holding the repaint) and ⤢ Expand (full screen, the same choices, Escape and Close closing only it),
+⧉ Manager, a note, Unstar kept listed and ☆ Star without a ref; Show in conversation for a missing item says so and flashes nothing, for
 another Manager opens it as a viewed session at exactly the starred row with the selection, saved target and draft
 unchanged; a History-set position opened live, an already-on-screen Claude trim tombstone opening History before
 `prunedAt` is filled, live row 443 opened at History row 230 from the ★ list, and an OpenCode History tool's own bar;
 Programs' opener and Escape. On the desktop a deliberate open targets (the control), the ribbon's ★ and the
-global ⋯ open the pop-over, and Show in conversation opens the other Manager view only at exactly the starred row with
+global ⋯ open the pop-over (entries bare until opened; an opened message rendered; ⤢ Expand a panel larger than the
+list, Escape and a press outside closing only it), and Show in conversation opens the other Manager view only at exactly the starred row with
 no target action, through its Reload too, until Use as Send / Refine target.
 `?app=` loads another `m.js` for a before/after comparison. `phone-caret.html` taps the actual `/m` text box for
 real at the end of a long draft scrolled to its end: the caret lands in the last paragraph, and nothing under the finger

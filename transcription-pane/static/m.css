@@ -220,20 +220,20 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 /* Message Markdown: the desktop's prose rules at phone size; tool Markdown blocks share them */
 .m-prose { min-width: 0; margin-top: 2px; font-size: 15.5px; white-space: normal; }
 .m-prose[data-partial="true"] { white-space: pre-wrap; }
-:is(.m-prose, .m-io .inspector-md-rendered) > :first-child { margin-top: 0; } :is(.m-prose, .m-io .inspector-md-rendered) > :last-child { margin-bottom: 0; }
-:is(.m-prose, .m-io .inspector-md-rendered) p { margin: .55em 0; }
-:is(.m-prose, .m-io .inspector-md-rendered) :is(h1, h2, h3, h4, h5, h6) { margin: .9em 0 .35em; line-height: 1.25; }
-:is(.m-prose, .m-io .inspector-md-rendered) h1 { font-size: 1.3em; } :is(.m-prose, .m-io .inspector-md-rendered) h2 { font-size: 1.17em; }
-:is(.m-prose, .m-io .inspector-md-rendered) h3 { font-size: 1.06em; } :is(.m-prose, .m-io .inspector-md-rendered) :is(h4, h5, h6) { font-size: 1em; }
-:is(.m-prose, .m-io .inspector-md-rendered) :is(ul, ol) { padding-left: 1.5em; }
-:is(.m-prose, .m-io .inspector-md-rendered) blockquote { margin: .6em 0; padding: .1em .8em; border-left: 3px solid #8392aa; color: #cad8ee; }
-:is(.m-prose, .m-io .inspector-md-rendered) code { font: .88em/1.45 var(--mono); padding: .1em .3em; border-radius: 3px; background: #0e1219; }
-:is(.m-prose, .m-io .inspector-md-rendered) pre { display: block; max-width: 100%; overflow-x: auto; padding: 9px; border: 1px solid var(--line); border-radius: 5px; background: #0e1219; white-space: pre; }
-:is(.m-prose, .m-io .inspector-md-rendered) pre code { padding: 0; background: transparent; }
-:is(.m-prose, .m-io .inspector-md-rendered) table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: .7em 0; }
-:is(.m-prose, .m-io .inspector-md-rendered) :is(th, td) { padding: 5px 8px; border: 1px solid #627083; }
-:is(.m-prose, .m-io .inspector-md-rendered) th { background: #303a4a; }
-:is(.m-prose, .m-io .inspector-md-rendered) hr { border: 0; border-top: 1px solid #627083; margin: .9em 0; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) > :first-child { margin-top: 0; } :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) > :last-child { margin-bottom: 0; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) p { margin: .55em 0; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(h1, h2, h3, h4, h5, h6) { margin: .9em 0 .35em; line-height: 1.25; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) h1 { font-size: 1.3em; } :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) h2 { font-size: 1.17em; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) h3 { font-size: 1.06em; } :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(h4, h5, h6) { font-size: 1em; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(ul, ol) { padding-left: 1.5em; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) blockquote { margin: .6em 0; padding: .1em .8em; border-left: 3px solid #8392aa; color: #cad8ee; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) code { font: .88em/1.45 var(--mono); padding: .1em .3em; border-radius: 3px; background: #0e1219; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) pre { display: block; max-width: 100%; overflow-x: auto; padding: 9px; border: 1px solid var(--line); border-radius: 5px; background: #0e1219; white-space: pre; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) pre code { padding: 0; background: transparent; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: .7em 0; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(th, td) { padding: 5px 8px; border: 1px solid #627083; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) th { background: #303a4a; }
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) hr { border: 0; border-top: 1px solid #627083; margin: .9em 0; }
 .m-tools > .m-prose { margin: 2px 0 3px; padding: 3px 8px; border-left: 2px solid var(--mid-accent); border-radius: 0 3px 3px 0; background: var(--mid-bg); }
 
 /* Tool calls: the desktop's gentle blue bars, collapsed; tap for input and output */
@@ -281,15 +281,15 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 .m-io { display: block; margin: 0; max-height: 42vh; max-height: 42svh; overflow: auto; overscroll-behavior: contain; padding: 7px 8px; border: 1px solid var(--line); border-radius: 5px;
   background: #0e1219; font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; -webkit-user-select: text; user-select: text; }
 .m-io[data-missing="true"] { color: var(--faint); font-family: system-ui, sans-serif; }
-/* The desktop inspector's reading blocks (tool-reading.js), phone-sized */
-.m-io .inspector-document { display: block; margin: 5px 0 5px 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: #161e2c; white-space: pre-wrap; overflow-wrap: anywhere; }
-.m-io .inspector-document-index { color: var(--faint); font-size: 10.5px; -webkit-user-select: none; user-select: none; }
-.m-io .inspector-md-modes { float: right; display: inline-flex; gap: 3px; margin: -3px -4px 4px 8px; -webkit-user-select: none; user-select: none; }
-.m-io .inspector-md-mode { padding: 3px 8px; font: 11.5px/1.2 system-ui, sans-serif; border-color: transparent; border-radius: 5px; background: transparent; color: var(--dim); }
-.m-io .inspector-md-mode[aria-pressed="true"] { color: #fff; border-color: #4a6ea8; background: #23375a; }
-.m-io .inspector-md-rendered { white-space: normal; font: 13.5px/1.45 system-ui, -apple-system, sans-serif; overflow-wrap: anywhere; }
-.m-io .inspector-md-head { white-space: pre-wrap; font: 11px/1.4 var(--mono); color: var(--dim); padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
-.m-io .inspector-md-head:empty { display: none; }
+/* The desktop inspector's reading blocks (tool-reading.js), phone-sized; the ★ list's saved copies use them too */
+:is(.m-io, .opc-stars-reader) .inspector-document { display: block; margin: 5px 0 5px 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 5px; background: #161e2c; white-space: pre-wrap; overflow-wrap: anywhere; }
+:is(.m-io, .opc-stars-reader) .inspector-document-index { color: var(--faint); font-size: 10.5px; -webkit-user-select: none; user-select: none; }
+:is(.m-io, .opc-stars-reader) .inspector-md-modes { float: right; display: inline-flex; gap: 3px; margin: -3px -4px 4px 8px; -webkit-user-select: none; user-select: none; }
+:is(.m-io, .opc-stars-reader) .inspector-md-mode { padding: 3px 8px; font: 11.5px/1.2 system-ui, sans-serif; border-color: transparent; border-radius: 5px; background: transparent; color: var(--dim); }
+:is(.m-io, .opc-stars-reader) .inspector-md-mode[aria-pressed="true"] { color: #fff; border-color: #4a6ea8; background: #23375a; }
+:is(.m-io, .opc-stars-reader) .inspector-md-rendered { white-space: normal; font: 13.5px/1.45 system-ui, -apple-system, sans-serif; overflow-wrap: anywhere; }
+:is(.m-io, .opc-stars-reader) .inspector-md-head { white-space: pre-wrap; font: 11px/1.4 var(--mono); color: var(--dim); padding-bottom: 6px; margin-bottom: 6px; border-bottom: 1px solid var(--line); }
+:is(.m-io, .opc-stars-reader) .inspector-md-head:empty { display: none; }
 /* Wrap off (one switch for every tool view): lines stay whole and scroll sideways inside
    their reader; rendered Markdown still flows (its code blocks scroll), Source follows Wrap. */
 .m-nowrap .m-io, .m-nowrap .m-io .inspector-document { white-space: pre; overflow-wrap: normal; word-break: normal; }
@@ -659,10 +659,45 @@ body.m-stars-open { overflow: hidden; }
 #m-stars .opc-stars-actions, #m-stars .opc-stars-noteedit { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 #m-stars .opc-stars-noteedit input { flex: 1 1 12em; }
 #m-stars .opc-stars-action { min-height: 40px; padding: 6px 10px; font-size: 14px; border-radius: 8px; }
-#m-stars .opc-stars-saved { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; margin-top: 8px; }
-#m-stars .opc-stars-saved-text { align-self: stretch; margin: 0; max-height: 45vh; max-height: 45svh; overflow: auto; overscroll-behavior: contain; padding: 8px; border: 1px solid var(--line); border-radius: 6px;
-  background: #0e1219; font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; -webkit-user-select: text; user-select: text; }
+/* An opened entry: its saved copy's reader (item-stars.js savedReader, with the tool view's reading blocks above), the
+   toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
+#m-stars .opc-stars-reading { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-top: 8px; }
 #m-stars .opc-stars-saved-note { margin: 0; font-size: 13px; color: var(--running-text); }
+#m-stars .opc-stars-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
+#m-stars .opc-stars-tools-end { display: flex; gap: 5px; margin-left: auto; }
+#m-stars .opc-stars-tools button { min-height: 36px; padding: 5px 6px; font-size: 13px; border-radius: 7px; }
+#m-stars .opc-stars-modes { display: inline-flex; border: 1px solid var(--control-border); border-radius: 7px; overflow: hidden; }
+#m-stars .opc-stars-tools .opc-stars-modes button { border: 0; border-radius: 0; color: var(--dim); }
+#m-stars .opc-stars-tools .opc-stars-modes button + button { border-left: 1px solid var(--control-border); }
+#m-stars .opc-stars-tools :is(.opc-stars-modes button, .opc-stars-wrap)[aria-pressed="true"] { background: #283d5b; color: #fff; font-weight: 600; }
+#m-stars .opc-stars-regions { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+#m-stars .opc-stars-region-head { display: flex; align-items: center; gap: 8px; margin-top: 2px; font-size: 12.5px; color: var(--dim); }
+#m-stars .opc-stars-region-label { font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: #c5cedb; }
+#m-stars .opc-stars-region-size { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#m-stars .opc-stars-region-head .opc-stars-action { min-height: 32px; padding: 4px 10px; font-size: 12.5px; border-radius: 6px; }
+#m-stars .opc-stars-caption { font-size: 11.5px; line-height: 1.3; color: var(--faint); }
+#m-stars .opc-stars-caption:empty { display: none; }
+#m-stars .opc-stars-reader { display: block; margin: 0; max-height: 45vh; max-height: 45svh; overflow: auto; overscroll-behavior: contain; padding: 8px; border: 1px solid var(--line); border-radius: 6px;
+  background: #0e1219; font: 12.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; -webkit-user-select: text; user-select: text; }
+#m-stars .opc-stars-reader[data-missing="true"] { color: var(--faint); font-family: system-ui, sans-serif; }
+/* A message is one Markdown body, read as the conversation reads it: no block frame; Source is the toggle on top. */
+#m-stars .opc-stars-reader[data-prose="whole"] > .inspector-markdown { margin: 0; padding: 0; border: 0; background: none; }
+#m-stars .opc-stars-reader[data-prose="whole"] .inspector-md-modes { display: none; }
+#m-stars .opc-stars-reader[data-prose="whole"] .inspector-md-rendered { font-size: 15px; }
+/* Wrap off: lines stay whole and scroll sideways inside their reader; rendered Markdown still flows. */
+#m-stars [data-wrap="off"] :is(.opc-stars-reader, .inspector-document) { white-space: pre; overflow-wrap: normal; word-break: normal; }
+#m-stars [data-wrap="off"] .inspector-document { width: max-content; min-width: calc(100% - 8px); }
+#m-stars [data-wrap="off"] .inspector-markdown[data-view="rendered"] { white-space: normal; width: auto; min-width: 0; }
+/* ⤢ Expand: the same reader over the whole sheet, every region at full height in one scroll under its toggles; Close or
+   Escape returns to the list. It exists only while open (created and removed, never left hidden over the sheet). */
+#m-stars .opc-stars-expanded { position: absolute; inset: 0; z-index: 2; display: flex; flex-direction: column; background: #151922;
+  padding: max(10px, env(safe-area-inset-top)) max(10px, env(safe-area-inset-right)) max(10px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left)); }
+#m-stars .opc-stars-expanded-panel { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 6px; }
+#m-stars .opc-stars-expanded-top { flex: none; display: flex; align-items: center; gap: 8px; }
+#m-stars .opc-stars-expanded-top .opc-stars-line { flex: 1; }
+#m-stars .opc-stars-expanded .opc-stars-reading { flex: 1 1 auto; min-height: 0; margin-top: 0; }
+#m-stars .opc-stars-expanded .opc-stars-regions { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; outline: none; padding-bottom: 24px; }
+#m-stars .opc-stars-expanded .opc-stars-reader { flex: none; max-height: none; }
 #m-stars .opc-stars-empty { margin: 4px 2px; font-size: 14.5px; color: var(--dim); }
 
 /* Claude viewing and switching: the green active ring is independent of the blue viewed selection. */
