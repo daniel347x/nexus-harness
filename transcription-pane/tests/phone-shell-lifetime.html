@@ -14,13 +14,17 @@
     const [html,css,toastCss,...scripts]=await Promise.all(['m.html','m.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
-      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js',Q.get('app')||'m.js'].map(read));
+      'tool-reading.js','marks.js','seen-latest.js','manager-order.js','status-toast.js',Q.get('app')||'m.js'].map(read));
     const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script'),fixture=window.shellFixture={errors:[],requests:[],clipboard:[]};
     const uuid='11111111-1111-4111-8111-111111111111',manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,
       targetRef:'target',sessionRef:'session',scopes:[{label:'main',scopeRef:'main'}],title:'Manager-Session-236',createdAt:'2026-10-30T04:00:00Z',
       lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    // Read/unread is Dan's marks alone (marks.js over /api/marks/round-reads, round_reads.py): the prose rows carry their
+    // stamped item keys, the 70 turns have no time (read, as rounds before the store's since are), and the reply the red
+    // mode adds arrives after since, so its round is unread and paints the pill red.
+    const SINCE=1760500000,session='claude:'+manager.executionId,star=i=>({key:'item:'+session+'@event-'+i,ref:'ref-'+i});
     const events=Array.from({length:70},(_,i)=>({seq:i,kind:i%2?'assistant':'user',uuid:'event-'+i,recordRef:'record-'+i,scope:'main',calls:[],partial:false,
-      text:'TURN-'+i+' '+('A conversation long enough to rewrap when the shell narrows it. ').repeat(30)}));
+      text:'TURN-'+i+' '+('A conversation long enough to rewrap when the shell narrows it. ').repeat(30),star:star(i)}));
     const mock=`
       const fixture=parent.shellFixture;
       addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
@@ -47,6 +51,9 @@
         else if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
         else if(u.pathname==='/api/claude/receipt')data=env({...manager,receipt:null});
         else if(u.pathname==='/api/claude/control-receipt')data=env({...manager,controlReceipt:null});
+        else if(u.pathname==='/api/marks/round-reads'&&(options.method||'GET')==='GET')data=q.rev==='0'
+          ?{schemaVersion:1,kind:'round-reads',session:'${session}',revision:'0',unchanged:true}
+          :{schemaVersion:1,kind:'round-reads',session:'${session}',since:${SINCE},revision:'0',reads:{}};
         else throw Error('No real transport permitted: '+url);
         return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
       };
@@ -114,8 +121,10 @@
       const p=await boot();p.box.focus();p.w.__vv(411,340);await sleep(150);if(mode!=='up')p.w.__vv(751,0);await sleep(150);
       await scrollUp(p);
       if(mode==='red'){
-        // A finished round (its final reply, then its end-of-turn receipt) unseen below paints the pill red.
-        fixture.extraEvents.push({seq:70,kind:'assistant',uuid:'event-70',recordRef:'record-70',scope:'main',calls:[],partial:false,text:'A newly arrived final reply. '+('The actual unseen final reply paints the badge red. ').repeat(15)},
+        // A finished round (its final reply, then its end-of-turn receipt) arriving after the store's since is unread, and
+        // paints the pill red.
+        fixture.extraEvents.push({seq:70,kind:'assistant',uuid:'event-70',recordRef:'record-70',scope:'main',calls:[],partial:false,text:'A newly arrived final reply. '+('The actual unread final reply paints the badge red. ').repeat(15),
+          star:star(70),time:SINCE+10},
           {seq:71,kind:'result',uuid:'event-71',recordRef:'record-71',scope:'main',calls:[],partial:false,text:'',receipt:{subtype:'success',is_error:false}});
         await p.api.readChat();await until(()=>p.el('latest').dataset.unseen==='final','red final-reply badge');
       }
@@ -124,8 +133,9 @@
         before.focused&&before.vvHeight===(mode==='up'?411:751)&&!before.following&&!before.latestHidden);
       const {trace,opened,latestTrace}=await bellToEnd(p,kind,mode==='red'),after=p.snapshot();
       record(label+' · FIRST bell tap opens the rounds sheet, jumping nothing',opened.sheet&&!opened.following);
-      record(label+' · ONE tap on its ↓ Latest reaches the actual end, the pill staying on screen in grey',!after.sheet&&after.following&&after.convMax-after.convTop<=1&&
-        !after.latestHidden&&!after.latestLit);
+      // Reaching the end never reads a round (only Dan's marks do): the red mode's unread round, now on screen, keeps it red.
+      record(label+' · ONE tap on its ↓ Latest reaches the actual end, the pill staying on screen '+(mode==='red'?'red (●1: the unread round now on screen)':'in grey'),
+        !after.sheet&&after.following&&after.convMax-after.convTop<=1&&!after.latestHidden&&after.latestLit===(mode==='red'?'final':''));
       const at=fixture.clipboard.length;p.el('strip-log').click();await until(()=>fixture.clipboard.length>at,'diagnostic copy');
       steps.push({scenario:'first bell tap · '+label,before,trace,opened,latestTrace,after,diagnostics:fixture.clipboard.at(-1)});
       // Independent control: naturally end the shell with a neutral trusted tap BEFORE measuring/tapping Latest.
@@ -236,7 +246,7 @@
       steps.push({scenario:'capture 2 browser-focus replay · '+kind,trace,clicks,defaults,appDraftFocus,limits:'Only the control input is trusted where labelled; OS blur/stale activeElement/focus are explicit recorded-event replay, not physical Wispr/iPhone.'});
       p.w.HTMLElement.prototype.focus=focus;
     }
-    record('no real or mutating transport and no page errors ['+fixture.errors.join('; ')+']',!fixture.errors.length&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage)/.test(url)));
+    record('no real or mutating transport and no page errors ['+fixture.errors.join('; ')+']',!fixture.errors.length&&fixture.requests.every(([url,method])=>method==='GET'&&/^\/api\/(claude\/|usage|marks\/round-reads)/.test(url)));
   }catch(e){record(e.stack||e.message,false);}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,steps},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
