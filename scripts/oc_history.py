@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import gzip
 import hashlib
+import html
 import io
 import json
 import os
@@ -1128,7 +1129,7 @@ def backfill_seals(con, *, programs=None, sources=None, workflowy_factory=None, 
         discovered.update(programs)
     for row in con.execute('SELECT program_core,max(last_at) FROM sessions WHERE program_core IS NOT NULL GROUP BY program_core'):
         discovered[row[0]] = max(discovered.get(row[0], 0), row[1])
-    ledger = oc_seal_ledger.read()
+    ledger = oc_seal_ledger.latest()   # a reopened core has its line: never backfilled back to sealed
     cores = sorted(set(discovered) - set(ledger))
     report = {'cores': len(cores), 'sealed': 0, 'workflowy_reads': 0, 'workflowy_seconds': 0.0,
               'fallbacks': [], 'failures': failures}
@@ -1548,14 +1549,14 @@ def _trim_program_notes(cores, ledger, workflowy_factory):
                     fact['persisted'] = bool(PERSIST_RE.search(name or ''))
                     # seal_created_ms takes this same root-registry handle, but its
                     # creation clock is NOT a trim input (L-16). No third peek.
-                    iface, _ = registry_from_note(note)
+                    iface, _ = registry_from_note(html.unescape(note))   # some notes store &quot;
                     fact['seal'] = fact['seal'] or (iface or {}).get('seal')
                 except Exception as error:
                     fact['root_error'] = str(error)
                 if fact['seal']:
                     try:
                         _name, note = await wf.read_note(fact['seal'])
-                        block = extract_yaml_block(note, 'program_seal') or {}
+                        block = extract_yaml_block(html.unescape(note), 'program_seal') or {}
                         fact['sealed'] = (block.get('program_seal') or {}).get('state') == 'sealed'
                     except Exception as error:
                         fact['seal_error'] = str(error)

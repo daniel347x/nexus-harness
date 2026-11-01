@@ -136,6 +136,38 @@ def test_l2_append_waits_for_the_wsl_lock(ledger_path, tmp_path):
     assert ledger_path.is_file()
 
 
+def test_via_outcome_and_reopen_lines(ledger_path):
+    with patch.object(ledger.time, 'time', return_value=1.0):
+        ledger.append('ABC123', 500, '[ap:SEAL01]', 'oc_seal', via='app:phone', outcome='stopped')
+    assert ledger.read()['ABC123'] == {'core': 'ABC123', 'sealed_at': 500, 'seal': '[ap:SEAL01]', 'by': 'oc_seal',
+                                       'at': 1000, 'via': 'app:phone', 'outcome': 'stopped'}
+    assert ledger.outcome(ledger.read()['ABC123']) == 'stopped'
+    ledger.append('ABC123', 500, '[ap:SEAL01]', 'oc_seal', via='app:phone', state='reopened')
+    assert 'ABC123' not in ledger.read()                       # Unseal: every reader sees it unsealed
+    assert ledger.latest()['ABC123']['state'] == 'reopened'    # the seal script and scan still see the line
+    assert ledger.outcome(ledger.latest()['ABC123']) is None
+    ledger.append('ABC123', 900, '[ap:SEAL01]', 'oc_seal', outcome='completed')   # Seal again: a fresh sealed_at
+    assert ledger.read()['ABC123']['sealed_at'] == 900 and ledger.outcome(ledger.read()['ABC123']) == 'completed'
+
+
+def test_outcome_helper_counts_a_line_without_outcome_as_completed(ledger_path):
+    ledger.append('ABC123', 1, None, 'backfill')
+    assert ledger.outcome(ledger.read()['ABC123']) == 'completed'
+    assert ledger.outcome(None) is None and ledger.outcome({}) is None
+
+
+def test_bad_outcome_or_state_is_refused_and_skipped(ledger_path):
+    with pytest.raises(ValueError):
+        ledger.append('ABC123', 1, None, 'oc_seal', outcome='accepted')
+    with pytest.raises(ValueError):
+        ledger.append('ABC123', 1, None, 'oc_seal', state='sealed-ish')
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    good = {'core': 'ABC123', 'sealed_at': 10, 'at': 10, 'seal': None, 'by': 'oc_seal'}
+    ledger_path.write_text(json.dumps(good) + '\n' + json.dumps({**good, 'outcome': 'weird'}) + '\n'
+                           + json.dumps({**good, 'state': 'weird'}) + '\n')
+    assert ledger.read() == {'ABC123': good}
+
+
 def test_l3_library_read_keeps_file_order_and_skips_bad_lines(ledger_path):
     ledger_path.parent.mkdir(parents=True)
     first = {'core': 'ABC123', 'sealed_at': 10, 'at': 100, 'seal': None, 'by': 'backfill'}

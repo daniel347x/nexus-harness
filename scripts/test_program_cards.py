@@ -632,3 +632,23 @@ def test_c4_previous_card_is_read_strictly(tmp_path, monkeypatch, operation, pro
         change()
         saved = list(cards.folder.glob(f'{CORE}.json.unreadable-*'))
         assert len(saved) == 1 and saved[0].read_bytes() == before
+
+
+def test_stopped_seal_is_dans_answer_and_completed_string_equals_true():
+    kwargs = {'live': False, 'quiet_since': AT, 'mark': None}
+    halt = card_for_group(**parts(result='Ask', state='halted'),
+                          state_seen={'value': 'halted', 'question': 'Which?', 'at': AT})
+    owed = card_for_group(**parts(result='Done', owed='Dan: review'))
+    for card in (None, halt, owed, card_for_group(result=None)):
+        assert pc.group(card, sealed='stopped', **kwargs) == ('forgettable', 'sealed · stopped')
+        assert pc.group(card, sealed='stopped', **{**kwargs, 'mark': 'keep'}) == ('needs_you', 'kept')
+        assert pc.group(card, sealed='completed', **kwargs) == pc.group(card, sealed=True, **kwargs)
+        assert pc.group(card, sealed=None, **kwargs) == pc.group(card, sealed=False, **kwargs)
+    assert pc.group(owed, sealed='completed', **kwargs) == ('needs_you', 'owed')   # a completed seal keeps Owed
+
+
+def test_state_reads_a_root_note_stored_with_escaped_quotes():
+    note = ('```yaml\npolicy:\n  profile: quick\n  job: &quot;[ap:ABC123]&quot;\n\nquick_state:\n'
+            '  state: done\n  question: null\n  updated: &quot;2026-10-18 00:26&quot;\n```\n')
+    kind, state = pc._state({'note': note})
+    assert kind == 'quick' and state['value'] == 'done' and state['at'] == pc._at('2026-10-18 00:26')

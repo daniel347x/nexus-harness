@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager, contextmanager
 from copy import deepcopy
 from datetime import datetime
 import fcntl
+import html
 import json
 import os
 from pathlib import Path
@@ -223,15 +224,21 @@ def find_card(children: list[dict], *, warn=_warn) -> dict | None:
 #   id=program-cards@group,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=The sole four-group rule: resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank unjudged fallbacks; a cardless completed seal is forgettable unless kept, and liveness never overrides a current verdict.,
+#   comment=The sole four-group rule: a stopped seal is Dan's answer (forgettable unless kept); otherwise resumed/no-current Results use the ten-minute quiet grace, then halt/Owed/Keep/done/completed seal outrank unjudged fallbacks; a cardless completed seal is forgettable unless kept, and liveness never overrides a current verdict.,
 # ]
 def group(card, *, live, quiet_since, sealed, mark) -> tuple[str, str]:
     """Return (stable group key, reason); quiet_since is epoch seconds or None.
 
-    No card and quick done-without-Result fall back to unjudged only after the
-    applicable Owed/Keep/completed-seal rules. Unknown liveness never proves a
-    death. A seal is a completed seal, not merely a root-note seal pointer.
+    `sealed` is the seal's outcome from oc_seal_ledger.outcome ('completed',
+    'stopped' or None; True still means completed). A stopped seal goes to
+    Finished and forgettable whatever the card says, unless Kept. No card and
+    quick done-without-Result fall back to unjudged only after the applicable
+    Owed/Keep/completed-seal rules. Unknown liveness never proves a death.
     """
+    outcome = 'completed' if sealed is True else (sealed or None)
+    if outcome == 'stopped':
+        return ('needs_you', 'kept') if mark == 'keep' else ('forgettable', 'sealed · stopped')
+    sealed = outcome == 'completed'
     if not card or not card.get('purpose'):
         if mark == 'keep':
             return 'needs_you', 'kept'
@@ -288,7 +295,8 @@ async def _terrain(wf, root):
 
 def _state(root):
     from oc_common import quick_policy
-    quick = quick_policy(root.get('note') or '')
+    # Some cached root notes store their YAML with HTML-escaped quotes (&quot;).
+    quick = quick_policy(html.unescape(root.get('note') or ''))
     if quick is None:
         return 'full', None
     _, state = quick

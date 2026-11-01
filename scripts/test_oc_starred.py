@@ -162,6 +162,15 @@ def test_no_quiet_timestamp_is_invented_and_seal_is_read_from_owner(env, monkeyp
     assert found['SEALED']['group'] == 'forgettable'
 
 
+def test_stopped_seal_is_forgettable_through_the_ledger_outcome_helper(env, monkeypatch, capsys):
+    env.pins.set('program:STOPPD')
+    monkeypatch.setattr(cli.oc_seal_ledger, 'read', lambda: {'STOPPD': {'sealed_at': 1, 'outcome': 'stopped'}})
+    assert cli.main(['--json']) == 0
+    found = rows(json.loads(capsys.readouterr().out))['STOPPD']
+    assert (found['group'], found['reason'], found['sealed'], found['seal_outcome']) == (
+        'forgettable', 'sealed · stopped', True, 'stopped')
+
+
 def test_sync_is_uncapped_but_bounded_in_one_throwaway_process(env, monkeypatch):
     cores = [f'{n:06d}' for n in range(45)]
     calls = []

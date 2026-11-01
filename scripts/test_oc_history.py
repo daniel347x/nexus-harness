@@ -1115,6 +1115,24 @@ def test_backfill_reuses_seal_lookup_two_reads_reopened_and_fallback(archive_env
     assert 'using last activity' in log and '"workflowy_reads":6' in log
 
 
+def test_r2_reads_root_and_seal_notes_stored_with_escaped_quotes():
+    """A 3DDO5P-shaped program: the root's YAML and its seal note both stored with &quot;."""
+    root = ('```yaml\nprogram_interface:\n  schema_version: 1\n  seal: &quot;[ap:FGYGHG]&quot;\n'
+            '  sessions: []\n```')
+    seal = '```yaml\nprogram_seal:\n  program: &quot;[ap:3DDO5P]&quot;\n  state: sealed\n```'
+    wf = FakeWorkflowy({'3DDO5P': root, 'FGYGHG': seal})
+    facts = h._trim_program_notes(['3DDO5P'], {'3DDO5P': {'seal': None}}, lambda: wf)
+    assert facts['3DDO5P']['seal'] == '[ap:FGYGHG]' and facts['3DDO5P']['sealed'] is True
+
+
+def test_backfill_never_reseals_a_reopened_core(archive_env):
+    e = archive_env
+    h.oc_seal_ledger.append('REOP02', 5, '[ap:SEALED]', 'oc_seal', state='reopened')
+    wf = FakeWorkflowy({'REOP02': root_note('[ap:SEALED]', 'sealed')})
+    result = h.backfill_seals(e.con, programs={'REOP02': MS}, workflowy_factory=lambda: wf)
+    assert result['cores'] == 0 and wf.calls == [] and 'REOP02' not in h.oc_seal_ledger.read()
+
+
 def test_backfill_failure_counted_for_next_sweep_not_immediate_retry(archive_env):
     e = archive_env
     wf = FakeWorkflowy({'ABC123': OSError('Workflowy down')})

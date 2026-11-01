@@ -89,12 +89,12 @@ async def fallback_cards(pins):
         live = True if root in active else False if status == 0 else None
         # The boom supplies no historical quiet-since evidence. Unknown is
         # deliberately None; a CLI invocation never invents a ten-minute death.
-        sealed = core in seals and seals[core].get('outcome', 'completed') == 'completed'
+        sealed = oc_seal_ledger.outcome(seals.get(core))
         mark = pin.get('mark')
         verdict, reason = group(card, live=live, quiet_since=None, sealed=sealed, mark=mark)
         row = {'core': core, 'root': root, 'title': (card or {}).get('title') or root,
                'kind': (card or {}).get('kind'), 'group': verdict, 'reason': reason,
-               'live': live, 'sealed': sealed, 'mark': mark,
+               'live': live, 'sealed': sealed is not None, 'seal_outcome': sealed, 'mark': mark,
                **{part: (card or {}).get(part) for part in ('purpose', 'result', 'owed', 'card')},
                'from_workflowy_at': (card or {}).get('workflowy_modified')}
         groups[verdict].append(row)
