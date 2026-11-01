@@ -112,11 +112,40 @@ test('a quiet routine note is logged and stays in the status node but never toas
     // A quiet note after it hides the toast (its text left the node) but leaves History red: the error is unread in the log.
     f.quiet('Accepted by the pane; waiting for exact native evidence (this operation only).');
     assert.equal(f.toast.dataset.visible,'false');assert.equal(f.recall.dataset.error,'true');
-    // A plain note still toasts as before; the costly-thinking reminder appended to a quiet Refined note toasts too.
+    // A plain note still toasts as before (the costly-thinking reminder beneath a quiet note: the next test).
     f.set('Settings re-checked: claude-opus-5-5 · thinking high');assert.equal(f.toast.dataset.visible,'true');f.tick(3000);
-    f.status.dataset.toast='quiet';f.set('Refined. Full original is in Last original.');assert.equal(f.toast.dataset.visible,'false');
-    delete f.status.dataset.toast;const warning=f.doc.createElement('span');warning.textContent='Reminder: you are currently set to Max thinking';
-    f.status.append(warning);f.capture();assert.equal(f.toast.dataset.visible,'true');
+  }
+});
+// Each page's own remindThinking (app.js, m.js) against the real controller: the costly-thinking reminder (xhigh/max) goes the
+// way of its line. Beneath a quiet Refined or Send note (every Refine and RA&S at Dan's max) it is logged with it and pops
+// nothing; beneath an error or a caveat it is in that note's toast. Before, it cleared the quiet mark and always toasted.
+test('the costly-thinking reminder: quiet beneath a quiet note, in the toast of an error or a caveat, on either page',()=>{
+  const app=fs.readFileSync(path.join(__dirname,'../static/app.js'),'utf8'),m=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8');
+  const pages={desktop:app.slice(app.indexOf('function remindThinking(level) {'),app.indexOf('function restoreRefineButton(')),
+    phone:m.slice(m.indexOf('  function remindThinking(level) {'),m.indexOf('  // The passage Refine cleans'))};
+  const reminders={max:'Reminder: you are currently set to max',xhigh:'Reminder: you are currently set to extra high'};
+  for (const [page,fn] of Object.entries(pages)) {
+    assert.match(fn,/thinkingReminder\(level\)/,page+': its remindThinking was read');
+    const f=fixture(page==='phone'),entries=()=>f.log.childNodes[1].childNodes;
+    const element=(tag,text,cls)=>{const n=f.doc.createElement(tag);n.textContent=text;n.className=cls;return n;};
+    const ctx={opcRefineCore:{thinkingReminder:level=>reminders[level] || ''},$:()=>f.status,document:f.doc,element};
+    vm.runInNewContext(fn,ctx);
+    const remind=level=>{ctx.remindThinking(level);f.capture();};
+    f.status.dataset.toast='quiet';f.set('Refined. Full original is in Last original. Sending…');remind('max');
+    assert.equal(f.toast.dataset.visible,'false',page+': beneath a quiet Refined note the reminder pops no toast');
+    assert.equal(f.status.dataset.toast,'quiet');assert.match(f.status.textContent,/Sending….*Reminder: you are currently set to max$/);
+    assert.match(entries().at(-1).textContent,/Refined\.[^]*Reminder: you are currently set to max/,page+': both in Status messages');
+    f.status.dataset.toast='quiet';f.set('Durably accepted; awaiting exact replay ACK.');remind('xhigh');
+    assert.equal(f.toast.dataset.visible,'false',page+': beneath a quiet Send note too');assert.match(entries().at(-1).textContent,/extra high/);
+    const count=entries().length;remind('high');assert.equal(entries().length,count,'high or lower adds nothing');
+    // Beneath an error: in that error's toast, sticky and red.
+    delete f.status.dataset.toast;f.set('Host refused: busy · draft kept',true);remind('max');
+    assert.equal(f.toast.dataset.visible,'true');assert.equal(f.toast.dataset.error,'true');
+    assert.match(f.status.textContent,/^Host refused.*Reminder: you are currently set to max$/);f.tick(10000);assert.equal(f.toast.dataset.visible,'true');
+    f.toast.childNodes[2].fire('click');
+    // Beneath a caveat that toasts (not an error): in its toast as well.
+    f.set('✨ refined ✓ · original kept with the draft · clipboard unavailable');remind('max');
+    assert.equal(f.toast.dataset.visible,'true',page+': beneath a caveat the reminder shows in its toast');assert.equal(f.toast.dataset.error,'false');
   }
 });
 test('the box’s Send cue: sending while held, delivered on the receipt for a moment, never ended by a timer while waiting',()=>{

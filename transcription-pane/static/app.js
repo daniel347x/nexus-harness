@@ -1323,8 +1323,7 @@ function showRefineRunning(ctrl) {
 function remindThinking(level) {
   const text = opcRefineCore.thinkingReminder(level), el = $('status');
   if (!text || typeof el.append !== 'function') return;
-  // The costly-level reminder still toasts, even under a quiet refined note.
-  el.dataset.toast = '';
+  // It goes the way of its line: under a quiet refined note, Status messages only (no toast); under a caveat or an error, in its toast.
   const line = document.createElement('span'); line.className = 'think-warn'; line.textContent = text; el.append(line);
 }
 function restoreRefineButton(label) {

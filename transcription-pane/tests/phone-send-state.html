@@ -6,7 +6,8 @@
 // acknowledgement, queued, delivered) popped a toast over the conversation Dan was reading. They now go only to the status
 // node and Status messages, and the text box itself shows a Send on its way (data-send-state="sending": light dashes along
 // its inner bottom edge) until the Manager's acknowledgement or a busy Manager's queued steer, then "delivered" (a green edge)
-// a moment, then nothing; errors and anything Dan must act on still toast. The draft's colour ring and its refining pulse are
+// a moment, then nothing; errors and anything Dan must act on still toast. The costly-thinking reminder (xhigh/max) goes the
+// way of the line it sits beneath: quiet under a Refined or Send note, in an error's toast. The draft's colour ring and its refining pulse are
 // never touched. The actual m.html/m.css/m.js with drafts.js/drafts.css and status-toast.js/.css at Dan's 428×751; the Claude
 // host, OpenCode and the Refine provider are inert fixtures (each provider call held until answered). Every toast shown is
 // recorded by an observer on the toast itself. The code before this rule fails: its routine notes toast and the box has no
@@ -204,6 +205,28 @@
       Object.assign(receipt,{acknowledged:true,delivered:true,status:'delivered'});await api.pollReceipts();await sleep(100);
       record('…and its later delivery adds no toast',fx.toasts.length===0&&/^Delivered \(exact replay ACK\)/.test(status()));
       fx.claudeBusy=false;await until(()=>!box.dataset.sendState,'the cue ending',200);
+    });
+
+    // Dan's Refine runs at max thinking: its red reminder goes the way of the line it sits beneath (Manager-Session-244, Leg 2).
+    await section('costly-thinking reminder',async()=>{
+      api.state.config.set('refine_think_level','max');fx.toasts.length=0;fx.claudeAck=false;
+      const warn=()=>el('status').querySelector('.m-think-warn')?.textContent,max='Reminder: you are currently set to max';
+      await edit('um the max thinking words');let n=fx.calls.length;el('refine').click();answer(await held(n+1),'The max thinking words.');await settle();await sleep(150);
+      record('a Refine at max: the reminder beneath its Refined line and with it in Status messages, and no toast ['+status()+' · '+JSON.stringify(fx.toasts)+']',
+        /^Refined\./.test(status())&&warn()===max&&fx.toasts.length===0&&logged().some(t=>t.includes('Refined. ')&&t.includes(max)));
+      const posts=fx.claudePosts.length;n=fx.calls.length;await ras('refine');answer(await held(n+1),'The max thinking words, sent.');
+      await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send at max');await settle();await sleep(200);
+      record('an RA&S at max: the reminder beneath its Refined line and then the Send’s waiting line, both in Status messages, no toast over the conversation ['+
+        status()+' · '+JSON.stringify(fx.toasts)+']',/^Durably accepted; awaiting exact replay ACK\./.test(status())&&warn()===max&&fx.toasts.length===0&&box.dataset.sendState==='sending'&&
+        logged().some(t=>t.includes('Refine & Send · Refined.')&&t.includes(max))&&logged().some(t=>t.includes('Durably accepted; awaiting exact replay ACK.')&&t.includes(max)));
+      const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
+      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the delivered cue');await until(()=>!box.dataset.sendState,'the cue ending',200);
+      fx.toasts.length=0;fx.claudeRefuse=true;await edit('refuse this at max');const refused=fx.claudePosts.length;n=fx.calls.length;
+      await ras('refine');answer(await held(n+1),'Refuse this at max.');await until(()=>fx.claudePosts.length===refused+1,'the refused RA&S Send');await settle();await sleep(200);
+      fx.claudeRefuse=false;
+      record('beneath an error it still shows, in that error’s toast, sticky and red ['+status()+' · '+JSON.stringify(fx.toasts.at(-1))+']',/^Host refused: /.test(status())&&warn()===max&&
+        toast.dataset.visible==='true'&&toast.dataset.error==='true'&&fx.toasts.some(t=>t.error&&/^Host refused: /.test(t.text)));
+      d.querySelector('.pane-toast-dismiss').click();api.state.config.delete('refine_think_level');await edit('');
     });
 
     await section('errors still toast',async()=>{
