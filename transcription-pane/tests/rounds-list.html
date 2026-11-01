@@ -100,12 +100,12 @@
         snapshot.rows.every(([node,words],n)=>list.children[n]===node&&(words===null||node.textContent===words));
       const open=async()=>{show(list,row());await sleep(20);row().querySelector('.round-jump').dispatchEvent(new w.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));await until(()=>big()?.querySelector('.opc-stars-reader'),prefix+' whole read');snap();};
       const returned=()=>!big()&&host.hidden&&!host.children.length&&stable()&&(!desktop||d.activeElement===row().querySelector('.round-jump'));
-      await open();const before=closes;edit();type('Saved **whole-message** note');let release;S.holdNote=new Promise(r=>release=r);
+      await open();const addCloses=closes;edit();type('Saved **whole-message** note');let release;S.holdNote=new Promise(r=>release=r);
       editor().querySelector('.opc-note-save').click();await sleep(10);
-      const pending=!!big()&&!!editor()&&/Saving/.test(editor().querySelector('.opc-note-status').textContent)&&closes===before&&stable();
+      const pending=!!big()&&!!editor()&&/Saving/.test(editor().querySelector('.opc-note-status').textContent)&&closes===addCloses&&stable();
       S.holdNote=null;release();await until(()=>!editor(),prefix+' add accepted');
       record(prefix+' D: 📝 → Save waits for success, closes the full view once, shows the note on its row, keeps scroll/★ filter/other rows and runs Close’s refocus',
-        pending&&returned()&&closes===before+1&&shownNote()==='Saved whole-message note'&&snapshot.top>0);
+        pending&&returned()&&closes===addCloses+1&&shownNote()==='Saved whole-message note'&&snapshot.top>0);
       await open();edit();type('Edited **existing** note');await save();
       record(prefix+' D: ✎ → Save closes the existing-note full view and repaints that round’s note, with the queue and refocus intact',returned()&&shownNote()==='Edited existing note');
       for(const action of ['Cancel','Escape','failed Save']){
