@@ -40,3 +40,30 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-editor[data-layout="sheet"] .opc-note-text { font-size: 17px; }
 .opc-note-editor[data-layout="sheet"] .opc-note-button { min-height: 40px; padding: 6px 12px; font-size: 15px; }
 body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel { padding-bottom: 6px; }
+
+/* Notes as Markdown (item-stars.js renderNote), wherever a note is shown whole: the conversation's note lines, the ★ list
+   and the session-note block on Programs rows, desktop and phone. The note keeps its own yellow and size; a heading is
+   only a little larger and bold (a `#` in a note never becomes a page title); tight margins; lists, inline code and short
+   code blocks readable; long lines wrap. Without the renderer the note is its exact text, line breaks kept (pre-wrap). */
+.opc-note-md { white-space: pre-wrap; overflow-wrap: anywhere; }
+.opc-note-md[data-rendering="markdown"] { white-space: normal; }
+.opc-note-md > :first-child { margin-top: 0; }
+.opc-note-md > :last-child { margin-bottom: 0; }
+.opc-note-md :is(p, ul, ol, blockquote, pre, table) { margin: .3em 0; }
+.opc-note-md :is(h1, h2, h3, h4, h5, h6) { margin: .45em 0 .15em; color: inherit; font-weight: 700; line-height: 1.25; letter-spacing: 0; }
+.opc-note-md h1 { font-size: 1.15em; }
+.opc-note-md h2 { font-size: 1.08em; }
+.opc-note-md :is(h3, h4, h5, h6) { font-size: 1em; }
+.opc-note-md :is(ul, ol) { padding-left: 1.3em; }
+.opc-note-md li + li { margin-top: .1em; }
+.opc-note-md li > :is(p, ul, ol) { margin: .1em 0; }
+.opc-note-md code { padding: 0 .25em; border-radius: 3px; background: rgba(255, 227, 163, .12); color: inherit;
+  font: .92em/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
+.opc-note-md pre { max-height: 16em; overflow: auto; margin-right: 0; padding: .35em .5em; border-radius: 5px; background: rgba(0, 0, 0, .28);
+  white-space: pre-wrap; overflow-wrap: anywhere; }
+.opc-note-md pre code { padding: 0; background: none; }
+.opc-note-md blockquote { margin-left: 0; padding-left: .6em; border-left: 3px solid rgba(255, 227, 163, .45); }
+.opc-note-md a { color: #9ac3ff; text-decoration: underline; overflow-wrap: anywhere; cursor: pointer; }
+.opc-note-md hr { margin: .45em 0; border: 0; border-top: 1px solid rgba(255, 227, 163, .35); }
+.opc-note-md table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
+.opc-note-md :is(th, td) { padding: .1em .4em; border: 1px solid rgba(255, 227, 163, .3); }

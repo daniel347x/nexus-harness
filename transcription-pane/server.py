@@ -48,6 +48,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   {…, key, note} sets the note (multi-line; also an unstarred, retained entry's).
                                   The index replies carry retainedNotes too. No cap, expiry or confirmation
   GET  /api/item-stars/resolve?key=K  where a starred item's conversation is now: live, 📦 History, or neither
+  GET  /api/item-stars/note-context?key=K[&historyMode=whole|budgeted][&budgetBytes=N]  the noted item from its saved
+                                  copy (cut head and tail) and its own conversation before and after it (live, else
+                                  History), for the Edit Note window's Refine; same origin policy as /m
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
                                     mark locks stay in WSL lock_dir
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
@@ -146,6 +149,7 @@ from bookmarks import Bookmarks  # noqa: E402  (🔖 find-again programs, indepe
 from session_notes import SessionNotes  # noqa: E402  (session notes, independent of the star store)
 import item_keys  # noqa: E402  (the one ☆ item-key grammar the readers stamp)
 from item_stars import CaptureError, ItemStars, capture_item, live_snapshot, locate_item  # noqa: E402  (☆ items in the Manager Library)
+import note_context  # noqa: E402  (a starred item's note context for the Edit Note window's Refine)
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
@@ -2501,13 +2505,15 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_stars_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/item-stars and GET /api/item-stars/resolve behind the /m origin guard, with /api/pins' envelopes: the active index plus the retained entries' notes (retainedNotes), one saved copy, capture by stamped ref, lossless restore/unstar and a multi-line note on an active or retained entry; resolve discovers the conversation or locates the exact key in an explicitly addressed destination reader. No cap, expiry, rate limit or confirmation.,
+    #   comment=GET/POST /api/item-stars, GET /api/item-stars/resolve and GET /api/item-stars/note-context behind the /m origin guard, with /api/pins' envelopes: the active index plus the retained entries' notes (retainedNotes), one saved copy, capture by stamped ref, lossless restore/unstar and a multi-line note on an active or retained entry; resolve discovers the conversation or locates the exact key in an explicitly addressed destination reader; note-context (_item_note_context) reads the noted item and its own conversation for the Edit Note window's Refine. No cap, expiry, rate limit or confirmation.,
     # ]
     def _item_stars_route(self, path, query):
         """☆ items: active index, one saved copy, star/unstar/note, and the read-only Show-in-conversation lookup."""
         store = getattr(self.server, 'item_stars', None) or _item_stars
         try:
             self._claude_origin()
+            if self.command == 'GET' and path.endswith('/note-context'):
+                return self._item_note_context(store, query)
             if self.command == 'GET':
                 try:
                     q = parse_qs(query, strict_parsing=bool(query), keep_blank_values=True)
@@ -2541,8 +2547,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json(200, {'schemaVersion': 1, 'revision': revision, 'unchanged': True})
                 return self._json(200, {'schemaVersion': 1, 'revision': revision, 'stars': store.all(),
                                         'retainedNotes': store.retained_notes()})
-            if self.command != 'POST' or path.endswith('/resolve'):
-                raise ReaderError(405, 'method', 'item stars is GET or POST only; resolve is GET only')
+            if self.command != 'POST' or path.endswith(('/resolve', '/note-context')):
+                raise ReaderError(405, 'method', 'item stars is GET or POST only; resolve and note-context are GET only')
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
                 raise ReaderError(403, 'origin', 'same-origin JSON item-star request only')
             args = self._bounded_json(128 * 1024)  # a 16,000-character note, whatever its script
@@ -2671,6 +2677,41 @@ class Handler(BaseHTTPRequestHandler):
         except ReaderError as error:
             raise CaptureError(409 if error.code in (404, 409) else error.code, error.status,
                                'the item could not be read again (' + str(error) + '); reopen its conversation and star it there') from error
+
+    # @beacon[
+    #   id=opc-pane@Handler._item_note_context,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=GET /api/item-stars/note-context?key=K[&historyMode=whole|budgeted][&budgetBytes=5–400 KiB]: the Edit Note window's Refine context for one starred or retained item, read-only. The item from the star's saved copy; its own conversation through the star readers (_item_read_page), the live copy first (_item_live_reader), else its 📦 History copy; note_context.build cuts every part server-side (Refine's history choice at 80% of the budget before it, 20% up to 10 KiB after, a long item head and tail). A conversation that cannot be read still answers 200 with the item and unavailable saying why; an unknown key is 404. Never the current Manager's conversation.,
+    # ]
+    def _item_note_context(self, store, query):
+        """The noted item and its own conversation around it, cut for a note's Refine; never writes."""
+        try:
+            q = parse_qs(query, strict_parsing=True, keep_blank_values=True)
+            if 'key' not in q or not set(q) <= {'key', 'historyMode', 'budgetBytes'} or \
+                    any(len(v) != 1 or not v[0] or len(v[0]) > 4096 for v in q.values()):
+                raise ValueError()
+            key, mode, budget = q['key'][0], q.get('historyMode', ['whole'])[0], q.get('budgetBytes', ['51200'])[0]
+            item_keys.parse(key)
+            if mode not in ('whole', 'budgeted') or not re.fullmatch(r'[0-9]{4,6}', budget) or not 5 * 1024 <= int(budget) <= 400 * 1024:
+                raise ValueError()
+        except (ValueError, TypeError):
+            raise ReaderError(400, 'schema', 'note-context takes key, historyMode whole|budgeted and budgetBytes 5–400 KiB') from None
+        entry, _ = store.get(key)
+        if entry is None:
+            raise ReaderError(404, 'missing', 'no saved item for that key')
+        body = store.body(key)
+        live = self._item_live_reader(key)
+        candidates = ([live] if live else []) + [('history', [item_keys.parse(key)[0]])]
+        try:
+            reply = note_context.build(key, entry, body, candidates, self._item_read_page, mode, int(budget))
+        except HistoryRequestGone:
+            raise ReaderError(409, 'stale', 'the request ended before the conversation was read') from None
+        data = json.dumps({'schemaVersion': 1, 'key': key, **reply, 'readAt': int(time.time() * 1000)},
+                          ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(data) > TOOL_UPSTREAM_LIMIT:
+            raise ReaderError(413, 'response-limit', "this item's conversation exceeds 16 MiB; choose Budgeted history")
+        return self._send(200, data)
 
     def _item_live_reader(self, key):
         """(backend, address) of an item's live conversation, or None: OpenCode by session id, Claude by its transcript file."""
@@ -3778,7 +3819,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._bookmarks_route(parsed.query)
         if parsed.path == "/api/session-notes":
             return self._session_notes_route(parsed.query)
-        if parsed.path in ("/api/item-stars", "/api/item-stars/resolve"):
+        if parsed.path in ("/api/item-stars", "/api/item-stars/resolve", "/api/item-stars/note-context"):
             return self._item_stars_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/marks/"):
             return self._marks_route(parsed.path[len("/api/marks/"):], parsed.query)
@@ -3907,7 +3948,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/session-notes":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "session notes grant no cross-origin preflight"})
-        if path in ("/api/item-stars", "/api/item-stars/resolve"):
+        if path in ("/api/item-stars", "/api/item-stars/resolve", "/api/item-stars/note-context"):
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "item stars grant no cross-origin preflight"})
         if path.startswith("/api/marks/"):

@@ -223,7 +223,7 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 .opc-item-note { display: flex; align-items: flex-start; gap: 6px; font-size: 14px; font-weight: 400; line-height: 1.4; color: #ffe3a3; cursor: text; -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 .opc-item-note[hidden] { display: none; }
 .opc-item-note-text { flex: 1 1 auto; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-.opc-item-note-text::before { content: '📝 '; }
+.opc-item-note::before { content: '📝'; flex: none; }
 .opc-item-note-edit { flex: none; min-width: 40px; min-height: 32px; margin: -6px -8px -6px 0; padding: 0 8px; border: 0; background: transparent; color: var(--dim); font-size: 17px; line-height: 1; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .opc-item-note-edit::before { content: '✎'; }
 .m-note { margin: 2px 0 3px; }
@@ -711,7 +711,9 @@ body.m-stars-open { overflow: hidden; }
 #m-stars .opc-stars-when { flex: none; font-variant-numeric: tabular-nums; }
 #m-stars .opc-stars-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; font-size: 14.5px; line-height: 1.35; overflow-wrap: anywhere; }
 /* A note: whole, multi-line, always shown (the Edit Note window, note-editor.js, edits it). */
-#m-stars .opc-stars-note { font-size: 14px; color: #ffe3a3; white-space: pre-wrap; overflow-wrap: anywhere; }
+#m-stars .opc-stars-note { display: flex; align-items: flex-start; gap: 6px; margin-top: 4px; font-size: 14px; line-height: 1.4; color: #ffe3a3; cursor: text; -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+#m-stars .opc-stars-note::before { content: '📝'; flex: none; }
+#m-stars .opc-stars-note-text { flex: 1 1 auto; min-width: 0; }
 #m-stars .opc-stars-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 #m-stars .opc-stars-action { min-height: 40px; padding: 6px 10px; font-size: 14px; border-radius: 8px; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, with the tool view's reading blocks above), the

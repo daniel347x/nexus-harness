@@ -805,7 +805,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .opc-item-note { display:flex; align-items:flex-start; gap:6px; color:#ffe3a3; font-size:var(--fs-small); line-height:1.35; cursor:text; -webkit-user-select:text; user-select:text; }
 .opc-item-note[hidden] { display:none; }
 .opc-item-note-text { flex:1 1 auto; min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
-.opc-item-note-text::before { content:'📝 '; }
+.opc-item-note::before { content:'📝'; flex:none; }
 .opc-item-note-edit { flex:none; margin:0; padding:0 4px; border:0; border-radius:3px; background:none; color:var(--text-dim); font:inherit; line-height:1.35; cursor:pointer; user-select:none; }
 .opc-item-note-edit::before { content:'✎'; }
 .opc-item-note-edit:hover,.opc-item-note-edit:focus-visible { color:#ffe3a3; background:var(--surface-3); outline:none; }
@@ -977,7 +977,9 @@ body.embedded > header { display: none; }
 #item-stars :is(.opc-stars-when, .opc-stars-where) { font-size:var(--fs-small,12px); color:var(--text-dim); overflow-wrap:anywhere; }
 #item-stars .opc-stars-excerpt { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere; color:var(--text-2); }
 /* A note: whole, multi-line, always shown (the Edit Note window, note-editor.js, edits it). */
-#item-stars .opc-stars-note { color:#ffe3a3; white-space:pre-wrap; overflow-wrap:anywhere; }
+#item-stars .opc-stars-note { display:flex; align-items:flex-start; gap:6px; margin-top:3px; color:#ffe3a3; cursor:text; user-select:text; }
+#item-stars .opc-stars-note::before { content:'📝'; flex:none; }
+#item-stars .opc-stars-note-text { flex:1 1 auto; min-width:0; }
 #item-stars .opc-stars-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, through the tool inspector's tool-reading.js), the
    toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */

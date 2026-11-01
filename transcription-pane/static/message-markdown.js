@@ -2,7 +2,7 @@
 (() => {
   'use strict';
   const escape = value => value.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-  let parser;
+  let parser, noteParser;  // messages: GFM as written; notes (breaks): dictated lines kept as lines
   const tags = ['p','br','h1','h2','h3','h4','h5','h6','strong','em','del','ul','ol','li',
     'blockquote','pre','code','hr','table','thead','tbody','tr','th','td','a'];
 
@@ -96,21 +96,23 @@
   //   id=opc-pane@renderMessageMarkdown,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Final user and assistant prose only: local GFM, escaped HTML, allow-list sanitization and safe links, then game-board fences (```fen) drawn as boards; unchanged bodies and streaming text bypass parsing.,
+  //   comment=Final user and assistant prose (and Dan's notes, with options.breaks: a single newline breaks the line) only: local GFM, escaped HTML, allow-list sanitization and safe links, then game-board fences (```fen) drawn as boards; unchanged bodies and streaming text bypass parsing.,
   // ]
-  function render(node, source, markdown) {
+  function render(node, source, markdown, options = {}) {
     const available = globalThis.marked?.Marked && globalThis.DOMPurify?.isSupported;
-    const mode = markdown && available ? 'markdown' : 'text';
-    if (node._messageSource === source && node.dataset.rendering === mode) return;
+    const mode = markdown && available ? 'markdown' : 'text', breaks = options?.breaks === true;
+    if (node._messageSource === source && node.dataset.rendering === mode && !!node._messageBreaks === breaks) return;
+    node._messageBreaks = breaks;
     if (mode === 'markdown') {
       try {
-        parser ||= new marked.Marked({gfm:true, breaks:false, async:false, renderer:{
+        const make = lineBreaks => new marked.Marked({gfm:true, breaks:lineBreaks, async:false, renderer:{
           // Never let source HTML become markup, even before sanitization.
           html: token => escape(token.text),
           // No remote image loading/tracking from a conversation.
           image: token => escape(token.text || '')
         }});
-        const fragment = DOMPurify.sanitize(parser.parse(source), {
+        const chosen = breaks ? (noteParser ||= make(true)) : (parser ||= make(false));
+        const fragment = DOMPurify.sanitize(chosen.parse(source), {
           ALLOWED_TAGS:tags, ALLOWED_ATTR:['href','title','start','align','class'],
           ALLOW_DATA_ATTR:false, ALLOW_ARIA_ATTR:false, RETURN_DOM_FRAGMENT:true
         });

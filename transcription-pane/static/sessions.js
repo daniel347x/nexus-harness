@@ -1015,12 +1015,14 @@
     //   id=opc-pane@noteBlock,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one drawing of a session's note, for all three row builders on desktop and phone, live and History: yellow, whole, line breaks kept, selectable, a sibling of the row's tap target so a tap on it opens nothing; its ✎ opens the Edit Note window (openSessionNote). Null when the session has no note.,
+    //   comment=The one drawing of a session's note, for all three row builders on desktop and phone, live and History: yellow, whole, rendered as Markdown with its line breaks kept (opcItemStars.renderNote; the exact text without the renderer), selectable, its links opening in a new tab, a sibling of the row's tap target so a tap on it opens nothing; its ✎ opens the Edit Note window (openSessionNote). Null when the session has no note.,
     // ]
     function noteBlock(key,anchor,title) {
       const note=sessionNote(key);if(!note)return null;
       const block=element('div',undefined,'session-note-block');block.dataset.noteKey=key;block.dataset.anchor=anchor+':note';
-      block.append(element('div',note,'session-note-text'));
+      const text=element('div',undefined,'session-note-text');
+      if(globalThis.opcItemStars?.renderNote)globalThis.opcItemStars.renderNote(text,note);else text.textContent=note;
+      block.append(text);
       if(state.sessionNotesAvailable===true && noteEditor()){
         const pencil=element('span',undefined,'session-note-pencil');pencil.title='Edit this note';pencil.setAttribute('aria-label','Edit note');
         pressable(pencil,()=>openSessionNote(key,title));block.append(pencil);
