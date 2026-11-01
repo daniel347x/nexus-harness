@@ -1,0 +1,186 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Phone: a Send landing while Dan reads above the newest keeps his place — actual /m modules, inert host and provider, 428×751</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
+<script>
+// Manager-Session-243: reading a few turns up on his iPhone, dictating into a second colour draft while the first one's
+// RA&S refined, Dan was thrown to the bottom the moment it sent. A resync of the same conversation (its handles void:
+// stale-epoch; or the same Manager's new generation) swapped the rows on screen and turned Following back on. The actual
+// m.html/m.css/m.js with drafts.js at Dan's 428×751, scroll anchoring off as on his iPhone, a positional Claude reader (the
+// newest page, pages by position, deltas, an epoch and a generation the fixture can change, a Send appending his message),
+// the Refine provider held until answered. ?app=PATH loads another m.js: the code before this rule fails the resync checks.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what,n=400)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw Error(what+' did not settle');};
+  // A section that stops is its failed check; the next one still runs.
+  const section=async(name,fn)=>{try{await fn();}catch(e){record(name+' · stopped: '+(e.message||e),false);}};
+  try{
+    if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'sr'};await until(()=>window.deviceApplied==='sr','phone metrics');}
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const appPath=new URLSearchParams(location.search).get('app');
+    const [html,css,draftsCss,...scripts]=await Promise.all(['m.html','m.css','drafts.css','vendor/marked.umd.js','vendor/purify.min.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','drafts.js'].map(read));
+    const app=appPath?await (await fetch(appPath)).text():await read('m.js'),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const uuid='55555555-5555-4555-8555-555555555555',other='66666666-6666-4666-8666-666666666666';
+    const fx=window.sendFixture={errors:[],requests:[],unknown:[],calls:[],posts:[],receipts:new Map(),total:300,tail:100,epoch:'epoch-1',gen:1,extra:new Map()};
+    // Manager A at its current generation (a reconnect issues new handles), and Manager B, another conversation.
+    fx.A=()=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:fx.gen,targetRef:'target-a-'+fx.gen,sessionRef:'session-a-'+fx.gen,
+      scopes:[{label:'main',scopeRef:'main-a-'+fx.gen}],title:'Manager-Session-243',createdAt:'2026-11-01T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
+    fx.B={source:'host',role:'Manager',uuid:other,executionId:'cc-'+other,generation:1,targetRef:'target-b',sessionRef:'session-b',
+      scopes:[{label:'main',scopeRef:'main-b'}],title:'Manager-Session-242',createdAt:'2026-10-31T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    // Row n: Dan's message every tenth, a tool call at 4 and its result carrier (shows nothing) at 5, else Manager prose; a
+    // Send appends his text. Its uuid is the row's own, the same in every epoch; its record handle is the epoch's.
+    fx.row=n=>fx.extra.get(n)||(n%10===0?{kind:'user',text:'ROW '+n+' from Dan. '+'Words to give the row its height. '.repeat(3)}:
+      n%10===5?{kind:'user',text:''}:n%10===4?{kind:'assistant',text:'',calls:[{block:1,id:'id-'+n,name:'Bash',callRef:'call-'+n,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]}:
+      {kind:'assistant',text:'ROW '+n+' from the Manager. '+'More words for its height. '.repeat(4)});
+    fx.event=n=>({seq:n,uuid:'event-'+n,recordRef:'record-'+fx.epoch+'-'+n,scope:'main',calls:[],thinking:[],partial:false,time:1793500000+n,...fx.row(n)});
+    // The page's whole world, inside its own block (no global names beside the actual scripts').
+    const mock=`{
+      const fx=parent.sendFixture;
+      addEventListener('error',e=>fx.errors.push(String(e.message||'resource error')));
+      addEventListener('unhandledrejection',e=>fx.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map([['refine_anthropic_api_key','fixture-key']]);
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
+      const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x}),id=m=>({targetRef:m.targetRef,executionId:m.executionId,generation:m.generation,uuid:m.uuid});
+      const range=(from,to)=>Array.from({length:Math.max(0,to-from)},(_,i)=>from+i);
+      window.fetch=async(url,options={})=>{
+        url=String(url);const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null;
+        fx.requests.push(u.pathname+u.search);
+        const A=fx.A(),who=m=>({source:'host',role:'Manager',...id(m)});
+        if(u.pathname==='/api/claude/sessions')return json(env({sessions:[A,fx.B],hasMore:false,status:'complete'}));
+        if(u.pathname==='/api/claude/state'){const m=q.executionId===fx.B.executionId?fx.B:A;
+          return json(env({...m,liveState:{native_session_state:'idle',primary_turn_open:false}}));}
+        if(u.pathname==='/api/claude/events'&&q.sessionRef===fx.B.sessionRef)
+          return json(env({...who(fx.B),sessionRef:q.sessionRef,scopeRef:q.scopeRef,fileEpoch:'epoch-b',status:'complete',hasMore:false,eventUpdates:[],deltaCursor:'delta:20',
+            events:q.cursor?[]:range(0,20).map(n=>({seq:n,uuid:'b-'+n,recordRef:'b-record-'+n,scope:'main',calls:[],thinking:[],partial:false,time:1793400000+n,
+              kind:n%2?'assistant':'user',text:'B ROW '+n+' '+'Another conversation. '.repeat(4)}))}));
+        if(u.pathname==='/api/claude/events'){
+          // The previous generation's handles, or the previous epoch's: refused as the host refuses them.
+          if(q.sessionRef!==A.sessionRef)return json(env({status:'stale-generation',error:'host generation changed; reselect'}),409);
+          if(q.fileEpoch&&q.fileEpoch!==fx.epoch)return json(env({status:'stale-epoch',error:'host epoch changed; reselect'}),409);
+          // No position: the newest page. fromSeq: from that row. A cursor (forward or delta): on from its position.
+          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,fx.total-fx.tail);
+          const end=q.cursor||q.fromSeq!==undefined?Math.min(fx.total,at+100):fx.total,more=end<fx.total;
+          return json(env({...who(A),sessionRef:A.sessionRef,scopeRef:q.scopeRef,fileEpoch:fx.epoch,events:range(at,end).map(fx.event),eventUpdates:[],
+            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end}));
+        }
+        if(u.pathname==='/api/claude/context'){const text='[USER] An earlier message\\n[ASSISTANT] An earlier reply';
+          return json(env({status:'stored',source:'host',...id(A),targetRevision:Number(q.targetRevision),text,bytes:new TextEncoder().encode(text).length,
+            turns:2,historyMode:q.historyMode||'whole',historyBoundaries:[]}));}
+        if(u.pathname==='/api/claude/send'){fx.posts.push(body);
+          const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
+            durable:true,acknowledged:true,status:'acknowledged'};
+          fx.receipts.set(body.messageUuid,receipt);fx.extra.set(fx.total,{kind:'user',text:body.submitted});fx.total++;
+          return json(env({...id(A),receipt:{...receipt}}));}
+        if(u.pathname==='/api/claude/receipt'){const r=fx.receipts.get(q.messageUuid);return json(env({...id(A),receipt:r?{...r}:null}));}
+        if(u.pathname==='/api/claude/control-receipt')return json(env({...id(A),controlReceipt:null}));
+        if(u.pathname==='/api/usage')return json({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'},403);
+        fx.unknown.push(url);throw Error('No real transport permitted: '+url);
+      };
+    }`;
+    // Refine's provider call, held: the actual phoneRefine and core request builder run; this answers it.
+    const coreStub=`{
+      const fx=parent.sendFixture,core=opcRefineCore;
+      window.opcRefineCore={...core,callWithRetry:options=>new Promise((resolve,reject)=>{
+        fx.calls.push({options,resolve,reject});
+        options.signal?.addEventListener('abort',()=>reject(Object.assign(new Error('Refine canceled.'),{userCanceled:true})),{once:true});
+      })};
+    }`;
+    const frame=document.getElementById('phone');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+draftsCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,5),coreStub,...scripts.slice(5),app+'\nparent.sendFixture.api=phoneManager;']
+        .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);await until(()=>fx.api,'phone start');
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft'),conv=el('conversation');
+    const chat=()=>api.state.chat,settled=()=>!!chat()?.loaded&&!chat().busy&&!chat().paging&&!chat().swap;
+    const chip=key=>el('managers').querySelector('[data-execution-id="'+key+'"]');
+    const edit=async text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));await sleep(30);};
+    const held=async n=>{await until(()=>fx.calls.length>=n,'provider call '+n);return fx.calls[n-1];};
+    const answer=(call,text)=>call.resolve({text,cost:0.001,estimated:true,cache:{read:0,write:0}});
+    const has=seq=>[...chat().rows.values()].some(r=>r.event.seq===seq);
+    const bottom=()=>conv.scrollHeight-conv.clientHeight-conv.scrollTop<2;
+    // The row at the top of what is on screen of the conversation (its prose's start) and where it sits.
+    const topRow=()=>{const c=conv.getBoundingClientRect().top;const n=[...el('messages').children].find(n=>n.getBoundingClientRect().bottom>c+1);
+      return n&&{text:n.querySelector('.m-prose')?.textContent.slice(0,24)||'',y:Math.round(n.getBoundingClientRect().top-c)};};
+    const at=mark=>{const now=topRow();return {mark,now,ok:!!now&&now.text===mark.text&&Math.abs(now.y-mark.y)<=2};};
+    // Dan's own scroll: a touch, then the scroller moving (the scroll event judges Following).
+    const scrollTo=async top=>{conv.dispatchEvent(new w.Event('touchstart'));conv.scrollTop=top;conv.dispatchEvent(new w.Event('scroll'));await sleep(300);};
+    // Reading 30 px into row `seq`, four or five turns above the newest.
+    const readAt=async seq=>{const row=[...chat().rows.values()].find(r=>r.event.seq===seq);
+      await scrollTo(Math.round(conv.scrollTop+row.node.getBoundingClientRect().top-conv.getBoundingClientRect().top+30));return topRow();};
+    const resynced=async(was,what)=>{await until(()=>chat()&&chat()!==was&&settled()&&chat().fileEpoch===fx.epoch,what);await sleep(400);};
+    record('the actual /m markup, m.js and drafts.js at 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!api.drafts?.());
+
+    await until(()=>el('managers').children.length===2,'two Manager chips');
+    chip(fx.A().executionId).click();
+    await until(()=>settled()&&has(299),'Manager A’s newest page');await sleep(300);
+    record('cold: Manager A’s newest page (rows 200–299), Following at its end',api.state.follow&&bottom()&&chat().top===200);
+
+    await section('the Send lands',async()=>{
+      // RA&S on the yellow draft; while it refines, a second draft takes the box and Dan dictates into it, reading above.
+      const yellow=api.drafts().activeId();await edit('First draft, dictated raw');const n=fx.calls.length;
+      el('refine-send').click();await until(()=>!el('ras-menu').hidden,'the RA&S choices');el('ras-refine').click();const c=await held(n+1);
+      api.switchDraft(null);await until(()=>api.drafts().activeId()!==yellow,'the second draft');
+      await edit('Second draft, Dan dictating meanwhile');
+      const mark=await readAt(251),posts=fx.posts.length,rows=fx.total;
+      record('Dan reads four or five turns up, not Following ['+JSON.stringify(mark)+']',!api.state.follow&&/^ROW 251 /.test(mark.text)&&Math.abs(mark.y+30)<=1);
+      answer(c,'First draft, refined.');
+      await until(()=>fx.posts.length===posts+1,'the RA&S Send');
+      await until(()=>settled()&&has(rows),'his sent message in the conversation');
+      await until(()=>!api.drafts().get(yellow),'the receipt clearing the sent draft and its ✓ chip going',200);await sleep(400);
+      const h=at(mark);
+      record('the yellow draft’s RA&S lands (his message below, the receipt clearing the yellow draft, its ✓ chip gone, the box still on the second draft): '+
+        'his place holds, not Following, ↓ Latest on screen ['+JSON.stringify(h)+']',fx.posts.at(-1).original==='First draft, refined.'&&
+        box.value==='Second draft, Dan dictating meanwhile'&&h.ok&&!api.state.follow&&!el('latest').hidden);
+    });
+
+    await section('a resync after the Send',async()=>{
+      // The host's epoch changes (its row store rebuilt, a fallback index): the next read is refused stale-epoch, and the
+      // fresh newest page (40 rows) stops short of the row Dan reads.
+      const mark=topRow(),was=chat(),before=fx.requests.length;fx.tail=40;fx.epoch='epoch-2';
+      await resynced(was,'the resync');
+      const h=at(mark),reads=fx.requests.slice(before).filter(u=>u.startsWith('/api/claude/events'));
+      record('stale-epoch → resync → the fresh newest page: his place holds, not Following ['+JSON.stringify(h)+']',h.ok&&!api.state.follow&&!bottom());
+      record('…the rows between the fresh page and his row were read by position before the swap, so it is the same row (by its uuid), not a stand-in ['+
+        reads.map(u=>new URL(u,location.href).searchParams.get('fromSeq')||'tail').join(',')+']',reads.some(u=>/fromSeq=\d+/.test(u))&&has(251)&&chat().top<=251&&chat().keep===chat().top);
+      record('…↓ Latest still offers the newest; nothing above his row trimmed',!el('latest').hidden&&has(chat().top)&&has(fx.total-1));
+      const rows=fx.total;fx.extra.set(rows,{kind:'assistant',text:'NEW Manager reply after the resync. '.repeat(3)});fx.total++;
+      await until(()=>settled()&&has(rows),'a Manager reply after the resync');await sleep(300);
+      record('a Manager reply arriving after it still leaves his place alone',at(mark).ok&&!api.state.follow);
+    });
+
+    await section('the same Manager’s new generation',async()=>{
+      // A sleeping Manager reconnected by a Send comes back with a new generation and new handles: the list rebinds it.
+      const mark=topRow(),was=chat();fx.gen=2;await api.loadManagers();await api.readChat();
+      await resynced(was,'the new generation');
+      const h=at(mark);
+      record('the same Manager rebound at generation 2: his place holds, not Following ['+JSON.stringify(h)+']',chat().generation===2&&h.ok&&!api.state.follow);
+    });
+
+    await section('Following',async()=>{
+      el('latest').click();el('rounds-latest').click();await until(()=>api.state.follow&&bottom(),'↓ Latest');
+      await edit('Sent while Following');const posts=fx.posts.length,rows=fx.total;el('send').click();
+      await until(()=>fx.posts.length===posts+1&&settled()&&has(rows),'the Send while Following');await sleep(300);
+      record('Following at the end, a Send keeps following: his message in view at the end',api.state.follow&&bottom());
+      const was=chat();fx.epoch='epoch-3';await resynced(was,'a resync while Following');
+      record('…and a resync then stays at the end, Following',api.state.follow&&bottom()&&has(fx.total-1));
+    });
+
+    await section('another conversation',async()=>{
+      await readAt([...chat().rows.values()].map(r=>r.event.seq).filter(n=>n%10===1).at(-3));
+      const reading=!api.state.follow;chip(fx.B.executionId).click();
+      await until(()=>chat()?.executionId===fx.B.executionId&&settled(),'Manager B');await sleep(300);
+      record('reading above in A, then Manager B chosen: B opens at its newest, Following',reading&&api.state.follow&&bottom()&&el('messages').textContent.includes('B ROW 19'));
+    });
+
+    record('no page errors, and every request went to an inert fixture route ['+fx.errors.concat(fx.unknown).join('; ')+']',
+      !fx.errors.length&&!fx.unknown.length&&fx.requests.every(u=>u.startsWith('/api/')));
+  }catch(e){record(e.stack||e.message,false);}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>

@@ -519,16 +519,24 @@ const phoneManager = (() => {
     $('recheck').disabled=state.checking || !writable(t);
     renderJournals();
   }
+  // @beacon[
+  //   id=opc-pane@phoneBindManager,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Binds the selected Claude Manager and, when its targetRef/generation/sessionRef changed (or forced), a fresh chat for it. A resync, or the same Manager's own new generation or handles unforced (a sleeping Manager reconnected by a Send), keeps the messages on screen and swaps them only at the fresh chat's first page, keeping Dan's reading place (phoneReadChat); a deliberate rebind (a chip, ⤒ First, ↓ Latest, back from a viewed session) starts at the newest.,
+  // ]
   function bindManager(row, force=false) {
-    const old=state.target;
+    const old=state.target, prior=state.chat;
     state.target={...row,backend:'claude',scope:'main'};
     if (force || !old || backendOf(old) !== 'claude' || ['targetRef','generation','sessionRef'].some(k=>old[k] !== row[k])) {
       state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.manager,sessionRef:row.sessionRef,
         scopeRef:mainScope(row),
         executionId:row.executionId,generation:row.generation,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
       // A viewed session owns the panel: the Manager's fresh chat waits underneath, read when it comes back.
-      // A resync keeps the messages on screen until the fresh chat's first page arrives (phoneReadChat swaps).
-      if (!state.viewing) { if (state.keepRows) state.chat.swap=true; else clearConversation(); }
+      // A resync, or this same Manager's new generation unforced, keeps the messages on screen until the fresh chat's
+      // first page arrives (phoneReadChat swaps, keeping Dan's reading place).
+      const same=!force && !!old && !!prior && backendOf(old) === 'claude' && old.executionId === row.executionId && $('messages').childElementCount > 0;
+      if (!state.viewing) { if (state.keepRows || same) keepShown(state.keepRows ? state.keptChat : prior); else clearConversation(); }
     }
     renderState();
   }
@@ -544,13 +552,17 @@ const phoneManager = (() => {
     if (force || changed || !state.chat || state.chat.reader !== READERS.opencode) {
       state.chat={revision:(state.chat?.revision || 0)+1,rows:new Map(),reader:READERS.opencode,viewer:false,label:'Manager',you:'You',
         sessionRef:sessionId,scopeRef:'main',executionId:null,generation:null,fileEpoch:null,delta:null,next:null,lo:null,earlierEnd:null,seek:true,busy:false,loaded:false,start:false,...WINDOW};
-      if (!state.viewing) { if (state.keepRows) state.chat.swap=true; else clearConversation(); }
+      if (!state.viewing) { if (state.keepRows) keepShown(state.keptChat); else clearConversation(); }
     }
     renderState();
   }
   function mainScope(row) { return (row.scopes?.find(s=>s.label === 'main') || row.scopes?.[0])?.scopeRef; }
+  // The fresh chat swaps the rows on screen only at its first page; `prior` is the chat that painted them (a swap still
+  // pending hands on its own), so the swap can find the row Dan reads among them.
+  function keepShown(prior) { state.chat.swap=true; state.chat.prior=prior?.swap ? prior.prior : prior || null; }
   function clearConversation() {
     if (shown()) thinkingMemory(shown()); // same-conversation paging/resync keeps choices; another conversation starts fresh
+    stripLog?.record('conversation-clear');
     state.follow=true; $('latest').hidden=true; $('first').setAttribute('aria-pressed','false'); $('messages').replaceChildren(); sweepDiffs(); notice('Loading recent messages…',false,'read-status'); paintDamaged();
   }
   // @beacon[
@@ -668,19 +680,26 @@ const phoneManager = (() => {
       return {...data,id:sid,backend:'opencode',sessionId:sid,kind:'manager',manager:true,role:'Manager',witness:data.target.witness};
     } catch (_) { return null; }
   }
+  // @beacon[
+  //   id=opc-pane@phoneResync,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The selected Manager's handles went void (stale, stale-epoch, stale-generation, gap, reload-required …): reads the Manager list again and rebinds the same Manager, keeping the messages on screen (and the chat that painted them) until its fresh first page arrives; phoneReadChat's swap then keeps Dan's reading place, or the end while Following. Recorded in ⋯ → Strip diagnostics.,
+  // ]
   async function resync(reason) {
     // The messages on screen stay until the same conversation's fresh first page has arrived: a slow or failed
     // read (or the server's replay retry answering stale-epoch) never blanks them.
     const kept=!state.viewing && $('messages')?.childElementCount > 0;
     if (!state.viewing) notice(kept ? CATCHING_UP : 'Reconnecting to the same conversation: '+reason,false,'read-status');
-    state.chat=null; state.keepRows=kept;
+    stripLog?.record('resync',undefined,{reason:String(reason).slice(0,160),kept});
+    state.keptChat=kept ? state.chat : null; state.chat=null; state.keepRows=kept;
     try {
       await phoneLoadManagers();
       if (state.target && !state.chat) {
         if (backendOf(state.target) === 'opencode') bindOpenCode(state.target,true);
         else bindManager(state.target,true);
       }
-    } finally { state.keepRows=false; }
+    } finally { state.keepRows=false; state.keptChat=null; }
   }
   // The Programs view's open-session message, checked field by field before it addresses anything.
   function viewerSession(d) {
@@ -1602,6 +1621,8 @@ const phoneManager = (() => {
     text:typeof event.text === 'string' ? event.text.slice(0,2000) : '',receipt:event.receipt || null,turnEnd:typeof event.turnEnd === 'string' ? event.turnEnd : null,runId:event.runId || null});
   // A row the conversation shows: your prose, or the assistant's prose, tool calls or stored thinking.
   const visibleRow=event=>event.kind === 'user' ? prose(event) : event.kind === 'assistant' && (prose(event) || !!event.calls?.length || hasThinking(event));
+  // A row's key in its chat: its native uuid where it has one (the same across a resync), else its record.
+  const eventKey=(chat, event)=>event.uuid ? (event.scope || 'main')+':'+event.uuid : event.recordRef || chat.fileEpoch+':'+event.seq;
   // Answers the rows it created or repainted, for the seen tracker (trackRows).
   function applyEvents(chat, events, summaries=[]) {
     const touched=new Set();
@@ -1609,7 +1630,7 @@ const phoneManager = (() => {
       // The end-of-turn receipt barrier: a call before the newest result row is not running, whatever
       // its stored status says. The row itself stays out of the conversation (as on the desktop), kept as a mark.
       if (event.kind === 'result' && Number.isInteger(event.seq)) chat.receiptSeq=Math.max(chat.receiptSeq ?? -1,event.seq);
-      const key=event.uuid ? (event.scope || 'main')+':'+event.uuid : event.recordRef || chat.fileEpoch+':'+event.seq;
+      const key=eventKey(chat,event);
       let row=chat.rows.get(key) || [...chat.rows.values()].find(r=>r.event.recordRef && r.event.recordRef === event.recordRef);
       if (!visibleRow(event)) {
         if (row) { row.node.remove(); chat.rows.delete(row.key); }
@@ -1726,31 +1747,40 @@ const phoneManager = (() => {
       return 0;
     } finally { chat.paging=false; }
   }
-  // One page by position, checked like the poll's pages; null once the conversation on screen changed.
-  async function pageAt(chat, fromSeq) {
-    const data=await request(chat.reader.events(chat,{fromSeq,...(chat.fileEpoch ? {fileEpoch:chat.fileEpoch} : {})}),undefined,{backend:chat.reader.backend});
+  // One page by position, checked like the poll's pages (against `epoch`: the chat's, or a fresh first page's before the
+  // swap takes it); null once the conversation on screen changed.
+  async function pageAt(chat, fromSeq, epoch=chat.fileEpoch) {
+    const data=await request(chat.reader.events(chat,{fromSeq,...(epoch ? {fileEpoch:epoch} : {})}),undefined,{backend:chat.reader.backend});
     if (shown() !== chat) return null;
     if (!chat.reader.same(chat,data)) throw new Error('Conversation '+(chat.viewer ? '' : 'Manager ')+'identity mismatch');
-    if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { const e=new Error('conversation epoch changed'); e.code='stale-epoch'; throw e; }
+    if (epoch && data.fileEpoch !== epoch) { const e=new Error('conversation epoch changed'); e.code='stale-epoch'; throw e; }
     if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
     chat.damaged=data.rowsUnreadable===true; paintDamaged(); // the same per-read witness, on a paging read
     return data;
   }
   const PAGE_ROWS=100;  // the readers' page bound
-  // The batch just above the oldest row on screen, read whole before any of it is shown (a page can stop short of its
-  // bound), so the window never has a gap; a batch of rows that show nothing (tool results) reads on to the next one.
-  // It is placed when the conversation is still (scrollStill), so the anchoring write is never made mid-fling.
+  // The rows just above position `end`, read whole (a page can stop short of its bound), so the window never has a gap:
+  // {from, events}; null once the conversation on screen changed. Rows that do not come back whole throw (the history
+  // changed under it: no gap, never spin).
+  async function batchAbove(chat, end, epoch=chat.fileEpoch) {
+    const from=Math.max(0,end-PAGE_ROWS), events=[];
+    let at=from;
+    while (at < end) {
+      const data=await pageAt(chat,at,epoch); if (!data) return null;
+      const rows=data.events.filter(e=>Number.isSafeInteger(e.seq) && e.seq >= at && e.seq < end);
+      if (!rows.length) break;
+      events.push(...rows); at=rows.at(-1).seq+1;
+    }
+    if (at < end) throw new Error('the rows above did not come back whole');
+    return {from,events};
+  }
+  // The batch just above the oldest row on screen, read whole before any of it is shown; a batch of rows that show
+  // nothing (tool results) reads on to the next one. It is placed when the conversation is still (scrollStill), so the
+  // anchoring write is never made mid-fling.
   async function pageEarlier(chat) {
     for (let batch=0; batch<20 && chat.top > 0; batch++) {
-      const end=chat.top, from=Math.max(0,end-PAGE_ROWS), events=[];
-      let at=from;
-      while (at < end) {
-        const data=await pageAt(chat,at); if (!data) return 0;
-        const rows=data.events.filter(e=>Number.isSafeInteger(e.seq) && e.seq >= at && e.seq < end);
-        if (!rows.length) break;
-        events.push(...rows); at=rows.at(-1).seq+1;
-      }
-      if (at < end) throw new Error('the rows above did not come back whole');  // the history changed under it: no gap, never spin
+      const above=await batchAbove(chat,chat.top); if (!above) return 0;
+      const {from,events}=above;
       if (!await scrollStill(chat)) return 0;  // placed once Dan's own scroll is still (scrollStill)
       const anchor=readingAnchor();
       if (!chat.start) chat.keep=from;  // the live tail keeps them while Dan reads up here
@@ -1790,6 +1820,41 @@ const phoneManager = (() => {
       return {node:part || row,y:(part || row).getBoundingClientRect().top-top,row,rowY:r.top-top};
     }
     return null;
+  }
+  // Where Dan reads the conversation on screen, by its row's own key (the native uuid, the same in a resync's fresh rows):
+  // readingAnchor's row and part, where they sit. Null while Following, in ⤒ First's window or with nothing on screen,
+  // so such a resync starts at the newest, as before.
+  function heldPlace(chat) {
+    if (!chat || state.follow || chat.start) return null;
+    const anchor=readingAnchor(), row=anchor && [...chat.rows.values()].find(r=>r.node === anchor.row);
+    if (!row) return null;
+    return {key:row.key,seq:row.event.seq,part:anchor.node === anchor.row ? -1 : [...anchor.row.children].indexOf(anchor.node),
+      kind:anchor.node.className,y:anchor.y,rowY:anchor.rowY};
+  }
+  // That place among the fresh rows, for keepAnchor: the same row (its part at the same index when it is the same kind of
+  // part), else the first row from its old position on.
+  function placedAnchor(chat, place) {
+    const row=chat.rows.get(place.key) || [...chat.rows.values()].filter(r=>r.event.seq >= place.seq).sort((a,b)=>a.event.seq-b.event.seq)[0];
+    if (!row) return null;
+    const part=row.key === place.key && place.part >= 0 ? row.node.children[place.part] : null;
+    return part?.className === place.kind ? {node:part,y:place.y,row:row.node,rowY:place.rowY} : {node:row.node,y:place.rowY,row:row.node,rowY:place.rowY};
+  }
+  // A fresh first page can stop below the row Dan reads (a long Manager turn is many rows): the rows between are read by
+  // position before the swap, the kept messages still on screen, so his row is there when they give way. Bounded; [] when
+  // it is not found (or the read fails short of a resync), null once another conversation took the screen.
+  const PLACE_BATCHES=5;
+  async function rowsToPlace(chat, data, place) {
+    const has=events=>events.some(e=>eventKey(chat,e) === place.key), seqs=data.events.map(e=>e.seq).filter(Number.isSafeInteger);
+    if (!seqs.length || has(data.events)) return [];
+    const rows=[];
+    try {
+      for (let batch=0, end=Math.min(...seqs); batch<PLACE_BATCHES && end > 0; batch++) {
+        const above=await batchAbove(chat,end,data.fileEpoch); if (!above) return null;
+        rows.unshift(...above.events); end=above.from;
+        if (has(above.events)) return rows;
+      }
+    } catch (e) { if (RESYNC.has(e.code)) throw e; }
+    return [];
   }
   // Writes only when the row actually moved: on iOS even a same-place write is computed from the page's late copy of the
   // position, so mid-scroll it would pull the view back. A part gone from its row falls back to the row.
@@ -1983,7 +2048,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadChat,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows and disclosure choices, anchoring the paused row even when earlier thinking folds; Following stays at the end. Slow/failed reads keep messages with a quiet catching-up line; resync swaps only after a fresh page. First and positional paging keep the window reachable, rowsUnreadable adds only its own quiet note, OpenCode carries fresh running-call evidence, and reading never changes Send targeting.,
+  //   comment=Reads the shown conversation through its exact backend reader: tail/deltas and checked resync retain keyed rows and disclosure choices, anchoring the paused row even when earlier thinking folds; Following stays at the end. Slow/failed reads keep messages with a quiet catching-up line; a resync (or the same Manager's new generation) swaps only after a fresh page and, read above the newest, keeps the reading place: the row read, by its uuid (heldPlace; read in above that page first when it stops short, rowsToPlace), back where it was once Dan's scroll is still, not Following. First and positional paging keep the window reachable, rowsUnreadable adds only its own quiet note, OpenCode carries fresh running-call evidence, and reading never changes Send targeting.,
   // ]
   async function phoneReadChat() {
     if (state.viewing && !state.viewing.chat) return phoneResyncViewer();
@@ -2010,7 +2075,19 @@ const phoneManager = (() => {
       if (chat.fileEpoch && data.fileEpoch !== chat.fileEpoch) { await resyncChat(chat,'conversation epoch changed'); return; }
       if (!Array.isArray(data.events)) throw new Error('conversation rows missing');
       chat.readError=null;
-      if (chat.swap) { chat.swap=false; clearConversation(); } // a resync's kept messages give way only now
+      // A resync's kept messages give way only now, and Dan's reading place with them: the row he reads (read in above this
+      // page first if it stops short of it), once his own scroll is still, goes back where it was, not Following.
+      let place=null, earlier=[];
+      if (chat.swap) {
+        if (heldPlace(chat.prior)) {
+          earlier=await rowsToPlace(chat,data,heldPlace(chat.prior));
+          if (!earlier || !await scrollStill(chat)) return;
+          place=heldPlace(chat.prior);  // where he is now: he may have scrolled meanwhile
+        }
+        stripLog?.record('resync-swap',undefined,{held:!!place,earlier:earlier.length});
+        chat.swap=false; chat.prior=null; clearConversation();
+        if (place) state.follow=false;
+      }
       // This read's own damage witness: an ordinary page or an old host clears the note, a failed read leaves it.
       chat.damaged=data.rowsUnreadable===true; paintDamaged();
       if (chat.viewer) {
@@ -2025,11 +2102,11 @@ const phoneManager = (() => {
       chat.delta=data.deltaCursor || chat.delta; chat.next=data.hasMore && !chat.start ? data.nextCursor : null;
       chat.tailChain=fromTail && !!chat.next;
       const scroll=$('conversation'), top=scroll.scrollTop, anchor=!state.follow && !chat.start ? readingAnchor() : null;
-      const positions=data.events.map(e=>e.seq).filter(Number.isSafeInteger);
+      const events=earlier.length ? [...earlier,...data.events] : data.events, positions=events.map(e=>e.seq).filter(Number.isSafeInteger);
       if (positions.length) { chat.top=Math.min(chat.top ?? Infinity,...positions); chat.hi=Math.max(chat.hi ?? -1,...positions); }
       // Read above the newest, the window holds still: the tail's trim waits until Dan follows it again (followCheck).
       if (!state.follow && !chat.start && chat.keep === null && chat.top !== null) chat.keep=chat.top;
-      const touched=applyEvents(chat,[...data.events,...(data.eventUpdates || [])],data.summaryUpdates || []);
+      const touched=applyEvents(chat,[...events,...(data.eventUpdates || [])],data.summaryUpdates || []);
       const previousLo=chat.lo;
       if (positions.length) chat.lo=Math.min(chat.lo ?? Infinity,...positions);
       // An earlier read need only reach the tail already seen, not scan it again.
@@ -2042,7 +2119,8 @@ const phoneManager = (() => {
       // The opening page is read once; an index still being built is read again on the next poll.
       chat.loaded=!chat.start || chat.rows.size > 0 || data.status !== 'indexing';
       if (chat.start) scroll.scrollTop=0; else if (state.follow) scroll.scrollTop=scroll.scrollHeight;
-      else { if (scroll.scrollTop !== top) scroll.scrollTop=top; keepAnchor(anchor); }  // no write mid-fling unless something moved
+      else { if (scroll.scrollTop !== top) scroll.scrollTop=top; keepAnchor(anchor || place && placedAnchor(chat,place)); }  // no write mid-fling unless something moved
+      if (place) stripLog?.record('resync-place',undefined,{found:chat.rows.has(place.key)});
       const arrived=trackRows(touched,fromTail);
       offerLatest(chat);
       for (const pill of [$('latest'),$('rounds-pill')]) if (arrived && pill?.dataset?.unseen) opcSeenLatest.pulseBadge(pill);

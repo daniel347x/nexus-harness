@@ -105,8 +105,12 @@ without a refusal (a 5xx, the 12 s observer deadline, the network), reads *Catch
 stay; newer messages follow by themselves.* (plus *Feel free to send messages meanwhile.* for a writable
 Manager), retries on the usual backoff and clears itself with the next good read; the detail status line
 keeps its T5.6 wording. The phone's `/m` chat keeps the same rule with *Catching up … the messages on screen
-stay; newer ones follow by themselves.*, and its resync (void handles, `stale-epoch`) keeps the messages on
-screen until the same conversation's fresh first page arrives, instead of clearing them first. Otherwise it reads
+stay; newer ones follow by themselves.*, and its resync (void handles, `stale-epoch`; also the same Manager
+rebound at a new generation, as after a Send reconnects a sleeping one) keeps the messages on screen until the same
+conversation's fresh first page arrives, instead of clearing them first. Read above the newest, the swap then keeps the
+reading place: the row being read (by its uuid; read in above the fresh page by position first when that page stops short
+of it) goes back where it was on screen once the scroll is still, not Following, and ↓ Latest offers what is new; while
+Following it stays at the end. A conversation chosen anew (a chip, ⤒ First, ↓ Latest) still opens at its newest. Otherwise it reads
 *Newer messages are not loaded below this point · ↓ Load them · Jump to latest* (the toggle
 reads *Paused · newer below*), *Later history is not indexed* (native transcripts only), or **⚠ Not updating since ‹time›: ‹reason›**
 with Reconnect; a view that stopped updating shows **Not updating** on the toggle (never a lit Following)
@@ -3965,6 +3969,13 @@ one family, a dozen programs) at 390×844 with the visual viewport smaller than 
 it): Programs maximized fills exactly that visual viewport, the family is one line and the programs list keeps at least 70%
 of the frame and scrolls; one tap shows the family, another folds it, through restore, maximize again, a panned visual
 viewport and 844×390; an iPad Mini (744×1133) keeps the family in full with no line.
+`phone-send-reading` runs the same way at 428×751 with scroll anchoring off (the actual `/m` page with `drafts.js`, a
+positional Claude reader whose epoch and generation can change, the Refine provider held): Dan reads four or five turns
+up while a yellow draft's RA&S refines and he dictates into a second draft; the Send lands (his message below, the
+receipt clearing the yellow draft, its ✓ chip going) and his row stays where it was; then a `stale-epoch` resync whose
+fresh page stops short of that row (the rows between read by position before the swap), a Manager reply after it, and the
+same Manager rebound at generation 2 each leave it there, not Following; Following, a Send and a resync stay at the end;
+another Manager chosen opens at its newest. The code before this rule fails the resync and generation checks.
 `phone-keyboard-reading` runs the same way at Dan's iPhone page (428×751) with scroll anchoring off on the whole page,
 as on Safari ≤ 26 and as on his iPhone with iOS 27 (Chrome's anchoring hid the keyboard shell's jump from every other
 suite), and with iOS WebKit's coordinates (every box's client position counted from the visual viewport, `window.scrollY`
