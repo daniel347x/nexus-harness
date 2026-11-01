@@ -2219,10 +2219,13 @@ program ★ and trimming: a starred item never keeps its program or conversation
   conversation, desktop and `/m`, live and 📦 History (`item-stars.js` `noteLine`): under a message's head, and on a tool
   bar (under the desktop bar, outside its Inspect target; last in the phone bar's summary, so it shows while the bar is
   closed), yellow, whole, with its line breaks. Its ✎ opens the Edit Note window, so a retained call's note is edited from
-  the conversation too; a call never starred has no line and still needs its ☆ first. Reading, selecting or tapping the
-  note never opens or closes the bar. The lines repaint from the ★ store's own reads (no request per row, no scan of the
-  conversation; a row with no note is one hidden element), and a note appearing, changing or leaving keeps Following pinned
-  and the line being read in place (`holdReading`). The ★ Starred list is unchanged.
+  the conversation too; a call never starred has no line and still needs its ☆ first. A starred item with no note yet has
+  a small 📝 just before its ★ (`noteButton`; the ★ never moves): one tap opens the same window, so starring and noting are
+  two taps without leaving the conversation. It shows the moment the ☆ is tapped, Save waits for a star still being saved,
+  and the note line then takes its place. Reading, selecting or tapping the note or the 📝 never opens or closes the bar.
+  The lines and 📝 repaint from the ★ store's own reads (no request per row, no scan of the conversation; a row with no note
+  is one hidden element), and a note or 📝 appearing, changing or leaving keeps Following pinned and the line being read in
+  place (`holdReading`). The ★ Starred list is unchanged.
 - **★ Starred list.** `/m` Chat ⋯ → ★ Starred (opening at This conversation), Programs' global ⋯ → ★ Starred (All, in
   /m's sheet), the desktop ribbon's ★ Starred (This conversation) and its global ⋯ (All): a full-screen sheet on the
   phone, a pop-over on the desktop (`item-stars.js` `openList`, one renderer). This conversation / This program / All

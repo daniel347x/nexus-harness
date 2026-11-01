@@ -1114,7 +1114,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneToolNode,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone tool bar: a details whose summary (name, flag, time and sizes, preview, the call's ☆, then the call's note line) opens it onto its top row (status, ☆, Wrap, Refresh), the recorded diff and input/output. Both ☆ are the same call's stamped star (item-stars.js button: its tap is preventDefault + stopPropagation, so it never opens or closes the bar); the note line (item-stars.js noteLine: a starred or retained call's note, shown while the bar is closed, ✎ to edit) swallows its own taps the same way, so reading, selecting or tapping it never toggles the bar; an archived bar never opens.,
+  //   comment=One phone tool bar: a details whose summary (name, flag, time and sizes, preview, the call's 📝 and ☆, then the call's note line) opens it onto its top row (status, ☆, Wrap, Refresh), the recorded diff and input/output. Both ☆ are the same call's stamped star (item-stars.js button: its tap is preventDefault + stopPropagation, so it never opens or closes the bar); the 📝 just before the summary's ☆ (item-stars.js noteButton: only while the call is starred with no note yet, one tap to the Edit Note window) and the note line (item-stars.js noteLine: a starred or retained call's note, shown while the bar is closed, ✎ to edit) swallow their own taps the same way, so reading, selecting or tapping them never toggles the bar; an archived bar never opens.,
   // ]
   function toolNode(chat, call) {
     const node=element('details',undefined,'m-tool'), summary=element('summary'), line=element('span',undefined,'m-tool-line');
@@ -1123,9 +1123,12 @@ const phoneManager = (() => {
     // How long it took, then its stored input and output sizes, then ☆ this call (its tap never toggles the bar).
     const took=element('span',undefined,'m-took'); took.hidden=true;
     const stars=globalThis.opcItemStars ? [opcItemStars.button(()=>call.data?.star,'m-star m-tool-star'),opcItemStars.button(()=>call.data?.star,'m-star m-tool-star')] : [];
-    // The call's note, last in the summary so it shows while the bar is closed.
-    const note=globalThis.opcItemStars?.noteLine?.(()=>call.data?.star,()=>({kind:'call',tool:call.data?.name,status:call.data?.status}),'m-tool-note') || null;
-    line.append(name,flag); sizes.append(took,inSize,outSize,...stars.slice(0,1)); summary.append(line,sizes,preview,...(note ? [note] : []));
+    // 📝 just before the summary's ☆ while the call is starred with no note yet; the call's note, last in the summary so it
+    // shows while the bar is closed.
+    const noteHint=()=>({kind:'call',tool:call.data?.name,status:call.data?.status});
+    const addNote=stars.length ? globalThis.opcItemStars.noteButton?.(()=>call.data?.star,noteHint,'opc-item-note-add m-note-add m-tool-note-add') || null : null;
+    const note=globalThis.opcItemStars?.noteLine?.(()=>call.data?.star,noteHint,'m-tool-note') || null;
+    line.append(name,flag); sizes.append(took,inSize,outSize,...(addNote ? [addNote] : []),...stars.slice(0,1)); summary.append(line,sizes,preview,...(note ? [note] : []));
     const body=element('div',undefined,'m-tool-body'), top=element('div',undefined,'m-tool-top'), status=element('span',undefined,'m-tool-status');
     // Its state as one emoji in a fixed-width slot, then the call's time (toolStatus).
     const mark=element('span',undefined,'m-tool-mark'), when=element('span',undefined,'m-tool-when'); mark.setAttribute('role','img'); status.append(mark,when);
@@ -1133,7 +1136,7 @@ const phoneManager = (() => {
     wrap.title='Wrap long lines in every tool view. Off keeps each line whole and scrolls sideways; Copy is unchanged.';
     wrap.addEventListener('click',()=>setToolWrap(!state.wrap));
     const refresh=element('button','Refresh','m-small'); refresh.type='button'; top.append(status,...stars.slice(1),wrap,refresh); body.append(top);
-    call.stars=stars; call.note=note;
+    call.stars=stars; call.note=note; call.addNote=addNote;
     // The recorded diff's place, above Input and Output: paintDiff mounts the shared reader here once a snapshot carries one.
     const diffHost=element('div',undefined,'m-diff'); diffHost.hidden=true; body.append(diffHost);
     const io={};
@@ -1293,6 +1296,7 @@ const phoneManager = (() => {
       call.data=data;
       for (const star of call.stars || []) opcItemStars.paint(star,data.star);
       if (call.note) opcItemStars.paintNote(call.note);
+      if (call.addNote) opcItemStars.paintNote(call.addNote);
       call.startMs=Number.isFinite(data.time) && data.time > 0 ? data.time*1000 : null;
       call.endMs=Number.isFinite(data.resultTime) ? data.resultTime*1000 : null;
       text(call.name,data.name || 'Tool');
@@ -1522,7 +1526,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMakeRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone message row: its head (role, time, ☆ star, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints both with the row).,
+  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row).,
   // ]
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
@@ -1530,11 +1534,14 @@ const phoneManager = (() => {
     row.speak=element('button','🔊','m-speak'); row.speak.type='button';
     row.speak.title='Read this message aloud (rewritten for listening; a second tap replays it)'; row.speak.setAttribute('aria-label','Read this message aloud');
     row.speak.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReadAloud(chat,row.event); });
-    // ☆ this message: the stamped star (none while it streams), one tap.
+    // ☆ this message: the stamped star (none while it streams), one tap; 📝 just before it while the message is starred
+    // with no note yet (one tap to the Edit Note window), so the ☆ never moves.
+    const noteHint=()=>({kind:'message',role:row.event?.kind === 'user' ? 'user' : 'assistant'});
     row.star=globalThis.opcItemStars?.button(()=>row.event?.star,'m-star') || null;
-    row.head.append(row.role,row.time,...(row.star ? [row.star] : []),row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
+    row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.event?.star,noteHint,'opc-item-note-add m-note-add') || null;
+    row.head.append(row.role,row.time,...(row.addNote ? [row.addNote] : []),...(row.star ? [row.star] : []),row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
     // Its note, under the head (shown only while it has one).
-    row.note=globalThis.opcItemStars?.noteLine?.(()=>row.event?.star,()=>({kind:'message',role:row.event?.kind === 'user' ? 'user' : 'assistant'}),'m-note') || null;
+    row.note=globalThis.opcItemStars?.noteLine?.(()=>row.event?.star,noteHint,'m-note') || null;
     chat.rows.set(key,row); return row;
   }
   function speakable(event) { return !!globalThis.opcReadAloud && prose(event) && !event.partial && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid || ''); }
@@ -1614,6 +1621,7 @@ const phoneManager = (() => {
       row.event=event; row.body.hidden=!prose(event); row.speak.hidden=!speakable(event);
       if (row.star) opcItemStars.paint(row.star,event.star);
       if (row.note) opcItemStars.paintNote(row.note);
+      if (row.addNote) opcItemStars.paintNote(row.addNote);
       if (row.text !== event.text || row.partial !== !!event.partial) {
         row.body.dataset.partial=String(!!event.partial);
         const source=typeof event.text === 'string' ? event.text : '';

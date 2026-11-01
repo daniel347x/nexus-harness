@@ -4728,6 +4728,7 @@
       // here because a row gains its star, and fresh refs, in place.
       row.starData=!result && event.star?event.star:null;if(row.star)globalThis.opcItemStars?.paint?.(row.star,row.starData);
       if(row.note)globalThis.opcItemStars?.paintNote?.(row.note);
+      if(row.addNote)globalThis.opcItemStars?.paintNote?.(row.addNote);
       const thinking=[];
       for(const b of result?[]:listField(event.thinking,'thinking')) {
         let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
@@ -4776,15 +4777,18 @@
           const made={node:button,time,star:null};call=made;
           // ☆ beside the bar, never inside it: the whole bar is the Inspect target, so bar and ☆ share one line
           // (call.line); without item-stars.js the bar stands alone, as it always did.
-          const starNode=globalThis.opcItemStars?.button?.(()=>made.star,'opc-star tool-star');
-          if(starNode){made.starNode=starNode;made.line=element('div',undefined,'tool-line');made.line.append(button,starNode);}
+          // 📝 between the bar and its ☆ while the call is starred with no note yet (item-stars.js noteButton).
+          const starNode=globalThis.opcItemStars?.button?.(()=>made.star,'opc-star tool-star'),noteHint=()=>({kind:'call',tool:made.name,status:made.status});
+          if(starNode){made.starNode=starNode;made.addNote=globalThis.opcItemStars?.noteButton?.(()=>made.star,noteHint,'opc-item-note-add tool-note-add') || null;
+            made.line=element('div',undefined,'tool-line');made.line.append(button,...(made.addNote?[made.addNote]:[]),starNode);}
           // The call's note on its own line under the bar, outside the Inspect target (a starred or retained call's).
-          made.note=globalThis.opcItemStars?.noteLine?.(()=>made.star,()=>({kind:'call',tool:made.name,status:made.status}),'tool-note') || null;
+          made.note=globalThis.opcItemStars?.noteLine?.(()=>made.star,noteHint,'tool-note') || null;
         }
         const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,callRef:c.callRef,name:c.name,status:c.status,
           startMs:Number.isFinite(c.time)&&c.time>0?c.time*1000:null,endMs:Number.isFinite(c.resultTime)?c.resultTime*1000:null,star:c.star || null});
         if(call.starNode)globalThis.opcItemStars?.paint?.(call.starNode,call.star);
         if(call.note)globalThis.opcItemStars?.paintNote?.(call.note);
+        if(call.addNote)globalThis.opcItemStars?.paintNote?.(call.addNote);
         const status=callStatus(c.status);
         button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
         text(button.children[0],`${c.name} · ${status}`);
@@ -4906,7 +4910,7 @@
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆ or note line when item-stars.js is absent.,
+    //   comment=One conversation block's shell: its label row (role, model, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆, 📝 or note line when item-stars.js is absent.,
     // ]
     function makeRow(event,epoch) {
       const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0,starData:null};
@@ -4916,10 +4920,14 @@
       row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
       row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>readAloud(row.speakEvent,'text',row.copySource));
       row.label.append(row.role,row.model,row.speak,row.copy,row.meta);
-      // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation.
-      row.star=globalThis.opcItemStars?.button?.(()=>row.starData,'opc-star event-star') || null;if(row.star)row.label.append(row.star);
+      // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation;
+      // 📝 just before it while the message is starred with no note yet, so the ★ never moves.
+      const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant'});
+      row.star=globalThis.opcItemStars?.button?.(()=>row.starData,'opc-star event-star') || null;
+      row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.starData,noteHint,'opc-item-note-add event-note-add') || null;
+      if(row.star)row.label.append(...(row.addNote?[row.addNote]:[]),row.star);
       // The message's note, under its label (thinking blocks go in before the prose, so after it).
-      row.note=globalThis.opcItemStars?.noteLine?.(()=>row.starData,()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant'}),'event-note') || null;
+      row.note=globalThis.opcItemStars?.noteLine?.(()=>row.starData,noteHint,'event-note') || null;
       row.node.append(row.label,...(row.note?[row.note]:[]),row.prose);updateRow(row,event,epoch);return row;
     }
     // OpenCode display facts for classify: what an unusual row is (labelled, never hidden), and the quiet

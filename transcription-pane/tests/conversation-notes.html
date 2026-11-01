@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>Notes in the conversation: a starred or retained item's note on its own row and tool bar, the ✎ to the Edit Note window, the reading position and Following kept — actual /m page and desktop viewer, inert stores</title>
+<!doctype html><meta charset="utf-8"><title>Notes in the conversation: a starred or retained item's note on its own row and tool bar, the ✎ to the Edit Note window, the 📝 that starts one on a starred item, the reading position and Following kept — actual /m page and desktop viewer, inert stores</title>
 <style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1100px;height:760px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
 <script>
@@ -6,13 +6,15 @@
 // bar's summary, so it shows closed), shown only while noteOf(key) has one, starred or retained. A store change alone
 // shows, changes and removes it; its ✎ opens the Edit Note window, for a retained call too; reading, selecting or tapping
 // it never opens or closes the bar; a note arriving above the line being read moves nothing, and Following stays pinned;
-// a row that left the page drops out of the registry; a History row shares its live row's key and note.
+// a row that left the page drops out of the registry; a History row shares its live row's key and note. noteButton's 📝
+// sits just before a starred item's ★ while it has no note: a ☆ tap only toggles and shows it at once, one tap on it opens
+// the Edit Note window, Save waits for a star still being saved and swaps the 📝 for the note line, nothing moves.
 (async()=>{
   const checks=[],progress=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,running:true,checks},null,2);},record=(name,ok)=>{checks.push({name,passed:!!ok});progress();},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   // ---- the item store, as /api/item-stars answers: the active index, retained entries' notes, a note on either.
-  const store=()=>({stars:{},retained:{},posts:[],gets:[],rev:1,archives:{}});
+  const store=()=>({stars:{},retained:{},posts:[],gets:[],rev:1,archives:{},meta:{},gate:null});
   const route=(S,url,init)=>{
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),ok=data=>({status:200,data});
     const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
@@ -21,6 +23,14 @@
       if(q.key)return {status:404,data:{schemaVersion:1,status:'missing',error:'missing'}};
       return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});}
     const body=JSON.parse(init.body);S.posts.push(body);
+    // ☆ / ★ from a row: a fresh star is saved from the row's own facts (S.meta), a retained one comes back with its note;
+    // S.gate, while set, holds a star's reply (a star still being saved).
+    if(typeof body.starred==='boolean'){
+      const k=body.key,finish=()=>{
+        if(body.starred){const e=S.retained[k] || {...S.meta[k],session:k.slice(5,k.indexOf('@')),label:body.label || {},pinned_at:1760000600,excerpt:'starred here'};delete S.retained[k];S.stars[k]=e;}
+        else{const e=S.stars[k];delete S.stars[k];if(e)S.retained[k]=e;}
+        S.rev++;return ok(reply(k));};
+      return S.gate&&body.starred?S.gate.then(finish):finish();}
     if('note' in body){const e=S.stars[body.key] || S.retained[body.key];if(!e)return {status:404,data:{schemaVersion:1,status:'missing',error:'that item was never starred'}};
       if(body.note)e.note=body.note;else delete e.note;S.rev++;return ok(reply(body.key));}
     return {status:400,data:{schemaVersion:1,status:'bad',error:'not in this fixture'}};
@@ -43,6 +53,7 @@
       C.add(n%2?'assistant':'user',n===10?'noted row':n===14?'reading row':label+' message '+n+'\nline two\nline three\nline four');
     }
     C.add('assistant','last answer');
+    for(const e of C.E){if(e.star)S.meta[e.star.key]={kind:'message',role:e.kind};for(const c of e.calls)S.meta[c.star.key]={kind:'call',tool:c.name,status:c.status};}
     const K={noted:C.E[10].star.key,mid:C.E[12].star.key,last:C.E.at(-1).star.key,retained:C.E[20].calls[0].star.key,never:C.E[22].calls[0].star.key};
     S.stars[K.noted]={kind:'message',role:'user',session:C.session,label:{title},pinned_at:1760000500,excerpt:'noted row'};
     S.stars[K.last]={kind:'message',role:'assistant',session:C.session,label:{title},pinned_at:1760000501,excerpt:'last answer'};
@@ -92,7 +103,7 @@
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       window.fetch=async(url,init)=>{
         url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/item-stars')){const r=parent.notesPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
+        if(url.startsWith('/api/item-stars')){const r=await parent.notesPhone(url,init);return new Response(JSON.stringify(r.data),{status:r.status,headers:{'Content-Type':'application/json'}});}
         if(url.startsWith('/api/history/events'))return new Response(JSON.stringify(parent.historyPhone(url)));
         const q=Object.fromEntries(new URL(url,parent.location.href).searchParams),who=m=>({source:'host',role:'Manager',executionId:m.executionId,generation:1,targetRef:m.targetRef,uuid:m.uuid});
         const m=q.sessionRef===fixture.B.sessionRef || q.executionId===fixture.B.executionId?fixture.B:fixture.A,E=m===fixture.B?fixture.EB:fixture.EA;
@@ -185,6 +196,50 @@
       rline.textContent===RETAINED+'\nthird line'&&!rbar.open&&toggles===0&&!w.opcItemStars.isStarred(PK.retained));
     check('phone: a call never starred still has no line after the store changed',!shownLine(barOf(PK.never)?.querySelector('.opc-item-note')));
 
+    // 📝 (noteButton): on a starred item with no note yet, just before its ★; one tap opens the Edit Note window. A ☆ tap
+    // only toggles, a just-starred item has the 📝 at once, and Save, waiting for a star still being saved, swaps it for
+    // the note line in place. The line being read stays put throughout.
+    const headAdd=row=>row?.querySelector(':scope > .m-head > .opc-item-note-add'),barAdd=bar=>bar?.querySelector('summary > .m-tool-sizes > .opc-item-note-add');
+    const shownAdd=node=>!!node&&!node.hidden&&node.getBoundingClientRect().width>0;
+    const row16=[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.includes('A message 16')),K16=CA.E[16].star.key,NOTE16='this is the result of the hype versus reality for DSP';
+    check('phone: a starred message with no note shows 📝 just before its ★; an unstarred message, a retained call and a call never starred show none',
+      shownAdd(headAdd(noted))&&headAdd(noted).nextElementSibling===noted.querySelector(':scope > .m-head > .m-star')&&headAdd(noted).textContent==='📝'&&
+      !!headAdd(row16)&&!shownAdd(headAdd(row16))&&!shownAdd(barAdd(rbar))&&!!barAdd(barOf(PK.never))&&!shownAdd(barAdd(barOf(PK.never))));
+    conv.scrollTop+=Math.round(top(readRow)-top(conv)-30);conv.dispatchEvent(new w.Event('scroll'));await sleep(30);
+    y=top(readRow);
+    let release=null;PS.gate=new Promise(r=>{release=r;});
+    const star16=row16.querySelector(':scope > .m-head > .m-star'),starRight=star16.getBoundingClientRect().right;
+    star16.click();await sleep(30);
+    check('phone: one tap on ☆ only stars it, and its 📝 is there at once (the star not yet saved), the ★ unmoved, no window, the reading line put '+JSON.stringify({moved:top(readRow)-y,star:star16.getBoundingClientRect().right-starRight}),
+      star16.textContent==='★'&&w.opcItemStars.isStarred(K16)&&!PS.stars[K16]&&PS.posts.at(-1)?.starred===true&&shownAdd(headAdd(row16))&&headAdd(row16).nextElementSibling===star16&&
+      Math.abs(star16.getBoundingClientRect().right-starRight)<=1&&!editor()&&Math.abs(top(readRow)-y)<=1&&!api.state.follow);
+    headAdd(row16).click();await sleep(30);
+    check('phone: one tap on 📝 opens the Edit Note window, empty, titled as the ★ list\'s Note titles it; the reading line stays put '+JSON.stringify({title:editor()?.querySelector('.opc-note-title')?.textContent,moved:top(readRow)-y}),
+      !!editor()&&editor().parentNode===d.body&&editor().querySelector('.opc-note-title').textContent==='📝 Note · 💬 You'&&editor().querySelector('textarea').value===''&&Math.abs(top(readRow)-y)<=1);
+    const box16=editor().querySelector('textarea');box16.value=NOTE16;box16.dispatchEvent(new w.Event('input',{bubbles:true}));
+    const posts16=PS.posts.length;editor().querySelector('.opc-note-save').click();await sleep(40);
+    check('phone: Save while that star is still being saved waits for it: no note posted yet, the window still open',PS.posts.length===posts16&&!!editor());
+    release();PS.gate=null;await until(()=>!editor(),'saved once the star landed');await sleep(40);
+    const line16=row16.querySelector(':scope > .opc-item-note');
+    check('phone: once the star lands the note is posted, the window closes, the note shows on its row and the 📝 leaves; the reading line stays put '+JSON.stringify({moved:top(readRow)-y,line:line16?.textContent}),
+      PS.posts.length===posts16+1&&PS.posts.at(-1).key===K16&&PS.posts.at(-1).note===NOTE16&&PS.stars[K16]?.note===NOTE16&&shownLine(line16)&&line16.textContent===NOTE16&&
+      !shownAdd(headAdd(row16))&&Math.abs(top(readRow)-y)<=1&&!api.state.follow);
+    star16.click();await until(()=>!w.opcItemStars.isStarred(K16),'unstarred');await sleep(30);
+    check('phone: a ★ tap on a noted message only unstars it: no window, its note stays (retained), no 📝',!editor()&&star16.textContent==='☆'&&shownLine(line16)&&line16.textContent===NOTE16&&!shownAdd(headAdd(row16)));
+    await change(w,PS,()=>{PS.stars[PK.mid].note='noted elsewhere';});
+    const midAdd=headAdd(mid),gotNote=!shownAdd(midAdd);
+    await change(w,PS,()=>{delete PS.stars[PK.mid].note;});
+    check('phone: a note arriving from elsewhere (a store change alone) takes the 📝 away, and its removal brings it back',gotNote&&shownAdd(midAdd));
+    // A call: the 📝 in its closed bar's summary, just before the ★; its taps never open the bar.
+    const nbar=barOf(PK.never),nstar=nbar.querySelector('summary > .m-tool-sizes > .m-star');let ntoggles=0;nbar.addEventListener('toggle',()=>ntoggles++);
+    nstar.click();await until(()=>PS.stars[PK.never],'call starred');await sleep(30);
+    check('phone: a call starred from its closed bar shows 📝 just before the summary\'s ★; the bar stays closed',shownAdd(barAdd(nbar))&&barAdd(nbar).nextElementSibling===nstar&&!nbar.open&&ntoggles===0);
+    barAdd(nbar).click();await sleep(30);
+    check('phone: 📝 on a tool bar opens the Edit Note window for the call and never opens the bar '+JSON.stringify({title:editor()?.querySelector('.opc-note-title')?.textContent}),
+      !!editor()&&editor().querySelector('.opc-note-title').textContent==='📝 Note · 🔧 Bash · stored'&&!nbar.open&&ntoggles===0);
+    editor().querySelector('.opc-note-cancel').click();await sleep(30);
+    check('phone: Cancel leaves the 📝 in place and the bar closed',!editor()&&shownAdd(barAdd(nbar))&&!nbar.open&&ntoggles===0);
+
     // Following: pinned at the newest message, a note arriving on the last row or above keeps it pinned.
     conv.scrollTop=conv.scrollHeight;conv.dispatchEvent(new w.Event('scroll'));await sleep(30);
     check('phone: at the newest message, Following '+JSON.stringify({follow:api.state.follow,gap:conv.scrollHeight-conv.clientHeight-conv.scrollTop,h:conv.scrollHeight,c:conv.clientHeight,t:conv.scrollTop,start:chat()?.start}),api.state.follow&&conv.scrollHeight-conv.clientHeight-conv.scrollTop<=1);
@@ -233,7 +288,7 @@
       fixture.historyRow={...S[0],storeRef:'history',sessionRef:fixture.archive.sessionRef,scopes:[{scopeRef:fixture.archive.scopeRef,label:'main'}],targetRef:null,
         archived:{key:fixture.archive.key,prunedAt:null},lifecycle:'ended',title:fixture.archive.title,capabilities:{history:true}};
       window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);
-        if(url.startsWith('/api/item-stars')){const r=parent.notesDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        if(url.startsWith('/api/item-stars')){const r=await parent.notesDesk(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
         const q=Object.fromEntries(new URL(url,'http://x').searchParams);
         if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:S,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
@@ -308,6 +363,34 @@
     deditor().querySelector('textarea').value='desktop edit';deditor().querySelector('textarea').dispatchEvent(new dw.Event('input',{bubbles:true}));
     const dposts=DS.posts.length;deditor().querySelector('.opc-note-save').click();await until(()=>!deditor(),'desktop saved');await sleep(30);
     check('desktop: Save posts the note and the line shows it',DS.posts.length===dposts+1&&DS.posts.at(-1).key===DK.retained&&DS.posts.at(-1).note==='desktop edit'&&dline.textContent==='desktop edit');
+
+    // 📝 (noteButton) on the desktop: just before a starred message's ★ (the ★ still last in its label), and between a
+    // starred call's bar and its ★ (the ★ column unmoved); one click to the Edit Note window, Save swaps it for the line.
+    const dadd=row=>row?.querySelector(':scope > .event-label > .opc-item-note-add'),dshown=node=>!!node&&!node.hidden&&node.getBoundingClientRect().width>0;
+    const drow16=[...de('history-events').querySelectorAll('article.history-event')].find(n=>n.querySelector('.event-prose')?.textContent.includes('D message 16'));
+    check('desktop: a starred message with no note shows 📝 just before its ★, the ★ still last in the label; an unstarred message shows none',
+      dshown(dadd(dnoted))&&dadd(dnoted).nextElementSibling===dnoted.querySelector('.event-label > .event-star')&&dnoted.querySelector('.event-label').lastElementChild.classList.contains('event-star')&&
+      !!dadd(drow16)&&!dshown(dadd(drow16))&&!dshown(rc.addNote)&&!dshown(dcall(DK.never)?.addNote));
+    vp.scrollTop+=Math.round(top(dreading)-top(vp)-30);await sleep(30);
+    y=top(dreading);
+    const nc=dcall(DK.never),nright=nc.starNode.getBoundingClientRect().right,nreq=deskFixture.requests.length;
+    nc.starNode.click();await until(()=>DS.stars[DK.never],'desktop call starred');await sleep(40);
+    check('desktop: one click on a call\'s ☆ only stars it: 📝 between the bar and its ★, the ★ in its column, no window, no Inspect, the reading line put '+JSON.stringify({star:nc.starNode.getBoundingClientRect().right-nright,moved:top(dreading)-y}),
+      nc.starNode.textContent==='★'&&dshown(nc.addNote)&&nc.addNote.previousElementSibling===nc.node&&nc.addNote.nextElementSibling===nc.starNode&&Math.abs(nc.starNode.getBoundingClientRect().right-nright)<=1&&
+      !deditor()&&!deskFixture.requests.slice(nreq).some(u=>/inspect/.test(u))&&!nc.node.classList.contains('accepted')&&Math.abs(top(dreading)-y)<=1);
+    nc.addNote.click();await sleep(30);
+    check('desktop: one click on 📝 opens the Edit Note window for the call, empty, titled as the ★ list\'s Note titles it '+JSON.stringify({title:deditor()?.querySelector('.opc-note-title')?.textContent}),
+      !!deditor()&&deditor().querySelector('.opc-note-title').textContent==='📝 Note · 🔧 Bash · stored'&&deditor().querySelector('textarea').value===''&&
+      !deskFixture.requests.slice(nreq).some(u=>/inspect/.test(u))&&Math.abs(top(dreading)-y)<=1);
+    deditor().querySelector('textarea').value='one sentence';deditor().querySelector('textarea').dispatchEvent(new dw.Event('input',{bubbles:true}));
+    deditor().querySelector('.opc-note-save').click();await until(()=>!deditor(),'desktop 📝 saved');await sleep(40);
+    check('desktop: Save shows the note under the bar and the 📝 leaves; the reading line stays put',DS.posts.at(-1).key===DK.never&&DS.posts.at(-1).note==='one sentence'&&
+      shownLine(nc.note)&&nc.note.textContent==='one sentence'&&!dshown(nc.addNote)&&Math.abs(top(dreading)-y)<=1&&!dapi.state.follow);
+    dadd(dnoted).click();await sleep(30);
+    check('desktop: 📝 on a message opens the window titled for it',!!deditor()&&deditor().querySelector('.opc-note-title').textContent==='📝 Note · 💬 You');
+    deditor().querySelector('.opc-note-cancel').click();await sleep(20);
+    nc.starNode.click();await until(()=>!dw.opcItemStars.isStarred(DK.never),'desktop unstarred');await sleep(30);
+    check('desktop: a ★ click on a noted call only unstars it: no window, its note stays, no 📝',!deditor()&&nc.starNode.textContent==='☆'&&shownLine(nc.note)&&!dshown(nc.addNote));
 
     // Following: pinned to the last pixel through a note on the newest row and one far above.
     dapi.setFollow(true,{byScroll:true});await sleep(30);
