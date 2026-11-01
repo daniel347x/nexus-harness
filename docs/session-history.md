@@ -48,13 +48,16 @@ desktop sidebar and phone Programs tree. Conversation content stays read-only.
 **⋯ → Star / Unstar** and the lit margin **★** share the live conversation's
 one `SessionPins` entry: `session:` + `archived.key`, including Claude subagents
 and OpenCode children. A session ★ means “find this again”, trimmed or not.
-Reads, lists, sweeps and live-universe selection never prune stars or bookmarks
+Reads, lists, sweeps and live-universe selection never prune stars, notes or bookmarks
 because a conversation or program is no longer live.
 
 A program's **⋯ → Bookmark / Remove bookmark** sets the separate **🔖** in
 both sources; its row carries a small 🔖. `Bookmarks` and `/api/bookmarks` use
 only `program-bookmarks.json`, keys `program:CORE`, with no effect on Cards,
-live-list inclusion or trimming. History keeps program ★, 📌, Keep/Clear, Undo
+live-list inclusion or trimming. A session's note lives apart from its star:
+`SessionNotes` and `/api/session-notes` use only `session-notes.json`, keyed by
+the same `session:` key, shown on the row in both sources; archiving, trimming
+and rebuilding never touch it. History keeps program ★, 📌, Keep/Clear, Undo
 and card editing live-only; a current local card can be read without editing.
 
 The per-program and global **★ Starred sessions** first collapse open trees,
@@ -268,6 +271,7 @@ select these files and WSL locks (lock paths are relative to `lock_dir`):
 | ★, Keep and retained entries | `session-pins.json` | `session-pins.json.lock` |
 | 📌 visual pins | `sidebar-showcase.json` | `sidebar-showcase.json.lock` |
 | 🔖 program bookmarks | `program-bookmarks.json` | `program-bookmarks.json.lock` |
+| Session notes | `session-notes.json` | `session-notes.json.lock` |
 | Display names | `session-names.json` | `session-names.json.lock` |
 | Saved first messages | `first-messages.json` | `first-messages.json.lock` |
 | View's recent roots | `view-roots.json` | `view-roots.json.lock` |
