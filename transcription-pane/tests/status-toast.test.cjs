@@ -32,12 +32,14 @@ function fixture(phone=true) {
     requestAnimationFrame(fn){frames.push(fn);return frames.length;},
     MutationObserver:class {constructor(fn){this.fn=fn;observers.push(this);}observe(node){this.node=node;}},ResizeObserver:class {observe(){}}};
   doc.defaultView=win;
-  vm.runInNewContext(source,{document:doc});
+  const sandbox={document:doc};vm.runInNewContext(source,sandbox);
   const toast=body.childNodes.find(n=>n.className==='pane-toast'),log=body.childNodes.find(n=>n.className==='pane-status-log');
   const capture=()=>observers.find(o=>o.node===status).fn(),layout=()=>{observers.find(o=>o.node===body).fn();for(const fn of frames.splice(0))fn();};
   const set=(text,error=false)=>{status.textContent=text;status.dataset.error=String(error);capture();};
+  // A page's routine progress note: m.js notice(…,quiet) / app.js status(…,quiet) mark the same node data-toast="quiet".
+  const quiet=text=>{status.textContent=text;status.dataset.error='false';status.dataset.toast='quiet';capture();delete status.dataset.toast;};
   const tick=ms=>{now+=ms;for(const [id,t] of [...timers])if(t.at<=now){timers.delete(id);t.fn();}};
-  return {doc,win,status,recall,toast,log,conv,margin,draft,set,tick,capture,layout,originalParent,timers};
+  return {doc,win,status,recall,toast,log,conv,margin,draft,set,quiet,tick,capture,layout,originalParent,timers,api:sandbox.opcStatusToast};
 }
 
 test('same status node and full text survive fading; identical polling notes do not renew or reopen it',()=>{
@@ -93,6 +95,40 @@ test('desktop .err is sticky and fading is presentation only, never a receipt/st
   assert.equal(f.toast.dataset.visible,'true');assert.equal(f.toast.dataset.error,'true');
   f.status.className='status ok';f.set('Delivered: exact replay ACK.');f.tick(3000);
   assert.equal(f.toast.dataset.visible,'false');assert.equal(f.status.className,'status ok');assert.equal(f.status.textContent,'Delivered: exact replay ACK.');
+});
+test('a quiet routine note is logged and stays in the status node but never toasts, on either page; errors still toast',()=>{
+  for (const phone of [true,false]) {
+    const f=fixture(phone);
+    f.quiet('Reading this Manager’s context…');
+    assert.equal(f.toast.dataset.visible,'false','a quiet progress note raises no toast');
+    f.quiet('Durably accepted; awaiting exact replay ACK.');f.quiet('Delivered (exact replay ACK). Unchanged draft cleared; original retained in the journal.');
+    assert.equal(f.toast.dataset.visible,'false');assert.match(f.status.textContent,/^Delivered \(exact replay ACK\)/);
+    const entries=f.log.childNodes[1].childNodes.map(n=>n.textContent);
+    assert.equal(entries.length,3,'each one is in Status messages');assert.ok(entries.some(t=>t.includes('Durably accepted')));
+    // An error is never quiet, even with the mark left on the node.
+    f.status.dataset.toast='quiet';f.set('Host refused: busy · draft kept',true);
+    assert.equal(f.toast.dataset.visible,'true');assert.equal(f.toast.dataset.error,'true');assert.equal(f.recall.dataset.error,'true');
+    delete f.status.dataset.toast;
+    // A quiet note after it hides the toast (its text left the node) but leaves History red: the error is unread in the log.
+    f.quiet('Accepted by the pane; waiting for exact native evidence (this operation only).');
+    assert.equal(f.toast.dataset.visible,'false');assert.equal(f.recall.dataset.error,'true');
+    // A plain note still toasts as before; the costly-thinking reminder appended to a quiet Refined note toasts too.
+    f.set('Settings re-checked: claude-opus-5-5 · thinking high');assert.equal(f.toast.dataset.visible,'true');f.tick(3000);
+    f.status.dataset.toast='quiet';f.set('Refined. Full original is in Last original.');assert.equal(f.toast.dataset.visible,'false');
+    delete f.status.dataset.toast;const warning=f.doc.createElement('span');warning.textContent='Reminder: you are currently set to Max thinking';
+    f.status.append(warning);f.capture();assert.equal(f.toast.dataset.visible,'true');
+  }
+});
+test('the box’s Send cue: sending while held, delivered on the receipt for a moment, never ended by a timer while waiting',()=>{
+  const f=fixture(),box=f.doc.createElement('textarea'),cue=f.api.sendCue(box,f.win),state=()=>box.dataset.sendState;
+  cue.sending(false);assert.equal(state(),undefined);
+  cue.sending(true);assert.equal(state(),'sending');f.tick(60000);cue.sending(true);assert.equal(state(),'sending','a long wait stays on its way');
+  cue.delivered();assert.equal(state(),'delivered');
+  cue.sending(true);assert.equal(state(),'delivered','the Send that lit it is still in its finally: it cannot repaint sending');
+  cue.sending(false);assert.equal(state(),'delivered');f.tick(1999);assert.equal(state(),'delivered');f.tick(1);assert.equal(state(),undefined);
+  cue.sending(true);assert.equal(state(),'sending','the next Send shows again');cue.sending(false);assert.equal(state(),undefined,'a refused or released Send just ends');
+  cue.sending(true);cue.delivered();cue.sending(false);f.tick(500);cue.sending(true);assert.equal(state(),'sending','a new Send inside the cue takes the box at once');
+  f.tick(5000);assert.equal(state(),'sending','and the old cue’s timer never ends it');
 });
 
 test('fitDraft: phone ignores scrollHeight, tablet preserves autosizing, maximize owns height and follow remains intact',()=>{

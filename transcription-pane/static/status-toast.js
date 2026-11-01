@@ -4,7 +4,7 @@
 //   id=opc-pane@statusToast,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Presentation-only upgrade of the phone and desktop's existing status owners: a zero-layout toast fades after three seconds (identical polling notes never renew it), errors persist until dismissed/replaced, and full page-local notes remain in Status messages. The phone toast occupies only the visible panel's space (Chat's conversation, or the Programs, View or Context panel over which the composer now sits) and respects the frame's safe-area padding; a maximized draft gets a badge in its non-editable thumb margin's content width, never over dictation or action buttons. Existing status text/classes/subjects and receipt logic are untouched.,
+//   comment=Presentation-only upgrade of the phone and desktop's existing status owners: a zero-layout toast fades after three seconds (identical polling notes never renew it), errors persist until dismissed/replaced, and full page-local notes remain in Status messages. A note its page marks data-toast="quiet" (a routine Refine/Send progress note; never an error) is logged in Status messages and stays in the status node but raises no toast and hides one showing, leaving History's red mark alone: the text box shows a Send's state instead (sendCue). The phone toast occupies only the visible panel's space (Chat's conversation, or the Programs, View or Context panel over which the composer now sits) and respects the frame's safe-area padding; a maximized draft gets a badge in its non-editable thumb margin's content width, never over dictation or action buttons. Existing status text/classes/subjects and receipt logic are untouched.,
 // ]
 function createStatusToast(node, doc = document) {
   const win=doc.defaultView, phone=node.id === 'm-status', recall=doc.getElementById(phone ? 'm-status-history' : 'status-history');
@@ -62,14 +62,19 @@ function createStatusToast(node, doc = document) {
   const schedule=()=>{if (!frame) frame=win.requestAnimationFrame(position);};
   function capture() {
     const text=[...node.childNodes].map(n=>n.textContent).join('\n'), failed=node.dataset.error === 'true' || node.classList.contains('err');
-    const signature=JSON.stringify([text,failed]); if (signature === last) return;
+    // A routine progress note (Reading context, Refined, accepted, delivered…) is logged, never toasted; an error never is quiet.
+    const quiet=!failed && node.dataset.toast === 'quiet';
+    const signature=JSON.stringify([text,failed,quiet]); if (signature === last) return;
     last=signature; empty=!text.trim(); error=failed; clear();
-    toast.dataset.error=String(error); if (recall) recall.dataset.error=String(error && !empty);
+    toast.dataset.error=String(error);
+    // A quiet note that replaced an error leaves History red: that error is still unread in the log.
+    if (recall && !quiet) recall.dataset.error=String(error && !empty);
     if (empty) { hide(); schedule(); return; }
     const entry=make('div','pane-status-entry'), time=make('time','',new Date().toLocaleTimeString());
     entry.dataset.error=String(error); time.dateTime=new Date().toISOString();
     entry.append(time,doc.createTextNode((error ? 'Error · ' : '')+text)); entries.append(entry);
-    visible=true; toast.dataset.visible='true'; position(); expire();
+    if (quiet) hide();
+    else { visible=true; toast.dataset.visible='true'; position(); expire(); }
     if (!log.hidden) entries.scrollTop=entries.scrollHeight;
   }
   function showLog(event) {
@@ -91,7 +96,7 @@ function createStatusToast(node, doc = document) {
   toast.addEventListener('pointerenter',clear); toast.addEventListener('pointerleave',expire);
   toast.addEventListener('focusin',clear); toast.addEventListener('focusout',expire);
   const observer=new win.MutationObserver(capture);
-  observer.observe(node,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['class','data-error']});
+  observer.observe(node,{childList:true,subtree:true,characterData:true,attributes:true,attributeFilter:['class','data-error','data-toast']});
   new win.MutationObserver(schedule).observe(doc.body,{attributes:true,attributeFilter:['class','data-maximized','data-view']});
   if (typeof win.ResizeObserver === 'function') {
     const resize=new win.ResizeObserver(schedule);
@@ -103,6 +108,31 @@ function createStatusToast(node, doc = document) {
   return {showLog,closeLog,dismiss:hide};
 }
 
-globalThis.opcStatusToast={create:createStatusToast};
+// How long the box's delivered cue stays (about the draft chip's ✓).
+const SEND_DONE_MS=2000;
+// @beacon[
+//   id=opc-pane@sendCue,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The text box's own Send state, shown on the box in place of the routine Send toasts (phone and desktop): data-send-state="sending" while the page's Send to the selected Manager is in flight or awaits its acknowledgement (the page repaints it from its own Send hold), "delivered" for SEND_DONE_MS once a receipt handler observes the Send delivered or queued for a busy Manager, then nothing; a timer only ever ends the delivered cue, never the waiting. The Send that lit "delivered" cannot repaint it as sending; its hold dropping re-arms the cue for the next Send. The look is status-toast.css: a background layer inside the border, never the draft ring or its refining pulse.,
+// ]
+function createSendCue(box, win=box.ownerDocument?.defaultView || globalThis) {
+  let shown='', timer=0, settled=false;
+  const paint=value=>{ shown=value; if (value) box.dataset.sendState=value; else delete box.dataset.sendState; };
+  return {
+    sending(on) {
+      if (!on) { settled=false; if (shown === 'sending') paint(''); return; }
+      if (settled || shown === 'sending') return;
+      win.clearTimeout(timer); timer=0; paint('sending');
+    },
+    delivered() {
+      win.clearTimeout(timer); settled=true; paint('delivered');
+      timer=win.setTimeout(()=>{ timer=0; if (shown === 'delivered') paint(''); },SEND_DONE_MS);
+    },
+    state: ()=>shown,
+  };
+}
+
+globalThis.opcStatusToast={create:createStatusToast,sendCue:createSendCue};
 const paneStatus=document.getElementById('m-status') || document.getElementById('status');
 if (paneStatus) createStatusToast(paneStatus);

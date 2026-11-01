@@ -85,7 +85,7 @@
     const margin=()=>el('draft-margin');
     const overlaps=(a,b)=>!(a.right<=b.left+.5||a.left>=b.right-.5||a.bottom<=b.top+.5||a.top>=b.bottom-.5);
     const edit=async text=>{box.value=text;box.dispatchEvent(new w.Event('input',{bubbles:true}));await sleep(60);};
-    const setNote=async(text,error)=>{statusNode().textContent=text;statusNode().dataset.error=String(error);await sleep(80);};
+    const setNote=async(text,error)=>{delete statusNode().dataset.toast;statusNode().textContent=text;statusNode().dataset.error=String(error);await sleep(80);};
     const device=async(width,height)=>{
       const token='d'+(++seq);window.deviceRequest={width,height,mobile:true,token};
       await until(()=>window.deviceApplied===token,'device '+width+'x'+height);await sleep(250);

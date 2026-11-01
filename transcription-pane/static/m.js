@@ -9,6 +9,9 @@ const phoneManager = (() => {
   // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
   // page) only disables first-class OpenCode Managers; native Claude Managers keep working exactly as before.
   const ocApi = globalThis.opcOpenCodeManager?.create({prefix:NS+'manager'}) || null;
+  // The text box's own Send state (status-toast.js): on while a Send to the selected Manager is on its way (renderJournals,
+  // from Send's own hold), "delivered" a moment on its receipt. Absent with an older status-toast.js: no cue, as before.
+  const sendCue = globalThis.opcStatusToast?.sendCue?.($('draft')) || null;
 
   // A Manager row's backend and the one identity this page selects it by: a Claude executionId, an OpenCode ses_ id.
   // Never an OpenCode id in Claude execution fields: every Claude-only adapter stays behind backend==='claude'.
@@ -103,7 +106,12 @@ const phoneManager = (() => {
   // Each draft's running Refine (key: draft id; null without drafts): its controller and the button that shows Cancel.
   const jobs=new Map();
 
-  function notice(text, error=false, id='status') { $(id).textContent = text; $(id).dataset.error = String(error); }
+  // quiet: a routine Refine/Send progress note, kept in the status node and Status messages but never a toast over the
+  // conversation (status-toast.js); the box shows the Send's state instead (sendCue). An error is never quiet.
+  function notice(text, error=false, id='status', quiet=false) {
+    const node=$(id); node.textContent = text; node.dataset.error = String(error);
+    if (quiet && !error) node.dataset.toast='quiet'; else delete node.dataset.toast;
+  }
   function read(key) { return localStorage.getItem(key); }
   function write(key, value) {
     try {
@@ -2409,28 +2417,31 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneApplyOcReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An OpenCode Send's exact native evidence (a pending inbox item or delivered history item with the same session/native id/type/text) is the only thing that clears a draft, and only for the unchanged same backend+target witness, the same page revision or an exact restored draft after reload; conflict/uncertain/failed never clear, and a delayed ACK for another target neither clears nor holds this one.,
+  //   comment=An OpenCode Send's exact native evidence (a pending inbox item or delivered history item with the same session/native id/type/text) is the only thing that clears a draft, and only for the unchanged same backend+target witness, the same page revision or an exact restored draft after reload; conflict/uncertain/failed never clear, and a delayed ACK for another target neither clears nor holds this one. Its routine notes (accepted or prepared and waiting, pending in the inbox, delivered with the draft cleared) are quiet, logged without a toast, and the selected Manager's first exact evidence lights the box's delivered cue; a released, refused, conflicting, uncertain or unposted Send, or a delivered one whose draft was kept, still toasts.,
   // ]
   function phoneApplyOcReceipt(record,{quiet=false}={}) {
-    const ack=ocApi.acknowledged(record), target=record.intent?.target;
+    const ack=ocApi.acknowledged(record), target=record.intent?.target, r=record.receipt;
     let note=ocSendNote(record);
     let updated=record;
+    // Routine (no toast): waiting for evidence, pending in the inbox, delivered. Stops and doubts are Dan's to see.
+    let routine=!record.releasedAt && !(record.error && record.phase === 'uncertain' && !r) && !['conflict','failed','uncertain'].includes(r?.state);
     if (ack && !record.releasedAt && !record.handledAck && target) {
+      if (target.sessionId === state.selected) sendCue?.delivered();
       let saved=null; try { saved=JSON.parse(read(KEYS.draft) || 'null'); } catch (_) {}
       let text=note;
       if (drafts && record.draftId) {
         // The draft it sent, by id: the same Manager and witness, and that draft unchanged since the Send.
         const same=state.selected === target.sessionId && mid(state.target) === target.sessionId && state.target?.witness === target.witness;
         if (same && clearSent(record.draftId,record.draftRev,record.intent.original)) text+=' Unchanged draft cleared; original retained in the journal.';
-        else { text+=' Draft/Manager changed; text retained.'; drafts.clearLive(record.draftId); }
+        else { text+=' Draft/Manager changed; text retained.'; drafts.clearLive(record.draftId); routine=false; }
       } else if (ocDraftClearable(record,{currentTarget:state.target,selected:state.selected,page:state.page,
           selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,draftValue:$('draft').value,
           selectionEpoch:state.selectionEpoch,selectionMarker:state.selectionMarker,storedSelectionMarker:read(KEYS.selectionMarker),boot:state.bootDraft,saved})) {
         try {
           saveDraft(''); $('draft').value=''; state.draftRevision++; drafts?.setText(drafts.activeId(),''); fitDraft();
           text+=' Unchanged draft cleared; original retained in the journal.';
-        } catch (e) { text+=' Draft could not be saved as cleared: '+e.message+'; text retained.'; }
-      } else text+=' Draft/Manager changed; text retained.';
+        } catch (e) { text+=' Draft could not be saved as cleared: '+e.message+'; text retained.'; routine=false; }
+      } else { text+=' Draft/Manager changed; text retained.'; routine=false; }
       updated=ocApi.save({...record,handledAck:true,note:text});
       note=text;
     } else if (record.note !== note) {
@@ -2439,8 +2450,8 @@ const phoneManager = (() => {
     if (drafts && record.draftId && ['conflict','failed'].includes(record.receipt?.state)) drafts.mark(record.draftId,'failed',note);
     if (!quiet || ack) {
       const failure=['conflict','failed'].includes(record.receipt?.state);
-      if (target?.sessionId === state.selected) notice(note,failure);
-      else if (ack) notice((record.intent?.target?.sessionId || 'An OpenCode Manager')+': '+note,failure);
+      if (target?.sessionId === state.selected) notice(note,failure,'status',routine);
+      else if (ack) notice((record.intent?.target?.sessionId || 'An OpenCode Manager')+': '+note,failure,'status',routine);
     }
     renderJournals();
     return updated;
@@ -2468,8 +2479,12 @@ const phoneManager = (() => {
     // restores the same lock from the journal. Each backend/target holds only its own Send. R&S is a Send too: it shares
     // this hold (so it never pays for a Refine whose Send would only be refused); its Refine alone never holds anything.
     const ocPendingTarget=(backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || '')) ? state.target : null;
-    const ocHeld=ocPendingTarget ? ocPending(ocPendingTarget) : null;
-    $('send').disabled=$('refine-send').disabled=state.sending || !!pending(state.target) || !!ocHeld;
+    const ocHeld=ocPendingTarget ? ocPending(ocPendingTarget) : null, claudeHeld=pending(state.target);
+    $('send').disabled=$('refine-send').disabled=state.sending || !!claudeHeld || !!ocHeld;
+    // The box shows the same Send on its way until its acknowledgement; a busy Manager's queued steer has already arrived
+    // where it waits (its delivered cue lit), and an OpenCode conflict is an error the toast shows instead.
+    const queued=op=>op.steer && op.receipt?.queued && !op.receipt.uncertain && op.receipt.status !== 'uncertain' && !op.receipt.cancelled;
+    sendCue?.sending(state.sending || (!!claudeHeld && !queued(claudeHeld)) || (!!ocHeld && ocHeld.receipt?.state !== 'conflict'));
     const releases=$('release'); releases.replaceChildren();
     for (const op of state.journals.values()) {
       if (op.target.executionId === state.selected && !['settled','refused','released'].includes(op.state) && Date.now()-op.createdAt >= 30000) {
@@ -2500,7 +2515,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneApplyReceipt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Matches exact durable host UUID/generation/original/submitted evidence; only ACK or safe queued steer clears an unchanged same-Manager draft after verified persistence, including exact restored text on reload, never after release.,
+  //   comment=Matches exact durable host UUID/generation/original/submitted evidence; only ACK or safe queued steer clears an unchanged same-Manager draft after verified persistence, including exact restored text on reload, never after release. Its routine notes (accepted, queued, delivered with the draft cleared) are quiet, logged without a toast, and that ACK or queued steer lights the box's delivered cue; a released, cancelled, completed-without-ACK or uncertain Send, or a delivered one whose draft was kept, still toasts.,
   // ]
   function phoneApplyReceipt(op, data) {
     // A deliberate release may have landed while this read was in flight.
@@ -2521,8 +2536,11 @@ const phoneManager = (() => {
     op.note=released ? 'Released; receipt observed, never resent.' : receipt.acknowledged ? 'Delivered (exact replay ACK).' :
       receipt.cancelled ? 'Cancelled before delivery; text retained, never resent.' : queued ? 'Queued for the busy Manager at its next tool step.' :
       receipt.completed ? 'Completed; no exact ACK, text retained.' : 'Durably accepted; awaiting exact replay ACK.';
+    // Routine (no toast): accepted and waiting, queued, delivered. A stop, an uncertain receipt or a kept draft is Dan's to see.
+    let routine=!released && !receipt.cancelled && !receipt.uncertain && r.status !== 'uncertain' && (receipt.acknowledged || queued || !receipt.completed);
     saveJournal(op);
     if (!released && (receipt.acknowledged || queued) && !op.handledAck) {
+      if (op.target.executionId === state.selected) sendCue?.delivered();
       const restored=op.witness.page !== state.page;
       const same=state.selected === op.target.executionId && $('draft').value === op.original &&
         (restored || unchanged(op.witness,op.original));
@@ -2530,18 +2548,18 @@ const phoneManager = (() => {
         // The draft it sent, by id (its own revision is stored, so a reload changes nothing): same Manager, that draft unchanged.
         if (state.selected === op.target.executionId && clearSent(op.witness.draftId,op.witness.draftRev,op.original))
           op.note+=' Unchanged draft cleared; original retained in the journal.';
-        else { op.note+=' Draft/Manager changed; text retained.'; drafts.clearLive(op.witness.draftId); }
+        else { op.note+=' Draft/Manager changed; text retained.'; drafts.clearLive(op.witness.draftId); routine=false; }
       } else if (same) {
         // Do not clobber changed persisted text from another phone tab either.
         const saved=JSON.parse(read(KEYS.draft) || 'null');
         if (saved?.executionId === state.selected && saved.text === op.original) {
           saveDraft(''); $('draft').value=''; state.draftRevision++; drafts?.setText(drafts.activeId(),''); fitDraft();
           op.note+=' Unchanged draft cleared; original retained in the journal.';
-        } else op.note+=' Stored draft differs; text retained.';
-      } else op.note+=' Draft/Manager changed; text retained.';
+        } else { op.note+=' Stored draft differs; text retained.'; routine=false; }
+      } else { op.note+=' Draft/Manager changed; text retained.'; routine=false; }
       op.handledAck=true; saveJournal(op);
     }
-    if (op.target.executionId === state.selected) notice(op.note);
+    if (op.target.executionId === state.selected) notice(op.note,false,'status',routine);
     renderJournals();
   }
   async function pollReceipts() {
@@ -2564,7 +2582,7 @@ const phoneManager = (() => {
       (live.native_state_required && !['idle','running','requires_action'].includes(native)));
   }
   async function reconnect(t, witness, original) {
-    notice('Reconnecting to '+t.title+'…');
+    notice('Reconnecting to '+t.title+'…',false,'status',true);
     let record;
     try { record=await request('/api/claude/reconnect',identity(t),{budget:60000}); }
     catch (e) {
@@ -2587,7 +2605,7 @@ const phoneManager = (() => {
         guard(witness,original);
         live={...live,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
         if (writable(live)) { state.target=live; renderState(data); state.nextList=0; return live; }
-        notice(label+' · '+(data.lifecycle || 'waiting for native readiness')+' · edit or choose another Manager to cancel this Send');
+        notice(label+' · '+(data.lifecycle || 'waiting for native readiness')+' · edit or choose another Manager to cancel this Send',false,'status',true);
       } catch (e) {
         guard(witness,original);
         if (REFUSED.has(e.status)) throw e;
@@ -2600,7 +2618,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send of one draft (the box's, or R&S's own in the background, by id) clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). It always goes to the selected Manager, from every view and while Chat shows a viewed session (the target chip says so). R&S calls it chained after its applied Refine.,
+  //   comment=Deliberate Send of one draft (the box's, or R&S's own in the background, by id) clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). It always goes to the selected Manager, from every view and while Chat shows a viewed session (the target chip says so). R&S calls it chained after its applied Refine. Its progress notes (reconnecting, waiting for readiness, the receipt's accepted/delivered) are quiet, logged without a toast: the text box shows the Send on its way until its receipt (sendCue, from that same hold); every refusal and failure still toasts.,
   // ]
   async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null) {
     // Always the selected Manager (state.target): a viewed session never receives Send, and never stops one either.
@@ -2747,7 +2765,8 @@ const phoneManager = (() => {
   }
   // Beneath a completed Refine's line, at xhigh or max: the red reminder of that costly level; the next notice replaces it.
   function remindThinking(level) {
-    const text=opcRefineCore.thinkingReminder(level); if (text) $('status').append(element('span',text,'m-think-warn'));
+    // The costly-level reminder still toasts, even under a quiet Refined/Send note.
+    const text=opcRefineCore.thinkingReminder(level); if (text) { delete $('status').dataset.toast; $('status').append(element('span',text,'m-think-warn')); }
   }
   // The passage Refine cleans: the selection, or the whole box when nothing is selected (opcRefineCore.passage).
   function refinePassage(box) { return opcRefineCore.passage(box.value,box.selectionStart,box.selectionEnd); }
@@ -2827,7 +2846,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneRefine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Genuine whole/budgeted Manager prose, or explicit no-context without target validation; a Manager change still discards; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session.,
+  //   comment=Phone Refine, one per draft in the background (jobs; drafts.js): it freezes its draft, passage and Manager, and applies a complete result to THAT draft only if it is unchanged (its own revision and text), in the box when shown, else in the stored draft (chip ✨); an edit meanwhile keeps the edits and parks the result as the draft's Use Refine result, and the version before an applied Refine stays as its Undo Refine. Genuine whole/budgeted Manager prose, or explicit no-context without target validation; a Manager change still discards; the context View shows the same request. An end-reaching replacement leaves an unhighlighted caret at the box's end and scrolls there without focusing; only a middle selection stays selected with the m-refined cue. mode 'break' (After ---) takes breakPassage instead and also lands at the end, including its preserved trailing blank space; that button shows Cancel while it runs and either button cancels. chained is RA&S's Refine (phoneRefineAndSend), of either passage: Cancel on the RA&S button, its notes marked Refine & Send, and every stop but Dan's own cancel saying nothing was sent, kept on screen as an error. Its progress and Refined notes are quiet (Status messages, no toast; the ring's pulse shows it running), its cancel and stops toast. Resolves with its outcome (applied, cancelled, failed, discarded or refused; a tap that cancels the running Refine is cancelled), so RA&S sends only an applied result. It reads the selected Manager's context from every view, also while Chat shows a viewed session.,
   // ]
   async function phoneRefine(mode, chained=false) {
     $('draft').classList.remove('m-refined');
@@ -2837,7 +2856,9 @@ const phoneManager = (() => {
     const sinceBreak=mode === 'break', button=chained ? 'refine-send' : sinceBreak ? 'refine-break' : 'refine';
     // RA&S marks its notes as its own; a stop adds that nothing was sent and stays on screen (an error) until Dan is back.
     // A note about a draft the box no longer shows starts with its colour.
-    const say=(text,error=false)=>notice(draftWho(id)+(chained ? 'Refine & Send · '+text : text),error);
+    // Its progress and success notes are quiet (Status messages, no toast: the box's ring already pulses while it refines);
+    // a backup warning riding on one makes it toast, as do a cancel and every stop.
+    const say=(text,error=false,quiet=false)=>notice(draftWho(id)+(chained ? 'Refine & Send · '+text : text),error,'status',quiet);
     const stop=(text,error=false)=>notice(draftWho(id)+(chained ? 'Refine & Send stopped · '+text+' Nothing sent.' : text),error || chained);
     const box=$('draft'), passage=sinceBreak ? breakPassage(box) : refinePassage(box), {original,usingSelection,start,end,transcription}=passage, t=state.target, selection=state.selectionRevision,
       rev=draftRev(id), omit=noContext();
@@ -2849,14 +2870,14 @@ const phoneManager = (() => {
     if (!apiKey) { setExtra('setup'); $('key').focus(); stop('Enter or import your Refine key. Reading and Send need no key.'); return 'refused'; }
     const backupNote=retainOriginal(original), controller=new AbortController();
     jobs.set(id,{controller,button}); drafts?.mark(id,'refining'); syncRefine();
-    say((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''));
+    say((omit ? 'Refining without conversation context (explicit choice)…' : 'Reading this Manager’s context…')+(backupNote ? ' '+backupNote : ''),false,!backupNote);
     try {
       const ctx=omit ? null : await refineContext(t,selection,controller.signal);
       if (controller.signal.aborted) throw new Error('Refine cancelled');
       if ((!omit && !sameManagerTarget(t)) || selection !== state.selectionRevision || !draftSame(id,rev,original))
         throw Object.assign(new Error('Manager or text changed; Refine not applied'),{discarded:true});
       const requestText=refineRequest(passage,ctx ? ctx.text : '',ctx ? historyBoundaries(ctx) : []), thinking=setting('refine_think_level','medium');
-      say((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context and your dictionary')+'…'+(backupNote ? ' '+backupNote : ''));
+      say((omit ? 'Refining without conversation context' : 'Refining with this Manager’s context and your dictionary')+'…'+(backupNote ? ' '+backupNote : ''),false,!backupNote);
       const result=await opcRefineCore.callWithRetry({provider:p,model:model(p),apiKey,thinking,
         system:requestText.system,user:requestText.user,anthropicUser:requestText.anthropicUser,routerCache:true,
         cacheKey:omit ? 'no-context' : backendOf(t) === 'opencode' ? 'opencode:'+t.sessionId : 'claude:'+(t.executionId||t.uuid),signal:controller.signal});
@@ -2880,7 +2901,7 @@ const phoneManager = (() => {
       if (drafts) { drafts.setAlt(id,original,'original'); drafts.mark(id,chained ? null : 'refined'); }
       const cache=cacheLine(result.cache); // the provider's actual cache reads/writes, never an estimate
       recordLastRefine(cache,result);
-      say((passage.sinceBreak ? 'Refined the part after the last ---.' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : ''));
+      say((passage.sinceBreak ? 'Refined the part after the last ---.' : usingSelection ? 'Refined selection.' : 'Refined.')+(cache ? ' '+cache : '')+' Full original is in Last original.'+(backupNote ? ' '+backupNote : '')+(chained ? ' Sending…' : ''),false,!backupNote);
       remindThinking(thinking);
       return 'applied';
     } catch (e) {

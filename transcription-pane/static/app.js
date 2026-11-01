@@ -82,14 +82,19 @@ const ls = {
 //   id=opc-pane@paneStatusSubjects,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=One status line with an owner: a line set while a Send/control is uncertain names its subject, and the confirming receipt replaces it (resolveStatus) unless a newer line already did; uncertainty never sticks after the evidence arrives.,
+//   comment=One status line with an owner: a line set while a Send/control is uncertain names its subject, and the confirming receipt replaces it (resolveStatus) unless a newer line already did; uncertainty never sticks after the evidence arrives. A quiet line (a routine Refine/Send progress note, never an err) goes to the status line and Status messages without a toast (status-toast.js).,
 // ]
 // `subject` ties an uncertain line to the operation it is about ('send:<uuid>', 'control:<id>').
 // Any newer line clears the tie, so evidence only ever replaces the line it is about.
+// `quiet` marks a routine Refine/Send progress note: Status messages, never a toast over the page (the text box shows a
+// Send's state instead: sendCue). An error is never quiet.
 let statusSubject = null;
-function status(msg, kind = '', subject = null) { const el = $('status'); el.textContent = msg; el.className = 'status ' + kind; statusSubject = subject; }
+function status(msg, kind = '', subject = null, quiet = false) {
+  const el = $('status'); el.textContent = msg; el.className = 'status ' + kind; statusSubject = subject;
+  el.dataset.toast = quiet && kind !== 'err' ? 'quiet' : '';
+}
 // `keep` leaves the line tied to its subject when the evidence is partial (accepted, not yet acknowledged).
-function resolveStatus(subject, msg, kind = 'ok', keep = false) { if (subject && statusSubject === subject) status(msg, kind, keep ? subject : null); }
+function resolveStatus(subject, msg, kind = 'ok', keep = false, quiet = false) { if (subject && statusSubject === subject) status(msg, kind, keep ? subject : null, quiet); }
 function kb(bytes) { return (bytes / 1024).toFixed(1) + ' KB'; }
 function utf8len(s) { return new TextEncoder().encode(s).length; }
 function utf8Tail(s, maxBytes) {
@@ -901,8 +906,31 @@ function toggleClaudeDetails(open = ls.get(K.detailsOpen, 'false') !== 'true') {
   if (button) { button.textContent = (open ? '▾' : '▸') + ' details'; button.setAttribute?.('aria-expanded', String(open)); }
 }
 
+// The text box's own Send state (status-toast.js sendCue), made on first use. A Manager target only: the legacy CodeNomad
+// Send keeps its toast and has no receipt to follow.
+let sendCue = null;
+function sendCueFor() { return sendCue ||= globalThis.opcStatusToast?.sendCue?.($('transcript')) || null; }
+// On while a Send to the selected Manager is in flight or awaits its acknowledgement: Send's own hold, less a busy Manager's
+// queued steer (already where it waits, its cue lit) and an OpenCode conflict (an error, toasted).
+function paintSendCue() {
+  const cue = sendCueFor(); if (!cue) return;
+  let on = false;
+  if (state.backend === 'claude') {
+    on = !!state.sending;
+    if (!on && state.ocManagerTarget) {
+      try { const r = openCodeManagerApi().pending(state.ocManagerTarget); on = !!r && r.receipt?.state !== 'conflict'; } catch (_) { /* no journal: no cue */ }
+    } else if (!on) {
+      const op = pendingConversationSend();
+      on = !!op && !reconnectableManager() && !(op.steer && op.receipt?.queued && !op.uncertain && !op.receipt?.cancelled);
+    }
+  }
+  cue.sending(on);
+}
+function sendCueDelivered() { sendCueFor()?.delivered(); }
+
 function renderTarget() {
   const native = state.backend === 'claude';
+  paintSendCue();
   renderClaudeLayout(native);
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
@@ -1295,6 +1323,8 @@ function showRefineRunning(ctrl) {
 function remindThinking(level) {
   const text = opcRefineCore.thinkingReminder(level), el = $('status');
   if (!text || typeof el.append !== 'function') return;
+  // The costly-level reminder still toasts, even under a quiet refined note.
+  el.dataset.toast = '';
   const line = document.createElement('span'); line.className = 'think-warn'; line.textContent = text; el.append(line);
 }
 function restoreRefineButton(label) {
@@ -1308,7 +1338,7 @@ function restoreRefineButton(label) {
 //   id=opc-pane@refine,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything.,
+//   comment=PC Refine adapter, one per draft in the background with drafts (jobs: its own Cancel/+30s deadline, the box never read-only, its complete result applied to ITS draft only if unchanged, else parked as that draft's Use Refine result; the version before it kept as Undo Refine), assembles its request through refineRequest (the Refine-context View shows the same one) and the shared provider core with live cancel/+30s on a thinking-scaled deadline (2/4/6 min); it passes the core the request's Anthropic text-block user message and a stable per-target cache key, retains context and 256 KiB selection-side guards plus full-original recovery, applies only complete output into unchanged input, and shows the provider's own reported cache reads/writes beside its cost; a completion at xhigh or max adds the red thinking reminder beneath its status. Resolves with its outcome (applied, cancelled, discarded or failed; undefined when refused before running) so RA&S (refineAndSend, mode 'send') sends only an applied result, its stops saying nothing was sent; RA&S's passage 'break' refines After ---'s passage (breakSelection) instead of the selection or everything. Its reading/refining notes and a clean refined note are quiet (Status messages, no toast); a caveat, a cancel or a failure toasts.,
 // ]
 async function refine(mode, passage) {
   // RA&S passes 'send' and its passage (a click passes its event, Alt+R nothing): a stop then adds that nothing was sent.
@@ -1344,7 +1374,7 @@ async function refine(mode, passage) {
   let doneLabel = null, outcome = 'failed';
   try {
     if (here()) await copyText(target);
-    if (here()) status('reading context…', 'info');
+    if (here()) status('reading context…', 'info', null, true);
     if (!sameRefineTarget(frozen, true)) throw new Error('Refine target/draft changed; original retained');
     const ctx = frozen.backend === 'claude' ? (frozen.noContext ? null : await buildContext(frozen, ctrl.signal)) :
       (frozen.target ? (await refreshContext(false)) : null);
@@ -1360,7 +1390,7 @@ async function refine(mode, passage) {
       + ' · output cap ' + getOutputTokens(p, model) + ' tokens (thinking may share it)'
       + (usingSel ? ' · chat history ' + kb(utf8len(history)) + ' · draft before ' + kb(utf8len(draftBefore)) + ' · after ' + kb(utf8len(draftAfter))
         + (frozen.noContext ? ' · conversation context omitted by explicit choice' : '') :
-        (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context')), 'info');
+        (ctx ? ' · context ' + kb(ctx.bytes) : frozen.backend === 'claude' ? ' · conversation context omitted by explicit choice' : ' · no context')), 'info', null, true);
     const res = await callWithRetry(p, model, apiKey, request.system, request.user, ctrl, request.anthropicUser, refineCacheKey(frozen)), think = getThink();
     // With drafts, an edit to this draft while it ran (the target unchanged) is no failure: the edits stay and the
     // finished result is parked below; a changed target, page or backend still fails the revalidation.
@@ -1392,7 +1422,7 @@ async function refine(mode, passage) {
       } else try { drafts.setText(id, next); } catch (_) { draftSaved = false; }
       if (drafts) try { drafts.setAlt(id, full, 'original'); drafts.mark(id, chained ? null : 'refined'); } catch (_) { draftSaved = false; }
       status(who() + '✨ refined ✓ · original ' + (drafts ? 'kept with the draft (hold its chip: Undo Refine)' : 'in recovery') + (copied || !here() ? '' : ' · clipboard unavailable')
-        + (draftSaved ? '' : ' · refined draft NOT saved; keep page open/save externally'), draftSaved ? 'ok' : 'err');
+        + (draftSaved ? '' : ' · refined draft NOT saved; keep page open/save externally'), draftSaved ? 'ok' : 'err', null, draftSaved && (copied || !here()));
       remindThinking(think);
       doneLabel = sinceBreak ? '✓ Refined after ---' : usingSel ? '✓ Replaced selection' : '✓ Refined'; outcome = 'applied';
     }
@@ -1561,11 +1591,12 @@ function renderOpenCodeManager(fresh=false) {
 //   id=opc-pane@applyOpenCodeSendReceipt,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Exact native pending/delivered evidence can clear only the unchanged desktop page/target/draft plus exact persisted selection/draft markers (with drafts: the sent draft by id and its own revision, wherever the box is now); originals and old-target journals stay retained, never a reload clear or a second Send.,
+//   comment=Exact native pending/delivered evidence can clear only the unchanged desktop page/target/draft plus exact persisted selection/draft markers (with drafts: the sent draft by id and its own revision, wherever the box is now); originals and old-target journals stay retained, never a reload clear or a second Send. For the selected Manager it lights the box's delivered cue; its note is quiet (no toast) when the draft cleared, and toasts when the draft was kept.,
 // ]
 function applyOpenCodeSendReceipt(record) {
   const api=openCodeManagerApi();
   if (!api.acknowledged(record) || record.handledAck) return record;
+  if (api.same(record.intent.target,state.ocManagerTarget)) sendCueDelivered();
   const original=record.intent.original, frozen=record.frozen;
   let note='Exact '+record.receipt.state+' receipt · original retained';
   // With drafts the sent draft's own revision is the witness (a switch rewrites the page's saved-draft marker).
@@ -1581,7 +1612,7 @@ function applyOpenCodeSendReceipt(record) {
   if (drafts && frozen?.draftId && !/draft cleared/.test(note)) drafts.clearLive(frozen.draftId);
   record=api.save({...record,handledAck:true,note});
   if (api.same(record.intent.target,state.ocManagerTarget) && frozen?.targetRevision === state.targetRevision)
-    status('OpenCode '+note,'ok','opencode:'+record.operationId);
+    status('OpenCode '+note,'ok','opencode:'+record.operationId,/draft cleared/.test(note));
   return record;
 }
 // @beacon[
@@ -1612,7 +1643,9 @@ async function sendOpenCodeManager(id=drafts ? drafts.activeId() : null) {
     executing=true; drafts?.mark(id,'sending');
     const result=await api.execute(record);
     if (api.acknowledged(result)) applyOpenCodeSendReceipt(result);
-    else status(draftWho(id)+'OpenCode Send '+(result.receipt?.state || 'uncertain')+' · full original retained; querying this id only','info','opencode:'+result.operationId);
+    // Accepted or prepared is waiting for its evidence (the box shows it on its way); anything else is Dan's to see.
+    else status(draftWho(id)+'OpenCode Send '+(result.receipt?.state || 'uncertain')+' · full original retained; querying this id only','info','opencode:'+result.operationId,
+      ['accepted','prepared'].includes(result.receipt?.state));
   } catch (e) { if (!executing) drafts?.mark(id,'failed','OpenCode Send: '+e.message); status(draftWho(id)+'OpenCode Send: '+e.message+' · draft retained; any saved intent is query-only','err'); }
   finally { state.sending=false; renderTarget(); }
 }
@@ -2445,13 +2478,17 @@ function applyClaudeSendReceipt(op, data) {
     op.receipt.cancelled ? 'cancelled before delivery (an interrupt dropped it); never resent' :
     queued ? 'queued: Claude Code hands it to the Manager at its next tool step' : 'durably accepted; awaiting exact replay ACK';
   saveClaudeJournal(K.claudeSend, op);
-  // Durable acceptance is confirming evidence: an "uncertain" line about this Send gives way.
+  // Durable acceptance is confirming evidence: an "uncertain" line about this Send gives way. Waiting and queued are routine
+  // (quiet: Status messages, no toast; the box shows the Send on its way).
   if (!op.acknowledged) resolveStatus('send:'+op.messageUuid, queued ?
     'Queued for the Manager: it lands at its next tool step (one long-running command delays it until that command ends) · not resent' :
-    'Manager Send accepted by the host (durable receipt); awaiting its replay ACK · draft retained', 'ok', true);
+    'Manager Send accepted by the host (durable receipt); awaiting its replay ACK · draft retained', 'ok', true,
+    !op.uncertain && !op.receipt.cancelled && !op.receipt.completed);
   // A queued steer is held by Claude Code itself, so its unchanged draft clears now; a plain
   // Send's draft still waits for the exact replay ACK.
   if ((op.acknowledged || queued) && !op.handledAck) {
+    // Delivered (or queued where the busy Manager takes it): the box's cue, for the Manager it is showing.
+    if (state.backend === 'claude' && !state.ocManagerTarget && state.claudeTarget?.executionId === op.target.executionId) sendCueDelivered();
     let saved = true; try { ls.set(K.lastSent,op.submitted); } catch (_) { saved = false; }
     const unchanged = !op.draftSaveFailed && sameRefineTarget(op.frozen,true) && draftText(op.frozen?.draftId) === op.original;
     if (saved && unchanged) {
@@ -2469,9 +2506,11 @@ function applyClaudeSendReceipt(op, data) {
     // Supplemental clipboard work cannot delay the exact draft/target check or steal focus.
     copyText(op.submitted);
   }
+  // Delivered with its draft cleared is routine; a retained draft that WAS sent is Dan's to see.
   if (op.acknowledged) resolveStatus('send:'+op.messageUuid, (op.steer ? 'Delivered to the busy Manager at its next tool step: message ' :
     'Manager Send delivered: the host acknowledged message ')+op.messageUuid.slice(0,8)+' · '+
-    (/unchanged draft cleared/.test(op.note || '') ? 'the sent draft was cleared (↩ last sent restores it)' : 'the retained draft WAS sent — do not resend it'), 'ok');
+    (/unchanged draft cleared/.test(op.note || '') ? 'the sent draft was cleared (↩ last sent restores it)' : 'the retained draft WAS sent — do not resend it'), 'ok', false,
+    /unchanged draft cleared/.test(op.note || ''));
 }
 
 // @beacon[
@@ -2572,7 +2611,7 @@ async function awaitReconnectedManager(t, record, exact) {
 //   id=opc-pane@sendClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Manager Send flushes this tab's draft and journals full original/UUID before one POST (a busy own turn takes a steer); sleeping targets reconnect first without resending unresolved UUIDs; frozen/rebound revisions and exact ACK plus unchanged persisted original guard the clear.,
+//   comment=Manager Send flushes this tab's draft and journals full original/UUID before one POST (a busy own turn takes a steer); sleeping targets reconnect first without resending unresolved UUIDs; frozen/rebound revisions and exact ACK plus unchanged persisted original guard the clear. Its reconnecting/accepted/queued/delivered lines are quiet (no toast) while the text box shows the Send on its way (paintSendCue, from the same hold); refusals, uncertainty, warnings and a kept draft toast.,
 // ]
 async function sendClaude(id = drafts ? drafts.activeId() : null) {
   if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · draft retained','info');
@@ -2626,7 +2665,7 @@ async function sendClaude(id = drafts ? drafts.activeId() : null) {
       // Send to a sleeping/ended conversation reconnects it first. The reconnect is
       // idempotent, carries no message and is never a resend; the message below is one
       // new journaled Send to the rebounded generation.
-      status('Reconnecting to '+t.title+' …','info');
+      status('Reconnecting to '+t.title+' …','info',null,true);
       let record;
       try { record = validateReconnect(await claudeRequest('/api/claude/reconnect', claudeIdentity(t), 60000), t); }
       catch (e) {
@@ -2681,12 +2720,16 @@ async function sendClaude(id = drafts ? drafts.activeId() : null) {
     // Settings the host could not confirm never stop a Send; the receipt line says so.
     const warned = data.liveState?.settings_unverified === true && !data.liveState?.settings_mismatch ?
       ' · ⚠ settings unverified: the host could not confirm the model/thinking level (Send went through)' : '';
+    // Routine (quiet, the box shows it): durably accepted, queued or delivered with its draft cleared. A warning, an uncertain
+    // reply or a delivered Send whose draft was kept toasts.
+    const kept = op.handledAck && !/unchanged draft cleared/.test(op.note || '');
     status((steer ? (op.acknowledged ? 'Delivered to the busy Manager at its next tool step' : op.receipt?.durable ?
       'Queued for the busy Manager: it lands at its next tool step (one long-running command delays it until that command ends); draft kept until it is queued' :
       'acceptance uncertain; querying same UUID only') :
       'Manager Send receipt: '+(op.acknowledged ? 'exact replay acknowledged' : op.receipt?.durable ?
       'durably accepted; draft kept until exact replay ACK' : 'acceptance uncertain; querying same UUID only'))+warned,op.receipt?.durable ? 'ok' : 'err',
-      op.acknowledged ? null : 'send:'+op.messageUuid);
+      op.acknowledged ? null : 'send:'+op.messageUuid,
+      !!op.receipt?.durable && !warned && !kept && !op.uncertain && !op.receipt.cancelled && (op.acknowledged || !op.receipt.completed));
   } catch (e) {
     if (op) {
       op.refused = [400,403,404,405,409,413].includes(e.status); op.uncertain = !op.refused; op.error = e.message;

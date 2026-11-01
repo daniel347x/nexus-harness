@@ -1,0 +1,266 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>The Send state on the edit box, not a toast over the conversation — actual /m modules with drafts, inert host, OpenCode and provider, 428×751</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
+<script>
+// Manager-Session-244: the routine Refine and Send notes (reading context, refining, refined, accepted, waiting for the
+// acknowledgement, queued, delivered) popped a toast over the conversation Dan was reading. They now go only to the status
+// node and Status messages, and the text box itself shows a Send on its way (data-send-state="sending": light dashes along
+// its inner bottom edge) until the Manager's acknowledgement or a busy Manager's queued steer, then "delivered" (a green edge)
+// a moment, then nothing; errors and anything Dan must act on still toast. The draft's colour ring and its refining pulse are
+// never touched. The actual m.html/m.css/m.js with drafts.js/drafts.css and status-toast.js/.css at Dan's 428×751; the Claude
+// host, OpenCode and the Refine provider are inert fixtures (each provider call held until answered). Every toast shown is
+// recorded by an observer on the toast itself. The code before this rule fails: its routine notes toast and the box has no
+// data-send-state.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what,n=240)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw Error(what+' did not settle');};
+  const section=async(name,fn)=>{try{await fn();}catch(e){record(name+' · stopped: '+(e.message||e),false);
+    const s=window.ssFixture?.api?.state;if(s?.refineAbort){s.refineAbort.abort();await until(()=>!s.refineAbort&&!s.sending,'the stopped section’s Refine').catch(()=>{});}}};
+  try{
+    if(innerWidth!==428||innerHeight!==751){window.deviceRequest={width:428,height:751,mobile:true,token:'ss'};await until(()=>window.deviceApplied==='ss','phone metrics');}
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,css,draftsCss,toastCss,...scripts]=await Promise.all(['m.html','m.css','drafts.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      'tool-reading.js','seen-latest.js','manager-order.js','status-toast.js','opencode-manager.js','drafts.js','m.js'].map(read));
+    const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const fx=window.ssFixture={errors:[],requests:[],unknown:[],calls:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:false,claudeBusy:false,
+      claudeRefuse:false,claudeLose:false,intentPosts:[],sendPosts:[],ops:new Map(),seq:0,ocHold:false,toasts:[],states:[]};
+    const manager=(n,title)=>{const uuid=n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
+      return {source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
+        scopes:[{label:'main',scopeRef:'main-'+n}],title,createdAt:'2026-10-30T04:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};};
+    const A=manager('1','Manager-Session-301');
+    const SID='ses_'+'a'.repeat(12)+'A'.repeat(14),WIT='a'.repeat(64);
+    fx.O={id:SID,kind:'manager',role:'Manager',backend:'opencode',manager:true,title:'Manager-Session-299-a',agent:'manager',
+      model:'openrouter/deepseek/flash#medium',createdAt:'2026-10-30T03:00:00Z',busy:false,directory:'/w/manager-sessions'};
+    const rows=n=>Array.from({length:n},(_,i)=>({seq:i,kind:i%2?'assistant':'user',uuid:'event-'+i,recordRef:'record-'+i,scope:'main',calls:[],partial:false,
+      text:'TURN-'+i+' '+('A line of the conversation. ').repeat(8)}));
+    const mock=`{
+      const fx=parent.ssFixture;
+      addEventListener('error',e=>fx.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fx.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map([['refine_anthropic_api_key','fixture-key']]);
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
+      Object.defineProperty(navigator,'wakeLock',{configurable:true,value:{request:()=>Promise.resolve({released:false,release(){return Promise.resolve();}})}});
+      const rect=Element.prototype.getBoundingClientRect,layoutY=()=>document.scrollingElement?.scrollTop||0;
+      const vv=new EventTarget();Object.assign(vv,{offsetTop:0,offsetLeft:0,width:innerWidth,height:innerHeight,scale:1});
+      Object.defineProperty(vv,'pageTop',{get:()=>layoutY()+vv.offsetTop});
+      Element.prototype.getBoundingClientRect=function(){const r=rect.call(this);return new DOMRect(r.x,r.y-vv.offsetTop,r.width,r.height);};
+      for(const key of ['scrollY','pageYOffset'])Object.defineProperty(window,key,{configurable:true,get:()=>vv.pageTop});
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
+      window.__vv=(height,top=0)=>{vv.width=innerWidth;vv.height=height;vv.offsetTop=top;vv.dispatchEvent(new Event('resize'));vv.dispatchEvent(new Event('scroll'));};
+      const managers=${JSON.stringify([A])},byRef=k=>managers.find(m=>[m.targetRef,m.executionId,m.sessionRef].includes(k));
+      const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x}),oc=x=>({schemaVersion:1,backend:'opencode',...x});
+      const target=()=>({backend:'opencode',sessionId:'${SID}',witness:'${WIT}'});
+      const id=m=>({targetRef:m.targetRef,executionId:m.executionId,generation:1,uuid:m.uuid});
+      window.fetch=async(url,options={})=>{
+        url=String(url);fx.requests.push([url,options.method||'GET']);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null,now=Date.now()/1000;
+        let data;
+        if(u.pathname==='/api/claude/sessions')data=env({sessions:managers,hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/claude/events'){const m=byRef(q.sessionRef);
+          data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:m.executionId,generation:1,fileEpoch:'epoch',
+            events:q.cursor||q.fromSeq==='9007199254740991'?[]:${JSON.stringify(rows(12))},eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});}
+        else if(u.pathname==='/api/claude/state')data=env({...byRef(q.executionId),liveState:{native_session_state:fx.claudeBusy?'running':'idle',primary_turn_open:fx.claudeBusy,
+          settings_unverified:false,controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
+        else if(u.pathname==='/api/claude/context'){const m=byRef(q.targetRef),text='[USER] An earlier message\\n[ASSISTANT] An earlier reply';
+          data=env({status:'stored',source:'host',targetRef:m.targetRef,targetRevision:Number(q.targetRevision),executionId:m.executionId,generation:1,
+            text,bytes:new TextEncoder().encode(text).length,turns:2,historyMode:q.historyMode||'whole',historyBoundaries:[]});}
+        else if(u.pathname==='/api/claude/send'){fx.claudePosts.push(body);
+          if(fx.claudeRefuse)return json({error:'refused by the fixture host'},409);
+          const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
+            durable:true,acknowledged:fx.claudeAck,queued:false,status:fx.claudeAck?'acknowledged':'accepted'};
+          fx.claudeReceipts.set(body.messageUuid,receipt);
+          if(fx.claudeLose)throw new TypeError('Failed to fetch (the fixture lost the reply)');
+          data=env({...id(byRef(body.executionId)),receipt:{...receipt}});}
+        else if(u.pathname==='/api/claude/receipt'){const r=fx.claudeReceipts.get(q.messageUuid);data=env({...id(byRef(q.executionId)),receipt:r?{...r}:null});}
+        else if(u.pathname==='/api/claude/control-receipt')data=env({...id(byRef(q.executionId)),controlReceipt:null});
+        else if(u.pathname==='/api/usage')return json({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'},403);
+        else if(u.pathname==='/api/opencode/programs')data=oc({status:'complete',sessions:[fx.O],observedAt:now});
+        else if(u.pathname==='/api/opencode/manager')data=oc({target:target(),sessionId:'${SID}',title:fx.O.title,agent:'manager',model:fx.O.model,
+          directory:fx.O.directory,createdAt:fx.O.createdAt,busy:false,observedAt:now,capabilities:{send:true,control:true,context:true},context:null});
+        else if(u.pathname==='/api/opencode/activity')data=oc({status:'complete',observedAt:now,active:[],sessions:[]});
+        else if(u.pathname==='/api/opencode/events')data=oc({source:'opencode',sessionRef:q.id,scopeRef:'main',fileEpoch:'oc-epoch',busy:false,observedAt:now,runningCalls:[],
+          events:q.cursor?[]:[{seq:1,kind:'user',text:'OpenCode prompt',uuid:'u1',recordRef:'r1',scope:'main',calls:[],thinking:[],partial:false,time:now-60},
+            {seq:2,kind:'assistant',text:'OPENCODE_ANSWER',uuid:'u2',recordRef:'r2',scope:'main',calls:[],thinking:[],partial:false,time:now-30}],
+          eventUpdates:[],deltaCursor:'oc-delta',hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/opencode/intent'){fx.intentPosts.push(body);
+          if(!fx.ops.has(body.operationId)){fx.seq++;fx.ops.set(body.operationId,{operationId:body.operationId,intent:body,kind:body.kind,state:'prepared',
+            nativeId:'msg_'+String(fx.seq).padStart(12,'0')+'S'+String(fx.seq).padStart(13,'0'),acceptedAt:now,acknowledged:false});}
+          data=oc({...fx.ops.get(body.operationId)});}
+        else if(u.pathname==='/api/opencode/send'){fx.sendPosts.push(body);const rec=fx.ops.get(body.operationId);
+          Object.assign(rec,fx.ocHold?{state:'accepted',acknowledged:false}:{state:'delivered',acknowledged:true,detail:'Exact native delivered evidence'});data=oc({...rec});}
+        else if(u.pathname==='/api/opencode/receipt'){const rec=fx.ops.get(q.operationId);if(!rec)return json(oc({error:'missing'}),404);data=oc({...rec});}
+        else{fx.unknown.push(url);throw Error('No real transport permitted: '+url);}
+        return json(data);
+      };
+    }`;
+    const coreStub=`{
+      const fx=parent.ssFixture,core=opcRefineCore;
+      window.opcRefineCore={...core,callWithRetry:options=>new Promise((resolve,reject)=>{
+        fx.calls.push({options,resolve,reject});
+        options.signal?.addEventListener('abort',()=>reject(Object.assign(new Error('Refine canceled.'),{userCanceled:true})),{once:true});
+      })};
+    }`;
+    const frame=document.getElementById('phone');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'\n'+draftsCss+'\n'+toastCss+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,5),coreStub,...scripts.slice(5,-1),app+'\nparent.ssFixture.api=phoneManager;']
+        .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);await until(()=>fx.api,'phone start');
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft');
+    const chip=key=>el('managers').querySelector('[data-execution-id="'+key+'"]');
+    await until(()=>el('managers').children.length===2,'two Manager chips');
+    chip(A.executionId).click();await until(()=>api.state.target?.executionId===A.executionId&&el('messages').querySelectorAll('article').length>=6,'Manager A');
+    // Every toast the page shows, as Dan would see it; every Send state the box wears.
+    const toast=d.querySelector('.pane-toast');
+    new w.MutationObserver(()=>{if(toast.dataset.visible==='true')fx.toasts.push({text:el('status').textContent,error:toast.dataset.error==='true'});})
+      .observe(toast,{attributes:true,attributeFilter:['data-visible']});
+    new w.MutationObserver(()=>fx.states.push(box.dataset.sendState||'')).observe(box,{attributes:true,attributeFilter:['data-send-state']});
+    const edit=async text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));await sleep(30);};
+    const status=()=>el('status').textContent;
+    const settle=()=>until(()=>!api.state.refineAbort&&!api.state.sending,'Refine/Send settle');
+    const held=async n=>{await until(()=>fx.calls.length>=n,'provider call '+n);return fx.calls[n-1];};
+    const answer=(call,text)=>call.resolve({text,cost:0.001,estimated:true,cache:{read:0,write:0}});
+    const ras=async(mode='refine')=>{el('refine-send').click();await until(()=>!el('ras-menu').hidden,'the RA&S choices');el(mode==='refine'?'ras-refine':'ras-break').click();};
+    const logged=()=>[...d.querySelectorAll('.pane-status-log .pane-status-entry')].map(n=>n.textContent);
+    const cs=()=>w.getComputedStyle(box);
+    // The ring: the box's border colour and box-shadow (drafts.css), its draft colour and name; the geometry the keyboard shell relies on.
+    const ring=()=>({draft:box.dataset.draftColor,color:box.style.getPropertyValue('--dr-box'),border:cs().borderTopColor,shadow:cs().boxShadow});
+    const geometry=()=>{const r=box.getBoundingClientRect();return [r.left,r.top,r.width,r.height,box.clientWidth,box.clientHeight,cs().paddingBottom,cs().paddingRight].map(x=>typeof x==='number'?Math.round(x*10)/10:x).join('|');};
+    const sameRing=(a,b)=>a.draft===b.draft&&a.color===b.color&&a.border===b.border&&a.shadow===b.shadow;
+    const band=()=>cs().backgroundImage;
+    const chipMark=()=>d.querySelector('.dr-chip[aria-pressed="true"]')?.dataset.mark;
+    record('actual /m markup with drafts and the status-toast module at 428×751',innerWidth===428&&innerHeight===751&&app.length>1000&&!!d.querySelector('#m-drafts .dr-chip')&&!!toast);
+
+    await section('Refine',async()=>{
+      fx.toasts.length=0;await edit('um so the release, uh, is on friday');const n=fx.calls.length;el('refine').click();const c=await held(n+1);
+      await sleep(120);
+      record('while Refine runs: its notes are in the status node, no toast over the conversation, the ring pulses and the box shows no Send ['+status()+']',
+        /^Refining with this Manager’s context/.test(status())&&fx.toasts.length===0&&box.dataset.draftRefining==='true'&&cs().animationName==='dr-box-pulse'&&!box.dataset.sendState);
+      answer(c,'The release is on Friday.');await settle();await sleep(150);
+      const log=logged();
+      record('Refined: no toast, and Status messages keeps every note ['+log.length+' notes · toasts '+JSON.stringify(fx.toasts)+']',/^Refined\./.test(status())&&fx.toasts.length===0&&
+        log.some(t=>t.includes('Reading this Manager’s context'))&&log.some(t=>t.includes('Refining with this Manager’s context'))&&log.some(t=>t.includes('Refined. ')));
+    });
+
+    await section('Send awaiting its acknowledgement',async()=>{
+      fx.toasts.length=0;fx.states.length=0;fx.claudeAck=false;
+      box.focus();await sleep(80);const before=ring(),shape=geometry(),posts=fx.claudePosts.length;
+      record('before Send: the box wears its draft ring and no Send band ['+JSON.stringify(before)+' · '+band()+']',!!before.draft&&before.shadow!=='none'&&band()==='none'&&!box.dataset.sendState);
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the Send');await settle();await sleep(150);
+      const during=ring();
+      record('posted, awaiting its ACK: the box says so (data-send-state "sending", its dashed band), Send held, the chip →, and no toast ['+status()+' · '+JSON.stringify(fx.toasts)+']',
+        box.dataset.sendState==='sending'&&/data:image\/svg\+xml/.test(band())&&el('send').disabled&&chipMark()==='sending'&&
+        status()==='Durably accepted; awaiting exact replay ACK.'&&fx.toasts.length===0&&logged().some(t=>t.includes('Durably accepted; awaiting exact replay ACK.')));
+      record('the draft ring is exactly as it was: same colour, border and box-shadow ['+JSON.stringify(during)+']',sameRing(before,during));
+      record('no layout shift: the box keeps its place, width, height and padding ['+geometry()+']',geometry()===shape);
+      await sleep(3300);await api.pollReceipts();await sleep(100);
+      record('no timer ends the wait: three seconds and a receipt poll later it still says on its way, and still no toast',box.dataset.sendState==='sending'&&fx.toasts.length===0&&el('send').disabled);
+      const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
+      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the delivered cue');await sleep(400);
+      const delivered=ring();
+      record('the exact ACK observed: the box turns to "delivered" (its green edge), the draft cleared, Send open, still no toast ['+status()+']',
+        box.dataset.sendState==='delivered'&&/linear-gradient/.test(band())&&box.value===''&&!el('send').disabled&&fx.toasts.length===0&&
+        /^Delivered \(exact replay ACK\)\. Unchanged draft cleared/.test(status())&&logged().some(t=>t.startsWith('Delivered (exact replay ACK)')||t.includes('Delivered (exact replay ACK)')));
+      await until(()=>!box.dataset.sendState,'the cue ending',200);await sleep(300);
+      record('a moment later nothing: no band, and the ring is the box’s own draft’s, the same with and without the cue ['+fx.states.join('→')+']',
+        band()==='none'&&sameRing(delivered,ring())&&fx.states.join('→')==='sending→delivered→'&&fx.toasts.length===0);
+    });
+
+    await section('RA&S from one draft while writing in another',async()=>{
+      fx.toasts.length=0;fx.states.length=0;
+      await edit('first thread raw words');const yellow=d.querySelector('.dr-chip[aria-pressed="true"]')?.dataset.id;
+      let n=fx.calls.length;await ras('refine');const c=await held(n+1);
+      d.querySelector('#m-drafts .dr-add').click();await sleep(120);await edit('second thread, dictating');
+      const other=ring(),posts=fx.claudePosts.length;
+      answer(c,'First thread, refined.');await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send');await settle();await sleep(200);
+      record('the first draft’s RA&S sends from the background: the box (another draft) shows that Send on its way, its own ring untouched, no toast ['+
+        JSON.stringify([status(),other.draft,ring().draft,fx.toasts])+']',box.dataset.sendState==='sending'&&sameRing(other,ring())&&
+        d.querySelector('.dr-chip[data-id="'+yellow+'"]')?.dataset.mark==='sending'&&fx.toasts.length===0&&box.value==='second thread, dictating');
+      n=fx.calls.length;el('refine').click();const c2=await held(n+1);await sleep(150);
+      record('this draft refining meanwhile: its ring pulses (the same animation) and the band stays, the two side by side ['+cs().animationName+' · '+band().slice(0,40)+']',
+        box.dataset.draftRefining==='true'&&cs().animationName==='dr-box-pulse'&&box.dataset.sendState==='sending'&&/data:image\/svg\+xml/.test(band()));
+      const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
+      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the delivered cue');
+      record('its ACK: delivered on the box, this draft’s text and pulse untouched, no toast',box.value==='second thread, dictating'&&box.dataset.draftRefining==='true'&&
+        cs().animationName==='dr-box-pulse'&&fx.toasts.length===0);
+      el('refine').click();await settle();await sleep(150);
+      record('its own Refine cancelled: that one still toasts (text kept), as before ['+JSON.stringify(fx.toasts.at(-1))+']',fx.toasts.some(t=>/Refine cancelled; text kept\./.test(t.text)));
+      await until(()=>!box.dataset.sendState,'the cue ending',200);await edit('');await sleep(100);
+    });
+
+    await section('busy Manager: queued steer',async()=>{
+      fx.toasts.length=0;fx.claudeBusy=true;await sleep(50);await edit('steer this in');const posts=fx.claudePosts.length;
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the steer');await settle();await sleep(150);
+      record('a busy Manager takes a steer: on its way on the box, no toast',fx.claudePosts.at(-1).steer===true&&box.dataset.sendState==='sending'&&fx.toasts.length===0);
+      const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{queued:true,status:'queued'});
+      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the queued cue');
+      record('queued for the busy Manager: the box says delivered (it is where it waits), the draft cleared, no toast ['+status()+']',
+        /^Queued for the busy Manager at its next tool step\. Unchanged draft cleared/.test(status())&&box.value===''&&fx.toasts.length===0);
+      Object.assign(receipt,{acknowledged:true,delivered:true,status:'delivered'});await api.pollReceipts();await sleep(100);
+      record('…and its later delivery adds no toast',fx.toasts.length===0&&/^Delivered \(exact replay ACK\)/.test(status()));
+      fx.claudeBusy=false;await until(()=>!box.dataset.sendState,'the cue ending',200);
+    });
+
+    await section('errors still toast',async()=>{
+      fx.toasts.length=0;await edit('');await ras('refine');await settle();await sleep(150);
+      record('RA&S on an empty box: its stop is an error toast, the box shows no Send ['+JSON.stringify(fx.toasts)+']',
+        fx.toasts.some(t=>t.error&&t.text==='Refine & Send stopped · Nothing to Refine. Nothing sent.')&&!box.dataset.sendState);
+      d.querySelector('.pane-toast-dismiss').click();fx.toasts.length=0;fx.claudeRefuse=true;await edit('refuse this one');let posts=fx.claudePosts.length;
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the refused Send');await settle();await sleep(150);fx.claudeRefuse=false;
+      record('a refused Send: an error toast, the text kept, no band ['+JSON.stringify(fx.toasts)+']',fx.toasts.some(t=>t.error&&/^Host refused: /.test(t.text))&&
+        box.value==='refuse this one'&&!box.dataset.sendState&&!el('send').disabled);
+      d.querySelector('.pane-toast-dismiss').click();fx.toasts.length=0;fx.claudeLose=true;posts=fx.claudePosts.length;
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the uncertain Send');await settle();await sleep(150);fx.claudeLose=false;
+      record('a lost reply: the uncertainty is an error toast, and the box keeps saying it is on its way (its receipt is still awaited) ['+JSON.stringify(fx.toasts)+']',
+        fx.toasts.some(t=>t.error&&/Reply uncertain; querying same UUID only/.test(t.text))&&box.dataset.sendState==='sending');
+      const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
+      fx.toasts.length=0;await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the delivered cue after the lost reply');
+      record('its receipt found: delivered on the box, and that evidence raises no toast',fx.toasts.length===0&&box.value==='');
+      await until(()=>!box.dataset.sendState,'the cue ending',200);
+    });
+
+    await section('keyboard up and maximized',async()=>{
+      fx.claudeAck=false;await edit('keyboard words');box.focus();w.__vv(411,340);await sleep(300);
+      const shell=d.body.dataset.thumb==='on',upShape=geometry(),upRing=ring(),posts=fx.claudePosts.length;
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'the keyboard-up Send');await settle();await sleep(200);
+      record('keyboard up (the shell on): the band shows, the box neither moves nor resizes, the ring the same ['+[shell,upShape,geometry()].join(' / ')+']',
+        shell&&box.dataset.sendState==='sending'&&/data:image\/svg\+xml/.test(band())&&geometry()===upShape&&sameRing(upRing,ring()));
+      el('draft-max').click();await sleep(250);
+      record('maximized: the same band on the big box',d.body.dataset.maximized==='draft'&&/data:image\/svg\+xml/.test(band()));
+      el('draft-max').click();await sleep(200);box.blur();w.__vv(751,0);await sleep(250);
+      const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
+      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','delivered');await until(()=>!box.dataset.sendState,'the cue ending',200);
+    });
+
+    await section('OpenCode Manager',async()=>{
+      chip(SID).click();await until(()=>api.state.target?.backend==='opencode'&&api.state.target.witness===WIT,'the validated OpenCode Manager');
+      await until(()=>el('messages').textContent.includes('OPENCODE_ANSWER'),'its conversation');
+      fx.toasts.length=0;fx.ocHold=true;await edit('OpenCode words');const sends=fx.sendPosts.length;
+      el('send').click();await until(()=>fx.sendPosts.length===sends+1,'the OpenCode Send');await settle();await sleep(150);
+      record('an OpenCode Manager Send without its native evidence yet: on its way on the box, no toast ['+status()+']',box.dataset.sendState==='sending'&&
+        /^Accepted by the pane; waiting for exact native evidence/.test(status())&&fx.toasts.length===0&&el('send').disabled);
+      const op=[...fx.ops.values()].at(-1);Object.assign(op,{state:'delivered',acknowledged:true,detail:'Exact native delivered evidence'});fx.ocHold=false;
+      await api.pollReceipts();await until(()=>box.dataset.sendState==='delivered','the OpenCode delivered cue');
+      record('its exact native evidence: delivered on the box, the draft cleared, no toast ['+status()+']',/^Delivered \(exact native receipt\)\. Unchanged draft cleared/.test(status())&&
+        box.value===''&&fx.toasts.length===0);
+      await until(()=>!box.dataset.sendState,'the cue ending',200);
+      chip(A.executionId).click();await until(()=>api.state.target?.executionId===A.executionId,'Manager A again');
+    });
+
+    await section('reduced motion',async()=>{
+      const rules=[];for(const sheet of d.styleSheets){let list;try{list=sheet.cssRules;}catch(_){continue;}
+        for(const r of list)if(r.media&&/prefers-reduced-motion:\s*reduce/.test(r.media.mediaText))for(const inner of r.cssRules)if(/data-send-state="sending"/.test(inner.selectorText||''))rules.push(inner.style.backgroundImage);}
+      record('prefers-reduced-motion: the band is the same dashes standing still (no animateTransform) ['+rules.length+']',rules.length===1&&/svg/.test(rules[0])&&!/animateTransform/.test(rules[0]));
+    });
+
+    record('no page errors, and every request went to an inert fixture route ['+fx.errors.concat(fx.unknown).join('; ')+']',
+      !fx.errors.length&&!fx.unknown.length&&fx.requests.every(([u])=>u.startsWith('/api/')));
+  }catch(e){record(e.stack||e.message,false);}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>

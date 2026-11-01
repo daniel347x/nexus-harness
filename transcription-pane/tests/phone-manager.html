@@ -608,7 +608,8 @@
     // The status line is a fixed toast over the conversation now: no layout space, errors visibly errors, and the full
     // note kept in the page-local log behind ⋯ → Status messages. The owner node and its text/class semantics are unchanged.
     const noticeNode=el('status'),pane=d.querySelector('.pane-toast'),statusLog=d.querySelector('.pane-status-log');
-    const registerNote=async(text,error)=>{noticeNode.textContent=text;noticeNode.dataset.error=String(error);await sleep(40);};
+    // A note that toasts, as notice() writes one (it drops a quiet routine note's mark).
+    const registerNote=async(text,error)=>{delete noticeNode.dataset.toast;noticeNode.textContent=text;noticeNode.dataset.error=String(error);await sleep(40);};
     const composerBox=()=>el('composer').getBoundingClientRect(),convoBox=()=>el('conversation').getBoundingClientRect();
     const beforeLayout=[composerBox().height,convoBox().height,el('actions').getBoundingClientRect().top];
     check('the status line is a zero-layout toast over the conversation, moved out of the composer',!!pane&&pane.contains(noticeNode)&&w.getComputedStyle(pane).position==='fixed'&&
@@ -718,7 +719,7 @@
     const hBtn=el('more'),hAt=()=>Math.round(hBtn.getBoundingClientRect().top*10)/10,hTop=hAt();
     const hComposer=el('composer').getBoundingClientRect(),hConvo=el('conversation').getBoundingClientRect();
     const hPtr=(type,target=hBtn)=>target.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerId:41,pointerType:'touch',isPrimary:true}));
-    hPtr('pointerdown');el('status').textContent='A Refine or Send note\nthree lines\ntall';el('status').dataset.error='false';await sleep(40);
+    hPtr('pointerdown');delete el('status').dataset.toast;el('status').textContent='A Refine or Send note\nthree lines\ntall';el('status').dataset.error='false';await sleep(40);
     const hToast=paneToast()?.getBoundingClientRect(),hDraft=box.getBoundingClientRect(),hActions=el('actions').getBoundingClientRect();
     const hComposerHeld=el('composer').getBoundingClientRect().height,hConvoHeld=el('conversation').getBoundingClientRect().height;
     check('the note itself is a toast over the conversation, never over the dictation or its buttons, and the composer did not move ['+
@@ -1137,11 +1138,16 @@
     for (const view of ['programs','glimpse']) {
       el('view-'+view).click();await until(()=>!api.state.pollBusy);
       // A note identical to the last one never renews the toast (status-toast.js): another note first, as a real Send's would be.
-      el('status').textContent='About to send from '+view+'.';await sleep(40);
+      delete el('status').dataset.toast;el('status').textContent='About to send from '+view+'.';await sleep(40);
       edit('Sent from '+view+' 雪.');await click('send',()=>!api.state.sending&&box.value==='');
-      const sent=phoneFixture.posts.at(-1).body,top=parseFloat(toastNode.style.getPropertyValue('--toast-top')),frameBox=el(view+'-frame').getBoundingClientRect();
-      check('Send from '+view+' reaches the selected Manager with the exact request, and its note shows over '+view+'\'s frame',api.state.view===view&&
-        sent.original==='Sent from '+view+' 雪.'&&sent.executionId===A.executionId&&sent.targetRef===api.state.target.targetRef&&
+      const sent=phoneFixture.posts.at(-1).body;
+      // The Send's own delivered note is routine: the status node and Status messages, no toast; the box shows it delivered.
+      const quietSend=toastNode.dataset.visible==='false'&&/^Delivered/.test(el('status').textContent)&&box.dataset.sendState==='delivered';
+      // A note that does toast (an error, a stop) still shows over that view's frame.
+      delete el('status').dataset.toast;el('status').textContent='A note for Dan, from '+view+'.';await sleep(40);
+      const top=parseFloat(toastNode.style.getPropertyValue('--toast-top')),frameBox=el(view+'-frame').getBoundingClientRect();
+      check('Send from '+view+' reaches the selected Manager with the exact request; its delivered note raises no toast (the box shows it), and a toasting note shows over '+view+'\'s frame',api.state.view===view&&
+        sent.original==='Sent from '+view+' 雪.'&&sent.executionId===A.executionId&&sent.targetRef===api.state.target.targetRef&&quietSend&&
         toastNode.dataset.visible==='true'&&w.getComputedStyle(toastNode).display!=='none'&&top>=frameBox.top&&top<frameBox.bottom);
     }
     targetChip.click();await until(()=>!api.state.pollBusy);

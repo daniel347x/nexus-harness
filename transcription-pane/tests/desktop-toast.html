@@ -52,6 +52,28 @@
     log.querySelector('header button').click();statusNode.textContent='';statusNode.className='status';
     check('the same status node, its text and its class authority survived every toast (app.js subjects/resolveStatus are its own)',el('status')===statusNode&&
       toast.contains(statusNode)&&statusNode.className==='status'&&statusNode.textContent==='');
+    // A routine Send/Refine note, as app.js status(…, quiet) writes it: the status line and the log, never a toast.
+    let shown=0;new w.MutationObserver(()=>{if(toast.dataset.visible==='true')shown++;}).observe(toast,{attributes:true,attributeFilter:['data-visible']});
+    const routine='Manager Send receipt: durably accepted; draft kept until exact replay ACK';
+    statusNode.dataset.toast='quiet';await setStatus(routine,'ok');
+    check('a quiet routine note (data-toast="quiet") stays in the status node and goes to the log, and no toast shows',
+      shown===0&&toast.dataset.visible==='false'&&statusNode.textContent===routine&&[...log.querySelectorAll('.pane-status-entry')].some(n=>n.textContent.includes(routine)));
+    statusNode.dataset.toast='';await setStatus('Manager Send not submitted: refused · draft retained','err');
+    check('an error after it still toasts, sticky and red',shown===1&&toast.dataset.visible==='true'&&toast.dataset.error==='true');
+    toast.querySelector('.pane-toast-dismiss').click();statusNode.textContent='';statusNode.className='status';
+    // The box's Send band on the actual #transcript, with the draft ring as app.js paints it (drafts.css).
+    const box=el('transcript'),cs=()=>w.getComputedStyle(box);
+    box.style.setProperty('--dr-box','#22c7e8');box.dataset.draftColor='cyan';await sleep(400);
+    const ringOf=()=>[cs().borderTopColor,cs().boxShadow].join(' / '),ring=ringOf(),shape=geo();
+    box.dataset.sendState='sending';await sleep(400);
+    check('desktop: a Send on its way shows the dashed band inside the box, the cyan ring and every editor geometry unchanged ['+ring+' | '+ringOf()+']',
+      /data:image\/svg\+xml/.test(cs().backgroundImage)&&cs().backgroundPositionY==='100%'&&ringOf()===ring&&geo()===shape&&/rgb\(34, 199, 232\)/.test(ring));
+    box.dataset.sendState='delivered';await sleep(400);
+    check('delivered: the solid green edge, the ring and geometry unchanged',/linear-gradient/.test(cs().backgroundImage)&&ringOf()===ring&&geo()===shape);
+    box.dataset.draftRefining='true';box.dataset.sendState='sending';await sleep(200);
+    check('a refining draft keeps its own pulse while the band shows ['+cs().animationName+']',cs().animationName==='dr-box-pulse'&&/data:image\/svg\+xml/.test(cs().backgroundImage));
+    delete box.dataset.sendState;delete box.dataset.draftRefining;await sleep(400);
+    check('the cue gone: no band, the ring as it was',cs().backgroundImage==='none'&&ringOf()===ring&&geo()===shape);
     check('no transport was attempted and the actual page had no uncaught errors'+(w.desktopToastFixture.errors.length?' ['+w.desktopToastFixture.errors.join('; ')+']':''),
       (w.performance?.getEntriesByType('resource')||[]).filter(e=>e.name.includes('/api/')).length===0&&w.desktopToastFixture.errors.length===0);
   }catch(e){checks.push({name:e.message,passed:false});}

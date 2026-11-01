@@ -28,6 +28,20 @@
 .pane-status-entry time { display: block; color: #b8c2d4; font-size: 12px; }
 :is(#status-history, #m-status-history)[data-error="true"] { color: #ff9f95; }
 #status-history { margin-left: auto; }
+/* The text box's own Send state (status-toast.js sendCue), in place of the routine Send toasts: light dashes marching along
+   the box's inner bottom edge while a Send is on its way (pressed, posted, awaiting its acknowledgement), then a solid green
+   edge a moment once it is delivered or queued for a busy Manager. Only a background layer inside the border: the draft's
+   colour ring (border-color and box-shadow) and its refining pulse (an animation, drafts.css) are never touched, and no text,
+   width or height moves. The march is the SVG's own animation, so it can never replace the pulse; reduced motion: still. */
+:is(#m-draft, #transcript)[data-send-state] { background-attachment: scroll; background-position: 0 100%; }
+:is(#m-draft, #transcript)[data-send-state="sending"] { background-repeat: repeat-x; background-size: 24px 4px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='4'%3E%3Cg fill='%23e3ecfc'%3E%3Crect x='-24' width='13' height='4'/%3E%3Crect width='13' height='4'/%3E%3CanimateTransform attributeName='transform' type='translate' from='0 0' to='24 0' dur='.9s' repeatCount='indefinite'/%3E%3C/g%3E%3C/svg%3E"); }
+:is(#m-draft, #transcript)[data-send-state="delivered"] { background-repeat: no-repeat; background-size: 100% 4px;
+  background-image: linear-gradient(#3fcf6a, #3fcf6a); }
+@media (prefers-reduced-motion: reduce) {
+  :is(#m-draft, #transcript)[data-send-state="sending"] {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='4'%3E%3Crect width='13' height='4' fill='%23e3ecfc'/%3E%3C/svg%3E"); }
+}
 :root[data-glare="on"] .pane-toast { color: #fff; font-size: 14.5px; }
 :root[data-glare="on"] .pane-status-log { color: #fff; font-size: 15px; }
 :root[data-glare="on"] .pane-status-entry time { color: #f1f4f9; font-size: 13px; }
