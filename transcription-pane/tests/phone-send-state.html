@@ -174,11 +174,12 @@
       fx.toasts.length=0;fx.states.length=0;
       await edit('first thread raw words');const yellow=d.querySelector('.dr-chip[aria-pressed="true"]')?.dataset.id;
       let n=fx.calls.length;await ras('refine');const c=await held(n+1);
-      d.querySelector('#m-drafts .dr-add').click();await sleep(120);await edit('second thread, dictating');
+      // The box's ring eases to the new draft's colour over .25 s (m.css): measured once it has settled.
+      d.querySelector('#m-drafts .dr-add').click();await sleep(120);await edit('second thread, dictating');await sleep(400);
       const other=ring(),posts=fx.claudePosts.length;
       answer(c,'First thread, refined.');await until(()=>fx.claudePosts.length===posts+1,'the RA&S Send');await settle();await sleep(200);
       record('the first draft’s RA&S sends from the background: the box (another draft) shows that Send on its way, its own ring untouched, no toast ['+
-        JSON.stringify([status(),other.draft,ring().draft,fx.toasts])+']',box.dataset.sendState==='sending'&&sameRing(other,ring())&&
+        JSON.stringify([status(),box.dataset.sendState,d.querySelector('.dr-chip[data-id="'+yellow+'"]')?.dataset.mark,other,ring(),fx.toasts])+']',box.dataset.sendState==='sending'&&sameRing(other,ring())&&
         d.querySelector('.dr-chip[data-id="'+yellow+'"]')?.dataset.mark==='sending'&&fx.toasts.length===0&&box.value==='second thread, dictating');
       n=fx.calls.length;el('refine').click();const c2=await held(n+1);await sleep(150);
       record('this draft refining meanwhile: its ring pulses (the same animation) and the band stays, the two side by side ['+cs().animationName+' · '+band().slice(0,40)+']',
