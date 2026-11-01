@@ -76,7 +76,7 @@
     const session='opencode:ses_note_review',keys=[],make=(id,kind)=>{
       const key='item:'+session+'@'+id;keys.push(key);
       S.items[key]={entry:{kind,role:'assistant',tool:'Read',status:'stored',availability:'full',excerpt:'Review queue '+id,time:1760000000},
-        body:kind==='call'?{kind,name:'Read',input:'{"file":"review.md"}',output:JSON.stringify({lines:Array.from({length:120},(_,n)=>'review line '+n)})}:{kind,text:'# Review\n\nThe whole saved message.'}};
+        body:kind==='call'?{kind,name:'Read',input:'{"file":"review.md"}',output:JSON.stringify({lines:Array.from({length:120},(_,n)=>'review line '+n)},null,2)}:{kind,text:'# Review\n\nThe whole saved message.'}};
       pin(S,key,{title:'Review queue',role:'Manager'});return key;
     };
     const message=make('message','message'),call=make('message/prt_call','call'),peer=make('peer/prt_call','call');
@@ -99,7 +99,8 @@
       let release;S.holdNote=new Promise(r=>release=r);editor().querySelector('.opc-note-save').click();await sleep(10);
       const pending=isOpen(key)&&!!editor()&&/Saving/.test(editor().querySelector('.opc-note-status').textContent)&&unchanged(top);
       S.holdNote=null;release();await until(()=>!editor(),'review save accepted');
-      record(prefix+': '+S.items[key].entry.kind+' Note → Save waits for success, then folds only that entry with its Markdown note under the head; scroll/filter/scope and the other reader/Raw/Wrap/scroll stay',
+      record(prefix+': '+S.items[key].entry.kind+' Note → Save waits for success, then folds only that entry with its Markdown note under the head; scroll/filter/scope and the other reader/Raw/Wrap/scroll stay '+
+        JSON.stringify({pending,folded:folded(key),shown:note(key)?.innerText,unchanged:unchanged(top),peerTop,top}),
         pending&&folded(key)&&note(key)?.querySelector('strong')?.textContent==='review'&&note(key)?.innerText.replace(/\n+$/,'')==='Saved review\nnext step'&&unchanged(top)&&peerTop>0&&top>0);
     }
     for(const action of ['Cancel','Escape','failed Save']){
@@ -113,7 +114,7 @@
       await save();record(prefix+': '+action+' keeps the entry and its reader open (failed Save keeps the window/text/reason); only a later successful Save folds it',kept&&restored&&folded(message)&&isOpen(peer));
     }
     // Editing from elsewhere must not inherit the list button's close-on-save behaviour, open OR collapsed.
-    api.editNote(message);type('Edited from elsewhere');await save();const collapsed=folded(message)&&note(message)?.textContent==='Edited from elsewhere';
+    api.editNote(message);type('Edited from elsewhere');await save();const collapsed=folded(message)&&note(message)?.innerText.replace(/\n+$/,'')==='Edited from elsewhere';
     await open(message);api.editNote(message);type('Still reading this entry');await save();const kept=isOpen(message);
     edit(message);await save();record(prefix+': other note callers leave collapsed entries collapsed and open entries open; the inline Note button alone folds after Save',collapsed&&kept&&folded(message)&&isOpen(peer));
     // A Save admitted by an old list cannot close an entry in a newly opened list.
