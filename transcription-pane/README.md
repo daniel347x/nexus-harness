@@ -2211,6 +2211,14 @@ program ★ and trimming: a starred item never keeps its program or conversation
   bar) and in an opened tool's top row beside Wrap and Refresh. A row still streaming, thinking, notices and an old pane
   server show none. Gold ★ once starred; a second tap unstars. With the keyboard up a ☆ tap keeps the keyboard and the
   keyboard shell's press hold, like the composer's buttons. The desktop ☆ placements are documented with the viewer.
+- **A note where the item is.** A starred or unstarred (retained) item's note also shows on its own row in the
+  conversation, desktop and `/m`, live and 📦 History (`item-stars.js` `noteLine`): under a message's head, and on a tool
+  bar (under the desktop bar, outside its Inspect target; last in the phone bar's summary, so it shows while the bar is
+  closed), yellow, whole, with its line breaks. Its ✎ opens the Edit Note window, so a retained call's note is edited from
+  the conversation too; a call never starred has no line and still needs its ☆ first. Reading, selecting or tapping the
+  note never opens or closes the bar. The lines repaint from the ★ store's own reads (no request per row, no scan of the
+  conversation; a row with no note is one hidden element), and a note appearing, changing or leaving keeps Following pinned
+  and the line being read in place (`holdReading`). The ★ Starred list is unchanged.
 - **★ Starred list.** `/m` Chat ⋯ → ★ Starred (opening at This conversation), Programs' global ⋯ → ★ Starred (All, in
   /m's sheet), the desktop ribbon's ★ Starred (This conversation) and its global ⋯ (All): a full-screen sheet on the
   phone, a pop-over on the desktop (`item-stars.js` `openList`, one renderer). This conversation / This program / All
@@ -2243,7 +2251,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
 ### The Edit Note window (session notes and starred items)
 
 One window edits every note (`static/note-editor.js` and `.css`, `opcNoteEditor.open`): a session's (⋯ → 📝 Note or the
-note's ✎ in Programs) and a starred or unstarred item's (Note in the ★ list). It is created on the page's body when it
+note's ✎ in Programs) and a starred or unstarred item's (Note in the ★ list, or the ✎ on its note in the conversation). It is created on the page's body when it
 opens and removed when it closes, so it is never left hidden over the page and no redraw of the Programs tree or the ★ list
 touches its text. **Phone:** the whole visible screen, on the same `--m-viewport-top` / `--m-viewport-height` that keep the
 ★ sheet and the maximized text box above the keyboard; the Programs frame asks `/m` to open it (as it does for ★ Starred),
@@ -3711,6 +3719,10 @@ alone: open, Save, a failed save, Cancel, Escape heard first, unsaved text kept 
 phone's viewport values, and Refine on the selection, the whole note and After --- (the exact request, no conversation),
 Cancel, Undo/Redo and the no-key warning, with the model call stubbed. `item-stars` adds Note in the ★ list (multi-line,
 the list repainting under the window, an unstarred entry's note, ⧉ Manager's indented note, the keyboard-up viewport).
+`conversation-notes` checks the note lines in the actual `/m` and desktop viewer: a store change alone showing, changing and
+removing a note; a retained call's note on its closed bar and its ✎ opening the window; taps and selections never toggling
+the bar or Inspecting; a note arriving above, or inside, the row being read leaving that line in place; Following staying
+pinned; 📦 History rows; rows that leave the page dropping out of the registry.
 `sidebar-compact-header` checks the desktop header toggle in embedded and standalone views: CSS-only hiding, retained sections/forms/drafts/folds, working Show/⊟/⟳, reload persistence and unchanged phone/older markup without the button.
 `sidebar-folds` checks program ⊞, both states of the desktop row ◉, row ⊞ and compact action-rail
 geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` Node cases in

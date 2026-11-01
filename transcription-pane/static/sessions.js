@@ -4727,6 +4727,7 @@
       // ☆ the row's own server-stamped star (none while it streams, on a receipt, a flag or thinking alone): repainted
       // here because a row gains its star, and fresh refs, in place.
       row.starData=!result && event.star?event.star:null;if(row.star)globalThis.opcItemStars?.paint?.(row.star,row.starData);
+      if(row.note)globalThis.opcItemStars?.paintNote?.(row.note);
       const thinking=[];
       for(const b of result?[]:listField(event.thinking,'thinking')) {
         let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
@@ -4777,10 +4778,13 @@
           // (call.line); without item-stars.js the bar stands alone, as it always did.
           const starNode=globalThis.opcItemStars?.button?.(()=>made.star,'opc-star tool-star');
           if(starNode){made.starNode=starNode;made.line=element('div',undefined,'tool-line');made.line.append(button,starNode);}
+          // The call's note on its own line under the bar, outside the Inspect target (a starred or retained call's).
+          made.note=globalThis.opcItemStars?.noteLine?.(()=>made.star,()=>({kind:'call',tool:made.name,status:made.status}),'tool-note') || null;
         }
         const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,callRef:c.callRef,name:c.name,status:c.status,
           startMs:Number.isFinite(c.time)&&c.time>0?c.time*1000:null,endMs:Number.isFinite(c.resultTime)?c.resultTime*1000:null,star:c.star || null});
         if(call.starNode)globalThis.opcItemStars?.paint?.(call.starNode,call.star);
+        if(call.note)globalThis.opcItemStars?.paintNote?.(call.note);
         const status=callStatus(c.status);
         button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
         text(button.children[0],`${c.name} · ${status}`);
@@ -4821,8 +4825,8 @@
       }
       // Keep existing tools in place. New/removed tools are the only structural edits;
       // host partial/final reconciliation retains block order and call identity.
-      for(const call of row.calls)if(!calls.includes(call)){(call.line || call.node).remove();call.child?.remove();}
-      const callNodes=calls.flatMap(call=>call.child?[call.line || call.node,call.child]:[call.line || call.node]);
+      for(const call of row.calls)if(!calls.includes(call)){(call.line || call.node).remove();call.note?.remove();call.child?.remove();}
+      const callNodes=calls.flatMap(call=>[call.line || call.node,...(call.note?[call.note]:[]),...(call.child?[call.child]:[])]);
       for(let i=0;i<callNodes.length;i++)if(callNodes[i].parentNode!==node) {
         const next=callNodes.slice(i+1).find(n=>n.parentNode===node) || row.orphan || null;
         if(node.insertBefore)node.insertBefore(callNodes[i],next);else node.append(callNodes[i]);
@@ -4902,7 +4906,7 @@
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always), its prose; updateRow fills and repaints it. No ☆ when item-stars.js is absent.,
+    //   comment=One conversation block's shell: its label row (role, model, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆ or note line when item-stars.js is absent.,
     // ]
     function makeRow(event,epoch) {
       const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0,starData:null};
@@ -4914,7 +4918,9 @@
       row.label.append(row.role,row.model,row.speak,row.copy,row.meta);
       // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation.
       row.star=globalThis.opcItemStars?.button?.(()=>row.starData,'opc-star event-star') || null;if(row.star)row.label.append(row.star);
-      row.node.append(row.label,row.prose);updateRow(row,event,epoch);return row;
+      // The message's note, under its label (thinking blocks go in before the prose, so after it).
+      row.note=globalThis.opcItemStars?.noteLine?.(()=>row.starData,()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant'}),'event-note') || null;
+      row.node.append(row.label,...(row.note?[row.note]:[]),row.prose);updateRow(row,event,epoch);return row;
     }
     // OpenCode display facts for classify: what an unusual row is (labelled, never hidden), and the quiet
     // one-line marker of a block with nothing readable (empty, encrypted-only or still-loading reasoning; a
@@ -6009,6 +6015,9 @@
       },2000);
     }
     globalThis.opcItemStars?.setContext?.(starContext);
+    // Note lines (item-stars.js noteLine) change rows from a store change alone: Following stays pinned to the last pixel,
+    // and otherwise the line being read stays put (the module anchors on the innermost block at the viewport's top).
+    globalThis.opcItemStars?.holdReading?.({scroller:()=>$('history-viewport'),following:()=>state.follow && !!state.session,pin:stickToLatest});
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,

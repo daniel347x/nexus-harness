@@ -793,6 +793,18 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .tool-line { display:flex; align-items:flex-start; gap:2px; }
 .tool-line > .tool-bar { flex:1 1 auto; min-width:0; }
 .tool-star { margin-top:6px; }
+/* A message's or call's note (item-stars.js noteLine): yellow, whole, its line breaks kept, under its label or under its
+   tool bar (outside the Inspect target); ✎ opens the Edit Note window. [hidden] must keep hiding it. */
+.opc-item-note { display:flex; align-items:flex-start; gap:6px; color:#ffe3a3; font-size:var(--fs-small); line-height:1.35; cursor:text; -webkit-user-select:text; user-select:text; }
+.opc-item-note[hidden] { display:none; }
+.opc-item-note-text { flex:1 1 auto; min-width:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.opc-item-note-text::before { content:'📝 '; }
+.opc-item-note-edit { flex:none; margin:0; padding:0 4px; border:0; border-radius:3px; background:none; color:var(--text-dim); font:inherit; line-height:1.35; cursor:pointer; user-select:none; }
+.opc-item-note-edit::before { content:'✎'; }
+.opc-item-note-edit:hover,.opc-item-note-edit:focus-visible { color:#ffe3a3; background:var(--surface-3); outline:none; }
+.event-note { margin:3px 0 2px; }
+.tool-note { margin:-1px 0 4px 12px; }
+.tools-only .event-note { display:none; }
 /* the ☆ module's own short note (item-stars.js showNote): a toast at the bottom of the page, never in the way */
 .opc-star-note { position:fixed; left:50%; bottom:16px; transform:translateX(-50%); z-index:95; max-width:min(90vw,520px); padding:6px 12px; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-hi); color:var(--text); font-size:var(--fs-small); box-shadow:0 4px 14px rgba(0,0,0,.45); pointer-events:none; }
 .opc-star-note[hidden] { display:none; }

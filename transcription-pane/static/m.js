@@ -1114,7 +1114,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneToolNode,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone tool bar: a details whose summary (name, flag, time and sizes, preview, the call's ☆) opens it onto its top row (status, ☆, Wrap, Refresh), the recorded diff and input/output. Both ☆ are the same call's stamped star (item-stars.js button: its tap is preventDefault + stopPropagation, so it never opens or closes the bar); an archived bar never opens.,
+  //   comment=One phone tool bar: a details whose summary (name, flag, time and sizes, preview, the call's ☆, then the call's note line) opens it onto its top row (status, ☆, Wrap, Refresh), the recorded diff and input/output. Both ☆ are the same call's stamped star (item-stars.js button: its tap is preventDefault + stopPropagation, so it never opens or closes the bar); the note line (item-stars.js noteLine: a starred or retained call's note, shown while the bar is closed, ✎ to edit) swallows its own taps the same way, so reading, selecting or tapping it never toggles the bar; an archived bar never opens.,
   // ]
   function toolNode(chat, call) {
     const node=element('details',undefined,'m-tool'), summary=element('summary'), line=element('span',undefined,'m-tool-line');
@@ -1123,7 +1123,9 @@ const phoneManager = (() => {
     // How long it took, then its stored input and output sizes, then ☆ this call (its tap never toggles the bar).
     const took=element('span',undefined,'m-took'); took.hidden=true;
     const stars=globalThis.opcItemStars ? [opcItemStars.button(()=>call.data?.star,'m-star m-tool-star'),opcItemStars.button(()=>call.data?.star,'m-star m-tool-star')] : [];
-    line.append(name,flag); sizes.append(took,inSize,outSize,...stars.slice(0,1)); summary.append(line,sizes,preview);
+    // The call's note, last in the summary so it shows while the bar is closed.
+    const note=globalThis.opcItemStars?.noteLine?.(()=>call.data?.star,()=>({kind:'call',tool:call.data?.name,status:call.data?.status}),'m-tool-note') || null;
+    line.append(name,flag); sizes.append(took,inSize,outSize,...stars.slice(0,1)); summary.append(line,sizes,preview,...(note ? [note] : []));
     const body=element('div',undefined,'m-tool-body'), top=element('div',undefined,'m-tool-top'), status=element('span',undefined,'m-tool-status');
     // Its state as one emoji in a fixed-width slot, then the call's time (toolStatus).
     const mark=element('span',undefined,'m-tool-mark'), when=element('span',undefined,'m-tool-when'); mark.setAttribute('role','img'); status.append(mark,when);
@@ -1131,7 +1133,7 @@ const phoneManager = (() => {
     wrap.title='Wrap long lines in every tool view. Off keeps each line whole and scrolls sideways; Copy is unchanged.';
     wrap.addEventListener('click',()=>setToolWrap(!state.wrap));
     const refresh=element('button','Refresh','m-small'); refresh.type='button'; top.append(status,...stars.slice(1),wrap,refresh); body.append(top);
-    call.stars=stars;
+    call.stars=stars; call.note=note;
     // The recorded diff's place, above Input and Output: paintDiff mounts the shared reader here once a snapshot carries one.
     const diffHost=element('div',undefined,'m-diff'); diffHost.hidden=true; body.append(diffHost);
     const io={};
@@ -1290,6 +1292,7 @@ const phoneManager = (() => {
       if (call.data && call.data.callRef !== data.callRef) call.timeText=undefined;
       call.data=data;
       for (const star of call.stars || []) opcItemStars.paint(star,data.star);
+      if (call.note) opcItemStars.paintNote(call.note);
       call.startMs=Number.isFinite(data.time) && data.time > 0 ? data.time*1000 : null;
       call.endMs=Number.isFinite(data.resultTime) ? data.resultTime*1000 : null;
       text(call.name,data.name || 'Tool');
@@ -1519,7 +1522,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMakeRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone message row: its head (role, time, ☆ star, 🔊 read aloud, ⧉ copy) and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything (applyEvents repaints it with the row).,
+  //   comment=One phone message row: its head (role, time, ☆ star, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints both with the row).,
   // ]
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
@@ -1530,6 +1533,8 @@ const phoneManager = (() => {
     // ☆ this message: the stamped star (none while it streams), one tap.
     row.star=globalThis.opcItemStars?.button(()=>row.event?.star,'m-star') || null;
     row.head.append(row.role,row.time,...(row.star ? [row.star] : []),row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
+    // Its note, under the head (shown only while it has one).
+    row.note=globalThis.opcItemStars?.noteLine?.(()=>row.event?.star,()=>({kind:'message',role:row.event?.kind === 'user' ? 'user' : 'assistant'}),'m-note') || null;
     chat.rows.set(key,row); return row;
   }
   function speakable(event) { return !!globalThis.opcReadAloud && prose(event) && !event.partial && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid || ''); }
@@ -1608,6 +1613,7 @@ const phoneManager = (() => {
       row=row || makeRow(chat,key);
       row.event=event; row.body.hidden=!prose(event); row.speak.hidden=!speakable(event);
       if (row.star) opcItemStars.paint(row.star,event.star);
+      if (row.note) opcItemStars.paintNote(row.note);
       if (row.text !== event.text || row.partial !== !!event.partial) {
         row.body.dataset.partial=String(!!event.partial);
         const source=typeof event.text === 'string' ? event.text : '';
@@ -1617,7 +1623,7 @@ const phoneManager = (() => {
       }
       text(row.time,clockTime(event.time));
       toolViews(chat,row,event); thinkingViews(chat,row,event);
-      place(row.node,[row.head,...[...row.thinking.values()].map(b=>b.node),row.body,...[...row.calls.values()].map(c=>c.node)]);
+      place(row.node,[row.head,...(row.note ? [row.note] : []),...[...row.thinking.values()].map(b=>b.node),row.body,...[...row.calls.values()].map(c=>c.node)]);
       touched.add(row);
     }
     // The desktop reader can finish an older call through metadata alone; never
@@ -4683,7 +4689,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup, restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup, restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -4748,6 +4754,10 @@ const phoneManager = (() => {
       const v=state.viewing, t=state.target, index=t ? globalThis.opcManagerOrder?.index?.(...managerNames(t)) : null;
       return v ? {title:v.title,role:v.label,program:v.program || undefined} : t ? {title:t.title || mid(t),role:'Manager',managerSession:index || undefined} : null;
     });
+    // A note line (item-stars.js noteLine) changing a row from a store change alone keeps Following at the newest message,
+    // and otherwise the line being read where it is.
+    globalThis.opcItemStars?.holdReading?.({scroller:()=>$('conversation'),following:()=>state.follow,
+      pin:()=>{ const n=$('conversation'); n.scrollTop=n.scrollHeight; }});
     $('interrupt').addEventListener('click',paneActivity('control',phoneInterrupt));
     $('status-history').addEventListener('click',()=>setMoreMenu(false)); // status-toast.js opens the log without changing the draft
     $('recheck').addEventListener('click',()=>{setMoreMenu(false); void phoneRecheck();});

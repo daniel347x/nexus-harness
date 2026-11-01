@@ -4,12 +4,14 @@
 // its refresh cadence (every 10 s while the page is visible, and on becoming visible) and its own short note; a 404
 // (an older pane server) hides every ☆ for good. One tap, no confirmation; a failed save rolls the ★ back and says why.
 // It also draws the ★ Starred list (openList) for both pages; each page supplies its own read-only reveal. A note
-// (noteOf) belongs to a starred or an unstarred (retained) item alike, and is edited in the Edit Note window (editNote).
+// (noteOf) belongs to a starred or an unstarred (retained) item alike, and is edited in the Edit Note window (editNote);
+// noteLine shows it on the item's own row or tool bar in the conversation, under the page's reading guard (holdReading).
 (function () {
   'use strict';
-  const ROUTE = '/api/item-stars', CADENCE_MS = 10000;
-  const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), queues = new Map();
-  let revision = null, loaded = false, gone = false, timer = null, contextOf = null, noteNode = null, noteTimer = null, ready = null;
+  const ROUTE = '/api/item-stars', CADENCE_MS = 10000, NOTE_LINE = 'opc-item-note';
+  const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), lines = new Set(), queues = new Map();
+  const lineOf = new WeakMap();
+  let revision = null, loaded = false, gone = false, timer = null, contextOf = null, noteNode = null, noteTimer = null, ready = null, guard = null;
   let retainedKnown = false;  // an older pane server sends no retainedNotes: an unstarred entry then keeps the note it had
   const readyOnce = new Promise(resolve => { ready = resolve; });
 
@@ -140,7 +142,99 @@
       if (entry.node.isConnected) entry.seen = true;
       paint(entry.node, entry.star());
     }
+    paintLines();
   }
+  // ---- a note on its item's own row or tool bar in the conversation (noteLine), shown only while it has one
+  function lineNote(entry) { const star = entry.star(); return api.available && validStar(star) ? noteOf(star.key) : ''; }
+  function paintLine(entry, note = lineNote(entry)) {
+    if (entry.note === note) return;
+    entry.note = note;
+    if (note && !entry.text) {  // built on its first note: a row with none is one hidden element
+      entry.text = document.createElement('span'); entry.text.className = 'opc-item-note-text';
+      const edit = document.createElement('button'); edit.type = 'button'; edit.className = 'opc-item-note-edit';
+      edit.title = 'Edit this note (the Edit Note window)'; edit.setAttribute('aria-label', 'Edit note');
+      edit.addEventListener('click', event => {
+        event.preventDefault(); event.stopPropagation();
+        const star = entry.star(), held = validStar(star) ? stars.get(star.key) : null;
+        if (validStar(star)) editNote(star.key, held && !held.pending ? held : describe(entry));
+      });
+      entry.node.append(entry.text, edit);
+    }
+    if (entry.text && entry.text.textContent !== note) entry.text.textContent = note;  // whole, its line breaks kept (CSS)
+    entry.node.hidden = !note;
+  }
+  // What titles the Edit Note window for an item the index does not hold (a retained call): the row's own hint, with
+  // this conversation's display hints.
+  function describe(entry) {
+    const hint = entry.hint?.() || {}, label = hint.label || (contextOf ? safeLabel(contextOf()) : null);
+    return {...hint, ...(label ? {label} : {})};
+  }
+  // Every registered line whose note changed, all at once under the page's reading guard; a line whose row left the page
+  // drops out of the registry here, as the ☆ buttons do.
+  function paintLines() {
+    const changes = [];
+    for (const entry of [...lines]) {
+      if (!entry.node.isConnected && entry.seen) { lines.delete(entry); continue; }
+      if (entry.node.isConnected) entry.seen = true;
+      const note = lineNote(entry);
+      if (note !== entry.note) changes.push([entry, note]);
+    }
+    if (!changes.length) return;
+    let done = false;
+    const apply = () => { if (done) return; done = true; for (const [entry, note] of changes) paintLine(entry, note); };
+    try { if (changes.some(([entry]) => entry.node.isConnected)) keepReading(apply); } catch (e) { console.error('item note lines', e); }
+    apply();
+  }
+  // A note line appearing, changing or leaving moves only what is below the line being read: a conversation that follows
+  // its newest message is pinned there again (guard.pin), otherwise the innermost block at the top of the conversation's
+  // scroller stays where it was (whole pixels: WebKit drops a scroll position's fraction; no write when nothing moved).
+  function keepReading(apply) {
+    const box = guard?.scroller?.();
+    if (!box?.isConnected) return apply();
+    if (guard.following?.()) { apply(); guard.pin?.(); return; }
+    const top = box.getBoundingClientRect().top;
+    let at = null;
+    for (let node = box, depth = 0; node && depth < 12; depth++) {
+      node = [...node.children].find(child => {
+        if (child.classList.contains(NOTE_LINE)) return false;
+        const r = child.getBoundingClientRect(); return r.height > 0 && r.bottom > top;
+      });
+      if (node) at = node;
+    }
+    const y = at?.getBoundingClientRect().top;
+    apply();
+    if (!at?.isConnected) return;
+    const move = Math.round(at.getBoundingClientRect().top - y);
+    if (move) box.scrollTop += move;
+  }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.noteLine,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A conversation row's or tool bar's note line beside button(star), in the same registry: yellow, whole, its line breaks kept, shown only while noteOf(key) is non-empty (a starred or retained item; never a call never starred), with a ✎ that opens the Edit Note window (editNote; for a retained call the row's hint {kind, tool, status | role} titles it). Each store change repaints every line by its key; a row that left the page drops out. A row with no note costs one lookup: no request, no scan of the conversation, and one hidden element. A click, a tap or a selection on it never reaches what it sits in (a phone tool bar's summary never opens or closes). Changes apply under the page's holdReading guard, so Following stays pinned and the line being read stays put; paintNote repaints one line when its row repaints.,
+  // ]
+  function noteLine(star, hint = null, className = '') {
+    const node = document.createElement('div'), entry = {node, star, hint, seen: false, note: null, text: null};
+    node.className = NOTE_LINE + (className ? ' ' + className : ''); node.hidden = true;
+    node.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); });
+    lines.add(entry); lineOf.set(node, entry); paintLine(entry);
+    // Pages mount a row in the same task that builds it: once on the page, a row that leaves it before the next store
+    // change still drops out then.
+    queueMicrotask(() => { if (node.isConnected) entry.seen = true; });
+    return node;
+  }
+  // One line repainted with its row (a row that gains its star, a row put back on the page): its own render keeps the
+  // reading position, and the line rejoins the registry if it had dropped out.
+  function paintNote(node) {
+    const entry = lineOf.get(node);
+    if (!entry) return;
+    if (!lines.has(entry)) { entry.seen = false; lines.add(entry); }
+    if (node.isConnected) entry.seen = true;
+    paintLine(entry);
+  }
+  // The page's reading guard for its note lines: scroller() is the conversation's scrolling box, following() says it is
+  // pinned to its newest message, pin() pins it there again. One per page (one conversation on screen).
+  function holdReading(next) { guard = next && typeof next.scroller === 'function' ? next : null; }
   // A ☆ toggle for one row or call: `star` answers its current stamped star (rows repaint and refs refresh). The tap
   // never reaches what it sits in (a tool bar's open/close, a row's press), and it is never disabled or delayed.
   function button(star, className = 'opc-star') {
@@ -183,7 +277,7 @@
   //   id=opc-pane@opcItemStars.editNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note: the current note, multi-line; Save posts it (saveNote; empty clears) and the list and every subscriber repaint from the store's reply. A failed save keeps the window open with the text and says why. False where the page has no editor or no item store.,
+  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note or a conversation note line's ✎: the current note, multi-line; Save posts it (saveNote; empty clears) and the list, the note lines and every subscriber repaint from the store's reply. A failed save keeps the window open with the text and says why. False where the page has no editor or no item store.,
   // ]
   function editNote(key, entry = null) {
     const editor = noteEditor();
@@ -576,6 +670,7 @@
     // A's own members (not the A ↔ B interface): the painter, the ★ list and its reads. ready settles with `available`
     // once the store first answers (true) or an older server's 404 (false).
     button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, editNote, resolve, showNote, ready: readyOnce,
+    noteLine, paintNote, holdReading, noteLines: () => [...lines].map(entry => entry.node),
     openList, closeList: () => closeList(), listOpen: () => !!list,
     setContext(fn) { contextOf = typeof fn === 'function' ? fn : null; }};
   globalThis.opcItemStars = api;
