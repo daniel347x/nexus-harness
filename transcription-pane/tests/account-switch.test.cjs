@@ -399,7 +399,65 @@ test('viewing either account never forces a provider read; only the Refresh butt
   assert.ok(usage.length >= 2);
   assert.ok(usage.every(r => !r.url.includes('refresh=1')), 'opening or toggling only reads the cache');
   page.ui.refresh.listeners.click(); await tick();
-  assert.ok(page.requests.some(r => r.url === '/api/usage?account=work&refresh=1'), 'the one deliberate Refresh asks');
+  assert.ok(page.requests.some(r => r.url === '/api/usage?account=work&refresh=1&renew=1'), 'the one deliberate Refresh asks');
+});
+
+test('stale Claude quota is a prominent orange warning readable beside an inactive comparison', async () => {
+  const page = boot({ quotaRoute: label => ({ status: 200, body: quotaLimited(label) }) });
+  await tick();
+  page.ui.work.listeners.click(); await tick();
+  assert.equal(page.ui.root.getAttribute('data-viewing-inactive'), 'true');
+  assert.match(page.ui.viewing.textContent, /NOT the default for new work/);
+  const notice = page.ui.quotas.children[0];
+  assert.ok(notice, 'the stale warning is the first quota row');
+  assert.ok(String(notice.className).split(' ').includes('account-quota-stale'), 'stale uses the shared prominent notice class');
+  assert.ok(String(notice.className).split(' ').includes('account-quota-note'));
+  assert.match(notice.textContent, /Stale: the last reading/);
+  assert.match(page.ui.quotas.outerHTML, /88% used/);
+  assert.match(page.ui.quotas.outerHTML, /12% used/);
+  assert.equal(page.ui.quotas.getAttribute('data-stale'), 'true');
+  assert.match(page.ui.quotaStatus.textContent, /stale/);
+});
+
+test('only the explicit Claude Refresh carries renew=1; every passive path stays read-only', async () => {
+  const page = boot();
+  await tick();
+  const control = page.api.get(page.ui.root);
+  const usage = () => page.requests.filter(request => request.url.startsWith('/api/usage'));
+  assert.ok(usage().length >= 2, 'opening the panel warms both accounts read-only');
+  assert.ok(usage().every(request => !request.url.includes('renew=1')), 'opening never renews');
+  page.ui.work.listeners.click(); await tick();
+  assert.ok(usage().every(request => !request.url.includes('renew=1')), 'tapping an account never renews');
+  await control.refresh(false); await tick();
+  assert.ok(usage().every(request => !request.url.includes('renew=1')), 'ordinary status polls never renew');
+  await control.use('work'); await tick();
+  assert.ok(usage().every(request => !request.url.includes('renew=1')), 'Use/default follow-up never renews');
+  page.ui.refresh.listeners.click(); await tick();
+  assert.deepEqual(usage().filter(request => request.url.includes('renew=1')).map(request => request.url),
+    ['/api/usage?account=work&refresh=1&renew=1'], 'only the deliberate Refresh asks for a renewal');
+});
+
+test('a deliberate Refresh during an in-flight passive read queues exactly one renewal', async () => {
+  let release = null, deferredWork = false;
+  const page = boot({ quotaRoute: (label, url) => {
+    if (label === 'work' && !deferredWork) {
+      deferredWork = true;
+      return new Promise(resolve => { release = () => resolve({ status: 200, body: quota('work') }); });
+    }
+    return { status: 200, body: quota(label) };
+  } });
+  await tick();
+  for (let i = 0; i < 20 && !release; i++) await tick();
+  assert.ok(release, 'the passive work read is in flight');
+  page.ui.work.listeners.click(); await tick();
+  page.ui.refresh.listeners.click();
+  page.ui.refresh.listeners.click();
+  assert.equal(page.requests.filter(request => request.url.includes('renew=1')).length, 0,
+    'no renewal is sent while the passive read owns the account');
+  release(); await tick(); await tick();
+  const renewals = page.requests.filter(request => request.url.includes('renew=1'));
+  assert.equal(renewals.length, 1, 'the deliberate intent is coalesced into one renewal');
+  assert.equal(renewals[0].url, '/api/usage?account=work&refresh=1&renew=1');
 });
 
 test('a rate-limited Claude reading keeps its stale windows, says why and waits before asking again', async () => {
@@ -436,6 +494,8 @@ test('a foreign quota label is never displayed and a passed reset never shows it
   const expired=boot({quotaRoute:()=>({status:200,body:old})});await tick();
   assert.match(expired.ui.quotas.outerHTML,/Reset passed · new reading needed/);
   assert.doesNotMatch(expired.ui.quotas.outerHTML,/76%/);
+  const passed=expired.ui.quotas.children.find(row=>row.outerHTML.includes('Reset passed'));
+  assert.ok(String(passed.children[2].className).split(' ').includes('account-quota-reset-passed'),'a passed reset uses the orange inline marker');
 });
 
 test('a reading without a five-hour window shows the weekly windows alone; a missing weekly stays unknown', async () => {

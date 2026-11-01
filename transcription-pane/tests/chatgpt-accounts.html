@@ -47,18 +47,21 @@
     }
     for(const [kind,width] of [['desktop',1400],['desktop',420],['phone',390],['phone',375]]) {
       const prefix=kind+' '+width+'px: ';const now=Date.now()/1000;
-      const f=window.gptFixture={active:A,claudeSelected:'personal',mappedB:false,operation:null,session:new Map(),local:new Map(),requests:[],posts:[],errors:[],confirmations:0,losePost:false,
+      const f=window.gptFixture={active:A,claudeSelected:'personal',mappedB:false,claudeStale:false,gptStale:false,operation:null,session:new Map(),local:new Map(),requests:[],posts:[],errors:[],confirmations:0,losePost:false,
         defaultUsage:{schemaVersion:1,backend:'usage',now,ageSeconds:20,refreshing:false,claude:{ok:true,reset_credits:[]},
           chatgpt:{ok:true,plan:'FOREIGN DEFAULT PLAN',windows:[{label:'FOREIGN DEFAULT WINDOW',percent:99,resets_at:now+86400}],reset_credits:[]}}};
       const status=()=>({schemaVersion:1,backend:'chatgpt-accounts',available:true,mapping:{configured:true},error:null,
         active:{known:true,credential_id:f.active,credential_label:labels[f.active],detail:'Inert native public readback'},operation:f.operation,
         accounts:[{id:A,label:labels[A],method:'chatgpt-token-sharing',active:f.active===A,quota:{state:'mapped',label:'fixture-family',authPresent:true}},
           {id:B,label:labels[B],method:'chatgpt-token-sharing',active:f.active===B,quota:{state:'unmapped',label:null,authPresent:false}}]});
-      const usage=id=>({schemaVersion:1,backend:'chatgpt-usage',credentialId:id,quotaState:id===A||f.mappedB?'mapped':'unmapped',now,observedAt:now-70,
-        ageSeconds:70,refreshing:false,retryAt:null,error:null,chatgpt:id===A||f.mappedB?{ok:true,account:{label:id===A?'fixture-family':'fixture-studio',opencode_credential_id:id,
+      const usage=id=>{const base={schemaVersion:1,backend:'chatgpt-usage',credentialId:id,quotaState:id===A||f.mappedB?'mapped':'unmapped',now,observedAt:now-70,
+        ageSeconds:f.gptStale&&(id===A||f.mappedB)?900:70,refreshing:false,retryAt:null,error:null,chatgpt:id===A||f.mappedB?{ok:true,account:{label:id===A?'fixture-family':'fixture-studio',opencode_credential_id:id,
           binding:'Operator mapping only; not independent identity verification.'},plan:'Fixture Pro',windows:[{label:'weekly',percent:id===A?39:1,resets_at:now+7200}],
           models:{Astra:{available:true,available_at:null}},reset_credits:[{expires_at:now+3600,granted_at:now-60,title:'Inert banked grant'}]}:
-          {ok:false,account:{opencode_credential_id:id},error:'Optional quota mapping is not enrolled for this login'}});
+          {ok:false,account:{opencode_credential_id:id},error:'Optional quota mapping is not enrolled for this login'}};
+        if(f.gptStale&&(id===A||f.mappedB)){base.chatgpt={...base.chatgpt,ok:false,stale:true,error:'Fixture historical GPT reading',
+          windows:[{label:'weekly',percent:100,resets_at:now+3600}],models:{},reset_credits:[]};}
+        return base;};
       f.transport=async(url,options={})=>{
         const u=new URL(String(url),'http://inert.invalid'),method=options.method||'GET',body=options.body?JSON.parse(options.body):null;
         f.requests.push({url:String(url),method,body});let data;
@@ -76,8 +79,11 @@
           selected:{label:f.claudeSelected,identity:{}},accounts:['personal','work'].map(label=>({label,enrolled:true,identity:{}})),operation:null,running_accounts:[],running_accounts_available:true};
         else if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',sessions:[],hasMore:false,status:'complete'};
         else if(u.pathname==='/api/usage'&&u.searchParams.has('account')){
-          const label=u.searchParams.get('account');data={schemaVersion:1,backend:'usage',now,ageSeconds:20,refreshing:false,
-            claude:{ok:true,account:{label},windows:[{label:'weekly',percent:label==='personal'?92:1,resets_at:now+86400}],reset_credits:[]}};
+          const label=u.searchParams.get('account');
+          data={schemaVersion:1,backend:'usage',now,ageSeconds:f.claudeStale?900:20,refreshing:false,
+            claude:f.claudeStale?{ok:false,stale:true,note:'current reading unavailable: fixture historical',error:'usage endpoint: fixture stale',
+              observed_at:now-900,account:{label},windows:[{label:'weekly',percent:label==='personal'?92:1,resets_at:now+86400}],reset_credits:[]}:
+              {ok:true,account:{label},windows:[{label:'weekly',percent:label==='personal'?92:1,resets_at:now+86400}],reset_credits:[]}};
         }
         else if(u.pathname==='/api/usage'){
           if(f.deferDefault)await new Promise(resolve=>f.releaseDefault=resolve);
@@ -96,6 +102,14 @@
       check(prefix+'account quota and banked resets are owned by this login, with operator binding disclosed',part('quotas').textContent.includes('39% used')&&
         part('plan').textContent==='Fixture Pro'&&part('quotas').textContent.includes('not independent identity verification')&&
         part('banked').textContent.includes('1 available')&&part('banked').querySelector('[data-urgent="true"]')&&w.getComputedStyle(root.querySelector('.account-quota')).display==='grid');
+      f.mappedB=true;f.gptStale=true;button(B).click();await until(()=>!api.snapshot().quotaBusy&&part('quotas').textContent.includes('STALE'));
+      const gptStale=part('quotas').querySelector('.account-quota-stale');
+      check(prefix+'GPT stale reading keeps its number under a boxed orange 18px warning and a stale foot',
+        root.dataset.viewingInactive==='true'&&part('viewing').textContent.includes('NOT the active account')&&
+        gptStale&&gptStale.textContent.includes('STALE')&&w.getComputedStyle(gptStale).color==='rgb(255, 157, 61)'&&
+        parseFloat(w.getComputedStyle(gptStale).fontSize)>=18&&parseFloat(w.getComputedStyle(gptStale).borderTopWidth)>=2&&
+        part('quotas').textContent.includes('100% used')&&part('quota-status').textContent.includes('stale')&&f.posts.length===0);
+      f.gptStale=false;f.mappedB=false;button(A).click();await until(()=>!api.snapshot().quotaBusy&&!part('quotas').textContent.includes('STALE'));
       f.mappedB=true;f.active=B;await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'external active change follows the new account and its 1%, without selecting anything',api.snapshot().shown===B&&
         part('quotas').textContent.includes('1% used')&&!part('quotas').textContent.includes('39% used')&&f.posts.length===0);
@@ -104,8 +118,8 @@
       button(A).click();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'inactive comparison keeps the active green ring and gives the viewed row and heading a prominent orange outline',
         root.dataset.viewingInactive==='true'&&part('viewing').textContent.includes('NOT the active account')&&
-        w.getComputedStyle(button(B)).outlineColor==='rgb(95, 208, 111)'&&w.getComputedStyle(button(A)).outlineColor==='rgb(255, 180, 84)'&&
-        w.getComputedStyle(part('viewing')).color==='rgb(255, 180, 84)'&&parseFloat(w.getComputedStyle(part('viewing')).fontSize)>=18&&
+        w.getComputedStyle(button(B)).outlineColor==='rgb(95, 208, 111)'&&w.getComputedStyle(button(A)).outlineColor==='rgb(255, 157, 61)'&&
+        w.getComputedStyle(part('viewing')).color==='rgb(255, 157, 61)'&&parseFloat(w.getComputedStyle(part('viewing')).fontSize)>=18&&
         part('quotas').textContent.includes('39% used')&&f.posts.length===0);
       await api.refresh();await until(()=>!api.snapshot().quotaBusy);
       check(prefix+'ordinary polls do not erase a deliberate comparison',api.snapshot().shown===A&&root.dataset.viewingInactive==='true');
@@ -119,8 +133,23 @@
       cbutton('work').click();await until(()=>!claude.state.quotaBusy.size);
       check(prefix+'Claude shares the same orange comparison treatment without mislabelling running logins',claudeRoot.dataset.viewingInactive==='true'&&
         cpart('viewing').textContent.includes('NOT the default for new work')&&w.getComputedStyle(cbutton('personal')).outlineColor===(kind==='desktop'?'rgb(76, 217, 100)':'rgb(95, 208, 111)')&&
-        w.getComputedStyle(cbutton('work')).outlineColor==='rgb(255, 180, 84)'&&w.getComputedStyle(cpart('viewing')).color==='rgb(255, 180, 84)'&&
+        w.getComputedStyle(cbutton('work')).outlineColor==='rgb(255, 157, 61)'&&w.getComputedStyle(cpart('viewing')).color==='rgb(255, 157, 61)'&&
         parseFloat(w.getComputedStyle(cpart('viewing')).fontSize)>=18&&cpart('quotas').textContent.includes('1% used'));
+      f.claudeStale=true;await claude.refresh(false);await until(()=>!claude.state.quotaBusy.size);
+      const claudeStale=cpart('quotas').querySelector('.account-quota-stale');
+      check(prefix+'Claude stale reading stays readable beside the inactive warning, in the same boxed orange 18px treatment',
+        claudeRoot.dataset.viewingInactive==='true'&&cpart('viewing').textContent.includes('NOT the default for new work')&&
+        claudeStale&&claudeStale.textContent.includes('Stale: the last reading')&&w.getComputedStyle(claudeStale).color==='rgb(255, 157, 61)'&&
+        parseFloat(w.getComputedStyle(claudeStale).fontSize)>=18&&parseFloat(w.getComputedStyle(claudeStale).borderTopWidth)>=2&&
+        cpart('quotas').textContent.includes('1% used')&&cpart('quota-status').textContent.includes('stale'));
+      const renewBefore=f.requests.filter(r=>r.url.includes('renew=1')).length;
+      cpart('refresh').click();await until(()=>!claude.state.quotaBusy.size);
+      const renewUrls=f.requests.filter(r=>r.url.includes('renew=1'));
+      check(prefix+'only the deliberate Claude Refresh asks for renew=1; passive paths and the other provider never do',
+        renewBefore===0&&renewUrls.length===1&&renewUrls[0].url==='/api/usage?account=work&refresh=1&renew=1'&&
+        f.requests.filter(r=>!r.url.startsWith('/api/usage?account=')).every(r=>!r.url.includes('renew=1'))&&
+        cpart('quotas').textContent.includes('1% used'));
+      f.claudeStale=false;
       claude.select('personal');f.claudeSelected='work';await claude.refresh(false);await until(()=>!claude.state.quotaBusy.size);
       check(prefix+'Claude also follows an externally changed default with its own quota',claude.state.shown==='work'&&
         cpart('quotas').textContent.includes('1% used')&&claudeRoot.dataset.viewingInactive==='false'&&f.posts.length===0);
@@ -141,6 +170,15 @@
         check(prefix+'real m.js default/late stale poll cannot overwrite GPT quota, plan or banked resets',
           [part('quotas').textContent,part('plan').textContent,part('banked').textContent].join('|')===before&&
           !d.getElementById('m-banked').textContent.includes('ChatGPT')&&!root.textContent.includes('FOREIGN PLAN'));
+        f.defaultUsage={...f.defaultUsage,ageSeconds:900,error:null,
+          claude:{ok:true,stale:true,reset_credits:[{expires_at:now+3600,granted_at:now-60,title:'Fixture stale grant'}]}};
+        await w.fixturePhone.readUsage(true);
+        const phoneFoot=d.getElementById('m-usage-status'),phoneBanked=d.querySelector('#m-banked .m-note[data-flag="stale"]');
+        check(prefix+'phone default and banked stale notices carry the same boxed orange 18px warning',
+          phoneFoot.parentNode.dataset.stale==='true'&&phoneFoot.textContent.includes('STALE · do not trust this as current')&&
+          w.getComputedStyle(phoneFoot).color==='rgb(255, 157, 61)'&&parseFloat(w.getComputedStyle(phoneFoot).fontSize)>=18&&
+          phoneBanked&&phoneBanked.textContent.includes('as of the last reading')&&w.getComputedStyle(phoneBanked).color==='rgb(255, 157, 61)'&&
+          parseFloat(w.getComputedStyle(phoneBanked).fontSize)>=18);
       }
       f.losePost=true;part('switch').click();part('switch').click();await until(()=>f.posts.length===1&&!api.snapshot().submitting&&!api.snapshot().statusBusy);
       const posted=f.posts[0];

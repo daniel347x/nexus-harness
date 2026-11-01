@@ -48,7 +48,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=Claude quota follows changed new-work defaults; deliberate comparisons are orange while the default stays green and running logins stay separate. Use never waits on restart receipts or quota; full restart/cancel and lost replies keep same-ID read-only recovery with latest-status ordering.,
+  //   comment=Claude quota follows changed new-work defaults; deliberate comparisons are orange while the default stays green and running logins stay separate. A stale reading is a boxed 18px orange warning above its numbers; only the explicit Refresh carries renew=1 and a passive read already in flight queues at most one renewal. Use never waits on restart receipts or quota; full restart/cancel and lost replies keep same-ID read-only recovery with latest-status ordering.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -75,7 +75,8 @@
     const accountButtons = buttons.slice();
     const view = { status: null, labels: [], operation: null, pendingId: null, error: null, timer: null, idle: null,
       looping: false, shown: null, lastSelected: null, submitting: false, using: false, defaultError: null, cancelling: false, opRevision: 0, statusRead: 0, polling: false,
-      quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map(), quotaTimers: new Map() };
+      quotas: new Map(), quotaBusy: new Set(), quotaErrors: new Map(), quotaTimers: new Map(),
+      quotaRenewing: new Set(), quotaRenewPending: new Set() };
 
     function remember(id) {
       try { sessionStorage.setItem(STORE_KEY, JSON.stringify({ id: id })); } catch (error) { /* private mode */ }
@@ -224,6 +225,8 @@
       const retryAt = quotaRetryAt(label);
       const now = Number.isFinite(data?.now) ? data.now + Math.max(0, (Date.now() - data.receivedAt) / 1000) : Date.now() / 1000;
       const rows = [], add = (text, cls = 'account-quota-note') => { const n = document.createElement('div'); n.className = cls; n.textContent = text; rows.push(n); };
+      const failed = data?.error || view.quotaErrors.get(label);
+      const stale = (age !== null && age > 300) || Boolean(reading?.stale) || Boolean(reading && failed);
       const known = view.status?.accounts?.find(row => row.label === label);
       if (!label) add('Choose an account to view its quota.');
       else if (view.status?.available && (!known || known.enrolled === false)) add(say(label) + ' is not signed in/enrolled.');
@@ -245,19 +248,23 @@
         });
         windows.forEach((w, i) => { if (!used.has(i)) quotaRow(String(w.label || 'Window'), w, now, rows); });
         if (reading.extra_usage_enabled) add('Extra usage is on');
-        const observed = Number.isFinite(reading.observed_at) ? clockStamp(reading.observed_at)
-          : Number.isFinite(data.observedAt) ? clockStamp(data.observedAt) : '';
-        if (reading.stale) add('Stale: the last reading' +
-          (age === null ? '' : ' (' + agoText(age) + (observed ? ', as of ' + observed : '') + ')') +
-          ' · current reading unavailable: ' + (reading.note || reading.error || 'unknown'));
+        if (stale) {
+          const observed = Number.isFinite(reading.observed_at) ? clockStamp(reading.observed_at)
+            : Number.isFinite(data.observedAt) ? clockStamp(data.observedAt) : '';
+          const detail = reading.stale ? 'current reading unavailable: ' + (reading.note || reading.error || 'unknown')
+            : failed ? 'current reading unavailable: ' + failed : 'do not trust this as current';
+          const notice = document.createElement('div');
+          notice.className = 'account-quota-note account-quota-stale';
+          notice.textContent = 'Stale: the last reading' +
+            (age === null ? '' : ' (' + agoText(age) + (observed ? ', as of ' + observed : '') + ')') + ' · ' + detail;
+          rows.unshift(notice);
+        }
         if (retryAt) add('Rate limited: next read in ' + untilText(retryAt - Date.now()) +
           (reading.note ? ' · ' + reading.note : ''));
       }
       const key = rows.map(n => n.outerHTML).join('');
       if (quotaEl.renderKey !== key) { quotaEl.replaceChildren(...rows); quotaEl.renderKey = key; }
-      const stale = age !== null && age > 300 || reading?.stale;
       quotaEl.setAttribute('data-stale', stale ? 'true' : 'false');
-      const failed = data?.error || view.quotaErrors.get(label);
       if (quotaStatus) quotaStatus.textContent = label ? say(label) + ' quota · ' +
         (age === null ? 'not read yet' : 'read ' + agoText(age)) +
         (reading?.plan ? ' · ' + String(reading.plan).replace(/^max_(\d+)x$/i, 'Max $1×') : '') +
@@ -267,11 +274,20 @@
       if (refreshButton) refreshButton.textContent = retryAt ? 'Waiting · ' + untilText(retryAt - Date.now()) : 'Refresh quota';
     }
 
-    async function readQuota(label, force = false) {
-      if (!quotaEl || !view.labels.includes(label) || view.quotaBusy.has(label)) return;
-      view.quotaBusy.add(label); paintQuota();
+    async function readQuota(label, force = false, renew = false) {
+      if (!quotaEl || !view.labels.includes(label)) return;
+      if (renew) force = true;
+      if (view.quotaBusy.has(label)) {
+        // A deliberate Refresh must survive a passive read already in flight: queue one renewing
+        // read, never a second while this label is already renewing. Polls and follow-ups never set it.
+        if (renew && !view.quotaRenewing.has(label)) view.quotaRenewPending.add(label);
+        return;
+      }
+      view.quotaBusy.add(label);
+      if (renew) view.quotaRenewing.add(label);
+      paintQuota();
       try {
-        const result = await readJson('/api/usage?account=' + encodeURIComponent(label) + (force ? '&refresh=1' : ''));
+        const result = await readJson('/api/usage?account=' + encodeURIComponent(label) + (force ? '&refresh=1' : '') + (renew ? '&renew=1' : ''));
         const data = result.body;
         if (!result.ok || data?.schemaVersion !== 1 || data.backend !== 'usage') throw new Error(data?.error || 'HTTP ' + result.status);
         if (data.claude && data.claude.account?.label !== label) throw new Error('account label mismatch; quota not shown');
@@ -282,7 +298,13 @@
         // A provider backoff is a schedule, not a failure: read again when its gate ends, never before.
         else if (retry) view.quotaTimers.set(label, setTimeout(() => readQuota(label), Math.max(1000, retry - Date.now())));
       } catch (error) { view.quotaErrors.set(label, error.message); }
-      finally { view.quotaBusy.delete(label); paintQuota(); }
+      finally {
+        view.quotaBusy.delete(label);
+        view.quotaRenewing.delete(label);
+        const queuedRenew = view.quotaRenewPending.delete(label);
+        paintQuota();
+        if (queuedRenew) void readQuota(label, true, true);
+      }
     }
 
     function show(label) {
@@ -482,7 +504,7 @@
     if (switchButton) switchButton.addEventListener('click', () => start(view.shown));
     useButton.addEventListener('click', () => use(view.shown));
     if (cancelButton) cancelButton.addEventListener('click', cancel);
-    if (refreshButton) refreshButton.addEventListener('click', () => readQuota(view.shown, true));
+    if (refreshButton) refreshButton.addEventListener('click', () => readQuota(view.shown, true, true));
     paint();
     // Account discovery supplies the labels; refreshStatus then warms every enrolled read-only cache.
     refreshStatus(false).then(() => {
@@ -502,7 +524,8 @@
     const label = document.createElement('span'); label.className = 'account-quota-label m-meter-label'; label.textContent = name;
     const figure = document.createElement('strong'); figure.className = 'account-quota-percent m-meter-percent';
     figure.textContent = percent === null ? '— used' : Math.round(percent) + '% used';
-    const reset = document.createElement('span'); reset.className = 'account-quota-reset m-meter-sub';
+    const reset = document.createElement('span');
+    reset.className = 'account-quota-reset m-meter-sub' + (expired ? ' account-quota-reset-passed' : '');
     const minutes = Number.isFinite(at) ? Math.max(1, Math.ceil((at - now) / 60)) : null;
     const duration = minutes >= 1440 ? Math.floor(minutes / 1440) + 'd ' + Math.floor(minutes % 1440 / 60) + 'h' :
       minutes >= 60 ? Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm' : minutes + 'm';

@@ -3992,7 +3992,7 @@ const phoneManager = (() => {
   //   id=opc-pane@bankedResetNodes,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Banked resets by source: held grants, expiry/countdown and cleared windows, urgent within 24h; primary or banked-only 429s show a quiet note and the shared endpoint retry countdown, never a false zero. Retained lists show their own observation age and stale flag independently of healthy quota.,
+  //   comment=Banked resets by source: held grants, expiry/countdown and cleared windows, urgent within 24h; primary or banked-only 429s show a quiet note and the shared endpoint retry countdown, never a false zero. Retained lists show their own observation age and stale flag independently of healthy quota, and a stale summary is a boxed 18px orange warning.,
   // ]
   function bankedResetNodes(u, now, waiting) {
     const nodes=[], at=c=>Number.isFinite(c?.expires_at) ? c.expires_at : Infinity, count=c=>Number.isInteger(c.count) && c.count > 0 ? c.count : 1;
@@ -4016,7 +4016,7 @@ const phoneManager = (() => {
       const bankedAge=bankedAt !== null ? Math.max(0, now-bankedAt) : Number.isFinite(r.reset_credits_age_seconds) ? r.reset_credits_age_seconds : null;
       const ageNote=bankedAge !== null && bankedAge >= 60 ? ' · banked list read '+ago(bankedAge) : '';
       const live=credits.filter(c=>c && at(c) > now).sort((a,b)=>at(a)-at(b)), total=live.reduce((n,c)=>n+count(c),0);
-      nodes.push(noteNode(source.name+' · '+(total ? total+' available' : 'none banked')+(stale ? ' · as of the last reading' : '')+ageNote+retryText(r),stale ? 'warn' : ''));
+      nodes.push(noteNode(source.name+' · '+(total ? total+' available' : 'none banked')+(stale ? ' · as of the last reading' : '')+ageNote+retryText(r),stale ? 'stale' : ''));
       for (const c of live) {
         const known=at(c) !== Infinity, left=known ? at(c)-now : null, urgent=known && left < 86400;
         const clears=Array.isArray(c.clears) && c.clears.length ? 'clears '+c.clears.map(k=>CLEARS[k] || String(k).replace(/_/g,' ')).join(' + ') : '';
@@ -4073,7 +4073,7 @@ const phoneManager = (() => {
   //   id=opc-pane@renderPhoneContext,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone Context composes Manager meters active-Claude banked resets and each provider controller's own viewed-account quota; the default usage poll never paints GPT quota plan or banked labels. No selection or native action.,
+  //   comment=Phone Context composes Manager meters active-Claude banked resets and each provider controller's own viewed-account quota; the default usage poll never paints GPT quota plan or banked labels. A stale default reading is a boxed 18px orange warning in its foot, and stale banked resets are boxed orange above their grants. No selection or native action.,
   // ]
   function renderContext() {
     if (state.view !== 'context') return;
@@ -4091,7 +4091,7 @@ const phoneManager = (() => {
     $('usage-status').parentNode.dataset.stale=String(!!(old || failed));
     text($('usage-status'),u?.refreshing && age === null ? 'Reading the providers…' :
       age === null ? (failed ? 'Not read: '+failed : '') :
-      (old ? 'Reading is '+ago(age).replace(/ ago$/,'')+' old' : 'Updated '+ago(age))+(u.refreshing ? ' · updating…' : '')+
+      (old ? 'STALE · do not trust this as current · reading is '+ago(age).replace(/ ago$/,'')+' old' : 'Updated '+ago(age))+(u.refreshing ? ' · updating…' : '')+
       (wait !== null ? ' · waiting out the Claude rate limit · next read in '+span(wait) : '')+(failed ? ' · last refresh failed: '+failed : ''));
   }
   async function poll() {

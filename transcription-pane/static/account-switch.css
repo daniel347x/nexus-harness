@@ -1,4 +1,6 @@
-/* Desktop and phone: green identifies the active/default login; orange an inactive quota comparison. */
+/* Desktop and phone: green identifies the active/default login; the one orange means
+   "do not trust this as current", whether the account is inactive or its reading is stale. */
+:root { --account-attention: #ff9d3d; --account-attention-bg: #302417; }
 [data-oc-accounts] [hidden] { display: none !important; }
 [data-account-viewing] { display: block; font-size: 14px; line-height: 1.5; color: #d8e8ff; }
 .account-details { position: relative; }
@@ -12,7 +14,16 @@
 .account-quota-percent { font-size: 16px; color: #e4eaf5; }
 .account-quota-reset { grid-column: 1 / -1; font-size: 12.5px; color: #b2bed1; line-height: 1.4; }
 .account-quota-note { font-size: 13px; line-height: 1.4; color: #b2bed1; }
-[data-account-quotas][data-stale="true"] .account-quota-percent { color: #e3bd79; }
+/* A stale reading gets the same boxed 18px orange treatment as an inactive comparison, above
+   its numbers, so both warnings remain readable together. */
+.account-quota-stale {
+  color: var(--account-attention); background: var(--account-attention-bg);
+  border: 2px solid var(--account-attention); border-radius: 7px;
+  padding: 8px 10px; font-size: 18px; font-weight: 750; line-height: 1.4; white-space: pre-line;
+}
+.account-quota-stale-inline { color: var(--account-attention); font-weight: 650; }
+.account-quota-reset-passed { color: var(--account-attention); font-weight: 650; }
+[data-account-quotas][data-stale="true"] .account-quota-percent { color: var(--account-attention); }
 .account-quota-foot { display: flex; align-items: center; gap: 8px; margin: 8px 0; font-size: 12px; color: #b2bed1; }
 .account-quota-foot > span { flex: 1; min-width: 0; }
 .account-actions { display: flex; gap: 10px; margin: 10px 0 6px; flex-wrap: wrap; }
@@ -37,7 +48,7 @@
 [data-gpt-quotas] { display: grid; gap: 6px; margin-top: 8px; }
 [data-gpt-quotas] .account-quota { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 12px;
   padding: 9px 10px; border-radius: 7px; background: #1c2431; min-width: 0; }
-[data-gpt-quotas][data-stale="true"] .account-quota-percent { color: #e3bd79; }
+[data-gpt-quotas][data-stale="true"] .account-quota-percent { color: var(--account-attention); }
 [data-gpt-switch] { background: #284664; border-color: #719ac4; color: #f0f6ff; font-weight: 650; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 [data-gpt-banked] { display: grid; gap: 5px; margin: 10px 0; }
 [data-urgent="true"] { color: #ffaf9f; }
@@ -48,9 +59,9 @@
 [data-chatgpt-accounts] .account-sheet { max-height: 75vh; overflow-y: auto; }
 /* A deliberately viewed other account must not look like the green active/default one. */
 :is([data-oc-accounts], [data-chatgpt-accounts]) button[aria-pressed="true"][data-active="false"] {
-  outline: 3px solid #ffb454; outline-offset: 2px; border-color: #ffb454; background: #422b12; color: #ffe1b3;
+  outline: 3px solid var(--account-attention); outline-offset: 2px; border-color: var(--account-attention); background: #422b12; color: #ffe1b3;
 }
 [data-viewing-inactive="true"] :is([data-account-viewing], [data-gpt-viewing]) {
-  color: #ffb454; background: #302417; border: 2px solid #ffb454; border-radius: 7px;
+  color: var(--account-attention); background: var(--account-attention-bg); border: 2px solid var(--account-attention); border-radius: 7px;
   padding: 8px 10px; font-size: 18px; font-weight: 750; line-height: 1.4; white-space: pre-line;
 }

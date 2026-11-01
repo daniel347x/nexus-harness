@@ -963,9 +963,9 @@
         meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 1h 0m · ')&&
         meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 2d 0h · ')&&
         meters('claude')[2].querySelector('.m-meter-sub').textContent.startsWith('Resets in 3d 0h · ')&&
-        a('[data-account-viewing]').textContent==='Viewing Work · Personal is default for new work'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
+        a('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&w.getComputedStyle(personal).outlineColor===personalRing&&
-        w.getComputedStyle(work).outlineStyle!=='solid'&&phoneFixture.accountPosts.length===0&&phoneFixture.accountCancels.length===0&&
+        w.getComputedStyle(work).outlineStyle==='solid'&&w.getComputedStyle(work).outlineColor==='rgb(255, 157, 61)'&&phoneFixture.accountPosts.length===0&&phoneFixture.accountCancels.length===0&&
         switcher.textContent==='Move everything now (restart) · Work'&&!switcher.disabled&&phoneFixture.accountUsageReads.some(q=>q.account==='work'&&q.refresh===undefined));
       switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting);
       const posted=phoneFixture.accountPosts[0];
@@ -1036,7 +1036,7 @@
     el('usage-refresh').click();await settle('usage refresh',()=>phoneFixture.usageReads.length===usageReads+1&&el('claude').textContent.includes('HTTP 500'));
     check('a failed Claude quota stays unavailable, and the stale/default GPT poll cannot overwrite viewed-account quota, plan or banked resets',
       phoneFixture.usageReads.at(-1)==='?refresh=1'&&el('usage-status').parentNode.dataset.stale==='true'&&
-      el('usage-status').textContent==='Reading is 15 min old · last refresh failed: usage tool exited 1 without a JSON reading'&&
+      el('usage-status').textContent==='STALE · do not trust this as current · reading is 15 min old · last refresh failed: usage tool exited 1 without a JSON reading'&&
       el('claude').textContent==='Quota unavailable: usage endpoint: HTTP 500'&&!el('claude').textContent.includes('41%')&&
       [el('chatgpt').textContent,el('chatgpt-plan').textContent,gptBanked().textContent].join('|')===gptBeforeDefault);
     phoneFixture.gptAge=10800;phoneFixture.gptReading={...phoneFixture.gptReading,ok:false,stale:true,error:'account-bound provider read failed'};

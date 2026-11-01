@@ -24,7 +24,7 @@
   //   id=opc-pane@mountChatGptAccounts,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Desktop and phone GPT quota follows changed native active IDs; deliberate comparisons remain until the next change and are marked orange as NOT active while the active login stays green. Account-bound quota never gates Switch; immutable receipts recover by reads only and historical receipts never set active badges.,
+  //   comment=Desktop and phone GPT quota follows changed native active IDs; deliberate comparisons remain until the next change and are marked orange as NOT active while the active login stays green. A stale reading is a boxed 18px orange warning above its numbers and its foot says stale. Account-bound quota never gates Switch; immutable receipts recover by reads only and historical receipts never set active badges.,
   // ]
   function mount(root) {
     if (!root) return null;
@@ -91,11 +91,12 @@
       const age = Number.isFinite(data?.ageSeconds) ? data.ageSeconds + Math.max(0, (Date.now() - data.receivedAt) / 1000) : null;
       const stale = !!reading?.stale || age !== null && age > 300 || !!data?.error || !!state.quotaError;
       const out = [], addNote = value => out.push(node('div', value, 'account-quota-note'));
+      const warning = node('div', 'STALE / historical reading · current room is not confirmed.', 'account-quota-note account-quota-stale');
       if (part('plan')) part('plan').textContent = reading?.plan || '';
       if (!data) addNote(state.quotaError || (state.shown ? 'Reading this login’s quota…' : 'Quota unknown until a saved login is viewed.'));
       else if (!reading?.ok && !reading?.stale) addNote('Quota unknown · ' + (reading?.error || data.error || 'no reading yet') + ' · Native switching remains available.');
       else {
-        if (stale) addNote('STALE / historical reading · current room is not confirmed.');
+        if (stale) out.push(warning);
         if (reading?.limit_reached) addNote('Provider reported limit reached' + (stale ? ' in the historical reading' : ''));
         for (const w of reading?.windows || []) {
           const at = epoch(w.resets_at), passed = Number.isFinite(at) && at <= now;
@@ -103,7 +104,7 @@
           const known = Number.isFinite(w.percent) && !passed;
           row.append(node('span', w.label || 'Quota window', 'account-quota-label'),
             node('span', known ? Math.round(w.percent) + '% used' : '? used', 'account-quota-percent'),
-            node('span', resetText(w.resets_at, now), 'account-quota-reset'));
+            node('span', resetText(w.resets_at, now), 'account-quota-reset' + (passed ? ' account-quota-reset-passed' : '')));
           out.push(row);
         }
         for (const [model, m] of Object.entries(reading?.models || {})) {
@@ -120,7 +121,8 @@
       const retry = epoch(data?.retryAt || reading?.retry_at), wait = Number.isFinite(retry) && retry > now;
       if (part('quota-status')) part('quota-status').textContent = name(state.shown) + ' · ' +
         (age === null ? 'no provider reading yet' : 'read ' + duration(age) + ' ago') +
-        (state.quotaBusy || data?.refreshing ? ' · updating…' : '') + (wait ? ' · next read in ' + duration(retry - now) : '');
+        (stale ? ' · stale' : '') + (state.quotaBusy || data?.refreshing ? ' · updating…' : '') +
+        (wait ? ' · next read in ' + duration(retry - now) : '');
       if (part('refresh')) part('refresh').disabled = !state.shown || state.quotaBusy;
       const banked = part('banked');
       if (banked) {
@@ -130,7 +132,8 @@
         else {
           const live = credits.filter(c => !Number.isFinite(epoch(c.expires_at)) || epoch(c.expires_at) > now)
             .sort((a, b) => (epoch(a.expires_at) || Infinity) - (epoch(b.expires_at) || Infinity));
-          bankedNodes.push(node('div', (live.length ? live.length + ' available' : 'none banked') + (stale ? ' · as of the historical reading' : ''), 'account-quota-note'));
+          bankedNodes.push(node('div', (live.length ? live.length + ' available' : 'none banked') + (stale ? ' · as of the historical reading' : ''),
+            'account-quota-note' + (stale ? ' account-quota-stale-inline' : '')));
           for (const c of live) {
             const at = epoch(c.expires_at), urgent = at - now < 86400;
             const n = node('div', Number.isFinite(at) ? 'Expires ' + new Date(at * 1000).toLocaleString() + ' · in ' + duration(at - now) +

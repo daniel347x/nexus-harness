@@ -142,11 +142,12 @@
         w.getComputedStyle(personal).outlineStyle==='solid'&&ring==='rgb(76, 217, 100)'&&fx.accountPosts.length===0);
       work.click();await until(()=>quotas()[0]?.querySelector('.m-meter-percent').textContent==='72% used','Work quota');
       check('desktop: one Work tap views own quota only, keeps Personal as new-work default, and exposes separate default/restart actions',
-        details.open&&a('[data-account-viewing]').textContent==='Viewing Work · Personal is default for new work'&&
+        details.open&&a('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work'&&
         quotas().map(n=>n.querySelector('.m-meter-percent').textContent).join('|')==='72% used|81% used|63% used'&&
         quotas().map(n=>n.querySelector('.m-meter-sub').textContent.split(' · ')[0]).join('|')==='Resets in 1h 0m|Resets in 2d 0h|Resets in 3d 0h'&&
         work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&personal.dataset.active==='true'&&work.dataset.active==='false'&&
-        w.getComputedStyle(personal).outlineColor===ring&&w.getComputedStyle(work).outlineStyle!=='solid'&&fx.accountPosts.length===0&&
+        w.getComputedStyle(personal).outlineColor===ring&&w.getComputedStyle(work).outlineStyle==='solid'&&
+        w.getComputedStyle(work).outlineColor==='rgb(255, 157, 61)'&&fx.accountPosts.length===0&&
         switcher.textContent==='Move everything now (restart) · Work'&&!switcher.disabled&&
         a('[data-account-default]').textContent==='Use Work for new work'&&fx.requests.some(u=>u==='/api/usage?account=work'));
       switcher.click();switcher.click();await until(()=>root.dataset.phase==='waiting'&&!cancel.hidden&&!accountApi.state.submitting,'waiting switch');const posted=fx.accountPosts[0];

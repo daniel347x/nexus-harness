@@ -139,6 +139,7 @@ test('view buttons only read the chosen quota; viewed/active states and optional
   assert.ok(p.requests.some(r=>r.url==='/api/chatgpt/usage?credentialId='+encodeURIComponent(B)));
   assert.ok(p.requests.every(r=>!r.url.includes('refresh=1')));
   p.ui.refresh.listeners.click();await tick();assert.ok(p.requests.some(r=>r.url.endsWith('&refresh=1')));
+  assert.ok(p.requests.every(r=>!r.url.includes('renew=1')),'GPT quota reads never request a Claude renewal');
 });
 
 for(const quotaState of ['unmapped','invalid','unverified'])test(quotaState+' quota never disables a valid native Switch or claims zero banked resets',async()=>{
@@ -156,6 +157,20 @@ test('stale/unknown quota and exhausted percentages disclose history but never g
   assert.match(p.ui.quotas.text,/100% used/);assert.match(p.ui.quotas.text,/historical availability/);
   assert.match(p.ui.banked.text,/as of the historical reading/);assert.match(p.ui['quota-status'].textContent,/next read in 10m/);
   assert.equal(p.ui.switch.disabled,false);
+});
+
+test('a stale GPT reading is a prominent orange warning with a stale foot, while its numbers stay readable',async()=>{
+  const q=quota(B,{ageSeconds:900,error:'Last provider read failed',retryAt:NOW/1000+600});
+  q.chatgpt={...q.chatgpt,ok:false,stale:true,windows:[{label:'weekly',percent:100,resets_at:NOW/1000+3600}]};
+  const p=boot({quotaRoute:id=>id===B?q:quota(id)});await tick();p.api.viewAccount(B);await tick();
+  const notice=p.ui.quotas.children[0];
+  assert.ok(notice,'the stale warning is the first quota row');
+  assert.ok(String(notice.className).split(' ').includes('account-quota-stale'),'stale uses the shared prominent notice class');
+  assert.ok(String(notice.className).split(' ').includes('account-quota-note'));
+  assert.match(p.ui.quotas.text,/STALE \/ historical reading/);
+  assert.match(p.ui.quotas.text,/100% used/, 'the historical percentage stays readable');
+  assert.match(p.ui['quota-status'].textContent,/read 15m ago · stale/);
+  assert.equal(p.ui.switch.disabled,false,'stale quota never gates the native Switch');
 });
 
 test('passed resets remove old percentages and model availability, and expired banked grants disappear',async()=>{
