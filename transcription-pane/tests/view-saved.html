@@ -1,0 +1,217 @@
+<!doctype html><meta charset="utf-8"><title>Saved views — the actual View page twice (the phone's frame and the desktop's), one fake pane server: Recent roots and the marks layer's view-saved kind</title>
+<link rel="stylesheet" href="../static/note-editor.css">
+<style>body{margin:0;display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start}iframe{border:0;display:block}#m-glimpse-frame{width:390px;height:844px}#desktop-view-frame{width:900px;height:700px}pre{white-space:pre-wrap;width:100%}</style>
+<iframe id="m-glimpse-frame" title="Actual View page, framed as /m frames it"></iframe><iframe id="desktop-view-frame" title="Actual View page, framed as the desktop View pane frames it"></iframe><pre id="results">running…</pre>
+<script src="view-roots-fake.js"></script>
+<script src="../static/note-editor.js"></script>
+<script>
+// The actual static/glimpse.html (glimpse.js, view-history.js, marks.js), twice: in a frame whose id is /m's (the phone)
+// and in one whose id is the desktop View pane's. This page plays the page around both (it has the actual Edit Note
+// window, note-editor.js, as /m and the sidebar page do) and the pane server: Recent roots (view-roots-fake.js) and
+// /api/marks/view-saved (below: the store's own rules, a frozen value per view:‹root key›, saved/noted stamped when the
+// trail or the note changes; test_marks_route.py checks the real one). Each frame keeps its own localStorage.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what='fixture wait')=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
+  const copy=v=>JSON.parse(JSON.stringify(v)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  const fx=window.viewSavedFixture={renders:[],stores:{phone:new Map(),desktop:new Map()},errors:[],clock:5000,roots:viewRootsFake(),
+    saved:{entries:{},rev:0,status:200,log:[]}};
+  fx.savedHandle=(method,body,query)=>{
+    const S=fx.saved;S.log.push({method,body:body&&copy(body),rev:query.get('rev')});
+    if(S.status!==200)return {status:S.status,body:{schemaVersion:1,status:'missing',error:'no such route'}};
+    const doc=()=>({schemaVersion:1,kind:'view-saved',revision:String(S.rev),entries:copy(S.entries)});
+    if(method==='GET')return query.get('rev')===String(S.rev)?{status:200,body:{schemaVersion:1,kind:'view-saved',revision:String(S.rev),unchanged:true}}:{status:200,body:doc()};
+    let changed=false;
+    for(const [k,v] of Object.entries(body.set)){
+      const old=S.entries[k];
+      if(v===null){if(old){delete S.entries[k];changed=true;}continue;}
+      const fresh={entries:v.entries,cursor:v.cursor,note:v.note||'',...(v.device?{device:v.device}:{})};
+      const kept=old||{...fresh,...(Number.isFinite(v.saved)?{saved:v.saved}:{}),...(Number.isFinite(v.noted)?{noted:v.noted}:{})};
+      const trail=same(kept.entries,fresh.entries)&&kept.cursor===fresh.cursor;
+      fresh.saved=trail&&Number.isFinite(kept.saved)?kept.saved:++fx.clock;
+      if(trail&&kept.device)fresh.device=kept.device;
+      if(fresh.note)fresh.noted=kept.note===fresh.note&&Number.isFinite(kept.noted)?kept.noted:++fx.clock;
+      if(!same(old,fresh)){S.entries[k]=fresh;changed=true;}
+    }
+    if(changed)S.rev++;
+    return {status:200,body:doc()};
+  };
+  fx.md=body=>{const v=body.value||{},h=v.node||v.subtree||v.dock||'spec';return '# '+h+' 📋 The node called '+h+'\n\nBody of '+h+' links [ap:LINKA1], [ap:LINKB2], [ap:LINKC3] and [ap:LINKD4].\n';};
+  window.opcProgramPosition=async()=>null;window.opcRevealSession=()=>true;window.opcViewMaximized=on=>on;window.opcShowTurn=()=>Promise.resolve(true);
+  const mock=`
+    const fx=parent.viewSavedFixture,embed=frameElement.id==='m-glimpse-frame'?'phone':'desktop',store=fx.stores[embed];
+    addEventListener('error',e=>fx.errors.push(embed+': '+String(e.message||'resource error')));
+    addEventListener('unhandledrejection',e=>fx.errors.push(embed+' rejection: '+String(e.reason?.message||e.reason)));
+    Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+      getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>{store.set(k,String(v));},removeItem:k=>store.delete(k)}});
+    const realFetch=window.fetch.bind(window),json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
+    window.fetch=async(url,options={})=>{
+      const u=new URL(String(url),parent.location.href),method=options.method||'GET',body=options.body?JSON.parse(options.body):null;
+      if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
+      if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'🎙️ A Dock #wfy-ns--fav',description:'d'}],groups:[],errors:[]});
+      if(u.pathname==='/api/glimpse/render'){fx.renders.push({embed,body});const markdown=fx.md(body);
+        return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-11-01T22:00:00Z',request:body});}
+      if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(method,body,u.searchParams.get('key'));return json(r.status,r.body);}
+      if(u.pathname==='/api/marks/view-saved'){const r=fx.savedHandle(method,body,u.searchParams);return json(r.status,r.body);}
+      throw new Error('No real transport permitted: '+url);
+    };`;
+  try {
+    const base=new URL('../static/',location.href),html=await (await fetch(new URL('glimpse.html',base))).text();
+    const safe=t=>t.replace(/<\/script/gi,'<\\/script');
+    const page=()=>html.replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>')
+      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+    const frames={phone:document.getElementById('m-glimpse-frame'),desktop:document.getElementById('desktop-view-frame')};
+    const load=async embed=>{
+      const frame=frames[embed],loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page();await loaded;
+      const w=frame.contentWindow,d=w.document,api=w.opcGlimpseView;
+      await until(()=>api&&api.history()&&api.state.catalog,embed+' View page');
+      const v={w,d,api,hist:api.history(),g:id=>d.getElementById('g-'+id),saved:w.opcMarks.kind('view-saved')};
+      if(fx.saved.status===200)await until(()=>v.saved.available,embed+' saved views read');else await sleep(30);
+      return v;
+    };
+    const settled=v=>until(()=>!v.api.state.busy,'render');
+    const flushed=async v=>{await v.hist.flushOuter();await v.hist.settled();};
+    const rcards=v=>[...v.g('roots-list').querySelectorAll('.g-rcard')];
+    const cardOf=(v,key)=>rcards(v).find(c=>c.dataset.key===key)||null;
+    const act=(card,name)=>card?.querySelector('[data-act="'+name+'"]')||null;
+    const handles=v=>v.hist.state.entries.map(e=>e.handle).join();
+    const A='node:ap:ROOTAA',VA='view:'+A,R0='node:ap:ROOT00',R1='node:ap:ROOT01';
+    const P=await load('phone'),{hist,g,api}=P;
+    check('the phone\'s View reads the saved views at start (one GET, no query) and offers nothing yet: no root, ⋯\'s Save this view hidden',
+      fx.saved.log.length===1&&fx.saved.log[0].method==='GET'&&!fx.saved.log[0].rev&&P.saved.available&&g('menu-save').hidden&&!hist.root());
+    // --- dig into a root, give its Recent-roots card a note, then ★ it
+    await api.openHandle('[ap:ROOTAA]','node',{from:'outside',where:'Chat'});await settled(P);
+    for(const h of ['[ap:LINKA1]','[ap:LINKB2]']){await api.openFromPage(h,{node:g('doc')});await settled(P);}
+    await flushed(P);
+    check('dug: A, L1, L2 at 3/3; Recent roots keeps that trail',handles(P)==='[ap:ROOTAA],[ap:LINKA1],[ap:LINKB2]'&&hist.state.cursor===2&&
+      fx.roots.db.roots.find(r=>r.key===A)?.entries.length===3);
+    hist.openRoots();await until(()=>!g('roots-panel').hidden&&cardOf(P,A),'Recent roots open');
+    hist.startNote(A);hist.outer.editing.text='Recent note: why A mattered';await hist.saveNote();
+    await until(()=>cardOf(P,A)&&!cardOf(P,A).querySelector('textarea'),'note saved');
+    const star=act(cardOf(P,A),'star');
+    check('Recent roots: each card has a ☆ (unlit, a button beside 📝 Note), the head has All ⇄ ★ Saved with All pressed, the cards keep their ✕/📝 and fit 390 px',
+      star&&star.textContent==='☆'&&star.getAttribute('aria-pressed')==='false'&&!g('roots-show').hidden&&
+      g('roots-show').querySelector('[data-show="all"]').getAttribute('aria-pressed')==='true'&&act(cardOf(P,A),'note')&&
+      g('roots-list').scrollWidth<=g('roots-list').clientWidth+1&&g('roots-title').textContent==='Recent roots · 1');
+    star.click();
+    await until(()=>fx.saved.entries[VA],'saved');
+    await until(()=>act(cardOf(P,A),'star')?.getAttribute('aria-pressed')==='true','lit');
+    const A0=copy(fx.saved.entries[VA]);
+    check('★ on the card of the root on screen saves a frozen copy: the whole trail (3), its cursor (2), the card\'s note copied once, the phone; the ★ is lit (a join by key)',
+      A0.entries.map(e=>e.handle).join()==='[ap:ROOTAA],[ap:LINKA1],[ap:LINKB2]'&&A0.cursor===2&&A0.note==='Recent note: why A mattered'&&A0.device==='phone'&&
+      Number.isFinite(A0.saved)&&act(cardOf(P,A),'star').textContent==='★'&&fx.saved.log.at(-1).method==='POST'&&same(Object.keys(fx.saved.log.at(-1).body.set),[VA]));
+    // --- later digging from an earlier point: Recent roots' trail is cut, the saved copy is not
+    hist.closeRoots();
+    await hist.go(0);await settled(P);
+    await api.openFromPage('[ap:LINKC3]',{node:g('doc')});await settled(P);await flushed(P);
+    check('a handle tapped from an earlier point cuts the trail (A, L3) in this page and in Recent roots; the saved copy still holds A, L1, L2 at 3/3, untouched',
+      handles(P)==='[ap:ROOTAA],[ap:LINKC3]'&&fx.roots.db.roots.find(r=>r.key===A).entries.map(e=>e.handle).join()==='[ap:ROOTAA],[ap:LINKC3]'&&same(fx.saved.entries[VA],A0));
+    // --- ⋯ → ★ Save this view, then Keep the last N and ✕ (neither ever reaches a saved view)
+    await api.openHandle('[ap:ROOT00]','node',{from:'outside'});await settled(P);
+    g('menu-open').click();
+    check('⋯ offers ★ Save this view for the root on screen (no saved copy yet), first in the menu',!g('menu').hidden&&!g('menu-save').hidden&&
+      g('menu-save-label').textContent==='Save this view'&&g('menu-save-icon').textContent==='★'&&g('menu').querySelector('[role="menuitem"]:not([hidden])')===g('menu-save'));
+    g('menu-save').click();
+    await until(()=>fx.saved.entries['view:'+R0],'⋯ saved');
+    check('⋯ → Save this view saves the root on screen (its one entry) and closes the menu',g('menu').hidden&&fx.saved.entries['view:'+R0].entries.length===1&&fx.saved.entries['view:'+R0].note==='');
+    g('menu-open').click();
+    check('⋯ then reads ↻ Save again for that root',g('menu-save-label').textContent==='Save again'&&g('menu-save-icon').textContent==='↻');
+    g('menu-open').click();
+    await api.openHandle('[ap:ROOT01]','node',{from:'outside'});await settled(P);
+    await api.openFromPage('[ap:LINKA1]',{node:g('doc')});await settled(P);
+    for(let i=2;i<=10;i++){await api.openHandle('[ap:ROOT'+String(i).padStart(2,'0')+']','node',{from:'outside'});await settled(P);}
+    await flushed(P);
+    hist.openRoots();await until(()=>cardOf(P,R0),'list');
+    g('roots-limit').value='10';g('roots-limit').dispatchEvent(new P.w.Event('change'));await hist.settled();
+    await until(()=>!cardOf(P,R0),'trimmed');
+    act(cardOf(P,A),'remove').click();await hist.settled();await until(()=>!cardOf(P,A),'removed');
+    check('Keep the last 10 trims ROOT00 and ✕ takes A off Recent roots; both saved views stay exactly as saved',
+      !fx.roots.db.roots.some(r=>r.key===R0||r.key===A)&&same(fx.saved.entries[VA],A0)&&fx.saved.entries['view:'+R0]);
+    // --- ★ on a card that is not on screen copies Recent roots' trail, without a visit or a reorder
+    const order=fx.roots.list().roots.map(r=>r.key).join(),changes=fx.roots.log.length;
+    act(cardOf(P,R1),'star').click();
+    await until(()=>fx.saved.entries['view:'+R1],'R1 saved');
+    check('★ on a card not on screen copies Recent roots\' copy of its trail (GET ?key=: ROOT01, L1 at 2/2), with no visit, open or save; the list\'s order unchanged',
+      fx.saved.entries['view:'+R1].entries.map(e=>e.handle).join()==='[ap:ROOT01],[ap:LINKA1]'&&fx.saved.entries['view:'+R1].cursor===1&&
+      fx.roots.log.slice(changes).every(e=>e.op==='read')&&fx.roots.log.slice(changes).some(e=>e.key===R1)&&fx.roots.list().roots.map(r=>r.key).join()===order);
+    // --- All ⇄ ★ Saved: the saved views only, kept on this device
+    g('roots-show').querySelector('[data-show="saved"]').click();
+    const savedKeys=()=>rcards(P).map(c=>c.dataset.key);
+    check('★ Saved lists the saved views only, the newest saved first (ROOT01, ROOT00, A), titled ★ Saved views · 3, without Keep the last; no ✕ on a saved card',
+      same(savedKeys(),[R1,R0,A])&&g('roots-title').textContent==='★ Saved views · 3'&&g('roots-foot').hidden&&rcards(P).every(c=>c.dataset.saved==='true'&&!act(c,'remove')&&act(c,'star').getAttribute('aria-pressed')==='true'));
+    const cardA=cardOf(P,A);
+    check('a saved card shows its own frozen state: depth badge 3, ↳ at 3/3, its own note, when it was saved; ↻ Save again only on the root on screen',
+      cardA.querySelector('.g-rdepth').textContent==='3'&&cardA.querySelector('.g-hcard-source').textContent.includes('↳ at 3/3')&&
+      cardA.querySelector('.g-rcard-note').textContent.includes('Recent note: why A mattered')&&cardA.querySelector('.g-hcard-source').textContent.includes('saved ')&&!act(cardA,'again'));
+    check('the switch is kept on this device only',P.w.localStorage.getItem('pane_view_roots_show_v1:phone')==='saved'&&!fx.stores.desktop.has('pane_view_roots_show_v1:desktop'));
+    // --- opening a saved view puts its trail back
+    cardA.click();
+    await until(()=>hist.state.entries.length===3&&hist.state.cursor===2,'saved trail back');await settled(P);await hist.settled();
+    check('a saved card opens its frozen trail at its cursor (A, L1, L2 at 3/3, L2 rendered) and closes the list; it is A\'s place in Recent roots again',
+      handles(P)==='[ap:ROOTAA],[ap:LINKA1],[ap:LINKB2]'&&fx.renders.at(-1).body.value.node==='[ap:LINKB2]'&&g('roots-panel').hidden&&
+      fx.roots.db.roots.find(r=>r.key===A)?.entries.length===3);
+    // --- ↻ Save again, from where you are now
+    await api.openFromPage('[ap:LINKD4]',{node:g('doc')});await settled(P);
+    hist.openRoots();await until(()=>cardOf(P,A),'saved list');
+    check('the list reopens on ★ Saved, the root on screen marked, with ↻ Save again',g('roots-title').textContent.startsWith('★ Saved views')&&act(cardOf(P,A),'again')&&cardOf(P,A).querySelector('.g-hcard-source').textContent.includes('root showing now'));
+    act(cardOf(P,A),'again').click();
+    await until(()=>fx.saved.entries[VA].entries.length===4,'saved again');
+    const A1=copy(fx.saved.entries[VA]);
+    check('↻ Save again replaces the copy with where you are now (A, L1, L2, L4 at 4/4); its note stays; its saved time moves',
+      A1.entries.map(e=>e.handle).join()==='[ap:ROOTAA],[ap:LINKA1],[ap:LINKB2],[ap:LINKD4]'&&A1.cursor===3&&A1.note===A0.note&&A1.saved>A0.saved);
+    // --- its own note, in the page around's Edit Note window; detached from Recent roots' note
+    await until(()=>act(cardOf(P,A),'note'),'note button');
+    act(cardOf(P,A),'note').click();
+    await until(()=>document.querySelector('.opc-note-editor'),'Edit Note window');
+    const ed=document.querySelector('.opc-note-editor');
+    check('📝 on a saved card opens the Edit Note window of the page around (note-editor.js, with Refine), titled for the saved view, holding its note',
+      ed.querySelector('.opc-note-title').textContent.startsWith('📝 Note · [ap:ROOTAA]')&&ed.querySelector('.opc-note-where').textContent.startsWith('Saved view · ')&&
+      ed.querySelector('.opc-note-text').value===A0.note&&!!ed.querySelector('.opc-note-refine'));
+    ed.querySelector('.opc-note-text').value='## Saved note\n\n- its own line';ed.querySelector('.opc-note-save').click();
+    await until(()=>!document.querySelector('.opc-note-editor')&&fx.saved.entries[VA].note.startsWith('## Saved note'),'note saved');
+    await until(()=>cardOf(P,A)?.querySelector('.g-rcard-note')?.textContent.includes('its own line'),'note painted');
+    const recentA=fx.roots.db.roots.find(r=>r.key===A);
+    check('Save writes only the saved view\'s note (trail and saved time kept); its card shows it rendered as Markdown; Recent roots\' note of A is untouched',
+      same(fx.saved.entries[VA].entries,A1.entries)&&fx.saved.entries[VA].saved===A1.saved&&Number.isFinite(fx.saved.entries[VA].noted)&&
+      cardOf(P,A).querySelector('.g-rcard-note li')&&recentA.note==='');
+    hist.saved.show('all');await until(()=>cardOf(P,A)&&!cardOf(P,A).dataset.saved,'All');
+    hist.startNote(A);hist.outer.editing.text='Recent note, rewritten';await hist.saveNote();
+    check('and a new Recent-roots note on A leaves the saved view\'s note as it was',fx.roots.db.roots.find(r=>r.key===A).note==='Recent note, rewritten'&&fx.saved.entries[VA].note.startsWith('## Saved note'));
+    // --- unstar, with Undo
+    hist.saved.show('saved');await until(()=>cardOf(P,A)?.dataset.saved==='true','saved again shown');
+    const before=copy(fx.saved.entries[VA]);
+    act(cardOf(P,A),'star').click();
+    await until(()=>!fx.saved.entries[VA]&&!cardOf(P,A),'unstarred');
+    check('★ on a saved card unstars it at once: gone from the list and the server, with Unstarred · Undo above the list',!g('roots-undo').hidden&&g('roots-undo').textContent.includes('Unstarred: [ap:ROOTAA]'));
+    g('roots-undo').querySelector('button').click();
+    await until(()=>fx.saved.entries[VA]&&cardOf(P,A),'undone');
+    check('Undo writes it back whole: its trail, cursor, note and times; the Undo line goes',same(fx.saved.entries[VA],before)&&g('roots-undo').hidden);
+    hist.closeRoots();
+    // --- the desktop reads the same saved views; a change there reaches the phone
+    const D=await load('desktop');
+    D.hist.openRoots();await until(()=>!D.g('roots-panel').hidden&&cardOf(D,A),'desktop list');
+    check('the desktop reads the same saved views: on its All list (its own switch, never set there) A\'s ★ is lit, ROOT02\'s (never saved) is not',
+      D.g('roots-show').querySelector('[data-show="all"]').getAttribute('aria-pressed')==='true'&&act(cardOf(D,A),'star')?.getAttribute('aria-pressed')==='true'&&
+      act(cardOf(D,'node:ap:ROOT02'),'star')?.getAttribute('aria-pressed')==='false');
+    check('ROOT01 fell off Keep the last 10 when A came back on top, and stays saved',!cardOf(D,R1)&&fx.saved.entries['view:'+R1]);
+    D.g('roots-show').querySelector('[data-show="saved"]').click();
+    check('★ Saved on the desktop: the same three, A with its saved note and its 4-entry trail',same(rcards(D).map(c=>c.dataset.key),[A,R1,R0])&&
+      cardOf(D,A).querySelector('.g-rcard-note').textContent.includes('its own line')&&cardOf(D,A).querySelector('.g-rdepth').textContent==='4');
+    act(cardOf(D,R0),'star').click();await until(()=>!fx.saved.entries['view:'+R0],'desktop unstar');
+    await P.saved.refresh();
+    check('the desktop\'s unstar reaches the phone on its next read (the shared cadence, with rev)',!P.saved.has('view:'+R0)&&P.saved.has(VA)&&fx.saved.log.filter(e=>e.method==='GET').some(e=>e.rev));
+    // --- an older pane server (404): no ★, no switch, no ⋯ item; the list shows Recent roots
+    fx.saved.status=404;
+    const O=await load('phone');
+    O.hist.openRoots();await until(()=>!O.g('roots-panel').hidden&&rcards(O).length,'old-server list');
+    O.g('menu-open').click();
+    check('a pane server without the kind (404): no ★ on the cards, no All ⇄ ★ Saved, no ⋯ Save this view; the list is Recent roots even though ★ Saved was chosen here',
+      !O.d.querySelector('.g-rcard-star')&&O.g('roots-show').hidden&&O.g('menu-save').hidden&&O.g('roots-title').textContent.startsWith('Recent roots')&&!O.saved.available);
+    O.g('menu-open').click();fx.saved.status=200;
+    check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
+  } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

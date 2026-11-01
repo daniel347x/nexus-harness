@@ -170,7 +170,7 @@
          goes back to that root where its digging went. Shared by the phone and the desktop (the pane server keeps it). -->
     <section id="g-roots-panel" class="g-sheet g-drop" role="dialog" aria-modal="true" aria-labelledby="g-roots-title" data-opc-no-handles hidden>
       <div class="g-sheet-panel">
-        <div class="g-sheet-head"><h2 id="g-roots-title">Recent roots</h2><button id="g-roots-close" type="button">Close</button></div>
+        <div class="g-sheet-head"><h2 id="g-roots-title">Recent roots</h2><div id="g-roots-show" class="g-seg" role="group" aria-label="Show every recent root, or the saved views only (kept on this device)" hidden><button type="button" data-show="all" aria-pressed="true">All</button><button type="button" data-show="saved" aria-pressed="false" title="★ Saved views: frozen copies of a root's whole inner history, kept until you unstar them">★ Saved</button></div><button id="g-roots-close" type="button">Close</button></div>
         <input id="g-roots-filter" type="search" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="search" aria-label="Filter the recent roots by name or note" placeholder="Filter by name or note">
         <div id="g-roots-status" role="status"></div>
         <div id="g-roots-list"></div>
@@ -182,6 +182,7 @@
          Maximized). A tap outside, Escape or ⋯ again closes it. -->
     <section id="g-menu" class="g-sheet g-pop" data-opc-no-handles hidden>
       <div class="g-sheet-panel" role="menu" aria-label="View: more">
+        <button id="g-menu-save" type="button" role="menuitem" hidden><span id="g-menu-save-icon" class="g-menu-icon" aria-hidden="true">★</span><span id="g-menu-save-label" class="g-menu-label">Save this view</span><small id="g-menu-save-note">a frozen copy of this inner history, in Recent roots → ★ Saved</small></button>
         <button id="g-menu-roots" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🕘</span><span class="g-menu-label">Recent roots</span><small>the roots you opened lately, phone and desktop</small></button>
         <button id="g-menu-docks" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">⚓</span><span class="g-menu-label">Docks</span><small>your favorite Docks, full screen</small></button>
         <button id="g-menu-groups" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🧩</span><span class="g-menu-label">Slice groups</span><small>full screen</small></button>
@@ -238,6 +239,8 @@
   <script src="/nexus-md/glimpse-md-render.js" onerror="glimpseAssetFailed(this)"></script>
   <script src="/nexus-md/photoswipe/photoswipe.umd.min.js" onerror="glimpseLightboxFailed(this)"></script>
   <script src="/nexus-md/glimpse-lightbox.js" onerror="glimpseLightboxFailed(this)"></script>
+  <!-- The marks layer's client (marks.js): the saved views (kind view-saved) on Recent roots. -->
+  <script src="/marks.js"></script>
   <!-- Dan's notes on Recent-roots cards only (view-history.js noteBody), never the document: the shared note renderer and
        its sanitizer. It parses with its own instance of the marked above (marked.Marked), so the document's KaTeX
        extension on the global marked is untouched; a second marked here would replace that global. -->

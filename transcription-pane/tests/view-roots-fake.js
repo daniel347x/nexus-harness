@@ -1,6 +1,7 @@
 // A stand-in for the pane server's Recent roots (view_roots.py) in the Node and browser fixtures: the same changes
 // (visit, open, save, note, remove, limit), cards, order and replies, kept in memory (test_view_roots.py checks the real
-// store). handle(method, body) answers {status, body} as /api/view/roots would; log keeps every read and change.
+// store). handle(method, body[, key]) answers {status, body} as /api/view/roots would (a GET with a key: that root's whole
+// inner history as opened, changing nothing); log keeps every read and change.
 (function (global) {
   function viewRootsFake({clock = null, metadata = null} = {}) {
     let tick = 1000;
@@ -16,8 +17,13 @@
       db.roots = ordered.slice(0, db.limit).concat(ordered.slice(db.limit).filter(r => r.note).slice(0, 100));
     }
     const list = () => ({schemaVersion: 1, limit: db.limit, limits: [10, 20, 30, 50, 100], notedMax: 100, roots: [...db.roots].sort((a, b) => used(b) - used(a)).map(card)});
-    function handle(method, body) {
-      log.push(method === 'GET' ? {op: 'read'} : copy(body));
+    function handle(method, body, key = null) {
+      log.push(method === 'GET' ? (key ? {op: 'read', key} : {op: 'read'}) : copy(body));
+      if (method === 'GET' && key) {
+        const r = db.roots.find(x => x.key === key);
+        if (!r) return {status: 404, body: {...list(), status: 'missing', error: 'that root is no longer in the list'}};
+        return {status: 200, body: {...list(), opened: {key: r.key, entries: copy(r.entries), cursor: r.cursor, note: r.note}}};
+      }
       if (method === 'GET') return {status: 200, body: list()};
       if (body.op === 'describe') {
         for (const r of db.roots.filter(r => body.keys.includes(r.key))) {
