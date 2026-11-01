@@ -3324,8 +3324,13 @@ on the note, ever jumps (the row grid keeps the dot, the row and the ☆ where t
 cancels, the iOS callout and selection held off for that press only, the click that ends it swallowed) to read that whole
 message, Dan's or the round's reply: the ★ list's reader (`item-stars.js` `readWhole`, the same layer as ⤢ Expand) full
 screen over the sheet (`#m-stars`, lent for it), **Rendered · Source**, **Wrap**, **Copy**, the item's ☆, 📝 and note
-with ✎, so adding or editing a note is comfortable there; **Close** or **Escape** (the Edit Note window's Escape first)
-returns to the list exactly as it was. Its text is the row on the page, else one ordinary page read from its position
+with ✎, so adding or editing a note is comfortable there. A successful **Save** from this full view's **📝** or **✎**
+closes the full view, returning to the rounds list where it was, with the new note on that row (desktop: the row focused
+again, as with Close). Cancel, Escape in the Edit Note window or a failed save leave the full view open; a failed save
+keeps the window and its text with the reason. A late Save from a closed or replaced full view closes nothing else.
+**Close** or **Escape** (the Edit Note window's Escape first) also returns to the list exactly as it was. The list's
+scroll, ★ filter and other rows stay as they were; conversation notes and ⤢ Expand are unchanged.
+Its text is the row on the page, else one ordinary page read from its position
 (`phoneRoundWhole`; the lean outline cuts long text); the round under way before any prose has nothing to hold. Its taps
 keep the keyboard and the keyboard shell as the ★ sheet's do. A tap on a row closes
 the sheet and jumps straight to it
