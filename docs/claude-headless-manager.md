@@ -11,7 +11,7 @@ pane now provides live viewing and registered Manager Send/controls. The host pr
 ## Restart the host, not the conversation
 
 **After the installation restart**, `bash scripts/oc.sh claude_restart --warm` replaces host
-code while this Manager and its tools, subagents and doorbells keep running. It queues the
+code while a Manager on channels and its tools, subagents and doorbells keep running. It queues the
 operation and returns its ID; there is no Manager end-turn or fleet-quiet requirement. Adoption
 runs at every host start, including after a crash: FIFO input and append-file output belong to
 the operating system, so the replacement resumes reading the same process at committed offsets.
@@ -23,6 +23,12 @@ context child can briefly report unavailable/UNKNOWN; a lost Send reply is recon
 original receipt, never sent again. The [host-gap contract](#host-gaps-commands-wait-observers-stay-bounded)
 describes the separate observation budgets.
 
+Pipe generations are **pipe, interrupted**, never adopted. Host exit closes their pipes: an idle
+CLI ends, while a busy one can finish its current tool before a later tool meets the transport's
+false refusal and stops. Eligible non-Manager work recovers only after proved exit; a Manager waits
+for Dan's deliberate Send. A long background doorbell can keep its old pipe CLI alive, so a fallback
+Conductor may not return immediately: recovery waits for that CLI's end or proved exit.
+
 | Change | Operation |
 |---|---|
 | Host Python | `oc.sh claude_restart --warm` after installation. |
@@ -30,11 +36,22 @@ describes the separate observation budgets.
 | Prompt, settings, role or MCP snapshot | New process; a fresh Manager takes today's persona. Same-UUID resume preserves its stored primary snapshot, and warm adoption changes none of it. |
 | Move every process to one account/snapshot; install the reader; roll back to a host without it | Default guarded `claude_restart`, while the working host can close its processes. |
 
-Detected disk-full channel failures release automatically when space returns; freeing space is
-the human step, not a restart. A live FIFO session a host cannot read waits for a compatible host,
-or can be ended with `kill <exact pid>` so the orphan recheck can take the ended path. No session
-is retired automatically for failed adoption. Before the installation restart, processes use
-the old pipe path and can be interrupted by host replacement.
+A failed binary probe changes future launches only: an already-running channel generation keeps
+its lane and remains adoptable. Detected disk-full channel failures release automatically when
+space returns, including a batch that encountered the full disk before the tick; freeing space is
+the human step, not a restart. A fill-and-free between ticks or wholly in a host gap leaves no mark;
+so does a flip the full disk cannot record followed by host death and space freed in the gap.
+A missing reply may then need a readback or steer; native transcripts and tools' files are not removed.
+
+A readable live record that cannot be adopted stays ownership unknown, with one escalation naming
+the reason and PID. An **undecodable** row (invalid UTF-8/JSON, or JSON that is not an object) instead
+stays byte-untouched and is left out of the host's in-memory list. The host starts and names its UUID
+once in an escalation and `health.warm.uncertain`; an exact lookup still raises, so launch refuses
+rather than overwrites. A live FIFO child waits for a good host to adopt it once the row is repaired,
+or can be ended with `kill <exact pid>`. An undecodable row remains omitted after exit until repaired;
+a readable record takes the orphan recheck's ended path. No failed adoption retires a session
+automatically. Before the installation restart, processes use the old pipe path and can be interrupted
+by host replacement.
 
 OpenCode is separate: [`restart_oc_server.sh --activate`, OpenCode `--warm`, the default guarded
 restart and proxy-only restart](server-lifecycle.md) do not replace this host. Its binary,
@@ -223,6 +240,9 @@ receipts from the older UI remain history only. Manager readiness and notice del
 Observation-only timers and session/socket doorbells are durably listed and ended automatically; their
 deadlines do not pin the old login. Genuine commands/tests/exports/edits/Agent work and uncertain
 input/task/ownership evidence remain named holds, not disposable “timed work”.
+A host crash in the sub-second window before an observer retirement's intentional-close reason
+commits can bring a Conductor back for one small recovery turn; it creates no second writer and
+never automatically continues a Manager.
 Only enrolled labels reach the server, never paths, commands or credentials. The durable operation
 is queryable after a lost reply/page reload; do not create another operation to recover a reply.
 
@@ -261,6 +281,10 @@ ready direct follow-up (current-Manager notice routing may remain pending); exit
 service restored after a failed switch or ready service with failed direct follow-up. Exit 3
 means no host signal, not no partial idle/observer effects; cancellation is exit 4, observer
 interruption 130, usage 2. Query exit 0 only means the query worked.
+
+A recover or second warm refused during an unfinished operation reports that operation's recorded
+effects, service state and status/recover commands. The refused request's empty effects are not proof
+that the old host was never signalled or replaced.
 
 Check any enrolled account's room without selecting it: `oc.sh usage --account ‹label› --json`
 (for example, `third`). This resolves the actual enrolled login, reads its own five-hour/weekly/model-specific
@@ -891,9 +915,9 @@ arbitrary detached/external work. Do not widen it without qualification.
 | Settled automatic collection | Fresh native idle/empty tasks + envelope + all holds clear, three-hour monotonic span; `end_session` on channels or EOF on pipes, then normal drain. | Sleeping, reconnects on next Send; transcripts/raw receipts are not deleted. |
 | Explicit `close_input` | Shared settlement predicate under the Send gate; journaled `end_session` on channels or EOF on pipes. | Ended, reconnects on Send; input_close_queued alone is not exit proof. |
 | Guarded host restart | Explicit operator quiescence; shared predicate, optionally authorized idle EOFs, all owner/witness checks, one witness-checked host SIGTERM/start. | Stopped conversations reconnect lazily on Send. Script is not a global concurrent-use maintenance lock. |
-| Warm host restart, after installation | Host-only SIGTERM, writer drain, replacement and adoption from committed offsets. Same native PID/UUID/generation/account/binding. | Running work carries on; required callers wait. No Manager end-turn requirement, continue or notice turn. |
+| Warm host restart, after installation | Host-only SIGTERM, writer drain, replacement and adoption from committed offsets. Channel generations keep native PID/UUID/generation/account/binding; pipes are interrupted, never adopted. | Adopted work carries on; required callers wait. No Manager end-turn requirement, continue or notice turn. Pipe recovery waits for proved exit. |
 | Usage-limit lockout (five-hour or weekly window rejected, overage refused) | The host ends the turn sleeping in its 429 retry with its own authorized interrupt (`cancel_queued`: queued messages are cancelled, their texts stay in the receipts), records `quota_halt` and one `quota_halt` incident for Dan, schedules no blind session continuation, and closes the process (old login) once it is provably idle. A five-hour halt also arms one independent host-level Manager recovery check at the structured reset + 5 min (host doc, *Five-hour recovery check*); weekly windows arm nothing. | Manual Send/account switching and `oc_seat resume` remain available. For a five-hour window the current Manager receives one labelled automated notice due at reset + 5 min, carrying [ap:T1TNT3] and Dan's standing quota-only recovery authorization [ap:TEUN9Y]. The host reconnects that Manager if needed; the Manager coordinates Conductors and workers, never the timer independently. Generic Manager crash, interrupt and restart continuation stays banned. |
-| Host loss while a channel owner lives | Every new host attempts adoption, whether departure was planned or a crash. | Same process and turn if readable; otherwise ownership unknown, no second writer. A compatible host can adopt later, or `kill <exact pid>` lets the orphan recheck take the ended path. |
+| Host loss while a channel owner lives | Every new host attempts adoption, whether departure was planned or a crash. | Same process and turn if adoptable; otherwise uncertain, no second writer. An undecodable row stays untouched and omitted, named in health/escalation; exact lookup raises. A good host can adopt once the row is repaired, or `kill <exact pid>` ends the child; readable records take the orphan recheck's ended path. |
 | Host loss while a pipe owner lives | Pipes cannot be reattached; inherited UUID lock/PID witness may survive. Raw gaps and incomplete receipts remain uncertain. | Ownership unknown until proved exit and free lock; eligible workers then recover, but a Manager waits for deliberate Send. |
 | Host loss with owners gone | Reconstruct exited records; retain raw reconciliation gaps and recovery lineage. | Idle conversations reconnect on Send. Eligible unfinished-input crash recovery is separate, uses one new generic continue, never the original text. |
 | Native crash/OOM or descendant-held pipes | PID exit may precede stdout/stderr EOF; retain exited_draining/lock until drains settle. Unfinished effects/receipts uncertain. | Inspect incident/recovery. Once exit is proved, Send reconnects; uncertain inputs stay uncertain and are never replayed. |

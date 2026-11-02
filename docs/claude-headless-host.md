@@ -29,7 +29,7 @@ per-binary probe enables future channel launches; a failed check warns and launc
 refuses work. Detected disk-full channel failures release automatically when space returns. A live
 session the host cannot read waits for a compatible host, or can be ended with `kill <exact pid>`;
 see [Adoption](#adoption-at-every-host-start). Required client calls wait for the host gap; read-only
-observers report UNKNOWN. A warm restart sends a Manager no turn and retains its process and account.
+observers report UNKNOWN. An adopted Manager retains its process and account and receives no new turn.
 
 OpenCode is separate: [`--activate`, OpenCode `--warm`, the guarded restart and proxy-only restart](server-lifecycle.md)
 have different effects. An OpenCode binary/service-environment/fetch-wrapper change still needs an
@@ -204,7 +204,8 @@ idle one sits, a busy one runs to its next hook (one hour, then a tool error) or
 limit). This is an interruption, not a loss, and it clears either way: any later host that can read
 the record adopts it, so a fixed or rolled-back host recovers the whole fleet at its next start, and
 answers its `adoption_failed` escalation; or `kill <exact pid>`, after which the orphan recheck runs
-the ended path. Nothing retires such a session automatically.
+the ended path for a readable record. An undecodable row remains omitted even after its child exits;
+its bytes must be repaired before a host can adopt or reconcile it. Nothing retires such a session automatically.
 
 Reconstruction runs before the loop, so sessions are built there and started at the top of
 `Host.serve`, before the bind: a client's successful connect still means reconstruction is done.
@@ -851,7 +852,11 @@ Channel sessions keep their process, UUID, generation, account and launch snapsh
 model calls can keep running during the gap; their next host-dependent call may wait. Adoption
 is not a new turn: a Manager receives no automatic continue, resume or restart notice. Pipe
 sessions (pre-installation, or a failed/pending binary probe) are **pipe, interrupted**, not
-adopted; they use crash recovery after proved exit, with no automatic Manager continuation.
+adopted: host exit closes their pipes, an idle CLI ends, and a busy one can finish its current tool
+before a later tool meets the transport's false refusal and stops. Eligible work uses crash recovery
+only after proved exit, with no automatic Manager continuation. A long background doorbell can keep
+its old pipe CLI alive, so a fallback Conductor may not return immediately: recovery waits for that
+CLI's end or proved exit.
 An uncertain session is left untouched for inspection or a later compatible host to adopt.
 
 The result and pop-up say **N adopted · E ended · P pipe, interrupted · U uncertain**, taken
@@ -922,6 +927,8 @@ timeout, cancellation or failure keeps actual stop outcomes rather than pretendi
 Native `stopped` is not watched-job completion; a shell that exited while frozen may have an unobserved
 completion/failure and is explicitly marked for reconciliation. A host crash retains exact retirement intent;
 restart may finish a still-frozen exact observer-only shutdown after revalidation, never signal a reused PID.
+A crash in the sub-second window before the intentional-close reason commits can bring a Conductor back
+for one small recovery turn; it creates no second writer and never automatically continues a Manager.
 
 `observer_recoveries` retains one master index and one report per affected **program**, including the
 Conductor's own waits, direct workers and helpers with immediate parents. Manager, standalone and unresolved
