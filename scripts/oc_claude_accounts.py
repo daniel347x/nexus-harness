@@ -10,11 +10,12 @@ from oc_backend import connect, SeatError
 #   id=opc@claude_accounts_use,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=oc.sh claude_accounts use LABEL chooses only the new-work default through the live host; no restart fallback, credential mutation, quota gate or Manager wake. Missing capability reports its one-time activation requirement.,
+#   comment=oc.sh claude_accounts use LABEL chooses only the new-work default through the live host; an explicit control that waits out a host restart (§10.3), with no restart fallback, credential mutation, quota gate or Manager wake. Missing capability reports its one-time activation requirement; status/list stay fast.,
 # ]
 def use(label):
-    """Select a default on the running host; an uncertain reply is observed through status, not retried."""
-    host = connect(require_seats=False)
+    """Select a default on the running host; an uncertain reply is observed through status, not retried. An explicit
+    control (§10.3), so a host restart is waited out before it: one line at 5 s, then every 30 s."""
+    host = connect(require_seats=False, wait=True)   # required control: explicit connect wait (§10.2, §10.3)
     if not host.health.get('default_account_switch'):
         raise RuntimeError('default-only account choice needs one ordinary guarded Claude host restart to activate; '
                            'nothing restarted or switched by this command')
@@ -22,13 +23,14 @@ def use(label):
 
 
 def status():
-    """Enrolled identities plus default and live-account observations; no absent host is auto-started."""
+    """Enrolled identities plus default and live-account observations; no absent host is auto-started. A status read:
+    one fast attempt, so it reports UNKNOWN instead of waiting out a restart."""
     result = accounts.status()
     result.update(default_for_new_work=result['active'], running_accounts=[], running_accounts_available=False)
     try:
-        host = connect(require_seats=False)
+        host = connect(require_seats=False, wait=False)   # status: one fast attempt, never a wait
         if host.health.get('default_account_switch'):
-            result.update(host.call('account_status'))
+            result.update(host.call('account_status', wait=False))
             result['active'] = result['default_for_new_work']  # retained CLI compatibility alias
     except SeatError:
         pass  # unavailable live-owner inventory is not an empty fleet claim

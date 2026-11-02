@@ -746,7 +746,8 @@ def claude_frame_line(rows: list[dict] | None = None, account: dict | None = Non
     never printed as the current quota."""
     try:
         from oc_backend import connect, quota_line, quota_snapshot
-        rows = connect(require_seats=False).call("list") if rows is None else rows
+        rows = (connect(require_seats=False, wait=False).call("list", wait=False)  # a fallback read: fast attempt
+                if rows is None else rows)
         return quota_line(quota_snapshot(rows, account=account))
     except Exception:  # noqa: BLE001
         return None

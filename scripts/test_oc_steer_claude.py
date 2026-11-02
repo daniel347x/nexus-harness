@@ -400,13 +400,14 @@ def test_seal_refuses_blind_when_the_claude_host_does_not_answer(env, monkeypatc
     rows = oc_common.registry_rows(env.wf.note)                   # an OpenCode-only program
     clear, notes, blockers = oc_seal.quiescence(rows, PROG)
     assert not clear and "not sealing blind" in blockers[0]
-    sock.unlink()                                                              # no host at all: nothing can be running
+    sock.unlink()                                            # a missing socket is UNKNOWN too: a live seat can outlive it
 
     def absent(*a, **k):
         raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
     monkeypatch.setattr(oc_claude, "connect", absent)
     clear, notes, blockers = oc_seal.quiescence(rows, PROG)
-    assert clear and any("no Claude Code session can exist" in n for n in notes)
+    assert not clear and blockers and "not sealing blind" in blockers[0]
+    assert not any("no Claude Code session can exist" in n for n in notes)   # never "no session exists" from a gap
 
 
 # ------------------------------------------------------------------------------------ the preflight
@@ -464,6 +465,29 @@ def test_the_claude_host_and_the_quota_guard(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_claude, "connect", absent)
     r, out = checked()
     assert r.fail == 1 and "❌ Claude host" in out
+
+
+def test_a_missing_claude_host_is_unknown_and_the_preflight_read_stays_fast(monkeypatch, tmp_path):
+    """§10.3: a preflight is a report — one fast attempt, never a host restart's wait — and a missing socket is
+    UNKNOWN, so a Claude-bound row is "cannot say", never idle (a live Conductor can outlive its host)."""
+    seen = []
+
+    def absent(*args, **kw):
+        seen.append(kw)
+        raise oc_backend.SeatError("❌ no Claude host at /x (FileNotFoundError)", oc_backend.EXIT_NO_HOST)
+
+    monkeypatch.setattr(oc_claude, "connect", absent)
+    monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(tmp_path / "never-created" / "host.sock"))
+    rows = [{"number": 1, "execution": {"backend": "claude", "id": "cc-00000000-0000-0000-0000-000000000001"}}]
+    found = oc_preflight.other_busy_conductors(rows, None, {}, True, {})
+    assert found and "(Claude Code)" in found[0][0] and "cannot say" in found[0][1]
+    r = oc_preflight.Report()
+    r.claude.append("cast impl · opus55")
+    out = io.StringIO()
+    with redirect_stdout(out):
+        oc_preflight.check_claude_host(r)
+    assert r.fail == 1 and "Claude host" in out.getvalue()
+    assert [kw.get("wait") for kw in seen] == [False, False]
 
 
 def test_an_older_running_conductor_of_either_backend_is_found(env):

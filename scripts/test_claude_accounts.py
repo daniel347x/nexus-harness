@@ -450,3 +450,28 @@ def test_max_plan_admits_the_renamed_ultra(name, admitted):
     """Anthropic renamed Max to Ultra: auth status may say either for the same login."""
     from claude_headless.accounts import max_plan
     assert max_plan(name) is admitted
+
+
+def test_the_account_status_read_is_one_fast_attempt_and_use_waits_out_a_restart(monkeypatch):
+    """§10.3: status stays a fast read; `use` is an explicit control that opts into the required connect wait."""
+    import oc_claude_accounts as cli
+    seen = []
+
+    class Host:
+        health = {"default_account_switch": True}
+
+        def call(self, method, **kw):
+            seen.append(("call", method, kw.get("wait")))
+            return ({"running_accounts_available": True, "running_accounts": [{"label": "personal"}]}
+                    if method == "account_status" else {"changed": True})
+
+    def connect(*args, **kw):
+        seen.append(("connect", None, kw.get("wait")))
+        return Host()
+
+    monkeypatch.setattr(cli, "connect", connect)
+    monkeypatch.setattr(cli.accounts, "status", lambda: {"active": "personal", "accounts": []})
+    assert cli.status()["running_accounts_available"] is True
+    assert cli.use("personal") == {"changed": True}
+    assert seen == [("connect", None, False), ("call", "account_status", False),
+                    ("connect", None, True), ("call", "use_account", None)]

@@ -8,17 +8,27 @@ from pathlib import Path
 import subprocess
 import sys
 
-from claude_headless.client import Client
+from claude_headless.client import Client, required_call
 from claude_headless.host import Host, SOCKET_PATH, STATE_ROOT, owner_lock, witness
 from claude_headless.store import private_dir
 from claude_headless.host_start import start_admission
+
+# `call` is the operator's explicit request. These verbs only read host state, so they keep the one fast attempt
+# §10.3 gives a status/observer; every other verb is an explicit control and waits before its single send.
+STATUS_METHODS = frozenset({
+    'health', 'state', 'list', 'receipt', 'control_receipt', 'permission_receipt', 'recoveries', 'incidents',
+    'incident', 'get_settings', 'get_context_usage', 'context_status', 'tool_snapshot', 'program_activity',
+    'replay', 'subscribe', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
+    'observations', 'observer_inventory', 'observer_switch_inventory', 'observer_recoveries',
+    'observer_retirement', 'mcp_status', 'quota_checks', 'account_status', 'load',
+})
 
 
 # @beacon[
 #   id=opc@claude_host_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Maintained host start/serve: holds existing host.lock across Popen by inherited FD, retains operation/start identity before reconstruction and returns start_requested only; exact file-first client never drives a terminal.,
+#   comment=Maintained host start/serve: holds existing host.lock across Popen by inherited FD, retains operation/start identity before reconstruction and returns start_requested only; the exact file-first client never drives a terminal, keeps status verbs on one fast attempt and sends an explicit control once after the shared required wait (§10.3).,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -73,7 +83,13 @@ def main():
                               'socket_path': str(args.socket_path), 'service_log': str(root / 'service.log')}))
         else:
             params = json.loads(args.file.read_text(encoding='utf-8') if args.file else sys.stdin.read())
-            print(json.dumps(Client(args.socket_path).call(args.method, **params), ensure_ascii=False))
+            # §10.3: a status/observer verb keeps its one fast attempt (a restart must not hang `call health`); every
+            # other verb is an explicit control that waits before connect, once. After a possible write the reply is
+            # reported, never re-sent; `start` stays a fast start decision.
+            client = Client(args.socket_path)
+            answer = (client.call(args.method, **params) if args.method in STATUS_METHODS
+                      else required_call(client, args.method, **params))
+            print(json.dumps(answer, ensure_ascii=False))
     except KeyboardInterrupt:
         # Explicit host operator stop is not a turn timeout. CLI EOF/ownership may
         # remain unknown; restart reconciles witnesses and never blindly respawns.

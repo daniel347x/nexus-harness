@@ -41,6 +41,11 @@ class PagedHost:
         assert params['execution_id'] == self.rows[-1]['execution_id']
         return {'request_id': 'fixture', 'state': 'accepted'}
 
+    def request(self, method, *, connect_wait=False, **params):
+        """Client.request's one connect-wait transport option (§10.3): an explicit control passes it, never a host param."""
+        assert connect_wait is True, 'an explicit operator control must opt into the connect wait'
+        return self.call(method, **params)
+
 
 @pytest.mark.parametrize('consumer', ['window', 'socket', 'prefix', 'live-checker', 'view', 'launch',
                                       'preflight', 'seal', 'unbog-snapshot', 'unbog-interrupt', 'unbog-stop-idle'])

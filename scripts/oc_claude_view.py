@@ -98,21 +98,19 @@ def status_token(phase: str, reasons: list[str]) -> str | None:
 #   id=oc-claude-view@inventory,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Every Claude host record as an OpenCode-shaped session plus the live-status map (busy · bg-wait · starting · recovering · unknown via seat_phase) through the shared summary page reader with old-host fallback; an unreachable host is ok False with a note, never "no Claude sessions".,
+#   comment=Every Claude host record as an OpenCode-shaped session plus the live-status map (busy · bg-wait · starting · recovering · unknown via seat_phase) through the shared summary page reader with old-host fallback; an unreachable OR missing host is ok False with a note, never "no Claude sessions" — a live generation can outlive its host.,
 # ]
 def inventory(host=None) -> dict:
     """{"ok", "sessions", "status", "note"} for every Claude session the host knows (any age).
 
-    ok False = the host did not answer (its sessions are UNKNOWN, not absent); no host socket file at all = ok True and
-    empty (no Claude session can exist). Each session dict also carries `claude: {phase, reasons}`."""
+    ok False = the host did not answer: its sessions are UNKNOWN, not absent. That holds for a missing socket too —
+    a live generation can outlive its host (§10.3). Each session dict also carries `claude: {phase, reasons}`."""
     import oc_backend
     from claude_headless.client import list_all
     try:
-        host = host or oc_backend.connect(require_seats=False)
-        rows = list_all(host.call, summary=True)
+        host = host or oc_backend.connect(require_seats=False, wait=False)   # a view: one fast attempt, never a wait
+        rows = list_all(lambda method, **params: host.call(method, wait=False, **params), summary=True)
     except oc_backend.SeatError as e:
-        if e.exit_code == oc_backend.EXIT_NO_HOST and not oc_backend.host_socket().exists():
-            return {"ok": True, "sessions": [], "status": {}, "note": ""}
         return {"ok": False, "sessions": [], "status": {},
                 "note": f"Claude host unavailable ({str(e).splitlines()[0][:160]}); Claude sessions UNKNOWN"}
     sessions, status = [], {}
@@ -282,7 +280,8 @@ def _record(execution_id: str) -> dict | None:
         return _records[execution_id]
     try:
         import oc_backend
-        record = oc_backend.connect(require_seats=False).call("state", execution_id=execution_id)
+        record = oc_backend.connect(require_seats=False, wait=False).call(  # a viewer read: one fast attempt
+            "state", execution_id=execution_id, wait=False)
     except Exception:  # noqa: BLE001 — the transcript may still be found without the record
         return None
     if isinstance(record, dict):

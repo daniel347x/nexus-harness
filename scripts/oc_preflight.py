@@ -1080,13 +1080,14 @@ def conductor_route(r: Report, model: str | None, variant: str | None) -> None:
 #   id=oc_preflight@check_claude_host,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=When the Conductor or any cast/seats row runs on Claude Code: the Claude host answers with the seat interface, and the Max quota guard would admit a launch now (exit-6 lines); busy seats against the cap is a note.,
+#   comment=When the Conductor or any cast/seats row runs on Claude Code: the Claude host answers with the seat interface, and the Max quota guard would admit a launch now (exit-6 lines); busy seats against the cap is a note. A report: one fast attempt, never a host restart's wait; an unreachable or missing host is a printed bad line.,
 # ]
 def check_claude_host(r: Report) -> None:
-    """The Claude half of `server`, run only when something in the program routes to Claude Code (r.claude)."""
+    """The Claude half of `server`, run only when something in the program routes to Claude Code (r.claude). A report:
+    one fast attempt, never a host restart's wait; an unreachable host is a printed bad line, not a retry."""
     r.note("Claude Code in this program", "; ".join(r.claude)[:300])
     try:
-        host = oc_claude.connect(require_seats=True)
+        host = oc_claude.connect(require_seats=True, wait=False)   # a report: one fast attempt, never a wait
     except oc_backend.SeatError as e:
         r.bad("Claude host", str(e).lstrip("❌ ").splitlines()[0][:240])
         return
@@ -1117,12 +1118,13 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
     if any(row_backend(x) == "claude" for x in others):
         try:
             from claude_headless.client import list_all
-            records = {rec.get("execution_id"): rec for rec in list_all(oc_claude.connect(require_seats=False).call)}
+            # A report: one fast attempt, never a wait. A host that cannot be read — a missing socket included — leaves
+            # every Claude-bound row UNKNOWN, never "no such session".
+            host = oc_claude.connect(require_seats=False, wait=False)
+            records = {rec.get("execution_id"): rec
+                       for rec in list_all(lambda method, **params: host.call(method, wait=False, **params))}
         except oc_backend.SeatError as e:
-            if not oc_backend.host_socket().exists():
-                records = {}
-            else:
-                problem = str(e).lstrip("❌ ").splitlines()[0][:160]
+            problem = str(e).lstrip("❌ ").splitlines()[0][:160]
     for x in others:
         sid, label = row_session_id(x), f"registry -{int(x.get('number') or 0):03d} {row_session_id(x)}"
         if row_backend(x) == "opencode":

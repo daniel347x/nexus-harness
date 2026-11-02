@@ -192,7 +192,7 @@ def test_claude_live_checker_never_calls_a_silent_host_gone(tmp_path, monkeypatc
     monkeypatch.setattr(oc_claude, "connect", down)
     sock = tmp_path / "host.sock"
     monkeypatch.setenv("OC_CLAUDE_HOST_SOCKET", str(sock))
-    assert oc_common.claude_live_checker()(eid_of(9)) is False                         # no socket file: none can exist
+    assert oc_common.claude_live_checker()(eid_of(9)) is True                          # no socket file: UNKNOWN, live
     sock.write_text("")
     assert oc_common.claude_live_checker()(eid_of(9)) is True                          # a silent host: unknown, live
 

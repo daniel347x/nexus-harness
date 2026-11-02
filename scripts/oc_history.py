@@ -582,6 +582,7 @@ class Sources:
         return links
 
     def host_list(self, **selector):
+        """Selected observation, always fast even on a supplied required connection."""
         start = time.perf_counter()
         self.metrics.host_calls.append(selector)
         try:
@@ -589,7 +590,7 @@ class Sources:
                 from oc_backend import HostConnection, host_socket
                 # connect() additionally calls health. This reader's contract is LIST ONLY.
                 self._host = HostConnection(host_socket())
-            rows = self._host.call('list', summary=True, **selector)
+            rows = self._host.call('list', summary=True, wait=False, **selector)
             if not isinstance(rows, list):
                 raise ValueError('host list did not return rows')
             return rows
@@ -1649,7 +1650,7 @@ def _publish_original(path, members):
 #   id=opc-history@write_originals,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Full originals before a trim deletes anything: one verified .tar.gz per conversation under originals_dir/YYYY-MM/ (the session's created_at month). OpenCode: fresh unfiltered info and messages GETs whose witness must equal the stored one. Claude: the transcript, its <uuid>/ folder (subagents), the host run folder and the host's state record, transcripts checked against their stored witnesses. Temp, fsync, replace, read-back hashes; any failure or change raises so prune keeps the conversation live.,
+#   comment=Full originals before a trim deletes anything: one verified .tar.gz per conversation under originals_dir/YYYY-MM/ (the session's created_at month). OpenCode: fresh unfiltered info and messages GETs whose witness must equal the stored one. Claude: transcript and run files plus a fast host-state observation, never an inherited required wait. Temp, fsync, replace, read-back hashes; any failure or change raises so prune keeps the conversation live.,
 # ]
 def write_originals(con, settings, row, removed, *, sources, host, state_root=None):
     """Everything one deletion removes, compressed beside the backups; returns the verified files.
@@ -1657,6 +1658,7 @@ def write_originals(con, settings, row, removed, *, sources, host, state_root=No
     OpenCode: one file per removed session (session.json, messages.json). Claude: one file for
     the main conversation, holding its transcript, its folder and run folder, and host-record.json.
     Each file carries manifest.json (keys, stored witnesses, sources, sizes, SHA-256).
+    The host-state observation stays fast even on a supplied required connection.
     """
     stored = {r['key']: dict(r) for r in con.execute(
         f"SELECT key,backend,id,program_core,title,created_at,witness FROM sessions WHERE key IN "
@@ -1683,7 +1685,7 @@ def write_originals(con, settings, row, removed, *, sources, host, state_root=No
             files += [('session.json', 'GET /api/session/' + main['id'], _original_json(info), now),
                       ('messages.json', 'GET /api/session/' + main['id'] + '/message', _original_json(messages), now)]
         else:
-            record = host.call('state', execution_id=main['id'])
+            record = host.call('state', execution_id=main['id'], wait=False)
             transcript = Path(row['transcript_path']) if row.get('transcript_path') else None
             folders, seen = [], set()
             if transcript:
@@ -1731,7 +1733,7 @@ def write_originals(con, settings, row, removed, *, sources, host, state_root=No
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: after seal age/state and liveness, R4 holds every program unless the Library star store is readable/parseable with lineage, then holds only a starred program, never a session star. Each plan/recheck gets fresh standing; exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Reuses root/seal observations, never a verified result.,
+#   comment=The ONE R1-R7 trim rule: after seal age/state and liveness, R4 holds every program unless the Library star store is readable/parseable with lineage, then holds only a starred program, never a session star. Each plan/recheck gets fresh standing; exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal observations, never a verified result.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
@@ -1743,6 +1745,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     the executor's projection: R3/R4 still see the whole program, while R7 reads
     only the conversations that this deletion would remove. program_facts holds
     only the original two Workflowy observations, never a cached verified result.
+    Host observations explicitly opt out of a supplied connection's required wait.
     The default star store and WSL lock come together from this plan's settings.
     R4 trusts stars only with a fresh ok standing (including lineage); only a
     program star holds trimming, not a session star. Its place after R2/R3 and
@@ -1806,7 +1809,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                     failures.append({'source': 'claude', 'core': core, 'reason': str(error)})
             try:
                 host = host or HostConnection(host_socket())
-                health = host.call('health')
+                health = host.call('health', wait=False)
             except Exception as error:
                 failures.append({'source': 'host-health', 'reason': str(error)})
         for eid, record in records.items():
@@ -2336,14 +2339,16 @@ def _restore_link_file(path, data, mtime_ns, transcript):
 
 
 def _restore_claude(original, sources, host, item):
-    """Plan all targets before writing; host reactivation precedes History's trim-guard release."""
+    """Plan all targets before writing; host reactivation precedes History's trim-guard release. A restore is an
+    explicit control (§10.3): its host reads and `reinstate` wait out a restart, and an uncertain reinstate reply is
+    reported, never retried or replaced."""
     if host is None:
         from oc_backend import HostConnection, host_socket
         host = HostConnection(host_socket())
-    health = host.call('health')
+    health = host.call('health', wait=True)          # the restore's own capability/state-root read: required
     manifest, record = original['manifest'], original['record']
     try:
-        state = host.call('state', execution_id=manifest['id'])
+        state = host.call('state', execution_id=manifest['id'], wait=True)
     except Exception as error:
         if 'unknown exact execution ID' not in str(error):
             raise
@@ -2391,9 +2396,10 @@ def _restore_claude(original, sources, host, item):
         return []
     answer = None
     if state is None or state.get('archived'):
-        answer = host.call('reinstate', execution_id=manifest['id'], record=record, transcript_path=transcript_path)
+        answer = host.call('reinstate', execution_id=manifest['id'], record=record, transcript_path=transcript_path,
+                           wait=True)
         item['host'] = answer
-    state = host.call('state', execution_id=manifest['id'])
+    state = host.call('state', execution_id=manifest['id'], wait=True)
     expected_run = str(Path(health['state_root']) / record['native_uuid'] / Path(record['run_dir']).name) if record.get('run_dir') else None
     if state.get('archived') or state.get('forget_pending') or state.get('run_dir') != expected_run or (
             transcript_path is not None and state.get('native_transcript_path_expected') != transcript_path):
@@ -2407,7 +2413,7 @@ def _restore_claude(original, sources, host, item):
 #   id=opc-history@restore,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Restore by permanent History key from a verified read-only full original; backend-native restoration verifies each conversation before the sole trim-guard reconcile and existing export writer. A recovered publication of a verified key's own period reports restored; a completed no-op reports already-restored. One result/log line, no replacement or rollback.,
+#   comment=Restore by permanent History key from a verified read-only full original; an explicit control (§10.3) whose host reads and reinstate wait out a restart, one send, never a resend. Backend-native restoration verifies each conversation before the sole trim-guard reconcile and existing export writer. A recovered publication of a verified key's own period reports restored; a completed no-op reports already-restored. One result/log line, no replacement or rollback.,
 # ]
 def restore(con, settings, key, *, sources=None, host=None):
     """Parent-first native restore; reconcile or healing its image is restored, a completed re-run is not.
@@ -2476,15 +2482,16 @@ def _print_restore(result):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions: children-first actions get fresh trim_plan R3/R4/R7, including fail-closed star-store standing, then verified full originals. Changes/failures skip and keep ancestors; pruned_at follows DELETE or an observed completed tombstone, then exports republish. Dry run writes only its report/JSON; no cached ok or alternate star path.,
+#   comment=The ONE trim executor for prune/sweep/sessions: children-first actions get fresh trim_plan R3/R4/R7, including fail-closed star-store standing, then verified full originals. Changes/failures skip and keep ancestors; pruned_at follows DELETE or an observed completed tombstone, then exports republish. Explicit forget waits before connect once; tombstone observation opts out of even a supplied required wait. Dry run writes only its report/JSON; no cached ok or alternate star path.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
           older_than_days=None, dry_run=False, print_report=True, programs=None):
-    """Execute the one plan, or write only its dry run. No confirmation, cap or wait.
+    """Execute the one plan, or write only its dry run. No confirmation or cap.
 
     Claude completion is observed once through state after forget; an unfinished
     background job stays pending and the next run observes its tombstone again.
-    Accepting a job is never recorded as a completed deletion (L-04).
+    Accepting a job is never recorded as a completed deletion (L-04). Explicit forget
+    waits before connect; observations do not inherit that required wait.
     The same Library star store is passed to every per-action recheck, which
     reads fresh standing and skips if the star list broke after planning.
     """
@@ -2525,7 +2532,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                 current = rows.get(current, {}).get('parent_key')
 
         def observe(row, removed):
-            record = host.call('state', execution_id=row['id'])
+            record = host.call('state', execution_id=row['id'], wait=False)
             if not record.get('archived') or record.get('forget_pending'):
                 return False
             result['deleted'].extend(_mark_pruned(con, removed))
@@ -2587,7 +2594,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                         result['deleted'].extend(_mark_pruned(con, removed))
                 else:
                     try:
-                        answer = host.call('forget', execution_ids=[row['id']])
+                        answer = host.call('forget', execution_ids=[row['id']], wait=True)   # an explicit control
                     except Exception as error:
                         if 'unknown method' not in str(error).lower():
                             raise
@@ -2738,19 +2745,20 @@ def status(settings):
 #   id=opc-history@junk,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh history junk feature-detects the host forget verb, starts exact empty-sid row cleanup and prints the six health progress fields until complete or interrupted; an older host gets one Manager-restart line, never a restart or a fallback deletion.,
+#   comment=oc.sh history junk feature-detects the host forget verb, starts exact empty-sid row cleanup and prints the six health progress fields until complete or interrupted; its capability read and admission wait out a host restart (§10.3) while progress stays fast; an older host gets one Manager-restart line, never a restart or a fallback deletion.,
 # ]
 def junk():
-    """Monitor host-owned cleanup; interruption stops this reader, never the job."""
+    """Monitor host-owned cleanup; interruption stops this reader, never the job. Starting it is an explicit control
+    (§10.3), so its capability read and admission wait out a host restart; the progress read stays a fast observer."""
     from oc_backend import HostConnection, SeatError, host_socket, report
     needs_restart = "Claude host needs its guarded restart (by the Manager) before history junk."
     try:
         host = HostConnection(host_socket())
-        if 'forget' not in host.call('health').get('implemented', []):
+        if 'forget' not in host.call('health', wait=True).get('implemented', []):
             print(needs_restart, flush=True)
             return 1
         try:
-            admission = host.call('forget', empty_sid=True)
+            admission = host.call('forget', empty_sid=True, wait=True)
         except SeatError as error:
             if 'unknown method' not in str(error) or error.lost:
                 raise
@@ -2758,7 +2766,7 @@ def junk():
             return 1
         print(compact(admission), flush=True)
         while True:
-            progress = host.call('health')['forget']
+            progress = host.call('health', wait=False)['forget']
             print(compact({'forget': progress}), flush=True)
             if progress['status'] in ('complete', 'failed'):
                 return int(progress['status'] == 'failed')

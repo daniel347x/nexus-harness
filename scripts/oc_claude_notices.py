@@ -12,7 +12,7 @@ import argparse
 import json
 import os
 
-from claude_headless.client import Client
+from claude_headless.client import Client, required_call
 
 
 def describe_episode(row):
@@ -30,7 +30,7 @@ def describe_episode(row):
 #   id=opc@claude_notice_control,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Operator CLI inspects or durably defers/cancels one exact independent recovery episode; displays not-armed versus admitted receipts honestly and never stops sessions or rearms another episode.,
+#   comment=Operator CLI inspects or durably defers/cancels one exact independent recovery episode; a control waits out a host restart (§10.3) while list stays fast; displays not-armed versus admitted receipts honestly and never stops sessions or rearms another episode.,
 # ]
 def main(argv=None, *, client=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -44,11 +44,11 @@ def main(argv=None, *, client=None):
     client = client or (Client(os.environ['OC_CLAUDE_HOST_SOCKET']) if os.environ.get('OC_CLAUDE_HOST_SOCKET') else Client())
     try:
         if args.action == 'list':
-            rows = client.call('quota_checks')
+            rows = client.call('quota_checks')          # a status read: one fast attempt
             answer = rows
-        else:
-            answer = client.call('quota_check_control', episode=args.episode, action=args.action,
-                                 authority=args.authority or f'operator CLI: {args.action} episode {args.episode}')
+        else:                                            # an explicit control (§10.3): a restart is waited out first
+            answer = required_call(client, 'quota_check_control', episode=args.episode, action=args.action,
+                                   authority=args.authority or f'operator CLI: {args.action} episode {args.episode}')
             rows = [answer.get('display') or answer.get('record') or answer]
         if args.json:
             print(json.dumps(answer, ensure_ascii=False, indent=2))

@@ -362,6 +362,27 @@ def test_launch_requires_explicit_model_and_effort():
     assert missing_effort.value.code == 2
 
 
+def test_the_launcher_goes_through_the_shared_required_call_adapter(fake_host, monkeypatch, capsys, tmp_path):
+    """A direct launch and resume are required, so both go through the one shared adapter. The fake is the pane
+    PaneLaunchClient surface exactly — health/launch/state, a bounded `.call`, no `.request` — which is the seam this
+    protects; a real Client is the other arm of the same adapter."""
+    import claude_headless.client as client_mod
+    used = []
+    monkeypatch.setattr(client_mod, "required_call",
+                        lambda adapter, method, **params: (used.append(method), adapter.call(method, **params))[1])
+    record = manager_record(tmp_path)
+    client = fake_host({"launch": {"execution_id": "cc-" + CANONICAL, "generation": 1}, "state": record})
+    client.METHODS = frozenset(("health", "launch", "state"))
+    assert not hasattr(client, "request")                  # the call-only pane seam
+    assert launcher.main(["--socket-path", str(tmp_path / "host.sock"), "launch",
+                          "--model", "claude-opus-5-5", "--effort", "high", "--cwd", str(tmp_path)]) == 0
+    assert used == ["launch"]
+    used.clear()
+    assert launcher.main(["resume", "--uuid", record["native_uuid"]]) == 0
+    assert used == ["state", "launch"]
+    assert client.methods == ["launch", "state", "launch"]
+
+
 def test_launch_takes_an_exact_uuid_and_defaults_to_manager_sessions(fake_host):
     client = fake_host({"launch": {"execution_id": "cc-" + CANONICAL}})
     assert launcher.main(
@@ -381,6 +402,7 @@ def test_launch_refuses_a_non_canonical_uuid_without_calling_the_host(fake_host,
 
 def test_host_transport_failure_is_reported_with_exit_1(monkeypatch, capsys, tmp_path):
     class Unreachable:
+        """Call-only, like the pane adapter: the shared required_call preserves its own transport policy."""
         def call(self, method, **params):
             raise FileNotFoundError(2, "No such file or directory")
 

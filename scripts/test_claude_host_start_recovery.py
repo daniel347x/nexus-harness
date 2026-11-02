@@ -360,3 +360,38 @@ def test_finished_or_absent_pre_stop_operation_allows_ordinary_host_admission(re
         for host in served:
             host.store.db.close()
             os.close(host.host_lock)
+
+
+def _operator_call(monkeypatch, tmp_path, seen, method):
+    class C:
+        def __init__(self, path=None):
+            self.path = path
+
+        def call(self, name, **params):
+            seen.append(("call", name, params))
+            return {"ok": True}
+
+        def request(self, name, *, connect_wait=False, **params):
+            seen.append(("request", name, params))
+            return {"ok": True}
+
+    monkeypatch.setattr(claude_host, "Client", C)
+    monkeypatch.setattr(claude_host, "required_call",
+                        lambda client, name, **params: client.request(name, connect_wait=True, **params))
+    params = tmp_path / "params.json"
+    params.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["claude_host.py", "--socket-path", str(tmp_path / "s"),
+                                      "call", method, "--file", str(params)])
+    return claude_host.main()
+
+
+def test_a_status_call_is_fast_and_a_control_call_waits_out_a_host_restart(monkeypatch, tmp_path, capsys):
+    """§10.3: `call health|state|list` keeps one fast attempt (a warm gap must not hang a status read); any other verb
+    is an explicit control that opts into the shared required wait, once, and never resends."""
+    seen = []
+    assert _operator_call(monkeypatch, tmp_path, seen, "health") == 0
+    assert seen == [("call", "health", {})]              # status: fast, no wait
+    seen.clear()
+    assert _operator_call(monkeypatch, tmp_path, seen, "interrupt") == 0
+    assert seen == [("request", "interrupt", {})]        # an explicit control: the shared required wait
+    assert '"ok": true' in capsys.readouterr().out

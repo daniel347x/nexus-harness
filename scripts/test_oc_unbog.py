@@ -3,6 +3,7 @@ import oc_unbog as U
 
 
 class FakeClient:
+    """Call-only, like the pane's launch adapter: it has no `.request`, so the shared adapter must preserve its policy."""
     def __init__(self, rows, close_ok=True, interrupt_error=None):
         self.rows, self.close_ok, self.interrupt_error, self.calls = rows, close_ok, interrupt_error, []
 
@@ -61,6 +62,26 @@ def test_stop_idle_prefers_the_hosts_own_close_and_refuses_a_busy_session(capsys
     assert U.stop_idle(FakeClient([STUCK], close_ok=False), 'cc-1') == 3   # not idle: nothing signalled
     assert 'NOT idle' in capsys.readouterr().out
     assert U.stop_idle(FakeClient([]), 'cc-x') == 1
+
+
+def test_an_explicit_control_uses_required_call_while_a_status_view_stays_fast(monkeypatch):
+    """§10.3: the controls go through the one shared adapter (a real Client then waits before connect); show/watch
+    are fast observers and never touch it. The fake has only `.call`, like the pane's launch adapter."""
+    used = []
+
+    def required(client, method, **params):
+        used.append(method)
+        return client.call(method, **params)
+
+    monkeypatch.setattr(U, "required_call", required)
+    client = FakeClient([STUCK])
+    U.interrupt(client, ['cc-1'])
+    assert used == ['list', 'interrupt']                 # the control's own read and the control itself wait
+    client = FakeClient([STUCK])
+    assert U.stop_idle(client, 'cc-1') == 0
+    assert used == ['list', 'interrupt', 'list', 'close_input']
+    U.show(FakeClient([STUCK]))
+    assert used == ['list', 'interrupt', 'list', 'close_input']   # a status view stayed fast
 
 
 def test_usage_without_a_verb_exits_2(capsys):

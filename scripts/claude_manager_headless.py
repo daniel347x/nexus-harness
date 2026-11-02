@@ -172,7 +172,10 @@ def host_client(args: argparse.Namespace):
 def run_launch(client, args: argparse.Namespace) -> dict:
     prompt, latest = prepared_prompt(args)
     native_uuid = exact_uuid(args.uuid) if args.uuid else str(uuid_module.uuid4())
-    record = client.call("launch", **build_launch_params(
+    # A required execution (§10.2) through the shared adapter: a real Client waits before connect and sends once;
+    # the pane's call-only PaneLaunchClient keeps its own bounded policy (it has no .request).
+    from claude_headless.client import required_call
+    record = required_call(client, "launch", **build_launch_params(
         prompt["text"], native_uuid=native_uuid, cwd=args.cwd or MANAGER_CWD, model=args.model,
         effort=args.effort, agent=args.agent, program=args.program,
         socket_handle=args.socket_handle, parent=args.parent, workflowy_url=args.workflowy_url,
@@ -183,10 +186,11 @@ def run_launch(client, args: argparse.Namespace) -> dict:
 
 def run_resume(client, args: argparse.Namespace) -> dict:
     native_uuid = exact_uuid(args.uuid)
-    record = client.call("state", execution_id="cc-" + native_uuid)
+    from claude_headless.client import required_call
+    record = required_call(client, "state", execution_id="cc-" + native_uuid)   # required: waits, once
     prompt_text = stored_prompt(record)
     latest = publish_manager_prompt(prompt_text)
-    resumed = client.call("launch", **build_resume_params(record, prompt_text))
+    resumed = required_call(client, "launch", **build_resume_params(record, prompt_text))
     return {"status": "resume_requested", "sent": False,
             "prompt_sha256": record["prompt_sha256"], "latest_prompt_path": latest, "record": resumed}
 
@@ -246,7 +250,7 @@ def build_parser() -> argparse.ArgumentParser:
 #   id=opc@claude_manager_headless_main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Composes or resumes exactly one native Manager session through the host client; a turn stays a separate explicit send.,
+#   comment=Composes or resumes exactly one native Manager session through the host client, one launch through the shared required_call adapter (a real Client waits before connect; the pane's call-only PaneLaunchClient keeps its own policy); a turn stays a separate explicit send.,
 # ]
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)

@@ -220,7 +220,7 @@ def quiescence(rows: list[dict], program: str) -> tuple[bool, list[str], list[st
 #   id=oc_seal@claude_quiescence,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seal quiescence from every Claude summary through the shared page reader with old-host fallback: program members and their helpers must be quiet; busy and background waits and scheduled recovery or unknown ownership block, and so does a silent host.,
+#   comment=Seal quiescence from every Claude summary through the shared page reader with old-host fallback: program members and their helpers must be quiet; busy and background waits and scheduled recovery or unknown ownership block, and so does a silent or missing host (a live generation can outlive it); one fast attempt, never a restart's wait.,
 # ]
 def claude_quiescence(rows: list[dict], program: str, program_ids: set) -> tuple[list[str], list[str]]:
     """→ (notes, blockers) for the program's Claude Code sessions OTHER than its registry rows (those are checked one by
@@ -229,22 +229,20 @@ def claude_quiescence(rows: list[dict], program: str, program_ids: set) -> tuple
     the program's sessions (`program_ids`: registry sessions, their OpenCode children and forks) or one of its Claude
     sessions found so far (a helper under a Claude seat). Not quiet = oc_backend.seat_busy: launching, a turn or an
     accepted input, background tasks, a native retry, a scheduled recovery (it would wake the seat later) or unknown
-    ownership. No host socket file at all: no Claude session can exist. A host that does not answer: not sealing blind."""
+    ownership. A host that cannot be read — a missing socket included — blocks: not sealing blind (§10.3)."""
     import oc_backend
     import oc_claude
     from claude_headless.client import list_all
     notes: list[str] = []
     blockers: list[str] = []
     try:
-        host = oc_claude.connect(require_seats=False)
-        records = list_all(host.call, summary=True)  # every record: a program may outlive the list window
+        host = oc_claude.connect(require_seats=False, wait=False)   # a seal check: one fast attempt, never a wait
+        records = list_all(lambda method, **params: host.call(method, wait=False, **params),
+                           summary=True)  # every record: a program may outlive the list window
     except oc_backend.SeatError as e:
-        if e.exit_code == oc_backend.EXIT_NO_HOST and not oc_backend.host_socket().exists():
-            notes.append("no Claude host (no socket file): no Claude Code session can exist")
-        else:
-            blockers.append(f"the Claude host does not answer ({str(e).splitlines()[0][:160]}): the program's Claude "
-                            f"Code seats cannot be ruled out — start it (`{oc_backend.HOST_START}`) and seal again; "
-                            "not sealing blind")
+        blockers.append(f"the Claude host does not answer ({str(e).splitlines()[0][:160]}): the program's Claude "
+                        f"Code seats cannot be ruled out — start it (`{oc_backend.HOST_START}`) and seal again; "
+                        "not sealing blind")
         return notes, blockers
     core = ap_core(program) or program
     row_ids = {row_session_id(r) for r in rows if row_backend(r) == "claude"}

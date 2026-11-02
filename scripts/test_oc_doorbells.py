@@ -73,9 +73,11 @@ class Host:
     def __init__(self, rows=(), snapshot=None):
         self.rows, self.snapshot, self.calls = list(rows), snapshot, []
 
-    def call(self, method, **params):
+    def call(self, method, *, wait=None, **params):
         # Any accidental launch, observer_inventory (which writes), register, send, or control fails.
         assert method in ("list", "state", "tool_snapshot", "health")
+        if method in ("list", "tool_snapshot"):
+            assert wait is False          # read-only inventory calls: one fast attempt, never a host restart's wait
         self.calls.append((method, params))
         if method == "list":
             assert params == {"summary": True, "all": True, "paged": True, "cursor": None}

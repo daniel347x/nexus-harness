@@ -16,17 +16,24 @@ import oc_history as h
 from oc_pins import SessionPins
 
 
+class Calls(list):
+    """The junk fixture's call log; `.waits` carries each call's transport policy (§10.3)."""
+
+
 def junk_host(monkeypatch, health, progress=(), error=None):
     import oc_backend
-    calls = []
+    waits, calls = [], Calls()
+    calls.waits = waits
     replies = iter([health, *({'forget': item} for item in progress)])
 
     class Connection:
         def __init__(self, path):
             assert path == Path('/fixture/host.sock')
 
-        def call(self, method, **params):
+        def call(self, method, *, wait=None, **params):
+            assert 'wait' not in params          # the transport option is never forwarded to the host
             calls.append((method, params))
+            calls.waits.append((method, wait))
             if method == 'forget':
                 if error:
                     raise error
@@ -67,6 +74,18 @@ def test_junk_prints_progress_until_done_without_opening_archive(monkeypatch, ca
     assert calls == [('health', {}), ('forget', {'empty_sid': True}), ('health', {}), ('health', {})]
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert lines[0]['accepted'] == [''] and [row['forget'] for row in lines[1:]] == progress
+
+
+def test_junk_waits_out_a_host_restart_for_its_admission_and_not_for_progress(monkeypatch, capsys):
+    """Starting host-owned cleanup is an explicit control (§10.3): its capability read and admission pass the connect
+    wait. The progress display is an observer and must stay a fast lap."""
+    progress = [{'status': status, 'queued': 0, 'current': None, 'rows_deleted': n,
+                 'done': int(status == 'complete'), 'failed': []}
+                for status, n in [('running', 10), ('complete', 20)]]
+    calls = junk_host(monkeypatch, {'implemented': ['forget']}, progress)
+    assert h.main(['junk']) == 0
+    assert calls.waits[:2] == [('health', True), ('forget', True)]
+    assert calls.waits[2:] == [('health', False), ('health', False)]
 
 
 def test_junk_interrupt_stops_only_the_monitor(monkeypatch, capsys):
@@ -1332,10 +1351,13 @@ class FakeHost:
     """The trim seam only; listings/witnesses still use the existing FakeSources."""
     def __init__(self, sources, implemented=()):
         self.sources, self.implemented, self.calls = sources, list(implemented), []
+        self.waits = []
         self.pending, self.refusals = False, {}
 
-    def call(self, method, **params):
+    def call(self, method, *, wait=None, **params):
+        assert 'wait' not in params
         self.calls.append((method, params))
+        self.waits.append((method, wait))
         if method == 'health':
             return {'implemented': self.implemented}
         if method == 'state':
@@ -1960,7 +1982,23 @@ def test_prune_forget_calls_exact_eligible_ids_and_observes_completed_tombstone(
     assert [params for method, params in e.host.calls if method == 'forget'] == [{'execution_ids': ['cc-' + UUID]}]
     assert any(method == 'state' and params == {'execution_id': 'cc-' + UUID} for method, params in e.host.calls)
     assert set(result['deleted']) == {CC, CC + '/agent-child', OC} and not result['pending'] and not result['failures']
+    assert ('forget', True) in e.host.waits
+    assert all(wait is False for method, wait in e.host.waits if method in ('state', 'health'))
     assert all(r[0] is not None for r in e.con.execute('SELECT pruned_at FROM sessions'))
+
+
+def test_history_source_observer_never_inherits_a_required_wait(tmp_path):
+    class RequiredHost:
+        wait = True
+
+        def call(self, method, *, wait=None, **params):
+            assert method == 'list' and wait is False
+            assert params == {'summary': True, 'programs': ['ABC123']}
+            return []
+
+    sources = h.Sources(projects=tmp_path)
+    sources._host = RequiredHost()
+    assert sources.host_list(programs=['ABC123']) == []
 
 
 @pytest.mark.parametrize('reason', ['not-ended', 'unknown', 'already-archived'])

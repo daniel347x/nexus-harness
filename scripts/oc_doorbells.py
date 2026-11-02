@@ -285,7 +285,7 @@ def task_input(host, record, task):
     if (not command or len(command) >= 1024) and task.get("tool_use_id"):
         try:
             snapshot = host.call("tool_snapshot", execution_id=record["execution_id"],
-                                 generation=record.get("generation"), tool_use_id=task["tool_use_id"])
+                                 generation=record.get("generation"), tool_use_id=task["tool_use_id"], wait=False)
             item = snapshot.get("input") or {}
             payload = json.loads(item.get("input_raw") or "{}")
             if item:
@@ -751,7 +751,7 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 #   id=oc-doorbells@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only doorbell inventory for BOTH Manager kinds: all Claude summaries through the shared page reader (one array on old hosts; absence never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing Manager selectors and re-arm commands retain explicit unknowns; never registers waits or controls anything.,
+#   comment=Read-only doorbell inventory for BOTH Manager kinds: all Claude summaries through the shared page reader (one fast attempt, one array on old hosts; a restart never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing Manager selectors and re-arm commands retain explicit unknowns; never registers waits or controls anything.,
 # ]
 def main(argv=None, *, environ=None):
     parser = argparse.ArgumentParser(prog="oc.sh doorbells", description=__doc__)
@@ -768,8 +768,10 @@ def main(argv=None, *, environ=None):
         host, records = None, []
         try:
             from claude_headless.client import list_all
-            host = oc_backend.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False)
-            records = list_all(host.call, summary=True)
+            # A read-only inventory: one fast attempt, never a host restart's wait. A dead Claude host must never hide
+            # OpenCode's bells; only a Claude Manager selection needs it, and it then reports UNKNOWN loudly.
+            host = oc_backend.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False, wait=False)
+            records = list_all(lambda method, **params: host.call(method, wait=False, **params), summary=True)
         except (oc_backend.SeatError, OSError) as e:
             asking = calling_runtime(env, runtime)
             explicit_claude = bool(args.manager) and not str(args.manager).strip().startswith("ses_")

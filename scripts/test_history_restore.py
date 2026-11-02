@@ -413,9 +413,12 @@ def claude_restore(trimmed):
         class Connection:
             def __init__(self):
                 self.calls = []
+                self.waits = []
 
-            def call(self, method, **params):
+            def call(self, method, *, wait=None, **params):
+                assert 'wait' not in params      # a transport option, never a host parameter
                 self.calls.append((method, copy.deepcopy(params)))
+                self.waits.append((method, wait))
                 answer = asyncio.run(host.dispatch({'method': method, 'params': params}))
                 if method == 'state':
                     e.sources.records = [copy.deepcopy(answer)]
@@ -513,6 +516,17 @@ def test_restore_claude_forget_pending_and_unreachable_host_write_nothing(claude
     assert result['conversations'][0]['outcome'] == 'failed' and restore_snapshot(e) == before
 
 
+def test_a_restore_waits_out_a_host_restart_for_its_own_reads_and_reinstate(claude_restore):
+    """A restore is an explicit control (§10.3): its host reads and `reinstate` opt into the connect wait, so a warm
+    gap delays the restore instead of failing it, and no reply is ever turned into a second write."""
+    e = claude_restore
+    result = h.restore(e.con, e.settings, CC, sources=e.sources, host=e.restore_host)
+    assert result['conversations'][0]['outcome'] == 'restored'
+    waits = e.restore_host.waits
+    assert ('health', True) in waits and ('reinstate', True) in waits
+    assert all(wait is True for method, wait in waits if method in ('health', 'reinstate', 'state'))
+
+
 def test_restore_claude_old_host_files_then_same_command_finishes(claude_restore, monkeypatch):
     e = claude_restore
     real = e.restore_host.call
@@ -599,7 +613,8 @@ def test_restore_two_terminals_link_race_and_sqlite_reconcile(trimmed, monkeypat
     records = {}
 
     class Host:
-        def call(self, method, **params):
+        def call(self, method, *, wait=None, **params):
+            assert 'wait' not in params
             if method == 'health':
                 return {'state_root': str(root), 'implemented': ['reinstate']}
             if method == 'state':

@@ -946,3 +946,18 @@ def test_an_unconfigured_chatgpt_label_is_a_clear_failed_reading(tmp_path, monke
     reading = oc_usage.chatgpt_account_usage("work", fetch=lambda *a: pytest.fail("no quota request"), now=NOW)
     assert not reading["ok"] and "no ChatGPT account registry" in reading["error"]
     assert reading["account"]["label"] is None
+
+
+def test_the_host_frame_fallback_is_one_fast_attempt(monkeypatch):
+    """The frame fallback is a read: one fast attempt, never a host restart's wait; an unknown host stays None."""
+    import oc_backend
+    import oc_usage
+    seen = []
+
+    def connect(*args, **kw):
+        seen.append(kw)
+        raise RuntimeError("no host")
+
+    monkeypatch.setattr(oc_backend, "connect", connect)
+    assert oc_usage.claude_frame_line() is None
+    assert seen == [{"require_seats": False, "wait": False}]

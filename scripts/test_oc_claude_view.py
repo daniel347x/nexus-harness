@@ -137,8 +137,9 @@ class Transcript(unittest.TestCase):
 class Inventory(unittest.TestCase):
     def host(self, rows):
         class Host:
-            def call(self, method, **params):
-                assert method == "list" and params == {"summary": True, "all": True, "paged": True, "cursor": None}
+            def call(self, method, *, wait=None, **params):
+                assert method == "list" and wait is False           # a view: one fast attempt, never a wait
+                assert params == {"summary": True, "all": True, "paged": True, "cursor": None}
                 return rows
         return Host()
 
@@ -177,9 +178,12 @@ class Inventory(unittest.TestCase):
         self.assertEqual([s["id"] for s in view.workers(entry, CONDUCTOR)], [WORKER])
         self.assertTrue(view.owners.is_manager_conversation("cc-44444444-4444-4444-8444-444444444444"))
 
-    def test_absent_host_is_empty_and_an_unanswering_one_is_unknown(self):
-        # conftest points OC_CLAUDE_HOST_SOCKET at a path where nothing listens and no file exists.
-        self.assertEqual(C.inventory(), {"ok": True, "sessions": [], "status": {}, "note": ""})
+    def test_a_missing_or_unanswering_host_is_unknown_never_empty(self):
+        # conftest points OC_CLAUDE_HOST_SOCKET at a path where nothing listens and no file exists. A missing socket is
+        # UNKNOWN too (§10.3): a live generation can outlive its host, so "no sessions" would be a false claim.
+        missing = C.inventory()
+        self.assertFalse(missing["ok"]) and self.assertEqual(missing["sessions"], [])
+        self.assertIn("Claude sessions UNKNOWN", missing["note"])
 
         class Broken:
             def call(self, method, **params):
