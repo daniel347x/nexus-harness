@@ -2367,7 +2367,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
   selects, a plain tap opens or closes the entry); collapsed, that is all it shows. A head or plain note tap keeps that
   entry's top at the same place on screen, opening downward or closing in place, through the saved copy's later load too
   (`paintList`: a keyed head anchor captured before cached readers move, with native scroll anchoring off on the list).
-  Scrolling while it loads keeps your new reading position, never an old tap offset. Tapping it opens the saved
+  Scrolling while it loads keeps your new reading position, never an old tap offset. Closing at the end leaves just
+  enough blank room below to keep the head there instead of pulling it down to the list's new end. Tapping it opens the saved
   copy in the tool inspector's reader (`tool-reading.js`, as the phone's tool view uses it; `item-stars.js`
   `savedReader`): a call's Input and Output as two regions (size, caption and an exact Copy each), a message's text with
   its Markdown rendered. On top: **Readable · Pretty · Raw** (a call, where they change something) or **Rendered ·

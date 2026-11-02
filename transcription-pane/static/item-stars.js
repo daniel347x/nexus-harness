@@ -777,7 +777,14 @@
       const row = [...list.items.children].find(row => row.dataset.key === anchor.key), head = row?.querySelector('.opc-stars-head');
       if (head) {
         const move = Math.round(head.getBoundingClientRect().top - list.items.getBoundingClientRect().top - anchor.y);
-        if (move) list.items.scrollTop += move;  // whole pixels, as keepReading; never a delayed scroll over Dan's own
+        const goal = list.items.scrollTop + move, missing = goal - (list.items.scrollHeight - list.items.clientHeight);
+        // Closing the last tall entry can remove the height that made its position possible. Just enough blank tail
+        // lets it close in place rather than clamping down to the new end. Recomputed on each paint, never accumulated.
+        if (missing > 0) {
+          const tail = el('li'); tail.setAttribute('aria-hidden', 'true'); tail.style.flex = 'none'; tail.style.height = Math.ceil(missing) + 'px';
+          list.items.append(tail);
+        }
+        if (move) list.items.scrollTop = goal;  // whole pixels, as keepReading; never a delayed scroll over Dan's own
       }
     }
   }
@@ -854,7 +861,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The one ★ Starred list for the desktop pop-over and phone sheet: This conversation / This program / All, a text filter, newest stars first, then 📝 Noted, not starred (scoped: retainedNoted entries still carrying a note, newest note first). A head or plain note tap opens or closes in place: paintList captures the tapped head before moving cached readers and restores its current screen offset on every repaint, the saved-copy load included; an intervening scroll is respected, and scope/filter release the tap anchor. Its savedReader (the inspector's reader, toggles, Copy and Expand) and actions: Show read-only, ⧉ Manager, Note (editNote; successful Save folds only that entry, RA&S at once; Cancel/Escape/failure leave it open), Delete note beside Note wherever a note exists (the editor's same browser confirm, then saveNote with empty text; a star stays starred, a 📝 entry leaves its group), and Unstar (kept listed until close) or Star restoring the exact retained copy. Notes show whole as Markdown outside the head button, links open and text selects. RA&S's pending/done outline follows the editor's status. Repaints on index changes, never under a press or text selection; each opened reader is built once and moved through repaints, its choices and scroll kept.,
+   //   comment=The one ★ Starred list for the desktop pop-over and phone sheet: This conversation / This program / All, a text filter, newest stars first, then 📝 Noted, not starred (scoped: retainedNoted entries still carrying a note, newest note first). A head or plain note tap opens or closes in place: paintList captures the tapped head before moving cached readers and restores its current screen offset on every repaint, the saved-copy load included; closing at the end leaves only the blank tail room needed to avoid end clamping. An intervening scroll is respected, and scope/filter release the tap anchor. Its savedReader (the inspector's reader, toggles, Copy and Expand) and actions: Show read-only, ⧉ Manager, Note (editNote; successful Save folds only that entry, RA&S at once; Cancel/Escape/failure leave it open), Delete note beside Note wherever a note exists (the editor's same browser confirm, then saveNote with empty text; a star stays starred, a 📝 entry leaves its group), and Unstar (kept listed until close) or Star restoring the exact retained copy. Notes show whole as Markdown outside the head button, links open and text selects. RA&S's pending/done outline follows the editor's status. Repaints on index changes, never under a press or text selection; each opened reader is built once and moved through repaints, its choices and scroll kept.,
   // ]
   function openList({host, scope = 'all', here = null, show = null, onClose = null} = {}) {
     if (!host) return false;
