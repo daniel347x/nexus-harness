@@ -755,7 +755,7 @@ class NativeSession:
         return cursor
 
     async def writer(self):
-        if self.on_channels:
+        if getattr(self, 'on_channels', False):
             try:
                 await self.process.connect()
             except OSError as error:

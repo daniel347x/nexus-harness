@@ -43,8 +43,9 @@ Defaults:
   `prompt.md`, `settings.json`, `mcp.json` are private immutable-per-run snapshots.
 * `host.lock` plus `<uuid>/owner.lock`: exclusive `flock`; the native child inherits its UUID lock.
   Records include PID + Linux start ticks + boot ID. Restart and the periodic orphan recheck reconcile witnesses/locks, expose
-  lost live/held owners as `ownership_unknown`, and indexes retained but previously unindexed bytes
-  as `raw_reconciliation_gap`. Neither permits a second writer or semantic replay. A proved gone
+  lost live/held owners as `ownership_unknown`, and indexes retained but previously unindexed pipe bytes
+  and stdin intents as `raw_reconciliation_gap`. Channel output belongs to the normal parser, never a gap row.
+  Neither permits a second writer or semantic replay. A proved gone
   initialized owner with a missing result can resume the same UUID after its durable recovery claim.
   Startup and the recheck take one record at a time: a pruned `<uuid>/` directory marks that record
   `session_directory_missing` (owner gone once its witness is; never resumed, its scheduled recovery
@@ -58,6 +59,64 @@ go **before** `start`, `serve` or `call`. Use one canonical state root in normal
 path/CWD/argv choices must not be exposed directly to a browser. Native transcripts remain under
 Claude's normal `~/.claude/projects/`; `native_transcript_path_expected` is a prediction, not a verified
 artifact or authority to send. Never pass `cc-UUID` through OpenCode's fuzzy `ses_` resolver.
+
+### Kernel-channel transport
+
+Production launches use pipes unless the host has a successful stdio proof. The internal
+`Host(stdio_proof={"ok": true})` injection exercises the channel lane; it is not an operator setting
+or a command-line switch. Without that proof, argv, environment, account, permission policy and
+pipe behavior are unchanged. A channel preparation failure before spawn also falls back to pipes,
+with `channels_off_reason`; a possible child is never replaced by a fallback launch.
+
+A channel generation carries `channels: 1`. In its private run directory, fd 0 is `stdin.fifo`
+(0600), opened **O_RDWR by the CLI** so disappearance of the host cannot deliver EOF. Its capacity
+is raised toward 1 MiB as far as the kernel allows; there is no message-size cap. Fds 1 and 2 are
+`stdout.bin` and `stderr.bin`, opened O_APPEND. The directory is synced before plain
+`subprocess.Popen`, with a new OS session and the same inherited UUID lock. There is deliberately
+no asyncio subprocess transport: its cleanup would kill a live child.
+
+The CLI owns output growth, even with no host. The host never appends channel output. One shared
+50 ms tick checks all resident channel readers and wakes only those with bytes, a read error or
+proved process exit. There is no timer per session. Complete frames are fsynced and projected by
+the ordinary stdout loop; a partial frame, including a split UTF-8 character, stays unindexed.
+`stream_ends(stdout)` is the committed frame boundary, and stderr is checkpointed by byte extent.
+Readers start there, not at file size. Channel stdout/stderr never acquire reconciliation-gap or
+resync-fragment rows. A short file is protocol attention, never a new parse origin.
+
+Stdin uses asyncio's nonblocking write-pipe transport. A full FIFO, or a frame larger than its
+capacity, waits without blocking other sessions; `stdin_written` still means handed off, not
+echoed. All existing `close_input` admission/revocation checks remain. The authorized close point
+sends **one journaled `end_session` control**, with one request ID, instead of closing the local
+FIFO writer. Success is not exit. pidfd proves process exit; a child is reaped with waitpid, while
+an attached non-child records `exit_code: null, exit_code_unknown: true`. That is neither success
+nor failure. After exit, readers drain to file end. No output flock or descendant-lifetime process
+is needed. A hypothetical descendant's later bytes stay in that generation's file.
+
+On a storage failure channel readers pause. `clear_infrastructure_error` rewinds them to the
+committed checkpoints, so an uncommitted suffix is parsed normally, without skipping bytes or
+replaying input. The existing one-second lifecycle tick makes one `statvfs` call on the state
+root. At **zero** available bytes it marks live channel sessions infrastructure-error, with
+native output loss length unknown. When space returns it automatically journals and releases
+only those failures it marked, sets protocol attention and takes one native readback. Freeing
+space is the only human step. There is no reserve threshold, launch gate, truncation or rotation.
+A fill-and-free wholly between ticks or during a host gap is not detected; a missing native
+reply may need a readback or steer. Native transcripts and tools' files are not removed.
+
+SIGTERM stops the listener and new mutating admissions, leaves responses in channel files, and
+drains already admitted writer frames and transport buffers for at most 30 seconds. A stuck
+writer is named by `host_write_drain_cut`; its exact stdin intent stays retained and is never
+replayed. The host then uses **`os._exit(0)`**, not asyncio teardown. It sends no session signal,
+interrupt or close because it is leaving. SIGKILL also leaves channel children alive, but can tear
+a frame being written beyond the FIFO's free space. That session may then exit on invalid input;
+the host never guesses a newline or resends it. Pipe children instead lose their pipes and take
+the existing interruption path. A host departure is not, by itself, a usable adoption or client-
+reconnect guarantee; production warm restart also needs the channel reader/adoption and automatic
+binary-proof paths installed together.
+
+The root-search initialize hook uses a **3600-second** native callback budget, retaining its
+matcher and callback ID. Readbacks omit `hooks`, preserving registration. This budget belongs to
+the generation's launch; a host change cannot retrofit an older process. After an hour without
+the host, the CLI reports a hook timeout rather than treating the tool as refused by Dan.
 
 ## Exact local client contract (protocol version 1)
 
@@ -144,7 +203,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `row_witnesses` | `execution_id` → `witnesses`, the whole exact-mirror list of `[kind,scope,uuid,fingerprint]` keys, not bodies or an event replay. |
 | `row_diagnostics` | `execution_id`, optional `scope`, `offset:0`, `limit:100` (1–500) → `diagnostics` in projection order, `has_more`, `next_offset` (null at end). An absent scope includes every scope. |
 | `tool_snapshot` | `execution_id`, `generation`, `tool_use_id`, optional input `frame_cursor` for ambiguity. Returns scoped final input (`input_raw`, lexical JSON) and model-facing tool-result `block_raw` records paired by tool_use_id. Identity includes execution/generation/event UUID/provider message ID/block index/tool ID/cursor; repeated native event identities are deduplicated in the snapshot, not erased from raw logs. Missing/offload data is not fabricated. Partial stream projection belongs to U05. |
-| `close_input` | `execution_id`, `generation`; explicit operator action under the Send gate using the single shared native/companion settlement predicate (also collector/restart). Queues EOF behind the single writer; observed new work before actual EOF revokes authorization. `input_close_queued` is not settlement; read `process_exit`/state and native task evidence. Never use this as a silence policy. |
+| `close_input` | `execution_id`, `generation`; explicit operator action under the Send gate using the single shared native/companion settlement predicate (also collector/restart). Queues one `end_session` on channels or EOF on pipes behind the single writer; observed new work before that close point revokes authorization. `input_close_queued` is not settlement; read `process_exit`/state and native task evidence. Never use this as a silence policy. |
 | `release_input` | `execution_id`, nonempty `disposition`, optional `message_uuids` (list) or `recovery_id` (its source inputs); default every unfinished, unreleased input. The general way out of an input no process can answer: an owner proved gone, an input an earlier generation accepted, one the writer never wrote (`withheld`), or a live process natively idle with its turn closed (its result was lost). Each is marked `released_by_operator` (status `uncertain`, never completed, **never replayed**) and stops gating Send/close; one a process may still answer is returned under `held` with the reason (ownership unknown, a draining exit, a running turn), never released. The recovery that covered the released inputs is dispositioned (`resolve_recovery`), escalations that exist only because those inputs never got a result (`recovery_failed`, `startup_failure`, `ownership_unknown`, …) are acknowledged with the same disposition; auth, billing and model alerts stay open. A recovery claimed or sending refuses the call. Returns `released`, `held`, `completed`, `already_released`, `recovery`, `acknowledged_escalations`, `pending_escalations`, `message_replayed:false`; journaled as `input_released`. |
 | `clear_infrastructure_error` | `execution_id`, nonempty `disposition`: once storage works again. Journals the clearing first (the probe), counts the bytes drained but not retained and the inputs never written (marked `withheld`), indexes retained-but-unindexed bytes as `raw_reconciliation_gap`, restores the state and resyncs the stdout parser (at a frame boundary it parses on; mid-frame, the rest of that frame is kept as one `raw_resync_fragment`); the record keeps a `retention_gap` and `protocol_attention`, and a live process gets one native readback (fresh session state, redelivered permission requests). Inputs the gap may have answered stay pending for `release_input`; a gap never schedules an automatic `continue` (its exit escalates `reconciliation_uncertain`). A stored record just drops the marker, journaled. Returns the state plus `cleared`. |
 | `settle_for_restart` | `execution_id`, `generation`, optional `allow_stop` (bool, default false); the guarded restart's settle for a session whose only operator hold is "native background task level is unknown", under the Send gate. Runs the collector's native readback (`collection.observe_readback`): idle with a fresh empty level → `settled` (nothing closed; the restart then uses `close_input`). Task, running state, new work or another hold → `held`. No answer/snapshot within 30 s or a malformed answer: without `allow_stop` → `refused`; with it, only if the process-tree proof holds (idle, no recorded task, no other hold, no work since the readback, PID witness alive, no descendant but `claude_context_mcp.py`) → one SIGTERM, `stopped` with the proof (`close_reason: restart_process_stop`, no startup-failure incident). Anything else → `refused` with the reason. |
@@ -854,17 +913,21 @@ until both drains reach EOF, then owner becomes `gone`. No timer kills the desce
 not import an SDK's 1 MiB buffer
 or 60-second control wait. Subscribers pull the committed index; no viewer is a blocking tee and
 there is no bounded raw-record eviction. On disk/index failure, state reports `infrastructure_error`,
-withholds new input/durable-acceptance claims and keeps draining where possible; lost bytes are
-counted, not called silence or retried. Once storage works again, `clear_infrastructure_error`
+withholds new input/durable-acceptance claims. Pipes keep draining where possible and count lost bytes;
+channels pause and retain their unread suffix, with unknown loss if the native output disk was full.
+Neither is called silence or retried. Once storage works again, `clear_infrastructure_error`
 releases it with the gap journaled (above). Raw records contain **full private tool inputs**; do not publish them.
 
-**One transaction per read.** Each stdout or stderr read is appended and fsynced first; then everything
+**One transaction per read.** Each stdout or stderr read is fsynced first (appended by the host only on
+pipes; channel files are written by the CLI); then everything
 it produces (its frames' events and cursors, receipt/control/permission/incident updates, the session
 record written once) is one SQLite transaction, committed before the next read (`Store.batch`); one
 stdin write's evidence is one transaction too. A host crash before that commit leaves the read's bytes
-retained and unindexed: the next start indexes them as one `raw_reconciliation_gap`. A storage failure
+retained and unindexed: pipes reconcile them as `raw_reconciliation_gap`, while channel output is
+parsed from its committed checkpoint. A storage failure
 inside a read rolls all of it back (never half a frame's projection), marks `infrastructure_error`, and
-its bytes become the gap `clear_infrastructure_error` indexes; a cursor handed out inside a rolled-back
+its pipe bytes become the gap `clear_infrastructure_error` indexes, while channels rewind without
+an output gap; a cursor handed out inside a rolled-back
 read never names a different event later. The host keeps an in-memory copy of the committed session
 records (`Store.cached_sessions`: filled once at start, after the store's migration and before
 reconstruction): a record write enters it only when it commits (a batch's records at its commit), a

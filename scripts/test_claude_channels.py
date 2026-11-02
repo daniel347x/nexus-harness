@@ -186,7 +186,12 @@ def test_partial_utf8_checkpoint_fsync_and_stderr_extents(tmp_path, monkeypatch)
             indexed = [row for row in events(session, 'unknown_frame') if row['offset'] == start]
             assert len(indexed) == 1 and indexed[0]['length'] == len(raw)
             assert session.store.path(session.sid, 1, 'stdout').read_bytes()[start:] == raw
-            assert order and trace.index('COMMIT') > order[0]
+            assert order
+            # Input-intent commits precede the output read in this trace; select the READ's writes/commit.
+            first_output = next(i for i, sql in enumerate(trace) if 'INSERT INTO events(' in sql and
+                                "'unknown_frame'" in sql)
+            assert order[0] <= first_output
+            assert next(i for i in range(first_output, len(trace)) if trace[i] == 'COMMIT') > first_output
             assert not events(session, 'malformed_frame')
             err = b'error\x00\xff\r\n' * 15000
             await emit(session, err, stderr=True)
@@ -201,7 +206,13 @@ def test_over_64_mib_frame_is_retained_not_parsed_or_duplicated(tmp_path):
         async with running(tmp_path) as (host, session):
             start = channels.stream_end(host.store, session.sid, 1, 'stdout')
             rid = session.control('fixture_oversize')['request_id']
-            await until(lambda: (host.store.get('controls', session.sid, rid) or {}).get('status') == 'replied')
+            try:
+                await until(lambda: (host.store.get('controls', session.sid, rid) or {}).get('status') == 'replied')
+            except TimeoutError:
+                print('OVERSIZE_DIAGNOSTIC', session.record, 'offset', session.process.stdout.offset,
+                      'size', session.process.stdout.size(), 'events', events(session)[-5:],
+                      'tasks', [(task.done(), repr(task.exception()) if task.done() else None) for task in session.tasks])
+                raise
             row, = events(session, 'unsupported_frame')
             size = len(b'{"type":"future","value":"') + 65 * 1024 * 1024 + len(b'"}\n')
             assert (row['offset'], row['length']) == (start, size)
