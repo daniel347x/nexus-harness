@@ -155,10 +155,62 @@ def envelope(record, *, admitted=True, episode=None, public=False):
                                                   'generation', 'delivery_status', 'failure')},
               'publication': {**record['publication'], 'enabled': record.get('publication_enabled', True),
                               'index': record['pages']['master']['ap_id']},
-              'commands': commands(record['operation_id'], request, public=public)}
+               'commands': commands(record['operation_id'], request, public=public)}
+    if request.get('mode') == 'warm':
+        result.update(mode='warm', warm=deepcopy((transition.get('service') or {}).get('warm')))
+        if result['warm'] is not None:
+            result['warm_counts'] = {key: len(ids) for key, ids in result['warm'].items()}
     if not (transition.get('notice_authorized') or record['observations'] or request.get('notify')):
         result['notice']['status'] = 'not_requested'
     return public_value(result) if public else result
+
+
+# @beacon[
+#   id=opc@claude_restart_warm_outcome,
+#   slice_labels=opc-basic,opc-claude-restart,
+#   kind=ast,
+#   comment=One warm operator report for command and popup: retained health ID counts and exception paths with prominent partial continuity or host-not-ready/log/same-ID recover instructions; never a Manager follow-up claim.,
+# ]
+def warm_outcome_text(result):
+    """Operator words from retained health facts, never guessed continuity or a Manager turn."""
+    operation_id = result['operation_id']
+    service = result.get('service') or {}
+    warm = result.get('warm', service.get('warm'))
+    if not isinstance(warm, dict) or not all(isinstance(warm.get(key), list) and
+            all(isinstance(sid, str) for sid in warm[key]) for key in ('adopted', 'ended', 'pipe', 'uncertain')):
+        warm = None
+    commands_ = result.get('commands') or {}
+    lines = []
+    if result.get('requested_transition') in ('refused', 'cancelled') and not any(
+            effect.get('kind') == 'host_signal' for effect in result.get('effects') or []):
+        lines.append('Warm restart stopped before any host signal; original host was not replaced.')
+    elif service.get('state') != 'ready':
+        root = ((result.get('request') or {}).get('namespace') or {}).get('state_root')
+        log = str(Path(root).expanduser() / 'service.log') if root else (
+            '~/.local/state/opencode-companion/claude-headless/service.log')
+        lines += ['host not ready; sessions wait at their next tool call',
+                  'Service log: ' + log, 'Fix startup or restore a host with the channel reader, then:',
+                  str(commands_.get('recover') or f'bash scripts/claude_restart.sh --recover {operation_id}')]
+    else:
+        lines.append('Warm restart: host ready (not a claim that tasks finished).')
+    if warm is None:
+        lines.append('WARNING: session continuity not reported; inspect host health/state.')
+    else:
+        lines.append(f"{len(warm['adopted'])} adopted · {len(warm['ended'])} ended · "
+                     f"{len(warm['pipe'])} pipe, interrupted · {len(warm['uncertain'])} uncertain")
+        if any(warm[key] for key in ('ended', 'pipe', 'uncertain')):
+            lines.append('WARNING: partial continuity; inspect the sessions below.')
+        for key, path in (
+            ('uncertain', 'uncertain: left untouched; inspect exact session/PID; a compatible host can adopt it'),
+            ('pipe', 'pipe, interrupted: eligible work recovers after proved exit; Managers wait for deliberate Send'),
+            ('ended', 'ended: normal proved-exit path; eligible work recovers; Managers wait for deliberate Send'),
+            ('adopted', 'adopted: same process and generation; work carries on')):
+            if warm[key]:
+                lines.append(', '.join(warm[key]) + ' — ' + path)
+    if result.get('finalization_pending'):
+        lines.append('WARNING: journal finalization pending; inspect/recover this same operation.')
+    lines += ['Operation ' + operation_id, str(commands_.get('status') or '')]
+    return '\n'.join(line for line in lines if line)
 
 
 def lock_free(path, *, read_only=False):
@@ -212,14 +264,22 @@ def service_evidence(transition, health, selector, witness_fn, *, source):
     recorded_attempt = bool(token and (token == transition.get('start_token') or (
         bound.get('operation_id') == transition['operation_id'] and
         token in (transition['recipe'].get('start_tokens') or {}).values())))
-    return {'state': 'ready', 'account': selector['account'], 'host_pid': health['host_pid'], 'error': None, 'reason': None,
+    result = {'state': 'ready', 'account': selector['account'], 'host_pid': health['host_pid'], 'error': None, 'reason': None,
             'process_witness': witness, 'evidence': {'source': source, 'health_confirmed': True,
                 'selector_verified': True, 'namespace_verified': True,
                 'start_binding': 'recorded_attempt' if recorded_attempt else 'externally_restored_service',
                 'start_token': bound.get('start_token'), 'operation_id': bound.get('operation_id'),
                 'supervision_error': health.get('supervision_error'),
                 'supervision_attention': health.get('supervision_attention'),
-                'rows_backfill': health.get('rows_backfill')}}
+                 'rows_backfill': health.get('rows_backfill')}}
+    if transition['request'].get('mode') == 'warm':
+        value = health.get('warm')
+        # Missing/malformed reporting does not gate service; it is prominent UNKNOWN, never zero.
+        keys = ('adopted', 'ended', 'pipe', 'uncertain')
+        result['warm'] = ({key: list(value[key]) for key in keys} if isinstance(value, dict) and all(
+            isinstance(value.get(key), list) and all(isinstance(sid, str) for sid in value[key])
+            for key in keys) else None)
+    return result
 
 
 def manager_evidence(record, witness_fn):
@@ -242,7 +302,7 @@ def manager_evidence(record, witness_fn):
 #   id=opc@finalize_restart_service,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One factual ready finalizer for coordinator/recover and bound-host endpoint probes; merges exact selector/service evidence and schedules the operation's retained outcome episode without selecting or resuming native work.,
+#   comment=One factual readiness finalizer for coordinator and bound-host probes: retains warm health continuity without authorizing a notice turn; guarded selector/service outcome delivery stays on the existing episode.,
 # ]
 def finalize_service(store, operation_id, health, selector, witness_fn, *, source):
     from .observer_recovery import ObserverRecovery
@@ -261,7 +321,9 @@ def finalize_service(store, operation_id, health, selector, witness_fn, *, sourc
             for error in transition['errors'])
         authorized = bool(transition.get('notice_authorized') or record['observations'] or
                           transition['request'].get('notify') or
-                          (transition.get('host_stop_intended') and (failed or post_stop_error)))
+                           (transition.get('host_stop_intended') and (failed or post_stop_error)))
+        if transition['request'].get('mode') == 'warm':
+            authorized = False  # a host change never authorizes Manager input, even after a failed start
         manager = transition['manager']
         if failed and transition['request']['kind'] == 'account_switch' and manager['policy'] != 'current':
             manager = {**manager, 'policy': 'current', 'state': 'pending'}

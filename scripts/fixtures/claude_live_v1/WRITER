@@ -1,0 +1,3 @@
+writer commit 4f84d3e3f41f064b91e5b0b17f0479e3802ca8fc
+protocol channels: 1
+Written once by the first channels host. Never regenerated. A red in test_claude_live_record.py is a protocol question (contract section 1), never a fixture edit.

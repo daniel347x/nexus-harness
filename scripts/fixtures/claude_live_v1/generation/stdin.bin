@@ -1,0 +1,7 @@
+{"type": "control_request", "request_id": "c22a8f62-2e8c-40ee-8ca3-1476ca0e8fc4", "request": {"subtype": "initialize", "hooks": {"PreToolUse": [{"matcher": "Bash|Grep|Glob", "hookCallbackIds": ["root-search-guard"], "timeout": 3600}]}}}
+{"type": "control_request", "request_id": "509c8497-f7fd-4511-a88d-ba8565fc1c22", "request": {"subtype": "get_settings"}}
+{"type": "control_request", "request_id": "46e8b4fd-cd84-4c0b-ac87-854e3fcd30cb", "request": {"subtype": "mcp_status"}}
+{"type": "user", "uuid": "c6e2d43d-bcc5-42de-880d-ed802ffd0e4a", "session_id": "74402613-d9b8-4a46-aa10-1a6bdd8f1184", "message": {"role": "user", "content": "fixture turn"}, "parent_tool_use_id": null}
+{"type":"control_response","response":{"subtype":"success","request_id":"perm-workflowy","response":{"behavior":"allow","updatedInput":{"verb":"edit","params":{"count":1.50,"note":"雪","_nexus":{"protocol":1,"invocation_id":"nxi1-eaca70c4-a73f-4dcc-b168-03549621f6c1","intent":"invoke"}}}}}}
+{"type": "control_request", "request_id": "76033e45-1eb5-41fb-9e0a-4986f5d08a8f", "request": {"subtype": "mcp_status"}}
+{"type":"control_response","response":{"subtype":"success","request_id":"perm-pending-write","response":{"behavior":"allow","updatedInput":{"file_path":"/fixture/a","content":"1.50"}}}}

@@ -1,6 +1,10 @@
-"""Guarded Claude host lifecycle — durable request, proved stop, same-ID recovery.
+"""Claude host lifecycle — warm or guarded, with durable same-ID recovery.
 
-The one-command form of the guarded restart recipe in ``docs/claude-headless-manager.md``. It closes
+--warm keeps native processes: no quiet, Manager-turn or settlement wait. It signals only
+the exact old host, observes its exit, and uses the same replacement/status/recover engine.
+Never combine it with guarded process-moving options. Warm authorizes no Manager follow-up.
+
+Without --warm, the guarded recipe in ``docs/claude-headless-manager.md`` applies. It closes
 nothing on a guess and signals nothing on a guess:
 
 1. read the live session list; refuse if **any** session with a live or unproved owner is unsettled
@@ -375,13 +379,16 @@ def _posix_witness(pid):
 #   id=opc@claude_restart_guarded,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One durable lifecycle entry for restarts/switches: checks unfinished ownership with the exact old-host witness under the existing transition lock, binds before effects and replays/recovers the same ID; retains preflight/settlement and selector-proved old-service restoration.,
+#   comment=One durable warm/guarded lifecycle entry: binds mode before effects under the existing transition lock and replays/recovers the same ID; warm keeps natives while guarded retains settlement and selector-proved restoration.,
 # ]
 def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_root=None,
                     witness_fn=None, clock=time.monotonic, sleep=time.sleep,
                     interval=DEFAULT_POLL_SECONDS, kill_fn=None, starter=None, account=None,
                     notify_manager=None, control=None, operation_id=None, manager_policy=None,
-                    recover=False) -> dict:
+                    recover=False, mode='guarded') -> dict:
+    if mode == 'warm' and (close_idle or account is not None or notify_manager or
+                           (manager_policy or {}).get('policy', 'none') != 'none'):
+        raise ValueError('--warm cannot be combined with guarded process-moving options')
     from .accounts import transition_lock
     from .restart_state import journal, read_operations, physical_pending
     operation_id = operation_id or str(uuid.uuid4())
@@ -425,7 +432,7 @@ def guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state_
                     close_idle=close_idle, account=account, notify_manager=notify_manager,
                     manager_policy=manager_policy, control=control, timeout=timeout,
                     witness_fn=witness_fn or _posix_witness, clock=clock, sleep=sleep,
-                    interval=interval, kill_fn=kill_fn or _sigterm, starter=starter, inspection=inspection)
+                    interval=interval, kill_fn=kill_fn or _sigterm, starter=starter, inspection=inspection, mode=mode)
                 return lifecycle.run(existing, recover=recover)
     except (ValueError, RuntimeError, OSError) as error:
         if isinstance(error, (RestartRefused, RestartError)):
@@ -445,10 +452,10 @@ def native_identity(record):
 #   id=opc@RestartLifecycle,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Canonical driver retains exact actions and selector/stop/start gaps; same-ID reattempts mark pending before effects so prior refusals cannot release an unfinished stop, absent-old-host pre-stop recovery records refusal and post-stop restoration needs selector proof; no blind replay.,
+#   comment=Canonical warm/guarded driver retains mode and exact actions across stop/start gaps; warm stops only the exact host and shares successor observation without native-absence checks or Manager input; guarded settlement/restoration stays unchanged.,
 # ]
 class RestartLifecycle:
-    """Physical lifecycle driver; existing _guarded_restart remains the native stop proof owner.
+    """One physical lifecycle driver; _guarded_restart remains the guarded native-stop owner.
 
     Injected witnesses/signals/starters are exclusively for inert tests. The row's immutable
     recipe, not this object's lifetime, supplies restart/recovery authority. Pre-stop recovery
@@ -456,10 +463,11 @@ class RestartLifecycle:
     """
     def __init__(self, owner, client, *, operation_id, root, close_idle, account, notify_manager,
                  manager_policy, control, timeout, witness_fn, clock, sleep, interval, kill_fn, starter,
-                 inspection=None):
+                 inspection=None, mode='guarded'):
         self.owner, self.client, self.operation_id = owner, client, operation_id
         self.root, self.close_idle, self.label = Path(root), close_idle, account
         self.notify_manager, self.control = notify_manager, control
+        self.mode = mode
         self.policy = manager_policy or {'policy': 'none'}
         self.timeout, self.witness, self.clock, self.sleep = timeout, witness_fn, clock, sleep
         self.interval, self.kill, self.starter = interval, kill_fn, starter
@@ -583,11 +591,14 @@ class RestartLifecycle:
         self.patch(fields={'phase': 'settling', 'physical_active': True})
 
     def request(self):
-        return {'kind': 'account_switch' if self.label is not None else 'restart',
+        request = {'kind': 'account_switch' if self.label is not None else 'restart',
             'account': self.label, 'close_idle': bool(self.close_idle),
             'namespace': {'state_root': str(self.root), 'socket_path': socket_path_of(self.client)},
             'manager': self.policy, 'notify': bool(self.notify_manager),
             'control_path': str(self.control.path) if self.control else None}
+        if self.mode == 'warm':
+            request['mode'] = 'warm'  # absent remains guarded, including already-recorded requests
+        return request
 
     def admit(self, initial, rows):
         from . import accounts
@@ -650,6 +661,7 @@ class RestartLifecycle:
                     if request['namespace'] != self.request()['namespace']:
                         raise RestartRefused('recovery namespace differs from the recorded operation')
                     self.label, self.close_idle = request['account'], request['close_idle']
+                    self.mode = request.get('mode', 'guarded')
                     self.policy = request['manager']
                     self.notify_manager = (self.policy.get('resume') if request['notify'] else None)
                     self.control = RestartControl(request['control_path']) if request.get('control_path') else None
@@ -699,6 +711,8 @@ class RestartLifecycle:
                     # all earlier errors, exact action receipts and sticky gates stay intact.
                     self.patch(fields={'requested_transition': 'pending',
                         'retry': {'classification': 'none', 'safe_pre_stop_retry': False, 'reason': None}})
+            if self.mode == 'warm':
+                return self.stop_warm(initial)
             return _guarded_restart(self.client, close_idle=self.close_idle, timeout=self.timeout,
                 state_root=self.root, witness_fn=self.witness, clock=self.clock, sleep=self.sleep,
                 interval=self.interval, kill_fn=self.kill, starter=self.starter,
@@ -745,6 +759,34 @@ class RestartLifecycle:
                 raise error
             raise
 
+    # @beacon[
+    #   id=opc@claude_restart_stop_warm,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Warm mode's host-only stop admission: retain the same recipe and exact witness before SIGTERM then join ordinary successor observation; no fleet read/settlement or native process action.,
+    # ]
+    def stop_warm(self, initial):
+        """Only the host leaves; shared continuation owns starts, readiness and recovery."""
+        if self.record is None:
+            self.admit(initial, [])
+        final = self.client.call('health')
+        if (final.get('host_pid') != initial.get('host_pid') or
+                final.get('process_witness') != initial.get('process_witness')):
+            raise RestartRefused('the host changed between inspection and the signal; nothing was signalled')
+        pid, witness = final.get('host_pid'), final.get('process_witness')
+        if not pid or not witness or self.witness(pid) != witness:
+            raise RestartRefused('cannot verify the live host PID/start witness; nothing was signalled')
+        self.before_effects()
+        self.patch(fields={'phase': 'host_stop_intended', 'host_stop_intended': True})
+        self.effect('host_signal', {'host_pid': pid, 'process_witness': witness}, lambda: self.kill(pid))
+        self.report['phases']['host_sigterm'] = {'pid': pid, 'process_witness': witness}
+        poll_until(lambda: self.witness(pid) != witness, timeout=self.timeout, clock=self.clock,
+            sleep=self.sleep, interval=self.interval, error=RestartError,
+            message=f'host {pid} was sent SIGTERM but its PID/start witness remains; inspect it; recover this ID')
+        self.patch(fields={'phases': self.report['phases']}, essential=False)
+        self.continue_service()
+        return self.result()
+
     def native_absence(self):
         """All recorded/current native owners: exact witness absent, settled drain and free UUID lock."""
         proofs = self.transition.get('native_exit_proofs')
@@ -772,7 +814,8 @@ class RestartLifecycle:
         old = recipe['old_host']
         if self.witness(old['host_pid']) == old['process_witness']:
             raise RestartError('recorded old host still alive; fresh stop proof is required')
-        self.native_absence()
+        if self.mode != 'warm':
+            self.native_absence()
         self.observe_effect('host_signal', {'host_pid': old['host_pid'], 'process_witness': old['process_witness']},
             {'old_witness_absent': True, 'process_witness': old['process_witness'],
              'signal_issuance': 'see retained issued/uncertain events; absence does not prove a syscall'})
@@ -905,7 +948,8 @@ class RestartLifecycle:
                     raise RestartError('replacement candidate is proved absent and host.lock is free; recover this ID after fixing startup')
                 # A previous failed start is tried only on an explicit recover pass, after
                 # the same absence proofs. No normal-command blind permanent-failure loop.
-                self.native_absence()
+                if self.mode != 'warm':
+                    self.native_absence()
                 attempt = int(self.transition.get('start_attempt', 0)) + 1
                 if attempt > 1:
                     token = str(uuid.uuid5(uuid.NAMESPACE_URL, recipe['start_tokens'][direction] + ':' + str(attempt)))
@@ -1460,6 +1504,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="operator-only test override for the host endpoint; default is the host's own")
     parser.add_argument("--state-root", type=Path, default=None,
                         help="operator-only test override for the state root; must match the inspected host")
+    parser.add_argument('--warm', action='store_true',
+                        help='keep native sessions running; no quiet/Manager-turn/settlement wait; '
+                             'cannot combine with guarded process-moving options')
     parser.add_argument("--close-idle", action="store_true",
                         help="close settled, ready sessions through close_input before stopping the host "
                              "(a session held only by an unknown task level is first settled by the host's "
@@ -1495,17 +1542,27 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def validate_warm_options(parser, args):
+    """Shared grammar check before host contact, journal admission or queue detachment."""
+    if args.warm and any((args.account is not None, args.close_idle, args.resume is not None,
+                         args.launch_manager, args.notify_manager)):
+        parser.error('--warm cannot be combined with --account, --close-idle, --resume, '
+                     '--launch-manager or --notify-manager')
+
+
 # @beacon[
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One command family for guarded restart/switch and same-ID recovery/status while absent or starting; status proves list/store service with one bounded page (the original array on old hosts). Emits typed claude-restart/1 facts and restores recorded Manager policy only after releasing the physical transition lock.,
+#   comment=One command family for warm/guarded restart and same-ID status/recover; validates warm grammar before effects, reports retained health continuity and failed-start recovery without a Manager turn; guarded follow-up remains outside the physical lock.,
 # ]
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    validate_warm_options(parser, args)
     if (args.status or args.operations or args.recover) and any((args.account, args.resume, args.launch_manager,
-            args.notify_manager, args.close_idle, args.model, args.effort, args.operation_id, args._control, args.strict)):
+            args.notify_manager, args.close_idle, args.model, args.effort, args.operation_id, args._control, args.strict,
+            args.warm)):
         parser.error('status/operations/recover use the stored request; do not resupply transition/follow-up options')
     if args.notify_manager and not (args.account and args.resume):
         parser.error('--notify-manager requires --account and --resume')
@@ -1565,18 +1622,24 @@ def main(argv=None) -> int:
     print('Operation ' + operation_id + '; use --status/--recover with this ID.', file=sys.stderr)
     policy = {'policy': 'fresh' if args.launch_manager else 'exact' if args.resume else 'none',
               'resume': args.resume, 'model': args.model, 'effort': args.effort, 'strict': args.strict}
+    warm = args.warm
     if args.recover:
         try:
             record = read_operations(root, operation_id)
             if not record or not record.get('transition'):
                 raise ValueError('unknown/legacy operation: durable before-stop recipe unavailable')
             namespace = record['transition']['request']['namespace']
+            warm = record['transition']['request'].get('mode') == 'warm'
+            args.warm = warm
             if args.socket_path and str(args.socket_path) != namespace['socket_path']:
                 raise ValueError('socket override differs from recorded recovery namespace')
             args.socket_path = Path(namespace['socket_path'])
         except Exception as error:
             print(json.dumps(unadmitted_receipt(operation_id, args, policy, error)))
             return ERROR_EXIT
+
+    if warm:
+        print(f'Operation {operation_id}; mode warm.', file=sys.stderr, flush=True)
 
     # Refuse bad follow-up choices BEFORE closing any idle session or signalling the host.
     if args.resume:
@@ -1599,8 +1662,9 @@ def main(argv=None) -> int:
     # stored snapshot) composes nothing: its preflight only warns.
     prepared = None
     try:
-        import claude_manager_headless as launcher
-        if not args.recover:
+        if not warm:
+            import claude_manager_headless as launcher
+        if not args.recover and not warm:
             prepared = launcher.run_prepare(argparse.Namespace(out=None, strict=args.strict))
     except Exception as error:
         if args.launch_manager or args.strict:
@@ -1619,7 +1683,8 @@ def main(argv=None) -> int:
                                  **({'account': args.account} if args.account else {}),
                                  **({'notify_manager': args.resume} if args.notify_manager else {}),
                                  **({'control': RestartControl(args._control)} if args._control else {}),
-                                 operation_id=operation_id, manager_policy=policy, recover=bool(args.recover))
+                                 operation_id=operation_id, manager_policy=policy, recover=bool(args.recover),
+                                 **({'mode': 'warm'} if warm else {}))
         report['prompt_preflight'] = prepared
     except RestartRefused as error:
         report = getattr(error, 'report', None) or unadmitted_receipt(operation_id, args, policy, error)
@@ -1639,7 +1704,7 @@ def main(argv=None) -> int:
     except Exception as error:
         print(f"{type(error).__name__}: {error}", file=sys.stderr)
         report, exit_code = unadmitted_receipt(operation_id, args, policy, error), ERROR_EXIT
-    if report.get('service', {}).get('state') == 'ready':
+    if report.get('service', {}).get('state') == 'ready' and not warm:
         try:
             actual_root = report['request']['namespace']['state_root']
             finalized = complete_followup(client, actual_root, operation_id)
@@ -1661,6 +1726,11 @@ def main(argv=None) -> int:
         except Exception as error:
             report['finalization_pending'] = str(error)
             exit_code = ERROR_EXIT
+    if warm:
+        from .restart_state import warm_outcome_text
+        if report.get('service', {}).get('state') != 'ready' or report.get('finalization_pending'):
+            exit_code = exit_code or ERROR_EXIT
+        print(warm_outcome_text(report), file=sys.stderr)
     print(json.dumps(report, ensure_ascii=False))
     return exit_code
 
@@ -1671,7 +1741,9 @@ def unadmitted_receipt(operation_id, args, policy, error):
     request = {'kind': 'account_switch' if args.account else 'restart', 'account': args.account,
         'close_idle': args.close_idle, 'manager': policy, 'notify': bool(args.notify_manager),
         'namespace': {'state_root': str(args.state_root) if args.state_root else None,
-                      'socket_path': str(args.socket_path) if args.socket_path else None}}
+                       'socket_path': str(args.socket_path) if args.socket_path else None}}
+    if args.warm:
+        request['mode'] = 'warm'
     return {'schema': 'claude-restart/1', 'operation_id': operation_id, 'admitted': False,
         'request': request, 'phase': 'waiting', 'requested_transition': 'refused',
         'service': {'state': 'unchecked'}, 'manager': {'policy': policy['policy'], 'state': 'not_requested'},

@@ -30,7 +30,7 @@ from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfil
 from .root_search import judge as judge_root_search
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
 from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
-from . import channels
+from . import adoption, channels
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -515,7 +515,7 @@ class NativeSession:
         self.on_channels = isinstance(process, channels.Process)
         if self.on_channels:
             self.process.on_end_input = lambda: self.control('end_session')
-        else:
+        elif getattr(process, 'stdin', None) is not None:
             self.process.end_input = self.process.stdin.close
         self.rows = SqliteRows(self.store, self.sid)
         self.writes = asyncio.Queue()  # intents are also durable; no subscriber queue
@@ -536,6 +536,7 @@ class NativeSession:
         self.bash_done = set()  # this turn's finished ones, so a late assistant frame never re-opens one
         self.root_search_hooked = {}
         self.root_search_calls = {}
+        self.adopted_turn = False  # adopted mid-turn: which Bash calls are running is unknown until its result
         self.infrastructure_error = None
         self.channel_space_loss = False  # statvfs observed zero; lost native output length is unknowable
         # While storage fails: bytes read and not retained, inputs never written, and whether the stdout parser
@@ -1002,7 +1003,8 @@ class NativeSession:
                     row = self.workflowy_invocations.observe(block, event.get('tool_use_result'))
                     if row:
                         self.event('workflowy_invocation_outcome', {'tool_use_id': row['tool_use_id'],
-                            'invocation_id': row['invocation_id'], 'state': row['state'], 'frame_cursor': cursor})
+                            'invocation_id': row['invocation_id'], 'state': row['state'], 'frame_cursor': cursor,
+                            **({'retry_after': row['retry_after']} if row.get('retry_after') else {})})
                         if row['state'] in ('ambiguous', 'not_sent') and self.record.get('workflowy_ready'):
                             self.update(workflowy_ready=False)
                             task = asyncio.create_task(self.wait_workflowy_tools())
@@ -1037,6 +1039,7 @@ class NativeSession:
             self.bash_in_flight.clear()
             self.bash_done.clear()
             self.root_search_calls.clear()
+            self.adopted_turn = False
         if typ == 'system' and event.get('subtype') == 'session_state_changed':
             state = event.get('state')
             if state not in ('idle', 'running', 'requires_action'):
@@ -1595,7 +1598,7 @@ class NativeSession:
     #   id=opc@NativeSession.hook_callback,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Answers every native hook_callback at once (the PreToolUse hook the host registers at initialize, so every Bash/Grep/Glob call reaches it, auto-approved ones included): denies a root search with its message, judged from the folder Claude Code reports (unknown while another main-thread Bash runs); anything else gets no opinion. Journaled with the permissions; duplicate request IDs replay. Each answer feeds the generation's witness; a judged callback with no folder is flagged.,
+    #   comment=Answers every native hook_callback at once (the PreToolUse hook the host registers at initialize, so every Bash/Grep/Glob call reaches it, auto-approved ones included): denies a root search with its message, judged from the folder Claude Code reports (unknown while another main-thread Bash runs, and for the rest of a turn adopted mid-way); anything else gets no opinion. Journaled with the permissions; duplicate request IDs replay. Each answer feeds the generation's witness; a judged callback with no folder is flagged.,
     # ]
     def hook_callback(self, event, text, cursor):
         request = event.get('request', {})
@@ -1625,7 +1628,7 @@ class NativeSession:
         refusal = cwd = None
         judged = (request.get('callback_id') == ROOT_SEARCH_HOOK
                   and hook_input.get('hook_event_name') == 'PreToolUse')
-        others_running = bool(self.bash_in_flight - {tool_use_id})
+        others_running = bool(self.bash_in_flight - {tool_use_id}) or self.adopted_turn
         if judged:
             # Claude Code reports the folder its shell stands in. Another main-thread Bash still running may
             # move it before this call starts, so the folder is known only while none is (docs/root-search-guard.md).
@@ -2032,6 +2035,8 @@ class Host:
         self.stopping, self.shutdown_task = False, None
         self.channel_tail_task = None
         self.disk_full_sessions = set()  # only sessions this host's zero-space tick flipped
+        self.warm = {'adopted': [], 'ended': [], 'pipe': [], 'uncertain': []}  # health.warm: what this start found
+        self.adopted_starts = []  # built by reconstruction, which has no loop; adoption.start runs them
         self.list_cursor_scope = secrets.token_hex(16)  # An old host's cursor cannot resume on its replacement.
         self.rows_backfill_wake = asyncio.Event()
         self.rows_backfill_wake.set()  # Startup's queued sets join the long-lived worker after bind.
@@ -2600,11 +2605,14 @@ class Host:
     #   id=opc@Host.reconstruct,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Startup reconciliation in one record batch: tombstones return before probes/writes; witness/UUID-lock ownership, proved-no-process launch_failed, stream ends, raw gaps, receipts, incidents and schedules commit once or roll back together. Uncertain claims never replay or turn missing worked history into empty genesis; the caller marks a failure after rollback.,
+    #   comment=Startup reconciliation in one record batch: a channels record goes to adoption first (adopted or left uncertain with nothing else written); otherwise witness/UUID-lock ownership, proved-no-process launch_failed, stream ends, raw gaps, receipts and the one proved-loss classifier commit once or roll back together. Uncertain claims never replay or turn missing worked history into empty genesis; the caller marks a failure after rollback.,
     # ]
     def reconstruct(self, record):
         if record.get('archived'):
             return
+        was_live = bool(record.get('process_witness')) and not owner_proved_gone(record)
+        if adoption.takeover(self, record):
+            return  # adopted, or left uncertain: a live process's receipts, markers and raw stay as committed
         with self.store.batch():
             sid = record['native_uuid']
             alive = bool(record.get('process_witness') and witness(record['pid']) == record['process_witness'])
@@ -2621,6 +2629,7 @@ class Host:
             if missing:
                 # Pruned by hand (or never created): no lock to hold and no snapshot to resume from.
                 record['session_directory_missing'] = True
+            stale = {}
             if not alive and not held:
                 # The old owner is proved absent and the UUID lock is free: the retry/background
                 # clearing events can no longer arrive, so those stale markers are dropped here
@@ -2644,48 +2653,68 @@ class Host:
                     self.store.put('receipts', sid, receipt, receipt['message_uuid'])
             for action in self.store.records('recoveries', sid):
                 if action['status'] in ('claimed', 'accepted'):
-                    receipt = self.store.get('receipts', sid, action['action_uuid'])
-                    if receipt and receipt.get('completed'):
-                        action['status'] = 'completed'
-                    else:
-                        action['status'] = 'blocked'
-                        record['recovery_attempt_failed'] = True
-                        self.supervisor.incident(record, 'recovery_uncertain', 'escalate',
-                            action['incident_cursor'], action['source_message_uuids'],
-                            {'action_uuid': action['action_uuid'], 'semantic_replay': False}, True)
-                    self.store.put('recoveries', sid, action, action['recovery_id'])
+                    self.settle_recovery(record, action)
                 elif missing and action['status'] == 'scheduled':
                     action.update(status='cancelled', operator_disposition='session directory missing; nothing can resume it')
                     self.store.put('recoveries', sid, action, action['recovery_id'])
                     if record.get('pending_recovery') == action['recovery_id']:
                         record['pending_recovery'] = None
                         self.store.put('sessions', sid, record)
-            incomplete = [r['message_uuid'] for r in self.store.receipts(sid)
-                          if not r.get('completed') and not released_receipt(r)]
-            if incomplete and record.get('execution_id'):
-                if alive or held:
+            if alive or held:
+                incomplete = self.incomplete_inputs(record)
+                if incomplete:
                     self.supervisor.incident(record, 'ownership_unknown', 'escalate', mids=incomplete,
                         detail={'reason': 'old owner witness or inherited lock still held; no second writer'}, attention=True)
-                elif missing:
-                    self.supervisor.incident(record, 'session_directory_missing', 'escalate', mids=incomplete,
-                        detail={'reason': 'its session directory is gone, so nothing can resume it; release the inputs '
-                                          '(release_input) or start a fresh session', 'semantic_replay': False},
-                        attention=True)
-                elif record.get('protocol_attention'):
-                    self.supervisor.incident(record, 'reconciliation_uncertain', 'escalate', mids=incomplete,
-                        detail={'reason': 'retained unindexed/protocol evidence; never replay'}, attention=True)
-                elif record.get('initialized') and record.get('process_witness'):
-                    incident = self.supervisor.incident(record, 'crash_missing_result', 'resume_same_uuid',
-                        mids=incomplete, detail={'reason': 'restart proved old PID/start witness absent and lock free'})
-                    self.supervisor.schedule(record, incident, 'crash', incomplete,
-                                              self.supervisor.clock(), 'restart_proved_exit')
-                else:
-                    self.supervisor.incident(record, 'startup_failure', 'alert_no_retry', mids=incomplete,
-                        detail={'reason': 'no initialized owner with proved missing-result exit'}, attention=True)
-            elif missing:
-                self.supervisor.incident(record, 'session_directory_missing', 'retain',
-                    detail={'reason': 'its session directory is gone; the record stays as history and is never resumed'})
+            else:
+                self.classify_ended(record, stale, missing, None, 'restart_proved_exit')
             SqliteRows.requeue(self.store, sid)
+        if was_live:
+            adoption.report(self, record, 'pipe' if record.get('channels') is None else 'ended')
+
+    def incomplete_inputs(self, record):
+        """This conversation's accepted inputs with no result and no disposition."""
+        if not record.get('execution_id'):
+            return []
+        return [r['message_uuid'] for r in self.store.receipts(record['native_uuid'])
+                if not r.get('completed') and not released_receipt(r)]
+
+    def settle_recovery(self, record, action):
+        """A recovery whose durable claim outlived the host that claimed it: its completed receipt ends it, anything
+        else is uncertain and never repeated."""
+        sid = record['native_uuid']
+        receipt = self.store.get('receipts', sid, action['action_uuid'])
+        if receipt and receipt.get('completed'):
+            action['status'] = 'completed'
+        else:
+            action['status'] = 'blocked'
+            record['recovery_attempt_failed'] = True
+            self.supervisor.incident(record, 'recovery_uncertain', 'escalate',
+                action['incident_cursor'], action['source_message_uuids'],
+                {'action_uuid': action['action_uuid'], 'semantic_replay': False}, True)
+        self.store.put('recoveries', sid, action, action['recovery_id'])
+
+    # @beacon[
+    #   id=opc@Host.classify_ended,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=A proved loss with no live object, from reconstruction or a late orphan: a missing directory and unreadable evidence stop at their escalations, anything else takes the one Supervisor classifier.,
+    # ]
+    def classify_ended(self, record, stale, missing, cursor, basis):
+        """``stale`` holds the markers taken before they were cleared; ``cursor`` is the proof's own event, if any."""
+        incomplete = self.incomplete_inputs(record)
+        if missing and incomplete:
+            self.supervisor.incident(record, 'session_directory_missing', 'escalate', mids=incomplete,
+                detail={'reason': 'its session directory is gone, so nothing can resume it; release the inputs '
+                                  '(release_input) or start a fresh session', 'semantic_replay': False},
+                attention=True)
+        elif missing:
+            self.supervisor.incident(record, 'session_directory_missing', 'retain',
+                detail={'reason': 'its session directory is gone; the record stays as history and is never resumed'})
+        elif incomplete and record.get('protocol_attention'):
+            self.supervisor.incident(record, 'reconciliation_uncertain', 'escalate', mids=incomplete,
+                detail={'reason': 'retained unindexed/protocol evidence; never replay'}, attention=True)
+        else:
+            self.supervisor.proved_loss(record, cursor, incomplete, stale, basis)
 
     def reconstruction_failed(self, record, error):
         """A record startup could not reconstruct: marked, never a host that does not start. Its owner stays
@@ -2701,9 +2730,12 @@ class Host:
         try:
             self.store.put('sessions', record['native_uuid'], record)
             self.supervisor.incident(record, 'reconstruction_failed', 'escalate', attention=True,
-                detail={'failure': type(error).__name__, 'execution_action': 'none; the orphan recheck looks again'})
+                detail={'failure': type(error).__name__, 'pid': record.get('pid'),
+                        'execution_action': 'none; the orphan recheck looks again'})
         except Exception:
             pass  # a record too malformed to store or journal is skipped; the host still starts
+        if unproved:
+            adoption.report(self, record, 'uncertain')
 
     # @beacon[
     #   id=opc@Host.index_raw_gaps,
@@ -2720,7 +2752,7 @@ class Host:
         gaps = []
         sid, generation = record['native_uuid'], record['generation']
         with self.store.batch():
-            for stream in (('stdin',) if record.get('channels') else ('stdout', 'stderr', 'stdin')):
+            for stream in (('stdin',) if record.get('channels') is not None else ('stdout', 'stderr', 'stdin')):
                 path = self.store.path(sid, generation, stream)
                 cached = self.store.db.execute('SELECT end FROM stream_ends WHERE sid=? AND generation=? AND stream=?',
                                                (sid, generation, stream)).fetchone()
@@ -3263,7 +3295,7 @@ class Host:
     #   id=opc@Host.recheck_orphans,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks, one record at a time (a bad record is that record's supervision failure, never a host-wide one); the orphans are found in the record cache and only they are copied; only proved absence frees reconnect, a missing session directory included, and prior evidence is retained.,
+    #   comment=Reobserves orphan PID/start witnesses and inherited UUID locks, one record at a time (a bad record is that record's supervision failure, never a host-wide one); the orphans are found in the record cache and only they are copied; proved absence takes the ended path (a channels generation drains through adoption) and the one proved-loss classifier, never a mark with nothing scheduled; prior evidence is retained.,
     # ]
     def recheck_orphans(self):
         # Found in the record cache, and each gets its own copy: recheck_orphan updates the record before writing it.
@@ -3281,9 +3313,24 @@ class Host:
     def recheck_orphan(self, record):
         if not record.get('process_witness') or not record.get('pid'):
             return  # missing identity is not a proved-gone PID/start witness
+        sid = record['native_uuid']
         if witness(record['pid']) == record['process_witness']:
+            if record.get('channels') == adoption.PROTOCOL and record.get('observation_transition'):
+                # recover_frozen_retirements thawed it: set but no longer frozen, so this host can adopt it.
+                adoption.takeover(self, record)
+                adoption.start(self)
             return
-        directory = self.root / record['native_uuid']
+        before = {'owner': record.get('owner'), 'state': record.get('state'),
+                  'process_witness': record.get('process_witness')}
+        if adoption.takeover(self, record):
+            if sid in self.sessions:  # otherwise its UUID lock is still held: the next recheck looks again
+                # The ended path of a channels generation: parse to end of file, then the normal exit and classifier.
+                self.store.event(sid, record['generation'], 'orphan_owner_proved_gone',
+                    {'prior': before, 'lock_free': True, 'effects': 'unchanged; no message replay'})
+                adoption.start(self)
+                self.changed.set()
+            return
+        directory = self.root / sid
         fd = None
         if directory.is_dir():
             try:
@@ -3291,16 +3338,23 @@ class Host:
             except RuntimeError:
                 return
         try:
-            before = {'owner': record.get('owner'), 'state': record.get('state'),
-                'process_witness': record.get('process_witness')}
             record.update(owner='gone', state='exited', orphan_exit_rechecked=True)
             if fd is None:
                 record['session_directory_missing'] = True  # no lock file left to hold; never resumable
-            stale = clear_stale_native_markers(record)
-            self.store.event(record['native_uuid'], record['generation'], 'orphan_owner_proved_gone',
-                {'prior': before, 'lock_free': fd is not None, 'session_directory_missing': fd is None,
-                    'stale_native_markers': stale, 'effects': 'unchanged; no message replay'})
-            self.store.put('sessions', record['native_uuid'], record)
+            with self.store.batch():
+                stale = clear_stale_native_markers(record)
+                cursor = self.store.event(sid, record['generation'], 'orphan_owner_proved_gone',
+                    {'prior': before, 'lock_free': fd is not None, 'session_directory_missing': fd is None,
+                        'stale_native_markers': stale, 'effects': 'unchanged; no message replay'})
+                self.store.put('sessions', sid, record)
+                # Reconstruction escalated "owner unknown" for these inputs; that is answered now, and left
+                # open it would hold the recovery below forever (recovery_escalations).
+                for iid in list(record.get('pending_escalations') or []):
+                    if (self.store.get('incidents', sid, iid) or {}).get('category') == 'ownership_unknown':
+                        self.supervisor.resolve_incident(sid, iid, 'the orphan recheck proved its owner gone')
+                record = self.store.get('sessions', sid)
+                self.reconcile_pending_inputs(record)
+                self.classify_ended(record, stale, fd is None, cursor, 'orphan_proved_exit')
             self.changed.set()
         finally:
             if fd is not None:
@@ -3785,6 +3839,8 @@ class Host:
                     'account_admission': 1, 'default_account_switch': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
                     'forget': self.forget_health(),
+                    # What this start found: cc- ID lists, each generation in one of them, read by the warm restart.
+                    'warm': {key: list(ids) for key, ids in self.warm.items()},
                     'five_hour_recovery_check': 1,
                     'row_schema': 1, 'rows_backfill': self.rows_health(),
                     'load': self.load_health(),
@@ -4114,9 +4170,11 @@ class Host:
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Bind only after reconstruction, own one shared 50 ms channel tick beside readiness/supervision/backfill/lag tasks, and install SIGTERM's drain-to-os._exit handler; ordinary test cancellation gathers host tasks without touching native work.,
+    #   comment=Start adopted sessions and their catch-up, bind only after reconstruction, own one shared 50 ms channel tick beside readiness/supervision/backfill/lag tasks, and install SIGTERM's drain-to-os._exit handler; ordinary test cancellation gathers host tasks without touching native work.,
     # ]
     async def serve(self):
+        adoption.start(self)
+        await asyncio.sleep(0)  # each adopted catch-up holds its Send gate before any client can connect
         private_dir(self.socket_path.parent)
         if len(os.fsencode(self.socket_path)) > 100:
             raise ValueError('Unix socket path too long')
