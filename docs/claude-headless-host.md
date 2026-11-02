@@ -44,9 +44,11 @@ Defaults:
 * `host.lock` plus `<uuid>/owner.lock`: exclusive `flock`; the native child inherits its UUID lock.
   Records include PID + Linux start ticks + boot ID. Restart and the periodic orphan recheck reconcile witnesses/locks, expose
   lost live/held owners as `ownership_unknown`, and indexes retained but previously unindexed pipe bytes
-  and stdin intents as `raw_reconciliation_gap`. Channel output belongs to the normal parser, never a gap row.
+  and stdin intents as `raw_reconciliation_gap`. Channel output belongs to the normal parser, never a gap row,
+  and a live channel generation is taken over rather than reconciled ([Adoption](#adoption-at-every-host-start)).
   Neither permits a second writer or semantic replay. A proved gone
-  initialized owner with a missing result can resume the same UUID after its durable recovery claim.
+  initialized owner with a missing result can resume the same UUID after its durable recovery claim, and so can
+  one that lost a background job or a queued wake ([proved loss](#proved-loss-one-classifier)).
   Startup and the recheck take one record at a time: a pruned `<uuid>/` directory marks that record
   `session_directory_missing` (owner gone once its witness is; never resumed, its scheduled recovery
   cancelled, an unfinished input escalated for `release_input`), and a record that cannot be
@@ -109,14 +111,92 @@ replayed. The host then uses **`os._exit(0)`**, not asyncio teardown. It sends n
 interrupt or close because it is leaving. SIGKILL also leaves channel children alive, but can tear
 a frame being written beyond the FIFO's free space. That session may then exit on invalid input;
 the host never guesses a newline or resends it. Pipe children instead lose their pipes and take
-the existing interruption path. A host departure is not, by itself, a usable adoption or client-
-reconnect guarantee; production warm restart also needs the channel reader/adoption and automatic
-binary-proof paths installed together.
+the existing interruption path. A departure leaves the generation for the next host to adopt;
+production warm restart also needs client waits and the automatic binary proof installed with it.
 
 The root-search initialize hook uses a **3600-second** native callback budget, retaining its
 matcher and callback ID. Readbacks omit `hooks`, preserving registration. This budget belongs to
 the generation's launch; a host change cannot retrofit an older process. After an hour without
 the host, the CLI reports a hook timeout rather than treating the tool as refused by Dan.
+
+### Adoption at every host start
+
+Every host start adopts: a planned exit and a crash take the same path. A session record carrying
+`channels: 1` is the **live-record rule**, what a running generation promises the next host:
+
+* `pid` and `process_witness` name the process, and its fds 0, 1 and 2 are that generation's
+  `stdin.fifo`, `stdout.bin` and `stderr.bin`. The next host checks this live against `/proc`;
+  nothing about it is stored.
+* `stream_ends(stdout)` is a frame boundary: every frame before it is projected and none after it is.
+* The session record, the `permissions`, `controls`, `receipts`, `observations` and `recoveries` rows
+  and the `context_status` request of a live context child keep their meaning. `stdin.bin` is intent,
+  never replay authority.
+
+Additive fields change nothing. **A changed meaning of anything above takes `channels: 2`, and the
+reader for 1 stays while a protocol-1 generation can be live.** `scripts/test_claude_live_record.py`
+enforces this: it adopts `scripts/fixtures/claude_live_v1/`, a generation written once by the first
+channels host at the commit its `WRITER` file names, mid-turn with a pending permission, an
+unresolved Workflowy call, a background task and an unparsed suffix ending in a partial frame. Run it
+on any change to `host.py`, `store.py`, `supervision.py`, `controls.py` or `workflowy.py`. A red is a
+protocol question, never a fixture edit; the fixture is never regenerated.
+
+`adoption.takeover` decides each record from `channels` and the live process, never from `state` or
+`owner`, so a record one host could not honour stays adoptable by the next:
+
+| What the host finds | What happens |
+|---|---|
+| Witness alive, identity holds | **Adopted:** the same PID, UUID, generation, account, binding and snapshots. The record stays as committed; `owner` returns to `host` and `state` is restored. Never `launch` or `resume_snapshot`. |
+| Witness gone, UUID lock free | The same session object with exit already known: the normal loop parses to end of file and exit runs the normal path into the classifier. The code is `exit_code: null, exit_code_unknown: true`. A reused PID counts as gone and is never touched. |
+| No `channels` (pipes, or from before channels) | Today's reconstruction, then the classifier once exit is proved. Reported as pipe, interrupted, never adopted. A Manager on pipes gets no automatic continue. |
+| Unknown `channels`, identity mismatch or an exception, witness alive | `ownership_unknown` and one `adoption_failed` escalation naming the reason and PID. **Nothing else is written:** no gap row, receipt change or cleared marker, no signal, no second writer. The host always starts. |
+| Witness gone, UUID lock held | The same, until the orphan recheck finds the lock free and takes the ended path. |
+| Witness gone, lock free, raw missing or shorter than its stream end, or a protocol this host cannot read | `protocol_attention` and the reconcile route: escalated, never an empty-history genesis, never a blind replay. |
+| Frozen by an observer retirement (`observation_transition` set, `/proc` state `T`) | Stays out of `host.sessions` for `recover_frozen_retirements`, then the ended path once it exits. Set but not frozen: the transition is cleared, its rows stay as evidence, and it is adopted. |
+
+**By hand.** A process no host can read does not end by itself: a FIFO child never gets EOF, so an
+idle one sits, a busy one runs to its next hook (one hour, then a tool error) or permission (no
+limit). This is an interruption, not a loss, and it clears either way: any later host that can read
+the record adopts it, so a fixed or rolled-back host recovers the whole fleet at its next start, and
+answers its `adoption_failed` escalation; or `kill <exact pid>`, after which the orphan recheck runs
+the ended path. Nothing retires such a session automatically.
+
+Reconstruction runs before the loop, so sessions are built there and started at the top of
+`Host.serve`, before the bind: a client's successful connect still means reconstruction is done.
+An adopted session holds no lock fd; the child's inherited flock stays the ownership proof, and the
+next launch's `owner_lock` stays the gate. What memory held starts fresh, so the collector needs a new
+three-hour settled span and context reads as the last completed call until the next one. For the rest
+of a turn adopted mid-way, the root-search hook treats the folder as unknown: it allows on doubt, and a
+result it never saw raises no false flag. A queued write is not restored: an input with `written: false`
+stays pending and uncertain and is never sent (`release_input`, or the silence observation, brings it
+to attention). An owner restored with `infrastructure_error` keeps refusing input, its reader paused
+until the release.
+
+Catch-up then runs, in this order. `Send` waits for it through step 2; after that today's gates decide.
+
+1. Read to the current end of stdout through the normal loop: the suffix is parsed once by the
+   normal projector, and a partial frame stays unindexed. Rows lag through their usual backfill.
+2. Run `permission()` on the exact committed frame of each request the record held. It is idempotent: a
+   decided request resends its cached bytes, an undecided one is decided now. Unknown or dialog
+   controls keep their escalation. A duplicate answer is harmless to the CLI.
+3. One `gap_readback`: `initialize` without hooks, observation only, 30 s at most. It refreshes state and
+   task level and redelivers what the CLI still waits on. Adoption does not depend on its answer. A
+   process never initialized gets the launch's `initialize` with hooks instead, then its settings
+   check; there is no user ignition.
+4. A control still pending becomes `uncertain` and leaves the list. A setter, interrupt, `stop_task` or
+   `end_session` is **never reissued**; a late reply is consumed under its ID as usual.
+5. `restore_setting_gate`, then one `get_settings` if a setter is unresolved or the gate is set, and the
+   Workflowy catalog if it was not ready. No model health turn.
+
+`accepted` recoveries stay open for their result and `claimed` ones become `recovery_uncertain`.
+`input_closing` stays only if `stdin_closed` is journaled; the close is never reissued. Workflowy calls
+rebuild from their permission rows and outcome events, so an unresolved identical reissue recovers the
+same key and an unkeyed daemon still cannot turn recover into invoke. The bearer comes from the launch
+route, never `/proc`. Nothing here sends user input, an interrupt, `end_session` or a signal because a
+host changed: an adopted Manager keeps its process, turn, account, flags, subagents and context helper,
+its running tool carries on, and an open Manager turn never holds a restart.
+
+Health `warm` is `{adopted, ended, pipe, uncertain}`, lists of `cc-` IDs for this start, each generation
+in one list and moved if it later ends.
 
 ## Exact local client contract (protocol version 1)
 
@@ -169,7 +249,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 
 | Method | Exact params / result |
 |---|---|
-| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), the unchanged five-key `rows_backfill`, and additive `load` observations (row debt, loop lag, startup and disk facts; Durable conversation rows below). |
+| `health` | `{}` → protocol version, host PID/start witness, paths, implemented/pending-unit capabilities (the two fork paths are `seat_fork` and `manager_fork`), `seat_interface` (1: the fields below that `oc_claude` needs; absent on an older host), `unattended_roles_enabled` (true under D2), `root_search_hook` (the root-search hook's witness by Claude Code version, flagged generations, the guard's extra roots), `warm` (`{adopted, ended, pipe, uncertain}` lists of `cc-` IDs from this start; Adoption above), the unchanged five-key `rows_backfill`, and additive `load` observations (row debt, loop lag, startup and disk facts; Durable conversation rows below). |
 | `launch` | Required `native_uuid` (caller-preallocated canonical UUID), absolute `cwd`, explicit `model`, `effort`, `system_prompt` text. Optional `resume:false`, `role:"worker"` (`Manager`, `conductor`, `worker`, `helper`, `base`), `agent`, `program`, `socket_handle`, `parent`, operator `workflowy_url`, `context_target` (finite fraction in (0,1], immutable on resume), `labels` (seat provenance: at most 32 lowercase identifier keys with string/number/boolean/null values, e.g. title, kind, quick, manager_session, conductor id/n, seat_base; immutable: resume keeps them and refuses different ones). Returns registered `execution_id:"cc-UUID"`, generation, launch/state/provenance record; records also carry `first_launched_at` (kept across resumes) and `last_input_uuid`/`last_input_at` (the newest accepted Send, a recovery `continue` included). Initialize is asynchronous: query `state`/`control_receipt`; no timed wait/abort. |
 | `launch` with `resume:true` / `resume` | Host-owned UUID only, old PID/start witness gone and lock acquired. Same current explicit choices/role/CWD and byte-identical stored prompt/settings/role/MCP apart from the re-resolved Workflowy URL token, whose change is journaled; provenance retained. `resume` takes only `execution_id`. Ordinary unsettled inputs stay uncertain; automatic crash continuation explicitly links/supersedes them without calling them completed or replaying their text. |
 | `launch` with `fork_from` | A **fork** of the base `fork_from` (`cc-` id): a new session holding the base's whole conversation (`--resume BASE --fork-session --session-id NEW`; the base is untouched), built from the base's stored snapshot (prompt, settings and role policy byte-identical, MCP with only the Workflowy URL migrated; a fork of a Manager also carries the base's stored `agents.json` and recorded `request_env` byte-identically), so its first call reads the base from the prompt cache. The base must be host-owned, have a completed turn and its own turn closed now (`fork_blockers`: not starting, no input awaiting its result, no open turn, no pending recovery, ownership known; an idle live base or an ended one is fine) — except a **Manager base**, admitted only by that Manager's own self-fork: `fork_self_binding` is the context binding of the Manager's live generation (which only its own process tree holds), the call must ask for `role: worker` (a fork is never a second Manager), and the Manager's open turn is the conversation being copied, its transcript on disk standing for a completed turn; a self-fork of any other role refuses (`a fork never forks`). The fork has the base's role and cwd (Claude Code finds the base's transcript by cwd); `system_prompt` may be omitted (the base's is used), given it must equal it; model and effort are the caller's (a level change keeps the cache, a model change writes the base again). Records carry `forked_from`, `fork_base_call` (the base's last completed call when forked) and `fork_first_call` (the fork's own first completed call, the evidence for `oc_seat info`'s HIT/MISS line). A fork has no transcript before its first message: resuming one whose process ended first forks it from its base again (`resume_strategy: re-fork`), never an empty `--session-id` history; after its first turn it resumes its own conversation. A fork's process alone carries the source-alive boundary, frozen at its creation, while the current binary passes `fork_notice.probe` (`docs/claude-headless-manager.md`, *The false "tasks stopped" notice*; health `fork_notice_proof`). Health `seat_fork: 1`; a Manager self-fork also needs `manager_fork: 1`. |
@@ -510,10 +590,35 @@ block intentional `close_input` and guarded restart while the owner is live or u
 closing the native conversation could lose them. After proved exit and settled drains, or host
 reconstruction with the PID/start witness absent and UUID lock free, stale retry/background
 markers clear automatically. Their exact old values remain in `native_markers_cleared` incidents;
-`background_exit_unknown` stays a non-blocking observation. Resumes never inherit those markers.
+`background_exit_unknown` stays a non-blocking observation for a Manager or an intentional close.
+Resumes never inherit those markers.
 A result that an authorized interrupt ended clears `native_retry_active` whatever its origin (a
 background or task-notification wake-up turn included), so it no longer holds Send, `close_input` or
 the setters until process exit.
+
+### Proved loss: one classifier
+
+`Supervisor.proved_loss` serves all three ways a loss is proved: `Supervisor.exited` (a live or adopted
+session), `Host.reconstruct` (found dead) and `Host.recheck_orphan` (a process that outlived the host's
+start, then ended). The evidence is taken before markers clear. Its branches, in order: a durability
+gap with pending input escalates; a usage-limit halt with pending input escalates; an explicit
+interrupt with pending input escalates; pending input is `crash_missing_result` with one same-UUID
+recovery, or `startup_failure` if the process never initialized.
+
+**Lost background work:** with no pending input, a non-Manager that has no intentional `close_reason`
+and shows an unfinished background task, a queued wake or an open wake turn gets one recovery with no
+source inputs (`background_lost`). This is every Conductor on a doorbell: its turn had closed, so
+nothing was pending. The incident key is stable per lost generation, so repeated reconstruction cannot
+make a second one. There is no waiter registry and no watched worker is restarted.
+
+A proved-loss recovery's text adds to the usual `continue`: a background job or doorbell was lost, so
+reconcile current worker Results and PARTIALs before repeating work and re-arm only the waits still
+wanted; and a "user declined" caused by the lost transport is not Dan's instruction. On a sound
+adoption none of this runs: tasks and their native wake stay alive and suffix frames observe them.
+
+A late orphan's `ownership_unknown` escalation is answered when the recheck proves it gone, since left
+open it would hold the recovery. Exit details are recorded, null when unknown; no decision reads an
+unknown exit as success or failure.
 
 ### A Manager is never continued automatically
 
@@ -521,7 +626,8 @@ Dan's rule: after a crash, a lockout, an interrupt or a host restart, a **Manage
 `continue`. Only Dan knows what changed meanwhile (another Manager, a sub-session, a ruling), so an automatic
 continuation acts on stale context. `Supervisor.schedule` withholds it (`recovery_withheld`, escalated to Dan)
 and `Supervisor.consider_recovery` cancels one scheduled earlier. Dan's next Send reconnects the Manager.
-Conductors, seats and workers keep the one journaled automatic continuation.
+Conductors, seats and workers keep the one journaled automatic continuation. Adoption is not continuation:
+an adopted Manager simply keeps running, and the host sends it protocol replies and readbacks only.
 
 Labelled notifications are exceptions, not continuations: for a **five-hour** usage-limit episode the host
 sends the current Manager one labelled automated recovery check at the structured reset + 300 s
