@@ -3176,6 +3176,12 @@ class Host:
             self.stdio_proof = {'ok': ok, 'reason': reason, 'identity': identity}
         return self.stdio_proof
 
+    # @beacon[
+    #   id=opc@Host.warn_stdio,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=One warning-only Dan incident per failed binary identity, deduped through existing incidents across host starts and memory within a host; never stores a launch verdict or refuses the normal pipe fallback if alert publication fails.,
+    # ]
     def warn_stdio(self, record, proof):
         """One existing nonblocking incident per failed binary identity, addressed to Dan, never a launch gate."""
         if proof is None or proof.get('ok'):
