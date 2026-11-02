@@ -4,7 +4,7 @@
 <script>
 // One tap on a ☆ saves that exact item (its reader's stamped star), never opening a tool bar, moving the conversation or
 // dropping the keyboard; the ★ list (This conversation / This program / All, the ★ and 📝 switches, filter, saved copy, note,
-// ⧉ For a Manager, Unstar / Star again) lives in the phone's ★ view and the desktop's ★ Starred pane, reached from the ★ tab,
+// Show ↗, Note, Unstar / Star again, ⋯ → Copy / Delete note, bottom ▴) lives in the phone's ★ view and the desktop's ★ Starred pane, reached from the ★ tab,
 // Chat ⋯ and Programs' ⋯ on the phone, the ribbon and the global ⋯ on the desktop; its Show in conversation opens the
 // conversation read-only at the row carrying the key and never changes the Send target or the draft.
 (async()=>{
@@ -82,7 +82,7 @@
   const pin=(S,key,label)=>{S.stars[key]={...S.items[key].entry,session:key.slice(5,key.indexOf('@')),label,pinned_at:1760000500};S.bodies[key]=S.items[key].body;};
   // Every new check ends with Note → successful Save closing its entry (red on the old code). Cancel/Escape/failure
   // and non-list callers are checked BEFORE that success, so these workflows also pin what must never close an entry.
-  const reviewNotes=async(w,host,S,prefix,editorWin=w)=>{
+   const reviewNotes=async(w,host,S,prefix,editorWin=w,resize=null)=>{
     const d=w.document,ed=editorWin.document,api=w.opcItemStars,editor=()=>ed.querySelector('.opc-note-editor');
     const oldFilter=host.querySelector('.opc-stars-filter').value,oldScope=host.querySelector('[aria-checked="true"]').dataset.scope;
     const session='opencode:ses_note_review',keys=[],make=(id,kind)=>{
@@ -97,7 +97,8 @@
     const item=key=>[...host.querySelectorAll('.opc-stars-item')].find(n=>n.dataset.key===key),isOpen=key=>item(key)?.dataset.open==='true';
     const open=async key=>{if(!isOpen(key))item(key).querySelector('.opc-stars-head').click();await until(()=>item(key)?.querySelector('.opc-stars-reader'),'review reader');};
     const folded=key=>!!item(key)&&!isOpen(key)&&item(key).querySelector('.opc-stars-head').getAttribute('aria-expanded')==='false'&&!item(key).querySelector('.opc-stars-reading, .opc-stars-actions');
-    const note=key=>item(key)?.querySelector(':scope > .opc-stars-note .opc-stars-note-text');
+     const note=key=>item(key)?.querySelector(':scope > .opc-stars-note .opc-stars-note-text');
+     const menu=key=>item(key).querySelector('.opc-stars-menu'),choose=(key,selector)=>{item(key).querySelector('.opc-stars-more').click();menu(key).querySelector(selector).click();};
     const type=text=>{const box=editor().querySelector('textarea');box.value=text;box.dispatchEvent(new editorWin.Event('input',{bubbles:true}));};
     const edit=key=>item(key).querySelector('.opc-stars-note-edit').click(),save=async()=>{editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'review saved');};
     await open(peer);item(peer).querySelector('[data-mode="raw"]').click();item(peer).querySelector('.opc-stars-wrap').click();
@@ -211,22 +212,56 @@
      try{
        await api.saveNote(message,'Delete the starred note');await api.saveNote(call,'Delete the retained note');await api.set({key:call},false);
        api.closeList();api.openList({host,scope:'all'});await open(message);await open(call);await open(peer);
-       check(prefix+': Delete note sits beside Note on starred and 📝 entries, never on an entry without a note',
-         [message,call].every(key=>item(key)?.querySelector('.opc-stars-note-edit')?.nextElementSibling?.matches('.opc-stars-note-delete'))&&
-         !item(peer).querySelector('.opc-stars-note-delete')&&item(call).dataset.noted==='true');
+        check(prefix+': Delete note is in ⋯ on starred and 📝 entries, never beside Note or on an entry without a note',
+          [message,call].every(key=>menu(key).querySelector('.opc-stars-note-delete')&&!item(key).querySelector('.opc-stars-actions > .opc-stars-note-delete')&&
+            item(key).querySelector('.opc-stars-note-edit').nextElementSibling.matches('.opc-stars-toggle'))&&
+          !item(peer).querySelector('.opc-stars-note-delete')&&item(call).dataset.noted==='true');
+        for(const px of resize?[375,390]:[null]){
+          if(resize)await resize(px);
+          for(const key of [message,call]){
+            const row=item(key).querySelector('.opc-stars-actions'),buttons=[...row.querySelectorAll(':scope > button')],r=row.getBoundingClientRect();
+            const fits=buttons.every(b=>{const p=b.getBoundingClientRect();return Math.abs(p.top-buttons[0].getBoundingClientRect().top)<=1&&p.left>=r.left-1&&p.right<=r.right+1&&b.scrollWidth<=b.clientWidth+1;});
+            record(prefix+': '+(px?px+' px / ':'')+(key===message?'starred with note':'📝 unstarred with note')+' exposes only Show ↗, Note, Star/Unstar, ⋯, ▴'+(resize?' on ONE contained line':'')+' '+JSON.stringify(buttons.map(b=>[b.textContent,Math.round(b.getBoundingClientRect().width)])),
+              buttons.map(b=>b.textContent).join('|')==='Show ↗|Note|'+(key===message?'★ Unstar':'☆ Star')+'|⋯|▴'&&(!resize||fits)&&
+              !menu(key).matches(':popover-open')&&buttons.at(-1).getAttribute('aria-label')==='Collapse entry'&&buttons[0].getAttribute('aria-label')==='Show in conversation');
+          }
+        }
+        // The real native popover, not a second list mount or a portal that can outlive a rebuilt row.
+        const more=item(message).querySelector('.opc-stars-more');more.click();await sleep(5);
+        const popup=menu(message),bounds=popup.getBoundingClientRect(),buttons=[...popup.querySelectorAll('button')];
+        record(prefix+': ⋯ opens Copy and Delete note in a viewport-fitted top-layer popover, each hit-testable '+JSON.stringify([bounds.left,bounds.top,bounds.right,bounds.bottom]),
+          popup.matches(':popover-open')&&more.getAttribute('aria-expanded')==='true'&&buttons.map(b=>b.textContent).join('|')==='Copy|Delete note'&&
+          bounds.left>=0&&bounds.right<=w.innerWidth&&bounds.top>=0&&bounds.bottom<=w.innerHeight&&buttons.every(b=>{const r=b.getBoundingClientRect();return b.contains(d.elementFromPoint(r.left+r.width/2,r.top+r.height/2));}));
+        buttons[0].focus({preventScroll:true});buttons[0].dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
+        const navigated=d.activeElement===buttons[1];buttons[1].dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+        record(prefix+': arrows reach the other menu action; Escape closes only the menu and returns focus without scrolling',navigated&&!popup.matches(':popover-open')&&d.activeElement===more&&isOpen(message)&&isOpen(peer));
+        const descriptor=Object.getOwnPropertyDescriptor(w.navigator,'clipboard');let copied='';
+        Object.defineProperty(w.navigator,'clipboard',{configurable:true,value:{writeText:async text=>{copied=text;}}});
+        try{
+          const posts=S.posts.length;choose(message,'.opc-stars-copy');await until(()=>/Copied for a Manager/.test(d.querySelector('.opc-star-note')?.textContent||''),'copy feedback');
+          record(prefix+': Copy closes the menu, copies the Markdown context (not just the saved text) and toasts, with no write or confirmation',
+            !menu(message).matches(':popover-open')&&copied.includes('- Note: Delete the starred note')&&copied.includes('`'+message+'`')&&copied.includes('> Review queue')&&S.posts.length===posts&&questions.length===0&&isOpen(message));
+        }finally{if(descriptor)Object.defineProperty(w.navigator,'clipboard',descriptor);else delete w.navigator.clipboard;}
+        item(message).querySelector('.opc-stars-more').click();await sleep(5);const old=menu(message),reader=item(message).querySelector('.opc-stars-reading');
+        S.stars[message].note+='\nArrived on the marks cadence';S.rev++;await api.refresh();await sleep(5);
+        record(prefix+': a marks repaint closes/removes the old popover cleanly, keeps the reader mounted, and the new ⋯ opens normally',
+          !old.isConnected&&!old.matches(':popover-open')&&item(message).querySelector('.opc-stars-reading')===reader&&!menu(message).matches(':popover-open'));
+        item(message).querySelector('.opc-stars-more').click();await sleep(5);const fresh=menu(message);item(peer).querySelector('.opc-stars-head').click();await sleep(5);
+        record(prefix+': a forced head-toggle repaint also removes an open popover instead of leaving an orphan',!fresh.isConnected&&!fresh.matches(':popover-open')&&!d.querySelector('.opc-stars-menu:popover-open'));
+        await open(peer);
        for(const key of [message,call]){
          const before=S.posts.length,copy=S.bodies[key],reader=item(key).querySelector('.opc-stars-reading');confirmed=false;
-         item(key).querySelector('.opc-stars-note-delete').click();await sleep(5);
+          choose(key,'.opc-stars-note-delete');await sleep(5);
          check(prefix+': '+(key===message?'starred':'noted, unstarred')+' cancelled delete changes nothing',
            S.posts.length===before&&!!api.noteOf(key)&&item(key).querySelector('.opc-stars-reading')===reader&&questions.at(-1)==='Delete this note?');
          confirmed=true;
          if(key===message){
-           S.fail=1;item(key).querySelector('.opc-stars-note-delete').click();
+            S.fail=1;choose(key,'.opc-stars-note-delete');
            await until(()=>d.querySelector('.opc-star-note')?.textContent.startsWith('Note not deleted:'),'failed delete');
            check(prefix+': failed list delete says why and keeps the note and star',!!api.noteOf(key)&&api.isStarred(key)&&
              /no longer where/.test(d.querySelector('.opc-star-note').textContent));
          }
-         const posts=S.posts.length,n=questions.length;item(key).querySelector('.opc-stars-note-delete').click();await until(()=>!api.noteOf(key),'deleted note');
+          const posts=S.posts.length,n=questions.length;choose(key,'.opc-stars-note-delete');await until(()=>!api.noteOf(key),'deleted note');
          check(prefix+': '+(key===message?'starred entry keeps its star, note and Delete button gone':'noted, unstarred entry leaves the 📝 group')+' after one confirm and empty write',
            questions.length===n+1&&S.posts.length===posts+1&&S.posts.at(-1).key===key&&S.posts.at(-1).note===''&&S.bodies[key]===copy&&
            (key===message?api.isStarred(key)&&!!item(key)&&!note(key)&&!item(key).querySelector('.opc-stars-note-delete'):!api.isStarred(key)&&!item(key)&&!host.querySelector('.opc-stars-group')));
@@ -252,7 +287,7 @@
       const key='item:'+session+'@scroll'+n;keys.push(key);
       const entry={kind:n%2?'call':'message',role:'assistant',tool:'Read',status:'stored',session,availability:'full',
         excerpt:('Scroll entry '+n+' — a long excerpt to read. ').repeat(8),note:'A **saved note**\nSecond line to read\nThird line',
-        time:1760000000+n,pinned_at:1760010000-n,noted:1760010000-n,label:{title:'Scroll entries',role:'Manager'}};
+         time:1760000000+n,pinned_at:1760010000-n,noted:1760010000-n,label:{title:'Scroll entries',role:'Manager'}};
       S.items[key]={entry,body:n%2?{kind:'call',name:'Read',status:'stored',input:long,output:long}:{kind:'message',text:long}};
       S.bodies[key]=S.items[key].body;(n<28?S.stars:S.retained)[key]=entry;
     }
@@ -314,7 +349,25 @@
           for(let n=0;n<3;n++){tap(last,note);await sleep(10);stays(mode+' last entry closes from '+(note?'note':'head')+' without end clamping #'+n,before,sample(last));
             tap(last,note);await sleep(10);stays(mode+' last entry reopens without creep #'+n,before,sample(last));}
         }
-        // The pre-existing press and text-selection holds still own asynchronous paints.
+         // Read a real long entry to its bottom (head far above the viewport), then use its final ▴. The existing
+         // head-toggle anchor must remain unchanged, but this deliberate collapse comes back to the head and next entry.
+         for(const n of [17,37,43]){
+           const key=keys[n];if(!open(key))tap(key);await until(()=>item(key)?.querySelector('.opc-stars-reader'),'bottom-collapse reader');
+           for(const reader of item(key).querySelectorAll('.opc-stars-reader'))reader.scrollTop=reader.scrollHeight;
+           const button=item(key).querySelector('.opc-stars-collapse');
+           scroller.scrollTop+=Math.round(button.getBoundingClientRect().bottom-scroller.getBoundingClientRect().bottom+8);await sleep(15);
+           const before=sample(key),b=button.getBoundingClientRect(),s=scroller.getBoundingClientRect(),writes=S.posts.length;
+           record(prefix+' bottom collapse: '+mode+' / '+n+' starts at the BOTTOM of a long '+(n<28?'starred':'📝 unstarred')+' entry, head far off screen '+JSON.stringify({head:before.y,button:[b.top-s.top,b.bottom-s.top],height:s.height}),
+             before.y < -100&&b.top>=s.top&&b.bottom<=s.bottom&&item(key).querySelector('.opc-stars-reader').scrollTop>0);
+           button.dispatchEvent(new w.MouseEvent('click',{bubbles:true,detail:1}));await sleep(15);
+           const after=sample(key),following=n<43?head(keys[n+1])?.getBoundingClientRect():null,edge=scroller.getBoundingClientRect();
+           record(prefix+' bottom collapse: '+mode+' / '+n+' folds only that entry, its head near the TOP with the next below; no write '+JSON.stringify({before,after,next:following&&following.top-edge.top}),
+             !open(key)&&after.y>=0&&after.y<=12&&(!following||following.top>head(key).getBoundingClientRect().bottom&&following.top<edge.bottom)&&
+             open(keys[3])&&item(keys[3]).querySelector('.opc-stars-reader')===peer&&peer.scrollTop===peerTop&&S.posts.length===writes);
+           S.stars[keys[0]].note+='\nAfter bottom collapse';S.rev++;await api.refresh();await sleep(10);
+           stays(mode+' / '+n+' next marks repaint keeps the collapsed head there',after,sample(key));
+         }
+         // The pre-existing press and text-selection holds still own asynchronous paints.
         const held=head(keys[24]);held.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
         S.stars[keys[0]].note+='\nChanged while pressed';S.rev++;await api.refresh();
         const pressed=head(keys[24])===held;d.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));
@@ -496,18 +549,18 @@
     const regionText=(node,name)=>node?.querySelector('.opc-stars-reader[data-region="'+name+'"]')?.textContent;
     record('phone: tapping an entry shows its saved copy: the call\'s Input and Output, two regions, each exact ['+texts(item(callKey),'.opc-stars-region-label')+'|'+regionText(item(callKey),'input')+'|'+regionText(item(callKey),'output')+']',
       texts(item(callKey),'.opc-stars-region-label').join()==='Input,Output'&&regionText(item(callKey),'input')==='make test'&&regionText(item(callKey),'output')==='all green');
-    record('phone: an opened entry\'s buttons are short, one row: '+JSON.stringify(texts(item(callKey),'.opc-stars-actions button')),texts(item(callKey),'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|★ Unstar'&&
-      new Set([...item(callKey).querySelectorAll('.opc-stars-actions button')].map(b=>Math.round(b.getBoundingClientRect().top))).size===1);
+     record('phone: an opened entry\'s buttons are short, one row: '+JSON.stringify(texts(item(callKey),'.opc-stars-actions > button')),texts(item(callKey),'.opc-stars-actions > button').join('|')==='Show ↗|Note|★ Unstar|⋯|▴'&&
+       new Set([...item(callKey).querySelectorAll('.opc-stars-actions > button')].map(b=>Math.round(b.getBoundingClientRect().top))).size===1);
     record('phone: its toggles sit on top: Wrap, Copy, ⤢ Expand (no Readable/Pretty/Raw where plain text reads the same) ['+texts(item(callKey),'.opc-stars-tools button')+']',
       texts(item(callKey),'.opc-stars-tools button').join('|')==='Wrap|Copy|⤢ Expand'&&
       item(callKey).querySelector('.opc-stars-tools')?.compareDocumentPosition(item(callKey).querySelector('.opc-stars-regions'))===w.Node.DOCUMENT_POSITION_FOLLOWING);
     item(callKey).querySelector('.opc-stars-copy-saved')?.click();await settle(()=>phoneFixture.clip);
     record('phone: Copy copies the exact saved copy ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',phoneFixture.clip==='Bash · stored\n\nINPUT\nmake test\n\nOUTPUT\nall green');
     phoneFixture.clip='';
-    // ⧉ Manager: a Markdown block with what, where, when and the key.
+     // ⋯ → Copy (formerly ⧉ Manager): a Markdown block with what, where, when and the key.
     await openItem(userKey);
-    item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
-    check('phone: ⧉ For a Manager copies what was flagged, where, when and the key ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',
+     item(userKey).querySelector('.opc-stars-more').click();item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
+     check('phone: ⋯ → Copy copies what was flagged, where, when and the key ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',
       phoneFixture.clip.startsWith("**★ Starred message** · Dan's")&&phoneFixture.clip.includes('session `cc-'+ua+'`')&&phoneFixture.clip.includes('`'+userKey+'`')&&
       phoneFixture.clip.includes('> Please check the build'));
     // Note: the Edit Note window over the whole sheet (note-editor.js), several lines of his own, shown whole on the entry.
@@ -552,8 +605,8 @@
     check('phone: a plain tap on the note opens or closes the entry, as its head does',(item(bKey)?.dataset.open==='true')!==wasOpen);
     bNote().querySelector('li:last-child').click();await sleep(20);
     w.open=realOpen;delete PS.stars[bKey].note;PS.rev++;await w.opcItemStars.refresh();await sleep(20);
-    await openItem(userKey);phoneFixture.clip='';item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
-    check('phone: ⧉ Manager indents a multi-line note under its bullet ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',phoneFixture.clip.includes('\n- Note: ask about flaky tests\n  and the retry count\n- Key:'));
+     await openItem(userKey);phoneFixture.clip='';item(userKey).querySelector('.opc-stars-more').click();item(userKey).querySelector('.opc-stars-copy').click();await until(()=>phoneFixture.clip,'clipboard');
+     check('phone: ⋯ → Copy indents a multi-line note under its bullet ['+phoneFixture.clip.replace(/\n/g,'⏎')+']',phoneFixture.clip.includes('\n- Note: ask about flaky tests\n  and the retry count\n- Key:'));
     phoneFixture.clip='';
     // Unstar keeps the entry listed until close; Star again restores it exactly (no ref sent: never read again).
     item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>!w.opcItemStars.isStarred(userKey),'unstar');await sleep(20);
@@ -562,8 +615,8 @@
       starOf('Please check the build').textContent==='☆'&&PS.posts.at(-1).starred===false);
     record('phone: an unstarred entry offers the short ☆ Star ['+after?.querySelector('.opc-stars-toggle')?.textContent+']',after?.querySelector('.opc-stars-toggle')?.textContent==='☆ Star');
     // Unstarred, the note stays on the entry and its Note still edits it (the store's retained entry).
-    check('phone: an unstarred entry keeps its note and its Note button ['+texts(after,'.opc-stars-actions button').join('|')+']',
-       starsNote(after)==='ask about flaky tests\nand the retry count'&&texts(after,'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|Delete note|☆ Star');
+     check('phone: an unstarred entry keeps its note and its Note button ['+texts(after,'.opc-stars-actions > button').join('|')+']',
+        starsNote(after)==='ask about flaky tests\nand the retry count'&&texts(after,'.opc-stars-actions > button').join('|')==='Show ↗|Note|☆ Star|⋯|▴');
     after.querySelector('.opc-stars-note-edit').click();await sleep(20);
     editor().querySelector('textarea').value='ask about flaky tests\nand the retry count\n\nstill open';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
     editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'retained note saved');await sleep(20);
@@ -571,7 +624,7 @@
       PS.retained[userKey]?.note==='ask about flaky tests\nand the retry count\n\nstill open'&&item(userKey)?.dataset.unstarred==='true'&&
       starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);
     // B: leaving the ★ view and coming back keeps the unstarred noted item, under 📝 Noted, not starred (after the stars), with
-    // Show, ⧉ Manager, Note and ☆ Star (never Unstar), in the same scope and filter; ☆ Star restores it exactly.
+     // Show ↗, Note and ☆ Star (never Unstar), plus ⋯ and ▴, in the same scope and filter; ☆ Star restores it exactly.
     api.showView('chat');api.starred('all');await sleep(30);
     const group=()=>sheet.querySelector('.opc-stars-group'),groupKeys=()=>{const g=group();return g?[...sheet.querySelectorAll('.opc-stars-item')].filter(n=>n.compareDocumentPosition(g)&2).map(n=>n.dataset.key):[];};
     check('phone B: come back to, the unstarred noted item is still listed, under "📝 Noted, not starred" after every star ['+group()?.textContent+'] ['+groupKeys().join()+'] '+
@@ -579,8 +632,8 @@
       item(userKey)?.dataset.noted==='true'&&item(userKey)?.dataset.unstarred==='true'&&starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&
       /\d+ starred · 1 noted$/.test(sheet.querySelector('.opc-stars-count')?.textContent || ''));
     await openItem(userKey);
-    check('phone B: it opens its saved copy and offers Show, ⧉ Manager, Note and ☆ Star, never Unstar ['+texts(item(userKey),'.opc-stars-actions button').join('|')+']',
-       texts(item(userKey),'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|Delete note|☆ Star'&&!!item(userKey).querySelector('.opc-stars-reading .opc-stars-reader'));
+     check('phone B: it opens its saved copy and offers Show ↗, Note and ☆ Star, never Unstar, plus ⋯ and ▴ ['+texts(item(userKey),'.opc-stars-actions > button').join('|')+']',
+        texts(item(userKey),'.opc-stars-actions > button').join('|')==='Show ↗|Note|☆ Star|⋯|▴'&&!!item(userKey).querySelector('.opc-stars-reading .opc-stars-reader'));
     const groupFilter=sheet.querySelector('.opc-stars-filter');groupFilter.value='retry count';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
     const filtered=keys().join();groupFilter.value='five';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
     const other=keys().join()+'|'+(group()?'group':'');groupFilter.value='';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
@@ -753,7 +806,8 @@
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
     // The shared checks mount the list themselves; here it keeps the head's maximize, as the page's own mount does.
     const mountList=w.opcItemStars.openList;w.opcItemStars.openList=options=>mountList({corner:maxButton,...options});
-    api.starred('all');await reviewNotes(w,sheet,PS,'phone');
+     const resizePhone=async px=>{frame.style.width=(px+frame.getBoundingClientRect().width-d.documentElement.clientWidth)+'px';await sleep(25);check('phone fixture width is exactly '+px+' px',d.documentElement.clientWidth===px);};
+     api.starred('all');await reviewNotes(w,sheet,PS,'phone',w,resizePhone);
     await scrollEntries(w,sheet,PS,'phone',async back=>{if(back)el('view-starred').click();else api.showView('chat');});w.opcItemStars.closeList();
     w.opcItemStars.openList=mountList;
 
@@ -853,7 +907,7 @@
     const dtexts=sel=>[...ditem(d2Key)?.querySelectorAll(sel) || []].map(b=>b.textContent).join('|');
     record('desktop: opened, the saved message reads rendered, its buttons short ['+dtexts('.opc-stars-actions button')+' / '+dtexts('.opc-stars-tools button')+']',
       ditem(d2Key).querySelector('.opc-stars-reader .inspector-md-rendered p')?.textContent==='D2 answer five'&&
-      dtexts('.opc-stars-actions button')==='Show|⧉ Manager|Note|★ Unstar'&&dtexts('.opc-stars-tools button')==='Rendered|Source|Wrap|Copy|⤢ Expand');
+       dtexts('.opc-stars-actions > button')==='Show ↗|Note|★ Unstar|⋯|▴'&&dtexts('.opc-stars-tools button')==='Rendered|Source|Wrap|Copy|⤢ Expand');
     ditem(d2Key).querySelector('.opc-stars-expand')?.click();await sleep(30);
     const dlayer=dbigHost.querySelector('.opc-stars-expanded'),dpanel=dlayer?.querySelector('.opc-stars-expanded-panel')?.getBoundingClientRect(),dlist=pop.querySelector('.opc-stars-panel').getBoundingClientRect();
     record('desktop: ⤢ Expand opens a large panel over the page, wider than the pane ['+JSON.stringify(dpanel&&[Math.round(dpanel.width),Math.round(dpanel.height),Math.round(dlist.width),Math.round(dlist.height)])+']',

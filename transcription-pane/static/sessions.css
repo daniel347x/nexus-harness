@@ -1084,6 +1084,16 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .opc-stars-note::before { content:'📝'; flex:none; }
 :is(#item-stars,#stars-pane) .opc-stars-note-text { flex:1 1 auto; min-width:0; }
 :is(#item-stars,#stars-pane) .opc-stars-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+:is(#item-stars,#stars-pane) .opc-stars-actions > button { flex:none; white-space:nowrap; padding-inline:8px; }
+:is(#item-stars,#stars-pane) .opc-stars-actions > :is(.opc-stars-more,.opc-stars-collapse) { min-width:28px; padding-inline:4px; }
+:is(#item-stars,#stars-pane) .opc-stars-outgoing { font-size:.85em; }
+/* The row's own native popover paints above the scroller, and leaves with the row on a repaint. */
+:is(#item-stars,#stars-pane) .opc-stars-menu { position:fixed; inset:auto; margin:0; min-width:150px; max-width:calc(100vw - 16px); padding:4px;
+  border:1px solid var(--line-strong); border-radius:8px; background:var(--surface-3); color:var(--text); box-shadow:0 6px 24px #0009; }
+:is(#item-stars,#stars-pane) .opc-stars-menu:popover-open { display:flex; flex-direction:column; gap:3px; }
+:is(#item-stars,#stars-pane) .opc-stars-menu button { padding:7px 12px; border:0; background:transparent; text-align:left; }
+:is(#item-stars,#stars-pane) .opc-stars-menu button:is(:hover,:focus-visible) { background:var(--surface-hi); }
+:is(#item-stars,#stars-pane) .opc-stars-menu .opc-stars-note-delete { color:#ffbdad; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, through the tool inspector's tool-reading.js), the
    toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
 :is(#item-stars,#stars-pane) .opc-stars-reading { display:flex; flex-direction:column; gap:5px; min-width:0; margin-top:6px; }

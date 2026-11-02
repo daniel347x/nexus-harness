@@ -771,8 +771,19 @@ body.m-tune-open { overflow: hidden; }
 :is(#m-stars, #m-starred) .opc-stars-note { display: flex; align-items: flex-start; gap: 6px; margin-top: 4px; font-size: 14px; line-height: 1.4; color: #ffe3a3; cursor: text; -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 :is(#m-stars, #m-starred) .opc-stars-note::before { content: '📝'; flex: none; }
 :is(#m-stars, #m-starred) .opc-stars-note-text { flex: 1 1 auto; min-width: 0; }
-:is(#m-stars, #m-starred) .opc-stars-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+:is(#m-stars, #m-starred) .opc-stars-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
 :is(#m-stars, #m-starred) .opc-stars-action { min-height: 40px; padding: 6px 10px; font-size: 14px; border-radius: 8px; }
+/* Only the entry's bottom row: compact whole labels plus two thumb-sized icon targets fit 375 px. */
+:is(#m-stars, #m-starred) .opc-stars-actions > button { flex: none; min-height: 44px; padding-inline: 8px; white-space: nowrap; }
+:is(#m-stars, #m-starred) .opc-stars-actions > :is(.opc-stars-more, .opc-stars-collapse) { min-width: 44px; padding-inline: 4px; font-size: 18px; }
+:is(#m-stars, #m-starred) .opc-stars-outgoing { font-size: .85em; }
+/* A native popover stays in its row but paints in the top layer, outside the scroller's clip. */
+:is(#m-stars, #m-starred) .opc-stars-menu { position: fixed; inset: auto; margin: 0; min-width: 160px; max-width: calc(100vw - 16px); padding: 4px;
+  border: 1px solid var(--control-border); border-radius: 10px; background: var(--control); color: inherit; box-shadow: 0 6px 24px #0009; }
+:is(#m-stars, #m-starred) .opc-stars-menu:popover-open { display: flex; flex-direction: column; gap: 4px; }
+:is(#m-stars, #m-starred) .opc-stars-menu button { min-height: 44px; padding: 8px 12px; border: 0; background: transparent; text-align: left; }
+:is(#m-stars, #m-starred) .opc-stars-menu button:active { background: #2d3a4f; }
+:is(#m-stars, #m-starred) .opc-stars-menu .opc-stars-note-delete { color: #ffbdad; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, with the tool view's reading blocks above), the
    toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
 :is(#m-stars, #m-starred) .opc-stars-reading { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-top: 8px; }

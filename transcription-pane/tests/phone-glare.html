@@ -102,8 +102,39 @@
     // A reload with the choice kept starts lit, before the first paint.
     w=await load();
     check('a reload starts in glare mode before the first paint, ☀ pressed',fx.probes.at(-1)?.join()==='pageStorage,on'&&on(d)&&$('m-glare').getAttribute('aria-pressed')==='true');
-    check('the page key is the phone\'s own: it never reads or writes another key for glare',
-      fx.pageStorage.every(([,key])=>key===KEY)&&fx.frameStorage.length===0&&fx.viewStorage.length===0&&fx.errors.length===0);
+     check('the page key is the phone\'s own: it never reads or writes another key for glare',
+       fx.pageStorage.every(([,key])=>key===KEY)&&fx.frameStorage.length===0&&fx.viewStorage.length===0&&fx.errors.length===0);
+     // The actual ★ entry builder, on the actual phone page, with inert saved entries: the bottom row must still fit
+     // with a note (starred or 📝 unstarred), in both sizes and both glare modes. No m.js or live transport needed.
+     const star='item:opencode:ses_glare@star',noted='item:opencode:ses_glare@noted';
+     const entry={kind:'message',session:'opencode:ses_glare',role:'assistant',time:1760000000,pinned_at:1760000000,
+       excerpt:'A saved entry with a note',note:'Read this on the phone.',label:{title:'Glare fixture',role:'Manager'}};
+     w.fetch=async url=>{const q=new URL(String(url),location.href).searchParams;return new w.Response(JSON.stringify(q.has('key')?
+       {schemaVersion:1,entry,body:{kind:'message',text:'The saved text.'}}:
+       {schemaVersion:1,revision:'1',stars:{[star]:entry},retainedNotes:{[noted]:entry.note},retainedNoted:{[noted]:entry}}));};
+     const script=d.createElement('script');script.textContent=await read('item-stars.js');d.body.append(script);await w.opcItemStars.ready;
+     w.opcNoteEditor={open(){}}; // availability only: the actual builder includes Note; this suite never edits it
+     $('m-chat-view').hidden=true;$('m-starred').hidden=false;d.body.dataset.view='starred';w.opcItemStars.openList({host:$('m-starred'),scope:'all'});
+     const item=key=>[...d.querySelectorAll('.opc-stars-item')].find(n=>n.dataset.key===key);
+     for(const key of [star,noted])item(key).querySelector('.opc-stars-head').click();
+     await until(()=>item(star)?.querySelector('.opc-stars-reader')&&item(noted)?.querySelector('.opc-stars-reader'));
+     for(const glare of [false,true]){
+       if(on(d)!==glare)button().click();
+       for(const px of [375,390]){
+         check('★ row fixture width '+px+' px',await width(px));
+         for(const key of [star,noted]){
+           const row=item(key).querySelector('.opc-stars-actions'),buttons=[...row.querySelectorAll(':scope > button')],r=row.getBoundingClientRect();
+           check('★ entry bottom row: '+px+' px, glare '+(glare?'on':'off')+', '+(key===star?'starred':'📝 unstarred')+' with note: one whole line, thumb-sized '+JSON.stringify(buttons.map(b=>[b.textContent,Math.round(b.getBoundingClientRect().width)])),
+             buttons.map(b=>b.textContent).join('|')==='Show ↗|Note|'+(key===star?'★ Unstar':'☆ Star')+'|⋯|▴'&&
+             buttons.every(b=>{const p=b.getBoundingClientRect();return Math.abs(p.top-buttons[0].getBoundingClientRect().top)<=1&&p.height>=44&&p.left>=r.left-1&&p.right<=r.right+1&&b.scrollWidth<=b.clientWidth+1;}));
+         }
+       }
+     }
+     item(star).querySelector('.opc-stars-more').click();await sleep(5);
+     const menu=item(star).querySelector('.opc-stars-menu');
+     check('★ ⋯ in glare: Copy and Delete note are visible thumb-sized menu actions, not extra buttons in the row',menu.matches(':popover-open')&&
+       [...menu.children].map(b=>b.textContent).join('|')==='Copy|Delete note'&&[...menu.children].every(b=>b.getBoundingClientRect().height>=44)&&cs(menu,'color')==='rgb(255, 255, 255)');
+     w.opcItemStars.closeList();
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
