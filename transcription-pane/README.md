@@ -174,7 +174,7 @@ bottom resumes it. Paused never moves the reading position and counts new turns.
 A floating **Rounds** pill sits at the bottom right of the conversation at all times (grey "Rounds" while
 nothing is new; the conversation ends in room for it, so at the newest turn it covers nothing), as on
 the phone (the same rounds, read/unread rule and states, and the same yellow **📝 notes badge** left of it, below). Clicking it always opens the rounds panel
-just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.js`: every round of the
+filling the conversation pane down to just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.js`: every round of the
 conversation, each of your messages its own row above its round's reply row and every row previewing its
 message's start and end, the rounds above the loaded rows read from its lean outline (in a Manager conversation in
 the background as it opens, so the pill counts them too; 📦 History uses ordinary archive pages when the panel opens,
