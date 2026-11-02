@@ -3,9 +3,9 @@
 #   bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.sh start
 # Detached (setsid nohup), pid file + log under ~/.local/state/opencode-payload-proxy/. Idempotent start.
 # OpenCode must point at it: every provider's settings.baseURL in config/opencode.json (http://127.0.0.1:4097/…).
-# The proxy must be UP before OpenCode makes a model call; the restart script (scripts/opencode_server.py) RESTARTS it
-# while OpenCode is down, so a code change to the proxy goes live with every OpenCode restart.
-# NEVER restart it by hand while OpenCode has a session mid-call: in-flight requests (and 429 backoffs) would drop.
+# The guarded OpenCode restart RESTARTS it; --warm and --activate leave it alone.
+# `restart` activates proxy code independently, with no fleet-idle check. In-flight streams/backoffs drop;
+# OpenCode continues an interrupted model response on its next step. This is an interruption, not a seamless handoff.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 STATE="${XDG_STATE_HOME:-$HOME/.local/state}/opencode-payload-proxy"

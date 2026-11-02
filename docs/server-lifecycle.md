@@ -70,6 +70,10 @@ needlessly interrupt streams and 429 backoffs. To activate **proxy code alone** 
 bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.sh restart
 ```
 
+This independent restart has no fleet-idle check. It can cut an in-flight stream or 429 backoff; OpenCode continues
+an interrupted model response on its next step. It does not replace OpenCode or its sessions. There is no proxy
+overlap/drain protocol: proxy code activation is interruption-and-resume, not a seamless handoff.
+
 ## Guarded restart
 
 Install this repo's files and restart, from PowerShell:
