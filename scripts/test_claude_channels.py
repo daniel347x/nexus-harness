@@ -213,8 +213,10 @@ def test_over_64_mib_frame_is_retained_not_parsed_or_duplicated(tmp_path):
             path = host.store.path(session.sid, 1, 'stdout')
             with path.open('rb') as raw:
                 raw.seek(start)
-                assert raw.read(25) == b'{"type":"future","value":"'
-                raw.seek(start + size - 3)
+                prefix = b'{"type":"future","value":"'
+                assert raw.read(len(prefix)) == prefix
+                for _ in range(65):
+                    assert raw.read(1024 * 1024) == b'x' * 1024 * 1024
                 assert raw.read(3) == b'"}\n'
             assert session.record['protocol_attention'] and session.stdout_at_boundary
             assert channels.stream_end(host.store, session.sid, 1, 'stdout') == path.stat().st_size
