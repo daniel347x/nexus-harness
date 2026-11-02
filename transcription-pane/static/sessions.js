@@ -1229,7 +1229,7 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one seal control of a program: its row's ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld when the seal note is missing or archived), its 📇 card's buttons (Seal & clear, or Accept it / Just stop it with Owed lines) and its line (🔒 marker without trims while ★, the A8/C8 seal-record rows, 🗄️ record archived, in a seal filter the status word · as of and Owed, Queued + Cancel or Sealing…, refusal rows with ✕). Presses are live only (never in 📦 History) and need the server's running queue.,
+    //   comment=The one seal control of a program: its row's ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld when the seal note is missing or archived; each button holds only its glyph and data-menu-label its words, which the menu prints once), its 📇 card's buttons (Seal & clear, or Accept it / Just stop it with Owed lines) and its line (🔒 marker without trims while ★, the A8/C8 seal-record rows, 🗄️ record archived, in a seal filter the status word · as of and Owed, Queued + Cancel or Sealing…, refusal rows with ✕). Presses are live only (never in 📦 History) and need the server's running queue.,
     // ]
     function sealControl(core,place,program=state.cards.byCore.get(core),inList=false) {
       // Presses need the live list and a running server queue; the marker shows either way.
@@ -1238,9 +1238,11 @@
       if(!facts && !(place==='line' && archivedAt))return place==='line'?null:[];
       // The status scan's row (an unsealed program) or its hourly seal-note row (a sealed one).
       const row=seals.scanRows.get(core),note=facts?.sealed?seals.notes.get(core):null;
+      // In ⋯ the button keeps only its glyph and data-menu-label its words: the menu's ::after prints those once (🔒 Seal).
       const press=(label,cls,action,title)=>{
-        const button=cardButton(label,cls,action);button.dataset.sealAction=cls;button.dataset.core=core;button.disabled=seals.pending.has(core);
-        if(place==='menu')button.dataset.menuLabel=label;if(place==='card')button.dataset.cardAction=cls;if(title)button.title=title;return button;
+        const [glyph,words]=place==='menu'?/^(\S+) (.+)$/u.exec(label)?.slice(1) || ['',label]:[label];
+        const button=cardButton(glyph,cls,action);button.dataset.sealAction=cls;button.dataset.core=core;button.disabled=seals.pending.has(core);
+        if(place==='menu')button.dataset.menuLabel=words;if(place==='card')button.dataset.cardAction=cls;if(title)button.title=title;return button;
       };
       const seal=(outcome,clear=false)=>()=>void sealPost({action:'seal',via:SEAL_VIA,items:[{core,outcome,clear_star:clear}]},[core]);
       const unseal=()=>void sealPost({action:'unseal',via:SEAL_VIA,cores:[core]},[core]);
@@ -1351,7 +1353,7 @@
     //   id=opc-pane@sealGroup,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One seal filter's membership: ⏳ Not finished and 🔓 Finished, not sealed take every unsealed program the app knows (live program rows plus scan rows, whatever the time window; a live or busy member makes it Running), 🔓 hiding ★ programs unless shown; 🔒 Sealed takes the index's sealed programs in the live list (in 📦 History, the loaded units with sealedAt). Scan-only programs draw as scanProgramRow; each row's status word, as of and Owed go to state.sealStatus.,
+    //   comment=One seal filter's membership: ⏳ Not finished and 🔓 Finished, not sealed take every unsealed program the app knows (live program rows plus scan rows, whatever the time window; a live or busy member makes it Running), 🔓 hiding ★ programs unless shown; 🔒 Sealed takes the index's sealed programs in the live list and counts the rest as elsewhere, which sealHead offers to reach through Everything live (in 📦 History, the loaded units with sealedAt). Scan-only programs draw as scanProgramRow; each row's status word, as of and Owed go to state.sealStatus.,
     // ]
     function sealGroup(filter,tree) {
       const seals=state.seals,sealed=seals.data?.sealed || {},live=new Map(tree.programs.map(p=>[p.core,p])),status=new Map();state.sealStatus=status;
@@ -1379,7 +1381,7 @@
     //   id=opc-pane@sealHead,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A seal filter's header: the scan's as of (or "status from …; the last scan failed", never a blank list), N shown · M starred hidden with the ★ toggle, and in 🔓 Seal all shown: one preview line (Seal N: a accepted, b stopped · s carry session stars) whose Seal N posts one auto batch of exactly the rows shown, then Sealing X of N with Cancel for the not-started rest. Live only.,
+    //   comment=A seal filter's header: the scan's as of (or "status from …; the last scan failed", never a blank list), N shown · M starred hidden with the ★ toggle, and in 🔓 Seal all shown: one preview line (Seal N: a accepted, b stopped · s carry session stars) whose Seal N posts one auto batch of exactly the rows shown, then Sealing X of N with Cancel for the not-started rest. 🔒 Sealed counts the sealed programs not in the list: under a narrower window "outside this time window, or only in 📦 History" with Show everything live (one tap, setView all, where ⋯ Unseal reaches them); under Everything live "only in 📦 History … Ask a Manager" once both live lists were read whole for it (listView, oc.view), else "not listed yet". Seal presses live only.,
     // ]
     function sealHead(group) {
       const seals=state.seals,filter=group.seal,scan=seals.scan,head=element('div',undefined,'seal-filter-head'),n=group.shown.length;
@@ -1387,7 +1389,12 @@
       if(filter!=='seal:sealed')line(scan?.as_of?(scan.error?'status from '+asOf(scan.as_of)+'; the last scan failed':'status as of '+asOf(scan.as_of)):
         scan?.error?'No status yet: the last scan failed':seals.scanError?'Status unavailable: '+seals.scanError:scan?'The first status scan hasn’t finished yet':'Reading status…','seal-filter-scan');
       if(filter==='seal:sealed') {
-        line(state.archive?n+' sealed among the loaded History units':n+' sealed'+(group.elsewhere?' · '+group.elsewhere+' more not in this list (outside the time window, or only in 📦 History; to unseal one, Ask a Manager)':''),'seal-filter-count');
+        // The sealed programs not in this list: a narrower window may hide live ones, so one tap widens it to Everything live,
+        // where ⋯ unseals them. Only once that list is read whole are the rest known to have no live conversations.
+        const more=group.elsewhere,whole=state.listView==='all' && state.oc.view==='all';
+        const count=line(state.archive?n+' sealed among the loaded History units':n+' sealed'+(!more?'':state.view!=='all'?' · '+more+' more outside this time window, or only in 📦 History':
+          whole?' · '+more+' more only in 📦 History, with no live conversations: to unseal one, Ask a Manager':' · '+more+' more not listed yet: Everything live hasn’t finished loading'),'seal-filter-count');
+        if(more && state.view!=='all')count.append(cardButton('Show everything live','seal-filter-widen',()=>void setView('all')));
         return head;
       }
       const count=line(n+' shown'+(group.hidden?' · '+group.hidden+' starred hidden':''),'seal-filter-count');
@@ -2630,7 +2637,7 @@
     //   id=opc-pane@listOpenCodePrograms,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View-bound OpenCode tree metadata with stored session titles on its independent 15 s cadence, without a conversation-page byte cap or title-enrichment reads. Old-server view 400 retries without it; superseded views cannot publish. Keep source observedAt and last-known rows on failure; inventory and optional details never gate fast activity.,
+    //   comment=View-bound OpenCode tree metadata with stored session titles on its independent 15 s cadence, without a conversation-page byte cap or title-enrichment reads. Old-server view 400 retries without it; superseded views cannot publish; a complete answer records its view in state.oc.view. Keep source observedAt and last-known rows on failure; inventory and optional details never gate fast activity.,
     // ]
     async function ocList() {
       if(state.ocBusy || state.archive)return;state.ocBusy=true; // never while 📦 History is the list's source
@@ -2646,7 +2653,7 @@
         if(!data || data.schemaVersion!==1 || data.backend!=='opencode' || !Array.isArray(data.sessions))throw new Error('invalid OpenCode program list');
         if(data.status!=='complete')throw new Error(typeof data.error==='string' && data.error?data.error:'status '+data.status);
         state.oc={rows:data.sessions.filter(r=>r && typeof r.id==='string' && /^ses_[A-Za-z0-9]{8,64}$/.test(r.id)),status:'complete',error:null,stale:false,
-          observedAt:typeof data.observedAt==='number' && data.observedAt>0?data.observedAt*1000:null};
+          observedAt:typeof data.observedAt==='number' && data.observedAt>0?data.observedAt*1000:null,view:selectedView};
       } catch(e) {if(generation===state.ocGeneration)state.oc={rows:state.oc.rows,status:'unavailable',error:String(e.message || e).slice(0,200),stale:state.oc.rows.length>0};}
       finally {if(generation===state.ocGeneration){state.ocBusy=false;state.ocNextPoll=Date.now()+OC_POLL_MS;}}
       if(generation===state.ocGeneration)inventory();
@@ -4017,7 +4024,7 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads cards, never Workflowy, beside Manager-family placement (the rows' ★/📌/🔖/📝 come from marks.js's cadence, sidebarMarks). First-page host load old-server fallback and native history keep their existing paths.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads cards, never Workflowy, beside Manager-family placement (the rows' ★/📌/🔖/📝 come from marks.js's cadence, sidebarMarks). A walk that completes records its view in state.listView. First-page host load old-server fallback and native history keep their existing paths.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
@@ -4059,7 +4066,8 @@
         if(withHistory){state.nativeHistory=rows.filter(row=>row.source!=='host');state.nativeHistoryLoaded=true;}
         else {state.hostActivityAt=at;state.hostActivityFailure=null;}
         const ids=new Set(rows.map(row=>row.sessionRef));
-        state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;inventory();
+        state.inventory=[...rows,...state.nativeHistory.filter(row=>!ids.has(row.sessionRef))];state.listWindowDays=listWindowDays;state.listPartial=false;state.listRetry=0;state.inventoryAt=at;
+        state.listView=selectedView;inventory(); // the view this whole list was read for (🔒's count trusts only a whole Everything live)
         message('sessions-status',`${status} · ${rows.length} sessions · ${withHistory?'host and stored history':'host inventory; stored native history loads on request'} (${pages} server page${pages===1?'':'s'})\n`+diagnostics.map(x=>x.status||x.error).join('\n'));
       } catch(e) {if(generation===state.listGeneration){
         if(pages===0)paintHostLoad(null);
@@ -4139,7 +4147,7 @@
       state.listAbort?.abort();state.listGeneration++;state.inventoryBusy=false;
       state.ocAbort?.abort();state.ocGeneration++;state.ocBusy=false;
       state.archive?.abort.abort();state.sourceGeneration++;
-      Object.assign(state,{inventory:[],nativeHistory:[],nativeHistoryLoaded:false,listWindowDays:null,inventoryAt:0,listPartial:false,
+      Object.assign(state,{inventory:[],nativeHistory:[],nativeHistoryLoaded:false,listWindowDays:null,inventoryAt:0,listPartial:false,listView:null,
         oc:{rows:[],status:'loading',error:null,stale:false},hostActivity:new Map(),hostActivityAt:0,hostActivityFailure:null,ocActivity:null,ocActivityShown:null});
       for(const cache of [state.glances,state.claudeTurns,state.ocTurns,state.tele,state.teleReads,state.groupShown])cache.clear();
       if(state.glanceLarge)closeLargeGlance();

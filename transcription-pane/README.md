@@ -501,7 +501,10 @@ time (`stopped`). **🔓 Finished, not sealed** hides ★ programs (*N shown · 
 **Seal all shown**: one preview line, *Seal 114: 3 accepted, 111 stopped · 6 carry session stars*, then **Seal 114**
 or Cancel; the header follows the run (*Sealing 12 of 114*, Cancel for the rest) and refusals land on their own rows.
 A session ★ does not hold trimming, which is why the preview counts them. **🔒 Sealed** lists the sealed programs in
-the live list (the rest are counted: outside the window or only in 📦 History). Each row says its status word and
+the live list and counts the rest. Under Last 7 days or 30 days the count offers **Show everything live**: one tap, and a
+sealed program whose conversations are still live (an archived one just sealed from 🔓, say) shows with ⋯ → **🔓 Unseal**.
+Under Everything live, once both lists have loaded, the count names only programs with no live conversations, only in
+📦 History: to unseal one, ask a Manager. Each row says its status word and
 *as of*, its Owed lines, and **🗄️ record archived** when its root is Workflowy-archived (such a program can still be
 sealed, never resumed). A root that still points at a seal with no index line says *sealed in Workflowy · index line
 missing* and offers **Finish**; the hourly seal-note check adds *🔒 seal record missing · Ask a Manager*, *🔒 seal
@@ -4113,7 +4116,8 @@ touch-lift targets, finger-held refreshes, reading anchors and glare. Their iner
 `/api/program-seal`: every seal press's exact body (⋯ Seal, Seal and accept, Seal again, Finish, Unseal; Seal &
 clear, Accept it, Just stop it, Seal & clear all N; Seal all shown and its batch Cancel), the marker and *kept while
 ★*, Queued/Sealing rows, one toast with Undo, refusal rows, the paused bar and Resume, the three seal filters'
-membership, status words, 🗄️, the preview line and the A8/C8 rows. `history-marks` checks that 📦 History offers
+membership, status words, 🗄️, the preview line and the A8/C8 rows, 🔒's one tap to Everything live for a program sealed
+outside the window, and each ⋯ seal item's visible words (its text and the menu's `::after`) said once. `history-marks` checks that 📦 History offers
 only the read-only 🔒 Sealed filter and never a seal press. `tests/test_seal_queue.py` holds the queue (a part-run
 queue after a restart, every pause class, Seal all over live and archived rows) and the route. Run those two suites through
 the same runner; also check `phone-program-cards.html` in Playwright WebKit at 390×844 with touch,

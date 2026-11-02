@@ -8,7 +8,7 @@
   try {
     const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
     const fx=window.cardsFixture={calls:[],errors:[],pins:{},programs:[],rows:[],max:[],holdFresh:false,releaseFresh:null,holdList:false,releaseList:null,holdRestore:false,releaseRestore:null,failWrite:false,store:new Map(),
-      seals:{sealed:{},reopened:[],queue:{paused:null,entries:[]}},sealSeq:0};
+      seals:{sealed:{},reopened:[],queue:{paused:null,entries:[]}},sealSeq:0,allRows:[]}; // allRows: live only under Everything live
     // The seals block the ten-second cards answer and every seal POST carry (server _seal_block).
     fx.sealBlock=()=>({sealed:fx.seals.sealed,reopened:fx.seals.reopened,queue:fx.seals.queue&&{...fx.seals.queue,as_of:Date.now()/1000},scan_as_of:fx.scan?.as_of ?? null});
     fx.scan=null; // the server's status scan (GET /api/program-seal), set by the seal-filter checks
@@ -74,7 +74,7 @@
             p.mark=args.mark;p.group=args.mark?'needs_you':p.originalGroup;p.reason=args.mark?'kept':'done; nothing owed';}}
           else if(args){if(args.pinned)fixture.pins[args.key]??={pinned_at:Date.now()/1000};else delete fixture.pins[args.key];}
           data={schemaVersion:1,pins:fixture.pins};
-        }else if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',sessions:fixture.rows,hasMore:false,status:'complete'};
+        }else if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',sessions:u.searchParams.get('view')==='all'?[...fixture.rows,...fixture.allRows]:fixture.rows,hasMore:false,status:'complete'};
         else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:[],observedAt:Date.now()/1000};
         else if(u.pathname==='/api/claude/turns')data={schemaVersion:1,backend:'claude',turnFacts:null};
         else data={schemaVersion:1,status:'unavailable',backend:'opencode',error:'not needed',sessions:[]};
@@ -177,6 +177,8 @@
     // The phone sheet holds a repaint for ~220 ms after a touch lifts (finger-held refreshes), so wait that out there.
     const refresh=async()=>{await api.loadProgramCards();api.inventory(true);await sleep(phone?300:20);};
     const menuItem=(core,what)=>head(core)?.querySelector('[data-seal-action="'+what+'"]');
+    // What a ⋯ item visibly says: its own text, then the menu's ::after (its data-menu-label).
+    const seen=n=>n?[n.textContent,w.getComputedStyle(n,'::after').content.replace(/^"(.*)"$/u,'$1')].filter(s=>s && s!=='none' && s!=='normal').join(' '):null;
     const rowLine=core=>head(core)?.parentElement.querySelector(':scope > .program-seal-line'),cardLine=core=>card(core)?.querySelector('.program-seal-line');
     const toasts=()=>[...d.querySelectorAll('.program-seal-toast')],closeToasts=()=>{while(toasts().length)press(toasts()[0].querySelector('.program-seal-toast-close'));};
     const reply=(outcome,extra={})=>({ok:true,result:'sealed',outcome,seal:'[ap:SEAL00]',placement:'root',root_archived:false,writes:3,warnings:[],refusal:null,star:null,message:'Sealed',...extra});
@@ -185,8 +187,8 @@
       if(state==='done'&&e.action==='seal'){fx.seals.sealed[e.core]={sealed_at:SEALED_AT,seal:'[ap:SEAL00]',via:e.via,outcome:answer.outcome};fx.seals.reopened=fx.seals.reopened.filter(c=>c!==e.core);}
       if(state==='done'&&e.action==='reopen'){delete fx.seals.sealed[e.core];fx.seals.reopened.push(e.core);}};
     await refresh();
-    check('⋯ offers Seal, plus Seal and accept only where the card says done with nothing owed',menuItem('CARD06','program-seal')?.dataset.menuLabel==='🔒 Seal'&&
-      menuItem('CARD06','program-seal-accept')?.dataset.menuLabel==='✓ Seal and accept'&&!!menuItem('CARD02','program-seal')&&!menuItem('CARD02','program-seal-accept')&&!menuItem('CARD06','program-unseal'));
+    check('⋯ offers Seal, plus Seal and accept only where the card says done with nothing owed, each item saying its words once',seen(menuItem('CARD06','program-seal'))==='🔒 Seal'&&
+      seen(menuItem('CARD06','program-seal-accept'))==='✓ Seal and accept'&&!!menuItem('CARD02','program-seal')&&!menuItem('CARD02','program-seal-accept')&&!menuItem('CARD06','program-unseal'));
     check('a running program still offers Seal: the script refuses it plainly',!!menuItem('CARD04','program-seal'));
     check('the seal items join the same program menu as ★ and 📇',menuItem('CARD06','program-seal').closest('.sidebar-menu-panel')===star('CARD06').closest('.sidebar-menu-panel'));
     press(menuItem('CARD02','program-seal'));await settled('⋯ Seal');api.inventory(true);
@@ -200,7 +202,7 @@
     check('a running press says Sealing…, with no Cancel',rowLine('CARD06')?.textContent.includes('Sealing…')&&!rowLine('CARD06').querySelector('.program-seal-cancel'));
     finish(entryOf('CARD06'),'done',reply('completed'));await refresh();
     check('a sealed row carries the marker (no trim date while its ★ holds it), and ⋯ offers Unseal instead of Seal',rowLine('CARD06')?.querySelector('.program-seal-marker')?.textContent===MARKER+'completed'&&
-      menuItem('CARD06','program-unseal')?.dataset.menuLabel==='🔓 Unseal'&&!menuItem('CARD06','program-seal')&&!menuItem('CARD06','program-seal-accept'));
+      seen(menuItem('CARD06','program-unseal'))==='🔓 Unseal'&&!menuItem('CARD06','program-seal')&&!menuItem('CARD06','program-seal-accept'));
     check('a finished press toasts once, with Undo; a seal that left its ★ says kept while ★',toasts().length===1&&toasts()[0].textContent.includes('Sealed (completed) · kept while ★')&&!!toasts()[0].querySelector('.program-seal-undo'));
     await refresh();check('the next ten-second answer never toasts it again',toasts().length===1);
     closeToasts();await refresh();
@@ -208,7 +210,7 @@
     press(menuItem('CARD06','program-unseal'));await settled('⋯ Unseal');api.inventory(true);
     check('⋯ Unseal posts the core from this device, and its row says Unseal queued',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'unseal',via:VIA,cores:['CARD06']})&&rowLine('CARD06')?.textContent.includes('Unseal queued'));
     finish(entryOf('CARD06','reopen'),'done',{ok:true,result:'reopened',outcome:null,refusal:null,star:null,message:'Unsealed. It can be resumed again.'});await refresh();
-    check('a reopened program offers Seal again and no marker; its toast is the reply’s own words, with no Undo',menuItem('CARD06','program-seal')?.dataset.menuLabel==='🔒 Seal again'&&
+    check('a reopened program offers Seal again and no marker; its toast is the reply’s own words, with no Undo',seen(menuItem('CARD06','program-seal'))==='🔒 Seal again'&&
       !rowLine('CARD06')&&toasts().length===1&&toasts()[0].textContent.includes('Unsealed. It can be resumed again.')&&!toasts()[0].querySelector('.program-seal-undo'));
     closeToasts();
     press(menuItem('CARD06','program-seal'));await settled('Seal again');
@@ -309,7 +311,7 @@
     check('🗄️ record archived shows on a program row wherever the scan says its root is archived (no status word outside a seal filter)',lineOf('CARD12')?.textContent.includes('🗄️ record archived')&&
       !lineOf('CARD12').querySelector('.program-seal-status'));
     check('⋯ Seal and accept also shows when only the scan row says finished; Finish replaces Seal for a seal missing its index line',
-      !!itemOf('CARD01','program-seal-accept')&&itemOf('CARD22','program-seal')?.dataset.menuLabel==='Finish'&&!itemOf('CARD22','program-seal-accept')&&!itemOf('CARD02','program-seal-accept'));
+      !!itemOf('CARD01','program-seal-accept')&&seen(itemOf('CARD22','program-seal'))==='Finish'&&!itemOf('CARD22','program-seal-accept')&&!itemOf('CARD02','program-seal-accept'));
     const calls=fx.calls.length;await choose('seal:unfinished');
     check('choosing a seal filter reads the scan once more',fx.calls.slice(calls).filter(([u,m])=>u==='/api/program-seal'&&m==='GET').length===1);
     check('⏳ Not finished: every unsealed program not Finished, ★ shown, a live one Running, a scan-only one drawn too',
@@ -317,7 +319,7 @@
     check('each row shows its status word and as of; Running and an unscanned program carry no as of',statusOf('CARD02')==='Halted · as of '+hm(T)&&statusOf('CARD04')==='Running'&&
       statusOf('CARD25')==='Status unknown'&&statusOf('CARD22')==='sealed in Workflowy · index line missing · as of '+hm(T));
     check('Owed lines show on the row, and a scan-only row has ⋯ with Seal',lineOf('SCAN02')?.querySelector('.program-seal-owed')?.textContent==='Owed: Dan: answer — which rollout first?'&&
-      itemOf('SCAN02','program-seal')?.dataset.menuLabel==='🔒 Seal');
+      seen(itemOf('SCAN02','program-seal'))==='🔒 Seal');
     check('⏳ has no Seal all, and its header says what it shows and when the status is from',!group().querySelector('.seal-filter-all')&&sealHeadText().includes('status as of '+hm(T))&&
       sealHeadText().includes('8 shown')&&!sealHeadText().includes('starred hidden'));
     await choose('seal:finished');
@@ -356,15 +358,35 @@
     fx.scan.error=null;
     await choose('seal:sealed');
     check('🔒 Sealed: the sealed programs in the live list, and one line for the rest',JSON.stringify(members().sort())===JSON.stringify(['CARD16','CARD17','CARD18','CARD20',sealAll[0].core].sort())&&
-      sealHeadText().includes('1 more not in this list'));
+      sealHeadText().includes('1 more outside this time window, or only in 📦 History'));
     check('a sealed ★ program: marker without a trim date, 🗄️ for its archived root, and 🔓 Unseal',lineOf('CARD20')?.querySelector('.program-seal-marker')?.textContent===MARKER+'stopped'&&
       lineOf('CARD20').textContent.includes('🗄️ record archived')&&!!itemOf('CARD20','program-unseal'));
     check('A8: a missing seal record says Ask a Manager and offers no Unseal',lineOf('CARD18')?.querySelector('.program-seal-marker')?.textContent==='🔒 seal record missing · Ask a Manager'&&
       !itemOf('CARD18','program-unseal')&&!itemOf('CARD18','program-seal'));
     check('C8: a lost seal record offers Seal again in place of Unseal',lineOf('CARD17')?.querySelector('.program-seal-marker')?.textContent==='🔒 seal record lost · Seal again'&&
-      itemOf('CARD17','program-seal')?.dataset.menuLabel==='🔒 Seal again'&&!itemOf('CARD17','program-unseal'));
+      seen(itemOf('CARD17','program-seal'))==='🔒 Seal again'&&!itemOf('CARD17','program-unseal'));
     check('a seal note archived with its program says it can’t be unsealed, and offers no Unseal',lineOf('CARD16')?.textContent.includes('Archived with the program: can’t be unsealed. ★ keeps its conversations.')&&
       !itemOf('CARD16','program-unseal'));
+    // F1: an archived program sealed from 🔓 as a scan-only row: its conversations are live but older than Last 7 days, so
+    // 🔒 is one tap (Show everything live) from its ⋯ → 🔓 Unseal; Ask a Manager is said only of the History-only rest.
+    fx.seals.sealed.SCAN01=sealedAs;fx.scan.programs=fx.scan.programs.filter(row=>row.core!=='SCAN01');fx.scan.as_of=T+60;
+    fx.scan.seal_notes.push({core:'SCAN01',seal:'[ap:SEAL01]',state:'ok',note_archived:false,root_archived:true});
+    fx.allRows=[{...fx.rows[5],uuid:U(90),executionId:'cc-'+U(90),sessionRef:'ref90',createdAt:now-40*86400,title:'[ap:SCAN01]-001 · ⚡ A finished program outside the window',
+      lineage:{...fx.rows[5].lineage,program:'SCAN01',managerSession:'150',title:'[ap:SCAN01]-001 · ⚡ A finished program outside the window'}}];
+    await rescan();await choose('seal:sealed');
+    check('F1: under Last 7 days 🔒 counts the program sealed outside the window, offers Show everything live, and never says Ask a Manager',
+      api.setView()==='week'&&!members().includes('SCAN01')&&sealHeadText().includes('2 more outside this time window, or only in 📦 History')&&
+      !sealHeadText().includes('Ask a Manager')&&!!group().querySelector('.seal-filter-widen'));
+    press(group().querySelector('.seal-filter-widen'));
+    await until(()=>api.state.listView==='all'&&api.state.oc.view==='all','Everything live read whole');api.inventory(true);await sleep(phone?300:20);
+    check('F1: that one tap shows Everything live, where the program’s ⋯ offers 🔓 Unseal; Ask a Manager only for the one with no live conversations',
+      api.setView()==='all'&&role.value==='seal:sealed'&&members().includes('SCAN01')&&seen(itemOf('SCAN01','program-unseal'))==='🔓 Unseal'&&
+      lineOf('SCAN01')?.textContent.includes('🗄️ record archived')&&!group().querySelector('.seal-filter-widen')&&
+      sealHeadText().includes('1 more only in 📦 History, with no live conversations: to unseal one, Ask a Manager'));
+    press(itemOf('SCAN01','program-unseal'));await settled('F1 Unseal');
+    check('F1: its ⋯ Unseal posts that core from this device',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'unseal',via:VIA,cores:['SCAN01']}));
+    api.inventory(true);press(lineOf('SCAN01').querySelector('.program-seal-cancel'));await settled('cancel F1 Unseal');
+    await api.setView('week');await choose('seal:sealed');
     press(itemOf('CARD17','program-seal'));await settled('C8 Seal again');
     check('C8’s Seal again is a stopped seal press',JSON.stringify(lastSeal().items)===JSON.stringify([{core:'CARD17',outcome:'stopped',clear_star:false}]));
     role.value='all';role.dispatchEvent(new w.Event('change'));await scanned();
