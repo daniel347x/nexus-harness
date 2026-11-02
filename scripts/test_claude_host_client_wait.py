@@ -120,6 +120,20 @@ def test_ctrl_c_ends_only_the_connect_wait(tmp_path):
         IPC.connect_host_socket(tmp_path / 'missing.sock', wait=True, sleep=interrupt)
 
 
+def test_required_operator_call_preserves_call_only_adapters_and_selects_the_existing_raw_transport(tmp_path):
+    calls = []
+    class PaneAdapter:
+        def call(self, method, **params):
+            calls.append((method, params))
+            return {'owned': 'pane'}
+    assert IPC.required_call(PaneAdapter(), 'launch', native_uuid='same-id') == {'owned': 'pane'}
+    assert calls == [('launch', {'native_uuid': 'same-id'})]  # transport policy never leaks to host params
+    client = IPC.Client(tmp_path / 'unused.sock')
+    client.request = lambda method, **params: calls.append((method, params)) or {'owned': 'raw'}
+    assert IPC.required_call(client, 'launch', native_uuid='same-id') == {'owned': 'raw'}
+    assert calls[-1] == ('launch', {'connect_wait': True, 'native_uuid': 'same-id'})
+
+
 @pytest.mark.parametrize('reply', [{}, {'ok': True}, {'ok': False}, {'ok': 1, 'result': 'x'}, []])
 def test_malformed_reply_never_becomes_a_definite_no_effect_refusal(reply):
     with pytest.raises(IPC.HostReplyLost, match='invalid host envelope'):

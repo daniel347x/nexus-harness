@@ -835,10 +835,44 @@ def account_admission(host, eid):
 
 
 # @beacon[
+#   id=oc-claude@_admission_after_gap,
+#   slice_labels=opc-claude-restart,opc-claude-seats,
+#   kind=ast,
+#   comment=Completes one exact pre-spawn missing-admission refusal: query the same UUID, then only if this launch or resume made no generation take one fresh admission/quota attempt. Lost replies never re-admit; a second refusal reports, with no loop or persisted ticket.,
+# ]
+def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None):
+    """§10.3a only: one completion after the host proves the expired ticket had no effect.
+
+    A resume's old ended row exists already; no result of that attempt means it still
+    names that exact, gone generation. A newer/live/unknown owner is query-only.
+    ``attempt`` is the existing owner's admission + quota + one RPC, not a replay engine.
+    """
+    try:
+        return attempt()
+    except SeatError as error:
+        if (error.lost or str(error) != f"❌ Claude host {method}: ValueError: "
+                "account admission must name this exact launch UUID"):
+            raise
+    try:
+        current = host.call('state', execution_id=eid, wait=True)
+    except SeatError as error:
+        if (error.lost or str(error) != '❌ Claude host state: ValueError: unknown exact execution ID'):
+            raise
+        current = None
+    if current is None:
+        return attempt()  # one fresh admission/quota check; any second refusal propagates
+    if (isinstance(current, dict) and previous_generation is not None
+            and current.get('execution_id') == eid and current.get('generation') == previous_generation
+            and current.get('owner') == 'gone'):
+        return attempt()  # no resumed generation was created; the ended conversation is not absent history
+    return current  # An existing generation is observed, never re-admitted or launched again.
+
+
+# @beacon[
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start after a connect-only host wait under the seat lock/account admission; a lost launch reply reads the exact allocated UUID, never relaunches. Announce then observe readiness/first-input receipts, preserving fork notice, live-count and quota rules.,
+#   comment=Start under the seat lock with an account-bound quota check; one exact pre-spawn expired-ticket refusal may complete after UUID observation with a fresh admission/check. Lost replies remain query-only. Announce then observe readiness/one input, preserving fork and quota rules.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -863,8 +897,9 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     leaves nothing launched. Only `fork_self_binding` also waits for native startup completion and may finish one
     confirmed-undelivered own-turn refusal once within the same ready budget; definite unsent failures release
     this exact fork's live-count slot. An accepted or uncertain Send never takes that path.
-    A capable host captures one account before quota admission and consumes it at launch,
-    so a concurrent default choice never checks A then launches B."""
+    A capable host captures one account before quota admission and consumes it at launch.
+    Only a proved pre-spawn expired-ticket refusal can complete once after querying this
+    UUID, with fresh admission/quota on the post-gap default; ambiguous losses never re-admit."""
     labels = _validate_launch(model=model, effort=effort, role=role, cwd=cwd, prompt=prompt,
                               system_prompt=system_prompt, context_target=context_target, labels=labels,
                               fork=fork_from is not None)
@@ -885,21 +920,27 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
         fork_from = resolve_claude_id(fork_from, host)
     if parent and is_claude_handle(parent):
         parent = resolve_claude_id(parent, host)
-    with start_lock(host), account_admission(host, eid) as admission:
-        if precheck is not None:
-            precheck(host)
-        if enforce_quota:
-            quota_guard(host, role=role, settings=settings, out=out,
-                        actual_launch={"program": program, "socket_handle": socket},
-                        **({'account': admission['account']} if admission else {}))
+    prechecked = False
+    def attempt():
+        nonlocal prechecked
+        with account_admission(host, eid) as admission:
+            if precheck is not None and not prechecked:
+                precheck(host)
+                prechecked = True
+            if enforce_quota:
+                quota_guard(host, role=role, settings=settings, out=out,
+                            actual_launch={"program": program, "socket_handle": socket},
+                            **({'account': admission['account']} if admission else {}))
+            return host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
+                             system_prompt=system_prompt, role=role, agent=agent, program=program,
+                             socket_handle=socket, parent=parent, owning_conductor=owning_conductor,
+                             context_target=context_target, labels=labels, wait=True,
+                             **({'admission_id': admission['admission_id']} if admission else {}),
+                             **({"fork_from": fork_from} if fork_from is not None else {}),
+                             **({"fork_self_binding": fork_self_binding} if fork_self_binding is not None else {}))
+    with start_lock(host):
         try:
-            record = host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
-                               system_prompt=system_prompt, role=role, agent=agent, program=program,
-                               socket_handle=socket, parent=parent, owning_conductor=owning_conductor,
-                                context_target=context_target, labels=labels, wait=True,
-                               **({'admission_id': admission['admission_id']} if admission else {}),
-                               **({"fork_from": fork_from} if fork_from is not None else {}),
-                               **({"fork_self_binding": fork_self_binding} if fork_self_binding is not None else {}))
+            record = _admission_after_gap(host, eid, 'launch', attempt)
         except SeatError as e:
             if e.lost:
                 try:
@@ -1188,7 +1229,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Required follow-up waits through pre-send host gaps on the actual live account; ended resumes use one captured admission. Preserves exact input/recovery/context policy and never repeats a possibly written Send or resume; reports the actual login.,
+#   comment=Follow-up preserves the live account and exact input/recovery/context policy. An ended resume can complete one proved expired-ticket refusal after observing no new generation, with fresh admission/quota; ambiguous replies query only. Reports the actual login and sends once.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
@@ -1200,8 +1241,10 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     Conductor writing is their addressee, and the host records them on the receipt. `switch` (switch_choice:
     {"model", "effort"}) switches the same conversation's model and/or thinking level first: planned before anything
     is resumed (plan_switch), applied once the seat is ready and verified by readback (apply_switch), then sent.
-    A live follow-up checks/reports the process account. An ended resume captures the new-work
-    default once for both guard and launch, even if the selector changes in between."""
+    A live follow-up checks/reports the process account. Each ended-resume admission pins
+    the default for its quota check and launch. Only the exact pre-spawn expired-ticket
+    refusal can complete once with a fresh admission after observing no new generation;
+    a lost/ambiguous reply only queries and never re-admits."""
     if not isinstance(prompt, str) or not prompt.strip():
         raise SeatError("❌ the follow-up message is empty")
     host = host or connect()
@@ -1283,24 +1326,26 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
             record = _await_gone(host, eid, budget=60.0, sleep=sleep, clock=clock)
         if record.get("owner") == "gone":
             out(f"↻ {eid}: its process ended (state {record.get('state')}); resuming the same conversation")
-            with account_admission(host, eid) as admission:
-                if enforce_quota:
-                    quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
-                                follow_up=True, **({'account': admission['account']} if admission else {}))
+            def attempt():
+                with account_admission(host, eid) as admission:
+                    if enforce_quota:
+                        quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
+                                    follow_up=True, **({'account': admission['account']} if admission else {}))
+                    return host.call("resume", execution_id=eid, wait=True,
+                                     **({'admission_id': admission['admission_id']} if admission else {}))
+            try:
+                _admission_after_gap(host, eid, 'resume', attempt, previous_generation=record.get('generation'))
+            except SeatError as error:
+                if not error.lost:
+                    raise
                 try:
-                    host.call("resume", execution_id=eid, wait=True,
-                              **({'admission_id': admission['admission_id']} if admission else {}))
-                except SeatError as error:
-                    if not error.lost:
-                        raise
-                    try:
-                        resumed_record = host.call('state', execution_id=eid, wait=True)
-                    except SeatError:
-                        resumed_record = None
-                    if (not isinstance(resumed_record, dict) or resumed_record.get('execution_id') != eid
-                            or resumed_record.get('generation', 0) <= record.get('generation', 0)):
-                        raise SeatError(f"❓ {eid}: resume outcome UNKNOWN; inspect this exact UUID/generation. "
-                                        "Nothing was repeated or sent", EXIT_UNKNOWN) from None
+                    resumed_record = host.call('state', execution_id=eid, wait=True)
+                except SeatError:
+                    resumed_record = None
+                if (not isinstance(resumed_record, dict) or resumed_record.get('execution_id') != eid
+                        or resumed_record.get('generation', 0) <= record.get('generation', 0)):
+                    raise SeatError(f"❓ {eid}: resume outcome UNKNOWN; inspect this exact UUID/generation. "
+                                    "Nothing was repeated or sent", EXIT_UNKNOWN) from None
             resumed = True
         elif record.get("state") != "ready":
             raise SeatError(f"❌ {eid}: state {record.get('state')} (owner {record.get('owner')}); nothing sent")

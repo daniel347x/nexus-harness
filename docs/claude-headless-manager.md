@@ -759,11 +759,18 @@ that, with the host start and recorded-operation recover commands. Ctrl-C ends t
 wait; it does not cancel or stop a worker. Generic connections never start a host. New
 Manager retains its separate cold-start path and joins an existing warm start instead.
 
-Only a failed **connect**, before any request byte could be written, is retried. Once a
+Transport retry covers only a failed **connect**, before any request byte could be written. Once a
 write may have happened, the caller reads the **same** message receipt, control ID or
 allocated launch UUID. It never sends another copy or allocates another worker to replace
 an unanswered launch. A missing receipt after a lost reply means **UNKNOWN**, not “nothing
 happened”. Keep the draft and inspect the original receipt before deciding what to do next.
+
+An account-admission ticket is held only by the host that issued it. If a restart expires
+it before launch/resume, the host's exact **pre-spawn refusal** proves nothing was created.
+The caller queries the same UUID; only when no new generation exists does it take **one**
+fresh admission and quota check and launch/resume that UUID on the post-gap default account.
+A resume's old ended conversation is retained, not mistaken for missing history. A second
+refusal reports; a lost or ambiguous reply only queries, never re-admits.
 
 The launch-readiness observer keeps its existing one-hour budget. A Send/steer already
 accepted by the host keeps its last durable receipt through a gap in the 120-second

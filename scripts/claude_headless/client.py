@@ -236,3 +236,13 @@ class Client:
             page = await self.acall('subscribe', cursor=cursor, execution_id=execution_id, limit=limit)
             cursor = page['cursor']
             yield page
+
+
+def required_call(client, method, **params):
+    """Opt a raw operator Client into waiting; existing pane/injected call adapters own their policy.
+
+    This delegates to the same single-packet transport, never another connect or replay loop.
+    """
+    if isinstance(client, Client):
+        return client.request(method, connect_wait=True, **params)
+    return client.call(method, **params)
