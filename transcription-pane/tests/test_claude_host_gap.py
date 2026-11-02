@@ -9,12 +9,14 @@ import os
 from pathlib import Path
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import claude_live as live
 from claude_headless.client import HostNotSent
 from claude_reader import ClaudeReader, ReaderError
