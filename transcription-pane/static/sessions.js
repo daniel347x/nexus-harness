@@ -4970,16 +4970,46 @@
       }
       const row=above || below;return row?{seq:row.seq,epoch:state.epoch ?? null}:null;
     }
-    // The ● beside a reply's ☆ in the conversation: shown only on a turn-final row whose item key is a finished round's
-    // read key (state.readKeys, from the last recount; a Manager conversation only): ● while unread (always shown), ○
-    // while read (on hover, as the ☆). Never changes the row's height; repainted at every recount and store notice.
+    // The ● beside a reply's ☆ in the conversation and its twin at the reply's bottom right: shown only on a turn-final row
+    // whose item key is a finished round's read key (state.readKeys, from the last recount; a Manager conversation only):
+    // ● while unread (always shown), ○ while read (on hover, as the ☆); a click on either toggles the round, and both
+    // repaint here together. The top one never changes the row's height; repainted at every recount and store notice.
     function paintRead(row) {
       const dot=row?.read;if(!dot)return;
       const entry=row.node.classList.contains('turn-final') && typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
-      const on=!!entry;if(dot.hidden===on)dot.hidden=!on;if(!on)return;
-      text(dot,entry.read?'○':'●');dot.dataset.read=String(entry.read);dot.setAttribute('aria-pressed',String(entry.read));
-      const title=entry.read?'Read: click to mark this round unread':'Unread: click to mark this round read';
-      if(dot.title!==title){dot.title=title;dot.setAttribute('aria-label',title);}
+      const on=!!entry;placeReadEnd(row,on);
+      const title=entry?.read?'Read: click to mark this round unread':'Unread: click to mark this round read';
+      for(const each of row.readEnd?[dot,row.readEnd]:[dot]) {
+        if(each.hidden===on)each.hidden=!on;if(!on)continue;
+        text(each,entry.read?'○':'●');each.dataset.read=String(entry.read);each.setAttribute('aria-pressed',String(entry.read));
+        if(each.title!==title){each.title=title;each.setAttribute('aria-label',title);}
+      }
+    }
+    // @beacon[
+    //   id=opc-pane@desktopPlaceReadEnd,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=The bottom-right twin of a reply's ● (paintRead): its room (an empty inline box as wide as the dot, sessions.css .event-read-room) goes at the very end of the reply's last line of text (readEndHost: a paragraph or heading, a list's last item, a quote's last block), so the ● takes that line's free space and the reply grows by one line only when the line has none; under a closing code block, table, board or rule it is a line of its own, never inside the scroll area. The ● itself is placed out of the flow at the right edge of the room's line, so no line above it rewraps. Out of the reply while hidden; put back after a re-render replaced the prose.,
+    // ]
+    function placeReadEnd(row,on) {
+      const room=row.readRoom;if(!room)return;
+      if(!on){room.remove();return;}
+      const host=readEndHost(row.prose),at=host || row.prose;
+      if(room.classList.contains('event-read-block')===!!host)room.classList.toggle('event-read-block',!host);
+      if(at.lastChild!==room)at.append(room);
+    }
+    // Where the reply's last line of text ends: down the last children (blank text and the room itself skipped), the block
+    // whose last content is inline (the prose itself for plain text); null when a code block, table, board or rule ends it.
+    function readEndHost(prose) {
+      for(let host=prose;;) {
+        let last=host.lastChild;
+        while(last && (last.nodeType===3?!last.data.trim():last.nodeType!==1 || last.classList.contains('event-read-room')))last=last.previousSibling;
+        if(!last)return host===prose?null:host;
+        if(last.nodeType===3 || /^(A|B|BR|CODE|DEL|EM|I|S|SPAN|STRONG)$/.test(last.tagName))return host;
+        if(/^(P|H[1-6])$/.test(last.tagName))return last;
+        if(!/^(UL|OL|LI|BLOCKQUOTE)$/.test(last.tagName))return null;
+        host=last;
+      }
     }
     function paintReads() { for(const row of state.rows.values())paintRead(row); }
     function toggleRead(row) {
@@ -5408,7 +5438,7 @@
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
+    //   comment=One conversation block's shell: its label row (role, model, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
     // ]
     function makeRow(event,epoch) {
       const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0,starData:null};
@@ -5423,10 +5453,13 @@
       const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant'});
       row.star=globalThis.opcItemStars?.button?.(()=>row.starData,'opc-star event-star') || null;
       row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.starData,noteHint,'opc-item-note-add event-note-add') || null;
-      // ● read/unread on a Manager's finished reply (paintRead), just before 📝/☆ so the ★ column never moves.
-      row.read=globalThis.opcMarks?element('button','','opc-read event-read'):null;
-      if(row.read){row.read.type='button';row.read.hidden=true;
-        row.read.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();toggleRead(row);});}
+      // ● read/unread on a Manager's finished reply (paintRead), just before 📝/☆ so the ★ column never moves; its twin at
+      // the reply's bottom right (row.readEnd in its room row.readRoom, placed by placeReadEnd): the same round, state and click.
+      const readDot=className=>{const dot=element('button','',className);dot.type='button';dot.hidden=true;
+        dot.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();toggleRead(row);});return dot;};
+      row.read=globalThis.opcMarks?readDot('opc-read event-read'):null;
+      row.readEnd=row.read && row.star?readDot('opc-read event-read event-read-end'):null;
+      row.readRoom=row.readEnd?element('span',undefined,'event-read-room'):null;if(row.readRoom)row.readRoom.append(row.readEnd);
       if(row.star)row.label.append(...(row.read?[row.read]:[]),...(row.addNote?[row.addNote]:[]),row.star);
       // The message's note, under its label (thinking blocks go in before the prose, so after it).
       row.note=globalThis.opcItemStars?.noteLine?.(()=>row.starData,noteHint,'event-note') || null;

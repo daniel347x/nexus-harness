@@ -6,7 +6,10 @@
 // kept HERE (the parent), so every page load (a reload, the other device) talks to the same "server":
 // R1 Following at the bottom while three rounds arrive leaves all three unread; R2 a jump to an unread round and scrolling
 // past its end leave it unread; R3 the state survives a reload and is seen by a second page on the same server. D1 a
-// worker's (Conductor's) conversation has no dot, nothing unread, a grey pill, and its ☆ still there. Each scenario
+// worker's (Conductor's) conversation has no dot, nothing unread, a grey pill, and its ☆ still there. B the ●'s twin at
+// each reply's bottom right: on exactly the replies with the top ●, one toggle for both, no taller reply where the last line
+// has room (after a paragraph, a list item, a heading, a quote), a line of its own under a closing code block or table and
+// where the last line runs to the right edge, over no text. Each scenario
 // starts from a fresh page and a fresh store; a failed scenario is recorded and the next one still runs.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
@@ -42,9 +45,9 @@
     const add=(kind,extra={})=>{const n=E.length,e={uuid:label+'-u'+n,recordRef:label+'-r'+n,scope:'main',seq:n,kind,status:'stored',text:'',calls:[],partial:false,time:(late?SINCE:T0)+n*10,...extra};
       if((kind==='user'||kind==='assistant')&&extra.text)e.star={key:'item:'+session+'@'+label+'-u'+n,ref:'ref-'+label+'-'+n};E.push(e);return e;};
     const reply=word=>word+' answer. '+'Words that give this reply its height on a phone screen. '.repeat(80);
-    const round=word=>{add('user',{text:'# '+word+'\nDan asks about '+word+'.'});
+    const round=(word,text=reply(word))=>{add('user',{text:'# '+word+'\nDan asks about '+word+'.'});
       for(let i=0;i<2;i++){const k=E.length;add('assistant',{calls:[{block:0,id:'c'+k,name:'Bash',callRef:'cr'+k,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});add('user',{text:''});}
-      const text=reply(word);add('assistant',{text});add('result',{text,receipt:{subtype:'success',is_error:false}});};
+      add('assistant',{text});add('result',{text,receipt:{subtype:'success',is_error:false}});};
     const keyOf=word=>E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'))?.star.key;
     return {E,session,add,round,keyOf,later(){late=true;}};};
   const ids=n=>{const id=String(n).repeat(8)+'-'+String(n).repeat(4)+'-4'+String(n).repeat(3)+'-8'+String(n).repeat(3)+'-'+String(n).repeat(12);
@@ -365,6 +368,88 @@
       await until(()=>RR.posts.length===2,'two writes',200).catch(()=>{});await sleep(60);
       check('desktop A: counting wrote nothing; only the two marks were written; no error ['+F.errors.join('; ')+'] '+JSON.stringify(RR.posts.map(b=>b.set)),
         RR.posts.length===2&&F.errors.length===0);
+    });
+
+    // ================================================================ B · the ●'s twin at each reply's bottom right
+    // Seven unread replies (after since), each ending in another kind of block, walked on each device over its own markup;
+    // each part its own scenario, so every one of them fails on the code before the twin.
+    const LONG='Words that give this reply a few full lines on a phone screen. '.repeat(6);
+    const ENDINGS={Para:'Para answer. '+LONG+'\n\nThat is all.',List:'List answer. '+LONG+'\n\n- the first point\n- the last point',
+      Head:'Head answer. '+LONG+'\n\n## A closing heading',Quote:'Quote answer. '+LONG+'\n\n> a closing quote',
+      Code:'Code answer. '+LONG+'\n\n```\nconst last = 1;\n```',Table:'Table answer. '+LONG+'\n\n| a | b |\n| --- | --- |\n| 1 | 2 |',
+      Edge:'Edge answer. '+LONG+LONG};
+    const endings=()=>{const C=fresh();for(const [word,text] of Object.entries(ENDINGS))C.round(word,text);return C;};
+    // The reply's own text rects (never a dot's), a dot's glyph, overlap, and the row measured with the room taken out and put
+    // back in the same task (nothing repaints between).
+    const textRects=(w,prose)=>{const out=[],walk=w.document.createTreeWalker(prose,w.NodeFilter.SHOW_TEXT);
+      for(let n=walk.nextNode();n;n=walk.nextNode()){if(n.parentElement.closest('button'))continue;const r=w.document.createRange();r.selectNodeContents(n);
+        out.push(...[...r.getClientRects()].filter(x=>x.width>0&&x.height>0));}return out;};
+    const glyph=(w,dot)=>{const r=w.document.createRange();r.selectNodeContents(dot);return r.getBoundingClientRect();};
+    const overlap=(a,b)=>a.left<b.right-.5&&b.left<a.right-.5&&a.top<b.bottom-.5&&b.top<a.bottom-.5,mid=r=>(r.top+r.bottom)/2;
+    const without=(w,row,room,prose)=>{const at=room.parentNode,next=room.nextSibling;room.remove();
+      const h=row.getBoundingClientRect().height,last=textRects(w,prose).at(-1);at.insertBefore(room,next);return {h,last};};
+    const bottomDot=async(name,d)=>{
+      const of=(row,selector)=>row.querySelector(selector);
+      await scenario(name+' where',async()=>{
+        const shown=n=>!!n&&!n.hidden,rows=d.rows(),tops=rows.filter(r=>shown(of(r,d.top))),ends=rows.filter(r=>shown(of(r,d.end)));
+        check(name+': the ● again at the bottom right of exactly the replies that carry the top one ('+tops.length+' and '+ends.length+'), the same glyph, inside the reply, nowhere else',
+          tops.length===10&&ends.length===10&&tops.every((r,i)=>ends[i]===r)&&rows.filter(r=>of(r,d.room)).length===10&&
+          ends.every(r=>of(r,d.end).textContent===of(r,d.top).textContent&&of(r,d.room).contains(of(r,d.end))&&of(r,d.prose).contains(of(r,d.room)))&&
+          ['Opening','Para','Edge'].map(word=>of(d.rowOf(word),d.end).textContent).join('')==='○●●');
+      });
+      await scenario(name+' toggle',async()=>{
+        const para=d.rowOf('Para'),top=of(para,d.top),end=of(para,d.end),y=para.getBoundingClientRect().top;let bubbled=0;para.addEventListener('click',()=>bubbled++);
+        end.click();await sleep(80);
+        check(name+': a tap on the bottom ● marks its round read: both ○, one write of exactly that round, no other gesture, nothing moved '+JSON.stringify(RR.posts.map(b=>b.set)),
+          d.state('Para')===true&&top.textContent==='○'&&end.textContent==='○'&&end.dataset.read==='true'&&RR.posts.length===1&&
+          JSON.stringify(RR.posts[0].set)===JSON.stringify({[d.C.keyOf('Para')]:true})&&bubbled===0&&d.quiet()&&Math.abs(para.getBoundingClientRect().top-y)<1);
+        top.click();await sleep(80);
+        check(name+': a tap on the top ○ marks it unread again: both ●, a second write',d.state('Para')===false&&top.textContent==='●'&&end.textContent==='●'&&
+          end.dataset.read==='false'&&RR.posts.length===2&&JSON.stringify(RR.posts[1].set)===JSON.stringify({[d.C.keyOf('Para')]:false}));
+      });
+      await scenario(name+' room',async()=>{
+        const fits=word=>{const row=d.rowOf(word),room=of(row,d.room),dot=of(row,d.end),prose=of(row,d.prose),host=room.parentNode;
+          const h=row.getBoundingClientRect().height,rects=textRects(d.w,prose),last=rects.at(-1),g=glyph(d.w,dot),base=without(d.w,row,room,prose);
+          return {word,host:host.tagName,grew:+(h-base.h).toFixed(2),rewrapped:!base.last||Math.abs(base.last.right-last.right)>.5||Math.abs(base.last.top-last.top)>.5,
+            line:Math.abs(mid(g)-mid(last))<=4,edge:+(host.getBoundingClientRect().right-g.right).toFixed(1),clear:rects.every(r=>!overlap(r,g))};};
+        const kinds=['Para','List','Head','Quote'].map(fits);
+        check(name+': after a paragraph, a list item, a heading and a quote the ● sits on the last line at its right edge over no text; the reply no taller, no line rewrapped '+JSON.stringify(kinds),
+          kinds.map(k=>k.host).join()==='P,LI,H2,P'&&kinds.every(k=>Math.abs(k.grew)<.5&&!k.rewrapped&&k.line&&Math.abs(k.edge)<=3&&k.clear));
+      });
+      await scenario(name+' blocks',async()=>{
+        const blocks=['Code','Table'].map(word=>{const row=d.rowOf(word),room=of(row,d.room),dot=of(row,d.end),prose=of(row,d.prose);
+          const block=prose.querySelector(word==='Code'?'pre':'table'),h=row.getBoundingClientRect().height,base=without(d.w,row,room,prose),g=glyph(d.w,dot);
+          const b=block.getBoundingClientRect(),r=row.getBoundingClientRect(),lh=parseFloat(d.w.getComputedStyle(prose).lineHeight);
+          return {word,grew:+(h-base.h).toFixed(2),lh,own:room.classList.contains(d.block)&&room.parentNode===prose&&prose.lastChild===room,
+            outside:!dot.closest('pre, table, .code-wrap'),below:g.top>=b.bottom-.5&&g.bottom<=r.bottom,edge:+(prose.getBoundingClientRect().right-g.right).toFixed(1)};});
+        check(name+': after a closing code block or table the ● has a line of its own below it at the right, outside its scroll area; the reply one line taller at most '+JSON.stringify(blocks),
+          blocks.every(k=>k.own&&k.outside&&k.below&&Math.abs(k.edge)<=3&&k.grew>0&&k.grew<=k.lh+1));
+      });
+      await scenario(name+' edge',async()=>{
+        // The last line already at the right edge: the reply narrowed a pixel at a time until its room no longer fits there.
+        const row=d.rowOf('Edge'),room=of(row,d.room),dot=of(row,d.end),prose=of(row,d.prose),host=room.parentNode,roomWidth=room.getBoundingClientRect().width;
+        let width=Math.floor(row.getBoundingClientRect().width),wrapped=false;
+        for(let i=0;i<700&&!wrapped;i++){row.style.width=(--width)+'px';wrapped=room.getBoundingClientRect().top>textRects(d.w,prose).at(-1).bottom;}
+        const h=row.getBoundingClientRect().height,base=without(d.w,row,room,prose),rects=textRects(d.w,prose),last=rects.at(-1),g=glyph(d.w,dot);
+        const free=+(host.getBoundingClientRect().right-base.last.right).toFixed(1),lh=parseFloat(d.w.getComputedStyle(host).lineHeight),edge=host.getBoundingClientRect().right-g.right;
+        row.style.width='';
+        check(name+': a reply whose last line runs to the right edge ('+free+' px free there, the room '+roomWidth+', '+width+' px wide): the ● on a line of its own at the right over no text, the reply one line taller ('+(h-base.h).toFixed(2)+', a line '+lh+'), no line above rewrapped',
+          wrapped&&free<roomWidth&&Math.abs(h-base.h-lh)<=1&&rects.every(r=>!overlap(r,g))&&g.top>=last.bottom-1&&Math.abs(edge)<=3&&
+          Math.abs(base.last.right-last.right)<.5&&Math.abs(base.last.top-last.top)<.5);
+      });
+      check(name+': no error ['+F.errors.join('; ')+']',F.errors.length===0);
+    };
+    await scenario('phone B',async()=>{
+      const C=endings();await blank();const p=await phone();await p.ready();
+      await until(()=>p.has('Edge answer')&&p.rounds().total===7,'phone endings',400);await sleep(60);
+      await bottomDot('phone B',{w:p.w,rows:()=>[...p.el('messages').querySelectorAll('.m-row')],rowOf:word=>p.rowOf(word+' answer'),state:p.state,C,
+        top:'.m-head .m-read',end:'.m-read-end',room:'.m-read-room',prose:'.m-prose',block:'m-read-block',quiet:()=>p.el('rounds').hidden});
+    });
+    await scenario('desktop B',async()=>{
+      const C=endings();await blank();const q=await desktop();await q.open('s1','Edge answer');
+      await until(()=>q.drounds().total===7,'desktop endings',400);await sleep(60);
+      await bottomDot('desktop B',{w:q.dw,rows:()=>[...q.de('history-events').querySelectorAll('.history-event')],rowOf:word=>q.drow(word+' answer'),state:q.dstate,C,
+        top:'.event-label .event-read',end:'.event-read-end',room:'.event-read-room',prose:'.event-prose',block:'event-read-block',quiet:()=>q.dpanel.hidden});
     });
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

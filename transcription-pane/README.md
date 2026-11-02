@@ -190,7 +190,8 @@ stopped updating); **Mark all read** (a Manager conversation, once its outline i
 with **Undo** in a toast for about 10 s; ✕, Escape or a click outside only close it. The Paused label carries the same
 counts (*Paused · ↑1 ↓2*). In a Manager conversation a finished reply also carries its round's **●** just before its
 📝/☆ (`paintRead`: red while unread, always shown; ○ on hover while read; a click toggles it), so the ★ column at the
-far right never moves.
+far right never moves; the same ● sits again at the reply's bottom right, in the free space at the end of its last line
+(`placeReadEnd`, as on the phone, below), toggling the same round.
 Turns are told apart: your messages green, final answers (assistant prose with no tool
 call before the next user turn) red, prose inside a tool-using round an orange bar on a
 dim red ground, tool calls a gentle blue. Hovering a block lights its left bar bright blue. Claude Code stores every tool result as a `user` record whose
@@ -3476,8 +3477,14 @@ heuristic. Claude History uses that heuristic too, closing an unfinished run at 
 an occasional merged or split Claude round is fine for this map (a split can show one extra unread round: one tap).
 **Read and unread are yours alone** (the marks layer's first kind, `static/marks.js` over `/api/marks/round-reads`,
 kept in the Manager Library's `app-marks/round-reads/`): a finished round arrives **unread** and becomes read only when
-you tap its dot (in the sheet, or the ● after its reply's ☆ in the conversation), **Mark all read**, or Undo; another
-tap makes it unread again. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
+you tap its dot (in the sheet, the ● after its reply's ☆ in the conversation, or that ●'s twin at the reply's bottom
+right), **Mark all read**, or Undo; another tap makes it unread again. **The twin at the reply's end** (2026-11-02) is
+where a long reply is finished reading: the same round, state and toggle (both repaint together), in the free space at
+the end of the reply's last line (`m.js` / `sessions.js` `placeReadEnd`: an empty room as wide as its target ends the
+last line of text, in a paragraph, heading, list item or quote, and the dot sits out of the flow over it at the right
+edge). The reply is no taller and no line rewraps; only when that last line already runs to the right edge does the
+dot take a line of its own (one line taller), as it does below a closing code block, table, board or rule (never inside
+its scroll area). On the phone its target is 40 × 34 px, lent by the row's padding; activation is a page reload. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
 switching devices never change it; it is the same in 📦 History (the same reply item keys), survives a reload, and the
 other device reads it within about 10 s. Rounds whose reply is older than the store's baseline (`since`, written the
 first time the pane served it) count as read. **Only Manager conversations have read state** (`managerChat` on the
@@ -4385,6 +4392,14 @@ A (the Programs rows' counts) on the desktop: unopened, the Manager row counts i
 and its lean outline, right after its name in the pill's red, while the Conductor row shows none and its shard is never
 read; opened, the row's count equals the pill's total; marking rounds read drops it with the pill, hidden at 0; counting
 writes nothing. A fails on the code before it (no count).
+B (the ●'s twin at the reply's bottom right, each device, over seven unread replies each ending in another block): the
+twin on exactly the replies with the top ●, the same glyph, inside the reply; a tap on it writes that round read once
+(both ○, no other gesture, nothing moved) and a tap on the top ○ unread again (both ●); after a paragraph, a list item, a
+heading and a quote on the last line at its right edge over no text, the reply no taller and no line rewrapped (its room
+taken out and put back in one task); after a closing code block or table a line of its own below it, outside its scroll
+area, at most one line taller; and a reply narrowed a pixel at a time until its last line runs to the right edge, the ●
+a line lower at the right over no text, exactly one line taller, no line above rewrapped. Every part of B fails on the
+code before it (a654dca).
 `read-aloud-next` loads the same actual pages with the actual `read-aloud.js` (every message a saved reading, one fixture
 audio element) over twenty rounds, four unread, the first above both loaded windows: in the player of a Manager's reply
 both buttons at the top, side by side, at least 44 px; Next unread playing the next unread reply and leaving the round as
