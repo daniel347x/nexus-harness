@@ -972,15 +972,13 @@ async def run(args: argparse.Namespace) -> int:
             print(f"ignition {delivery}: {detail} · status: {st}")
 
         # ---- the bind: a fresh Workflowy session, read first, one more fresh attempt on a dropped connection (bind_row)
-        if backend == "claude":
-            def compose(row_indent: str) -> str:
+        def compose(row_indent: str) -> str:
+            if backend == "claude":
                 return claude_binding(n, row_indent, sid, delivery, f"{provider}/{model_id}", args.variant)
-        else:
-            def compose(row_indent: str) -> str:
-                return (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
-                        f"# bound by oc_launch.py {today()} · title and model verified by GET · ignition {delivery}"
-                        f" · model {provider}/{model_id}"
-                        f"{(' variant ' + args.variant) if args.variant else ''}")
+            return (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
+                    f"# bound by oc_launch.py {today()} · title and model verified by GET · ignition {delivery}"
+                    f" · model {provider}/{model_id}"
+                    f"{(' variant ' + args.variant) if args.variant else ''}")
         bound, note_final, why = await bind_row(program, n, sid, compose)
         bind_field = "execution {backend: claude}" if backend == "claude" else "opencode_session_id"
         if not bound:
