@@ -226,12 +226,25 @@
               !menu(key).matches(':popover-open')&&buttons.at(-1).getAttribute('aria-label')==='Collapse entry'&&buttons[0].getAttribute('aria-label')==='Show in conversation');
           }
         }
+        if(prefix==='desktop'){
+          const row=item(message).querySelector('.opc-stars-actions'),saved=row.style.width;row.style.width='140px';
+          const buttons=[...row.querySelectorAll(':scope > button')],r=row.getBoundingClientRect();
+          record('desktop: a very narrow column retains wrapping as fallback, every label whole and contained',
+            w.getComputedStyle(row).flexWrap==='wrap'&&new Set(buttons.map(b=>Math.round(b.getBoundingClientRect().top))).size>1&&
+            buttons.every(b=>b.getBoundingClientRect().right<=r.right+1&&b.scrollWidth<=b.clientWidth+1));
+          row.style.width=saved;
+        }
         // The real native popover, not a second list mount or a portal that can outlive a rebuilt row.
-        const more=item(message).querySelector('.opc-stars-more');more.click();await sleep(5);
+        const more=item(message).querySelector('.opc-stars-more');
+        scroller.scrollTop+=Math.round(more.getBoundingClientRect().bottom-scroller.getBoundingClientRect().bottom+8);
+        more.click();await sleep(5);
         const popup=menu(message),bounds=popup.getBoundingClientRect(),buttons=[...popup.querySelectorAll('button')];
         record(prefix+': ⋯ opens Copy and Delete note in a viewport-fitted top-layer popover, each hit-testable '+JSON.stringify([bounds.left,bounds.top,bounds.right,bounds.bottom]),
           popup.matches(':popover-open')&&more.getAttribute('aria-expanded')==='true'&&buttons.map(b=>b.textContent).join('|')==='Copy|Delete note'&&
           bounds.left>=0&&bounds.right<=w.innerWidth&&bounds.top>=0&&bounds.bottom<=w.innerHeight&&buttons.every(b=>{const r=b.getBoundingClientRect();return b.contains(d.elementFromPoint(r.left+r.width/2,r.top+r.height/2));}));
+        const trigger=more.getBoundingClientRect();
+        record(prefix+': the menu opens adjacent to its ⋯, not at the page origin '+JSON.stringify({menu:[bounds.left,bounds.top,bounds.right,bounds.bottom],trigger:[trigger.left,trigger.top,trigger.right,trigger.bottom]}),
+          Math.min(Math.abs(bounds.top-trigger.bottom-4),Math.abs(trigger.top-bounds.bottom-4))<=1&&Math.abs(bounds.right-trigger.right)<=1);
         buttons[0].focus({preventScroll:true});buttons[0].dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true,cancelable:true}));
         const navigated=d.activeElement===buttons[1];buttons[1].dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
         record(prefix+': arrows reach the other menu action; Escape closes only the menu and returns focus without scrolling',navigated&&!popup.matches(':popover-open')&&d.activeElement===more&&isOpen(message)&&isOpen(peer));

@@ -817,7 +817,7 @@
   //   id=opc-pane@opcItemStars.entryMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An opened entry's ⋯ uses a native auto popover in the top layer: Copy and only with a note Delete note. Kept inside its row so removing that row on a repaint closes it without changing the list's lifecycle; outside taps and Escape dismiss natively. Fits the viewport above or below its button; arrow keys navigate its actions.,
+  //   comment=An opened entry's ⋯ uses a native auto popover in the top layer: Copy and only with a note Delete note. Kept inside its row so removing that row on a repaint closes it without changing the list's lifecycle; outside taps and Escape dismiss natively. Opens and measures synchronously to fit above or below its button before paint; arrow keys navigate its actions.,
   // ]
   function entryMenu(button, controls, doc) {
     const panel = maker(doc)('div', undefined, 'opc-stars-menu');
@@ -826,24 +826,25 @@
     button.setAttribute('popovertarget', panel.id); button.setAttribute('aria-controls', panel.id);
     button.setAttribute('aria-haspopup', 'menu'); button.setAttribute('aria-expanded', 'false'); button.setAttribute('aria-label', 'More entry actions');
     for (const control of controls) { control.setAttribute('role', 'menuitem'); panel.append(control); }
-    panel.addEventListener('beforetoggle', event => {
-      button.setAttribute('aria-expanded', String(event.newState === 'open'));
-      if (event.newState !== 'open') return;
-      // Native invocation opens after beforetoggle. Measure then, before the next paint; no timer or list repaint.
-      queueMicrotask(() => {
-        if (!panel.matches(':popover-open')) return;
-        const r = button.getBoundingClientRect(), p = panel.getBoundingClientRect(), win = doc.defaultView;
-        const viewport = win.visualViewport, left = viewport?.offsetLeft || 0, top = viewport?.offsetTop || 0;
-        const width = viewport?.width || doc.documentElement.clientWidth, height = viewport?.height || win.innerHeight;
-        panel.style.left = Math.max(left + 8, Math.min(r.right - p.width, left + width - p.width - 8)) + 'px';
-        const below = r.bottom + 4, above = r.top - p.height - 4;
-        panel.style.top = Math.max(top + 8, Math.min(below + p.height <= top + height - 8 ? below : above, top + height - p.height - 8)) + 'px';
-      });
+    panel.addEventListener('beforetoggle', event => button.setAttribute('aria-expanded', String(event.newState === 'open')));
+    const show = () => {
+      // showPopover returns with layout available. A beforetoggle microtask can run BEFORE native invocation opens it.
+      panel.showPopover({source: button});
+      const r = button.getBoundingClientRect(), p = panel.getBoundingClientRect(), win = doc.defaultView;
+      const viewport = win.visualViewport, left = viewport?.offsetLeft || 0, top = viewport?.offsetTop || 0;
+      const width = viewport?.width || doc.documentElement.clientWidth, height = viewport?.height || win.innerHeight;
+      panel.style.left = Math.max(left + 8, Math.min(r.right - p.width, left + width - p.width - 8)) + 'px';
+      const below = r.bottom + 4, above = r.top - p.height - 4;
+      panel.style.top = Math.max(top + 8, Math.min(below + p.height <= top + height - 8 ? below : above, top + height - p.height - 8)) + 'px';
+    };
+    button.addEventListener('click', event => {
+      event.preventDefault();  // this synchronous open/place owns invocation; native light-dismiss remains intact
+      if (panel.matches(':popover-open')) panel.hidePopover(); else show();
     });
     panel.addEventListener('click', () => panel.hidePopover(), true);
     button.addEventListener('keydown', event => {
       if (event.key !== 'ArrowDown') return;
-      event.preventDefault(); panel.showPopover(); controls[0]?.focus({preventScroll: true});
+      event.preventDefault(); show(); controls[0]?.focus({preventScroll: true});
     });
     panel.addEventListener('keydown', event => {
       if (event.key === 'Escape') {
