@@ -752,6 +752,7 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
     new-seat start (`{"program": …, "socket_handle": …}`, or {} when neither is known): a refusal whose blocking line
     is the five-hour window then records itself once with the host's durable Manager recovery check. It defaults to None,
     so preflight, dry-run and read-only callers never arm anything; a follow-up warning never arms either."""
+    from claude_headless.client import list_all
     settings = load_settings() if settings is None else settings
     rows = list_all(host.call) if records is None else records
     snap = quota_snapshot(rows, now, account=account)
