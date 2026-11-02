@@ -201,7 +201,42 @@
       }finally{S.order=null;off();await api.set({key:peer},true);}
     }catch(e){record(prefix+': newest write wins: '+(e.message || e),false);}
     finally{EW.opcRefineCore=realCore;EW.localStorage.removeItem('refine_anthropic_api_key');EW.localStorage.removeItem('refine_provider');if(editor())EW.opcNoteEditor.close();}
-    for(const key of keys){delete S.stars[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
+     // Both Delete note buttons, using the actual page's item store and (for Note → Delete) the actual editor. No new
+     // route: one empty-note write; a star stays starred and a retained noted entry leaves the 📝 group immediately.
+     const realConfirm=w.confirm,realEditorConfirm=EW.confirm,questions=[];let confirmed=false;
+     const confirm=question=>{questions.push(question);return confirmed;};w.confirm=confirm;EW.confirm=confirm;
+     try{
+       await api.saveNote(message,'Delete the starred note');await api.saveNote(call,'Delete the retained note');await api.set({key:call},false);
+       api.closeList();api.openList({host,scope:'all'});await open(message);await open(call);await open(peer);
+       check(prefix+': Delete note sits beside Note on starred and 📝 entries, never on an entry without a note',
+         [message,call].every(key=>item(key)?.querySelector('.opc-stars-note-edit')?.nextElementSibling?.matches('.opc-stars-note-delete'))&&
+         !item(peer).querySelector('.opc-stars-note-delete')&&item(call).dataset.noted==='true');
+       for(const key of [message,call]){
+         const before=S.posts.length,copy=S.bodies[key],reader=item(key).querySelector('.opc-stars-reading');confirmed=false;
+         item(key).querySelector('.opc-stars-note-delete').click();await sleep(5);
+         check(prefix+': '+(key===message?'starred':'noted, unstarred')+' cancelled delete changes nothing',
+           S.posts.length===before&&!!api.noteOf(key)&&item(key).querySelector('.opc-stars-reading')===reader&&questions.at(-1)==='Delete this note?');
+         confirmed=true;
+         if(key===message){
+           S.fail=1;item(key).querySelector('.opc-stars-note-delete').click();
+           await until(()=>d.querySelector('.opc-star-note')?.textContent.startsWith('Note not deleted:'),'failed delete');
+           check(prefix+': failed list delete says why and keeps the note and star',!!api.noteOf(key)&&api.isStarred(key)&&
+             /no longer where/.test(d.querySelector('.opc-star-note').textContent));
+         }
+         const posts=S.posts.length,n=questions.length;item(key).querySelector('.opc-stars-note-delete').click();await until(()=>!api.noteOf(key),'deleted note');
+         check(prefix+': '+(key===message?'starred entry keeps its star, note and Delete button gone':'noted, unstarred entry leaves the 📝 group')+' after one confirm and empty write',
+           questions.length===n+1&&S.posts.length===posts+1&&S.posts.at(-1).key===key&&S.posts.at(-1).note===''&&S.bodies[key]===copy&&
+           (key===message?api.isStarred(key)&&!!item(key)&&!note(key)&&!item(key).querySelector('.opc-stars-note-delete'):!api.isStarred(key)&&!item(key)&&!host.querySelector('.opc-stars-group')));
+       }
+       await api.saveNote(message,'Delete from the editor');await open(message);edit(message);type('unsaved edits');
+       const before=S.posts.length;confirmed=false;editor().querySelector('.opc-note-delete').click();await sleep(5);
+       check(prefix+': Note → Delete cancelled leaves the editor and note intact',!!editor()&&editor().querySelector('textarea').value==='unsaved edits'&&S.posts.length===before&&api.noteOf(message)==='Delete from the editor');
+       confirmed=true;editor().querySelector('.opc-note-delete').click();await until(()=>!editor(),'editor deleted');
+       check(prefix+': Note → Delete saves empty text, clears the draft, closes and folds just its entry, star kept',
+         S.posts.length===before+1&&S.posts.at(-1).note===''&&!api.noteOf(message)&&api.isStarred(message)&&folded(message)&&isOpen(peer)&&
+         !EW.localStorage.getItem('opc_note_draft_v1:'+message)&&questions.every(q=>q==='Delete this note?'));
+     }finally{w.confirm=realConfirm;EW.confirm=realEditorConfirm;if(editor())EW.opcNoteEditor.close();}
+     for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();
   };
   try {
@@ -420,7 +455,7 @@
     record('phone: an unstarred entry offers the short ☆ Star ['+after?.querySelector('.opc-stars-toggle')?.textContent+']',after?.querySelector('.opc-stars-toggle')?.textContent==='☆ Star');
     // Unstarred, the note stays on the entry and its Note still edits it (the store's retained entry).
     check('phone: an unstarred entry keeps its note and its Note button ['+texts(after,'.opc-stars-actions button').join('|')+']',
-      starsNote(after)==='ask about flaky tests\nand the retry count'&&texts(after,'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|☆ Star');
+       starsNote(after)==='ask about flaky tests\nand the retry count'&&texts(after,'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|Delete note|☆ Star');
     after.querySelector('.opc-stars-note-edit').click();await sleep(20);
     editor().querySelector('textarea').value='ask about flaky tests\nand the retry count\n\nstill open';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
     editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'retained note saved');await sleep(20);
@@ -437,7 +472,7 @@
       /\d+ starred · 1 noted$/.test(sheet.querySelector('.opc-stars-count')?.textContent || ''));
     await openItem(userKey);
     check('phone B: it opens its saved copy and offers Show, ⧉ Manager, Note and ☆ Star, never Unstar ['+texts(item(userKey),'.opc-stars-actions button').join('|')+']',
-      texts(item(userKey),'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|☆ Star'&&!!item(userKey).querySelector('.opc-stars-reading .opc-stars-reader'));
+       texts(item(userKey),'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|Delete note|☆ Star'&&!!item(userKey).querySelector('.opc-stars-reading .opc-stars-reader'));
     const groupFilter=sheet.querySelector('.opc-stars-filter');groupFilter.value='retry count';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
     const filtered=keys().join();groupFilter.value='five';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
     const other=keys().join()+'|'+(group()?'group':'');groupFilter.value='';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);

@@ -67,14 +67,14 @@
       at('</subject>')<at('<after>\n[USER]\nThanks.\n</after>')&&at('</after>')<at('===== YOUR TASK')&&at('<existing-note>')<0&&u.includes('the note box being empty')&&
       u.endsWith(M+'\nThe second block\'s text.')&&!u.includes('{{'));
     check('while Claude writes: the window stays open, read-only, everything else waits, the button reads Stop Claude, the status says what and how much: '+status(),
-      !!editor()&&box().readOnly&&$('.opc-note-save').disabled&&$('.opc-note-refine').disabled&&$('.opc-note-after').disabled&&$('.opc-note-ras').disabled&&
+       !!editor()&&box().readOnly&&$('.opc-note-save').disabled&&$('.opc-note-delete').disabled&&$('.opc-note-refine').disabled&&$('.opc-note-after').disabled&&$('.opc-note-ras').disabled&&
       $('.opc-note-write').textContent==='Stop Claude'&&!$('.opc-note-write').disabled&&$('.opc-note-writer-chip').disabled&&
       /Claude is writing the note \(Opus 5\.5 · medium\) with 32 KB of its conversation, \d+ KB in all/.test(status())&&holds===1&&releases===0);
     reply(M+'\n**Retry bug** fixed.\n'+M+'\nPricing still open.\n'+M+'\nDeploy on Friday.');await sleep(20);
     const rows=$$('.opc-note-block');
     check('the screen hold is let go once the blocks are back',holds===1&&releases===1);
     check('the reply\'s three blocks, each with a checkbox, none checked yet, OK counting 0 of 3; the status says it is done: '+status(),
-      !!$('.opc-note-picker')&&rows.length===3&&rows.every(r=>r.querySelector('input[type=checkbox]')&&!r.querySelector('input').checked)&&
+       !!$('.opc-note-picker')&&$('.opc-note-delete').disabled&&rows.length===3&&rows.every(r=>r.querySelector('input[type=checkbox]')&&!r.querySelector('input').checked)&&
       $('.opc-note-picker-ok').textContent==='OK · 0 of 3'&&/Claude wrote 3 blocks in \d+ s \(Opus 5\.5 · medium, with 32 KB of its conversation\)/.test(status()));
     check('each block is drawn as a note (Markdown), in the reply\'s order',rows[0].querySelector('strong')?.textContent==='Retry bug'&&rows[1].textContent.includes('Pricing still open.')&&
       rows[2].textContent.includes('Deploy on Friday.'));

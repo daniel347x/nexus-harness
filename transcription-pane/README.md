@@ -2373,7 +2373,9 @@ program ★ and trimming: a starred item never keeps its program or conversation
   list; the rounds list's press-and-hold opens a whole message in this same reader, `readWhole`). The choices are the entry's while the list is open: a repaint keeps them and each reader's scroll, and waits for
   a text selection in the list to end. Below: **Show** (in conversation); **⧉ Manager** copies a Markdown block (what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key, the
-  excerpt); **Note** opens the Edit Note window (`editNote`, below): a successful **Save** folds just that entry back to
+  excerpt); **Note** opens the Edit Note window (`editNote`, below); **Delete note**, beside it on every entry with a
+  note, asks **Delete this note?**, then saves empty text through the same note route. Declining changes nothing; a failed
+  delete says why and keeps the note. A starred item stays starred, with its saved copy untouched. A successful **Save** folds just that entry back to
   its collapsed row with the saved note under its head, on desktop and phone (its **RA&S** folds it at once, the refined
   note arriving under the head once it has saved, the entry outlined until then). Cancel, Escape or a failed save leave it
   open; other entries, their readers, the list's scroll, filter and scope stay as they were. Notes edited from elsewhere
@@ -2382,8 +2384,9 @@ program ★ and trimming: a starred item never keeps its program or conversation
   edited). A never-starred call still needs its ☆ first; re-starring brings its note back. **An unstarred item that
   still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
   `retainedNoted`, newest note first by its `noted` time, else its star's), in the same scope and text filter; it opens
-  its saved copy as any entry, with Show, ⧉ Manager, Note (edit or clear: a cleared note leaves the group) and ☆ Star
-  (restoring it exactly), never Unstar. The count line says "N starred · M noted".
+  its saved copy as any entry, with Show, ⧉ Manager, Note, Delete note and ☆ Star (restoring it exactly), never Unstar.
+  **Tap the entry's heading or plain note text first** to reach these buttons; deleting its note removes that unstarred
+  entry from the group at once. The count line says "N starred · M noted".
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   without ever changing the Send target or the draft: on `/m` another Manager opens as a viewed session (✕ returns; its
   own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
@@ -2408,7 +2411,12 @@ touches its text. **Phone:** the whole visible screen, on the same `--m-viewport
 and focus goes into the box at once so the keyboard comes up. **Desktop:** a large panel over the page. Notes are
 multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
 why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the ★ list's own Escape) and closes it
-keeping unsaved text; Ctrl/⌘+Enter saves. Unsaved text stays on that device (localStorage, per note) until Save or Cancel,
+keeping unsaved text; Ctrl/⌘+Enter saves. **Delete note** is a separate red button at the bottom, only when a saved note
+exists (not while adding a new note, even with an unsaved draft). It asks **Delete this note?**, just as the ★ list's
+button does, then calls the note's own save with empty text: success clears this device's draft, runs the caller's
+after-save step and closes the window. Declining changes nothing; a failure keeps the window, edits and reason. It waits
+while Save, Refine, RA&S or Claude runs. Both buttons use the browser's confirmation, on desktop and phone alike.
+Unsaved text stays on that device (localStorage, per note) until Save, Delete note or Cancel,
 and the next open offers it back, saying so. A caller's after-save step (`open`'s `afterSave`: the ★ list's Note folds its
 entry, a whole read's 📝/✎ close that full view) runs once Save has succeeded, never on Cancel, Escape or a failure.
 
@@ -4152,7 +4160,10 @@ the last* and ✕, All ⇄ ★ Saved kept per device, opening a saved view, ↻ 
 editor page or around the Programs frame over the whole visible screen, redraws while it is open, Save end to end with a
 read started before the save unable to bring the old note back, nor one sent while a save is on its way, an empty note
 clearing it) and RA&S's outline on the session row (a dim line for a first note, through a redraw, the done cue, a failure). `note-editor` checks the window
-alone: open, Save, a failed save, Cancel, Escape heard first, unsaved text kept and offered back, removed on close, the
+ alone: open, Save, a failed save, Cancel, Escape heard first, unsaved text kept and offered back, removed on close;
+ Delete note on the desktop panel and phone sheet (item, session and saved-view callers): confirm declined changes nothing,
+ accepted saves empty text once, failure keeps edits and draft, success clears the draft and runs afterSave once, hidden
+ for a new note even with a restored draft, disabled while saving/refining/RA&S/Claude; the
 phone's viewport values, and Refine on the selection, the whole note and After --- (the exact request: a note opened with no
 context, NOTE MODE alone; an item's note with its own conversation read once, the block order, the cache breakpoint
 at the noted item, the status line's size, the item without its conversation, a failed read falling back, Cancel during
@@ -4448,8 +4459,11 @@ string a document block, Pretty and Raw, Wrap, the choice and a reader's scroll 
 selection holding the repaint) and ⤢ Expand (full screen, the same choices, Escape and Close closing only it),
 ⧉ Manager, a note, Unstar kept listed and ☆ Star without a ref; the list reopened keeps an unstarred noted item under
 📝 Noted, not starred after the stars (its saved copy, Show · ⧉ Manager · Note · ☆ Star and no Unstar, the filter
-reaching its note, "N starred · 1 noted"), and ☆ Star from there restores it (B: fails on the code before it, which
-drops it); Show in conversation for a missing item says so and flashes nothing, for
+ reaching its note, "N starred · 1 noted"), and ☆ Star from there restores it (B: fails on the code before it, which
+ drops it); Delete note beside Note on starred and 📝 entries, absent without a note, on desktop, phone and the Programs
+ frame: cancelled confirm changes nothing, accepted writes empty text once (star kept, unstarred entry leaves the 📝 group),
+ a failed delete keeps the note with its reason, and Note → Delete uses the same confirm and closes/folds after success;
+ Show in conversation for a missing item says so and flashes nothing, for
 another Manager opens it as a viewed session at exactly the starred row with the selection, saved target and draft
 unchanged; a History-set position opened live, an already-on-screen Claude trim tombstone opening History before
 `prunedAt` is filled, live row 443 opened at History row 230 from the ★ list, and an OpenCode History tool's own bar;

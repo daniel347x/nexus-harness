@@ -8,7 +8,7 @@
  * Unsaved text stays on this device (localStorage, one entry per note key) until Save or Cancel: Escape, a reload or a
  * closed page keeps it, and the next open offers it back. Save calls the caller's save(text) (a session note posts
  * /api/session-notes, a starred item's /api/item-stars), then its afterSave; a failure keeps the window open with the
- * text and says why.
+ * text and says why. Delete note asks once, then saves empty text through that same path; it is offered only for a saved note.
  * Refine cleans the note (the selection, or the whole note; After --- the part after the last --- line) with this
  * browser's Refine settings and prompts (opcRefineCore) and, as read-only context, for a starred item's note (open's
  * context.item) the item and its own conversation, for a session's note (context.session) that session's whole
@@ -176,7 +176,7 @@
     if (busy) open.menu(false);
     open.undo.hidden = !open.undoState || running || writing;
     open.undo.textContent = open.undoState?.redo ? 'Redo' : 'Undo';
-    open.saveButton.disabled = busy; open.box.readOnly = busy;
+    open.saveButton.disabled = busy; open.deleteButton.disabled = busy; open.box.readOnly = busy;
     if (open.write) {
       open.write.textContent = open.writing ? 'Stop Claude' : '✍️ Claude writes it';
       open.write.disabled = running || open.saving || !!open.picker; open.writerChip.disabled = writing;
@@ -501,11 +501,13 @@
     else say(open, u.redo ? 'The text from before Refine is back; Redo brings the refined text back.' : 'The refined text is back.');
   }
 
-  async function save(open) {
+  // Save and confirmed Delete note share the caller's save path and successful-close lifecycle. An explicit empty text
+  // deletes without replacing the box (or its device draft) before success, so a failed delete keeps the edits intact.
+  async function save(open, text = open.box.value) {
     if (open.saving || open.run || open.writing || open.picker) return false;
     open.saving = true; paintButtons(open); say(open, 'Saving…');
     try {
-      const ok = await open.saver(open.box.value);
+      const ok = await open.saver(text);
       if (ok === false) throw new Error('not saved');
       try { open.afterSave?.(); } catch (e) { console.error('note after-save', e); }
       if (current !== open) return true;
@@ -524,7 +526,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, then (only when it has such a subject) the ✍️ Claude writes it button with its model and thinking chip (writeNote, its settings kept on this device), a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, Cancel · RA&S (its menu: Refine, then Save · After ---, then Save; refineAndSave) · Save; focus goes into the box at once so the phone's keyboard comes up. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. Escape is heard first (window capture, before the page's own Escape) and closes Claude's block picker, else RA&S's menu, else the window keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success, then the caller's afterSave runs (RA&S's background close runs it at once). A note whose Refine & Save is still running in the background does not open: a note over the page says so. Removed on close; never hidden over the page.,
+   //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, then (only when it has such a subject) the ✍️ Claude writes it button with its model and thinking chip (writeNote, its settings kept on this device), a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, a separate destructive Delete note (only for saved text), Cancel · RA&S (its menu: Refine, then Save · After ---, then Save; refineAndSave) · Save; focus goes into the box at once so the phone's keyboard comes up. Delete note uses the ★ list's same browser confirm, then save('') through the caller's save path: success clears the device draft, runs afterSave and closes as Save does; decline changes nothing, failure keeps the window and its text with the reason. Delete waits while Save, Refine, RA&S or Claude runs. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. Escape is heard first (window capture, before the page's own Escape) and closes Claude's block picker, else RA&S's menu, else the window keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success (the caller's afterSave runs on success; RA&S's background close runs it at once). A note whose Refine & Save is still running in the background does not open: a note over the page says so. Removed on close; never hidden over the page.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, save: saver, afterSave = null } = args || {};
@@ -587,6 +589,8 @@
     const afterButton = button('After ---', 'opc-note-after', 'Clean up only the part after the last --- line (or the selection)');
     const undoButton = button('Undo', 'opc-note-undo', 'Put back the text from before the last Refine (once more brings the refined text back)');
     const cancel = button('Cancel', 'opc-note-cancel', 'Close without saving; unsaved text is dropped');
+    const deleteButton = button('Delete note', 'opc-note-delete', 'Delete the saved note after confirmation (saves an empty note)');
+    deleteButton.hidden = !saved.trim();
     // RA&S, the main box's Refine & Send for a note: its two choices over it, as the main box's menu.
     const rasButton = button('RA&S', 'opc-note-ras', 'Refine or After ---, then Save: one tap refines, then saves once Refine has applied its result; ' +
       'the window closes at once and the note is refined and saved in the background (its text stays on this device until it has saved). Nothing is saved if Refine fails or is cancelled.');
@@ -599,17 +603,17 @@
     rasMenu.append(rasRefine, rasBreak); rasSlot.append(rasMenu, rasButton);
     const saveButton = button('Save', 'opc-note-save', 'Save this note (an empty note removes it)');
     undoButton.hidden = true;
-    tools.append(refineButton, afterButton, undoButton); end.append(cancel, rasSlot, saveButton); actions.append(tools, end);
+    tools.append(refineButton, afterButton, undoButton); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);
     panel.append(box, status, actions); layer.append(panel);
     // saver: the caller's save(text), afterSave its own step once saved; saveButton: the window's Save; args: how it was
     // opened (a stopped background Refine & Save's Open brings it back).
     const state = { key: typeof key === 'string' && key ? key : null, context: noteContext, conversation: null, saved, saver, afterSave: typeof afterSave === 'function' ? afterSave : null,
       name, args: { title, subtitle, text: saved, key, context, save: saver }, layer, box, status, count: counter,
-      refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, run: null, saving: false, undoState: null, selection: null,
+      refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, deleteButton, run: null, saving: false, undoState: null, selection: null,
       write: writeButton, writerChip, writerPanel, writing: null, picker: null, opener: document.activeElement };
     state.menu = show => { rasMenu.hidden = !show; rasButton.setAttribute('aria-expanded', String(!!show)); };
     // The window's buttons never take focus from the box (the text box's guard): the iOS keyboard and the selection stay.
-    for (const b of [refineButton, afterButton, undoButton, cancel, rasButton, rasRefine, rasBreak, saveButton]) b.addEventListener('pointerdown', event => event.preventDefault());
+    for (const b of [refineButton, afterButton, undoButton, cancel, deleteButton, rasButton, rasRefine, rasBreak, saveButton]) b.addEventListener('pointerdown', event => event.preventDefault());
     refineButton.addEventListener('click', () => void refine(state, 'whole'));
     afterButton.addEventListener('click', () => void refine(state, 'break'));
     undoButton.addEventListener('click', () => undo(state));
@@ -620,6 +624,7 @@
     // A press anywhere else in the window closes the menu.
     layer.addEventListener('pointerdown', event => { if (!rasMenu.hidden && !rasSlot.contains(event.target)) state.menu(false); }, true);
     saveButton.addEventListener('click', () => void save(state));
+    deleteButton.addEventListener('click', () => { if (!deleteButton.disabled && !deleteButton.hidden && globalThis.confirm('Delete this note?')) void save(state, ''); });
     if (writeButton) {
       writeButton.addEventListener('pointerdown', event => event.preventDefault());
       writeButton.addEventListener('click', () => void writeNote(state));

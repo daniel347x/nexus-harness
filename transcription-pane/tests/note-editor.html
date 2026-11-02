@@ -52,7 +52,7 @@
     // ---- a failed save keeps the window open with the text and says why; while saving the box is read-only
     let finish;answer=()=>new Promise((resolve,reject)=>{finish={resolve,reject};});
     type('kept after a failure');tap($('.opc-note-save'));await sleep(5);
-    check('while saving, the box is read-only and Save is disabled',box().readOnly&&$('.opc-note-save').disabled&&/Saving/.test(status()));
+     check('while saving, the box is read-only and Save and Delete note are disabled',box().readOnly&&$('.opc-note-save').disabled&&$('.opc-note-delete').disabled&&/Saving/.test(status()));
     finish.reject(new Error('disk full'));await sleep(10);
     check('a failed save keeps the window open with the text and says why',!!editor()&&box().value==='kept after a failure'&&/Not saved: disk full/.test(status())&&
       $('.opc-note-status').dataset.error==='true'&&!box().readOnly&&!$('.opc-note-save').disabled);
@@ -111,7 +111,7 @@
       !whole.user.includes('<chat-history>')&&!whole.user.includes('<noted-item>')&&whole.user.includes('===== NOTE MODE')&&/one of his sessions/.test(whole.user)&&
       /\(no conversation context\)/.test(status()));
     check('while it runs the box is read-only, its button reads Cancel Refine, After --- and Save wait',box().readOnly&&$('.opc-note-refine').textContent==='Cancel Refine'&&
-      $('.opc-note-after').disabled&&$('.opc-note-save').disabled&&/Refining the whole note/.test(status()));
+       $('.opc-note-after').disabled&&$('.opc-note-save').disabled&&$('.opc-note-delete').disabled&&/Refining the whole note/.test(status()));
     calls[0].resolve({text:'So this is the note.\n'});await sleep(5);
     check('the result replaces the note, Undo appears, the max-thinking reminder shows in red',box().value==='So this is the note.'&&!box().readOnly&&
       !$('.opc-note-undo').hidden&&$('.opc-note-undo').textContent==='Undo'&&/Refined the whole note/.test(status())&&$('.opc-note-warn')?.textContent==='Reminder: you are currently set to max');
@@ -405,8 +405,51 @@
       check('an unsubscribed listener hears nothing more',heard.length===before&&E.status('item:st-d')==='done');
       await sleep(1700);
     });
-    globalThis.fetch=realFetch;clearToasts();
-    localStorage.clear();
+     globalThis.fetch=realFetch;clearToasts();
+     // Delete note shares Save's lifecycle with explicit empty text, not the box's unsaved edits. Generic callers
+     // (item, session, saved view), on the desktop panel and phone sheet; confirm is the only question.
+     const realConfirm=globalThis.confirm,questions=[];let confirmed=false;
+     globalThis.confirm=question=>{questions.push(question);return confirmed;};
+     try{
+       for(const sheet of [false,true]){
+         E.configure({sheet});
+         for(const key of ['item:delete','session:delete','view:delete']){
+           const writes=[];let after=0,finishDelete;
+           E.open({title:'Delete a note',text:'saved note',key,save:text=>{writes.push(text);return new Promise((resolve,reject)=>{finishDelete={resolve,reject};});},afterSave:()=>after++});
+           type('unsaved edits');const draft=localStorage.getItem('opc_note_draft_v1:'+key),questionCount=questions.length;
+           const del=$('.opc-note-delete');
+           check(`${sheet?'phone':'desktop'} ${key}: Delete note is a separate bottom action, and its press keeps the box focus`,
+             !del.hidden&&del.textContent==='Delete note'&&del.parentNode===$('.opc-note-actions')&&press(del));
+           confirmed=false;tap(del);await sleep(5);
+           check(`${sheet?'phone':'desktop'} ${key}: declining confirm changes nothing (no save, afterSave or draft change)`,
+             questions.length===questionCount+1&&questions.at(-1)==='Delete this note?'&&writes.length===0&&after===0&&
+             !!editor()&&box().value==='unsaved edits'&&localStorage.getItem('opc_note_draft_v1:'+key)===draft);
+           confirmed=true;tap(del);await sleep(5);tap(del);
+           check(`${sheet?'phone':'desktop'} ${key}: accepting writes empty text once, all save controls wait, no second confirm`,
+             writes.length===1&&writes[0]===''&&del.disabled&&$('.opc-note-save').disabled&&$('.opc-note-refine').disabled&&$('.opc-note-ras').disabled&&
+             box().readOnly&&after===0&&questions.length===questionCount+2);
+           finishDelete.reject(new Error('delete disk full'));await sleep(5);
+           check(`${sheet?'phone':'desktop'} ${key}: failed delete stays open with the reason, unsaved edits and draft intact`,
+             !!editor()&&box().value==='unsaved edits'&&/Not saved: delete disk full/.test(status())&&$('.opc-note-status').dataset.error==='true'&&
+             !del.disabled&&!box().readOnly&&after===0&&localStorage.getItem('opc_note_draft_v1:'+key)===draft);
+           tap(del);await sleep(5);finishDelete.resolve(true);await sleep(5);
+           check(`${sheet?'phone':'desktop'} ${key}: success clears the device draft, runs afterSave once and closes`,
+             !editor()&&after===1&&writes.join('|')==='|'&&!localStorage.getItem('opc_note_draft_v1:'+key));
+         }
+         E.open({title:'New note',text:'',key:'new-note',save:()=>true});type('only a draft');E.close();
+         E.open({title:'New note',text:'',key:'new-note',save:()=>true});
+         const before=questions.length;tap($('.opc-note-delete'));
+         check(`${sheet?'phone':'desktop'}: no Delete note for a new note, even with a restored device draft`,
+           $('.opc-note-delete').hidden&&box().value==='only a draft'&&questions.length===before);
+         tap($('.opc-note-cancel'));
+       }
+       // RA&S's in-window fallback holds Delete note too; background RA&S already prevents reopening that same note.
+       E.open({title:'keyless',text:'um saved note',save:()=>true});ras('refine');await sleep(5);
+       const before=questions.length;tap($('.opc-note-delete'));
+       check('RA&S in the window: Delete note waits without asking or saving',$('.opc-note-delete').disabled&&questions.length===before);
+       tap($('.opc-note-ras'));await sleep(5);tap($('.opc-note-cancel'));
+     }finally{globalThis.confirm=realConfirm;E.close();E.configure({sheet:false});}
+     localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

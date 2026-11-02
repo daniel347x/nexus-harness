@@ -751,7 +751,7 @@
     // 📝 Noted, not starred: unstarred items whose note lives on, under their own heading after the stars.
     if (noted.length) {
       const head = el('li', '📝 Noted, not starred · ' + noted.length, 'opc-stars-group');
-      head.title = 'Items you unstarred that still carry a note: open one for its saved copy, Show, Note, or ☆ Star to restore it exactly';
+      head.title = 'Items you unstarred that still carry a note: tap an entry for its saved copy, Note, Delete note, or ☆ Star to restore it exactly';
       fragment.append(head);
       for (const [key, entry] of noted) fragment.append(listItem(key, entry, el, doc, true));
     }
@@ -765,7 +765,8 @@
       'Nothing starred in this conversation yet. Tap ☆ on a message or tool bar to star it.' : list.scope === 'program' ?
       'Nothing starred in this program yet.' : 'Nothing starred yet. Tap ☆ on a message or tool bar to star it.';
   }
-  // noted: an entry of the 📝 group (unstarred, its note kept): offered ☆ Star, never Unstar.
+  // noted: an entry of the 📝 group (unstarred, its note kept): offered ☆ Star, never Unstar. Every noted entry's opened
+  // actions include Delete note beside Note: the editor's same confirm, then the existing saveNote(key, '') and repaint.
   function listItem(key, entry, el, doc, noted = false) {
     const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
     li.dataset.key = key; li.dataset.kind = entry.kind || 'message'; if (off) li.dataset.unstarred = 'true'; if (open) li.dataset.open = 'true';
@@ -818,6 +819,13 @@
       editNote(key, entry, () => { if (list === opened) { opened.open.delete(key); paintList(true); } });
     },
       (note ? 'Edit your note' : 'Add a note') + ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
+    if (note) act('Delete note', 'opc-stars-note-delete', async event => {
+      if (!globalThis.confirm('Delete this note?')) return;
+      const button = event.currentTarget; button.disabled = true;
+      try { await saveNote(key, ''); }
+      catch (e) { showNote('Note not deleted: ' + (e.message || 'unknown error'), true); }
+      finally { button.disabled = false; }
+    }, 'Delete this note after confirmation; its star and saved copy stay as they are');
     act(off ? '☆ Star' : '★ Unstar', 'opc-stars-toggle', () => {
       if (off) void set({key}, true).then(ok => { if (ok && list) { list.gone.delete(key); paintList(); } });
       else { list.gone.set(key, entry); void set({key}, false); }
@@ -829,7 +837,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first, then a 📝 Noted, not starred group under the same scope and filter (scoped: the unstarred entries that still carry a note, from the reply's retainedNoted, newest note first; each opens its saved copy as any entry, with Show, ⧉ Manager, Note and ☆ Star restoring it exactly, never Unstar; clearing its note drops it); each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and rendered as Markdown (renderNote; under the head, outside its button: links open, text selects, a plain tap toggles the entry). A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; successful Save folds just that entry with its note showing, Cancel/Escape/failure leave it open; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). An entry whose note an RA&S is refining and saving in the background is outlined (data-note-pending from the Edit Note window's status; done briefly once saved). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
+   //   comment=The one ★ Starred list for the desktop pop-over and phone sheet: This conversation / This program / All, a text filter, newest stars first, then 📝 Noted, not starred (scoped: retainedNoted entries still carrying a note, newest note first). A head or plain note tap opens its savedReader (the inspector's reader, toggles, Copy and Expand) and actions: Show read-only, ⧉ Manager, Note (editNote; successful Save folds only that entry, RA&S at once; Cancel/Escape/failure leave it open), Delete note beside Note wherever a note exists (the editor's same browser confirm, then saveNote with empty text; a star stays starred, a 📝 entry leaves its group), and Unstar (kept listed until close) or Star restoring the exact retained copy. Notes show whole as Markdown outside the head button, links open and text selects. RA&S's pending/done outline follows the editor's status. Repaints on index changes, never under a press or text selection; each opened reader is built once and moved through repaints, its choices and scroll kept.,
   // ]
   function openList({host, scope = 'all', here = null, show = null, onClose = null} = {}) {
     if (!host) return false;
