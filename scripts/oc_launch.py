@@ -242,18 +242,26 @@ def claude_binding(n: int, row_indent: str, eid: str, delivery: str, model_ref: 
 
 
 def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) -> tuple:
-    """(host, {cc-id: record} or None, problem or None). `required` (a Claude launch): any failure raises SeatError.
-    Otherwise a missing host socket file means no Claude session can exist ({}), and a host that does not answer is
-    (None, None, why): the caller decides what an unknown answer means."""
+    """(host, {cc-id: record} or None, problem or None). `required` (a Claude launch): any failure raises SeatError,
+    and a host that is restarting is waited out (§10.2, no elapsed cutoff) — explicitly, on a supplied host too.
+    Otherwise the read is ONE fast attempt and every failure, including a missing socket, is `(None, None, reason)`:
+    an absent or unreachable host is UNKNOWN, never proof that no Claude record exists."""
+    wait = bool(required)
     try:
-        from claude_headless.client import list_all
-        host = host or oc_claude.connect(require_seats=required)
-        return host, {r.get("execution_id"): r for r in list_all(host.call)}, None  # every record: registry ids and title clashes
+        host = host or oc_claude.connect(require_seats=required, wait=wait)
     except oc_backend.SeatError as e:
         if required:
             raise
-        if not oc_backend.host_socket().exists():
-            return None, {}, None
+        return None, None, str(e).splitlines()[0][:200]
+    try:
+        from claude_headless.client import list_all
+
+        def call(method, **params):      # the caller's policy, explicit — a supplied host may carry the other one
+            return host.call(method, wait=wait, **params)
+        return host, {r.get("execution_id"): r for r in list_all(call)}, None  # every record: registry ids and title clashes
+    except oc_backend.SeatError as e:
+        if required:
+            raise
         return None, None, str(e).splitlines()[0][:200]
 
 

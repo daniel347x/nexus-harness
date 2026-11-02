@@ -264,7 +264,8 @@ const phoneManager = (() => {
     const controller = new AbortController(), cancel = () => controller.abort();
     signal?.addEventListener('abort',cancel,{once:true});
     if (signal?.aborted) cancel();
-    const timer = setTimeout(cancel,budget);
+    // budget null sets no browser timer: an unjournaled required POST the server waits out a host restart for.
+    const timer = budget === null ? null : setTimeout(cancel,budget);
     try {
       const response = await fetch(url,{method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal:controller.signal,
         ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
@@ -325,6 +326,21 @@ const phoneManager = (() => {
   }
   function guard(witness,text) { if (!unchanged(witness,text)) throw new Error('Manager or text changed; message not sent, draft kept'); }
   const delay = ms => new Promise(resolve=>setTimeout(resolve,ms));
+  // @beacon[
+  //   id=opc-pane@phoneStateThroughGap,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The read-only preflight of a required Send or control: repeats while the host cannot answer (HTTP 502 or an expired read), with no elapsed cutoff, and check throws the moment the text or Manager moves. Polling stays on one fast request; no POST ever comes through here.,
+  // ]
+  async function stateThroughGap(t, check) {
+    for (;;) {
+      check();
+      try { return envelope(await request('/api/claude/state?'+query(t)),t); }
+      catch (e) { if (e.status !== 502 && e.name !== 'AbortError') throw e; }
+      notice('Waiting for the Claude host · nothing sent yet · choosing another Manager cancels this');
+      await delay(2000);
+    }
+  }
   // The desktop's PaneActivity lease (app.js paneActivity), on the phone: a sendBeacon lease so `start.sh restart`
   // waits for work the server cannot see between journal and receipt (and a Refine's provider call). Fire-and-forget;
   // it never delays or fails the work, and the tab closing drops the lease.
@@ -2696,7 +2712,7 @@ const phoneManager = (() => {
   async function reconnect(t, witness, original) {
     notice('Reconnecting to '+t.title+'…',false,'status',true);
     let record;
-    try { record=await request('/api/claude/reconnect',identity(t),{budget:60000}); }
+    try { record=await request('/api/claude/reconnect',identity(t),{budget:null}); }
     catch (e) {
       if (!REFUSED.has(e.status)) await phoneLoadManagers(); // Lost reconnect is not a Send. Rediscover; no automatic reconnect/Send retry.
       throw e;
@@ -2730,7 +2746,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send of one draft (the box's, or R&S's own in the background, by id) clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). It always goes to the selected Manager, from every view and while Chat shows a viewed session (the target chip says so). R&S calls it chained after its applied Refine. Its progress notes (reconnecting, waiting for readiness, the receipt's accepted/delivered) are quiet, logged without a toast: the text box shows the Send on its way until its receipt (sendCue, from that same hold); every refusal and failure still toasts.,
+  //   comment=Deliberate Send of one draft (the box's, or R&S's own in the background, by id) clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). It always goes to the selected Manager, from every view and while Chat shows a viewed session (the target chip says so). R&S calls it chained after its applied Refine. Its progress notes (reconnecting, waiting for readiness, the receipt's accepted/delivered) are quiet, logged without a toast: the text box shows the Send on its way until its receipt (sendCue, from that same hold); every refusal and failure still toasts. Its state preflight waits out a host gap (stateThroughGap); a POST is never repeated.,
   // ]
   async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null) {
     // Always the selected Manager (state.target): a viewed session never receives Send, and never stops one either.
@@ -2748,8 +2764,7 @@ const phoneManager = (() => {
     state.sending=true; renderState();
     try {
       if (reconnectable(t)) t=await reconnect(t,witness,original);
-      guard(witness,original);
-      const data=envelope(await request('/api/claude/state?'+query(t)),t);
+      const data=await stateThroughGap(t,()=>guard(witness,original));
       guard(witness,original);
       if (data.source !== 'host' || data.role !== 'Manager') throw new Error('Host Manager authority missing');
       t={...t,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
@@ -3418,7 +3433,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneInterrupt,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The composer menu's no-confirm emergency Interrupt for a Claude Manager: fresh state and exact selected Manager/generation, one saved native control intent, existing receipt polling (replied is acknowledged, not background settlement), timestamped status and normal refresh. Never reconnects/closes a session or changes the draft; Send stays independent. A selected OpenCode Manager takes phoneInterruptOpenCode instead (one native interrupt, no idle gate).,
+  //   comment=The composer menu's no-confirm emergency Interrupt for a Claude Manager: fresh state and exact selected Manager/generation, one saved native control intent, existing receipt polling (replied is acknowledged, not background settlement), timestamped status and normal refresh. Never reconnects/closes a session or changes the draft; Send stays independent. A selected OpenCode Manager takes phoneInterruptOpenCode instead (one native interrupt, no idle gate). Its state preflight waits out a host gap (stateThroughGap); a POST is never repeated.,
   // ]
   async function phoneInterrupt() {
     setMoreMenu(false);
@@ -3431,9 +3446,12 @@ const phoneManager = (() => {
     let op, posted=false;
     state.interruptSending=true; renderInterrupt();
     try {
-      const data=envelope(await request('/api/claude/state?'+query(t)),t);
-      if (state.selectionRevision !== revision || state.target?.targetRef !== t.targetRef || state.target?.generation !== t.generation)
-        throw new Error('selected Manager changed; Interrupt not submitted');
+      const unmoved=()=>{
+        if (state.selectionRevision !== revision || state.target?.targetRef !== t.targetRef || state.target?.generation !== t.generation)
+          throw new Error('selected Manager changed; Interrupt not submitted');
+      };
+      const data=await stateThroughGap(t,unmoved);
+      unmoved();
       if (data.source !== 'host' || data.role !== 'Manager') throw new Error('host Manager authority missing');
       state.target={...t,capabilities:data.capabilities,lifecycle:data.lifecycle,liveState:data.liveState,liveStateAt:Date.now()}; renderState(data);
       if (!writable(state.target) || !busy(data.liveState)) return notice('Nothing to interrupt: the Manager is idle.');
@@ -3591,8 +3609,9 @@ const phoneManager = (() => {
   async function phoneControl(tune, operation, value) {
     const t={...tuneRow(tune)};
     if (!registered(t)) throw new Error('this Manager is no longer listed');
-    const data=envelope(await request('/api/claude/state?'+query(t)),t);
-    if (state.tune !== tune) throw new Error('sheet closed');
+    const open=()=>{ if (state.tune !== tune) throw new Error('sheet closed'); };
+    const data=await stateThroughGap(t,open);
+    open();
     if (data.source !== 'host' || data.role !== 'Manager') throw new Error('host Manager authority missing');
     tune.data=data;
     if (!writable({...t,capabilities:data.capabilities})) throw new Error('its controls are not available ('+(data.lifecycle || 'not ready')+')');
@@ -3616,7 +3635,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneApplyTune,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The sheet's Apply for a Claude Manager: the changed model and/or thinking as the desktop's set_model / apply_effort controls (model first; thinking only once the model is verified applied), each after a fresh not-busy state read with its requestId saved before the POST; the sheet reports applied only from the host's readback, pending ones are polled by receipt. An OpenCode sheet takes applyOcTune (one catalog model+variant intent, no busy refusal).,
+  //   comment=The sheet's Apply for a Claude Manager: the changed model and/or thinking as the desktop's set_model / apply_effort controls (model first; thinking only once the model is verified applied), each after a fresh not-busy state read with its requestId saved before the POST; the sheet reports applied only from the host's readback, pending ones are polled by receipt. An OpenCode sheet takes applyOcTune (one catalog model+variant intent, no busy refusal). Each state preflight waits out a host gap (stateThroughGap); a POST is never repeated.,
   // ]
   async function phoneApplyTune() {
     const tune=state.tune; if (!tune || tune.busy) return;
@@ -3679,7 +3698,7 @@ const phoneManager = (() => {
   // adoptLaunchedManager), phone-sized: the same defaults route, the same one launch request and
   // reply checks, the same lost-reply rule. The new Manager is selected in the chip row as soon as
   // the list carries it, before it has any message; the first Send waits for it to be ready.
-  const LAUNCH_MS=150000, LAUNCH_WATCH_MS=10*60*1000;
+  const LAUNCH_WATCH_MS=10*60*1000;
   const ocLaunch={models:[],agents:[],agent:'manager',mcp:null,loaded:false,reading:false,error:null};
   // The choices stay in the launch's box after it closes; its status lives outside both boxes.
   function newStatus(value, error=false) { notice(value,error,$('new-choices')?.parentNode === $('sub-choices-slot') ? 'sub-status' : 'new-status'); }
@@ -3801,7 +3820,7 @@ const phoneManager = (() => {
     if (opening) launch.opening=opening;
     newStatus('Starting '+name+' …'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     try {
-      const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort},{budget:LAUNCH_MS});
+      const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort},{budget:null});
       if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
       launch.phase='waiting';
       newStatus(name+' started'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+' · selecting it…');
@@ -4068,10 +4087,10 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSendOpening,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The first message of a phone ＋ New Manager / ↳ launch, never the draft: waits for the new Claude Manager's native input (every 2 s, up to the launch watch), then one journaled host Send as phoneSend journals one; its ACK clears nothing. Choosing another Manager first cancels it; a refusal hands the text to an empty draft.,
+  //   comment=The first message of a phone ＋ New Manager / ↳ launch, never the draft: waits for the new Claude Manager's native input (every 2 s, up to the launch watch), then one journaled host Send as phoneSend journals one; its ACK clears nothing. Choosing another Manager first cancels it; a refusal hands the text to an empty draft. A host gap restarts its readiness watch rather than spending it.,
   // ]
   async function phoneSendOpening(executionId, text) {
-    const started=Date.now();
+    let started=Date.now();
     for (;;) {
       if (state.selected !== executionId) return openingNotSent(executionId,text,'you chose another Manager first');
       let t=state.target;
@@ -4082,7 +4101,10 @@ const phoneManager = (() => {
             t={...t,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
             if (writable(t)) { state.target=t; renderState(data); return postOpening(t,text); }
           }
-        } catch (e) { if (REFUSED.has(e.status)) return openingNotSent(executionId,text,e.message); }
+        } catch (e) {
+          if (REFUSED.has(e.status)) return openingNotSent(executionId,text,e.message);
+          if (e.status === 502 || e.name === 'AbortError') started=Date.now();  // a host gap is not a slow start
+        }
       }
       if (Date.now()-started > LAUNCH_WATCH_MS) return openingNotSent(executionId,text,'it was not ready after ten minutes');
       await delay(2000);

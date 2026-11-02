@@ -1879,7 +1879,7 @@ async function launchNewManager(given={}) {
   newManagerStatus('Launching '+name+' …'+(previous ? ' '+previous+' keeps running untouched.' : ''));
   try {
     const data = await claudeRequest('/api/claude/launch-manager',
-      {schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort}, 150000);
+      {schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort}, null);
     if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
     launch.phase = 'waiting';
     newManagerStatus(name+' launched'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+
@@ -2201,7 +2201,8 @@ function claudeEnvelope(data, t) {
 }
 async function claudeRequest(url, body, budgetMs = 12000) {
   // This is only an HTTP observation budget. Aborting it cannot cancel an accepted host operation.
-  const ctrl = new AbortController(), timer = setTimeout(()=>ctrl.abort(),budgetMs);
+  // null sets no browser timer: an unjournaled required POST the server waits out a host restart for.
+  const ctrl = new AbortController(), timer = budgetMs === null ? null : setTimeout(()=>ctrl.abort(),budgetMs);
   try {
     const resp = await fetch(url, {method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal:ctrl.signal,
       ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
@@ -2211,6 +2212,21 @@ async function claudeRequest(url, body, budgetMs = 12000) {
     if (!resp.ok) { const error = new Error(data.message || data.error || ('HTTP '+resp.status)); error.status = resp.status; throw error; }
     return data;
   } finally { clearTimeout(timer); }
+}
+// @beacon[
+//   id=opc-pane@claudeStateThroughGap,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The read-only preflight of a required Send or control: repeats while the host cannot answer (HTTP 502 or an expired read), with no elapsed cutoff, and check throws the moment the draft or target moves. Polling stays on one fast claudeRequest; no POST ever comes through here.,
+// ]
+async function claudeStateThroughGap(t, check) {
+  for (;;) {
+    check();
+    try { return claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t); }
+    catch (e) { if (e.status !== 502 && e.name !== 'AbortError') throw e; }
+    status('Waiting for the Claude host · nothing sent yet · changing the target cancels this','info');
+    await new Promise(resolve => setTimeout(resolve, 2000));
+  }
 }
 function readClaudeJournals(key) {
   const raw = ls.get(key); if (!raw) return new Map();
@@ -2443,7 +2459,7 @@ function renderClaudeIncidents(items) {
 //   id=opc-pane@resolveClaudeIncident,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The incidents panel's Resolve: Dan's typed disposition goes to the host's own resolve_incident verb (POST /api/claude/resolve-incident) for one open incident of the targeted Manager; recorded on the incident, never a Send or a native control.,
+//   comment=The incidents panel's Resolve: Dan's typed disposition goes to the host's own resolve_incident verb (POST /api/claude/resolve-incident) for one open incident of the targeted Manager; recorded on the incident, never a Send or a native control. No browser timer: the server waits out a host gap and bounds the reply.,
 // ]
 async function resolveClaudeIncident(incidentId) {
   const t = state.claudeTarget && {...state.claudeTarget};
@@ -2454,7 +2470,7 @@ async function resolveClaudeIncident(incidentId) {
   if (disposition === null) return;
   if (!disposition.trim()) return status('Incident not resolved: a disposition is required','err');
   try {
-    claudeEnvelope(await claudeRequest('/api/claude/resolve-incident',{...claudeIdentity(t),incidentId,disposition:disposition.trim()}),t);
+    claudeEnvelope(await claudeRequest('/api/claude/resolve-incident',{...claudeIdentity(t),incidentId,disposition:disposition.trim()},null),t);
     status('Incident resolved ('+String(item?.category || incidentId.slice(0,8)).replace(/_/g,' ')+'): your disposition is recorded; nothing was sent','ok');
   } catch (e) { status('Incident not resolved: '+e.message,'err'); }
   finally { await pollClaudeManager(); }
@@ -2586,7 +2602,7 @@ function validateReconnect(data, t) {
 //   id=opc-pane@awaitReconnectedManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Observes the resumed generation through the ordinary state read until it is writable; every await is bracketed by the frozen original selection guard, so a retarget or edit cancels, and nothing is queued or killed.,
+//   comment=Observes the resumed generation until writable, waiting through host-gap state reads; every await keeps the frozen original selection guard, so a retarget or edit cancels. The existing readiness watch never queues input or kills native work.,
 // ]
 async function awaitReconnectedManager(t, record, exact) {
   const live = {...t, targetRef:record.targetRef, generation:record.generation, lifecycle:record.lifecycle,
@@ -2594,7 +2610,7 @@ async function awaitReconnectedManager(t, record, exact) {
   const ceiling = Date.now() + 10 * 60 * 1000; // observation ceiling only; the new native process keeps starting
   for (;;) {
     exact();
-    const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(live)), live);
+    const data = await claudeStateThroughGap(live, exact);
     const observed = {...live, lifecycle:data.lifecycle, state:data.state,
       capabilities:{...live.capabilities, ...(data.capabilities || {})}};
     if (isClaudeManager(observed)) return observed;
@@ -2610,7 +2626,7 @@ async function awaitReconnectedManager(t, record, exact) {
 //   id=opc-pane@sendClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Manager Send flushes this tab's draft and journals full original/UUID before one POST (a busy own turn takes a steer); sleeping targets reconnect first without resending unresolved UUIDs; frozen/rebound revisions and exact ACK plus unchanged persisted original guard the clear. Its reconnecting/accepted/queued/delivered lines are quiet (no toast) while the text box shows the Send on its way (paintSendCue, from the same hold); refusals, uncertainty, warnings and a kept draft toast.,
+//   comment=Manager Send flushes this tab's draft and journals full original/UUID before one POST (a busy own turn takes a steer); sleeping targets reconnect first without resending unresolved UUIDs; frozen/rebound revisions and exact ACK plus unchanged persisted original guard the clear. Its reconnecting/accepted/queued/delivered lines are quiet (no toast) while the text box shows the Send on its way (paintSendCue, from the same hold); refusals, uncertainty, warnings and a kept draft toast. Its state preflight waits out a host gap (claudeStateThroughGap); a POST is never repeated.,
 // ]
 async function sendClaude(id = drafts ? drafts.activeId() : null) {
   if (state.targetValidationAbort || state.claudePendingSelection) return status('Connecting to the selected Manager · draft retained','info');
@@ -2666,7 +2682,7 @@ async function sendClaude(id = drafts ? drafts.activeId() : null) {
       // new journaled Send to the rebounded generation.
       status('Reconnecting to '+t.title+' …','info',null,true);
       let record;
-      try { record = validateReconnect(await claudeRequest('/api/claude/reconnect', claudeIdentity(t), 60000), t); }
+      try { record = validateReconnect(await claudeRequest('/api/claude/reconnect', claudeIdentity(t), null), t); }
       catch (e) {
         // A refused reconnect is not a broken target: keep the host's exact reason on screen.
         if (e.status === 409) { e.reconnectRefused = true;
@@ -2695,8 +2711,7 @@ async function sendClaude(id = drafts ? drafts.activeId() : null) {
           throw new Error('the earlier Send '+earlier.messageUuid+' on this conversation is not reconciled yet (its exact '+(sameGeneration ? 'replay ACK' : 'durable receipt')+' is still missing); the conversation was reconnected, the new message was not sent — inspect its receipt, then Send again');
       }
     }
-    (rebound ? reboundExact : original)();
-    const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
+    const data = await claudeStateThroughGap(t, rebound ? reboundExact : original);
     state.claudeManager = data;
     const busy = claudeBusy(data.liveState), blocked = busy && claudeSteerBlock(data.liveState);
     if (blocked) { status('Not sent — the Manager is busy: '+busy+'. Your draft is kept and nothing was queued. Press Send again when it finishes, or press ■ Interrupt (next to Send) to stop it.','err'); return; }
@@ -2778,7 +2793,7 @@ function applyClaudeControlReceipt(op,r) {
 //   id=opc-pane@controlClaude,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Explicit Manager-only native controls with persisted caller IDs and applied readback; lost replies reconcile without repeat controls or Refine/default mutation.,
+//   comment=Explicit Manager-only native controls with persisted caller IDs and applied readback; lost replies reconcile without repeat controls or Refine/default mutation. Its state preflight waits out a host gap (claudeStateThroughGap); a POST is never repeated.,
 // ]
 async function controlClaude(operation,value) {
   if (state.backend === 'claude' && state.ocManagerTarget) return controlOpenCodeManager(operation,value);
@@ -2794,8 +2809,9 @@ async function controlClaude(operation,value) {
   let op;
   state.claudeControlSending = true; renderTarget();
   try {
-    const data = claudeEnvelope(await claudeRequest('/api/claude/state?'+claudeQuery(t)),t);
-    if (!sameRefineTarget(frozen)) throw new Error('target changed; control not submitted');
+    const unmoved = () => { if (!sameRefineTarget(frozen)) throw new Error('target changed; control not submitted'); };
+    const data = await claudeStateThroughGap(t, unmoved);
+    unmoved();
     if (operation !== 'interrupt' && claudeBusy(data.liveState)) throw new Error('the Manager is busy ('+claudeBusy(data.liveState)+'); try again when it finishes, or press ■ Interrupt');
     if (!globalThis.crypto?.randomUUID) throw new Error('secure control UUID unavailable');
     op = {schemaVersion:1,target:t,requestId:crypto.randomUUID(),operation,...(value ? {value} : {}),settled:false};

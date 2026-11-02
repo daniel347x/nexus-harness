@@ -477,3 +477,71 @@ def test_an_older_running_conductor_of_either_backend_is_found(env):
     rec.update(background_tasks={"t": {}})                                   # the Claude row is the older one now
     found = oc_preflight.other_busy_conductors(rows, older, by_id, True, {})
     assert found and "(Claude Code)" in found[0][0] and "background task" in found[0][1]
+
+
+# ------------------------------------------------------------------------------------ the host gap (warm restart)
+
+class QueueHost:
+    """The host behind oc_steer.claude_queue: scripted answers, and every call's transport policy recorded."""
+
+    def __init__(self, answers):
+        self.answers, self.calls, self.health = list(answers), [], {}
+
+    def call(self, method, **params):
+        self.calls.append((method, params))
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def host_gap() -> oc_backend.SeatError:
+    """The exact refusal a host restart gives a fast lap: no socket to connect to, nothing written."""
+    return oc_backend.SeatError("❌ no Claude host at /tmp/x/host.sock (FileNotFoundError)", oc_backend.EXIT_NO_HOST)
+
+
+def turn(open_: bool) -> dict:
+    return live(1, role="conductor", last_input_uuid="m1", primary_turn_open=open_,
+                native_session_state="running" if open_ else "idle")
+
+
+def test_a_queue_lap_is_one_fast_attempt_and_a_gap_ends_unknown_not_a_turn():
+    host = QueueHost([host_gap()])
+    out = []
+    got = oc_steer.claude_queue(host, live(1)["execution_id"], deadline=0.0, out=out.append, sleep=lambda s: None)
+    assert got[0] == "unknown" and "no Claude host" in got[1] and got[2] == {}
+    assert [(method, params.get("wait")) for method, params in host.calls] == [("state", False)]
+    assert any("UNKNOWN" in line and "held HERE" in line for line in out)
+
+
+def test_a_queue_watch_crosses_a_host_restart_inside_its_own_max():
+    host = QueueHost([host_gap(), turn(True), turn(False)])
+    out = []
+    got = oc_steer.claude_queue(host, live(1)["execution_id"], deadline=1e12, out=out.append, sleep=lambda s: None)
+    assert got[0] == "open" and got[2]["primary_turn_open"] is False
+    assert any("does not answer" in line for line in out) and any("answers again" in line for line in out)
+    assert len(host.calls) == 3 and all(params.get("wait") is False for _, params in host.calls)
+
+
+def test_a_queue_gap_that_never_clears_is_unknown_and_sends_nothing(steer_env, monkeypatch):
+    eid, rec = conductor(steer_env)
+    rec.update(native_session_state="running", primary_turn_open=True)
+    monkeypatch.setattr(oc_steer, "claude_queue", lambda *a, **k: ("unknown", "no host", {}))
+    code, out = steer(steer_env, queue=True, max=1.0)
+    assert code == oc_backend.EXIT_UNKNOWN and steer_env.host.sent == [] and steer_env.host.steered == []
+    assert "UNKNOWN" in out and "NOTHING SENT" in out and "never handed to the host" in out
+
+
+def test_claude_target_waits_out_a_host_restart(steer_env, monkeypatch):
+    eid, _ = conductor(steer_env)
+    seen = {}
+    fake = steer_env.host
+
+    def connect(*args, **kw):
+        seen.update(kw)
+        return fake
+
+    monkeypatch.setattr(oc_claude, "connect", connect)
+    target = oc_steer.claude_target(eid)
+    assert target["id"] == eid and target["host"] is fake
+    assert seen == {"require_seats": False, "wait": True}

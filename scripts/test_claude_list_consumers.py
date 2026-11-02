@@ -96,3 +96,46 @@ def test_doorbell_main_reads_every_summary_page(monkeypatch, capsys, tmp_path):
     assert sum(method == 'list' for method, _ in host.calls) == 3
     # All the Manager scopes, including the final page, reached the rendered inventory.
     assert rows[-1]['execution_id'] in capsys.readouterr().out
+
+
+def test_claude_records_waits_only_where_a_launch_needs_the_host(monkeypatch):
+    """A Claude launch's own record read is a required caller that waits out a warm restart (§10.2); a title glance
+    is one fast attempt, so no launch ever hangs on a status read."""
+    host, seen = PagedHost([record(1)]), []
+
+    def connect(**kw):
+        seen.append(kw)
+        return host
+
+    monkeypatch.setattr(oc_claude, 'connect', connect)
+    assert oc_launch.claude_records(None, required=True)[0] is host
+    assert oc_launch.claude_records(None, required=False)[0] is host
+    assert [(kw['require_seats'], kw['wait']) for kw in seen] == [(True, True), (False, False)]
+
+
+def test_an_unanswerable_host_is_unknown_never_an_empty_inventory(monkeypatch):
+    """A missing/refused host is UNKNOWN (§10.3), never "no Claude record exists": a live generation can outlive its
+    host, so an empty set would be a false statement about Dan's sessions."""
+    def absent(**kw):
+        raise oc_backend.SeatError("❌ no Claude host at /x (FileNotFoundError)", oc_backend.EXIT_NO_HOST)
+
+    monkeypatch.setattr(oc_claude, 'connect', absent)
+    host, records, problem = oc_launch.claude_records(None, required=False)
+    assert host is None and records is None and "no Claude host" in problem
+    with pytest.raises(oc_backend.SeatError):
+        oc_launch.claude_records(None, required=True)
+
+
+def test_a_supplied_host_takes_the_callers_explicit_policy():
+    """The read's own wait policy is explicit, not inherited from whatever policy the supplied host was built with."""
+    class H:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, method, *, wait=None, **params):
+            self.calls.append((method, wait))
+            return list_view([record(1)], {**params, 'limit': 100})
+
+    host = H()
+    assert oc_launch.claude_records(host, required=False)[1]
+    assert host.calls == [('list', False)]

@@ -616,7 +616,9 @@ class SocketRunNumber:
         try:
             sessions = oc_sessions()  # every page, no pane age window or row cap
             backend = "Claude"
-            claude = oc_claude.sessions_on_socket(self.socket)  # all=True; do not use the lossy warning/[] wrapper
+            # all=True; do not use the lossy warning/[] wrapper. The reader is one fast attempt: a launch never waits
+            # on a history, and no host at all must not park this daemon thread on a restart's wait.
+            claude = oc_claude.sessions_on_socket(self.socket)
             backend = "socket"
             self.number = next_socket_run_number(self.socket, sessions, claude)
         except Exception as e:  # noqa: BLE001 — an unavailable neighbour must never block this backend's launch
@@ -786,8 +788,10 @@ def seat_backend(agent: str | None, model: str | None) -> str:
 
 
 def claude_parent(handle: str) -> tuple[str, dict]:
-    """A `cc-…` parent seat → (its exact id, its status from the host). Never OpenCode's resolver."""
-    status = oc_claude.status(handle)
+    """A `cc-…` parent seat → (its exact id, its status from the host). Never OpenCode's resolver. A host restart is
+    waited out at the connect and at every read (`status(..., wait=True)`, §10.2): every caller is a launch, fork,
+    dispatch or resume, so a gap after the first health check must not fail it with "nothing started"."""
+    status = oc_claude.status(handle, wait=True)
     return status["execution_id"], status
 
 
@@ -1121,9 +1125,9 @@ def busy_seats_on_socket(socket: str) -> tuple[bool, list[dict]]:
 
 
 def claude_busy_on_socket(socket: str) -> list[dict]:
-    """The busy Claude sessions on this socket (a scheduled recovery and unknown ownership count as busy). A Claude
-    host that does not answer is reported loudly and counted as none: an OpenCode start never waits on the Claude
-    host, and a Claude start needs that host anyway."""
+    """The busy Claude sessions on this socket (a scheduled recovery and unknown ownership count as busy). One fast
+    attempt only (oc_claude.busy_on_socket): a Claude host that does not answer is reported loudly and counted as none
+    — an OpenCode start never waits on the Claude host, and a Claude start needs that host anyway."""
     known, rows = oc_claude.busy_on_socket(socket)
     if not known:
         print(f"⚠️  the Claude host ({oc_backend.host_socket()}) does not answer: Claude sessions on {socket} could not "
@@ -2971,8 +2975,9 @@ def socket_rows(socket: str, sessions: list[dict], ok: bool, status: dict) -> li
 
 
 def claude_sessions_on_socket(socket: str) -> list[dict]:
-    """Every Claude session ever started on this socket (oc_claude.sessions_on_socket), newest first. No Claude host at
-    all → none; a host that does not answer → none, said loudly."""
+    """Every Claude session ever started on this socket (oc_claude.sessions_on_socket), newest first. One fast attempt
+    (the reader's own policy, never a wait: an optional listing must not inherit a host restart's wait). No Claude host
+    at all → none; a host that does not answer → none, said loudly."""
     try:
         return oc_claude.sessions_on_socket(socket)
     except oc_backend.SeatError as e:
@@ -3185,19 +3190,20 @@ def fork_doorbell(fork: str, *, max_s: int, caller) -> int:
 #   id=oc-seat@launched_conductors,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Find a forklift's Conductors only by launched_by: Claude role/labels and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; an unavailable Claude host does not disable an OpenCode forklift, with missing backend evidence reported.,
+#   comment=Find a forklift's Conductors only by launched_by: Claude role/labels and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; one FAST Claude attempt, so an unavailable host never gates a forklift's lookup (an OpenCode forklift still reports the missing evidence).,
 # ]
 def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None]:
     """The Conductors whose `launched_by` names `fork` → ([{id, backend, root, quick, ignited}], why OpenCode could not
-    be read, or None). A native OpenCode forklift also tolerates an unavailable Claude host, reporting it.
+    be read, or None). A native OpenCode forklift also tolerates an unavailable Claude host, reporting it; the Claude
+    half is one fast attempt (never a wait), because a lookup must not hang a doorbell that has already rung.
     A record counts as ignited once an input was sent to it (Claude: its host `state` carries
     last_input_uuid; OpenCode: a user message in its history or inbox); one that never was is a launch that failed
     after its record existed. Reads no registry."""
     found = []
     claude_unknown = None
     try:
-        host = host or oc_claude.connect(require_seats=False)
-        records = host.call("list", summary=True) or []
+        host = host or oc_claude.connect(require_seats=False, wait=False)   # a lookup: one fast attempt, never a wait
+        records = host.call("list", summary=True, wait=False) or []
     except oc_backend.SeatError as e:
         if not fork.startswith("ses_"):
             raise
@@ -3208,7 +3214,7 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
         if labels.get("launched_by") != fork or "conductor" not in (r.get("role"), labels.get("kind")):
             continue
         eid = str(r.get("execution_id") or "")
-        state = host.call("state", execution_id=eid) or {}
+        state = host.call("state", execution_id=eid, wait=False) or {}
         found.append({"id": eid, "backend": "claude", "root": r.get("program") or labels.get("program_core") or "?",
                       "quick": bool(labels.get("quick_program")), "ignited": bool(state.get("last_input_uuid"))})
     try:
@@ -3415,23 +3421,20 @@ def _socket_pick(label: str, socket: str, listing: tuple, max_s: int, superseded
 
 
 def _manager_subagents(since: float | None, opencode_unknown: str | None):
-    """Case 3's liveness: the Claude host's live Manager conversations that may still run the job's subagent."""
+    """Case 3's liveness: the Claude host's live Manager conversations that may still run the job's subagent. A host
+    that cannot be read — including a missing socket — raises: UNKNOWN, never evidence that no Manager holds the
+    subagent (§10.3), because a live generation can outlive its host."""
     def holders() -> list[tuple[str, str]]:
         if opencode_unknown:
             raise RuntimeError(opencode_unknown)                 # an OpenCode subagent cannot be ruled out
-        try:
-            host = oc_claude.connect(require_seats=False)
-        except oc_backend.SeatError as e:
-            if e.exit_code == oc_backend.EXIT_NO_HOST and not oc_backend.host_socket().exists():
-                return []                                         # no Claude host at all: no Claude Manager either
-            raise
-        return oc_socket_wait.subagent_holders(host.call("list"), since)
+        host = oc_claude.connect(require_seats=False, wait=False)   # an observer lap: one fast attempt, never a wait
+        return oc_socket_wait.subagent_holders(host.call("list", wait=False), since)
     return holders
 
 
 def _socket_quota() -> str | None:
     try:
-        return oc_claude._quota(oc_claude.connect(require_seats=False))
+        return oc_claude._quota(oc_claude.connect(require_seats=False, wait=False))   # observer: one fast attempt
     except oc_backend.SeatError:
         return None
 

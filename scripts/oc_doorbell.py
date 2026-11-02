@@ -123,8 +123,10 @@ def nearest_runtime(env: dict, pid: int | None = None) -> str | None:
 # ------------------------------------------------------------------------------------ who is calling
 
 def _claude_state(eid: str) -> dict:
+    """This conversation's host record. A host that is being restarted is WAITED OUT (§10.2): a new doorbell armed
+    during the gap must still register as its Manager's, never silently as an ordinary caller's."""
     import oc_claude
-    return oc_claude.connect(require_seats=False).call("state", execution_id=eid)
+    return oc_claude.connect(require_seats=False, wait=True).call("state", execution_id=eid)
 
 
 def _opencode_session(sid: str) -> dict:
@@ -136,7 +138,7 @@ def _opencode_session(sid: str) -> dict:
 #   id=oc-doorbell@identify_caller,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Is this wait started by a Manager conversation, and which one? Nearest runtime ancestor (CLAUDE_PID / an opencode server) → host record role Manager or an OpenCode Manager-agent session → Caller(conversation, started, label); anything else None (one note when an identity could not be read). Never guesses.,
+#   comment=Is this wait started by a Manager conversation, and which one? Nearest runtime ancestor (CLAUDE_PID / an opencode server) → host record role Manager or an OpenCode Manager-agent session → Caller(conversation, started, label); anything else None (one note when an identity could not be read). The Claude identity read waits out a host restart (never silently demoted to an ordinary doorbell); never guesses.,
 # ]
 def identify_caller(label: str, env: dict | None = None, *, runtime: str | None = None,
                     claude_state: Callable[[str], dict] = _claude_state,

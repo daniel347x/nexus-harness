@@ -22,6 +22,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sqlite3
 import threading
 import time
 import uuid as uuid_module
@@ -45,6 +46,8 @@ MODELS = ('claude-opus-5-5', 'claude-fable-5-1', 'claude-sonnet-5-5', 'claude-ha
 # this observer's wait; the host's launch is never cancelled by it.
 LAUNCH_OBSERVER_SECONDS = 120.0
 HOST_START_WAIT_SECONDS = 30.0
+# Between tries while a live host refuses a launch because a recorded transition holds its gate.
+HOST_TRANSITION_PAUSE_SECONDS = 5.0
 
 _launch_lock = threading.Lock()
 
@@ -255,22 +258,67 @@ def _validated_choices(model, effort):
 
 
 def _transport_down(error):
+    from claude_headless.client import HostNotSent
+    if isinstance(error, HostNotSent):
+        error = error.cause
     return isinstance(error, (ConnectionRefusedError, FileNotFoundError, ConnectionResetError, BrokenPipeError))
+
+
+def _host_owned(client):
+    """Someone else is bringing the host up (see PaneLaunchClient.host_owned): join, never start."""
+    owned = getattr(client, 'host_owned', None)
+    return owned is not None and owned()
+
+
+def _reach_host(client, start_host, clock, sleep):
+    """Make the host answer health: True if this request started it, False if it was up, None to join.
+
+    A host another owner is bringing up is joined, never raced; only a host nobody owns is started."""
+    try:
+        client.call('health')
+        return False
+    except ReaderError:
+        raise
+    except OSError as error:
+        if _transport_down(error) and _host_owned(client):
+            return None
+        if not _transport_down(error) or start_host is None:
+            raise ReaderError(502, 'host-unavailable', 'the Claude host is not answering; nothing was launched. '
+                              'Check it with: bash scripts/claude_host.sh call health') from error
+    try:
+        start_host()
+    except Exception as start_error:  # noqa: BLE001 - reported verbatim, nothing launched
+        if _host_owned(client):
+            return None  # the start lost to a restart or start that got there first
+        raise ReaderError(502, 'host-unavailable', 'the Claude host was not running and could not be started: '
+                          f'{start_error}; nothing was launched') from start_error
+    deadline = clock() + HOST_START_WAIT_SECONDS
+    while True:
+        try:
+            client.call('health')
+            return True
+        except OSError:
+            if clock() >= deadline:
+                raise ReaderError(502, 'host-unavailable', 'the Claude host was started but is not answering '
+                                  'yet; nothing was launched — try New Manager again in a moment') from None
+            sleep(0.5)
 
 
 # @beacon[
 #   id=opc-pane@launch_manager,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=New Manager: names the browser-allocated UUID, starts the host only if its socket is down, then runs the operator launcher's exact run_launch (compose, publish, one host launch with role Manager); a registered UUID answers its first launch, never a second process.,
+#   comment=New Manager: names the browser-allocated UUID, then joins a recorded transition or a live host.lock owner with no elapsed cutoff (holding no launch lock) and starts the host only if nobody owns it; then the operator launcher's exact run_launch (compose, publish, one host launch with role Manager). A launch that sent nothing rejoins with the same UUID; a registered UUID answers its first launch, never a second process.,
 # ]
 def launch_manager(*, native_uuid, name, model, effort, names, client, start_host=None, run_launch=None,
                    clock=time.monotonic, sleep=time.sleep):
     """One fresh named Manager launch through the host's own launch path; nothing is sent.
 
     ``client.call(method, **params)`` reaches the host (``health``/``launch``/``state``);
-    ``start_host()`` starts a stopped host (its own lock refuses a second host); ``run_launch``
-    defaults to ``claude_manager_headless.run_launch``. Returns a small JSON-safe summary.
+    ``client.host_owned()`` and ``client.wait_host()``, when present, say a host is coming and
+    wait a lap for it; ``start_host()`` starts a stopped host nobody owns (its own lock refuses
+    a second host); ``run_launch`` defaults to ``claude_manager_headless.run_launch``. Returns
+    a small JSON-safe summary.
     """
     if not isinstance(native_uuid, str) or not native_uuid:
         raise ReaderError(400, 'schema', 'a canonical native UUID is required')
@@ -284,77 +332,114 @@ def launch_manager(*, native_uuid, name, model, effort, names, client, start_hos
     if clean is None:
         raise ReaderError(400, 'schema', 'the name must be printable text of at most 80 characters')
     model, effort = _validated_choices(model, effort)
-    if not _launch_lock.acquire(blocking=False):
-        raise ReaderError(409, 'busy', 'a New Manager launch is already in progress; wait for it to appear')
+    joined, host_started = False, False
+    while True:
+        # A join holds no lock, so one launch waiting out a gap never refuses another; a
+        # launch that already waited queues behind the current one rather than bouncing.
+        if not _launch_lock.acquire(blocking=joined):
+            raise ReaderError(409, 'busy', 'a New Manager launch is already in progress; wait for it to appear')
+        try:
+            if not joined:
+                names.set(native_uuid, clean)  # the row shows its name from its very first appearance
+            reached = _reach_host(client, start_host, clock, sleep)
+            result = None
+            if reached is not None:
+                host_started = host_started or reached
+                result = _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep)
+            if result is not None:
+                return result
+        finally:
+            _launch_lock.release()
+        joined = True
+        if reached is None:
+            client.wait_host()
+
+
+# @beacon[
+#   id=opc-pane@_request_launch,
+#   slice_labels=opc-pane,opc-claude-restart,
+#   kind=ast,
+#   comment=One staged Manager UUID through the existing operator launcher; joins only confirmed no-effect connect/transition refusals, reads a registered UUID instead of relaunching, and leaves possible-write losses query-only.,
+# ]
+def _request_launch(client, run_launch, native_uuid, clean, model, effort, host_started, sleep):
+    """One launch request and its summary, or None when it certainly never launched: rejoin."""
+    from claude_headless.client import HostNotSent
+    launcher = None if run_launch is not None else _launcher()
+    runner = run_launch or launcher.run_launch
+    args = argparse.Namespace(uuid=native_uuid, cwd=None, model=model, effort=effort, agent=None,
+                              program=None, socket_handle=None, parent=None, workflowy_url=None, strict=False)
+    already = False
     try:
-        names.set(native_uuid, clean)  # the row shows its name from its very first appearance
-        host_started = False
-        try:
-            client.call('health')
-        except ReaderError:
+        result = runner(client, args)
+        record = result.get('record') if isinstance(result, dict) else None
+        warnings = result.get('warnings') if isinstance(result, dict) else []
+    except ReaderError as error:
+        if 'transition in progress' in str(error):
+            sleep(HOST_TRANSITION_PAUSE_SECONDS)  # the live host's launch gate, shut for a recorded transition
+            return None
+        if 'already registered' not in str(error):
             raise
-        except OSError as error:
-            if not _transport_down(error) or start_host is None:
-                raise ReaderError(502, 'host-unavailable', 'the Claude host is not answering; nothing was launched. '
-                                  'Check it with: bash scripts/claude_host.sh call health') from error
-            try:
-                start_host()
-            except Exception as start_error:  # noqa: BLE001 - reported verbatim, nothing launched
-                raise ReaderError(502, 'host-unavailable', 'the Claude host was not running and could not be started: '
-                                  f'{start_error}; nothing was launched') from start_error
-            host_started = True
-            deadline = clock() + HOST_START_WAIT_SECONDS
-            while True:
-                try:
-                    client.call('health')
-                    break
-                except OSError:
-                    if clock() >= deadline:
-                        raise ReaderError(502, 'host-unavailable', 'the Claude host was started but is not answering '
-                                          'yet; nothing was launched — try New Manager again in a moment') from None
-                    sleep(0.5)
-        launcher = None if run_launch is not None else _launcher()
-        runner = run_launch or launcher.run_launch
-        args = argparse.Namespace(uuid=native_uuid, cwd=None, model=model, effort=effort, agent=None,
-                                  program=None, socket_handle=None, parent=None, workflowy_url=None, strict=False)
-        already = False
-        try:
-            result = runner(client, args)
-            record = result.get('record') if isinstance(result, dict) else None
-            warnings = result.get('warnings') if isinstance(result, dict) else []
-        except ReaderError as error:
-            if 'already registered' not in str(error):
-                raise
-            # The same browser request reached the host before (lost reply or double click):
-            # answer with that first launch, never a second conversation.
-            record, warnings, already = client.call('state', execution_id='cc-' + native_uuid), [], True
-        except ValueError as error:  # composition drift: refused before any host launch
-            raise ReaderError(409, 'refused', f'the Manager prompt could not be composed: {error}; nothing was launched') from error
-        except OSError as error:
-            # The request may already be with the host: never relaunch, just watch for the row.
-            raise ReaderError(502, 'reply-lost', 'the host did not answer in time; the launch may still be '
-                              'starting and is selected automatically when it appears') from error
-        if not isinstance(record, dict) or record.get('native_uuid') != native_uuid or record.get('role') != 'Manager':
-            raise ReaderError(502, 'reply-mismatch', 'the host answered a different session; re-read the session list')
-        return {'executionId': 'cc-' + native_uuid, 'uuid': native_uuid, 'name': clean,
-                'generation': record.get('generation'), 'state': record.get('state'),
-                'model': model, 'effort': effort, 'hostStarted': host_started, 'alreadyLaunched': already,
-                'warnings': [str(w)[:400] for w in (warnings or [])][:20], 'sent': False}
-    finally:
-        _launch_lock.release()
+        # The same browser request reached the host before (lost reply or double click):
+        # answer with that first launch, never a second conversation.
+        record, warnings, already = client.call('state', execution_id='cc-' + native_uuid), [], True
+    except ValueError as error:  # composition drift: refused before any host launch
+        raise ReaderError(409, 'refused', f'the Manager prompt could not be composed: {error}; nothing was launched') from error
+    except HostNotSent:
+        return None
+    except OSError as error:
+        # The request may already be with the host: never relaunch, just watch for the row.
+        raise ReaderError(502, 'reply-lost', 'the host did not answer in time; the launch may still be '
+                          'starting and is selected automatically when it appears') from error
+    if not isinstance(record, dict) or record.get('native_uuid') != native_uuid or record.get('role') != 'Manager':
+        raise ReaderError(502, 'reply-mismatch', 'the host answered a different session; re-read the session list')
+    return {'executionId': 'cc-' + native_uuid, 'uuid': native_uuid, 'name': clean,
+            'generation': record.get('generation'), 'state': record.get('state'),
+            'model': model, 'effort': effort, 'hostStarted': host_started, 'alreadyLaunched': already,
+            'warnings': [str(w)[:400] for w in (warnings or [])][:20], 'sent': False}
 
 
+# @beacon[
+#   id=opc-pane@PaneLaunchClient,
+#   slice_labels=opc-pane,opc-claude-restart,
+#   kind=ast,
+#   comment=Fixed local Manager-launch transport and read-only owner evidence: joins pending lifecycle records or live locks on the same root/socket, with injected scratch paths and no competing start or native cancellation.,
+# ]
 class PaneLaunchClient:
     """The pane's launch transport: health/launch/state only, over the read client's framing.
 
-    The observer budget covers the host's native preflight; disconnecting never cancels it."""
+    The observer budget covers the host's native preflight; disconnecting never cancels it.
+    ``socket_path`` and ``state_root`` default to the live host's own."""
     METHODS = frozenset(('health', 'launch', 'state'))
 
-    def __init__(self, budget=LAUNCH_OBSERVER_SECONDS):
+    def __init__(self, budget=LAUNCH_OBSERVER_SECONDS, *, socket_path=None, state_root=None):
         from claude_live import PaneHostClient
         self.budget = budget
-        self.transport = PaneHostClient()
+        self.state_root = state_root
+        self.transport = PaneHostClient(socket_path)
         self.transport.METHODS = self.METHODS
+
+    def host_owned(self):
+        """A recorded unfinished transition, or a live holder of a host lock, owns bringing it up.
+
+        Read-only. Evidence that cannot be read is unknown, never leave to start a host."""
+        _launcher()
+        from claude_headless.host import STATE_ROOT
+        from claude_headless.restart_state import lock_free, physical_pending, read_operations
+        root = Path(self.state_root if self.state_root is not None else STATE_ROOT)
+        try:
+            return (any(physical_pending(row) for row in read_operations(root))
+                    or not lock_free(root / 'host.lock', read_only=True)
+                    or not lock_free(root / 'account-transition.lock', read_only=True))
+        except (OSError, ValueError, KeyError, sqlite3.Error):
+            return True
+
+    def wait_host(self):
+        """One lap of joining a host that is coming, so its owner can be asked again after it."""
+        from claude_headless.client import HostNotSent
+        try:
+            self.transport.wait_for_host(deadline=time.monotonic() + HOST_START_WAIT_SECONDS)
+        except HostNotSent:
+            pass
 
     def call(self, method, **params):
         if method not in self.METHODS:

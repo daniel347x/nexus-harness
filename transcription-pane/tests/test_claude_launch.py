@@ -6,9 +6,11 @@ publication or inference.
 """
 import scratch_settings
 import argparse
+import fcntl
 import http.client
 import json
 import os
+import sqlite3
 import stat
 import sys
 import tempfile
@@ -26,6 +28,7 @@ from claude_reader import ClaudeReader, ReaderError
 from claude_live import ClaudeFacade
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 from claude_manager_headless import MANAGER_CWD, build_launch_params
+from test_claude_host_gap import ScratchHost
 
 NEW = '12345678-1234-4234-8234-123456789abc'
 OLD = '87654321-4321-4321-8321-cba987654321'
@@ -276,6 +279,195 @@ class LaunchObserverBudgetTests(unittest.TestCase):
 
     def test_lb1_launch_uses_its_custom_budget_per_call(self):
         self.assert_observer_budget(45.5)
+
+
+class JoiningHost(FakeHost):
+    """A host someone else owns: down until the wait laps run out, and joined rather than started."""
+
+    def __init__(self, *, owned=(), **fields):
+        super().__init__(**fields)
+        self.owned, self.laps = list(owned), 0
+
+    def host_owned(self):
+        return self.owned.pop(0) if self.owned else False
+
+    def wait_host(self):
+        self.laps += 1
+
+
+class LaunchJoin(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.names, self.seen, self.starts = SessionNames(self.root / 'names.json'), [], []
+
+    def launch(self, host, **fields):
+        return launch_manager(native_uuid=NEW, name='Manager-Session-9', model='claude-opus-5-5', effort='xhigh',
+                              names=self.names, client=host, start_host=lambda: self.starts.append(1),
+                              run_launch=fake_run_launch(self.names, self.seen), sleep=lambda _: None, **fields)
+
+    def test_a_recorded_or_locked_owner_is_joined_and_never_started(self):
+        host = JoiningHost(down=3, owned=[True, True, True])
+        result = self.launch(host)
+        self.assertEqual((self.starts, host.laps), ([], 3))
+        self.assertEqual((result['uuid'], result['hostStarted'], len(self.seen)), (NEW, False, 1))
+        self.assertEqual(self.seen[0]['name_at_launch'], 'Manager-Session-9')
+
+    def test_a_cold_host_nobody_owns_starts_once(self):
+        host = JoiningHost(down=1, owned=[False])
+        result = self.launch(host)
+        self.assertEqual((self.starts, host.laps, result['hostStarted']), ([1], 0, True))
+
+    def test_owner_gone_during_the_wait_falls_to_the_cold_start(self):
+        host = JoiningHost(down=2, owned=[True, False])
+        result = self.launch(host)
+        self.assertEqual((self.starts, host.laps, result['hostStarted']), ([1], 1, True))
+
+    def test_a_start_that_loses_to_an_owner_joins_it(self):
+        host = JoiningHost(down=1, owned=[False, True])
+        starts = []
+
+        def lost():
+            starts.append(1)
+            raise RuntimeError('native UUID already owned (owner lock held)')
+
+        result = launch_manager(native_uuid=NEW, name='Lost', model='claude-opus-5-5', effort='xhigh', names=self.names,
+                                client=host, start_host=lost, run_launch=fake_run_launch(self.names, self.seen),
+                                sleep=lambda _: None)
+        self.assertEqual((starts, host.laps, result['hostStarted']), ([1], 1, False))
+
+    def test_a_launch_that_never_connected_rejoins_with_its_uuid(self):
+        from claude_headless.client import HostNotSent
+
+        class GapBeforeLaunch(JoiningHost):
+            gap = True
+
+            def call(self, method, **params):
+                if method == 'launch' and self.gap:
+                    self.gap = False
+                    raise HostNotSent(ConnectionRefusedError(111, 'refused'))
+                return super().call(method, **params)
+
+        host = GapBeforeLaunch()
+        result = self.launch(host)
+        self.assertEqual((result['uuid'], result['alreadyLaunched'], len(host.records)), (NEW, False, 1))
+        self.assertEqual(len(self.seen), 2)
+
+    def test_a_live_host_shut_by_a_transition_is_waited_out(self):
+        class Shut(JoiningHost):
+            refusals = 2
+
+            def call(self, method, **params):
+                if method == 'launch' and self.refusals:
+                    self.refusals -= 1
+                    raise ReaderError(409, 'refused', 'Claude account/host transition in progress; retry after it settles')
+                return super().call(method, **params)
+
+        pauses = []
+        host = Shut()
+        result = launch_manager(native_uuid=NEW, name='Shut', model='claude-opus-5-5', effort='xhigh', names=self.names,
+                                client=host, start_host=None, run_launch=fake_run_launch(self.names, self.seen),
+                                sleep=pauses.append)
+        self.assertEqual(pauses, [claude_launch.HOST_TRANSITION_PAUSE_SECONDS] * 2)
+        self.assertEqual((result['uuid'], len(host.records)), (NEW, 1))
+
+    def test_a_join_holds_no_launch_lock(self):
+        release, waiting = threading.Event(), threading.Event()
+
+        class Parked(JoiningHost):
+            def wait_host(self):
+                waiting.set()
+                release.wait(5)
+                super().wait_host()
+
+        host, outcome = Parked(down=1, owned=[True]), {}
+        thread = threading.Thread(target=lambda: outcome.update(self.launch(host)), daemon=True)
+        thread.start()
+        self.assertTrue(waiting.wait(5))
+        self.assertTrue(claude_launch._launch_lock.acquire(blocking=False))
+        claude_launch._launch_lock.release()
+        release.set()
+        thread.join(5)
+        self.assertEqual(outcome['uuid'], NEW)
+
+
+class RealHostOwnership(unittest.TestCase):
+    """The pane's own client over a scratch state root, lock and socket: only the file evidence is real."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root / 'host.sock'
+        self.client = claude_launch.PaneLaunchClient(socket_path=self.path, state_root=self.root)
+        self.names, self.seen, self.starts = SessionNames(self.root / 'names.json'), [], []
+
+    def host(self):
+        def launched(params):
+            return {'execution_id': 'cc-' + params['native_uuid'], 'native_uuid': params['native_uuid'], 'generation': 1,
+                    'role': params['role'], 'state': 'initializing', 'owner': 'host'}
+
+        host = ScratchHost(self.path, answers={'launch': launched}).start()
+        self.addCleanup(lambda: host.server.fileno() != -1 and host.stop())
+        return host
+
+    def launch(self, start_host):
+        return launch_manager(native_uuid=NEW, name='Real', model='claude-opus-5-5', effort='xhigh', names=self.names,
+                              client=self.client, start_host=start_host,
+                              run_launch=fake_run_launch(self.names, self.seen))
+
+    def journal(self, transition):
+        with sqlite3.connect(self.root / 'host.sqlite3') as db:
+            db.execute('CREATE TABLE IF NOT EXISTS observer_recoveries (sid TEXT, rid TEXT, body TEXT)')
+            db.execute('DELETE FROM observer_recoveries')
+            db.execute('INSERT INTO observer_recoveries VALUES (?, ?, ?)',
+                       ('', 'op', json.dumps({'operation_id': 'op', 'transition': transition})))
+
+    def test_ownership_evidence(self):
+        self.assertFalse(self.client.host_owned())
+        fd = os.open(self.root / 'host.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        self.assertTrue(self.client.host_owned())
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        self.assertFalse(self.client.host_owned())
+        self.journal({'host_stop_intended': True, 'service': {}, 'request': {}})
+        self.assertTrue(self.client.host_owned())
+        self.journal({'host_stop_intended': True, 'service': {'state': 'ready'}, 'request': {}})
+        self.assertFalse(self.client.host_owned())
+        (self.root / 'host.sqlite3').write_bytes(b'not a database')
+        self.assertTrue(self.client.host_owned())
+
+    def test_a_live_lock_owner_is_joined_over_the_real_socket(self):
+        fd = os.open(self.root / 'host.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(self.launch(lambda: self.starts.append(1))), daemon=True)
+        thread.start()
+        thread.join(.4)
+        self.assertTrue(thread.is_alive())
+        host = self.host()
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        thread.join(10)
+        self.assertEqual((result['uuid'], self.starts, host.count('launch')), (NEW, [], 1))
+
+    def test_a_recorded_transition_is_joined_over_the_real_socket(self):
+        self.journal({'host_stop_intended': True, 'service': {}, 'request': {}})
+        result = {}
+        thread = threading.Thread(target=lambda: result.update(self.launch(lambda: self.starts.append(1))), daemon=True)
+        thread.start()
+        thread.join(.4)
+        self.assertTrue(thread.is_alive())
+        host = self.host()
+        thread.join(10)
+        self.assertEqual((result['uuid'], self.starts, host.count('launch')), (NEW, [], 1))
+
+    def test_genuinely_cold_starts_exactly_once(self):
+        hosts = []
+        result = self.launch(lambda: (self.starts.append(1), hosts.append(self.host())))
+        self.assertEqual((result['hostStarted'], self.starts, hosts[0].count('launch')), (True, [1], 1))
 
 
 class LaunchFlow(unittest.TestCase):

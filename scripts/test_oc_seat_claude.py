@@ -411,3 +411,67 @@ def test_claude_only_agent_files_are_marked_and_never_installed():
         assert oc_backend.backend_for(name) == "claude"
         fields = oc_backend.agent_front_matter(name)
         assert fields["model"].startswith("anthropic/") and fields["backend"] == "claude-code"
+
+
+# ------------------------------------------------------------------------------------ the host gap (warm restart)
+
+def test_a_claude_parent_lookup_is_a_required_caller_and_waits(monkeypatch):
+    """Fork, quick, dispatch and resume resolve their cc- parent through the host: a required caller whose every read
+    waits out a warm restart (§10.2), never a fast observer that would abort the launch with 'nothing started'."""
+    seen = {}
+
+    def status(handle, **kw):
+        seen["handle"] = handle
+        seen.update(kw)
+        return {"execution_id": handle, "record": {"role": "base"}}
+
+    monkeypatch.setattr(oc_seat.oc_claude, "status", status)
+    eid, st = oc_seat.claude_parent("cc-parent")
+    assert eid == "cc-parent" and st["record"] == {"role": "base"}
+    assert seen == {"handle": "cc-parent", "wait": True}
+
+
+def test_a_socket_doorbell_treats_an_unreadable_host_as_unknown_not_as_no_holder(monkeypatch):
+    """§10.3: a missing or refused host is UNKNOWN — never "no Manager holds this subagent" (a live generation can
+    outlive its host). The holders callable raises, and oc_socket_wait.watch reports UNKNOWN rather than 4."""
+    def absent(*args, **kw):
+        raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
+
+    monkeypatch.setattr(oc_seat.oc_claude, "connect", absent)
+    holders = oc_seat._manager_subagents(None, None)
+    with pytest.raises(oc_backend.SeatError):
+        holders()
+
+
+def test_a_forklift_lookup_uses_one_explicit_fast_attempt_on_a_supplied_host(monkeypatch):
+    """An optional lookup must not inherit a required host's wait policy: both calls say wait=False themselves."""
+    class H:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, method, *, wait=None, **params):
+            self.calls.append((method, wait))
+            return ([{"execution_id": "cc-c", "role": "conductor", "labels": {"launched_by": "ses_f"}}]
+                    if method == "list" else {})
+
+    host = H()
+    monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
+    found, unknown = oc_seat.launched_conductors("ses_f", host=host)
+    assert [c["id"] for c in found] == ["cc-c"] and unknown is None
+    assert host.calls == [("list", False), ("state", False)]
+
+
+def test_a_forklift_conductor_lookup_is_one_fast_attempt(monkeypatch):
+    """A forklift's doorbell reports its Conductors after ringing: an absent Claude host is UNKNOWN there at once,
+    never a hidden wait in the doorbell's own remaining budget."""
+    seen = []
+
+    def absent(*args, **kw):
+        seen.append(kw)
+        raise oc_backend.SeatError("❌ no Claude host", oc_backend.EXIT_NO_HOST)
+
+    monkeypatch.setattr(oc_seat.oc_claude, "connect", absent)
+    monkeypatch.setattr(oc_seat, "oc_sessions", lambda: [])
+    found, unknown = oc_seat.launched_conductors("ses_fork")
+    assert found == [] and "Claude host unavailable" in unknown
+    assert seen == [{"require_seats": False, "wait": False}]

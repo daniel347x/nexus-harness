@@ -42,7 +42,7 @@ from claude_headless.rows import (MemoryRows, RowProjector, frame_prose, join_st
                                   permitted, project_through, read_frame, scope_for)  # noqa: E402
 from claude_headless.context import input_tokens as context_input_tokens, timestamp_seconds  # noqa: E402
 from claude_headless.host import list_program, list_recency  # noqa: E402
-from claude_headless.client import list_all  # noqa: E402
+from claude_headless.client import HostNotSent, connect_host_socket, list_all  # noqa: E402
 from oc_backend import seat_busy  # noqa: E402
 from universe import UniverseEvidence, session_key  # noqa: E402
 
@@ -66,6 +66,10 @@ HOST_WINDOW_CACHE_FILES = 8
 # One reconnect may run the host's native launch preflight (auth status/version) before
 # it answers; this only lengthens this read's own observation, never a host deadline.
 RECONNECT_OBSERVER_BUDGET = 60.0
+
+# Between two laps of a required operation across a host gap: a host that accepts and then
+# drops a preflight read is not yet back, and this keeps that lap from spinning.
+HOST_GAP_PAUSE_SECONDS = 0.25
 
 # Host rows per sidebar inventory page (each row is a cheap summary; no history read).
 HOST_INVENTORY_PAGE = 64
@@ -131,25 +135,37 @@ def host_row_fields(record) -> dict:
 #   id=opc-pane@PaneHostClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only fixed local host IPC with a per-call observer deadline and a fresh socket; raw-frame batches and program_activity stay read-only and an observer disconnect never changes native work.,
+#   comment=Read-only local host IPC with a per-call observer deadline and a fresh socket: one connect attempt per call (HostNotSent when no byte left), the live path by default and an injected one for scratch; wait_for_host is the connect-only wait required callers take outside any deadline. Raw-frame batches and program_activity stay read-only and an observer disconnect never changes native work.,
 # ]
 class PaneHostClient:
     """Read-only IPC on fresh sockets with per-call budgets; disconnect never changes native work."""
     METHODS = frozenset(('list', 'state', 'replay', 'raw', 'raw_frames', 'receipt', 'control_receipt', 'incident',
                          'health', 'program_activity', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics'))
 
+    def __init__(self, socket_path=None):
+        self.socket_path = socket_path
+
+    def _path(self):
+        return self.socket_path or '/tmp/opencode/cc-' + str(os.getuid()) + '/host.sock'
+
+    def wait_for_host(self, *, deadline=None):
+        """Wait until the host accepts a connect; no byte is sent and no budget is spent.
+
+        Quiet: this is a pane thread, and the browser's own journal shows the pending intent.
+        Raises HostNotSent for a connect failure no wait can outlast, or past ``deadline``."""
+        connection, _ = connect_host_socket(self._path(), wait=True, deadline=deadline,
+                                            on_wait=lambda path, waited: None)
+        connection.close()
+
     def call(self, method, *, reader_deadline=None, **params):
         if method not in self.METHODS:
             raise ValueError('read-only pane host client')
-        import os
-        path = '/tmp/opencode/cc-' + str(os.getuid()) + '/host.sock'
         data = json.dumps({'method': method, 'params': params}).encode()
         # A call owns its budget, not this shared transport. It never reaches the host
         # as a parameter and disconnects only this observer, never the CLI.
         deadline = reader_deadline if reader_deadline is not None else time.monotonic() + 12
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.settimeout(12)
-            connection.connect(path)
+        connection, _ = connect_host_socket(self._path(), timeout=12)
+        with connection:
             connection.sendall(struct.pack('!Q', len(data)) + data)
             def exact(length):
                 body = bytearray()
@@ -160,7 +176,7 @@ class PaneHostClient:
                     connection.settimeout(remaining)
                     chunk = connection.recv(min(65536, length - len(body)))
                     if not chunk:
-                        raise OSError('host reader disconnected')
+                        raise ConnectionResetError('host reader disconnected')
                     body.extend(chunk)
                 return body
             size = struct.unpack('!Q', exact(8))[0]
@@ -180,10 +196,16 @@ class PaneHostClient:
 #   id=opc-pane@PaneManagerClient,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Fixed local send/begin-control transport; caller IDs reconcile a lost observer reply without semantic retry or native cancellation.,
+#   comment=Local send/begin-control transport: a failed connect is HostNotSent and may wait; once connected, caller IDs reconcile a lost observer reply without semantic retry or native cancellation.,
 # ]
 class PaneManagerClient(PaneHostClient):
     METHODS = frozenset(('send', 'steer', 'begin_control', 'reconnect', 'get_settings', 'resolve_incident'))
+
+
+class HostGap(ReaderError):
+    """Nothing of this step reached the host: a required operation waits and runs again.
+
+    To every other caller it is the ordinary ReaderError it was before the gap had a name."""
 
 
 @dataclass
@@ -562,8 +584,34 @@ class ClaudeFacade:
             return value
         except ReaderError:
             raise
+        except (HostNotSent, ConnectionError) as error:
+            raise HostGap(502, 'read-failure', 'host unavailable; retained history is independent') from error
         except (OSError, RuntimeError, ValueError, AttributeError) as error:
             raise ReaderError(502, 'read-failure', 'host unavailable; retained history is independent') from error
+
+    # @beacon[
+    #   id=opc-pane@ClaudeFacade._through_gap,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=Required Send, steer, control and reconnect wait out a host gap on no lane and under no deadline, then run again whole with the same IDs and a fresh 12 s or 60 s observer, receipt first; only a step that sent nothing gets here, and a connect failure no wait can outlast answers not-sent.,
+    # ]
+    def _through_gap(self, operation):
+        """Run one required operation, waiting outside its lane and budget while nothing was sent.
+
+        ``operation`` opens its own control lane each lap: receipts, state and every other
+        Manager stay answerable during the wait, and its observer budget starts after it."""
+        while True:
+            try:
+                return operation()
+            except HostGap:
+                wait = getattr(self.command_client, 'wait_for_host', None)
+                if wait is None:
+                    raise
+            try:
+                wait()
+            except HostNotSent as error:
+                raise ReaderError(409, 'not-sent', 'the Claude host cannot be reached; nothing was sent') from error
+            time.sleep(HOST_GAP_PAUSE_SECONDS)
 
     @staticmethod
     def _client_call(client, method, *, deadline=None, **params):
@@ -2952,6 +3000,8 @@ class ClaudeFacade:
             return self._client_call(self.command_client, method, deadline=self._deadline, **params)
         except ReaderError:
             raise
+        except HostNotSent as error:
+            raise HostGap(409, 'not-sent', 'the Claude host cannot be reached; nothing was sent') from error
         except (RuntimeError, ValueError) as error:
             raise ReaderError(409, 'refused', str(error)) from error
         except (OSError, AttributeError) as error:
@@ -2993,10 +3043,18 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.manager_operation,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Control-lane Send/state/control/receipts and incident disposition never wait for history; exact execution+generation and UUID/text receipt binding still bracket the one native intent, with nested validation sharing only this operation's observer.,
+    #   comment=Control-lane Send/state/control/receipts and incident disposition never wait for history; exact execution+generation and UUID/text receipt binding still bracket the one native intent, with nested validation sharing only this operation's observer. Send, control and disposition wait out a host gap outside lane and budget; state and receipts stay fast observers.,
     # ]
-    @control_operation
     def manager_operation(self, action, targetRef, executionId, generation, **fields):
+        """One Manager operation; a required one waits out a host gap with its same IDs."""
+        def operation():
+            return self._manager_operation(action, targetRef, executionId, generation, **fields)
+        return self._through_gap(operation) if action in self.REQUIRED_ACTIONS else operation()
+
+    REQUIRED_ACTIONS = frozenset(('send', 'control', 'resolve-incident'))
+
+    @control_operation
+    def _manager_operation(self, action, targetRef, executionId, generation, **fields):
         """Keep identity, receipt reconciliation and one intent together on the control lane."""
         recovery = action in ('receipt', 'control-receipt')
         state, result = self._manager_identity(targetRef, executionId, generation, recovery=recovery,
@@ -3085,11 +3143,10 @@ class ClaudeFacade:
     #   id=opc-pane@ClaudeFacade.reconnect,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=One control intent reconnects an ended registered Manager by exact execution and expected old generation; only its own per-call observer budget is extended, ownership stays proved settled and at most one replacement precedes the pane's new Send.,
+    #   comment=One control intent reconnects an ended registered Manager by exact execution and expected old generation; a host gap is waited out first, outside lane and budget; only its own per-call observer budget is extended, ownership stays proved settled and at most one replacement precedes the pane's new Send.,
     # ]
-    @control_operation
     def reconnect(self, targetRef, executionId, generation):
-        """Reconnect on the control lane with only this operation's extended observer budget.
+        """Reconnect with only this operation's extended observer budget, after any host gap.
 
         The pane's Send path calls this first, then rebinds to the returned generation
         and delivers one new journaled Send. Identity is exact (execution + expected old
@@ -3099,6 +3156,11 @@ class ClaudeFacade:
         transport is already ended refuses instead of resuming behind the pane's back.
         Ownership uncertainty, other roles and unregistered history all refuse;
         reconnect is never a Send and never repeats an uncertain one."""
+        return self._through_gap(lambda: self._reconnect(targetRef, executionId, generation))
+
+    @control_operation
+    def _reconnect(self, targetRef, executionId, generation):
+        """One reconnect attempt on the control lane."""
         if (not isinstance(targetRef, str) or not 24 <= len(targetRef) <= 64 or
                 any(not (c.isascii() and (c.isalnum() or c in '_-')) for c in targetRef)):
             raise ReaderError(409, 'view-only', 'registered host Manager target required; history is view-only')
@@ -3134,6 +3196,8 @@ class ClaudeFacade:
                                        execution_id=execution, generation=generation)
         except ReaderError:
             raise
+        except HostNotSent as error:
+            raise HostGap(409, 'not-sent', 'the Claude host cannot be reached; nothing was sent') from error
         except (RuntimeError, ValueError) as error:
             raise ReaderError(409, 'refused', str(error)) from error
         except (OSError, AttributeError) as error:

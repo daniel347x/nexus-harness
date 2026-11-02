@@ -290,6 +290,12 @@ targets that exact conversation automatically, replacing the previous editor tar
 **Use as Send / Refine target** remains a fallback. Browsing never wakes it: only Send reconnects.
 Validation runs alongside the history load;
 the server checks role, exact UUID and current generation.
+While the Claude host is down for a restart, a Send, steer or control waits for it with no time limit.
+The page repeats its read-only state check with the draft kept and nothing journaled (changing the draft
+or target cancels); a request already at the pane server holds no lane and spends no observer budget, then
+runs once with its same ID, receipt first, and a page that stopped watching reads that same receipt.
+Reconnect, ＋ New Manager and an incident's Resolve carry no browser timer, for the same wait. A POST is
+never repeated. Polling, state and receipt reads stay fast and report the host unavailable.
 A **collected** (settled, closed on purpose) or proved-ended registered Manager keeps a
 read-only archived authority for Refine and stays selectable as a Send target: the row reads
 **sleeping (reconnects on Send)**, and Send reconnects that exact conversation first (one
@@ -1609,7 +1615,9 @@ current behavior only.
   `POST /api/claude/launch-manager` `{schemaVersion, backend, nativeUuid, name, model, effort}`;
   the server (`claude_launch.py`) runs the operator launcher's exact `run_launch` (compose, publish,
   one host `launch` with role Manager, nothing sent), starting a stopped host first with
-  `claude_host.py start` (its own lock refuses a second host). The browser allocates the UUID, so a
+  `claude_host.py start` (its own lock refuses a second host) only when nobody owns it. During a
+  recorded restart, or while a live process holds `host.lock`, the request starts nothing and waits
+  for that host with no time limit, then launches the same UUID. The browser allocates the UUID, so a
   repeat or lost reply answers the first launch, never a second conversation. The current Manager
   is never touched; the new one becomes the Send target when ready (Dan picking another target
   first wins) and the right pane shows it. A reload keeps watching for it. Names live in

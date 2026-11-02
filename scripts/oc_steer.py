@@ -41,7 +41,9 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
     · its process ended (collected, or closed) → the host resumes the same conversation (same id), then the send
     · --queue: deliver only after its current turn ends instead: watches HERE (no hidden host queue) and sends the
       moment its own turn ends, printing as it waits (--max seconds, default 3000; exit 2 = still mid-turn, nothing
-      sent); a worker's turn end is its run's end, so a queued worker steer also needs --force
+      sent; exit 5 = UNKNOWN, the host is unavailable at the deadline, nothing sent); each lap is one fast attempt, so a warm host
+      restart costs a lap rather than a hidden wait; a worker's turn end is its run's end, so a queued worker steer
+      also needs --force
     · starting, closing, a settings readback or a recovery's `continue` in flight → not sent (the host withholds
       every message then); a Conductor's --queue waits it out. A native API retry inside the open turn is no blocker:
       the steer is queued through it
@@ -299,11 +301,13 @@ async def resolve_conductor(program: str, explicit_sid: str | None, sessions: li
 
 def claude_target(handle: str) -> dict:
     """A Claude Code session to steer: {id, backend, title, host, record}. The id goes through the exact `cc-` router
-    (oc_backend.resolve_claude_id), never OpenCode's resolver; a host that does not answer stops here, nothing sent."""
+    (oc_backend.resolve_claude_id), never OpenCode's resolver. A host that is restarting is waited out (§10.2: this is
+    a required execution caller, so the wait has no elapsed cutoff); only a host that still cannot be reached stops the
+    command here, nothing sent."""
     try:
-        host = oc_claude.connect(require_seats=False)
+        host = oc_claude.connect(require_seats=False, wait=True)
         eid = oc_backend.resolve_claude_id(handle, host)
-        record = host.call("state", execution_id=eid)
+        record = host.call("state", execution_id=eid, wait=True)
     except oc_backend.SeatError as e:
         raise SystemExit(f"{e}\n(nothing sent: the Claude host must answer before a Claude session can be steered)") \
             from None
@@ -311,12 +315,16 @@ def claude_target(handle: str) -> dict:
             "host": host, "record": record}
 
 
-def claude_recovery(host, eid: str, record: dict) -> dict | None:
-    """The record's pending automatic recovery as the host stores it (status scheduled · claimed · accepted …), or None."""
+def claude_recovery(host, eid: str, record: dict, *, wait: bool | None = None) -> dict | None:
+    """The record's pending automatic recovery as the host stores it (status scheduled · claimed · accepted …), or None.
+    `wait` is the host call's policy: None inherits the connection's (a required path waits a host restart out);
+    a per-lap observer passes False so a gap costs one fast attempt, never a hidden wait inside its own --max."""
     rid = record.get("pending_recovery")
     if not rid:
         return None
-    return next((r for r in host.call("recoveries", execution_id=eid) or [] if r.get("recovery_id") == rid), None)
+    return next((r for r in host.call("recoveries", execution_id=eid,
+                                      **({} if wait is None else {"wait": wait})) or []
+                 if r.get("recovery_id") == rid), None)
 
 
 def _turn_reason(record: dict) -> str | None:
@@ -425,19 +433,50 @@ def claude_waiting_in_background(record: dict) -> bool:
     return bool(record.get("background_tasks") or record.get("background_unsettled"))
 
 
+def _host_gap(e: oc_backend.SeatError) -> bool:
+    """A Claude host gap (a restart, not a refusal about the session): there is no host to connect to, or a reply was
+    lost after a possible write. A gap is UNKNOWN — never a verdict about the worker and never a resend."""
+    return e.exit_code == oc_backend.EXIT_NO_HOST or (e.exit_code == oc_backend.EXIT_UNKNOWN and e.lost)
+
+
+# @beacon[
+#   id=oc_steer@claude_queue,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=--queue's watch, held in this process with no hidden host queue: one fast host attempt per lap inside max; returns the open gate, still-mid-turn at the deadline, or UNKNOWN when the host is unavailable then. Nothing was sent.,
+# ]
 def claude_queue(host, eid: str, *, deadline: float, out=print, poll: float | None = None, sleep=None,
                  clock=None) -> tuple[str, str, dict] | None:
     """--queue on a Claude target: observe the host until the gate opens → (verdict, reason, record); None when the
-    deadline (a time.monotonic() value) passes first: nothing sent. The message is held HERE, in this process, never
-    in a hidden host queue. A gate that turns to `refuse` while waiting stops with SystemExit."""
+    deadline (a time.monotonic() value) passes first: nothing sent; ("unknown", why, {}) when the deadline passes while
+    the Claude host is unreachable, so the caller reports UNKNOWN rather than a turn it never read. Every lap is ONE
+    fast attempt (`wait=False`, §10.2): a warm restart costs a lap, never a hidden wait that eats its --max. The message
+    is held HERE, in this process, never in a hidden host queue. A gate that turns to `refuse` stops with SystemExit."""
     poll = CLAUDE_POLL if poll is None else poll
     sleep, clock = sleep or time.sleep, clock or time.monotonic
-    seen = None
+    seen, was_unknown = None, False
     t0 = clock()
     while True:
-        record = host.call("state", execution_id=eid)
-        verdict, reason = claude_gate(record, claude_recovery(host, eid, record),   # `steer` = still mid-turn here
-                                      records_escalations=oc_claude.host_records_escalations(host))
+        try:
+            record = host.call("state", execution_id=eid, wait=False)
+            verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=False),  # `steer` = mid-turn
+                                          records_escalations=oc_claude.host_records_escalations(host))
+        except oc_backend.SeatError as e:
+            if not _host_gap(e):
+                raise
+            unreachable = str(e).splitlines()[0][:200]
+            if ("unknown", unreachable) != seen:
+                seen = ("unknown", unreachable)
+                out(f"   ❓ {time.strftime('%H:%M:%S')} UNKNOWN: the Claude host does not answer ({unreachable}); the "
+                    "message is still held HERE, watching until --max")
+            was_unknown = True
+            if clock() >= deadline:
+                return "unknown", unreachable, {}
+            sleep(max(0.0, min(poll, deadline - clock())))
+            continue
+        if was_unknown:
+            out(f"   ▶ {time.strftime('%H:%M:%S')} the Claude host answers again; still watching its turn")
+            was_unknown = False
         if verdict in ("open", "resume"):
             out(f"   ▶ {time.strftime('%H:%M:%S')} its turn is over after {clock() - t0:.0f}s of watching: {reason}")
             return verdict, reason, record
@@ -479,7 +518,7 @@ def _host_refused_busy(e: oc_backend.SeatError) -> bool:
 def claude_quota(host, record) -> str:
     """This generation's quota, not the selector; an ended generation is explicitly historical."""
     try:
-        line = oc_backend.quota_line(oc_backend.quota_snapshot(host.call("list"),
+        line = oc_backend.quota_line(oc_backend.quota_snapshot(host.call("list", wait=True),
                                                              account=oc_claude.process_account(record)))
         return line + (' · last generation (resume uses the new-work default)' if record.get('owner') == 'gone' else '')
     except oc_backend.SeatError:
@@ -490,7 +529,7 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with the target generation's account quota; record-only recovery preserves full unknown errors without redelivery. Only confirmed Conductor delivery supersedes a halted card, never queued-only input or worker steer.,
+#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str) -> int:
     """Deliver once, recover its record separately, and stamp a halt resumed only on confirmed Conductor delivery."""
@@ -499,7 +538,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
     is_worker = role in oc_backend.SEAT_ROLES or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS
     message = compose(text, args.rules, nnn, worker_reminder=is_worker and not args.no_reminder)
     steers = oc_claude.host_steers(host)
-    verdict, reason = claude_gate(record, claude_recovery(host, eid, record), steers=steers,
+    verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=True), steers=steers,
                                   records_escalations=oc_claude.host_records_escalations(host))
     in_background = claude_waiting_in_background(record)
     worker_socket, socket_note = None, ""
@@ -597,6 +636,11 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                 print(f"⏳ STILL MID-TURN after {args.max:.0f}s: NOTHING SENT. Run the same command again (or a longer "
                       "--max).")
                 return 2
+            if got[0] == "unknown":
+                print(f"❓ UNKNOWN after {args.max:.0f}s: the Claude host is unavailable at the deadline, so its current turn could not be "
+                      f"read ({got[1]}). NOTHING SENT: the message was never handed to the host. Run the same command "
+                      "again when it is back.")
+                return oc_backend.EXIT_UNKNOWN
             verdict, reason, record = got
             status = f"mid-turn → sent when its turn ended (--queue, {time.monotonic() - waited_from:.0f}s)"
         try:
@@ -853,7 +897,7 @@ def main() -> None:
                                                           "A Claude Code session mid-turn: watch here and send the moment its own turn ends (a worker also needs --force)")
     ap.add_argument("--max", type=float, default=CLAUDE_QUEUE_MAX,
                     help=f"Claude Code targets with --queue: seconds to watch for the turn to end (default {CLAUDE_QUEUE_MAX:.0f}); "
-                         "exit 2 = still mid-turn, nothing sent")
+                         "exit 2 = still mid-turn, nothing sent; exit 5 = UNKNOWN, host unavailable at the deadline, nothing sent")
     ap.add_argument("--deliver-wait", type=float, default=CLAUDE_DELIVER_WAIT,
                     help=f"Claude Code targets steered mid-turn: seconds to watch for delivery (default "
                          f"{CLAUDE_DELIVER_WAIT:.0f}); still queued after it = exit 0 with the receipt id, never resent")

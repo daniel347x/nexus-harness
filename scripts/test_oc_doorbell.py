@@ -212,3 +212,24 @@ def test_a_manager_wait_registers_closes_and_is_refused(tmp_path, monkeypatch, s
     code, out = cli(monkeypatch, "wait", rec["execution_id"], "--force")
     assert code == 0 and "ALL DONE" in out
 
+
+
+def test_the_claude_identity_read_waits_out_a_host_restart(monkeypatch):
+    """A doorbell armed during a warm restart must register as its Manager's, not silently as an ordinary caller:
+    the identity read is a required caller that waits (§10.2), never one fast attempt."""
+    seen = {}
+
+    class H:
+        def call(self, method, **kw):
+            seen["method"] = method
+            seen.update(kw)
+            return {"role": "Manager", "first_launched_at": 1000.0}
+
+    def connect(*args, **kw):
+        seen.update(kw)
+        return H()
+
+    monkeypatch.setattr(oc_claude, "connect", connect)
+    c, note = D.identify_caller("Manager-Session-193", {"CC_CONTEXT_EXECUTION_ID": EID}, runtime="claude")
+    assert c == D.Caller(EID, "claude", 1000.0, "Manager-Session-193") and note is None
+    assert seen["require_seats"] is False and seen["wait"] is True and seen["method"] == "state"
