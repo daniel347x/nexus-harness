@@ -368,9 +368,9 @@ def test_host_refusal_is_a_clean_tool_error(adapters, hosts):
     talk.close()
 
 
-def test_unavailable_host_never_invents_a_conversation(adapters, tmp_socket_dir):
-    missing = tmp_socket_dir / 'absent-host.sock'
-    process = adapters(socket_path=missing)
+def test_unavailable_host_never_invents_a_conversation(adapters, hosts):
+    host = hosts(responder=lambda message: None)  # connected, but no reply: never repeat this request
+    process = adapters(socket_path=host.path)
     talk = conversation(process, wire_rounds=2)
     init = talk.initialize(1)
     assert init['result']['protocolVersion'] == '2025-06-18'
@@ -378,10 +378,53 @@ def test_unavailable_host_never_invents_a_conversation(adapters, tmp_socket_dir)
     assert response['jsonrpc'] == '2.0'
     assert response['id'] == 'call-1'
     assert response['error']['code'] == -32001
-    assert adapter._HOST_UNAVAILABLE in response['error']['message']
+    assert 'IPC response lost' in response['error']['message']
     assert BINDING_TOKEN not in response['error']['message']
     talk.close()
     assert process.returncode == 0
+
+
+def test_absent_host_wait_is_bounded_by_the_existing_mcp_budget(tmp_socket_dir, monkeypatch):
+    missing = tmp_socket_dir / 'absent-host.sock'
+    original = adapter.bound_call
+    monkeypatch.setattr(adapter, 'bound_call', lambda path, eid, binding: original(path, eid, binding, budget=0))
+    result, error = adapter.tool_result({'name': 'context_status', 'arguments': {}},
+                                        BOUND_UUID, BINDING_TOKEN, str(missing))
+    assert result is None and error[0] == -32001
+    assert adapter._HOST_UNAVAILABLE in error[1] and BINDING_TOKEN not in error[1]
+
+
+def test_new_context_child_waits_for_successor_with_unchanged_binding(adapters, hosts, tmp_socket_dir):
+    path, opened = tmp_socket_dir / 'fake-host.sock', []
+    process = adapters(socket_path=path)
+    talk = conversation(process, wire_rounds=2)
+    talk.initialize(1)
+    timer = threading.Timer(.05, lambda: opened.append(hosts()))
+    timer.start()
+    try:
+        response = talk.call_tool()
+        assert response['result']['structuredContent'] == HOST_DICTIONARY
+        assert opened[0].calls() == [{'method': 'context_status',
+            'params': {'execution_id': BOUND_UUID, 'binding': BINDING_TOKEN}}]
+    finally:
+        timer.join(2)
+        talk.close()
+
+
+def test_old_context_call_shape_is_unknown_in_gap_then_works_with_same_binding(hosts, tmp_socket_dir, monkeypatch):
+    from claude_headless.client import Client
+    path = tmp_socket_dir / 'fake-host.sock'
+    # An already running child retains its old fast call. Its next fresh socket and
+    # old request/binding must still be accepted, not replaced with a cached reading.
+    monkeypatch.setattr(adapter, 'bound_call', lambda path, eid, binding:
+                        Client(path).call('context_status', execution_id=eid, binding=binding))
+    params = {'name': 'context_status', 'arguments': {}}
+    result, error = adapter.tool_result(params, BOUND_UUID, BINDING_TOKEN, str(path))
+    assert result is None and error[0] == -32001
+    host = hosts()
+    result, error = adapter.tool_result(params, BOUND_UUID, BINDING_TOKEN, str(path))
+    assert error is None and result['structuredContent'] == HOST_DICTIONARY
+    assert host.calls()[0]['params'] == {'execution_id': BOUND_UUID, 'binding': BINDING_TOKEN}
 
 
 def test_caller_session_and_model_selection_is_refused_before_the_host(adapters, hosts):

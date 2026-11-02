@@ -1,8 +1,11 @@
-"""Local operator/Python client. Never retries Send or converts Claude IDs to OpenCode IDs."""
+"""Local host IPC: wait only before connect; never replay a possibly written request."""
 import asyncio
+import errno
 import json
 import socket
 import struct
+import sys
+import time
 
 from .host import SOCKET_PATH
 from .wire import IPC_LIMIT, read_packet, write_packet
@@ -12,6 +15,62 @@ class HostError(RuntimeError):
     pass
 
 
+class HostNotSent(OSError):
+    """Connect failed: no request byte was written. Only this outcome may wait/reconnect."""
+    def __init__(self, cause):
+        super().__init__(getattr(cause, 'errno', None), str(cause))
+        self.cause = cause
+
+
+class HostReplyLost(HostError):
+    """A request may have been written. Query its original receipt/UUID; never resend."""
+
+
+def host_wait_notice(path, waited):
+    print(f"⏳ Claude host unavailable at {path}; waiting ({waited:.0f}s, nothing sent). "
+          "Ctrl-C stops waiting. Start: `bash scripts/claude_host.sh start`; "
+          "recorded restart: `bash scripts/claude_restart.sh --recover OPERATION_ID`.", file=sys.stderr)
+
+
+# @beacon[
+#   id=opc@connect_host_socket,
+#   slice_labels=opc-claude-restart,opc-claude-seats,
+#   kind=ast,
+#   comment=One connect-only wait shared by CLI and pane: ENOENT/ECONNREFUSED may wait without an elapsed cutoff; observers try once. Returns a connected socket and gap evidence or HostNotSent; never writes bytes or starts a host.,
+# ]
+def connect_host_socket(socket_path, *, wait=False, deadline=None, timeout=None, on_wait=None,
+                        clock=time.monotonic, sleep=time.sleep, poll=0.25):
+    """Return (socket, gap_seen). ``deadline`` is only an existing caller's observation budget.
+
+    Every failed socket is closed. Ctrl-C propagates. A caller owns the returned socket and
+    must distinguish ALL failures after its first write attempt from this not-sent outcome.
+    """
+    start, next_notice, gap = clock(), 5.0, False
+    while True:
+        connection = socket.socket(socket.AF_UNIX)
+        try:
+            if timeout is not None:
+                connection.settimeout(timeout)
+            connection.connect(str(socket_path))
+            return connection, gap
+        except OSError as error:
+            connection.close()
+            if not wait or error.errno not in (errno.ENOENT, errno.ECONNREFUSED):
+                raise HostNotSent(error) from error
+            gap = True
+            now = clock()
+            if deadline is not None and now >= deadline:
+                raise HostNotSent(error) from error
+            waited = now - start
+            if waited >= next_notice:
+                (on_wait or host_wait_notice)(socket_path, waited)
+                next_notice = 5.0 + (int((waited - 5.0) // 30) + 1) * 30
+            sleep(poll if deadline is None else min(poll, max(0.0, deadline - now)))
+        except BaseException:
+            connection.close()
+            raise
+
+
 def unpack(response):
     if not response.get('ok'):
         raise HostError(f"{response.get('error')}: {response.get('message')}")
@@ -19,10 +78,18 @@ def unpack(response):
 
 
 def _list_requests(params):
-    """One paging/fallback state machine shared by sync and async transports."""
-    cursor, seen, records = None, set(), []
+    """One paging/fallback state machine; a successor's stale cursor restarts once."""
+    cursor, seen, records, restarted = None, set(), [], False
     while True:
-        reply = yield {**params, 'all': True, 'paged': True, 'cursor': cursor}
+        try:
+            reply = yield {**params, 'all': True, 'paged': True, 'cursor': cursor}
+        except Exception as error:
+            if cursor is None or restarted or 'invalid or stale list cursor' not in str(error):
+                raise
+            # The cursor came from this walk and its selection has not changed. It is
+            # read-only, so discard that incarnation's prefix and enumerate afresh once.
+            cursor, seen, records, restarted = None, set(), [], True
+            continue
         if isinstance(reply, list):
             if cursor is not None:
                 raise HostError('list reply changed format during enumeration')
@@ -44,14 +111,18 @@ def _list_requests(params):
 #   id=opc@list_all,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Every host record through one caller-supplied transport: consume byte-bounded list pages or accept an old host's one complete array; shape-detect anew for each enumeration with no cached capability or retry. Repeated or malformed continuations fail rather than loop; async callers share the same state machine through alist_all.,
+#   comment=Every host record through paged reads or old-host array fallback; a successor's stale cursor discards the old prefix and re-enumerates the same selection once. No extra healthy-host calls; async alist_all shares the state machine.,
 # ]
 def list_all(call, **params):
     """Enumerate through Client.call, HostConnection.call or the pane's budgeted call adapter."""
     requests = _list_requests(params)
     request = next(requests)
     while True:
-        reply = call('list', **request)
+        try:
+            reply = call('list', **request)
+        except Exception as error:
+            request = requests.throw(error)
+            continue
         try:
             request = requests.send(reply)
         except StopIteration as done:
@@ -63,7 +134,11 @@ async def alist_all(call, **params):
     requests = _list_requests(params)
     request = next(requests)
     while True:
-        reply = await call('list', **request)
+        try:
+            reply = await call('list', **request)
+        except Exception as error:
+            request = requests.throw(error)
+            continue
         try:
             request = requests.send(reply)
         except StopIteration as done:
@@ -74,7 +149,7 @@ async def alist_all(call, **params):
 #   id=opc@ClaudeHostClient,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Exact local execution IDs and durable cursors; requests never implicitly resend or impose execution deadlines.,
+#   comment=Exact local requests and durable cursors on fresh sockets: optional connect-only wait, explicit not-sent versus possible-send loss, no implicit resend or execution deadline. Raw operator/async observers stay fast by default.,
 # ]
 class Client:
     def __init__(self, socket_path=SOCKET_PATH):
@@ -85,33 +160,66 @@ class Client:
         return await self.acall('get_context_usage', execution_id=execution_id, generation=generation)
 
     def call(self, method, **params):
+        return self.request(method, **params)
+
+    def request(self, method, *, connect_wait=False, deadline=None, on_reconnect=None, **params):
+        """One packet after connect. A gap callback may refresh capabilities before that packet.
+
+        Transport options never enter host params. With no deadline, there is no read or
+        execution cutoff; an observer may supply its own pre-existing deadline.
+        """
         data = json.dumps({'method': method, 'params': params}, ensure_ascii=False).encode('utf-8')
         if len(data) > IPC_LIMIT:
             raise ValueError('IPC request exceeds 64 MiB')
-        with socket.socket(socket.AF_UNIX) as connection:
-            connection.connect(self.socket_path)
-            connection.sendall(struct.pack('!Q', len(data)) + data)
+        connection, gap = connect_host_socket(self.socket_path, wait=connect_wait, deadline=deadline)
+        with connection:
+            if gap and on_reconnect is not None:
+                on_reconnect()
             def exact(length):
                 result = bytearray()
                 while len(result) < length:
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise TimeoutError('host observer deadline')
+                        connection.settimeout(remaining)
                     chunk = connection.recv(min(65536, length - len(result)))
                     if not chunk:
-                        raise HostError('IPC response lost: query exact receipt; NEVER repeat uncertain Send')
+                        raise HostReplyLost('IPC response lost: query exact receipt; NEVER repeat uncertain Send')
                     result.extend(chunk)
                 return result
-            length = struct.unpack('!Q', exact(8))[0]
-            if length > IPC_LIMIT:
-                raise HostError('oversize IPC response; use raw slices')
-            return unpack(json.loads(exact(length)))
+            try:
+                connection.sendall(struct.pack('!Q', len(data)) + data)
+                length = struct.unpack('!Q', exact(8))[0]
+                if length > IPC_LIMIT:
+                    raise HostReplyLost('IPC response lost: oversize response; use raw slices, never resend')
+                response = json.loads(exact(length))
+                if not isinstance(response, dict):
+                    raise ValueError('host reply is not an object')
+            except (OSError, ValueError) as error:
+                raise HostReplyLost('IPC response lost after a possible write: query exact receipt; '
+                                    'NEVER repeat uncertain Send') from error
+            return unpack(response)
 
     async def acall(self, method, **params):
-        reader, writer = await asyncio.open_unix_connection(self.socket_path)
         try:
-            await write_packet(writer, {'method': method, 'params': params})
-            return unpack(await read_packet(reader))
+            reader, writer = await asyncio.open_unix_connection(self.socket_path)
+        except OSError as error:
+            raise HostNotSent(error) from error
+        try:
+            try:
+                await write_packet(writer, {'method': method, 'params': params})
+                response = await read_packet(reader)
+            except (OSError, ValueError, asyncio.IncompleteReadError) as error:
+                raise HostReplyLost('IPC response lost after a possible write: query exact receipt; '
+                                    'NEVER repeat uncertain Send') from error
+            return unpack(response)
         finally:
             writer.close()
-            await writer.wait_closed()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass  # Closing this observer must not replace its receipt/refusal with another error.
 
     async def subscribe(self, *, cursor=None, execution_id=None, limit=100):
         """Yield bounded durable pages. A cancelled/disconnected viewer has no execution effect."""

@@ -239,36 +239,38 @@ def wake_result(record: dict) -> dict | None:
                 None)
 
 
-def _recovery(host: HostConnection, eid: str, record: dict) -> dict | None:
+def _recovery(host: HostConnection, eid: str, record: dict, *, wait: bool | None = None) -> dict | None:
     rid = record.get("pending_recovery")
     if not rid:
         return None
-    return next((r for r in host.call("recoveries", execution_id=eid) or [] if r.get("recovery_id") == rid), None)
+    return next((r for r in host.call("recoveries", execution_id=eid, **({'wait': wait} if wait is not None else {}))
+                 or [] if r.get("recovery_id") == rid), None)
 
 
-def _receipt(host: HostConnection, eid: str, record: dict) -> dict | None:
+def _receipt(host: HostConnection, eid: str, record: dict, *, wait: bool | None = None) -> dict | None:
     mid = record.get("last_input_uuid")
-    return host.call("receipt", execution_id=eid, message_uuid=mid) if mid else None
+    return host.call("receipt", execution_id=eid, message_uuid=mid,
+                     **({'wait': wait} if wait is not None else {})) if mid else None
 
 
-def _resolve(handle: str, host: HostConnection | None) -> tuple[HostConnection, str]:
-    host = host or connect(require_seats=False)
+def _resolve(handle: str, host: HostConnection | None, *, wait: bool = False) -> tuple[HostConnection, str]:
+    host = host or connect(require_seats=False, wait=wait)
     if not is_claude_handle(handle):
         raise SeatError(f"❌ {handle!r} is not a Claude id (cc-…); OpenCode ids go through oc_seat")
-    return host, resolve_claude_id(handle, host)
+    return host, resolve_claude_id(handle, host, wait=wait)
 
 
 # @beacon[
 #   id=oc-claude@status,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Pure data view of one Claude session for wrappers (oc_seat info/socket): phase, reasons, busy, labels, provenance, model, recovery and the last result.,
+#   comment=Fast data view for info/socket observers: phase, reasons, busy, provenance, recovery and last result; host gaps remain unreadable, never a hidden required wait.,
 # ]
 def status(execution_id: str, *, host: HostConnection | None = None) -> dict:
     host, eid = _resolve(execution_id, host)
-    record = host.call("state", execution_id=eid)
-    recovery = _recovery(host, eid, record)
-    receipt = _receipt(host, eid, record) if not seat_busy(record) else None
+    record = host.call("state", execution_id=eid, wait=False)
+    recovery = _recovery(host, eid, record, wait=False)
+    receipt = _receipt(host, eid, record, wait=False) if not seat_busy(record) else None
     phase, reasons = seat_phase(record, recovery=recovery, receipt=receipt)
     return {"execution_id": eid, "phase": phase, "reasons": reasons, "busy": seat_busy(record),
             "labels": record.get("labels") or {}, "role": record.get("role"), "agent": record.get("agent"),
@@ -313,18 +315,36 @@ def _validate_launch(*, model: str, effort: str, role: str, cwd: str, prompt: st
 #   id=oc-claude@wait_ready,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Observes launch/settings and this generation's Workflowy catalog readiness before delivery; the host reconnects a failed first connection while the caller waits. Keeps fork startup/result/idle proofs and the existing observation budget; never kills or resends.,
+#   comment=Observes launch/settings and Workflowy readiness with fast host attempts inside the existing ready budget; a host gap stays pending. Preserves fixed background forks with no startup turn and legacy result/idle proofs; never kills or resends.,
 # ]
 def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, out: Callable = print,
                poll: float = 0.5, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
                fork_start: bool = False) -> dict:
-    """Host/settings readiness; only a newly created Manager fork also needs its native startup turn finished.
-    The background copy's orphan notice runs a turn before input: its result and subsequent idle PUSH distinguish
-    completion from an initialize readback saying idle before that turn (or before its final state push)."""
+    """Observe readiness within one budget, including host gaps; never deadline native work.
+
+    Only fork_start also requires native input readiness. A fixed background fork has no
+    startup turn; a legacy notice needs its result followed by an idle PUSH.
+    """
     t0 = clock()
     shown = 0
     while True:
-        record = host.call("state", execution_id=eid)
+        try:
+            record = host.call("state", execution_id=eid, wait=False)
+        except SeatError as error:
+            if error.exit_code != EXIT_NO_HOST and not error.lost:
+                raise
+            waited = clock() - t0
+            if waited >= budget:
+                # This is an observation failure, not a failed fork input. In particular
+                # its live-count slot must not be released merely because the host is away.
+                raise SeatError(f"❓ {eid}: Claude host UNKNOWN after {budget:.0f}s of readiness observation; "
+                                "nothing sent or stopped; inspect the same session when the host returns",
+                                EXIT_UNKNOWN) from None
+            if waited >= shown + 30:
+                shown += 30
+                out(f"   … {eid} pending: Claude host unavailable after {waited:.0f}s (not a worker failure)")
+            sleep(min(poll, max(0.0, budget - waited)))
+            continue
         state = record.get("state")
         if (state == "ready" and not record.get("setting_control_pending") and not record.get("settings_mismatch")
                 and (not record.get("workflowy_readiness_required") or record.get("workflowy_ready") is True)
@@ -385,7 +405,7 @@ def _fork_input_failure(host: HostConnection, eid: str) -> Path:
 #   id=oc-claude@deliver,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Waits for Workflowy tools when required, then one exact host Send with a caller UUID and Claude's echo; a lost IPC reply reads that same receipt and never resends a possibly delivered prompt.,
+#   comment=Waits for Workflowy tools and a pre-send host gap, then one exact Send UUID; a lost reply queries only that receipt. The existing ack watch keeps its last accepted receipt through fast UNKNOWN laps, never resending or discarding acceptance.,
 # ]
 def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
             out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
@@ -396,12 +416,13 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
         wait_ready(host, eid, out=out, poll=poll, sleep=sleep, clock=clock)
     mid = str(uuid.uuid4())
     try:
-        receipt = host.call("send", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text)
+        receipt = host.call("send", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
+                            wait=True)
     except SeatError as e:
         if not e.lost:
             raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code) from None
         try:
-            receipt = host.call("receipt", execution_id=eid, message_uuid=mid)
+            receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=True)
         except SeatError:
             receipt = None
         if not receipt:
@@ -417,7 +438,11 @@ def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budge
                 f"{budget:.0f}s (observation only; nothing resent)")
             break
         sleep(poll)
-        receipt = host.call("receipt", execution_id=eid, message_uuid=mid) or receipt
+        try:
+            receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=False) or receipt
+        except SeatError as error:
+            out(f"   … {eid}: receipt {mid} retained; Claude host observation UNKNOWN "
+                f"({str(error).splitlines()[0][:160]}); nothing resent")
     return receipt
 
 
@@ -657,7 +682,7 @@ def apply_switch(host: HostConnection, eid: str, record: dict, changes: dict, *,
 #   id=oc-claude@steer,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One host steer with a caller UUID, accepted while the session's turn runs: prints queued (Claude Code holds it), then delivered (its echo: the model has it, at its next tool step); a bounded watch, never a resend; a lost IPC reply reads the same receipt.,
+#   comment=One steer UUID after a connect-only host wait; queued and delivered stay receipt facts. A lost reply queries the same receipt, and fast UNKNOWN ack laps retain acceptance inside the original watch budget; never resends.,
 # ]
 def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
           out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
@@ -667,12 +692,13 @@ def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget:
     or when it became uncertain (its process ended) or was cancelled (an interrupt dropped it) before delivery."""
     mid = str(uuid.uuid4())
     try:
-        receipt = host.call("steer", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text)
+        receipt = host.call("steer", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text,
+                            wait=True)
     except SeatError as e:
         if not e.lost:
             raise SeatError(f"{e}\n   ({eid}: nothing was delivered)", e.exit_code) from None
         try:
-            receipt = host.call("receipt", execution_id=eid, message_uuid=mid)
+            receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=True)
         except SeatError:
             receipt = None
         if not receipt:
@@ -698,7 +724,11 @@ def steer(host: HostConnection, eid: str, generation: int, text: str, *, budget:
         if clock() - t0 >= budget:
             return receipt
         sleep(poll)
-        receipt = host.call("receipt", execution_id=eid, message_uuid=mid) or receipt
+        try:
+            receipt = host.call("receipt", execution_id=eid, message_uuid=mid, wait=False) or receipt
+        except SeatError as error:
+            out(f"   … {eid}: receipt {mid} retained; Claude host observation UNKNOWN "
+                f"({str(error).splitlines()[0][:160]}); nothing resent")
 
 
 def new_execution_id() -> str:
@@ -711,7 +741,7 @@ def new_execution_id() -> str:
 #   id=oc-claude@_start_manager_fork_input,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=First input of the one call's newly created Manager fork only: wait through native startup within one ready budget; complete one own-turn refusal once after idle only when Send confirmed nothing delivered. Never repeats a possibly accepted Send or a launch; a definite unsent failure releases this exact fork's live-count slot with a failure-only marker and reports its own state, never the Manager's.,
+#   comment=First input of this exact Manager fork: preserve fixed no-startup-turn readiness and complete one confirmed-undelivered own-turn refusal only. A host-gap UNKNOWN never releases its live-count slot; accepted or ambiguous input is never repeated or relabelled as unsent.,
 # ]
 def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, ready_budget: float,
                               ack_budget: float, out: Callable, poll: float, sleep: Callable,
@@ -774,7 +804,7 @@ def _start_manager_fork_input(host: HostConnection, eid: str, prompt: str, *, re
             receipt = send(record)  # exactly one completion of a confirmed-undelivered Send, never a new launch
         return record, receipt
     except SeatError as error:
-        if may_have_delivered:
+        if may_have_delivered or error.exit_code in (EXIT_NO_HOST, EXIT_UNKNOWN):
             raise  # accepted/uncertain outcomes are never resent, closed or relabelled as undelivered
         reason = str(error).split(undelivered)[0].replace("the Manager", "the fork")
         marker = _fork_input_failure(host, eid)
@@ -806,7 +836,7 @@ def account_admission(host, eid):
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under the global seat lock with one host-captured account/revision shared by quota guard and exact launch, even while the default changes; then announce (with fork_notice_line when a fork's notice fix is off), wait ready and acknowledge Send. Preserve Manager-fork startup completion, exact unsent-failure release and account-labelled five-hour refusal alarms.,
+#   comment=Start after a connect-only host wait under the seat lock/account admission; a lost launch reply reads the exact allocated UUID, never relaunches. Announce then observe readiness/first-input receipts, preserving fork notice, live-count and quota rules.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -862,15 +892,21 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
             record = host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
                                system_prompt=system_prompt, role=role, agent=agent, program=program,
                                socket_handle=socket, parent=parent, owning_conductor=owning_conductor,
-                               context_target=context_target, labels=labels,
+                                context_target=context_target, labels=labels, wait=True,
                                **({'admission_id': admission['admission_id']} if admission else {}),
                                **({"fork_from": fork_from} if fork_from is not None else {}),
                                **({"fork_self_binding": fork_self_binding} if fork_self_binding is not None else {}))
         except SeatError as e:
             if e.lost:
-                raise SeatError(f"❌ {eid}: the launch's outcome is unknown (IPC reply lost). Check `{HINT} info {eid}`; "
-                                "never relaunch the same id.", EXIT_UNKNOWN) from None
-            raise SeatError(f"{e}\n   (nothing started)", e.exit_code) from None
+                try:
+                    record = host.call('state', execution_id=eid, wait=True)
+                except SeatError:
+                    record = None
+                if not isinstance(record, dict) or record.get('execution_id') != eid or record.get('native_uuid') != sid:
+                    raise SeatError(f"❌ {eid}: the launch's outcome is unknown (IPC reply lost). Check `{HINT} info {eid}`; "
+                                    "never relaunch the same id.", EXIT_UNKNOWN) from None
+            else:
+                raise SeatError(f"{e}\n   (nothing started)", e.exit_code) from None
     if on_id:
         on_id(eid, record)
     else:
@@ -910,7 +946,7 @@ def _escalation_lines(host: HostConnection, eid: str, record: dict) -> list[str]
     lines = []
     for iid in record.get("pending_escalations") or []:
         try:
-            body = host.call("incident", execution_id=eid, incident_id=iid) or {}
+            body = host.call("incident", execution_id=eid, incident_id=iid, wait=False) or {}
         except SeatError:
             body = {}
         detail = body.get("detail") or {}
@@ -965,7 +1001,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
     """A generation's own quota; generic socket observers explicitly label the new-work default."""
     try:
         account = process_account(record) if record is not None else selected_account()
-        line = quota_line(quota_snapshot(host.call("list"), account=account))
+        line = quota_line(quota_snapshot(host.call("list", wait=False), account=account))
         return line if record is not None else 'default for new work (not a process reading): ' + line
     except SeatError:
         return "🔋 Max quota: unavailable"
@@ -975,7 +1011,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`wait cc-…`: done/running/attention/unknown/handed-over with the generation's actual account quota, result, escalations, fork cache and fork_notice_line; never substitutes the new-work default for an old process's login or treats unknown ownership as done.,
+#   comment=`wait cc-…` makes fast host observations inside its own max, with gap UNKNOWN never worker failure/done; retains account, result, escalations and fork evidence, and handover checks. No hidden required wait in a polling lap.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
          poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -998,10 +1034,10 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             return EXIT_HANDED_OVER
         record = None
         try:
-            host = host or connect(require_seats=False)
-            record = host.call("state", execution_id=eid)
-            recovery = _recovery(host, eid, record)
-            receipt = _receipt(host, eid, record) if not seat_busy(record) else None
+            host = host or connect(require_seats=False, wait=False)
+            record = host.call("state", execution_id=eid, wait=False)
+            recovery = _recovery(host, eid, record, wait=False)
+            receipt = _receipt(host, eid, record, wait=False) if not seat_busy(record) else None
             phase, reasons = seat_phase(record, recovery=recovery, receipt=receipt)
         except SeatError as e:
             if "unknown exact execution ID" in str(e):
@@ -1060,9 +1096,10 @@ def _context_line(report_: dict) -> str:
         if isinstance(window, int) else f"context: {used:,} tokens (window unknown) · {report_.get('label') or ''}"
 
 
-def context_report(host: HostConnection, eid: str, record: dict) -> dict:
+def context_report(host: HostConnection, eid: str, record: dict, *, wait: bool | None = None) -> dict:
     try:
-        return host.call("get_context_usage", execution_id=eid, generation=record.get("generation"))
+        return host.call("get_context_usage", execution_id=eid, generation=record.get("generation"),
+                         **({'wait': wait} if wait is not None else {}))
     except SeatError as e:
         return {"ok": False, "reason": str(e).splitlines()[0][:200]}
 
@@ -1070,8 +1107,8 @@ def context_report(host: HostConnection, eid: str, record: dict) -> dict:
 def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict:
     """The seat's context reading (input of its previous completed model call, the role/launch target, advice) plus a
     one-line `line`: what follow_up checks first, for a wrapper's `resume --check-only`. ok False = UNKNOWN, not 0."""
-    host, eid = _resolve(execution_id, host)
-    report_ = context_report(host, eid, host.call("state", execution_id=eid))
+    host, eid = _resolve(execution_id, host, wait=True)
+    report_ = context_report(host, eid, host.call("state", execution_id=eid, wait=True), wait=True)
     return {**report_, "line": _context_line(report_)}
 
 
@@ -1079,7 +1116,7 @@ def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`info cc-…`: phase/provenance/model/context and actual generation login/quota, with the new-work default separately labelled; retain fork cache and fork_notice_line, escalation/recovery and last-result evidence.,
+#   comment=`info cc-…` stays a fast observer through host gaps; reports phase, model/context and actual generation login with default separately labelled, fork notice/cache, recovery and last-result evidence.,
 # ]
 def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = None, out: Callable = print) -> dict:
     """Describe the conversation's actual process account separately from the future-start default."""
@@ -1108,7 +1145,7 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
     if labels.get("prompt_drift"):
         out(f"   ⚠️  DOCTRINE DRIFT at launch: these prompt overrides were skipped (their passages kept the OpenCode "
             f"wording): {labels['prompt_drift']}")
-    out("   " + _context_line(context_report(host, eid, record)))
+    out("   " + _context_line(context_report(host, eid, record, wait=False)))
     out("   process login: " + account_text(process_account(record)))
     try:
         out("   default for new work: " + account_text(selected_account()))
@@ -1125,7 +1162,16 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
 def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callable, clock: Callable) -> dict:
     t0 = clock()
     while True:
-        record = host.call("state", execution_id=eid)
+        try:
+            record = host.call("state", execution_id=eid, wait=False)
+        except SeatError as error:
+            if error.exit_code != EXIT_NO_HOST and not error.lost:
+                raise
+            if clock() - t0 >= budget:
+                raise SeatError(f"❓ {eid}: Claude host UNKNOWN while observing process close; "
+                                "no second close or resume was attempted", EXIT_UNKNOWN) from None
+            sleep(.5)
+            continue
         if record.get("owner") == "gone":
             return record
         if record.get("owner") == "unknown" or clock() - t0 >= budget:
@@ -1138,7 +1184,7 @@ def _await_gone(host: HostConnection, eid: str, *, budget: float, sleep: Callabl
 #   id=oc-claude@follow_up,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Follow up to an idle seat on its actual live account; after a proved process end bind quota and same-UUID resume to one new-work admission. Preserve context/cap policy, exact input release/recovery supersession and halted-process close fallback; report the login actually used.,
+#   comment=Required follow-up waits through pre-send host gaps on the actual live account; ended resumes use one captured admission. Preserves exact input/recovery/context policy and never repeats a possibly written Send or resume; reports the actual login.,
 # ]
 def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = None, force: bool = False,
               check_context: bool = True, settings: dict | None = None, enforce_quota: bool = True,
@@ -1155,7 +1201,7 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
     if not isinstance(prompt, str) or not prompt.strip():
         raise SeatError("❌ the follow-up message is empty")
     host = host or connect()
-    host, eid = _resolve(execution_id, host)
+    host, eid = _resolve(execution_id, host, wait=True)
     record = host.call("state", execution_id=eid)
     if record.get("role") == "Manager":
         raise SeatError(f"❌ {eid} is a Manager conversation: Dan writes to it through the pane, never a script")
@@ -1237,8 +1283,20 @@ def follow_up(execution_id: str, prompt: str, *, host: HostConnection | None = N
                 if enforce_quota:
                     quota_guard(host, role=record.get("role") or "worker", settings=settings, exclude=eid, out=out,
                                 follow_up=True, **({'account': admission['account']} if admission else {}))
-                host.call("resume", execution_id=eid,
-                          **({'admission_id': admission['admission_id']} if admission else {}))
+                try:
+                    host.call("resume", execution_id=eid, wait=True,
+                              **({'admission_id': admission['admission_id']} if admission else {}))
+                except SeatError as error:
+                    if not error.lost:
+                        raise
+                    try:
+                        resumed_record = host.call('state', execution_id=eid, wait=True)
+                    except SeatError:
+                        resumed_record = None
+                    if (not isinstance(resumed_record, dict) or resumed_record.get('execution_id') != eid
+                            or resumed_record.get('generation', 0) <= record.get('generation', 0)):
+                        raise SeatError(f"❓ {eid}: resume outcome UNKNOWN; inspect this exact UUID/generation. "
+                                        "Nothing was repeated or sent", EXIT_UNKNOWN) from None
             resumed = True
         elif record.get("state") != "ready":
             raise SeatError(f"❌ {eid}: state {record.get('state')} (owner {record.get('owner')}); nothing sent")
@@ -1277,12 +1335,13 @@ def session_row(record: dict) -> dict:
 #   id=oc-claude@sessions_on_socket,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Every Claude session ever started on one socket (AP-core match) through the shared full-record page reader with old-host fallback; newest first as normalized rows a listing can union with OpenCode's.,
+#   comment=Fast socket inventory through the shared full-record page reader with old-host fallback; AP-core match and newest-first normalized rows stay unchanged, while an unreadable host remains UNKNOWN.,
 # ]
 def sessions_on_socket(socket: str, *, host: HostConnection | None = None) -> list[dict]:
-    host = host or connect(require_seats=False)
+    host = host or connect(require_seats=False, wait=False)
     # "Ever started": every record on the socket, at any age (the default list is two weeks plus live/busy).
-    rows = [session_row(r) for r in list_all(host.call, socket=socket) if same_socket(r.get("socket"), socket)]
+    rows = [session_row(r) for r in list_all(lambda method, **params: host.call(method, wait=False, **params),
+                                           socket=socket) if same_socket(r.get("socket"), socket)]
     return sorted(rows, key=lambda r: r.get("created") or 0, reverse=True)
 
 
@@ -1290,20 +1349,17 @@ def sessions_on_socket(socket: str, *, host: HostConnection | None = None) -> li
 #   id=oc-claude@busy_on_socket,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one-session-per-socket guard's Claude half → (known, busy rows); a scheduled recovery or unknown ownership counts as busy; no host socket file at all = known and empty.,
+#   comment=Fast one-session-per-socket Claude observation; recovery/unknown ownership count as busy, but an unavailable host (including an absent socket during restart) is UNKNOWN, never evidence that no sessions exist.,
 # ]
 def busy_on_socket(socket: str, *, host: HostConnection | None = None) -> tuple[bool, list[dict]]:
-    """(status known?, busy Claude sessions on this socket). No host socket file at all: (True, []) — no Claude session
-    can exist. A socket file that refuses: (False, []) — a crashed host may have left seats running."""
+    """(status known?, busy Claude sessions). A missing/refused host is unknown, not quiet."""
     if host is None:
         try:
-            host = connect(require_seats=False)
+            host = connect(require_seats=False, wait=False)
         except SeatError as e:
-            if e.exit_code == EXIT_NO_HOST and not host_socket().exists():
-                return True, []
             return False, []
     try:
-        rows = host.call("list")
+        rows = host.call("list", wait=False)
     except SeatError:
         return False, []
     return True, [session_row(r) for r in rows if same_socket(r.get("socket"), socket)
@@ -1316,12 +1372,12 @@ def busy_on_socket(socket: str, *, host: HostConnection | None = None) -> tuple[
 #   id=oc-claude@cancel,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The fallback switch: release the inputs its ended process can never answer, cancel a still-scheduled or blocked recovery (it would wake the seat later and race the fallback) and close the seat's input; refuses a busy seat or a recovery already sending.,
+#   comment=Required fallback switch waits for the host before releasing unanswerable inputs, cancelling a pending recovery and closing input; never replays an uncertain control, and retains busy/already-sending refusals.,
 # ]
 def cancel(execution_id: str, note: str, *, host: HostConnection | None = None, out: Callable = print) -> dict:
     if not isinstance(note, str) or not note.strip():
         raise SeatError("❌ cancel needs a note (why: e.g. 'switched to the cast row's fallback')")
-    host, eid = _resolve(execution_id, host)
+    host, eid = _resolve(execution_id, host, wait=True)
     record = host.call("state", execution_id=eid)
     if record.get("role") == "Manager":
         raise SeatError(f"❌ {eid} is a Manager conversation; scripts never close it")
@@ -1370,7 +1426,7 @@ def cancel(execution_id: str, note: str, *, host: HostConnection | None = None, 
 #   id=oc-claude@resolve,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The operator's way out of a stuck seat, one selector: an escalation (incident id or unique ≥8-char prefix), every pending one, a recovery (with the inputs it covered, through release_input), the seat's unanswerable pending inputs (--release-input), or a cleared durability failure (--clear-infrastructure).,
+#   comment=Required operator disposition waits before connect for an escalation, recovery, unanswerable input release or infrastructure clear; original selectors/IDs stay exact and a possibly written control is never repeated.,
 # ]
 def resolve(execution_id: str, *, note: str, incident: str | None = None, recovery: str | None = None,
             all_escalations: bool = False, release_inputs: bool = False, clear_infrastructure: bool = False,
@@ -1380,7 +1436,7 @@ def resolve(execution_id: str, *, note: str, incident: str | None = None, recove
                         "or --clear-infrastructure")
     if not isinstance(note, str) or not note.strip():
         raise SeatError("❌ resolve needs a disposition note (what you inspected and decided)")
-    host, eid = _resolve(execution_id, host)
+    host, eid = _resolve(execution_id, host, wait=True)
     record = host.call("state", execution_id=eid)
     done = []
     if (release_inputs or clear_infrastructure) and not host_releases_inputs(host):
@@ -1537,7 +1593,7 @@ def main(argv: list[str] | None = None) -> int:
                     release_inputs=a.release_input, clear_infrastructure=a.clear_infrastructure)
             return EXIT_DONE
         if a.cmd == "quota":
-            host = connect(require_seats=False)
+            host = connect(require_seats=False, wait=False)
             rows = host.call("list")
             print(quota_line(quota_snapshot(rows)))
             busy = [r for r in rows if r.get("role") != "Manager" and seat_busy(r)]

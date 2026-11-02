@@ -402,7 +402,7 @@ class Client:
 
 def test_connect_reports_absent_old_and_unknown_hosts_loudly(tmp_path):
     with pytest.raises(SeatError) as e:
-        B.connect(tmp_path / "absent.sock")
+        B.connect(tmp_path / "absent.sock", wait=False)
     assert e.value.exit_code == B.EXIT_NO_HOST and "claude_host.sh start" in str(e.value)
     refused = Client(lambda m, p: ConnectionRefusedError())
     with pytest.raises(SeatError) as e:

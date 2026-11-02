@@ -12,8 +12,9 @@ The environment is the whole binding: the tool takes no arguments, top-level
 ``tools/call`` params other than ``name``/``arguments``/``_meta`` are refused,
 and the adapter refuses any caller-supplied session, model or threshold
 selection before it reaches the host.  The bound values are validated once at
-startup and never echoed into logs, errors or protocol output; there are no
-retries and no timeouts.  Stdout carries JSON-RPC protocol messages only.
+startup and never echoed into logs, errors or protocol output. A new child waits
+for a missing host within the native MCP call's existing one-hour budget, only
+before connect; a possible write is never repeated. Stdout is JSON-RPC only.
 
 Host IPC is the existing host contract, not a copy: ``Client(socket).call``
 from ``claude_headless.client`` sends one length-prefixed packet and returns
@@ -28,6 +29,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from claude_headless.client import Client, HostError  # noqa: E402
@@ -55,6 +57,7 @@ _TOOL_DESCRIPTION = (
 _TOOL_SCHEMA = {'type': 'object', 'properties': {}, 'additionalProperties': False}
 
 _HOST_UNAVAILABLE = 'context host unavailable'
+MCP_BUDGET_SECONDS = 3600.0  # launch.py's existing mcp tool timeout, not a new work deadline
 
 
 class BindingError(RuntimeError):
@@ -86,9 +89,16 @@ def context_binding_from_env(environ=None):
     return execution_id, binding, socket_path
 
 
-def bound_call(socket_path, execution_id, binding):
-    """One exact context_status call through the host client contract."""
-    return Client(socket_path).call(_TOOL_NAME, execution_id=execution_id, binding=binding)
+# @beacon[
+#   id=opc@bound_context_call,
+#   slice_labels=opc-claude-restart,opc-claude-seats,
+#   kind=ast,
+#   comment=One context_status request with the original launch binding; waits only before connect within the native MCP budget, never returns a cached reading as fresh or replays a possible write. Old running children retain their old code and binding.,
+# ]
+def bound_call(socket_path, execution_id, binding, *, budget=MCP_BUDGET_SECONDS):
+    """Wait out a host gap under the existing MCP budget, with unchanged bound identity."""
+    return Client(socket_path).request(_TOOL_NAME, connect_wait=True, deadline=time.monotonic() + budget,
+                                       execution_id=execution_id, binding=binding)
 
 
 def _clean(message, binding):

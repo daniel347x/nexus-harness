@@ -290,25 +290,76 @@ def host_socket(environ: dict | None = None) -> Path:
     return Path(env[SOCKET_ENV]) if env.get(SOCKET_ENV) else DEFAULT_SOCKET
 
 
+# @beacon[
+#   id=oc-backend@HostConnection,
+#   slice_labels=opc-claude-restart,opc-claude-seats,
+#   kind=ast,
+#   comment=Required versus observer host IPC policy with post-gap capability refresh and explicit not-sent/possible-write outcomes; transport flags never enter host params and no possibly written request is retried.,
+# ]
 class HostConnection:
-    """One local host endpoint. Every call opens one private connection (claude_headless.client.Client): no retries,
-    no timeouts. Errors become SeatError; a call whose response was lost raises with `lost=True`."""
+    """One endpoint with an explicit required/observer policy, never a post-write retry.
 
-    def __init__(self, socket_path: Path, client: Any = None):
+    Raw connections default to fast observation. ``connect`` opts required commands into
+    indefinite connect-only waits; an observer lap passes ``wait=False``. Health is
+    refreshed after a gap, not before each healthy call.
+    """
+
+    def __init__(self, socket_path: Path, client: Any = None, *, wait: bool = False):
         self.socket_path = Path(socket_path)
         if client is None:
             from claude_headless.client import Client
             client = Client(self.socket_path)
         self.client = client
         self.health: dict = {}
+        self.wait = wait
+        self.require_seats = False
+        self._health_stale = False
 
-    def call(self, method: str, **params):
-        from claude_headless.client import HostError
+    def _request(self, method, *, wait, on_reconnect=None, **params):
+        from claude_headless.client import Client
+        if isinstance(self.client, Client):
+            return self.client.request(method, connect_wait=wait, on_reconnect=on_reconnect, **params)
+        # Existing injected clients are exact call adapters, not socket implementations.
+        return self.client.call(method, **params)
+
+    def _accept_health(self, health):
+        if not isinstance(health, dict) or health.get('protocol_version') != 1:
+            raise SeatError(f"❌ {self.socket_path} answered health with an unknown protocol; nothing done")
+        self.health = health
+        self._health_stale = False
+        if self.require_seats and (health.get('seat_interface') or 0) < SEAT_INTERFACE:
+            raise SeatError("❌ the running Claude host predates the seat interface (launch labels, last input): Claude "
+                            "seats need Dan's guarded host restart at a settled moment "
+                            "(scripts/claude_restart.sh). Use the cast row's fallback until then.", EXIT_NO_HOST)
+
+    def _refresh_health(self, wait):
+        from claude_headless.client import HostNotSent, HostReplyLost
         try:
-            return self.client.call(method, **params)
-        except (FileNotFoundError, ConnectionRefusedError) as e:
-            raise SeatError(f"❌ no Claude host at {self.socket_path} ({type(e).__name__}). Start it with `{HOST_START}`, "
-                            "or use the cast row's fallback.", EXIT_NO_HOST) from None
+            self._accept_health(self._request('health', wait=wait))
+        except HostReplyLost as error:
+            # Only the capability read was attempted; the caller's packet is still local.
+            raise HostNotSent(error) from error
+
+    def call(self, method: str, *, wait: bool | None = None, **params):
+        from claude_headless.client import HostError, HostNotSent, HostReplyLost
+        policy = self.wait if wait is None else wait
+        try:
+            if method != 'health' and self._health_stale:
+                self._refresh_health(policy)
+            value = self._request(method, wait=policy,
+                                  on_reconnect=(lambda: self._refresh_health(policy)) if method != 'health' else None,
+                                  **params)
+            if method == 'health':
+                self._accept_health(value)
+            return value
+        except (HostNotSent, FileNotFoundError, ConnectionRefusedError) as e:
+            self._health_stale = True
+            cause = e.cause if isinstance(e, HostNotSent) else e
+            raise SeatError(f"❌ no Claude host at {self.socket_path} ({type(cause).__name__}). Start it with `{HOST_START}`, "
+                             "or use the cast row's fallback.", EXIT_NO_HOST) from None
+        except HostReplyLost as e:
+            self._health_stale = True
+            raise SeatError(f"❌ Claude host {method}: {e}", EXIT_UNKNOWN, lost=True) from None
         except HostError as e:
             text = str(e)
             raise SeatError(f"❌ Claude host {method}: {text}", EXIT_ERROR, lost="IPC response lost" in text) from None
@@ -321,20 +372,14 @@ class HostConnection:
 #   id=oc-backend@connect,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Finds the Claude host (OC_CLAUDE_HOST_SOCKET for tests/isolated hosts), checks health and the seat interface; absent → exit 8 with the start command, never auto-started.,
+#   comment=Checks Claude host health/seat capability on the selected socket; required callers wait through ENOENT/ECONNREFUSED without an elapsed cutoff, observers opt out with wait=False. Never auto-starts; refreshes capabilities after a gap, never retries a possible write.,
 # ]
 def connect(socket_path: Path | str | None = None, *, client: Any = None, require_seats: bool = True,
-            environ: dict | None = None) -> HostConnection:
-    """A checked connection to the Claude host. require_seats: refuse a host that predates the seat interface."""
-    host = HostConnection(Path(socket_path) if socket_path else host_socket(environ), client)
-    health = host.call("health")
-    if not isinstance(health, dict) or health.get("protocol_version") != 1:
-        raise SeatError(f"❌ {host.socket_path} answered health with an unknown protocol; nothing done")
-    host.health = health
-    if require_seats and (health.get("seat_interface") or 0) < SEAT_INTERFACE:
-        raise SeatError("❌ the running Claude host predates the seat interface (launch labels, last input): Claude "
-                        "seats need Dan's guarded host restart at a settled moment "
-                        "(scripts/claude_restart.sh). Use the cast row's fallback until then.", EXIT_NO_HOST)
+            environ: dict | None = None, wait: bool = True) -> HostConnection:
+    """Checked required connection; ``wait=False`` keeps an observer's own lap/budget."""
+    host = HostConnection(Path(socket_path) if socket_path else host_socket(environ), client, wait=wait)
+    host.require_seats = require_seats
+    host.call("health")
     return host
 
 
@@ -350,15 +395,17 @@ def is_claude_handle(handle: str | None) -> bool:
 #   id=oc-backend@resolve_claude_id,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The cc- router: exact cc-UUID or bare UUID checked on the host or cc- plus a unique ≥8-hex prefix among ALL host summaries through the shared page reader (old hosts keep one array); never fuzzy or OpenCode's resolve_sid.,
+#   comment=The cc- router: exact UUID checked on the host or unique ≥8-hex prefix among paged summaries with old-host fallback; carries the caller's required/fast observation policy, never fuzzy or OpenCode's resolve_sid.,
 # ]
-def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | None = None) -> str:
+def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | None = None,
+                      *, wait: bool | None = None) -> str:
     """The exact `cc-<uuid>` a handle names, or a loud SeatError (no correction, no guess)."""
     h = (handle or "").strip().strip("`'\"")
+    call = (lambda method, **params: host.call(method, wait=wait, **params)) if isinstance(host, HostConnection) else host.call
     body = (h[3:] if h.startswith("cc-") else h).lower()
     if _CANONICAL.fullmatch(body):
         try:
-            host.call("state", execution_id="cc-" + body)
+            call("state", execution_id="cc-" + body)
         except SeatError as e:
             if "unknown exact execution ID" in str(e):
                 raise SeatError(f"❌ no Claude session cc-{body} on the host at {host.socket_path}. Copy the id from the "
@@ -372,7 +419,7 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
         raise SeatError(f"❌ {handle!r}: give the exact cc-… id, or cc- plus at least 8 hex characters of it")
     # A prefix names one session among ALL of them (the default list is two weeks plus live/busy).
     from claude_headless.client import list_all
-    rows = list_all(host.call, summary=True) if records is None else records
+    rows = list_all(call, summary=True) if records is None else records
     hits = sorted({r["native_uuid"] for r in rows if str(r.get("native_uuid", "")).replace("-", "").startswith(flat)})
     if len(hits) == 1:
         return "cc-" + hits[0]

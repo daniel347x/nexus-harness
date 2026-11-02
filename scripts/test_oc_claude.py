@@ -63,7 +63,7 @@ class FakeHost:
         self.calls, self.fail, self.auto_ack, self.context, self.sent = [], {}, True, None, []
         self.steered, self.deliver_steers = [], True
 
-    def call(self, method, **p):
+    def call(self, method, *, wait=None, **p):
         self.calls.append((method, p))
         if method in self.fail:
             raise self.fail.pop(method)
@@ -870,7 +870,7 @@ def test_sockets_listing_and_busy_guard(tmp_path):
     assert listed[0]["backend"] == "claude" and listed[0]["quick"] is True and listed[0]["busy"] is True
     known, busy = oc_claude.busy_on_socket("[ap:SOCK]", host=host)
     assert known and [r["id"] for r in busy] == [eid_of(2)]                 # the Manager never counts
-    assert oc_claude.busy_on_socket("[ap:SOCK]") == (True, [])            # no host socket file at all
+    assert oc_claude.busy_on_socket("[ap:SOCK]") == (False, [])           # missing host is UNKNOWN, including a gap
     (tmp_path / "no-host.sock").write_text("")
     assert oc_claude.busy_on_socket("[ap:SOCK]") == (False, [])           # a dead host: status unknown
     host.fail["list"] = SeatError("x")
