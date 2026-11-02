@@ -48,9 +48,6 @@ for line in sys.stdin:
             body = {'applied': {'model': 'haiku', 'effort': 'low'}, 'effective': {
                 'autoCompactEnabled': False, 'idleCompaction': False, 'autoMemoryEnabled': False, 'fastMode': False,
                 'env': {'DISABLE_CRON': '1', 'CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS': '1'}}}
-        elif subtype == 'mcp_status':
-            body = {'mcpServers': [{'name': 'workflowy', 'status': 'connected',
-                                    'tools': [{'name': 'mcp__workflowy__node'}]}]}
         emit({'type': 'control_response', 'response': {'subtype': 'success',
             'request_id': frame['request_id'], 'response': body}})
         if subtype == 'initialize':

@@ -60,6 +60,29 @@ def frame(session, value):
     session.frame(text, offset, len(text))
 
 
+def test_inert_wire_mcp_status_has_one_connected_catalog():
+    """Both programs' readiness fixture changes compose into one reachable native reply."""
+    import ast
+    import subprocess
+
+    fixture = Path(__file__).parent / 'fixtures/claude_lifecycle_cli.py'
+    handlers = [node for node in ast.walk(ast.parse(fixture.read_text()))
+                if isinstance(node, ast.If) and isinstance(node.test, ast.Compare)
+                and ast.unparse(node.test) == "subtype == 'mcp_status'"]
+    assert len(handlers) == 1, 'a merged mcp_status handler must not shadow another'
+    requests = [{'type': 'control_request', 'request_id': rid, 'request': {'subtype': 'mcp_status'}}
+                for rid in ('first', 'second')]
+    environment = {key: value for key, value in os.environ.items() if not key.startswith('FIXTURE_')}
+    result = subprocess.run([sys.executable, str(fixture)],
+        input=''.join(json.dumps(request) + '\n' for request in requests),
+        text=True, capture_output=True, env=environment, timeout=5, check=True)
+    replies = [json.loads(line)['response'] for line in result.stdout.splitlines()]
+    assert [reply['request_id'] for reply in replies] == ['first', 'second']
+    assert all(reply['subtype'] == 'success' for reply in replies)
+    assert [reply['response'] for reply in replies] == [
+        {'mcpServers': [{'name': 'workflowy', 'status': 'connected', 'tools': [{'name': 'node'}]}]}] * 2
+
+
 def test_collected_conversation_reconnects_once_for_ten_requests_and_new_reply(tmp_path):
     async def run():
         host, serving, session, clock = await setup(tmp_path)
