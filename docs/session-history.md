@@ -166,7 +166,11 @@ files the run would write.
 
 Trimming has been on in the repository config (`trim_enabled: true`) since
 2026-10-31. An explicit `history prune` uses the same rules. There is no
-confirmation, force flag, batch cap or cooling-off delay.
+confirmation, force flag, batch cap or cooling-off delay. Automatic sweeps keep
+conversations restored by hand (and any ancestors whose deletion would remove
+them), on both backends. Explicit `history prune` may still trim them. The
+durable `restored_at` fact survives recapture, backup and archive rebuild;
+repeating a completed restore does not change it.
 
 The one executor deletes children first through OpenCode's existing API
 deleter (404 means already gone), or uses the host's `forget` verb when health
@@ -611,8 +615,9 @@ If the host lacks `reinstate`, the files are back for native `claude --resume
 UUID` from the original cwd, but the host needs the Manager's guarded restart;
 run the same command afterwards. A pending `forget` writes nothing: run it again
 when the host has finished removing the files. A conflict leaves existing data
-alone. As trimming currently stands, the next sweep can trim a restored
-conversation in a sealed program again; restore does not change trim policy.
+alone. A verified hand restore keeps that conversation live through later
+automatic sweeps, even in a sealed program. Explicit `history prune` may still
+trim it; restoring does not unseal or star the program.
 
 The unattended round trip uses `scripts/history_restore_proof.py`, a real
 scratch OpenCode server, host and rebuilt History, with no credentials or live

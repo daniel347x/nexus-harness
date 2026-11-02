@@ -4445,9 +4445,9 @@ const phoneManager = (() => {
     if (state.pollBusy) return;
     state.pollBusy=true;
     try {
-      // Programs and View are pages in frames: here only the receipts and controls the Managers need, and the selected
-      // Manager's state for the composer under them.
-      if (state.view === 'programs' || state.view === 'glimpse') { await pollReceipts(); pollControls(); observeAway(); return; }
+      // Programs and View are pages in frames and ★ Starred reads its own store: here only the receipts and controls the
+      // Managers need, and the selected Manager's state for the composer under them.
+      if (state.view === 'programs' || state.view === 'glimpse' || state.view === 'starred') { await pollReceipts(); pollControls(); observeAway(); return; }
       if (Date.now() >= state.nextList) await phoneLoadManagers();
       // A slow old receipt must not hold up the current conversation's read cadence.
       pollReceipts(); pollControls(); if (state.tune) void readTune();
@@ -4458,7 +4458,9 @@ const phoneManager = (() => {
       await Promise.all([phoneReadChat(),observeState()]);
     } finally { state.pollBusy=false; }
   }
-  const PHONE_VIEWS=['chat','programs','context','glimpse'];
+  const PHONE_VIEWS=['chat','programs','starred','context','glimpse'];
+  // The scroll positions the ★ view had as it left the screen: a box that stops rendering loses them (WebKit keeps none).
+  let starredPlaces=[];
   // The composer (and Refine setup below it) stays under every view; body[data-view] lets the keyboard shell lay out as Chat's
   // or as the dock (m.css). Switching to another view lowers the keyboard, whichever view it goes to (Wispr keeps listening;
   // ⌨ brings it back); Chat asked for while it is already showing (Read ›, Show in conversation) keeps it, as before.
@@ -4466,9 +4468,13 @@ const phoneManager = (() => {
     stripLog?.record('view-request:'+view);
     setMaximized(null); setMoreMenu(false); setChatMenu(false); closeTune(); setRounds(false);
     if (view !== state.view) $('draft').blur();
+    if (state.view === 'starred' && view !== 'starred') {
+      const box=$('starred'); starredPlaces=[...box.querySelectorAll('*')].filter(n=>n.scrollTop || n.scrollLeft).map(n=>[n,n.scrollTop,n.scrollLeft]);
+      globalThis.opcItemStars?.listShown?.(false);
+    }
     state.view=view; document.body.dataset.view=view;
     $('chat-view').hidden=view !== 'chat'; $('programs').hidden=view !== 'programs'; $('context').hidden=view !== 'context';
-    $('glimpse').hidden=view !== 'glimpse';
+    $('glimpse').hidden=view !== 'glimpse'; $('starred').hidden=view !== 'starred';
     for (const name of PHONE_VIEWS) $('view-'+name).setAttribute('aria-pressed',String(view === name));
     $('view-'+view).scrollIntoView?.({block:'nearest',inline:'nearest'});
     renderTarget(); state.observeNext=0;
@@ -4480,6 +4486,8 @@ const phoneManager = (() => {
       // nothing until Dan chooses, and nothing at all while hidden. Shown again, a maximized View takes the screen again.
       const frame=$('glimpse-frame'); if (!frame.getAttribute('src')) frame.src='/glimpse.html';
       else { try { frame.contentWindow?.opcGlimpseView?.shown?.(); } catch (_) { /* not loaded yet: it asks by itself */ } }
+    } else if (view === 'starred') {
+      starredList();
     } else if (view === 'context') {
       state.contextNext.clear(); state.ocContextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false);
       void window.OCChatGPTAccounts?.get($('chatgpt-account'))?.refresh(); void poll();
@@ -4675,7 +4683,7 @@ const phoneManager = (() => {
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
-      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-notes, #m-rounds, #m-messages .m-star, #m-messages .m-read, #m-stars')) {
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-notes, #m-rounds, #m-messages .m-star, #m-messages .m-read, #m-stars, #m-starred')) {
         // A press on a held control while another is held takes the hold over: its own lift or click now ends it.
         const lift=event.pointerType !== 'mouse' && event.isPrimary && !!event.target.closest('#m-actions > button'), node=event.target.closest('[id]');
         press={blurred:!!press?.blurred,id:event.pointerId,touch:event.pointerType !== 'mouse',lift,x:event.clientX,y:event.clientY,pan:pressPan(),
@@ -4690,7 +4698,7 @@ const phoneManager = (() => {
       if (held.lift || !liftStayed(held,event)) letGo(event);
       else stripLog?.record('press-lift',undefined,{target:held.target,waiting:'click'});
     });
-    for (const node of [$('composer'),$('views'),$('latest'),$('notes'),$('rounds'),$('messages'),$('stars')]) node.addEventListener('pointercancel',letGo);
+    for (const node of [$('composer'),$('views'),$('latest'),$('notes'),$('rounds'),$('messages'),$('stars'),$('starred')]) node.addEventListener('pointercancel',letGo);
     // One continuous scroll through the combined view read as one document (+ toward the text box, − toward the oldest
     // message): the shell first brings the chat to fill the screen, then the conversation scrolls to its end, then the
     // shell goes on. Each part hands on exactly what it did not move (scrollers snap to whole pixels, WebKit's always);
@@ -5004,7 +5012,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMaximize,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Independent text box/chat/programs maximize toggles reuse mounted DOM over the visual viewport without moving the reader; maximized Chat, Programs and View's image lightbox cover the composer (m.css; View's own maximize is phoneViewMaximized, which keeps it), and the text box's own maximize works from every view (its ⌨ hidden, its margin doing that job); Programs synchronizes its Show-row restore button and hides header extras including live scope. The lightbox/card hooks retain their whole-screen ownership and the text box its scroll runway and thumb margin.,
+  //   comment=Independent text box/chat/programs/★ Starred maximize toggles reuse mounted DOM over the visual viewport without moving the reader; maximized Chat, Programs, ★ Starred and View's image lightbox cover the composer (m.css; View's own maximize is phoneViewMaximized, which keeps it), and the text box's own maximize works from every view (its ⌨ hidden, its margin doing that job); Programs synchronizes its Show-row restore button and hides header extras including live scope. The lightbox/card hooks retain their whole-screen ownership and the text box its scroll runway and thumb margin.,
   // ]
   function setMaximized(kind) {
     const previous=state.maximized;
@@ -5012,7 +5020,7 @@ const phoneManager = (() => {
     // The conversation leaves the screen under the maximized text box: the rounds sheet opened from its pill opens where Dan was.
     if (kind === 'draft' && previous !== 'draft') { const at=readingPlace(); state.readingPlace=at ? {chat:shown(),at} : null; }
     state.maximized=kind; document.body.classList.toggle('m-maximized',!!kind); document.body.dataset.maximized=kind || '';
-    const panels={draft:'composer',chat:'chat',programs:'programs'}, names={draft:'text box',chat:'chat',programs:'programs'};
+    const panels={draft:'composer',chat:'chat',programs:'programs',starred:'starred'}, names={draft:'text box',chat:'chat',programs:'programs',starred:'★ Starred'};
     for (const name of Object.keys(panels)) {
       const on=name === kind, button=$(name+'-max'), label=on ? 'Restore the normal view' : 'Maximize '+names[name];
       $(panels[name]).classList.toggle('m-maximized-panel',on); button.innerHTML=on ? RESTORE : MAXIMIZE;
@@ -5048,19 +5056,31 @@ const phoneManager = (() => {
     if (on) document.body.dataset.viewMax = 'true'; else delete document.body.dataset.viewMax;
     return document.body.dataset.viewMax === 'true';
   }
-  const starsOpen=()=>!!globalThis.opcItemStars?.listOpen?.();
+  // @beacon[
+  //   id=opc-pane@phoneStarredList,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The phone's ★ view, its own tab beside Chat and Programs with the one composer under it: the shared list (item-stars.js openList) mounted in #m-starred on the first show and left mounted, #m-stars its large reader's full-screen overlay, its maximize in the list's head; shown again it comes back where it was (showPhoneView's starredPlaces), caught up (listShown). This conversation is the conversation in Chat (conversationKey), This program a viewed session's program; Show in conversation is phoneShowItem's read-only reveal, which goes to Chat. The tab is hidden while the pane server has no item stars.,
+  // ]
+  function starredList() {
+    const stars=globalThis.opcItemStars; if (!stars?.available) return false;
+    if (!stars.listOpen()) return stars.openList({host:$('starred'),overlay:$('stars'),corner:$('starred-max'),
+      here:()=>({session:conversationKey(),program:state.viewing?.program || null}),show:(key,entry)=>phoneShowItem(key,entry)});
+    for (const [node,top,left] of starredPlaces) if (node.isConnected) { node.scrollTop=top; node.scrollLeft=left; }
+    starredPlaces=[]; stars.listShown(true);
+    return true;
+  }
   // @beacon[
   //   id=opc-pane@phoneStarred,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=★ Starred on the phone (Chat ⋯, or Programs' global ⋯ through its parent's opcStarredList): the shared list (item-stars.js openList) as a full-screen sheet over every view, opening at This conversation from Chat and at All from Programs; This conversation is the conversation in Chat (conversationKey), This program a viewed session's program; Show in conversation is phoneShowItem's read-only reveal. Hidden while the pane server has no item stars.,
+  //   comment=A way into the phone's ★ view: ⋯ → ★ Starred and the 📝 badge (This conversation, the badge with 📝 lit) or Programs' global ⋯ through its parent's opcStarredList (All) go to the tab (the same showPhoneView as a tap on it) and point the list at that scope (item-stars.js aimList).,
   // ]
-  function phoneStarred(scope='conversation') {
+  function phoneStarred(scope=null,kind='starred') {
     setMoreMenu(false);
     if (!globalThis.opcItemStars?.available) return false;
-    document.body.classList.add('m-stars-open');
-    return opcItemStars.openList({host:$('stars'),scope,here:()=>({session:conversationKey(),program:state.viewing?.program || null}),
-      show:(key,entry)=>phoneShowItem(key,entry),onClose:()=>document.body.classList.remove('m-stars-open')});
+    if (state.view !== 'starred') showPhoneView('starred');
+    return opcItemStars.aimList({scope,kind});
   }
   // Programs' own 📇 sheet, not View: lend the frame the full viewport and restore only our own maximize.
   let cardsMaximized=false;
@@ -5124,14 +5144,14 @@ const phoneManager = (() => {
     // focus on iOS. This owner never calls draft.focus(), and wireTapOnLift still owns action-row lift activation.
     // The maximized text box's rounds pill and the rounds sheet too: opened mid-dictation, any tap in it (a round, Close,
     // the backdrop) keeps the text box as it was. RA&S's two choices as well: the range they refine is the box's. So do
-    // ⋯ → ★ Starred and the notes badge (both open the ★ sheet), a ☆ in the conversation (a message head, a tool bar) and the ★ sheet's buttons; a tap into the
-    // sheet's filter or note field still takes the keyboard there.
+    // ⋯ → ★ Starred and the notes badge (until the ★ view lowers it), a ☆ in the conversation (a message head, a tool bar) and the ★ view's and its large reader's
+    // buttons; a tap into the list's filter or note field still takes the keyboard there.
     const keepKeyboard=event=>{
       const viewport=window.visualViewport;
       if (event.target.closest?.('input, textarea, select')) return;
       if (document.activeElement === box && (!viewport || viewport.height < window.innerHeight)) event.preventDefault();
     };
-    for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars','notes'])
+    for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars','starred','notes'])
       $(action).addEventListener('pointerdown',keepKeyboard);
     $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star, .m-read')) keepKeyboard(event); });
     // A draft chip, ＋ and a chip's menu: switching drafts with the keyboard up keeps it up, on the same box.
@@ -5145,7 +5165,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred shown once the server has item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end (its pointerdown cancelled, its touch pointerup and click the focusing tap) and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, ★ Starred, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred and the ★ tab following the server's item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/★/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end (its pointerdown cancelled, its touch pointerup and click the focusing tap) and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -5183,7 +5203,7 @@ const phoneManager = (() => {
     $('original-copy').addEventListener('click',()=>void copyOriginal());
     for (const view of PHONE_VIEWS) $('view-'+view).addEventListener('click',()=>showPhoneView(view));
     $('usage-refresh').addEventListener('click',()=>void phoneReadUsage(true));
-    for (const kind of ['draft','chat','programs']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
+    for (const kind of ['draft','chat','programs','starred']) $(kind+'-max').addEventListener('click',()=>setMaximized(state.maximized === kind ? null : kind));
     // The maximized text box's thumb margin: a tap hides the keyboard (iOS does not blur on its own); a drag scrolls the panel.
     $('draft-margin').addEventListener('click',()=>$('draft').blur());
     // The box's reserved column: ⌨ (keyboard down) puts the caret at the end of the active draft and raises the keyboard
@@ -5213,9 +5233,10 @@ const phoneManager = (() => {
     for (const [id,mode] of [['ras-refine','refine'],['ras-break','break']])
       $(id).addEventListener('click',()=>{ setRasMenu(false); if (!$('refine-send').disabled) return rasChain(mode); });
     $('more').addEventListener('click',()=>setMoreMenu($('more-menu').hidden));
-    // ⋯ → ★ Starred, shown once the pane server has item stars; a star carries this conversation's display hints.
+    // ⋯ → ★ Starred, shown once the pane server has item stars; a star carries this conversation's display hints. The ★ tab
+    // stands in the row from the start and leaves if there are none; tapped before the store answers, it fills then.
     $('stars-open').addEventListener('click',()=>phoneStarred('conversation'));
-    void globalThis.opcItemStars?.ready.then(ok=>{ $('stars-open').hidden=!ok; });
+    void (globalThis.opcItemStars?.ready || Promise.resolve(false)).then(ok=>{ $('stars-open').hidden=!ok; $('view-starred').hidden=!ok; if (ok && state.view === 'starred') starredList(); });
     // The Edit Note window (note-editor.js; the Programs frame opens it here): the whole visible screen above the keyboard;
     // its RA&S holds the screen awake while it refines and saves, as the text box's RA&S does.
     globalThis.opcNoteEditor?.configure({sheet:true,setup:'Chat → Refine setup (under the text box)',awake:holdScreenAwake});
@@ -5263,7 +5284,7 @@ const phoneManager = (() => {
     document.addEventListener('pointerdown',event=>{if (!$('chat-menu').hidden && !event.target.closest?.('#m-chat-menu, #m-chat-more')) setChatMenu(false);},true);
     document.addEventListener('keydown',event=>{
       if (event.key !== 'Escape') return;
-      if (starsOpen()) opcItemStars.closeList(); else if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
+      if (roundsOpen()) setRounds(false); else if (!$('more-menu').hidden) setMoreMenu(false); else if (!$('ras-menu').hidden) setRasMenu(false); else if (!$('chat-menu').hidden) setChatMenu(false); else if (!$('tune').hidden) closeTune(); else if (!$('refine-sheet').hidden) closeRefineView(); else if (!$('new-form').hidden) setNewForm(false);
       else if (!$('sub-form').hidden) setSubForm(false);
     });
     $('provider').addEventListener('change',()=>{saveSetting('refine_provider',$('provider').value);showSetup();});
@@ -5297,8 +5318,8 @@ const phoneManager = (() => {
     // The Rounds pill always opens the rounds sheet (setRounds); its own ↓ Latest is the jump to the newest; Close, the
     // backdrop (the sheet opened on a click, so no earlier tap's click can land on it) and Escape only close.
     for (const id of ['latest','rounds-pill']) $(id).addEventListener('click',()=>setRounds(true));
-    // The yellow notes badge: ★ Starred at This conversation, where every entry it counts is listed, its note whole.
-    $('notes').addEventListener('click',()=>phoneStarred('conversation'));
+    // The yellow notes badge: the ★ view at This conversation with 📝 lit, where every entry it counts is listed, its note whole.
+    $('notes').addEventListener('click',()=>phoneStarred('conversation','noted'));
     // A note saved, changed or deleted anywhere (the ★ store's own reads and writes) recounts the notes badge.
     globalThis.opcItemStars?.subscribe?.(()=>{ if (shown()) offerLatest(shown()); });
     for (const id of ['rounds-close','rounds-backdrop']) $(id).addEventListener('click',()=>setRounds(false));

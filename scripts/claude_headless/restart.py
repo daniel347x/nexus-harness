@@ -226,7 +226,7 @@ def session_name(record: dict) -> str:
 #   id=opc@claude_restart_settle_unknown_levels,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Before refusing, asks the host to settle each live session held ONLY by an unknown task level (native readback; process-tree proof stop as the explicit fallback), awaits every stop's proved exit through complete paged enumerations and re-reads the list. Old hosts retain their one-list answer; never a blind kill.,
+#   comment=Before refusing, asks the host to settle each live session held ONLY by an unknown task level (native readback; process-tree proof stop as the explicit fallback), awaits every stop's proved exit through explicit all-time paged enumerations and re-reads the list. Old hosts retain their one-list answer; never a blind kill.,
 # ]
 def settle_unknown_levels(client, unsettled, *, witness_fn, timeout, clock, sleep, interval, lifecycle=None):
     """Ask the host to settle each session whose only hold is the unknown task level.
@@ -263,7 +263,7 @@ def settle_unknown_levels(client, unsettled, *, witness_fn, timeout, clock, slee
         wanted = {record.get("execution_id") for record in stopped}
 
         def stops_proved_gone():
-            current = {row.get("execution_id"): row for row in list_all(client.call)}
+            current = {row.get("execution_id"): row for row in list_all(client.call, all=True)}
             return all(execution_id in current and owner_proved_dead(current[execution_id])
                        and not pid_witness_alive(current[execution_id], witness_fn)
                        for execution_id in wanted)
@@ -984,7 +984,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
     report = lifecycle.report
 
     try:
-        rows = list_all(client.call)
+        rows = list_all(client.call, all=True)
     except Exception as error:  # transport only; nothing has been read or touched yet
         raise RestartRefused(
             f"no reachable host at {socket_path!r}; refusing to start a second host blindly - "
@@ -1016,7 +1016,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                 stopped = [row["session"] for row in settled if row["outcome"] == "stopped"]
                 if stopped:
                     report["phases"]["stopped_on_process_tree_proof"] = stopped
-                rows = list_all(client.call)
+                rows = list_all(client.call, all=True)
                 unsettled, historical = partition_unsettled(rows)
         if account is not None and close_idle:
             capabilities = client.call('health') or {}
@@ -1054,7 +1054,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                     return all(row.get('outcome') == 'ended' for row in statuses)
                 poll_until(observer_owners_ended, timeout=timeout, clock=clock, sleep=sleep, interval=interval,
                     error=RestartRefused, message='observer shutdown still pending; real stop receipts retained in recovery index ' + operation_id)
-                rows = list_all(client.call)
+                rows = list_all(client.call, all=True)
                 unsettled, historical = partition_unsettled(rows)
         if unsettled:
             detail = ("refusing to restart: unsettled work must be reviewed first - " + "; ".join(
@@ -1115,7 +1115,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
 
         if holds:
             def owners_proved_gone():
-                current = list_all(client.call)
+                current = list_all(client.call, all=True)
                 return all(owner_proved_dead(record) and not pid_witness_alive(record, witness_fn)
                            for record in current)
 
@@ -1127,7 +1127,7 @@ def _guarded_restart(client, *, close_idle=False, timeout=DEFAULT_TIMEOUT, state
                          "never kill it)"))
 
         # Final guard: fresh reads immediately before the signal.
-        final_rows = list_all(client.call)
+        final_rows = list_all(client.call, all=True)
         lifecycle.observe_native_exits(final_rows)
         late_unsettled, late_historical = partition_unsettled(final_rows)
         if late_unsettled:

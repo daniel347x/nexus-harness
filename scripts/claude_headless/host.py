@@ -356,7 +356,7 @@ def list_program(record):
 #   id=opc@list_view,
 #   slice_labels=opc-basic,opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=The host list's ONE selection and answer path: window plus live or busy and recent tombstones; all widens and selectors replace the window; summary and socket retain their meanings. Opt-in pages use stable identity cursors and an initial upper fence with exact wire-byte fitting; unpaged clients keep the original array. Only page candidates are completed; unknown selection parameters remain ignored.,
+#   comment=The host list's ONE selection and answer path: window plus live or busy and recent tombstones; all widens and selectors replace the window; summary and socket retain their meanings. Pages freeze the first window clock and walk stable identities inside an initial upper fence with exact wire-byte fitting; unpaged clients keep the original array. Only page candidates are completed; unknown selection parameters remain ignored.,
 # ]
 def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view', ipc_limit=None):
     """``list``'s window and optional modes over the records it would return.
@@ -376,10 +376,12 @@ def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view
     fences the walk; additions ahead of the cursor and inside that fence may join it, those behind it or beyond
     the fence wait for the next enumeration. Every continuously present selected record is returned once.
     Cursors bind the host incarnation and query; malformed, foreign or stale ones fail, never restart the walk.
+    A window uses its first page's clock throughout, so a record cannot age out between pages.
     ``limit`` is a per-page row preference (default 100), not an enumeration cap. Wire bytes can shorten a page;
     one row that cannot fit on its own fails loudly. ``ipc_limit`` is an internal test seam, never a wire param.
     """
     paged = params.get('paged') is True
+    selection_now = time.time() if now is None else now
     if paged:
         # Sorting keys never depend on activity, ownership, state or SQLite's REPLACE order.
         records = sorted(records, key=lambda r: r['native_uuid'])
@@ -390,8 +392,10 @@ def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view
         after, upper = None, records[-1]['native_uuid'] if records else None
         if cursor is not None:
             try:
-                version, scope, selected, after, upper = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-                if (version != 1 or scope != cursor_scope or selected != query or not isinstance(after, str)
+                version, scope, selected, selection_now, after, upper = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+                if (version != 2 or scope != cursor_scope or selected != query
+                        or type(selection_now) not in (int, float) or not math.isfinite(selection_now)
+                        or not isinstance(after, str)
                         or not isinstance(upper, str) or after >= upper or after not in keys or upper not in keys):
                     raise ValueError
             except (ValueError, TypeError, AttributeError, UnicodeError) as error:
@@ -411,7 +415,7 @@ def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view
         days = params.get('window_days')
         if not (type(days) in (int, float) and math.isfinite(days) and days > 0):
             days = LIST_WINDOW_DAYS
-        cutoff = (time.time() if now is None else now) - days * 86400
+        cutoff = selection_now - days * 86400
         records = [r for r in records if list_kept_regardless_of_age(r)
                    or (stamp := list_recency(r)) is None or stamp >= cutoff
                    or (r.get('archived') or {}).get('at', 0) >= cutoff * 1000]
@@ -440,7 +444,7 @@ def list_view(records, params, now=None, answer=None, *, cursor_scope='list-view
         value = row(record)
         size = len(json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
         more = index + 1 < len(records)
-        token = base64.urlsafe_b64encode(json.dumps([1, cursor_scope, query, record['native_uuid'], upper],
+        token = base64.urlsafe_b64encode(json.dumps([2, cursor_scope, query, selection_now, record['native_uuid'], upper],
             separators=(',', ':')).encode()).decode() if more else None
         candidate = {'records': [], 'cursor': token, 'has_more': more}
         # This is write_packet's exact JSON spelling, including its success envelope, UTF-8 and commas.

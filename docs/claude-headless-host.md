@@ -129,15 +129,20 @@ result = client.call("state", execution_id="cc-<native-uuid>")
 # In an asyncio pane/server: await client.acall("state", execution_id=...)
 ```
 
-For a complete, unwindowed inventory use the shared reader, not a direct `list all`:
+Use the shared reader for every complete list selection, not a direct single-reply `list`:
 
 ```python
 from claude_headless.client import list_all, alist_all
-records = list_all(client.call)                   # full records; summary=True is optional
-# records = await alist_all(client.acall, summary=True)
+records = list_all(client.call)                   # default 14-day window, full records
+everything = list_all(client.call, all=True)      # explicitly unwindowed
+month = list_all(client.call, window_days=30, summary=True)
+program = list_all(client.call, programs=["ABC123"], summary=True)
+# records = await alist_all(client.acall, all=True, summary=True)
 ```
 
-It opts into the existing `list` method's `paged:true`: `{records:[...], cursor, has_more}`.
+It passes the selection unchanged and opts into the existing `list` method's `paged:true`:
+`{records:[...], cursor, has_more}`. It never adds `all:true`: that belongs only to callers
+that need all time (including all-time socket listings). Windows and selectors keep their original rules.
 The opaque `cursor` is null at the start/end; pass a nonterminal cursor back unchanged. `limit`
 is a positive per-page row preference (default 100; malformed values use the default), not a total
 record/page cap. Each page fits the **entire success envelope's UTF-8 JSON** within `IPC_LIMIT`;
@@ -148,16 +153,22 @@ Pages walk immutable native UUIDs in ascending order, fenced by the first page's
 not mutable activity/state or SQLite replacement order. A continuously present matching record
 appears exactly once despite state changes/replacements. A later insertion ahead of the cursor
 inside that fence may join the walk once; insertions behind it or beyond the fence wait for the
-next enumeration. Rows carry their current per-page evidence, not a cached state snapshot. Cursors
+next enumeration. A window's cutoff uses the first page's clock throughout, so a record cannot age
+out between pages. Rows carry their current per-page evidence, not a cached state snapshot. Cursors
 bind the host incarnation and query; stale/malformed/foreign cursors fail instead of restarting,
 and the shared reader rejects repeated or empty nonterminal continuations. No snapshot registry,
 expiry, retry or additional restart gate is introduced.
 
-**Activation compatibility:** an old host ignores the paging parameters and returns its complete
+**Activation compatibility:** a host predating paging ignores the paging parameters and returns its complete
 original array. The reader shape-detects that array as the end of the enumeration, with no health
 call or second list. Detection is never cached: the same client can read the old host before the
 guarded activation restart and the replacement at the same socket afterwards. `Client.call`,
 `Client.acall`, `HostConnection.call` and the pane's per-call-deadline adapter share this contract.
+An already-running host with the earlier paging implementation also pages windows/selectors;
+new scripts work with it immediately. Its window clock advances per page until the next guarded
+host restart installs the frozen-cutoff cursor. Scripts' quota/socket/History reads and the pane's
+7/30-day, all-time, program and live-summary reads all exhaust this same page reader. Each pane
+page retains its own existing observer deadline. Only service-readiness probes deliberately read one page.
 
 Each call opens one private Unix connection, sends an 8-byte unsigned big-endian byte length plus
 UTF-8 JSON `{"method":...,"params":{...}}`, and receives the same framing with
@@ -185,7 +196,7 @@ placing private prompt/tool payloads on the shell command line. CLI output is pr
 | `observer_switch_inventory`, `prepare_observer_switch` | Whole-host exact blocker disclosure; prepare takes retained `operation_id`, `requested_account`, `authority`, stages the recovery index and fences new Send admissions only when every owner is settled or observer-only. Genuine work, ambiguous inputs/retries/ownership remain holds. |
 | `retire_observer_owner`, `observer_retirement` | Exact switch `operation_id`, `execution_id`, `generation` (retire also requires `authority`). Only an entirely proven observer-only native owner qualifies. Durable intent → freeze its exact native callbacks → drain/revalidate task/process population → exact native shutdown → original observer process exit and durable owner/drain/lock proof. Query retirement after a lost reply; no new stop is issued. |
 | `observer_recoveries`, `finish_observer_switch` | Read the independent master/per-program report queue (optional `operation_id`); finish retains actual outcome/receipts and releases the host admission fence. Reports/publication/notice delivery never hold native settlement or switching. |
-| `state`, `list` | `state`: `execution_id`, any session at any age; it also answers `last_synthetic_result`, the newest background result (a wake-up turn's last word, which may also name an absorbed input; null when none), read from its own row. `list` answers by default the sessions whose most recent turn (last output, input, generation start or first launch) is within the last **two weeks** (`LIST_WINDOW_DAYS`, health `list_window_days`), plus every live or busy one regardless of age (owner not proved gone, an input awaiting its result, a pending recovery); a record with no timestamp is never taken for old. `all: true` selects everything, `window_days: N` another window. Three selectors answer at any age instead of a window, together every record any of them names: `execution_ids` exactly those ids (ask for an older session by id), `programs: [CORE…]` every member of those program cores (`program` exactly `[ap:CORE]`, else the `program_core` launch label: the pane's own rule; `[ap:CORE]` is accepted too) and `live: true` every record that is not ended (whatever the pane's `_ended` does not call ended, plus every live or busy one: a superset of the pane's live rows). `summary: true` omits the bulky detail fields `LIST_SUMMARY_OMITS` (launch argv/paths, tool/MCP lists, effective-settings dumps; the row says `summary: true`; records carry no result copies); `socket` (same AP core) narrows. Unknown selection parameters and malformed selection values are ignored and callers re-filter (an older host answers every full record). Opt-in `paged:true`, `cursor`, `limit` and the `{records,cursor,has_more}` reply follow the byte-bound/compatibility contract above; otherwise `list` still returns the original array. Selection reads `Store.cached_sessions`; only page candidates are copied/completed (at most one extra byte-fit lookahead), not the whole store. Whole-inventory checks use `list_all` (guarded restart, prefix resolution, registry/seal/launch checks, socket listings, Everything live); bounded view/selector/default calls are unchanged. Owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
+| `state`, `list` | `state`: `execution_id`, any session at any age; also `last_synthetic_result`, the newest background result (null when none), read from its own row. `list` defaults to the last **two weeks** by newest output/input/generation-start/first-launch time (`LIST_WINDOW_DAYS`, health `list_window_days`), plus live/busy records regardless of age (owner not proved gone, pending input or recovery), records with no timestamp, and tombstones archived inside the window. `all:true` selects everything; `window_days:N` sets another window. Selectors replace the window and union their matches: `execution_ids` exact ids; `programs:[CORE…]` all members (`program` exactly `[ap:CORE]`, else label `program_core`; bracketed cores accepted); `live:true` every not-ended record plus live/busy records (a superset of the pane's live rows). `summary:true` omits `LIST_SUMMARY_OMITS` and marks `summary:true`; `socket` narrows by AP core. Unknown/malformed selection values are ignored; callers retain their re-filtering. Every script/pane selection uses `list_all` with these exact params; whole-inventory checks explicitly pass `all=True`. Opt-in `paged:true`, `cursor`, `limit` and `{records,cursor,has_more}` follow the byte-bound contract above; unpaged clients retain the original array. Selection reads `Store.cached_sessions`; only page candidates are copied/completed (at most one extra byte-fit lookahead). Records retain owner/role/provenance/choices/auth, pending IDs, `controls_effective`, setting gate, retry/background tasks, recovery/escalation and silence observations. `ready` means **transport initialized/Max confirmed**, not task acceptance; initial applied-settings readback must also finish before Send. |
 | `program_activity` | Read-only `since` (epoch **ms**) → `{programs: [{core, last_at, sessions}], as_of}` from `Store.cached_sessions`, no SQL/decode/record copy. Uses the one `list_program` rule and `list_recency` (seconds → ms). `last_at` is the newest activity of any member; `sessions` counts **all** members, any age. Answers cores whose known `last_at >= since`, newest first, ties by core; undated records alone supply no activity evidence. Missing/malformed `since` means 0. `as_of` is epoch ms on the host clock. No cap or expiry. Feature-detect through health `implemented`; an older host's unknown method falls back to the slow windowed list. |
 | `forget` | Exactly one of `execution_ids: ["cc-UUID", …]` or `empty_sid: true` → immediate `{job, accepted: [ids], skipped: [{id, reason}]}`, then background deletion. The only session admission test is `settlement.owner_proved_gone`; skip reasons are `unknown`, `not-ended`, `already-archived`. Unknown parameters/malformed selectors are a `ValueError`. No confirmation, ID cap, archive verification or trim-policy decision on the host; the archive-first trim planner owns eligibility. |
 | `reinstate` | Exactly `execution_id`, `record` (the full original's `host-record.json`) and `transcript_path` (absolute or null). After `history restore KEY` restores the native files, lifts a completed tombstone or inserts the record minus state-answer overlays. Returns `{reinstated, from:"tombstone"|"record"|"live", run_dir, native_transcript_path_expected}`; a live record is a no-write answer. Pending forget, identity mismatch or a live process holding a tombstone refuses. Preserves all ids, labels and cwd; rebases only run/transcript paths, sets exited/gone and seeds the three current-generation stream ends in the same store batch. No file writes, raw parsing, derived-row rebuild or native launch. |

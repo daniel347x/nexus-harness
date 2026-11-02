@@ -46,8 +46,9 @@ const K = {
   mainSplit: 'pane_main_split_v1',
   toolSplit: 'pane_tool_split_v1',
   detailsOpen: 'pane_claude_details_open_v1',
-  hiddenPanes: 'pane_hidden_panes_v1', // the header's pane toggles: JSON list of the hidden panes (📄 View apart)
+  hiddenPanes: 'pane_hidden_panes_v1', // the header's pane toggles: JSON list of the hidden panes (📄 View and ★ Starred apart)
   viewPane: 'pane_view_pane_v1', // 📄 View's own toggle: 'shown', else hidden (a layout saved before it has none)
+  starsPane: 'pane_stars_pane_v1', // ★ Starred's own toggle: the same rule as 📄 View's
   usageOpen: 'pane_usage_open_v1', // the header's Usage: 'true' shows the account widgets
 };
 const IMPORTABLE = /^refine_(provider|think_level|history_mode|dictionary|total_cost|system_prompt|context_preamble|transcription_preamble|final_fence|read_aloud_(system_prompt|context_preamble|message_preamble|final_fence)|(anthropic|openrouter|deepinfra)_(api_key|model|models_list))$/;
@@ -801,30 +802,33 @@ function renderClaudeLayout(native) {
   if (placeToolInspector(native)) readers.forEach((r, i) => { if (r) { r.scrollTop = kept[i][0] || 0; r.scrollLeft = kept[i][1] || 0; } });
   paneToggles();
 }
-const PANES = ['dictation', 'tool', 'sidebar', 'conversation', 'view'], paneScroll = new Map();
+const PANES = ['dictation', 'tool', 'sidebar', 'conversation', 'view', 'stars'], paneScroll = new Map();
+// The panes added later keep their own key, hidden unless it says shown, so a layout saved before them is unchanged.
+const OWN_KEY_PANES = {view: 'viewPane', stars: 'starsPane'};
 // @beacon[
 //   id=opc-pane@paneToggles,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The header's five pane toggles (✎ Dictation, ⚙ Tool, ☰ Programs, 💬 Conversation, 📄 View), Claude mode only: flips one (or shows one, show=true, as the sessions frame asks through opcRevealPane; or none, to redraw), remembers the hidden set in this browser (📄 View apart, hidden unless its own key says shown, so a layout saved before it keeps View hidden) and marks body with hide-‹pane› and the sessions frame's root with hide-sidebar/hide-conversation and view-on, then tells that frame (opcDesktopView.changed, which loads or resumes View); CSS hides the pane and its divider and the rest take its room. Never remounts: a pane's scroll positions are put back when it shows again. OpenCode mode: only 📄 View works, opening View's sheet over the pane (desktopOpenInView).,
+//   comment=The header's six pane toggles (✎ Dictation, ⚙ Tool, ☰ Programs, 💬 Conversation, 📄 View, ★ Starred), Claude mode only: flips one (or shows one, show=true, as the sessions frame asks through opcRevealPane; or none, to redraw), remembers the hidden set in this browser (📄 View and ★ Starred apart, each hidden unless its own key says shown, so a layout saved before them keeps them hidden) and marks body with hide-‹pane› and the sessions frame's root with hide-sidebar/hide-conversation, view-on and stars-on, then tells that frame (opcDesktopView.changed, which loads or resumes View and mounts or shows ★ Starred); CSS hides the pane and its divider and the rest take its room. Never remounts: a pane's scroll positions are put back when it shows again. OpenCode mode: only 📄 View works, opening View's sheet over the pane (desktopOpenInView).,
 // ]
 function paneToggles(flip = null, show = null) {
   let stored = null; try { stored = JSON.parse(ls.get(K.hiddenPanes, '[]')); } catch (_) { /* unreadable: every pane shown */ }
-  let hidden = PANES.filter(pane => pane === 'view' ? ls.get(K.viewPane, 'hidden') !== 'shown' : Array.isArray(stored) && stored.includes(pane));
+  let hidden = PANES.filter(pane => OWN_KEY_PANES[pane] ? ls.get(K[OWN_KEY_PANES[pane]], 'hidden') !== 'shown' : Array.isArray(stored) && stored.includes(pane));
   const native = !!document.body?.classList?.contains?.('claude-mode');
   let inner = null; try { inner = $('claude-sessions-frame')?.contentDocument || null; } catch (_) { /* not same-origin yet */ }
-  const root = pane => pane === 'dictation' ? $('editor-main') : pane === 'tool' ? $('tool-column') : inner?.querySelector?.({sidebar: 'main > aside', conversation: 'main > #history', view: 'main > #desktop-view'}[pane]);
+  const root = pane => pane === 'dictation' ? $('editor-main') : pane === 'tool' ? $('tool-column') : inner?.querySelector?.({sidebar: 'main > aside', conversation: 'main > #history', view: 'main > #desktop-view', stars: 'main > #stars-pane'}[pane]);
   if (native && PANES.includes(flip) && (show === null ? true : show === hidden.includes(flip))) {
     const hide = !hidden.includes(flip), box = hide && root(flip);
     // A box that stops rendering loses its scroll positions: note them now, put them back when it shows again.
     if (box) paneScroll.set(flip, [box, ...box.querySelectorAll('*')].filter(n => n.scrollTop || n.scrollLeft).map(n => [n, n.scrollTop, n.scrollLeft]));
     hidden = hide ? [...hidden, flip] : hidden.filter(pane => pane !== flip);
-    try { if (flip === 'view') ls.set(K.viewPane, hide ? 'hidden' : 'shown'); else ls.set(K.hiddenPanes, JSON.stringify(hidden.filter(pane => pane !== 'view'))); } catch (_) { /* display preference only */ }
+    try { if (OWN_KEY_PANES[flip]) ls.set(K[OWN_KEY_PANES[flip]], hide ? 'hidden' : 'shown'); else ls.set(K.hiddenPanes, JSON.stringify(hidden.filter(pane => !OWN_KEY_PANES[pane]))); } catch (_) { /* display preference only */ }
   }
   for (const pane of PANES) document.body?.classList?.toggle('hide-' + pane, hidden.includes(pane));
   for (const pane of ['sidebar', 'conversation']) inner?.documentElement?.classList?.toggle('hide-' + pane, hidden.includes(pane));
-  // View is marked where it is shown (a sessions page on its own, with no editor to mark it, keeps View hidden).
+  // View and ★ Starred are marked where they are shown (a sessions page on its own, with no editor to mark it, keeps them hidden).
   inner?.documentElement?.classList?.toggle('view-on', native && !hidden.includes('view'));
+  inner?.documentElement?.classList?.toggle('stars-on', native && !hidden.includes('stars'));
   for (const button of document.querySelectorAll?.('[data-pane-toggle]') || []) {
     const pane = button.dataset.paneToggle, sheet = pane === 'view' && !native; // OpenCode mode: 📄 View opens View's sheet
     button.dataset.title ??= button.title;
@@ -834,8 +838,8 @@ function paneToggles(flip = null, show = null) {
   if (flip && !hidden.includes(flip)) { for (const [n, top, left] of paneScroll.get(flip) || []) if (n.isConnected) { n.scrollTop = top; n.scrollLeft = left; } paneScroll.delete(flip); }
   try { $('claude-sessions-frame')?.contentWindow?.opcDesktopView?.changed?.(); } catch (_) { /* not loaded yet: its load redraws */ }
 }
-// The sessions frame shows a pane the toggles hid ('view' for a handle opened in View, 'conversation' for View's Show in
-// conversation), so the toggle and the saved layout follow.
+// The sessions frame shows a pane the toggles hid ('view' for a handle opened in View, 'stars' for a way into ★ Starred,
+// 'conversation' for a Show in conversation from either), so the toggle and the saved layout follow.
 globalThis.opcRevealPane = pane => paneToggles(pane, true);
 // @beacon[
 //   id=opc-pane@usageToggle,

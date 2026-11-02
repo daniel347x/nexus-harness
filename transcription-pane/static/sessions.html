@@ -64,9 +64,10 @@
 </aside>
 <div id="sessions-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Session list width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow the session list; remembered in this browser"></div>
 <section id="history" aria-label="Stored conversation">
-<!-- Only on this page on its own (no editor around it, whose header has the 📄 View pane toggle): show or hide View. -->
+<!-- Only on this page on its own (no editor around it, whose header has the 📄 View and ★ Starred pane toggles): show or hide them. -->
 <div id="history-switch" class="pane-switch">
 <button id="pane-view" type="button" aria-pressed="false" title="Show or hide View: NEXUS documents and their history, right of the conversation. A handle clicked on this page opens there">📄 View</button>
+<button id="pane-stars" type="button" aria-pressed="false" title="Show or hide ★ Starred, at the right: the messages and tool calls you starred or noted">★ Starred</button>
 </div>
 <div id="history-topbar"><span id="context-gauge" class="context-gauge" data-known="false" role="img" aria-label="Context gauge: unknown" title="Context: no figure known yet"></span>
 <span id="history-session-name" hidden></span>
@@ -97,7 +98,7 @@
 <button id="ribbon-thinking" class="chip" type="button" aria-pressed="false" title="Open or close every thinking block on screen">Thinking</button>
 <button id="ribbon-tools" class="chip" type="button" aria-pressed="false" title="Show only turns with tool calls (same as Tools only under more info)">Tools only</button>
 <button id="ribbon-subagents" class="chip" type="button" aria-pressed="true" title="Show or fold subagent activity">Subagents</button>
-<button id="ribbon-stars" class="chip" type="button" hidden title="★ Starred: the messages and tool calls you starred, this conversation's first (This program and All one click away). Show in conversation opens one read-only.">★ Starred</button>
+<button id="ribbon-stars" class="chip" type="button" hidden title="★ Starred: the ★ Starred pane at this conversation (This program and All one click away). Show in conversation opens one read-only.">★ Starred</button>
 <button id="history-reload" class="chip" disabled title="Read this conversation again from the server and land on its newest turn, Following">Reload</button>
 <button id="history-successor" hidden>Select live Manager</button>
 <span id="ribbon-session" class="ribbon-session"></span>
@@ -118,9 +119,13 @@
      carries view-on: the editor around this frame sets it from its 📄 View pane toggle, a page on its own from 📄 View above. -->
 <div id="view-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="View width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow View; remembered in this browser"></div>
 <div id="desktop-view" class="desktop-view" aria-label="View"><iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe></div>
+<!-- ★ Starred: its own column at the right, the ★ list (item-stars.js openList, mounted on first show), shown only while this page's
+     root carries stars-on: the editor around this frame sets it from its ★ Starred pane toggle, a page on its own from ★ Starred above. -->
+<div id="stars-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="★ Starred width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow ★ Starred; remembered in this browser"></div>
+<section id="stars-pane" class="opc-stars-host" aria-label="Starred messages and tool calls"></section>
 </main>
-<!-- ★ Starred (the ribbon's ★, the global ⋯): the ★ list (item-stars.js openList) as a pop-over; a click outside or Escape closes it. -->
-<div id="item-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="Starred messages and tool calls" hidden></div>
+<!-- The large reader over this page (item-stars.js openBig): an entry's ⤢ Expand, a rounds row's whole message; a click outside or Escape closes it. -->
+<div id="item-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="The large reader" hidden></div>
 <script src="/tool-record-text.js"></script><script src="/tool-preview-core.js"></script>
 <script src="/vendor/marked.umd.js"></script><script src="/vendor/purify.min.js"></script><script src="/message-markdown.js"></script><script src="/tool-reading.js"></script><script src="/note-editor.js"></script><script src="/marks.js"></script><script src="/item-stars.js"></script><script src="/seen-latest.js"></script><script src="/quota-halt.js"></script><script src="/manager-order.js"></script><script src="/refine-defaults.js"></script><script src="/refine-core.js"></script><script src="/read-aloud.js"></script><script src="/sessions.js"></script><script src="/sessions-quota.js"></script><script src="/handle-links.js"></script>
 </body></html>

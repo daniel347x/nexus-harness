@@ -87,11 +87,11 @@ def unpack(response):
 
 
 def _list_requests(params):
-    """One paging/fallback state machine; a successor's stale cursor restarts once."""
+    """Preserve the caller's exact selection; a successor's stale cursor restarts once."""
     cursor, seen, records, restarted = None, set(), [], False
     while True:
         try:
-            reply = yield {**params, 'all': True, 'paged': True, 'cursor': cursor}
+            reply = yield {**params, 'paged': True, 'cursor': cursor}
         except Exception as error:
             if cursor is None or restarted or 'invalid or stale list cursor' not in str(error):
                 raise
@@ -120,10 +120,10 @@ def _list_requests(params):
 #   id=opc@list_all,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Every host record through paged reads or old-host array fallback; a successor's stale cursor discards the old prefix and re-enumerates the same selection once. No extra healthy-host calls; async alist_all shares the state machine.,
+#   comment=Every page of the caller's exact selection: only explicit all=True widens to all time. Paged reads or old-host array fallback; a successor's stale cursor discards the old prefix and restarts the same selection once. No extra healthy-host calls; async alist_all shares the state machine.,
 # ]
 def list_all(call, **params):
-    """Enumerate through Client.call, HostConnection.call or the pane's budgeted call adapter."""
+    """Read every selected page through any call adapter; pass all=True for an unwindowed inventory."""
     requests = _list_requests(params)
     request = next(requests)
     while True:

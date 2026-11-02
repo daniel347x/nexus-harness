@@ -258,7 +258,7 @@ def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) 
 
         def call(method, **params):      # the caller's policy, explicit — a supplied host may carry the other one
             return host.call(method, wait=wait, **params)
-        return host, {r.get("execution_id"): r for r in list_all(call)}, None  # every record: registry ids and title clashes
+        return host, {r.get("execution_id"): r for r in list_all(call, all=True)}, None  # every record: registry ids and title clashes
     except oc_backend.SeatError as e:
         if required:
             raise

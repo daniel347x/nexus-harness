@@ -28,6 +28,7 @@
           <div id="m-views" role="group" aria-label="Phone views">
             <button id="m-view-chat" type="button" aria-pressed="true">Chat</button>
             <button id="m-view-programs" type="button" aria-pressed="false">Programs</button>
+            <button id="m-view-starred" type="button" aria-pressed="false" aria-label="Starred" title="★ Starred: the messages and tool calls you starred or noted">★</button>
             <button id="m-view-context" type="button" aria-pressed="false">Context</button>
             <button id="m-view-glimpse" type="button" aria-pressed="false" title="View: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it">View</button>
           </div>
@@ -111,6 +112,11 @@
             <button id="m-programs-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize programs" title="Maximize programs"></button></div>
           <iframe id="m-programs-frame" title="Programs and sessions (the desktop sidebar, read-only)"></iframe>
         </section>
+        <!-- ★ Starred: the ★ list (item-stars.js openList, mounted on the first tap and left mounted); its maximize moves into the list's head.
+             Show in conversation opens its conversation read-only in Chat (m.js phoneShowItem); coming back finds the list where it was. -->
+        <section id="m-starred" class="opc-stars-host" aria-label="Starred messages and tool calls" hidden>
+          <button id="m-starred-max" type="button" class="m-max" aria-pressed="false" aria-label="Maximize ★ Starred" title="Maximize ★ Starred"></button>
+        </section>
         <!-- View: the whole /glimpse.html page in a same-origin frame (loaded on the first tap; a page container, not a sandbox). -->
         <section id="m-glimpse" aria-label="View: NEXUS documents" hidden>
           <iframe id="m-glimpse-frame" title="View: NEXUS documents (the extension's own renderer)" allow="fullscreen"></iframe>
@@ -154,7 +160,7 @@
           <h2 class="m-section">OpenCode Managers</h2>
           <div id="m-context-opencode" class="m-meters"></div>
         </section>
-        <!-- The one composer, under whichever view is showing (Chat, Programs, View or Context): it always talks to the selected
+        <!-- The one composer, under whichever view is showing (Chat, Programs, ★, View or Context): it always talks to the selected
              Manager. With the keyboard up outside Chat the shell runs as "the dock" (m.css; m.js wireThumbStrip). -->
         <section id="m-composer" aria-label="Message">
           <div id="m-composer-body">
@@ -190,7 +196,7 @@
                 <button id="m-recheck" type="button" role="menuitem" title="Re-check settings: read the Manager's applied model and thinking">Re-check settings<small>Read the applied model and thinking</small></button>
                 <button id="m-teams" type="button" role="menuitem" data-teams-break-for="m-draft" title="Teams message break: speaker and date at the cursor (Ctrl+M with a keyboard)">Teams message break<small>Speaker and date at the cursor</small></button>
                 <button id="m-strip-log" type="button" role="menuitem" title="Strip diagnostics: record what the thumb strip and the screen do, then copy it for the Manager">Strip diagnostics<small>Record the thumb strip for the Manager</small></button>
-                <button id="m-stars-open" type="button" role="menuitem" hidden title="★ Starred: the messages and tool calls you starred, here and in every conversation">★ Starred<small>Your starred messages and tool calls</small></button>
+                <button id="m-stars-open" type="button" role="menuitem" hidden title="★ Starred: the ★ view at this conversation">★ Starred<small>This conversation's starred and noted items</small></button>
                 <button id="m-status-history" type="button" role="menuitem">Status messages<small>Full Send, Refine and other notes from this page</small></button>
               </div>
               <!-- RA&S's two choices, each refining and then sending the whole box (m.js setRasMenu, phoneRefineAndSend). -->
@@ -287,9 +293,8 @@
         </div>
       </div>
     </section>
-    <!-- ⋯ → ★ Starred (or Programs' global ⋯): the ★ list (item-stars.js openList) as a full-screen sheet over every view;
-         Show in conversation opens its conversation read-only (m.js phoneShowItem); Close or Escape leaves everything as it was. -->
-    <section id="m-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="Starred messages and tool calls" hidden></section>
+    <!-- The large reader over every view (item-stars.js openBig): a ★ entry's ⤢ Expand, a rounds row's whole message; Close or Escape leaves everything as it was. -->
+    <section id="m-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="The large reader" hidden></section>
   </main>
   <script src="/vendor/marked.umd.js"></script>
   <script src="/vendor/purify.min.js"></script>

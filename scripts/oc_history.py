@@ -52,7 +52,7 @@ from opencode_programs import opencode_row, _core, SEAT_TITLE, SESSION_ID
 # keeps what V2 dropped: Claude messages delivered into a running turn (queued_command attachments) and OpenCode's
 # end-of-turn marker (`end`) and notices (origin synthetic). An older row is copied again once (cheap_match), and
 # valid_turns accepts every shape, so V1 and V2 bodies stay valid where no source is left.
-SCHEMA_VERSION, ARCHIVE_VERSION = 1, 3
+SCHEMA_VERSION, ARCHIVE_VERSION = 2, 3
 STEER_PREFIXES = ('Dan rules: ', 'Dan asks: ')   # oc_steer.compose's relay prefixes
 NOTICE_LABEL = 1000                              # characters of an OpenCode notice History keeps: its wake label
 SESSION_TYPES = (
@@ -68,7 +68,7 @@ SESSION_TYPES = (
     ('telemetry_json', 'TEXT'), ('source_json', 'TEXT NOT NULL'), ('notes_json', 'TEXT'),
     ('raw_bytes', 'INTEGER NOT NULL'), ('witness', 'TEXT NOT NULL'),
     ('body_sha256', 'TEXT NOT NULL'), ('body_bytes', 'INTEGER NOT NULL'),
-    ('archived_at', 'INTEGER NOT NULL'), ('pruned_at', 'INTEGER'),
+    ('archived_at', 'INTEGER NOT NULL'), ('pruned_at', 'INTEGER'), ('restored_at', 'INTEGER'),
     ('archive_version', 'INTEGER NOT NULL'),
 )
 SESSION_COLUMNS = tuple(name for name, _ in SESSION_TYPES)
@@ -112,7 +112,7 @@ def stamp_ms(value):
 
 
 def open_archive(path, *, readonly=False):
-    """Open the sole writer's schema, or an existing archive read-only (absent = None)."""
+    """Open/migrate the writer schema, or read an existing archive without migration (absent = None)."""
     path = Path(path) if str(path) != ':memory:' else ':memory:'
     if readonly:
         if not path.exists():
@@ -129,6 +129,9 @@ def open_archive(path, *, readonly=False):
         con.execute('PRAGMA foreign_keys=ON')
         try:
             con.executescript('BEGIN IMMEDIATE;\n' + DDL)
+            if 'restored_at' not in {r[1] for r in con.execute('PRAGMA table_info(sessions)')}:
+                con.execute('ALTER TABLE sessions ADD COLUMN restored_at INTEGER')
+            con.execute("INSERT OR REPLACE INTO meta VALUES ('schema_version',?)", (str(SCHEMA_VERSION),))
             for key, value in (('schema_version', SCHEMA_VERSION), ('archive_version', ARCHIVE_VERSION),
                                ('created_at', now_ms())):
                 con.execute('INSERT OR IGNORE INTO meta VALUES (?,?)', (key, str(value)))
@@ -581,6 +584,12 @@ class Sources:
                         parent.key + '/' + path.name.removesuffix('.meta.json'))
         return links
 
+    # @beacon[
+    #   id=opc@history_host_list,
+    #   slice_labels=opc-history,
+    #   kind=ast,
+    #   comment=History's fast selected host-list reader: every page of the exact program/id selection with one-array old-host fallback; LIST only and no health probe, even on a supplied required connection. Retains per-selection timing and metrics.,
+    # ]
     def host_list(self, **selector):
         """Selected observation, always fast even on a supplied required connection."""
         start = time.perf_counter()
@@ -590,7 +599,9 @@ class Sources:
                 from oc_backend import HostConnection, host_socket
                 # connect() additionally calls health. This reader's contract is LIST ONLY.
                 self._host = HostConnection(host_socket())
-            rows = self._host.call('list', summary=True, wait=False, **selector)
+            from claude_headless.client import list_all
+            rows = list_all(lambda method, **params: self._host.call(method, wait=False, **params),
+                            summary=True, **selector)
             if not isinstance(rows, list):
                 raise ValueError('host list did not return rows')
             return rows
@@ -769,7 +780,7 @@ def _older_capture(new, old):
 #   id=opc-history@write_session,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The one session writer: row, body and unit in one BEGIN IMMEDIATE transaction that rereads the stored row first and writes nothing when it is trimmed (pruned_at set), when a record-only capture would replace a transcript one (L-33), when an overlapping run's capture is older than the stored one of the same source (L-35), or when the witness is equal.,
+#   comment=The one session writer: preserve the durable restored_at fact across recaptures; row/body/unit commit together after rereading the stored row. Trimmed rows, transcript-to-record downgrades, older overlapping captures and equal witnesses write nothing.,
 # ]
 def write_session(con, row, reduced, *, ledger, unit_telemetry):
     body = compact(reduced.turns).encode('utf-8')
@@ -807,6 +818,7 @@ def write_session(con, row, reduced, *, ledger, unit_telemetry):
                            (row['unit_key'], old['unit_key'] if old else row['unit_key'])).fetchone()
         row['archived_at'] = max(now_ms(), old['archived_at'] + 1 if old else 0, (unit[0] or 0) + 1)
         row['pruned_at'] = None
+        row['restored_at'] = old['restored_at'] if old else None
         if old and period_for(old['created_at']) != period_for(row['created_at']):
             _remember_export_periods(con, [period_for(value, grain)
                                      for value in (old['created_at'], row['created_at'])
@@ -1214,17 +1226,17 @@ def finish_archive_run(con, settings, result, *, sources=None, backfill=False, w
 #   id=opc-history@sweep,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Daily child-process sweep: archive changed idle sessions, finish seal backfill/metadata and publish backups, then run the one prune executor only when trim_enabled. Marks already live in the Library and are never copied here; R4's fresh star-store standing protects trimming. Persist last_sweep counts and duration; switch off adds no trim calls.,
+#   comment=Daily child-process sweep: archive idle sessions and publish backups, then run the one executor in automatic mode only when trim_enabled; hand-restored conversations stay live. Marks remain in the Library; persist last_sweep counts and duration.,
 # ]
 def sweep(con, settings=None, *, sources=None, telemetry=None, workflowy_factory=None, host=None, pins=None):
-    """Archive and finish its publications, then optionally prune; marks have no sweep copy."""
+    """Archive/publish, then optionally trim automatically, keeping hand-restored conversations."""
     settings, sources = settings or oc_history_settings.load(), sources or Sources()
     start = time.perf_counter()
     result = archive(con, Selection(idle=settings.sweep_idle_hours), sources=sources, telemetry=telemetry)
     finish_archive_run(con, settings, result, sources=sources, backfill=True, workflowy_factory=workflowy_factory)
     if settings.trim_enabled:
         result['trim'] = prune(con, settings, sources=sources, host=host, pins=pins,
-                               workflowy_factory=workflowy_factory, print_report=False)
+                               workflowy_factory=workflowy_factory, print_report=False, automatic=True)
     result['duration_seconds'] = time.perf_counter() - start
     con.execute('BEGIN IMMEDIATE')
     try:
@@ -1733,11 +1745,11 @@ def write_originals(con, settings, row, removed, *, sources, host, state_root=No
 #   id=opc-history@trim_plan,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE R1-R7 trim rule: after seal age/state and liveness, R4 holds every program unless the Library star store is readable/parseable with lineage, then holds only a starred program, never a session star. Each plan/recheck gets fresh standing; exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal observations, never a verified result.,
+#   comment=The ONE R1-R7 trim rule: seal/state/liveness and fresh lineaged program stars gate trimming; automatic mode also keeps durable hand-restored conversations. Exclusions propagate to ancestors and R7 verifies whole deletion subtrees. Host observations explicitly stay fast; reuses root/seal observations, never verified results.,
 # ]
 def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, workflowy_factory=None,
               pins=None, older_than_days=None, ledger=None, program_facts=None, recheck_key=None, exports=None,
-              programs=None):
+              programs=None, automatic=False):
     """Plan R1..R7 without writes. Times are milliseconds; every verification is fresh.
 
     Cheap excluded programs use the archive/OC census: their Claude members are
@@ -1747,6 +1759,7 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
     only the original two Workflowy observations, never a cached verified result.
     Host observations explicitly opt out of a supplied connection's required wait.
     The default star store and WSL lock come together from this plan's settings.
+    Automatic sweeps keep restored_at rows; explicit prune ignores that fact.
     R4 trusts stars only with a fresh ok standing (including lineage); only a
     program star holds trimming, not a session star. Its place after R2/R3 and
     the other rules is unchanged.
@@ -1764,6 +1777,9 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
         con = open_archive(settings.archive_path, readonly=True)
     try:
         columns = 'key,unit_key,backend,id,native_uuid,program_core,parent_key,kind,role,title,source_json,raw_bytes,pruned_at'
+        # Read-only plans also work before the first writer migrates a V1 archive.
+        if con and 'restored_at' in {r[1] for r in con.execute('PRAGMA table_info(sessions)')}:
+            columns += ',restored_at'
         archived = {r['key']: dict(r) for r in con.execute('SELECT ' + columns + ' FROM sessions')} if con else {}
         rows = {key: {**row, 'evidence': 'archive-only'} for key, row in archived.items()}
         failures, infos, oc_error = [], [], None
@@ -1886,6 +1902,8 @@ def trim_plan(now=None, *, con=None, settings=None, sources=None, host=None, wor
                     exclude(row, 'R6', '#oc-persist program' if fact.get('persisted') else 'program root unavailable: ' + fact['root_error'])
                 elif row['evidence'] != 'live' or row.get('already_archived'):
                     exclude(row, 'R7', 'source-gone' if core in viable else 'live membership not enumerated')
+                elif automatic and row.get('restored_at') is not None:
+                    exclude(row, 'R7', 'restored by hand; automatic trimming keeps it live')
                 elif row['key'] in selected:
                     ok, reason = verified(row['key'], con=con, settings=settings, sources=sources, exports=exports)
                     row['verification'] = reason
@@ -2038,10 +2056,10 @@ def _mark_pruned(con, keys):
 #   id=opc-history@_mark_restored,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=Clear only verified restored keys in one transaction and advance archived_at beyond the existing export clock; unchanged live rows stay untouched and the next export heals an interrupted publication.,
+#   comment=For verified restored keys, durably record restored_at and clear pruned_at together, advancing archived_at beyond the export clock. Repeated completed restores write nothing; the next export heals interrupted publication.,
 # ]
 def _mark_restored(con, keys):
-    """Release the trim guard only for keys the restore has verified live."""
+    """Record hand restoration only for verified live keys; retain it across explicit re-trims."""
     changed = []
     con.execute('BEGIN IMMEDIATE')
     try:
@@ -2051,8 +2069,8 @@ def _mark_restored(con, keys):
             FROM sessions s LEFT JOIN units u ON u.unit_key=s.unit_key''').fetchone()[0]
         at = max(now_ms(), (latest or 0) + 1)
         for key in keys:
-            if con.execute('UPDATE sessions SET pruned_at=NULL,archived_at=? '
-                           'WHERE key=? AND pruned_at IS NOT NULL', (at, key)).rowcount:
+            if con.execute('UPDATE sessions SET pruned_at=NULL,restored_at=coalesce(restored_at,?),archived_at=? '
+                           'WHERE key=? AND (pruned_at IS NOT NULL OR restored_at IS NULL)', (at, at, key)).rowcount:
                 changed.append(key)
         con.commit()
     except BaseException:
@@ -2482,10 +2500,10 @@ def _print_restore(result):
 #   id=opc-history@prune,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=The ONE trim executor for prune/sweep/sessions: children-first actions get fresh trim_plan R3/R4/R7, including fail-closed star-store standing, then verified full originals. Changes/failures skip and keep ancestors; pruned_at follows DELETE or an observed completed tombstone, then exports republish. Explicit forget waits before connect once; tombstone observation opts out of even a supplied required wait. Dry run writes only its report/JSON; no cached ok or alternate star path.,
+#   comment=The ONE trim executor for prune/sweep/sessions: carry automatic mode through fresh rechecks so hand-restored conversations stay live only in sweeps. Children-first actions require fresh R3/R4/R7 and verified originals; observed completion stamps pruned_at and republishes exports. Explicit forget waits before connect once; tombstone observation opts out of even a supplied required wait.,
 # ]
 def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory=None, pins=None,
-          older_than_days=None, dry_run=False, print_report=True, programs=None):
+          older_than_days=None, dry_run=False, print_report=True, programs=None, automatic=False):
     """Execute the one plan, or write only its dry run. No confirmation or cap.
 
     Claude completion is observed once through state after forget; an unfinished
@@ -2494,6 +2512,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
     waits before connect; observations do not inherit that required wait.
     The same Library star store is passed to every per-action recheck, which
     reads fresh standing and skips if the star list broke after planning.
+    automatic is set only by sweep; explicit commands may trim restored rows.
     """
     from oc_backend import HostConnection, host_socket
     from oc_sessions import _delete
@@ -2509,7 +2528,7 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
         exports = ExportIndex(settings)  # signatures rechecked by verified; never a cached ok
         plan = trim_plan(con=con, settings=settings, sources=sources, host=host,
                          workflowy_factory=workflowy_factory, pins=pins, older_than_days=older_than_days,
-                         exports=exports, programs=programs)
+                         exports=exports, programs=programs, automatic=automatic)
         path = write_trim_plan(plan, settings)
         result = {'plan': plan, 'plan_path': path, 'deleted': [], 'skipped': [], 'pending': [],
                   'waiting': [], 'failures': [], 'originals': [],
@@ -2566,7 +2585,8 @@ def prune(con=None, settings=None, *, sources=None, host=None, workflowy_factory
                     for member in _trim_descendants(rows, key) if member in plan['eligible'])
                 continue
             fresh = trim_plan(con=con, settings=settings, sources=sources, host=host, pins=pins,
-                              older_than_days=older_than_days, program_facts=plan['program_facts'], recheck_key=key, exports=exports)
+                              older_than_days=older_than_days, program_facts=plan['program_facts'], recheck_key=key, exports=exports,
+                              automatic=automatic)
             current = _trim_rows(fresh)
             rows.update(current)
             decision = current.get(key, {})

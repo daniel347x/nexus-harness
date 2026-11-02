@@ -292,10 +292,11 @@
     const more=notes.textContent;await w.opcItemStars.note(key,'');await sleep(60);
     check('phone E: a note saved on P39\'s message counts at once (the store\'s notice), and leaves with it ['+more+' → '+notes.textContent+']',
       noteLabel(['above',placeOf(rowOf('Dan asks about P37'),conv),placeOf(rowOf('P39 answer'),conv),placeOf(rowOf('Dan asks about P39'),conv)])===more&&notes.textContent===want);
-    notes.click();await until(()=>!el('stars').hidden&&el('stars').querySelector('.opc-stars-count'),'the ★ sheet');await sleep(30);
-    check('phone E: a tap on the badge opens ★ Starred at This conversation, its starred entries listed (the fixture\'s store sends no retainedNoted) ['+el('stars').querySelector('.opc-stars-count').textContent+']',
-      el('stars').querySelector('[data-scope="conversation"]').getAttribute('aria-checked')==='true'&&el('stars').querySelector('.opc-stars-count').textContent==='3 starred'&&sheet.hidden);
-    el('stars').querySelector('.opc-stars-close').click();await sleep(30);
+    notes.click();await until(()=>!el('starred').hidden&&el('starred').querySelector('.opc-stars-count'),'the ★ view');await sleep(30);
+    check('phone E: a tap on the badge goes to the ★ view at This conversation, its starred entries listed (the fixture\'s store sends no retainedNoted) ['+el('starred').querySelector('.opc-stars-count').textContent+']',
+      el('starred').querySelector('[data-scope="conversation"]').getAttribute('aria-checked')==='true'&&el('starred').querySelector('.opc-stars-count').textContent==='3 starred'&&sheet.hidden&&
+      el('view-starred').getAttribute('aria-pressed')==='true');
+    el('view-chat').click();await sleep(30);
     });
     // ---- B · notes in the rounds list: the conversation's note line under a row's item, its ✎ and 📝 to the Edit Note window
     await piece('phone B',async()=>{
@@ -480,10 +481,10 @@
     const want=noteLabel(['above',placeOf(drow('Dan asks about D37'),v),placeOf(drow('D39 answer'),v)]);
     check('desktop E: D39\'s reply on screen: counted ● there, the rest by where their rows are ['+notes.textContent+' | want '+want+']',
       notes.textContent===want&&placeOf(drow('D39 answer'),v)==='here');
-    notes.click();await until(()=>!de('item-stars').hidden&&de('item-stars').querySelector('.opc-stars-count'),'the ★ pop-over');await sleep(30);
-    check('desktop E: a click on the badge opens ★ Starred at This conversation, its starred entries listed (the fixture\'s store sends no retainedNoted) ['+de('item-stars').querySelector('.opc-stars-count').textContent+']',
-      de('item-stars').querySelector('[data-scope="conversation"]').getAttribute('aria-checked')==='true'&&de('item-stars').querySelector('.opc-stars-count').textContent==='3 starred');
-    de('item-stars').querySelector('.opc-stars-close').click();await sleep(30);
+    notes.click();await until(()=>dd.documentElement.classList.contains('stars-on')&&de('stars-pane').querySelector('.opc-stars-count'),'the ★ pane');await sleep(30);
+    check('desktop E: a click on the badge shows the ★ Starred pane at This conversation, its starred entries listed (the fixture\'s store sends no retainedNoted) ['+de('stars-pane').querySelector('.opc-stars-count').textContent+']',
+      de('stars-pane').querySelector('[data-scope="conversation"]').getAttribute('aria-checked')==='true'&&de('stars-pane').querySelector('.opc-stars-count').textContent==='3 starred');
+    de('pane-stars').click();await sleep(30);
     });
     // ---- B · notes in the panel; C · press-and-hold or right-click: the whole message in a large panel
     const dnoteText=line=>line?.querySelector('.opc-item-note-text')?.innerText.replace(/\n+$/,'') ?? null;

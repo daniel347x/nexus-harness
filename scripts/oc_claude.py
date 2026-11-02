@@ -592,7 +592,7 @@ def known_window(host: HostConnection, model: str, record: dict | None = None) -
     from claude_headless.controls import compare_model
     rows = [record or {}]
     try:
-        rows += list_all(host.call)
+        rows += list_all(host.call, all=True)
     except SeatError:
         pass
     for row in rows:
@@ -1043,10 +1043,11 @@ def process_account(record: dict) -> dict:
 
 
 def _quota(host: HostConnection, record: dict | None = None) -> str:
-    """A generation's own quota; generic socket observers explicitly label the new-work default."""
+    """A generation's own quota over every default-window page; socket observers label the new-work default."""
     try:
         account = process_account(record) if record is not None else selected_account()
-        line = quota_line(quota_snapshot(host.call("list", wait=False), account=account))
+        line = quota_line(quota_snapshot(list_all(lambda method, **params: host.call(method, wait=False, **params)),
+                                        account=account))
         return line if record is not None else 'default for new work (not a process reading): ' + line
     except SeatError:
         return "🔋 Max quota: unavailable"
@@ -1390,7 +1391,7 @@ def sessions_on_socket(socket: str, *, host: HostConnection | None = None) -> li
     host = host or connect(require_seats=False, wait=False)
     # "Ever started": every record on the socket, at any age (the default list is two weeks plus live/busy).
     rows = [session_row(r) for r in list_all(lambda method, **params: host.call(method, wait=False, **params),
-                                           socket=socket) if same_socket(r.get("socket"), socket)]
+                                           all=True, socket=socket) if same_socket(r.get("socket"), socket)]
     return sorted(rows, key=lambda r: r.get("created") or 0, reverse=True)
 
 
@@ -1398,7 +1399,7 @@ def sessions_on_socket(socket: str, *, host: HostConnection | None = None) -> li
 #   id=oc-claude@busy_on_socket,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Fast one-session-per-socket Claude observation; recovery/unknown ownership count as busy, but an unavailable host (including an absent socket during restart) is UNKNOWN, never evidence that no sessions exist.,
+#   comment=Fast one-session-per-socket Claude observation over every default-window page; recovery/unknown ownership count as busy, but an unavailable host (including an absent socket during restart) is UNKNOWN, never evidence that no sessions exist.,
 # ]
 def busy_on_socket(socket: str, *, host: HostConnection | None = None) -> tuple[bool, list[dict]]:
     """(status known?, busy Claude sessions). A missing/refused host is unknown, not quiet."""
@@ -1408,7 +1409,7 @@ def busy_on_socket(socket: str, *, host: HostConnection | None = None) -> tuple[
         except SeatError as e:
             return False, []
     try:
-        rows = host.call("list", wait=False)
+        rows = list_all(lambda method, **params: host.call(method, wait=False, **params))
     except SeatError:
         return False, []
     return True, [session_row(r) for r in rows if same_socket(r.get("socket"), socket)
@@ -1643,7 +1644,7 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_DONE
         if a.cmd == "quota":
             host = connect(require_seats=False, wait=False)
-            rows = host.call("list")
+            rows = list_all(lambda method, **params: host.call(method, wait=False, **params))
             print(quota_line(quota_snapshot(rows)))
             busy = [r for r in rows if r.get("role") != "Manager" and seat_busy(r)]
             settings = load_settings()

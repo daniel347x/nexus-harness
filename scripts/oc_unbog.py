@@ -76,7 +76,7 @@ def describe(record, reasons):
 
 
 def snapshot(client):
-    rows = list_all(client.call)
+    rows = list_all(client.call, all=True)
     blocking, historical = partition_unsettled(rows)
     return rows, blocking, historical
 
@@ -105,7 +105,7 @@ def interrupt(client, ids):
     """Host-native interrupt for exact ids. An explicit control (§10.3): a host restart is waited out before it, and
     its own record read waits too; after a possible write the reply is reported, never resent."""
     rows = {r.get('execution_id'): r
-            for r in list_all(lambda method, **params: required_call(client, method, **params))}
+            for r in list_all(lambda method, **params: required_call(client, method, **params), all=True)}
     for execution_id in ids:
         record = rows.get(execution_id)
         if record is None:
@@ -167,8 +167,8 @@ def stop_idle(client, execution_id):
     fast observers.
     """
     def record_now(required=False):
-        rows = (list_all(lambda method, **params: required_call(client, method, **params))
-                if required else list_all(client.call))
+        rows = (list_all(lambda method, **params: required_call(client, method, **params), all=True)
+                if required else list_all(client.call, all=True))
         for row in rows:
             if row.get('execution_id') == execution_id:
                 return row

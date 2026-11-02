@@ -116,7 +116,7 @@ class Inventory(unittest.TestCase):
         self.assertEqual({r['executionId'] for r in self.all_rows(facade)},
                          {old['execution_id'], host.records[1]['execution_id']})
         lists = [p for m, p in host.calls if m == 'list']
-        self.assertEqual(lists[0], {'summary': True, 'window_days': 7})
+        self.assertEqual(lists[0], {'summary': True, 'window_days': 7, 'paged': True, 'cursor': None})
         self.assertTrue(any('ABC123' in p.get('programs', []) for p in lists))
         self.assertTrue(all(not p.get('all') and not ('window_days' in p and ('programs' in p or 'execution_ids' in p)) for p in lists))
 
@@ -231,6 +231,52 @@ class Inventory(unittest.TestCase):
         with patch('claude_live.time.monotonic', side_effect=[100, 115, 130]):
             self.assertEqual(len(facade._inventory_call('list', all_records=True, summary=True)), 5)
         self.assertEqual(deadlines, [112, 127, 142])
+
+    def test_slice_pages_keep_exact_selection_and_old_array_is_one_call(self):
+        selections = ({}, {'window_days': 7}, {'window_days': 30}, {'live': True},
+                      {'programs': ['ABC123']}, {'execution_ids': ['cc-late']})
+        for selection in selections:
+            for old in (False, True):
+                with self.subTest(selection=selection, old=old):
+                    facade = self.facade(FakeHost([]))
+                    calls, deadlines = [], []
+                    def call(client, method, *, deadline=None, **params):
+                        calls.append((method, params))
+                        deadlines.append(deadline)
+                        if old:
+                            return [{'execution_id': 'cc-late'}]
+                        if params.get('cursor'):
+                            return {'records': [{'execution_id': 'cc-late'}], 'cursor': None, 'has_more': False}
+                        return {'records': [{'execution_id': 'cc-first'}], 'cursor': 'next', 'has_more': True}
+                    facade._client_call = call
+                    with patch('claude_live.time.monotonic', side_effect=[100, 115]):
+                        rows = facade._inventory_call('list', summary=True, **selection)
+                    self.assertEqual(rows[-1]['execution_id'], 'cc-late')
+                    self.assertEqual(len(calls), 1 if old else 2)
+                    self.assertEqual(deadlines, [112] if old else [112, 127])
+                    for method, params in calls:
+                        self.assertEqual(method, 'list')
+                        self.assertEqual({k: v for k, v in params.items()
+                                          if k not in ('paged', 'cursor', 'limit')},
+                                         {'summary': True, **selection})
+
+    def test_idle_fallback_exhausts_window_pages_with_fresh_deadlines(self):
+        facade = self.facade(FakeHost([]))
+        calls = []
+        def call(client, method, *, deadline=None, **params):
+            calls.append((method, deadline, params))
+            return {'records': [record(2 if params.get('cursor') else 1, days=80, core='ABC123')],
+                    'cursor': None if params.get('cursor') else 'next',
+                    'has_more': not bool(params.get('cursor'))}
+        facade._client_call = call
+        with patch('claude_live.time.monotonic', side_effect=[90, 100, 115]):
+            facade._scan_idle(False)
+        self.assertEqual(len(facade.idle_records), 2)
+        self.assertEqual([deadline for _, deadline, _ in calls], [112, 127])
+        for method, _, params in calls:
+            self.assertEqual(method, 'list')
+            self.assertEqual(params['window_days'], 90)
+            self.assertNotIn('all', params)
 
     def test_cursors_bind_view_but_manager_and_live_cursors_do_not(self):
         host = FakeHost([record(n, days=1) for n in range(1, 70)])

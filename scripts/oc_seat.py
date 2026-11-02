@@ -237,6 +237,7 @@ from oc_pack import (PKG_DIR, REPO, block_under, compose, fmt_turn, fork_session
                      render_items, run_ended, send, set_model, tok, warm)
 from oc_client import OpenCodeError, oc_get, oc_inbox, oc_models  # noqa: E402
 import oc_backend  # noqa: E402  — routing (anthropic/* → Claude Code on Max), the cc- router, exit codes
+from claude_headless.client import list_all
 import oc_claude  # noqa: E402  — the Claude half: start · wait · info · follow-up · socket · cancel · resolve
 import oc_doorbell  # noqa: E402  — one Manager holds a doorbell at a time (wait's Manager-side registry)
 import oc_socket_wait  # noqa: E402  — the socket doorbell (wait --socket): a job with no id, a manager-quick child
@@ -2274,7 +2275,7 @@ def live_manager_forks(host, manager: str, rows: list[dict] | None = None) -> li
         from oc_manager_fork import live_forks
         return live_forks(manager, rows)
     if rows is None:
-        rows = host.call("list", summary=True) or []
+        rows = list_all(host.call, summary=True)
     live, now = [], time.time()
     for r in rows:
         if not isinstance(r, dict) or r.get("forked_from") != manager:
@@ -2298,7 +2299,7 @@ def claimed_fork_calls(host) -> set:
     if host is None:
         return {str(s["metadata"]["fork_call"]) for s in oc_sessions()
                 if (s.get("metadata") or {}).get("fork_call")}
-    return {str(r["labels"]["fork_call"]) for r in host.call("list", summary=True) or []
+    return {str(r["labels"]["fork_call"]) for r in list_all(host.call, summary=True)
             if isinstance(r, dict) and isinstance(r.get("labels"), dict) and r["labels"].get("fork_call")}
 
 
@@ -2306,7 +2307,7 @@ def claimed_fork_calls(host) -> set:
 #   id=oc-seat@start_manager_fork,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start; Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof (check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line) and in-lock cap/claim before Max quota. No stdin, socket or job; its one Workflowy write is the fork's result AP (fork_receipt), made before the prompt names it, shown on the announce line and deleted when the launch is refused before the fork exists (kept on an unknown outcome). Each inherits model and level unless --variant; the shared opening doctrine and existing doorbells serve both.,
+#   comment=The one Manager fork entry: OpenCode's shell-bound session routes to oc_manager_fork.start; Claude keeps oc_claude.start with fork_self_binding, its role/call/room proof (check_fork_room: 65%, --allow-high-context passes it with one ⚠️ line) and in-lock cap/claim from every default-window summary page before Max quota. No stdin, socket or job; its one Workflowy write is the fork's result AP (fork_receipt), made before the prompt names it, shown on the announce line and deleted when the launch is refused before the fork exists (kept on an unknown outcome). Each inherits model and level unless --variant; the shared opening doctrine and existing doorbells serve both.,
 # ]
 def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | None = None,
                        variant: str | None = None, environ: dict | None = None,
@@ -2365,8 +2366,8 @@ def start_manager_fork(*, title: str, forklift: bool = False, doorbell: str | No
               flush=True)
 
     def precheck(h) -> None:
-        """Inside the seat start lock (oc_claude.start): the live forks (unsent starts too), and one fork per call."""
-        rows = h.call("list", summary=True) or []
+        """Inside the start lock: exhaust default-window summaries for live forks and one fork per call."""
+        rows = list_all(h.call, summary=True)
         live = live_manager_forks(h, me, rows)
         if len(live) >= MAX_LIVE_MANAGER_FORKS:
             lines = "\n".join(f"   {r.get('execution_id')} · {((r.get('labels') or {}).get('title') or '')[:80]}"
@@ -3190,7 +3191,7 @@ def fork_doorbell(fork: str, *, max_s: int, caller) -> int:
 #   id=oc-seat@launched_conductors,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Find a forklift's Conductors only by launched_by: Claude role/labels and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; one FAST Claude attempt, so an unavailable host never gates a forklift's lookup (an OpenCode forklift still reports the missing evidence).,
+#   comment=Find a forklift's Conductors only by launched_by: every default-window Claude summary page and accepted input; OpenCode conductor metadata and user history/inbox. Both backends count, no registry or successor; fast Claude attempts preserve missing-backend evidence without gating an OpenCode forklift.,
 # ]
 def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None]:
     """The Conductors whose `launched_by` names `fork` → ([{id, backend, root, quick, ignited}], why OpenCode could not
@@ -3198,12 +3199,12 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
     half is one fast attempt (never a wait), because a lookup must not hang a doorbell that has already rung.
     A record counts as ignited once an input was sent to it (Claude: its host `state` carries
     last_input_uuid; OpenCode: a user message in its history or inbox); one that never was is a launch that failed
-    after its record existed. Reads no registry."""
+    after its record existed. Exhausts the default-window Claude summary pages; reads no registry."""
     found = []
     claude_unknown = None
     try:
         host = host or oc_claude.connect(require_seats=False, wait=False)   # a lookup: one fast attempt, never a wait
-        records = host.call("list", summary=True, wait=False) or []
+        records = list_all(lambda method, **params: host.call(method, wait=False, **params), summary=True)
     except oc_backend.SeatError as e:
         if not fork.startswith("ses_"):
             raise
@@ -3428,7 +3429,7 @@ def _manager_subagents(since: float | None, opencode_unknown: str | None):
         if opencode_unknown:
             raise RuntimeError(opencode_unknown)                 # an OpenCode subagent cannot be ruled out
         host = oc_claude.connect(require_seats=False, wait=False)   # an observer lap: one fast attempt, never a wait
-        return oc_socket_wait.subagent_holders(host.call("list", wait=False), since)
+        return oc_socket_wait.subagent_holders(list_all(lambda method, **params: host.call(method, wait=False, **params)), since)
     return holders
 
 

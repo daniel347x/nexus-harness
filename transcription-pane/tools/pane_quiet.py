@@ -44,8 +44,8 @@ def pane_busy():
 def manager_busy():
     """(reasons, note): live Managers whose reply is still running, from the host's own records."""
     try:
-        from claude_live import PaneHostClient
-        records = PaneHostClient().call("list", summary=True)
+        from claude_live import PaneHostClient, list_all
+        records = list_all(PaneHostClient().call, summary=True)
     except Exception as error:  # noqa: BLE001 - no host means no live Manager to cut off
         return [], f"the Claude host is not answering ({type(error).__name__}): no live Manager reply to wait for"
     reasons = []

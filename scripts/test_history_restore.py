@@ -160,7 +160,7 @@ def test_mark_restored_advances_clock_and_republishes_only_selected_keys(trim_en
     assert h._mark_restored(e.con, [OC, 'absent']) == [OC]
     after = {r['key']: dict(r) for r in e.con.execute('SELECT * FROM sessions')}
     assert after[CC] == before[CC]
-    assert after[OC] == {**before[OC], 'pruned_at': None, 'archived_at': clock + 1}
+    assert after[OC] == {**before[OC], 'pruned_at': None, 'restored_at': clock + 1, 'archived_at': clock + 1}
     assert h.export_archive(e.con)['exported']
     with gzip.open(h.export_path(h.oc_history_settings.load(), MS), 'rt') as f:
         lines = [json.loads(line) for line in f]
@@ -169,6 +169,100 @@ def test_mark_restored_advances_clock_and_republishes_only_selected_keys(trim_en
     changes = e.con.total_changes
     assert h._mark_restored(e.con, [OC]) == [] and e.con.total_changes == changes
     assert not h.export_archive(e.con)['exported']
+
+
+@pytest.mark.parametrize('key', [OC, CC])
+def test_hand_restored_fact_survives_backup_rebuild_and_only_holds_automatic(trim_env, key):
+    e = trim_env
+    h._mark_pruned(e.con, [key])
+    assert h._mark_restored(e.con, [key]) == [key]
+    restored = e.con.execute('SELECT restored_at FROM sessions WHERE key=?', (key,)).fetchone()[0]
+    assert key not in e.plan(automatic=True)['eligible']
+    assert key in e.plan()['eligible']
+    h.export_archive(e.con)
+    settings = h.oc_history_settings.load()
+    rebuilt = h.rebuild(settings.export_dir, e.tmp / 'restored-rebuilt.sqlite3')
+    with h.open_archive(rebuilt['path']) as con:
+        assert con.execute('SELECT restored_at FROM sessions WHERE key=?', (key,)).fetchone()[0] == restored
+    h._mark_pruned(e.con, [key])  # Explicit pruning does not erase the durable fact.
+    assert e.con.execute('SELECT restored_at FROM sessions WHERE key=?', (key,)).fetchone()[0] == restored
+
+
+def test_automatic_executor_rechecks_hand_restored_fact(trim_env, monkeypatch):
+    e = trim_env
+    calls = fake_oc_delete(e, monkeypatch)
+    write_plan = h.write_trim_plan
+
+    def restore_after_plan(plan, settings):
+        path = write_plan(plan, settings)
+        h._mark_restored(e.con, [OC])
+        return path
+
+    monkeypatch.setattr(h, 'write_trim_plan', restore_after_plan)
+    result = e.run(automatic=True)
+    assert calls == [] and OC not in result['deleted']
+    assert any('restored by hand' in r['reason'] for r in result['skipped'])
+
+
+def test_old_schema_migration_and_readonly_plan(trim_env):
+    e = trim_env
+    e.con.execute('ALTER TABLE sessions DROP COLUMN restored_at')
+    assert set(e.plan(automatic=True)['eligible']) == {OC, CC}
+    migrated = h.open_archive(h.oc_history_settings.load().archive_path)
+    try:
+        assert 'restored_at' in {r[1] for r in migrated.execute('PRAGMA table_info(sessions)')}
+        assert all(r[0] is None for r in migrated.execute('SELECT restored_at FROM sessions'))
+    finally:
+        migrated.close()
+
+
+@pytest.mark.parametrize('backend', ['opencode', 'claude'])
+def test_restored_child_keeps_deleting_parent_automatic_only(trim_env, backend):
+    e = trim_env
+    if backend == 'opencode':
+        child = 'ses_restoredChild'
+        e.sources.infos.append(oc_info(child, parentID=SID, metadata={}))
+        e.sources.messages[child] = []
+        parent, key = OC, 'opencode:' + child
+    else:
+        jsonl(e.path.with_suffix('') / 'subagents/agent-child.jsonl', [record('user', 'child')])
+        e.sources._transcripts = None
+        parent, key = CC, CC + '/agent-child'
+    archive_and_export(e)
+    h._mark_restored(e.con, [key])
+    assert {key, parent}.isdisjoint(e.plan(automatic=True)['eligible'])
+    assert {key, parent} <= set(e.plan()['eligible'])
+
+
+def test_sweep_keeps_hand_restored_both_backends(trim_env, monkeypatch):
+    from dataclasses import replace
+    e = trim_env
+    h.meta_set(e.con, 'seals_backfilled_at', MS)
+    h._mark_restored(e.con, [CC, OC])
+    calls = fake_oc_delete(e, monkeypatch)
+    result = h.sweep(e.con, replace(h.oc_history_settings.load(), trim_enabled=True),
+                     sources=e.sources, telemetry=e.telemetry, workflowy_factory=lambda: e.wf,
+                     host=e.host, pins=e.pins)
+    assert result['trim']['plan']['eligible'] == [] and calls == []
+    assert result['trim']['deleted'] == []
+
+
+def test_rebuild_legacy_images_without_restored_fact(trim_env):
+    e = trim_env
+    settings = h.oc_history_settings.load()
+    for path in Path(settings.export_dir).glob('*.jsonl.gz'):
+        with gzip.open(path, 'rt') as source:
+            rows = [json.loads(line) for line in source]
+        for row in rows:
+            row.pop('restored_at', None)
+        with gzip.open(path, 'wt') as target:
+            target.writelines(json.dumps(row) + '\n' for row in rows)
+    rebuilt = h.rebuild(settings.export_dir, e.tmp / 'legacy-rebuilt.sqlite3')
+    con = h.open_archive(rebuilt['path'])
+    try:
+        assert all(row[0] is None for row in con.execute('SELECT restored_at FROM sessions'))
+    finally:
+        con.close()
 
 
 @pytest.mark.parametrize('key,expected', [(SID, OC), (OC, OC), ('cc-' + UUID, CC), (CC + '/agent-x', CC)])
@@ -470,6 +564,7 @@ def test_restore_recapture_equal_body_then_rerun_noop(claude_restore, monkeypatc
         row = e.con.execute('SELECT * FROM sessions WHERE key=?', (member,)).fetchone()
         assert row['body_sha256'] == e.before_rows[member]['body_sha256']
         assert row['archive_version'] == e.before_rows[member]['archive_version']
+        assert row['restored_at'] is not None
     h.export_archive(e.con, e.settings)
     before, changes, host_changes = restore_snapshot(e), e.con.total_changes, e.native_host.store.db.total_changes
     again = h.restore(e.con, e.settings, key, sources=e.sources, host=e.restore_host)

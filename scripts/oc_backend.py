@@ -419,7 +419,7 @@ def resolve_claude_id(handle: str, host: HostConnection, records: list[dict] | N
         raise SeatError(f"❌ {handle!r}: give the exact cc-… id, or cc- plus at least 8 hex characters of it")
     # A prefix names one session among ALL of them (the default list is two weeks plus live/busy).
     from claude_headless.client import list_all
-    rows = list_all(call, summary=True) if records is None else records
+    rows = list_all(call, all=True, summary=True) if records is None else records
     hits = sorted({r["native_uuid"] for r in rows if str(r.get("native_uuid", "")).replace("-", "").startswith(flat)})
     if len(hits) == 1:
         return "cc-" + hits[0]
@@ -785,7 +785,7 @@ def _arm_quota_pause(host: HostConnection, snap: dict, *, role: str, actual_laun
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 quota/cap admission on the explicitly captured new-work account or a live follow-up's actual login: existing thresholds and global five-seat cap unchanged. Follow-up quota lines only warn; overage/cap refuse. Real five-hour launch refusals carry the same account into their independent recovery episode; read-only checks arm nothing.,
+#   comment=D5 quota/cap admission from every page of the default 14-day full-record list (one complete array on old hosts), on the captured new-work or follow-up account. Existing thresholds/global cap unchanged; follow-up quota only warns. Real five-hour launch refusals arm their account's recovery episode; read-only checks arm nothing.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
@@ -799,8 +799,9 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
     new-seat start (`{"program": …, "socket_handle": …}`, or {} when neither is known): a refusal whose blocking line
     is the five-hour window then records itself once with the host's durable Manager recovery check. It defaults to None,
     so preflight, dry-run and read-only callers never arm anything; a follow-up warning never arms either."""
+    from claude_headless.client import list_all
     settings = load_settings() if settings is None else settings
-    rows = host.call("list") if records is None else records
+    rows = list_all(host.call) if records is None else records
     snap = quota_snapshot(rows, now, account=account)
     out(quota_line(snap))
     five, seven = settings["claude_quota_five_hour"], settings["claude_quota_seven_day"]

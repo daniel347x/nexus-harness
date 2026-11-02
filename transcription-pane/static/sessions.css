@@ -126,6 +126,12 @@ html.hide-sidebar main,html.hide-conversation main { grid-template-columns:minma
    conversation hidden, View takes its place beside the list, sized by the list's own divider. */
 #view-divider,#desktop-view { display:none; }
 html.view-on main > #desktop-view { display:flex; }
+/* ★ Starred: a column of its own at the right, with its own divider, shown only while the root carries stars-on, so
+   without it the page is exactly as before. Beside it the other columns give way evenly down to the room they need; a
+   conversation (or View in its place) keeps 150px. With nothing left of it but the list, it takes the conversation's place
+   as View does, and alone it takes the page. */
+#stars-divider,#stars-pane { display:none; }
+html.stars-on main > #stars-pane { display:flex; }
 @media(min-width:641px) {
   html.view-on main { grid-template-columns:clamp(200px,var(--side-width,34%),75%) 8px minmax(0,1fr) 8px clamp(200px,var(--view-width,40%),75%); }
   html.view-on.hide-sidebar main { grid-template-columns:minmax(0,1fr) 8px clamp(200px,var(--view-width,40%),75%); }
@@ -133,6 +139,15 @@ html.view-on main > #desktop-view { display:flex; }
   html.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
   html.view-on:not(.hide-conversation) main > #view-divider { display:block; }
   html.view-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
+  html.stars-on main,html.stars-on.view-on.hide-conversation main { --list:minmax(0,clamp(200px,var(--side-width,34%),75%)); --stars:minmax(0,clamp(200px,var(--stars-width,34%),75%));
+    grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars); }
+  html.stars-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px minmax(0,clamp(200px,var(--view-width,40%),75%)) 8px var(--stars); }
+  html.stars-on.hide-sidebar main,html.stars-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--stars); }
+  html.stars-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px minmax(0,clamp(200px,var(--view-width,40%),75%)) 8px var(--stars); }
+  html.stars-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(0,1fr); }
+  html.stars-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
+  html.stars-on:not(.hide-conversation) main > #stars-divider,html.stars-on.view-on main > #stars-divider { display:block; }
+  html.stars-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
 }
 aside,section { min-width:0; }
 aside { display:flex; flex-direction:column; overflow:hidden; font-size:var(--side-fs); padding-right:2px; }
@@ -1009,7 +1024,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .tool-size[data-tier=huge] { font-size:calc(var(--size-huge-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:750; background:var(--size-huge-bg); padding:0 5px; border-radius:3px; }
 
 .tools-only .event-prose,.tools-only .event-thinking { display:none; } .tools-only .history-event:not(.has-tools) { display:none; }
-@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } #desktop-view { height:70vh; } }
+@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } #desktop-view,#stars-pane { height:70vh; } }
 @media(forced-colors:active) { .tool-size { color:CanvasText; } .tool-bar.accepted { border-left-color:Highlight; } }
 /* The same component embedded in the Claude pane needs no second-tab chrome. */
 body.embedded > header { display: none; }
@@ -1028,86 +1043,85 @@ body.embedded > header { display: none; }
 .reveal-flash:not(.turn-user, .turn-final, .turn-mid, .tool-bar) { border-radius: 8px; }
 .reveal-flash.turn-user { animation-name: opc-you-flash; } .reveal-flash.turn-final { animation-name: opc-final-flash; } .reveal-flash.turn-mid { animation-name: opc-mid-flash; }
 .tool-bar.reveal-flash { animation-name: opc-tool-flash; } .tool-bar.running.reveal-flash { animation-name: opc-running-flash; }
-/* ★ Starred (the ribbon's ★, the global ⋯): the shared list (item-stars.js openList) as a pop-over over the viewer; a click
-   on the backdrop closes it. Gold marks a star; an entry unstarred here stays, dimmed, until the list closes. Closed, the
-   host is [hidden]: its display:flex would otherwise override that, and the backdrop would dim the whole frame and take
-   every click (the Programs pane, the conversation). */
+/* ★ Starred: the shared list (item-stars.js openList) in its pane (#stars-pane) and its large reader over the page
+   (#item-stars, lent to ⤢ Expand and a rounds row's whole message; a click outside or Escape closes it). */
 #item-stars { position:fixed; inset:0; z-index:85; display:flex; align-items:flex-start; justify-content:center; padding:6vh 20px 20px; background:rgba(0,0,0,.45); }
 #item-stars[hidden] { display:none; }
-#item-stars .opc-stars-panel { display:flex; flex-direction:column; gap:8px; width:min(760px,100%); max-height:86vh; min-height:0; padding:10px 14px 12px; border:1px solid var(--line-strong); border-radius:10px; background:var(--surface-1,#151922); color:var(--text); box-shadow:0 12px 60px #0009; }
-#item-stars .opc-stars-top { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
-#item-stars .opc-stars-title { font-size:16px; }
-#item-stars .opc-stars-count { flex:1; min-width:0; font-size:var(--fs-small,12px); color:var(--text-dim); }
-#item-stars .opc-stars-scopes { display:flex; gap:2px; padding:2px; border:1px solid var(--line); border-radius:7px; }
-#item-stars :is(button, input) { font:inherit; font-size:13px; color:var(--text); border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-3); padding:3px 10px; cursor:pointer; }
-#item-stars .opc-stars-scopes button { border:0; background:transparent; color:var(--text-2); }
-#item-stars .opc-stars-scopes button[aria-checked=true] { background:var(--surface-hi,#2d3a4f); color:var(--text); font-weight:600; }
-#item-stars .opc-stars-filter { flex:1 1 200px; min-width:0; cursor:text; background:var(--surface-2); }
+#stars-pane { flex-direction:column; min-width:0; min-height:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
+#stars-pane .opc-stars-panel { flex:1 1 auto; display:flex; flex-direction:column; gap:8px; min-height:0; padding:8px 10px 10px; }
+:is(#item-stars,#stars-pane) .opc-stars-top { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
+:is(#item-stars,#stars-pane) .opc-stars-title { font-size:16px; }
+:is(#item-stars,#stars-pane) .opc-stars-count { flex:1 0 auto; font-size:var(--fs-small,12px); color:var(--text-dim); }
+#stars-pane :is(.opc-stars-scopes, .opc-stars-kinds) { display:flex; gap:2px; padding:2px; border:1px solid var(--line); border-radius:7px; }
+:is(#item-stars,#stars-pane) :is(button, input) { font:inherit; font-size:13px; color:var(--text); border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-3); padding:3px 10px; cursor:pointer; }
+#stars-pane :is(.opc-stars-scopes, .opc-stars-kinds) button { border:0; background:transparent; color:var(--text-2); }
+#stars-pane .opc-stars-scopes button[aria-checked=true],#stars-pane .opc-stars-kinds button[aria-pressed=true] { background:var(--surface-hi,#2d3a4f); color:var(--text); font-weight:600; }
+:is(#item-stars,#stars-pane) .opc-stars-filter { flex:1 1 200px; min-width:0; cursor:text; background:var(--surface-2); }
 /* paintList owns the reading anchor, including while cached readers move through its fragment. */
-#item-stars .opc-stars-items { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:6px; overflow-y:auto; overscroll-behavior:contain; overflow-anchor:none; }
-#item-stars .opc-stars-item { flex:none; padding:6px 10px 8px; border:1px solid var(--line); border-left:4px solid #ffd75e; border-radius:0 8px 8px 0; background:var(--surface-2); }
-#item-stars .opc-stars-item[data-unstarred=true] { border-left-color:var(--line); opacity:.7; }
-#item-stars .opc-stars-head { display:flex; flex-direction:column; gap:2px; width:100%; padding:0; text-align:left; border:0; background:transparent; }
-#item-stars .opc-stars-line { display:flex; align-items:baseline; gap:8px; min-width:0; }
-#item-stars .opc-stars-what { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-#item-stars :is(.opc-stars-when, .opc-stars-where) { font-size:var(--fs-small,12px); color:var(--text-dim); overflow-wrap:anywhere; }
-#item-stars .opc-stars-excerpt { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere; color:var(--text-2); }
+:is(#item-stars,#stars-pane) .opc-stars-items { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:6px; overflow-y:auto; overscroll-behavior:contain; overflow-anchor:none; }
+:is(#item-stars,#stars-pane) .opc-stars-item { flex:none; padding:6px 10px 8px; border:1px solid var(--line); border-left:4px solid #ffd75e; border-radius:0 8px 8px 0; background:var(--surface-2); }
+:is(#item-stars,#stars-pane) .opc-stars-item[data-unstarred=true] { border-left-color:var(--line); opacity:.7; }
+:is(#item-stars,#stars-pane) .opc-stars-head { display:flex; flex-direction:column; gap:2px; width:100%; padding:0; text-align:left; border:0; background:transparent; }
+:is(#item-stars,#stars-pane) .opc-stars-line { display:flex; align-items:baseline; gap:8px; min-width:0; }
+:is(#item-stars,#stars-pane) .opc-stars-what { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+:is(#item-stars,#stars-pane) :is(.opc-stars-when, .opc-stars-where) { font-size:var(--fs-small,12px); color:var(--text-dim); overflow-wrap:anywhere; }
+:is(#item-stars,#stars-pane) .opc-stars-excerpt { display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden; overflow-wrap:anywhere; color:var(--text-2); }
 /* A note: whole, multi-line, always shown (the Edit Note window, note-editor.js, edits it). */
-#item-stars .opc-stars-note { display:flex; align-items:flex-start; gap:6px; margin-top:3px; color:#ffe3a3; cursor:text; user-select:text; }
-#item-stars .opc-stars-note::before { content:'📝'; flex:none; }
-#item-stars .opc-stars-note-text { flex:1 1 auto; min-width:0; }
-#item-stars .opc-stars-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
+:is(#item-stars,#stars-pane) .opc-stars-note { display:flex; align-items:flex-start; gap:6px; margin-top:3px; color:#ffe3a3; cursor:text; user-select:text; }
+:is(#item-stars,#stars-pane) .opc-stars-note::before { content:'📝'; flex:none; }
+:is(#item-stars,#stars-pane) .opc-stars-note-text { flex:1 1 auto; min-width:0; }
+:is(#item-stars,#stars-pane) .opc-stars-actions { display:flex; flex-wrap:wrap; gap:6px; margin-top:6px; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, through the tool inspector's tool-reading.js), the
    toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
-#item-stars .opc-stars-reading { display:flex; flex-direction:column; gap:5px; min-width:0; margin-top:6px; }
-#item-stars .opc-stars-saved-note { margin:0; color:var(--running-text,#f0d39a); font-size:var(--fs-small,12px); }
-#item-stars .opc-stars-tools { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
-#item-stars .opc-stars-tools-end { display:flex; gap:6px; margin-left:auto; }
-#item-stars .opc-stars-modes { display:inline-flex; border:1px solid var(--line-strong); border-radius:6px; overflow:hidden; }
-#item-stars .opc-stars-modes button { border:0; border-radius:0; color:var(--text-2); }
-#item-stars .opc-stars-modes button + button { border-left:1px solid var(--line-strong); }
-#item-stars :is(.opc-stars-modes button, .opc-stars-wrap)[aria-pressed=true] { background:#283d5b; color:var(--text); font-weight:600; }
-#item-stars .opc-stars-regions { display:flex; flex-direction:column; gap:4px; min-width:0; }
-#item-stars .opc-stars-region-head { display:flex; align-items:center; gap:8px; margin-top:2px; font-size:var(--fs-small,12px); color:var(--text-dim); }
-#item-stars .opc-stars-region-label { font-weight:650; letter-spacing:.04em; text-transform:uppercase; color:var(--text-2); }
-#item-stars .opc-stars-region-size { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-#item-stars .opc-stars-region-head button { padding:1px 8px; font-size:12px; }
-#item-stars .opc-stars-caption { font-size:11.5px; color:var(--text-faint); }
-#item-stars .opc-stars-caption:empty { display:none; }
-#item-stars .opc-stars-reader { display:block; margin:0; max-height:40vh; overflow:auto; overscroll-behavior:contain; padding:7px 8px; border:1px solid var(--line); border-radius:5px; background:#0e1219; font:12px/1.45 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; }
-#item-stars .opc-stars-reader[data-missing=true] { color:var(--text-dim); font-family:var(--font); }
+:is(#item-stars,#stars-pane) .opc-stars-reading { display:flex; flex-direction:column; gap:5px; min-width:0; margin-top:6px; }
+:is(#item-stars,#stars-pane) .opc-stars-saved-note { margin:0; color:var(--running-text,#f0d39a); font-size:var(--fs-small,12px); }
+:is(#item-stars,#stars-pane) .opc-stars-tools { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+:is(#item-stars,#stars-pane) .opc-stars-tools-end { display:flex; gap:6px; margin-left:auto; }
+:is(#item-stars,#stars-pane) .opc-stars-modes { display:inline-flex; border:1px solid var(--line-strong); border-radius:6px; overflow:hidden; }
+:is(#item-stars,#stars-pane) .opc-stars-modes button { border:0; border-radius:0; color:var(--text-2); }
+:is(#item-stars,#stars-pane) .opc-stars-modes button + button { border-left:1px solid var(--line-strong); }
+:is(#item-stars,#stars-pane) :is(.opc-stars-modes button, .opc-stars-wrap)[aria-pressed=true] { background:#283d5b; color:var(--text); font-weight:600; }
+:is(#item-stars,#stars-pane) .opc-stars-regions { display:flex; flex-direction:column; gap:4px; min-width:0; }
+:is(#item-stars,#stars-pane) .opc-stars-region-head { display:flex; align-items:center; gap:8px; margin-top:2px; font-size:var(--fs-small,12px); color:var(--text-dim); }
+:is(#item-stars,#stars-pane) .opc-stars-region-label { font-weight:650; letter-spacing:.04em; text-transform:uppercase; color:var(--text-2); }
+:is(#item-stars,#stars-pane) .opc-stars-region-size { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+:is(#item-stars,#stars-pane) .opc-stars-region-head button { padding:1px 8px; font-size:12px; }
+:is(#item-stars,#stars-pane) .opc-stars-caption { font-size:11.5px; color:var(--text-faint); }
+:is(#item-stars,#stars-pane) .opc-stars-caption:empty { display:none; }
+:is(#item-stars,#stars-pane) .opc-stars-reader { display:block; margin:0; max-height:40vh; overflow:auto; overscroll-behavior:contain; padding:7px 8px; border:1px solid var(--line); border-radius:5px; background:#0e1219; font:12px/1.45 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; tab-size:4; }
+:is(#item-stars,#stars-pane) .opc-stars-reader[data-missing=true] { color:var(--text-dim); font-family:var(--font); }
 /* tool-reading.js's blocks (the editor's style.css draws them in the inspector; this frame draws its own) */
-#item-stars .inspector-document { display:block; margin:4px 0 4px 10px; padding:7px 9px; border:1px solid var(--line); border-radius:5px; background:#161e2c; white-space:pre-wrap; overflow-wrap:anywhere; }
-#item-stars .inspector-document-index { color:var(--text-faint); font-size:10.5px; user-select:none; }
-#item-stars .inspector-md-modes { float:right; display:inline-flex; gap:2px; margin:-4px -6px 2px 8px; user-select:none; }
-#item-stars .inspector-md-mode { padding:1px 7px; font:11px/1.2 var(--font); border-color:transparent; border-radius:4px; background:transparent; color:var(--text-dim); }
-#item-stars .inspector-md-mode[aria-pressed=true] { color:var(--text); border-color:#4a6ea8; background:#23375a; }
-#item-stars .inspector-md-rendered { white-space:normal; font:13.5px/1.45 var(--font); overflow-wrap:anywhere; }
-#item-stars :is(.inspector-md-rendered, .inspector-md-source)[hidden] { display:none; }
-#item-stars .inspector-md-head { white-space:pre-wrap; font:11px/1.4 var(--mono); color:var(--text-dim); padding-bottom:6px; margin-bottom:6px; border-bottom:1px solid var(--line); }
-#item-stars .inspector-md-head:empty { display:none; }
-#item-stars .inspector-md-rendered > :first-child { margin-top:0; } #item-stars .inspector-md-rendered > :last-child { margin-bottom:0; }
-#item-stars .inspector-md-rendered p { margin:.6em 0; }
-#item-stars .inspector-md-rendered :is(h1,h2,h3,h4,h5,h6) { margin:1em 0 .4em; line-height:1.25; }
-#item-stars .inspector-md-rendered h1 { font-size:1.45em; } #item-stars .inspector-md-rendered h2 { font-size:1.25em; } #item-stars .inspector-md-rendered h3 { font-size:1.1em; }
-#item-stars .inspector-md-rendered :is(ul,ol) { padding-left:1.7em; }
-#item-stars .inspector-md-rendered blockquote { margin:.7em 0; padding:.2em .9em; border-left:3px solid #8392aa; color:#cad8ee; }
-#item-stars .inspector-md-rendered code { font:.9em/1.45 var(--mono); background:var(--bg); padding:.1em .3em; border-radius:3px; }
-#item-stars .inspector-md-rendered pre { white-space:pre; overflow:auto; max-width:100%; padding:10px; background:var(--bg); border:1px solid var(--line); border-radius:4px; }
-#item-stars .inspector-md-rendered pre code { padding:0; background:transparent; }
-#item-stars .inspector-md-rendered table { display:block; overflow:auto; max-width:100%; border-collapse:collapse; margin:.8em 0; }
-#item-stars .inspector-md-rendered :is(th,td) { border:1px solid var(--line-strong); padding:5px 9px; }
-#item-stars .inspector-md-rendered th { background:var(--surface-hi); font-weight:650; }
-#item-stars .inspector-md-rendered hr { border:0; border-top:1px solid var(--line-strong); margin:1em 0; }
-#item-stars .inspector-md-rendered a { color:#9ac3ff; }
+:is(#item-stars,#stars-pane) .inspector-document { display:block; margin:4px 0 4px 10px; padding:7px 9px; border:1px solid var(--line); border-radius:5px; background:#161e2c; white-space:pre-wrap; overflow-wrap:anywhere; }
+:is(#item-stars,#stars-pane) .inspector-document-index { color:var(--text-faint); font-size:10.5px; user-select:none; }
+:is(#item-stars,#stars-pane) .inspector-md-modes { float:right; display:inline-flex; gap:2px; margin:-4px -6px 2px 8px; user-select:none; }
+:is(#item-stars,#stars-pane) .inspector-md-mode { padding:1px 7px; font:11px/1.2 var(--font); border-color:transparent; border-radius:4px; background:transparent; color:var(--text-dim); }
+:is(#item-stars,#stars-pane) .inspector-md-mode[aria-pressed=true] { color:var(--text); border-color:#4a6ea8; background:#23375a; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered { white-space:normal; font:13.5px/1.45 var(--font); overflow-wrap:anywhere; }
+:is(#item-stars,#stars-pane) :is(.inspector-md-rendered, .inspector-md-source)[hidden] { display:none; }
+:is(#item-stars,#stars-pane) .inspector-md-head { white-space:pre-wrap; font:11px/1.4 var(--mono); color:var(--text-dim); padding-bottom:6px; margin-bottom:6px; border-bottom:1px solid var(--line); }
+:is(#item-stars,#stars-pane) .inspector-md-head:empty { display:none; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered > :first-child { margin-top:0; } :is(#item-stars,#stars-pane) .inspector-md-rendered > :last-child { margin-bottom:0; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered p { margin:.6em 0; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered :is(h1,h2,h3,h4,h5,h6) { margin:1em 0 .4em; line-height:1.25; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered h1 { font-size:1.45em; } :is(#item-stars,#stars-pane) .inspector-md-rendered h2 { font-size:1.25em; } :is(#item-stars,#stars-pane) .inspector-md-rendered h3 { font-size:1.1em; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered :is(ul,ol) { padding-left:1.7em; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered blockquote { margin:.7em 0; padding:.2em .9em; border-left:3px solid #8392aa; color:#cad8ee; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered code { font:.9em/1.45 var(--mono); background:var(--bg); padding:.1em .3em; border-radius:3px; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered pre { white-space:pre; overflow:auto; max-width:100%; padding:10px; background:var(--bg); border:1px solid var(--line); border-radius:4px; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered pre code { padding:0; background:transparent; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered table { display:block; overflow:auto; max-width:100%; border-collapse:collapse; margin:.8em 0; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered :is(th,td) { border:1px solid var(--line-strong); padding:5px 9px; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered th { background:var(--surface-hi); font-weight:650; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered hr { border:0; border-top:1px solid var(--line-strong); margin:1em 0; }
+:is(#item-stars,#stars-pane) .inspector-md-rendered a { color:#9ac3ff; }
 /* A message is one Markdown body, read as the conversation reads it: no block frame; Source is the toggle on top. */
-#item-stars .opc-stars-reader[data-prose=whole] > .inspector-markdown { margin:0; padding:0; border:0; background:none; }
-#item-stars .opc-stars-reader[data-prose=whole] .inspector-md-modes { display:none; }
-#item-stars .opc-stars-reader[data-prose=whole] .inspector-md-rendered { font-size:var(--fs-prose,14.5px); }
+:is(#item-stars,#stars-pane) .opc-stars-reader[data-prose=whole] > .inspector-markdown { margin:0; padding:0; border:0; background:none; }
+:is(#item-stars,#stars-pane) .opc-stars-reader[data-prose=whole] .inspector-md-modes { display:none; }
+:is(#item-stars,#stars-pane) .opc-stars-reader[data-prose=whole] .inspector-md-rendered { font-size:var(--fs-prose,14.5px); }
 /* Wrap off: lines stay whole and scroll sideways inside their reader; rendered Markdown still flows. */
-#item-stars [data-wrap=off] :is(.opc-stars-reader, .inspector-document) { white-space:pre; overflow-wrap:normal; word-break:normal; }
-#item-stars [data-wrap=off] .inspector-document { width:max-content; min-width:calc(100% - 12px); }
-#item-stars [data-wrap=off] .inspector-markdown[data-view=rendered] { white-space:normal; width:auto; min-width:0; }
+:is(#item-stars,#stars-pane) [data-wrap=off] :is(.opc-stars-reader, .inspector-document) { white-space:pre; overflow-wrap:normal; word-break:normal; }
+:is(#item-stars,#stars-pane) [data-wrap=off] .inspector-document { width:max-content; min-width:calc(100% - 12px); }
+:is(#item-stars,#stars-pane) [data-wrap=off] .inspector-markdown[data-view=rendered] { white-space:normal; width:auto; min-width:0; }
 /* ⤢ Expand: the same reader in a large panel over the list; a press outside it, Close or Escape returns to the list.
    It exists only while open (created and removed, never left [hidden] to cover the frame). */
 #item-stars .opc-stars-expanded { position:absolute; inset:0; z-index:1; display:flex; justify-content:center; padding:3vh 24px; background:rgba(0,0,0,.5); }
@@ -1122,7 +1136,7 @@ body.embedded > header { display: none; }
 #item-stars .opc-stars-expanded :is(.opc-whole-star, .opc-whole-note-add) { flex:none; padding:1px 8px; font-size:16px; color:var(--text-dim); opacity:1; }
 #item-stars .opc-stars-expanded .opc-whole-star.opc-starred { color:#ffd75e; }
 #item-stars .opc-stars-expanded .opc-whole-note { flex:none; max-height:30vh; overflow-y:auto; }
-#item-stars .opc-stars-empty { margin:2px; color:var(--text-dim); }
+:is(#item-stars,#stars-pane) .opc-stars-empty { margin:2px; color:var(--text-dim); }
 /* ★ Starred's 📝 group (item-stars.js paintList): unstarred items whose note lives on, under their own heading. */
-#item-stars .opc-stars-group { list-style:none; margin:8px 2px 2px; padding-top:6px; border-top:1px solid var(--line); color:var(--text-2); font-size:var(--fs-small,12px); font-weight:650; }
+:is(#item-stars,#stars-pane) .opc-stars-group { list-style:none; margin:8px 2px 2px; padding-top:6px; border-top:1px solid var(--line); color:var(--text-2); font-size:var(--fs-small,12px); font-weight:650; }
 #history-ribbon #ribbon-stars { color:#ffd75e; }

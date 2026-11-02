@@ -998,12 +998,14 @@ class ClaudeFacade:
         return self.idle_client if idle else self.inventory_client
 
     def _inventory_call(self, method, *, all_records=False, **params):
-        """Use the fixed reader without the facade lock; all-view pages each own their existing 12 s budget."""
+        """Exhaust the exact list selection without the facade lock; each page owns its existing 12 s budget."""
         try:
             client = self._source_client()
             def call(method, **request):
                 return self._client_call(client, method, deadline=time.monotonic() + 12, **request)
-            value = list_all(call, **params) if method == 'list' and all_records else call(method, **params)
+            if all_records:
+                params['all'] = True
+            value = list_all(call, **params) if method == 'list' else call(method, **params)
             if method == 'list':
                 if not isinstance(value, list):
                     raise ReaderError(502, 'read-failure', 'host inventory has an unexpected shape')
@@ -1069,7 +1071,9 @@ class ClaudeFacade:
                         raise
                     self.activity_unsupported = True
             if activity is None:
-                records = self._client_call(client, 'list', deadline=deadline, summary=True,
+                def call(method, **request):
+                    return self._client_call(client, method, deadline=time.monotonic() + 12, **request)
+                records = list_all(call, summary=True,
                     window_days=self.universe.settings.idle_unsealed_days)
                 activity = {}
                 for record in records:
@@ -1094,8 +1098,8 @@ class ClaudeFacade:
         The optional health receipt belongs to this inventory only, never shared
         across operations. All-view also reads it for the quiet caption; live
         activity keeps its existing list-only lane and the normal list cadence refreshes load.
-        Everything-live's unbounded inventory exhausts shared list pages before list-shape/name handling;
-        the original single array from an old host remains complete. Other view/selector calls are unchanged.
+        Every window/selector exhausts shared list pages before list-shape/name handling;
+        the original single array from an old host remains complete, with the same selection parameters.
         """
         if live or role == 'Manager':
             return self._inventory_call('list', summary=True, **({'live': True} if live else {}))

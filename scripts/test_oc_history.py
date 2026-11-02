@@ -231,7 +231,7 @@ def test_schema_permissions_and_pragmas(tmp_path):
     assert con.execute('PRAGMA busy_timeout').fetchone()[0] == 10000
     assert {r[1] for r in con.execute('PRAGMA table_info(sessions)')} == set(h.SESSION_COLUMNS)
     assert {r[1] for r in con.execute('PRAGMA table_info(units)')} == set(h.UNIT_COLUMNS)
-    assert dict(con.execute('SELECT * FROM meta')) == {'schema_version': '1', 'archive_version': '3',
+    assert dict(con.execute('SELECT * FROM meta')) == {'schema_version': '2', 'archive_version': '3',
                                                       'created_at': h.meta_get(con, 'created_at')}
     assert path.stat().st_mode & 0o777 == 0o600
     assert path.parent.stat().st_mode & 0o777 == 0o700
@@ -1993,7 +1993,7 @@ def test_history_source_observer_never_inherits_a_required_wait(tmp_path):
 
         def call(self, method, *, wait=None, **params):
             assert method == 'list' and wait is False
-            assert params == {'summary': True, 'programs': ['ABC123']}
+            assert params == {'summary': True, 'programs': ['ABC123'], 'paged': True, 'cursor': None}
             return []
 
     sources = h.Sources(projects=tmp_path)

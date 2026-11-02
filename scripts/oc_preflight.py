@@ -1122,7 +1122,7 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
             # every Claude-bound row UNKNOWN, never "no such session".
             host = oc_claude.connect(require_seats=False, wait=False)
             records = {rec.get("execution_id"): rec
-                       for rec in list_all(lambda method, **params: host.call(method, wait=False, **params))}
+                       for rec in list_all(lambda method, **params: host.call(method, wait=False, **params), all=True)}
         except oc_backend.SeatError as e:
             problem = str(e).lstrip("❌ ").splitlines()[0][:160]
     for x in others:

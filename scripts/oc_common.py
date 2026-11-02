@@ -303,7 +303,7 @@ def claude_live_checker():
                 host = oc_claude.connect(require_seats=False, wait=False)   # a listing: one fast attempt, never a wait
                 known["ids"] = {r.get("execution_id")
                                 for r in list_all(lambda method, **params: host.call(method, wait=False, **params),
-                                                  summary=True)}
+                                                  all=True, summary=True)}
             except oc_backend.SeatError:
                 known["ids"] = None      # UNKNOWN: every Claude id stays live, never 'gone'
         return True if known["ids"] is None else sid in known["ids"]
