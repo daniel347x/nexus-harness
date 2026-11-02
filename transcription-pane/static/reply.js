@@ -35,9 +35,30 @@
   // A press on one of the view's controls leaves the box its focus, so its selection and the phone's keyboard stay; with the phone's
   // keyboard already down the press keeps its native default, because preventing it can revive the box's old focus on iOS (m.js
   // wirePasteSelection's rule).
-  function keep(event) {
-    const viewport = globalThis.visualViewport;
-    if (!config.sheet || (document.activeElement === view?.box && (!viewport || viewport.height < globalThis.innerHeight))) event.preventDefault();
+  const keyboardUp = () => { const viewport = globalThis.visualViewport; return document.activeElement === view?.box && (!viewport || viewport.height < globalThis.innerHeight); };
+  function keep(event) { if (!config.sheet || keyboardUp()) event.preventDefault(); }
+  // A press keep cancels leaves the click to the browser, and nothing here depends on one: on the phone with the keyboard up a tap acts as
+  // the finger lifts, inside the tap (m.js wireTapOnLift's rule), a finger that moved or panned acts on nothing, and the click that may
+  // follow is swallowed once, so one tap is one activation either way. With the keyboard down, or on a desktop, the native click stands.
+  let lift = null, swallowUntil = 0;
+  function wireLift() {
+    globalThis.addEventListener('pointerdown', event => {
+      swallowUntil = 0;
+      const on = view && config.sheet && event.pointerType !== 'mouse' && event.isPrimary && keyboardUp() && view.layer.contains(event.target);
+      const control = on ? event.target.closest?.('a, button, label') : null;
+      lift = control && control.tagName !== 'A' ? { control, id: event.pointerId, x: event.clientX, y: event.clientY } : null;
+    }, true);
+    globalThis.addEventListener('pointercancel', () => { lift = null; }, true);
+    globalThis.addEventListener('pointerup', event => {
+      const t = lift, control = t?.control.control || t?.control; lift = null;  // a label's own input: clicking the label would hand it the focus
+      if (!t || event.pointerId !== t.id || control.disabled || Math.hypot(event.clientX - t.x, event.clientY - t.y) > 12) return;
+      control.click(); swallowUntil = performance.now() + 1000;
+    }, true);
+    globalThis.addEventListener('click', event => {
+      if (!swallowUntil) return;
+      const late = performance.now() < swallowUntil; swallowUntil = 0;
+      if (late) { event.preventDefault(); event.stopImmediatePropagation(); }
+    }, true);
   }
 
   // ---- the store: one verified entry per turn; what is empty or old goes. Tabs share it: anything there but what seen holds was
@@ -47,13 +68,13 @@
   const stored = key => { try { return store()?.getItem(config.prefix + key) ?? null; } catch (_) { return null; } };
   const held = r => view?.reply.key === r.key || r.pills.some(p => jobs.has(p.id)) || jobs.has('i:' + r.key);
   const newest = () => [...replies.values()].sort((a, b) => b.at - a.at);
-  // GC's one rule. It also says what a vanished entry means: one GC could not have taken ended in another tab.
+  // GC's one rule.
   const stale = r => Date.now() - r.at > GC_AGE || newest().indexOf(r) >= GC_COUNT;
   // @beacon[
   //   id=opc-pane@replyCollect,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The reply store's garbage collection, on every load and save: an entry untouched for GC_AGE (36 hours) goes, and only the GC_COUNT (12) newest stay (stale); the reply on screen and one with a Refine running are spared until they settle (held), and so is an entry another tab wrote since this page last looked, which sync takes in instead. A tab cannot see what is open in another, so a held reply collected elsewhere goes back into the store (reconcile). Unsent pills are per device and never pile up.,
+  //   comment=The reply store's garbage collection, on every load and save: an entry untouched for GC_AGE (36 hours) goes, and only the GC_COUNT (12) newest stay (stale); the reply on screen and one with a Refine running are spared until they settle (held), and so is an entry another tab wrote since this page last looked, which sync takes in instead. A tab cannot see what is open in another, so a held reply collected elsewhere goes back into the store with a fresh age (reconcile). Unsent pills are per device and never pile up.,
   // ]
   function collect() {
     for (const r of newest()) if (!held(r) && stale(r) && stored(r.key) === (seen.get(r.key) ?? null)) forget(r.key);
@@ -103,7 +124,7 @@
   //   id=opc-pane@replyReconcile,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=How tabs share the reply store: the store's copy of one turn (raw, null when gone) into this page, from a storage event or the look before every write (sync, save). Compared with what this page last saw (seen), merge keeps what changed on one side and both texts where both changed, in place, so the view and a running Refine hold their objects; clean entries simply follow, so the gold ↩, the ↩ chip and GC stay true. A held reply (on screen, or a Refine running) that vanished while GC could have taken it goes back into the store, since GC cannot see another tab; any other vanished entry ended elsewhere (sent or emptied) and merges as an empty one, so a pill sent there is not sent again and words edited here stay. A damaged record becomes a reply holding its raw text (mended). Writes back only when this page now says more than the store, so tabs never bounce writes between them.,
+  //   comment=How tabs share the reply store: the store's copy of one turn (raw, null when gone) into this page, from a storage event or the look before every write (sync, save). Compared with what this page last saw (seen), merge keeps what changed on one side and both texts where both changed, in place, so the view and a running Refine hold their objects; clean entries simply follow, so the gold ↩, the ↩ chip and GC stay true. A vanished entry is never classified, because why it went cannot be known here: sent, emptied or collected. Words this page holds (a held reply, or an unsaved copy) stay, go back into the store and are said; only a clean copy nobody is using follows. A visible leftover costs a glance, and a Send in that same tap stops (vanished), so a pill sent elsewhere is not sent again by accident. While a reply is open no path empties the box without a word. A damaged record becomes a reply holding its raw text (mended). Writes back only when this page now says more than the store, so tabs never bounce writes between them.,
   // ]
   function reconcile(key, raw) {
     const r = view?.reply.key === key ? view.reply : replies.get(key), before = seen.get(key) ?? null, good = read(raw, key);
@@ -111,8 +132,12 @@
     if (raw === null) seen.delete(key); else seen.set(key, raw);
     if (r) settle(r);
     if (!r) { if (theirs) { replies.set(key, theirs); if (!good) write(theirs); } return; }
-    if (!theirs && (held(r) || unsaved) && stale(r)) { if (hasWork(r)) write(r); return; }
-    const change = merge(r, base, theirs || { ...r, instruction: blank(), pills: [] });
+    if (!theirs) {
+      if (!held(r) && !unsaved) replies.delete(key);
+      else if (hasWork(r)) { write(r); say(r, 'Another tab sent, emptied or cleaned up this reply. Your words are kept here.'); }
+      return;
+    }
+    const had = view?.reply === r ? view.box.value : '', change = merge(r, base, theirs);
     if (hasWork(r)) replies.set(key, r); else replies.delete(key);
     if (hasWork(r) && (change.ours || (raw !== null && !good))) write(r);
     if (view?.reply !== r) return;
@@ -123,8 +148,11 @@
       try { view.box.setSelectionRange(start, end); } catch (_) { /* not focusable */ }
     }
     if (change.both) say(r, 'Another tab changed this too: both texts are here, a --- line between them.');
+    else if (had.trim() && !shown.text.trim()) say(r, 'Another tab sent or emptied what was here.');
     paint();
   }
+  // Takes the store in, and says whether this reply had left it: a Send in that tap stops, because its pills may already have gone from another tab.
+  function vanished(r) { const gone = seen.has(r.key) && stored(r.key) === null; sync(); return gone; }
   // The store as it stands into this page: every entry it has not seen, any it has seen go.
   function sync() {
     const s = store(), keys = new Set(replies.keys());
@@ -343,10 +371,11 @@
   //   id=opc-pane@replySend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Send: the ticked pills with words (goes), or exactly the set RA&S hands it (only), one section each, joined by --- lines, handed to the page as ONE ordinary draft through its ordinary Send (host.send: drafts.stage, then phoneSend or send by id; journal, receipt, reconnect and steer unchanged, no second route). Another tab's Send comes in first, so a pill it took is not sent twice. The sent pills vanish the moment that draft holds the message, so a refused Send leaves it on its own chip, with the reason in the page's status (the chip carries its ! where the page's Send marks one); a pill still refining holds Send; host.send refusing keeps every pill and says why. The other pills stay, and the box stays where it is; with no words left the view closes and the reply is gone.,
+  //   comment=Send: the ticked pills with words (goes), or exactly the set RA&S hands it (only), one section each, joined by --- lines, handed to the page as ONE ordinary draft through its ordinary Send (host.send: drafts.stage, then phoneSend or send by id; journal, receipt, reconnect and steer unchanged, no second route). Another tab's Send comes in first, so a pill it took is not sent twice, and a reply that vanished from the store stops this tap, saying so, with its words kept. The sent pills vanish the moment that draft holds the message, so a refused Send leaves it on its own chip, with the reason in the page's status (the chip carries its ! where the page's Send marks one); a pill still refining holds Send; host.send refusing keeps every pill and says why. The other pills stay, and the box stays where it is; with no words left the view closes and the reply is gone.,
   // ]
   function send(r, only = null) {
-    settle(r); sync();
+    settle(r);
+    if (vanished(r)) { say(r, 'Another tab sent, emptied or cleaned up this reply, so this Send stopped. Your words are kept: Send again if you mean it.'); return 'refused'; }
     const here = view?.reply === r, chosen = only || r.pills.filter(goes), host = config.host;
     if (!chosen.length) { say(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
     if (chosen.some(p => jobs.has(p.id))) { say(r, 'A pill is still refining: Send once it is done (or Cancel it). Nothing was sent.'); return 'refused'; }
@@ -376,7 +405,8 @@
     try {
       const outcomes = await Promise.all(todo.map(p => refine(r, p, 'break')));
       if (outcomes.some(o => o !== 'applied')) { say(r, 'RA&S stopped: nothing was sent; your words are kept.', outcomes.includes('failed')); return 'stopped'; }
-      settle(r); sync();
+      settle(r);
+      if (vanished(r)) { say(r, 'RA&S stopped: another tab sent, emptied or cleaned up this reply, so nothing was sent; your words are kept.'); return 'stopped'; }
       if (!chosen.every(p => r.pills.includes(p) && goes(p) && p.text === p.refined)) { say(r, 'RA&S stopped: a pill it was sending changed meanwhile, so nothing was sent; your words are kept.'); return 'stopped'; }
       return send(r, chosen);
     } finally { open.chain = null; release(); paint(); }
@@ -545,6 +575,7 @@
       } catch (e) { console.error('reply chip', e); }  // nothing about one reply stops the row or the page
     }
   }
+  if (globalThis.addEventListener) wireLift();
   // Other tabs write the store: its storage event says so at once; a page that slept may have missed it.
   globalThis.addEventListener?.('storage', event => { if (loaded && (event.key === null || event.key?.startsWith(config.prefix))) sync(); });
   globalThis.addEventListener?.('pageshow', () => { if (loaded) sync(); });

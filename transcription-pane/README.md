@@ -2555,7 +2555,9 @@ the row has a stamped star, starred or not; never on a tool bar) opens one dedic
 (`opcReply.open`; the sessions frame reaches it through `parent.opcReply`), so it covers that box and there are never two. A row with no
 identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. It uses the Edit Note window's layer:
 the whole visible screen above the keyboard on the phone, a large panel on the desktop, and one textarea throughout, which stays editable
-and keeps the focus through all three phases, so nothing asks the keyboard to drop. While the view is open it owns the screen: on the
+and keeps the focus through all three phases, so nothing asks the keyboard to drop. With the phone's keyboard up a press on a control is
+cancelled to keep that focus, so every control acts as the finger lifts (`wireLift`, `m.js` `wireTapOnLift`'s rule): one activation whether or
+not a click follows, nothing for a finger that moved; with the keyboard down, and on the desktop, the native click stands. While the view is open it owns the screen: on the
 desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Alt+Shift+Enter) is its go action and Alt+R its Refine
 (`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
 focus in the view. Closing it leaves the main draft and caret as they were and, on the desktop, gives the main box the focus back.
@@ -2594,9 +2596,10 @@ another tab wrote, and `sync`/`reconcile` take that in, at once on a `storage` e
 and Send, so a stale tab never publishes over newer words. `merge` works target by target against that remembered entry: what changed on one side
 stands; a text changed on both keeps both, theirs, a `---` line, then these, and the status line says so. So a clean copy follows the store (the
 gold ↩, the chip and GC stay true across tabs, an open box included), a pill sent in another tab is not sent again, and words edited here on a
-pill sent elsewhere stay here. A vanished entry means what GC's rule says: one GC could not have taken ended elsewhere; one it could have taken
-goes back into the store if this tab has it open or refining, because GC cannot see another tab. (Open in two tabs, untouched for 36 hours, sent
-from one: the other puts it back. It is words he can see and clear; it never sends by itself.)
+pill sent elsewhere stay here. A vanished entry is never classified, because why it went cannot be known here (sent, emptied or collected): a clean
+copy nobody is using follows, and words this page holds (open, refining or unsaved) stay, go back into the store and are said. A Send in that same
+tap stops and says so, so a pill sent elsewhere is not sent again by accident; a reply sent in one tab and open in another costs a glance and a
+**Drop**, never a word. While a reply is open no path empties the box without saying so.
 
 **A damaged record** (any entry that fails `isReply`, which checks every field a painter, a merge or a Send reads) stops nothing: `mended` makes it
 a reply of its own with the raw stored text in its box, on a ↩ chip, written back as a sound record; GC takes it like any other.
