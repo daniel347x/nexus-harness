@@ -2536,7 +2536,10 @@ and read by ElevenLabs in a pop-over player.
   `phoneReadAloudNext` over its own rounds ledger and `seen-latest.js` `roundOf` / `nextUnread`); `read-aloud.js` stays
   page-agnostic.
 - **Auto-play next** (the switch under the two buttons; kept in this browser as `pane_read_aloud_autoplay_v1`, **off** by
-  default): a reply that **plays to its end** shows "Next unread plays in 5 s" with one large **Cancel**, then goes on
+  default): a reply that **plays to its end** shows "Next unread plays in 5 s" with one large **Cancel** and says
+  "Next unread in five seconds." (the pane server's ElevenLabs voice: an ordinary saved reading under one fixed key,
+  `read-aloud-cue` / `next-unread-v1`, saved and synthesized once for every device, its MP3 then kept in the page; played
+  in the same unlocked audio element; Cancel stops the cue and the countdown together), then goes on
   exactly as ✓ Read & next does (that reply marked read, the next unread by the same rule and notice; with none left it
   marks it read and says "All read" at once, and stops). Only a genuine end counts (`createPlayer` `view.ended`: the last
   part ending while playing, or a playing hold meeting a complete rewrite): a pause, ⏮ or a block tap during the

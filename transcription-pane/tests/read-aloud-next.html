@@ -298,7 +298,8 @@
     // The fixture plays nothing: a reading's natural end is its audio element's own onended, called once the reading plays
     // (as a real element calls it when its last part plays out).
     const audioOf=w=>w.opcReadAloud?.current?.audio,playingNow=w=>!!w.opcReadAloud?.current?.player?.playing;
-    const playOut=async(w,what)=>{await until(()=>playingNow(w),what+' playing',600);audioOf(w).onended();await sleep(60);};
+    // (a real element is paused once playback reaches its end, then fires ended)
+    const playOut=async(w,what)=>{await until(()=>playingNow(w),what+' playing',600);const a=audioOf(w);a.paused=true;a.onended();await sleep(60);};
     const countdown=w=>{const r=w.document.querySelector('.ra-countdown');return r&&!r.hidden?r.querySelector('.ra-countdown-text').textContent:'';};
     const phoneP=p=>({w:p.w,speak:word=>p.rowOf(word+' answer').querySelector('.m-speak').click(),state:p.state,has:p.has,total:()=>p.rounds().total,
       mark:word=>p.rowOf(word+' answer').querySelector('.m-read').click(),opened:()=>p.api.state.roundsOpened||null,poll:text=>until(()=>p.has(text)&&p.settled(),'phone '+text)});
@@ -420,6 +421,31 @@
       check(dev+': a closed player prepares nothing ['+RA.audioPosts.slice(posts).join()+'] · no page error ['+F.errors.join(' | ')+']',RA.audioPosts.length===posts&&F.errors.length===0);
       RA.slow=false;
     };
+    // The spoken cue at Auto-play's countdown: Early and Delta read beforehand, so Alpha and Bravo are the unread ones.
+    const spoken=async(dev,open,C)=>{
+      for(const word of ['Early','Delta'])RR.docs[C.session][C.keyOf(word)]={read:true,at:5};
+      const P=await open(),pl=player(P.w),playing=word=>pl.spec()?.message===reply(C,word).uuid,CUE='item-next-unread-v1',cues=()=>RA.audioPosts.filter(id=>id===CUE).length;
+      const toggle=()=>P.w.document.querySelector('.ra-auto'),again=async()=>{P.w.opcReadAloud.current.player.restart();await until(()=>sounding(P.w),dev+' playing again',600);await sleep(60);};
+      P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
+      await playOut(P.w,dev+' Alpha (off)');await sleep(400);
+      check(dev+': with auto-play off there is no cue',cues()===0&&audioOf(P.w).paused&&!countdown(P.w));
+      toggle().click();await sleep(300);await again();
+      const reading=audioOf(P.w).src,element=audioOf(P.w),made=RA.audios.length;
+      await playOut(P.w,dev+' Alpha (on)');await until(()=>!!countdown(P.w)&&!audioOf(P.w).paused,dev+' the cue plays',400);
+      check(dev+': as the countdown starts the spoken cue plays, in the same audio element ['+countdown(P.w)+']',
+        cues()===1&&audioOf(P.w)===element&&audioOf(P.w).src!==reading&&!audioOf(P.w).paused&&RA.audios.length===made);
+      P.w.document.querySelector('.ra-countdown-cancel').click();await sleep(200);
+      check(dev+': Cancel stops the cue and the countdown together',audioOf(P.w).paused&&!countdown(P.w)&&playing('Alpha')&&P.state('Alpha')===false&&RR.posts.length===0);
+      await again();await playOut(P.w,dev+' Alpha (on, again)');await until(()=>!!countdown(P.w)&&!audioOf(P.w).paused,dev+' the cue again',400);
+      check(dev+': the cue is fetched once, then kept ['+cues()+']',cues()===1);
+      await until(()=>playing('Bravo')&&!audioOf(P.w).paused&&audioOf(P.w).src.startsWith('blob:'),dev+' Bravo after the cue',1600);await sleep(300);
+      check(dev+': after the cue the next reading plays in the same element',audioOf(P.w)===element&&RA.audios.length===made&&P.state('Alpha')===true);
+      await playOut(P.w,dev+' Bravo, the last unread');await until(()=>/All read/.test(pl.note()),dev+' All read',400);await sleep(300);
+      check(dev+': at the last unread there is no countdown and no cue ['+pl.note()+'] · no page error ['+F.errors.join(' | ')+']',
+        !countdown(P.w)&&audioOf(P.w).paused&&cues()===1&&P.state('Bravo')===true&&F.errors.length===0);
+    };
+    await scenario('phone cue',async()=>{const C=build();await spoken('phone',phoneOpen,C);});
+    await scenario('desktop cue',async()=>{const C=build();await spoken('desktop',deskOpen,C);});
     await scenario('phone ahead, new round',async()=>{const C=build();await aheadNew('phone',phoneOpen,C);});
     await scenario('desktop ahead, new round',async()=>{const C=build();await aheadNew('desktop',deskOpen,C);});
   } catch(e) { checks.push({name:e.message,passed:false}); }

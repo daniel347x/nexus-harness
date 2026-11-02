@@ -14,6 +14,9 @@
   const RATE_KEY = 'pane_read_aloud_rate_v1';
   // Auto-play the next unread reply when one plays to its end: this browser's choice ('on'; off by default), and its countdown.
   const AUTO_KEY = 'pane_read_aloud_autoplay_v1', AUTO_SECONDS = 5;
+  // Its spoken cue: a fixed short text kept as an ordinary saved reading under one fixed key, in the pane server's voice.
+  const CUE_TEXT = 'Next unread in five seconds.';
+  const CUE_KEY = { backend: 'claude', conversation: 'read-aloud-cue', message: 'next-unread-v1', part: 'text' };
   const RATES = [0.75, 1, 1.1, 1.2, 1.25, 1.35, 1.5, 1.75, 2];
   const DEFAULT_MODELS = { anthropic: 'claude-opus-5-5', openrouter: 'anthropic/claude-opus-5.5', deepinfra: 'zai-org/GLM-5.2' };
   const PROVIDER_LABEL = { anthropic: 'Anthropic', openrouter: 'OpenRouter', deepinfra: 'DeepInfra' };
@@ -319,6 +322,27 @@
     })();
     jobs.set(key, job);
     return job;
+  }
+
+  let cueUrl = null, cueAsked = null;  // the cue's MP3 in this page, and its fetch in flight
+  // @beacon[
+  //   id=opc-pane@readAloudCue,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Auto-play's spoken cue (CUE_TEXT) as an MP3 URL, through the player's own routes unchanged: the saved reading under CUE_KEY (saved once by the first page that needs it: POST /api/read-aloud/item with the text as is, no rewrite), its one part synthesized once in the pane server's ElevenLabs voice and kept there for every device (POST /api/read-aloud/audio), then kept in this page. Null where ElevenLabs is not set up.,
+  // ]
+  function cueAudio() {
+    if (cueUrl) return Promise.resolve(cueUrl);
+    return cueAsked || (cueAsked = (async () => {
+      let got = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(CUE_KEY));
+      if (got.config && got.config.configured === false) return null;
+      if (!got.found) got = await api('POST', '/api/read-aloud/item', { schemaVersion: 1, key: CUE_KEY, sourceHash: await sha256(CUE_TEXT), text: CUE_TEXT,
+        meta: { cue: true, title: 'Read Aloud · Auto-play cue', sourceChars: CUE_TEXT.length } });
+      const response = await fetch('/api/read-aloud/audio', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ schemaVersion: 1, id: got.item.id, chunk: 0 }) });
+      if (!response.ok) return null;
+      return (cueUrl = URL.createObjectURL(await response.blob()));
+    })().catch(() => null).finally(() => { cueAsked = null; }));
   }
 
   // @beacon[
@@ -699,7 +723,7 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared phone/desktop Read Aloud sheet: opens and unlocks audio inside the tap; saved readings replay unchanged, new pass parts append as soon as saved. Paragraph-sized keyboard/touch targets render real headings safely, ignore scroll/long-press/text selection and don't auto-scroll a reader inspecting blocks. Tap starts that part with immediate synthesis priority; unrevised future text stays labelled until its pass lands. Existing seek/skips/speed/Regenerate/Cancel/Copy remain; closing stops audio but not the rewrite. With the page's spec.next (its own rounds ledger and read store), two large buttons at the top, ✓ Read & next and Next unread (with the unread replies left besides this one: Next unread · N more), shown while spec.next.state() says so: go() marks the round read (or not) and opens the next unread reply here, in the same unlocked audio element, its spec.notice on the line beneath them. Under them Auto-play next (this browser, off by default): a reading that plays to its end counts down AUTO_SECONDS with a large Cancel, then goes on as ✓ Read & next; a stop, skip, close, replacement or error never does.,
+  //   comment=Shared phone/desktop Read Aloud sheet: opens and unlocks audio inside the tap; saved readings replay unchanged, new pass parts append as soon as saved. Paragraph-sized keyboard/touch targets render real headings safely, ignore scroll/long-press/text selection and don't auto-scroll a reader inspecting blocks. Tap starts that part with immediate synthesis priority; unrevised future text stays labelled until its pass lands. Existing seek/skips/speed/Regenerate/Cancel/Copy remain; closing stops audio but not the rewrite. With the page's spec.next (its own rounds ledger and read store), two large buttons at the top, ✓ Read & next and Next unread (with the unread replies left besides this one: Next unread · N more), shown while spec.next.state() says so: go() marks the round read (or not) and opens the next unread reply here, in the same unlocked audio element, its spec.notice on the line beneath them. Under them Auto-play next (this browser, off by default): a reading that plays to its end counts down AUTO_SECONDS with a large Cancel and the spoken cue (cueAudio, in the same element), then goes on as ✓ Read & next; a stop, skip, close, replacement or error never does.,
   // ]
   // spec.next (optional, the page's): {state() -> null (no buttons) | {read, next, more} (next: a next unread reply exists;
   // more: the unread replies left besides this one),
@@ -938,6 +962,7 @@
     let ahead = null;
     function prepareAhead(now) {
       const want = !view.closed && view.player && view.readyAt !== null && spec.next?.prepare ? now?.upcoming || null : null;
+      if (want && autoOn()) void cueAudio();  // the cue ready before its first countdown
       if (ahead && ahead.id === want) return;
       if (ahead) { ahead.dropped = true; ahead.handle?.cancel(); ahead = null; }
       if (!want) return;
@@ -967,10 +992,26 @@
     skipNext.onclick = () => goNext(false);
     // Auto-play: a reading that played to its end (createPlayer's view.ended; never a stop, a skip or seek past the end, a
     // close, a replacement or an error) goes on as ✓ Read & next does once AUTO_SECONDS have passed; Cancel, either button,
-    // playing it again or switching auto-play off stops that. With no next unread it marks this one read and says All read.
+    // playing it again or switching auto-play off stops that, and the spoken cue with it. With no next unread it marks this
+    // one read and says All read (no countdown, no cue).
     function autoOn() { try { return store()?.getItem(AUTO_KEY) === 'on'; } catch (_) { return false; } }
     let countdown = null;
-    function stopCountdown() { if (!countdown) return false; clearInterval(countdown); countdown = null; autoRow.hidden = true; return true; }
+    function stopCountdown() { stopCue(); if (!countdown) return false; clearInterval(countdown); countdown = null; autoRow.hidden = true; return true; }
+    // The spoken cue plays in this player's own (unlocked) element, the finished reading's handlers set aside meanwhile so
+    // its end is not taken for the reading's; Cancel, the countdown's end or playing again stops it and gives them back.
+    let cue = null;
+    function playCue(url) {
+      if (!url || !countdown || cue) return;
+      cue = { url, ended: audio.onended, play: audio.onplay, pause: audio.onpause };
+      audio.onended = () => stopCue(); audio.onplay = audio.onpause = null;
+      try { audio.src = url; const p = audio.play(); if (p && p.catch) p.catch(() => {}); } catch (_) {}
+    }
+    function stopCue() {
+      if (!cue) return;
+      const was = cue; cue = null;
+      if (audio.src === was.url) { try { audio.pause(); } catch (_) {} }
+      audio.onended = was.ended; audio.onplay = was.play; audio.onpause = was.pause;
+    }
     view.ended = () => {
       if (view.closed || !autoOn() || nextBusy || !spec.next || nextRow.hidden) return;
       let now = null;
@@ -981,6 +1022,7 @@
       const say = () => { autoText.textContent = 'Next unread plays in ' + left + ' s'; };
       stopCountdown(); say(); autoRow.hidden = false; nextLine('');
       countdown = setInterval(() => { if (--left > 0) { say(); return; } stopCountdown(); goNext(true); }, 1000);
+      cueAudio().then(playCue);
     };
     autoCancel.onclick = () => { if (stopCountdown()) nextLine('Auto-play cancelled · this reply stays as it is'); };
     autoToggle.onclick = () => {
