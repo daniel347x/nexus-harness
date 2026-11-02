@@ -4152,7 +4152,23 @@ that follows (the shell's own, each keyboard resize or pan, iOS scrolling the pa
 keyboard leaves). It measures the screen as `visualViewport.pageTop` less `window.scrollY`, right
 both where positions count from the visible screen (iOS WebKit) and where they count from the
 page's layout (Chrome). Your own touch, press or wheel lets the line go, and a conversation
-following its newest message keeps following. A
+following its newest message keeps following.
+**The page's own width changing keeps that line too** (a rotation, an iPad's window split or resized):
+the rows rewrap unannounced and, going wider, the browser clamps `scrollTop`, whose scroll event at the
+very end used to read as Following. So the line at the top is remembered as the conversation scrolls, and
+the change makes it the held line above, put back before paint and again after every later resize, with no
+timer and no orientation event (`widthChanged` in `wireThumbStrip`). The trigger is
+`document.documentElement.clientWidth` alone: never a height, which the keyboard changes, and never the
+conversation's own width, which the shell narrows while holding its own line; a change that moved nothing
+finds the line where it is and writes nothing. The top line rather than the desktop's middle, because it
+is the line every other phone hold keeps and going there and back returns to it exactly; going to
+landscape, what sat lower on the screen goes below the fold, one short scroll away. Not while your own
+scroll moves, nor within half a second of it (`WIDTH_STILL_MS`, wider than `STILL_MS` because a rotation
+can stall the page while iOS's fling goes on): nothing is written then, and the next rotation holds what
+you read since. Turned while Programs, ★, Context or View shows, or under the maximized text box, the line
+is put back as Chat returns. The restore is neither Dan's scroll to Following nor to paging. Desktop engines
+resize and do not rotate, so a real device still has to show a real rotation; `/m?thumbdebug=1` logs each
+hold as `width-hold`. A
 finger on one of the text box's buttons (Refine, After ---, ⋯ and RA&S and their menus' items, Send, maximize) or the
 top view buttons (Chat, Programs, ★, Context, View), the **Rounds** pill or its 📝 notes badge holds the
 frame still until that tap is done: the keyboard resizing or the box losing
@@ -4864,6 +4880,17 @@ late compatibility mousedown/blur and fresh click hit-test. A trusted CDP mouse 
 browser's real focus default too. The row stays under the first tap; a second attempt is never needed.
 `?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
 line lands near the bottom, on closing it jumps about 2,000 px up, and a second untouched cycle carries the stale hold).
+`phone-rotation` (a device suite that also runs unchanged in Playwright WebKit, where it sizes the frame) loads the actual `/m`
+page with real frames and a real ResizeObserver, a 70-turn conversation and scroll anchoring off on the whole page (one
+scenario on: no double correction): 390×844 → 844×390 → back reading the middle, the line at the top within 8 px and the same
+turn, the word there within two lines, no creep over repeated turns; reading the later half, where the browser clamps and the
+clamp must not start Following; 250 px above the end; landscape just above the end turned to portrait, the put-back landing at
+the very end without starting Following; Following pinned; turned while Context shows, and a real press on Chat
+not losing it; a tab away and back with no width change writing nothing; the iPad Mini rotated and a window narrowed to 320
+px in steps and back; a width change mid-fling, and a page stalled 300 ms past its last scroll, writing nothing, then or
+after; the shell on, its held line and a line scrolled to with it up; a tap between turns; a width change just after a touch,
+near the loaded top, reading no page; and a row reached with Show still on screen. `?app=` loads another `m.js`: the code before this
+rule fails it, the row 7,885 px off on the first turn (turn 35 of 70 becomes turn 65), and lost for good in the later half.
 `phone-shell-lifetime` adds the first plain/red Latest tap after keyboard hide and while it is up (it
 opens the rounds sheet; one tap on the sheet's ↓ Latest then reaches the end), trusted touch/mouse input
 and a separate late-click replay, actual target bounds/click delivery through blur, a neutral-tap

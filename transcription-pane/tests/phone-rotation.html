@@ -1,0 +1,298 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>iPhone and iPad: the line at the top of the conversation stays there when the page's width changes — actual modules, real frames, scroll anchoring off</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;position:fixed;left:0;top:0;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page at the emulated device"></iframe><pre id="results">running…</pre>
+<script>
+// The phone's Chat when the page's width changes: a rotation (390×844 → 844×390 → 390×844), an iPad's rotation and its
+// window resizing. Every row rewraps, the conversation's scrollTop stays the same number and nothing else corrects it (no
+// scroll anchoring on his iPhone), so the page holds the line at the top of what is on screen itself. Loads the ACTUAL
+// m.html/m.js/m.css with inert host IO and a 70-turn conversation, real frames and a real ResizeObserver, scroll anchoring
+// off on the whole page as it acts on his iPhone (one scenario leaves it on). The width changes through the driver where
+// one answers deviceRequest (Chrome's device metrics, a WebKit viewport), else by sizing the frame, which is the same
+// event to the page inside it. A desktop engine resizes; it does not rotate: nothing here stands for iOS's own rotation
+// (its animated resize, its late copy of the scroll position). ?app=PATH loads another m.js: the code before this rule
+// fails it, thousands of pixels off.
+(async()=>{
+  const checks=[],measures=[],record=(name,ok)=>checks.push({name,passed:!!ok});
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what,n=400)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw new Error(what+' did not settle');};
+  const frames=n=>new Promise(r=>{const step=()=>n-->0?requestAnimationFrame(step):r();step();});
+  const Q=new URLSearchParams(location.search),HELD_PX=8,STILL=560,PHONE=[390,844],TURNED=[844,390],PAD=[744,1133],PAD_TURNED=[1133,744];
+  const frame=document.getElementById('phone');
+  let sized=0;
+  async function size([width,height]){
+    if(window.nativeTapDriver||window.nativeViewportDriver){
+      const token='size-'+(++sized);window.deviceRequest={width,height,mobile:true,token};
+      await until(()=>window.deviceApplied===token,'the device size');
+    }else{frame.style.width=width+'px';frame.style.height=height+'px';}
+  }
+  // A width change and the frames after it; long enough for a late event, never a wait the page relies on.
+  const turn=async to=>{await size(to);await frames(3);await sleep(250);};
+  try {
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const files=await Promise.all(['m.html','m.css','diff-view.css','glare.css','status-toast.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js',
+      'refine-defaults.js','refine-core.js','refine-view.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','tool-reading.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','quota-halt.js',
+      'manager-order.js','status-toast.js',Q.get('app')||'m.js'].map(read));
+    const [html,css,diffCss,glareCss,toastCss,...scripts]=files,app=scripts.at(-1);
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const uuid='11111111-1111-4111-8111-111111111111';
+    const manager={source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
+      scopes:[{label:'main',scopeRef:'main-'+uuid}],title:'Manager-Session-250',createdAt:'2026-11-02T04:00:00Z',lifecycle:'live',
+      capabilities:{nativeInput:true,controls:true,reconnect:true}};
+    const words='the conductor landed the unit and the phone page now keeps the draft at three lines while the keyboard is up so the conversation above stays readable and the strip scrolls it'.split(' ');
+    let rnd=7;const pick=()=>{rnd=(rnd*48271)%2147483647;return words[rnd%words.length];};
+    const para=n=>{const w=[];for(let i=0;i<n;i++)w.push(pick());const s=w.join(' ');return s[0].toUpperCase()+s.slice(1)+'.';};
+    const TURNS=+Q.get('turns')||70,events=[];
+    for(let i=0;i<TURNS;i++){
+      const user=i%2===0;
+      const text=user?'TURN-'+i+' '+para(40+(i*13)%50)+'\n\n'+para(30):
+        'TURN-'+i+' '+para(60)+'\n\n### The heading of turn '+i+'\n\n- '+para(14)+'\n- '+para(18)+'\n- '+para(10)+'\n\n'+para(50+(i*7)%40);
+      events.push({seq:i,kind:user?'user':'assistant',text,uuid:'event-'+i,recordRef:'record-'+i,scope:'main',calls:[],partial:false});
+    }
+    const fixture=window.rotation={errors:[],requests:[],events,tail:0};
+    const mock=`
+      const fixture=parent.rotation;
+      addEventListener('error',e=>fixture.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      const identity=()=>({targetRef:'target-${uuid}',executionId:'cc-${uuid}',generation:1,uuid:'${uuid}',source:'host',role:'Manager'});
+      window.fetch=async(url,options={})=>{
+        url=String(url);fixture.requests.push([url,options.method||'GET']);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams);
+        let data;
+        if(u.pathname==='/api/claude/sessions')data=env({sessions:[${JSON.stringify(manager)}],hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/claude/events'){
+          const past=q.fromSeq==='9007199254740991',at=q.fromSeq===undefined?fixture.tail:Number(q.fromSeq);
+          const rows=q.cursor||past?[]:fixture.events.filter(e=>e.seq>=at).slice(0,q.fromSeq===undefined?Infinity:100);
+          data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:'cc-${uuid}',generation:1,fileEpoch:'epoch',
+            events:rows,eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});
+        }else if(u.pathname==='/api/claude/state'){
+          data=env({...identity(),capabilities:${JSON.stringify(manager.capabilities)},lifecycle:'live',
+            liveState:{native_session_state:'idle',primary_turn_open:false,settings_mismatch:false,settings_unverified:false,
+              controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});
+        }else if(u.pathname==='/api/usage')return new Response(JSON.stringify({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'}),{status:403});
+        else if(u.pathname==='/api/claude/receipt')data=env({...identity(),receipt:null});
+        else if(u.pathname==='/api/claude/control-receipt')data=env({...identity(),controlReceipt:null});
+        else throw new Error('No real transport permitted: '+url);
+        return new Response(JSON.stringify(data),{headers:{'Content-Type':'application/json'}});
+      };
+    `;
+    // One fresh page per scenario, the conversation loaded and following its newest message. The page's own writes to the
+    // conversation's scrollTop are counted (p.writes); the fixture's stand-ins for Dan's scrolling go through p.scrollTo.
+    async function boot({from=PHONE,anchoring=false,tail=0}={}){
+      await size(from);await sleep(150);
+      fixture.api=null;fixture.tail=tail;
+      const extraCss=anchoring?'':'*,*::before,*::after{overflow-anchor:none !important}';
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>[css,diffCss,glareCss,toastCss,extraCss].map(x=>'<style>'+x+'</style>').join('')+'</head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+      await new Promise(r=>frame.onload=r);
+      await until(()=>fixture.api,'the actual page start');
+      const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fixture.api;
+      await until(()=>el('managers')?.children.length>0,'the Manager list');
+      el('managers').children[0].click();
+      await until(()=>el('messages').querySelectorAll('article').length>=TURNS-tail-1,'the conversation');
+      await sleep(400);
+      const conv=el('conversation'),p={w,d,el,api,conv,box:el('draft'),rect:node=>node.getBoundingClientRect(),writes:[]};
+      const top=Object.getOwnPropertyDescriptor(w.Element.prototype,'scrollTop');
+      Object.defineProperty(conv,'scrollTop',{configurable:true,get(){return top.get.call(this);},set(v){if(!p.own)p.writes.push(v);top.set.call(this,v);}});
+      p.scrollTo=v=>{p.own=true;conv.scrollTop=v;p.own=false;};
+      p.rows=()=>[...el('messages').querySelectorAll('article')];
+      p.turnOf=row=>+((row?.textContent.match(/TURN-(\d+)/)||[])[1]??-1);
+      p.shell=()=>d.body.dataset.thumb==='on'&&w.getComputedStyle(el('page')).position==='fixed';
+      // What is on the screen of the conversation: its box clipped to the screen and, with the keyboard shell on, its frame.
+      p.visible=()=>{const c=p.rect(conv),h=w.innerHeight,f=p.shell()?p.rect(el('page')):{top:0,bottom:h},top=c.top+conv.clientTop;
+        return {top:Math.max(top,0,f.top),bottom:Math.min(top+conv.clientHeight,h,f.bottom)};};
+      // The line at the top of that (1 px in): the block it is in and how far down it, its turn, and the character there
+      // (the word Dan was reading), a measure that knows nothing of blocks.
+      p.line=()=>{
+        const v=p.visible(),y=v.top+1,row=p.rows().find(r=>p.rect(r).bottom>y);
+        let node=row;
+        for(const n of row.querySelectorAll('p,li,pre,table,blockquote,h1,h2,h3,h4,h5,h6,summary,.m-head')){const r=p.rect(n);if(r.height>0&&r.top<=y&&r.bottom>y)node=n;}
+        const r=p.rect(node),c=p.rect(conv),caret=d.caretRangeFromPoint?.(c.left+40,y+10),text=caret?.startContainer?.nodeType===3&&row.contains(caret.startContainer)?caret:null;
+        return {node,row,turn:p.turnOf(row),fraction:(y-r.top)/r.height,word:text&&{node:text.startContainer,offset:text.startOffset}};
+      };
+      // Where that line is now: how far below the top of what is on screen (0 = still the top line), and the word.
+      p.where=line=>{
+        const r=p.rect(line.node),v=p.visible(),y=r.top+line.fraction*r.height,top=p.rows().find(x=>p.rect(x).bottom>v.top+1);
+        const char=line.word&&(()=>{const range=d.createRange();range.setStart(line.word.node,line.word.offset);range.setEnd(line.word.node,Math.min(line.word.node.length,line.word.offset+1));return range.getBoundingClientRect().top;})();
+        return {fromTop:Math.round(y-v.top-1),turn:p.turnOf(top),word:char==null?null:Math.round(char-v.top),seen:Math.round(v.bottom-v.top),scrollTop:conv.scrollTop,width:conv.clientWidth};
+      };
+      // Dan's own scroll to `into` px down a turn, then still: a touch, the scroller moving, the touch ending.
+      p.touch=kind=>conv.dispatchEvent(new w.Event(kind,{bubbles:true}));
+      p.read=async(turnNo,into=300)=>{
+        const row=p.rows().find(r=>p.turnOf(r)===turnNo);
+        p.touch('touchstart');p.touch('touchmove');p.scrollTo(Math.round(conv.scrollTop+p.rect(row).top-p.visible().top+into));p.touch('touchend');
+        await frames(3);await sleep(STILL);p.writes.length=0;
+      };
+      p.end=()=>conv.scrollHeight-conv.clientHeight-conv.scrollTop;
+      return p;
+    }
+    const held=(p,line,to)=>{const at=p.where(line);return Math.abs(at.fromTop)<=HELD_PX&&at.turn===line.turn;};
+    const note=(what,p,line)=>{const at=p.where(line);measures.push({what,...at,wanted:line.turn});return at;};
+
+    // ---- A rotation there and back, reading the middle of a long conversation, Following off
+    let p=await boot();
+    record('the fixture loaded the actual m.html, m.css and '+(Q.get('app')||'m.js')+' at 390×844',app.length>1000&&html.includes('id="m-conversation"')&&css.includes('--m-shell-right')&&p.w.innerWidth===390);
+    await p.read(35);
+    let line=p.line();
+    record('reading the middle of the conversation, Following off',!p.api.state.follow&&line.turn===35&&p.end()>2000);
+    note('rotation · portrait, before',p,line);
+    await turn(TURNED);note('rotation · landscape',p,line);
+    record('rotation · turned to landscape, the line stays the top line',held(p,line));
+    const word=p.where(line).word;
+    record('rotation · the word at the top stays within two lines of the top ['+word+' px]',line.word&&word>=-44&&word<=66);
+    record('rotation · Following stays off',!p.api.state.follow);
+    await turn(PHONE);note('rotation · portrait, back',p,line);
+    record('rotation · turned back, the same line stays the top line',held(p,line));
+    record('rotation · turned back, the same word at the top ['+p.where(line).word+' px]',line.word&&Math.abs(p.where(line).word-10)<=22);
+    await turn(TURNED);await turn(PHONE);await turn(TURNED);await turn(PHONE);note('rotation · three more turns',p,line);
+    record('rotation · three more turns there and back: no creep',held(p,line));
+    p.w.dispatchEvent(new p.w.Event('orientationchange'));await frames(2);
+    record('rotation · no write after the place is back (nothing moves it at rest)',held(p,line));
+
+    // ---- Scroll anchoring on (Chrome, WebKit where it acts): no double correction
+    p=await boot({anchoring:true});await p.read(35);line=p.line();
+    await turn(TURNED);note('anchoring on · landscape',p,line);
+    record('anchoring on · the line stays the top line',held(p,line));
+    await turn(PHONE);note('anchoring on · back',p,line);
+    record('anchoring on · turned back, the same line',held(p,line));
+
+    // ---- A Following conversation stays pinned to its newest message
+    p=await boot();
+    record('following · at the newest message before turning',p.api.state.follow&&p.end()<=1);
+    await turn(TURNED);measures.push({what:'following · landscape',end:p.end(),follow:p.api.state.follow});
+    record('following · landscape, still at the newest message, still Following',p.api.state.follow&&p.end()<=1);
+    await turn(PHONE);measures.push({what:'following · back',end:p.end(),follow:p.api.state.follow});
+    record('following · turned back, still at the newest message, still Following',p.api.state.follow&&p.end()<=1);
+
+    // ---- Reading in the later half, which is where he reads: going wider the content is shorter than scrollTop, so the
+    // browser clamps it (the number changes for good) and its scroll event lands at the very end, where it looks like Following
+    p=await boot();await p.read(60);line=p.line();
+    record('later half · reading turn 60, Following off, past what landscape can reach',!p.api.state.follow&&line.turn===60);
+    await turn(TURNED);note('later half · landscape',p,line);
+    record('later half · a clamp does not turn Following on',!p.api.state.follow);
+    record('later half · the line stays the top line',held(p,line));
+    await turn(PHONE);note('later half · back',p,line);
+    record('later half · turned back, the same line, Following still off',held(p,line)&&!p.api.state.follow);
+
+    // ---- Just above the end, Following off: the line cannot always reach the top; he is still not Following
+    p=await boot();await p.read(35);
+    p.touch('touchstart');p.touch('touchmove');p.scrollTo(p.conv.scrollHeight-p.conv.clientHeight-250);p.touch('touchend');await frames(3);await sleep(STILL);line=p.line();
+    record('near the end · 250 px above the end, Following off',!p.api.state.follow&&p.end()>200);
+    await turn(TURNED);note('near the end · landscape',p,line);
+    record('near the end · turned, still not Following',!p.api.state.follow);
+    await turn(PHONE);note('near the end · back',p,line);
+    record('near the end · turned back, the same line, Following still off',held(p,line)&&!p.api.state.follow);
+
+    // ---- Landscape, just above the end, turned to portrait: the taller view cannot lift the line to the top, so the put-back
+    // lands at the very end; that is the page's own scroll, not Dan reaching the newest message
+    p=await boot({from:TURNED});await p.read(35);
+    p.touch('touchstart');p.touch('touchmove');p.scrollTo(p.conv.scrollHeight-p.conv.clientHeight-60);p.touch('touchend');await frames(3);await sleep(STILL);line=p.line();
+    record('at the end · landscape, 60 px above the end, Following off',!p.api.state.follow&&p.end()>32);
+    await turn(PHONE);note('at the end · portrait',p,line);
+    record('at the end · turned, at the very end and still not Following, the line on screen',!p.api.state.follow&&p.end()<=1&&p.where(line).fromTop>=0&&p.where(line).fromTop<p.where(line).seen);
+
+    // ---- Turned while another view shows: put back when Chat returns; no rotation, no write at all
+    p=await boot();await p.read(35);line=p.line();
+    p.el('view-context').click();await frames(3);await sleep(200);
+    p.el('view-chat').click();await frames(3);await sleep(200);
+    note('another view · no rotation',p,line);
+    record('another view · a tab away and back with no width change writes nothing and keeps the line',held(p,line)&&p.writes.length===0);
+    p.el('view-context').click();await frames(3);await sleep(200);
+    await turn(TURNED);
+    p.el('view-chat').click();await frames(3);await sleep(250);note('another view · turned away, back in landscape',p,line);
+    record('another view · turned while Context showed, the line is put back as Chat returns',held(p,line));
+    p.el('view-context').click();await frames(3);await sleep(200);
+    await turn(PHONE);
+    const pressed=p.el('view-chat'),press=type=>pressed.dispatchEvent(new p.w.PointerEvent(type,{bubbles:true,pointerId:1,isPrimary:true,pointerType:'touch'}));
+    press('pointerdown');press('pointerup');pressed.click();await frames(3);await sleep(250);note('another view · turned back, a real press on Chat',p,line);
+    record('another view · the press on Chat does not lose it',held(p,line));
+
+    // ---- iPad Mini: rotation, then a window narrowing in steps (Split View, a dragged window)
+    p=await boot({from:PAD});await p.read(35);line=p.line();
+    note('iPad · portrait, before',p,line);
+    await turn(PAD_TURNED);note('iPad · landscape',p,line);
+    record('iPad · rotated, the line stays the top line',held(p,line));
+    await turn(PAD);note('iPad · back',p,line);
+    record('iPad · rotated back, the same line',held(p,line));
+    for(const w of [640,540,507,420,320]){await size([w,1133]);await frames(2);await sleep(60);}
+    await sleep(200);note('iPad · a window narrowed to 320 in steps',p,line);
+    record('iPad · a window narrowed step by step keeps the line',held(p,line));
+    for(const w of [420,540,640,744]){await size([w,1133]);await frames(2);await sleep(60);}
+    await sleep(200);note('iPad · and widened back',p,line);
+    record('iPad · widened back to the start: no creep',held(p,line));
+
+    // ---- Mid-scroll: iOS owns the position, so the page writes nothing; what Dan does next is his
+    p=await boot();await p.read(35);
+    let at=p.conv.scrollTop;
+    const fling=setInterval(()=>{p.touch('touchmove');at+=4;p.scrollTo(at);},16);  // on a timer: a slow frame must not look still
+    await sleep(120);p.writes.length=0;
+    await size(TURNED);await sleep(320);
+    measures.push({what:'mid-fling · the page wrote',writes:p.writes.length});
+    record('mid-fling · a width change while the scroll moves writes nothing ['+p.writes.join(',')+']',p.writes.length===0);
+    clearInterval(fling);await frames(3);const stopped=p.conv.scrollTop;await sleep(STILL);
+    record('mid-fling · and nothing lands after the fling stops',p.writes.length===0&&p.conv.scrollTop===stopped);
+    await p.read(40);line=p.line();await turn(PHONE);note('mid-fling · the next turn after the fling',p,line);
+    record('mid-fling · the next rotation holds the line read since',held(p,line));
+    // A rotation can stall the page: 300 ms with no scroll event while iOS's fling goes on looks still and is not. Stamped
+    // in the resize event, the same rendering update as the observer, so a headless frame's own delay cannot blur it.
+    p=await boot();await p.read(35);
+    p.w.addEventListener('resize',()=>{p.api.state.scrollMoved=p.w.performance.now()-300;},{once:true});
+    await size(TURNED);await frames(3);await sleep(200);
+    record('mid-fling · a page stalled 300 ms past the last scroll still writes nothing ['+p.writes.join(',')+']',p.writes.length===0);
+
+    // ---- A rotation with the keyboard shell on: a line it already holds, and one Dan scrolled to with it on
+    p=await boot();await p.read(35);line=p.line();
+    p.box.focus();await frames(3);await sleep(200);
+    record('shell · the box focused: the shell is on and it narrowed the conversation, not the page',p.shell()&&p.d.documentElement.clientWidth===390);
+    note('shell · on',p,line);
+    await turn(TURNED);note('shell · landscape, its held line',p,line);
+    record('shell · turned with the shell holding the line, the same line',held(p,line));
+    await turn(PHONE);note('shell · back',p,line);
+    record('shell · turned back, the same line',held(p,line));
+    await p.read(39);line=p.line();
+    await turn(TURNED);note('shell · landscape, a line he scrolled to',p,line);
+    record('shell · a line he scrolled to with the shell on is held too',held(p,line));
+    await turn(PHONE);p.box.blur();await frames(3);await sleep(200);note('shell · closed',p,line);
+    record('shell · closed, the same line',held(p,line)&&!p.shell());
+
+    // ---- A press lets the line go, not the memory: there and back with a tap between
+    p=await boot();await p.read(35);line=p.line();
+    await turn(TURNED);
+    const tap=type=>p.conv.dispatchEvent(new p.w.PointerEvent(type,{bubbles:true,pointerId:1,isPrimary:true,pointerType:'touch'}));
+    tap('pointerdown');p.touch('touchstart');p.touch('touchend');tap('pointerup');await sleep(200);
+    await turn(PHONE);note('a tap between · back',p,line);
+    record('a tap between · a tap that moved nothing does not lose the line',held(p,line));
+
+    // ---- Near the top of what is loaded, just after a touch: a restore's own scroll reads no page
+    p=await boot({tail:30});
+    p.scrollTo(100);await frames(3);await sleep(STILL);line=p.line();  // the page's own scroll: reads nothing
+    const reads=()=>fixture.requests.filter(([u])=>u.includes('fromSeq')&&!u.includes('9007199254740991')).length,before=reads();
+    record('paging · reading the first row loaded, with more above it, nothing read yet',line.turn===30&&!p.api.state.follow&&p.api.state.chat.top===30);
+    p.touch('touchstart');p.touch('touchend');
+    await turn(TURNED);await sleep(300);note('paging · landscape',p,line);
+    record('paging · a width change just after a touch, near the loaded top, reads no page ['+(reads()-before)+']',reads()===before&&held(p,line));
+    await turn(PHONE);
+
+    // ---- A jump from View or ★ (Show centres the row): still on the screen after turning
+    p=await boot();await p.read(20);
+    const shown=p.rows().find(r=>p.turnOf(r)===30);
+    await p.api.showTurn(p.api.turnAt(shown));await frames(3);await sleep(STILL);p.writes.length=0;
+    const onScreen=()=>{const r=p.rect(shown),v=p.visible();return Math.round(Math.min(r.bottom,v.bottom)-Math.max(r.top,v.top));};
+    measures.push({what:'Show · portrait, row px on screen',px:onScreen(),seen:p.where(p.line()).seen});
+    await turn(TURNED);measures.push({what:'Show · landscape, row px on screen',px:onScreen(),seen:p.where(p.line()).seen});
+    record('Show · the row shown is still on the screen after turning',onScreen()>0);
+    await turn(PHONE);measures.push({what:'Show · back, row px on screen',px:onScreen()});
+    record('Show · and after turning back',onScreen()>0);
+
+    record('no real transport was attempted and the actual scripts had no uncaught errors ['+fixture.errors.join('; ')+']',fixture.errors.length===0&&
+      fixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/usage')));
+  } catch(e) { checks.push({name:e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,measures},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>
