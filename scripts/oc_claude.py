@@ -356,10 +356,14 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
 
 
 def _fork_input_ready(record: dict) -> bool:
-    """A foreground copy has no orphan-notice turn; a background copy needs result -> native idle push."""
+    """A foreground copy has no orphan-notice turn; a background copy needs result -> native idle push, unless the
+    host's fork notice fix is on and held (claude_headless/fork_notice.py): then no startup turn ever comes."""
     if record.get("native_session_state") != "idle" or record.get("primary_turn_open") is True:
         return False
     if (record.get("labels") or {}).get("fork_mode") != "background":
+        return True
+    notice = record.get("fork_notice") or {}
+    if notice.get("state") == "on" and not notice.get("came_back"):
         return True
     result = cursor_seq(record.get("last_result_cursor"))
     return (record.get("primary_turn_open") is False and result >= 0

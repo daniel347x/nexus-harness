@@ -570,6 +570,24 @@ def test_manager_fork_first_input_waits_past_the_native_startup_turn(tmp_path, e
     assert timer.t == (1.5 if early_idle else 1.0)  # pending native frames + the existing acknowledgement poll
 
 
+def test_manager_fork_first_input_needs_no_startup_turn_when_the_notice_fix_held(tmp_path):
+    host = ForkStartHost(tmp_path)
+    host.startup = lambda: [{"state": "ready", "setting_control_pending": False, "native_session_state": "idle",
+                             "native_state_cursor": "h:1", "fork_notice": {"state": "on", "fresh": True}}]
+    res, _ = fork_start(host, tmp_path, out=lambda _: None, ready_budget=3)
+    assert res["acknowledged"] and host.sent == ["go"]
+    assert host.send_states[0].get("last_result_cursor") is None
+
+
+def test_manager_fork_first_input_still_waits_for_the_turn_when_the_notice_came_back(tmp_path):
+    host = ForkStartHost(tmp_path)
+    startup = ForkStartHost.startup()
+    startup[0]["fork_notice"] = {"state": "on", "came_back": 1}
+    host.startup = lambda: startup
+    res, _ = fork_start(host, tmp_path, out=lambda _: None)
+    assert res["acknowledged"] and host.send_states[0]["native_state_push_cursor"] == "h:7"
+
+
 def test_manager_fork_first_input_resends_once_only_after_a_confirmed_busy_refusal(tmp_path):
     host = ForkStartHost(tmp_path, races=1)
     res, _ = fork_start(host, tmp_path, out=lambda _: None, ready_budget=3)
