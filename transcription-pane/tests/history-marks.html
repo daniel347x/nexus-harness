@@ -9,7 +9,7 @@
   const until=async(fn)=>{for(let i=0;i<300;i++){if(fn())return;await sleep(5);}throw Error('fixture did not settle');};
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
-    const [desktop,phone,css,pcss,js,order]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js'].map(read));
+    const [desktop,phone,css,pcss,js,order,marksJs,shim]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js','marks.js','../tests/marks-legacy-shim.js'].map(read));
     window.marksFixture={stars:{'program:MARK01':{pinned_at:1,mark:'keep'}},bookmarks:{},notes:{},calls:[],posts:[],errors:[]};
     const mock=`
       const fx=top.marksFixture,side=frameElement.id;
@@ -33,6 +33,7 @@
         if(method==='POST'){const body=JSON.parse(options.body);fx.posts.push({side,path:u.pathname,body});
           const store=u.pathname==='/api/pins'?fx.stars:u.pathname==='/api/bookmarks'?fx.bookmarks:null;
           if(!store)throw Error('unexpected write '+u.pathname);if(fx.failWrite){fx.failWrite=false;return response({error:'fixture write failed'},502);}
+          if(fx.holdBookmarkWrite&&u.pathname==='/api/bookmarks')await fx.holdBookmarkWrite;
           if(body.pinned)store[body.key] ||= {pinned_at:now};else delete store[body.key];}
         if(u.pathname==='/api/pins')return response({schemaVersion:1,pins:fx.stars});
         if(u.pathname==='/api/bookmarks'){
@@ -54,7 +55,7 @@
         const frame=document.getElementById(id);frame.style.width=mobile?'390px':'1000px';const ready=new Promise(r=>frame.onload=r);
         frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
           .replace('</head>',()=>'<style>'+css+(mobile?pcss:'')+'</style></head>')
-          .replace('</body>',()=>[mock,order,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+          .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marksJs,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
         await ready;await until(()=>frame.contentWindow.api?.state.starsAvailable===true);await frame.contentWindow.api.ocList();
       }
       const live=document.getElementById('live').contentWindow,history=document.getElementById('archive').contentWindow;
@@ -72,7 +73,7 @@
         const key='session:opencode:ses_markschild001',control=()=>d.querySelector('[data-star="'+key+'"]');
         assert(control(),'History session menu exists');control().closest('.sidebar-overflow').querySelector('.sidebar-menu-toggle').click();
         d.querySelector('body > .sidebar-menu-panel [data-star="'+key+'"]').click();
-        await until(()=>!api.state.starQueues.size);api.inventory(true);await live.api.loadStars();
+        await until(()=>!api.state.starWrites);api.inventory(true);await live.api.loadStars();
         assert(fx.stars[key]&&live.api.state.stars[key]&&d.querySelector('.session-star-mark'),'shared mark and margin');
         assert(fx.posts.at(-1).path==='/api/pins'&&fx.posts.at(-1).body.key===key,'one store/key');
         await api.toggleStar(key);await live.api.loadStars();assert(!fx.stars[key]&&!live.api.state.stars[key],'shared unstar');
@@ -80,8 +81,8 @@
       });
       await test(prefix+': History cadence re-reads session stars and bookmarks without reading live sidebar data',async()=>{
         const key='session:claude:cc-11111111-2222-4333-8444-555555555555',at=fx.calls.length;
-        fx.stars[key]={pinned_at:10};fx.bookmarks['program:MARK01']={pinned_at:11};api.state.marksNextPoll=0;
-        await api.poll();await sleep(30);const calls=fx.calls.slice(at).filter(c=>c.side==='archive');
+        fx.stars[key]={pinned_at:10};fx.bookmarks['program:MARK01']={pinned_at:11};
+        await Promise.all([api.loadStars(),api.loadBookmarks?.()]);await sleep(30);const calls=fx.calls.slice(at).filter(c=>c.side==='archive');
         assert(api.state.stars[key]&&api.state.bookmarks?.['program:MARK01'],'marks refreshed');
         assert(calls.some(c=>c.url==='/api/pins')&&calls.some(c=>c.url==='/api/bookmarks'),'both shared reads on sidebar clock');
         assert(!calls.some(c=>/^\/api\/(claude|opencode)\//.test(c.url)),'no live sidebar reads');
@@ -91,7 +92,7 @@
         const lead='session:opencode:ses_markslead0001',child='session:opencode:ses_markschild001',main='session:claude:cc-11111111-2222-4333-8444-555555555555',native=main+'/agent-native1';
         const at=fx.calls.length,posts=fx.posts.length;
         fx.notes={[lead]:{pinned_at:1,note:'lead note\nline two'},[child]:{pinned_at:1,note:'child note'},[main]:{pinned_at:1,note:'main note'},[native]:{pinned_at:1,note:'native note'}};
-        api.state.marksNextPoll=0;await api.poll();await sleep(30);
+        await api.loadSessionNotes();await sleep(30);
         const calls=fx.calls.slice(at).filter(c=>c.side==='archive');
         assert(calls.some(c=>c.url==='/api/session-notes'),'History reads notes on its cadence');
         assert(!calls.some(c=>/^\/api\/(claude|opencode)\//.test(c.url)),'no live sidebar reads');
@@ -107,7 +108,7 @@
         await api.toggleStar(child);assert(fx.stars[child]&&noteOf(d,child)==='child note','starred from History');
         await api.toggleStar(child);assert(!fx.stars[child]&&noteOf(d,child)==='child note','unstarred from History');
         assert(fx.posts.slice(posts).every(p=>p.path==='/api/pins'),'a note writes nothing here');
-        fx.notes={};api.state.marksNextPoll=0;await api.poll();await sleep(30);await live.api.loadSessionNotes();
+        fx.notes={};await api.loadSessionNotes();await sleep(30);await live.api.loadSessionNotes();
         api.inventory(true);live.api.inventory(true);await sleep(30);
         assert(!d.querySelector('.session-note-block')&&!live.document.querySelector('.session-note-block'),'a cleared note leaves both views on their ordinary read');
       });
@@ -124,14 +125,14 @@
         assert(control(ld)?.dataset.menuLabel==='Bookmark'&&control(d)?.dataset.menuLabel==='Bookmark','Bookmark in both menus');
         control(ld).closest('.sidebar-overflow').querySelector('.sidebar-menu-toggle').click();
         ld.querySelector('body > .sidebar-menu-panel [data-bookmark="'+key+'"]').click();
-        await until(()=>!live.api.state.bookmarkQueues?.size);api.state.marksNextPoll=0;await api.poll();await sleep(30);
+        await until(()=>fx.bookmarks[key]);await api.loadBookmarks?.();await sleep(30);
         assert(fx.bookmarks[key]&&head(ld).querySelector('.program-bookmark-mark')&&head(d).querySelector('.program-bookmark-mark'),'same row mark on both views');
         assert(!head(d).querySelector('.program-bookmark-mark').hasAttribute('role'),'row mark is small and inert');
         assert(control(d).dataset.menuLabel==='Remove bookmark'&&control(d).getAttribute('aria-pressed')==='true','remove label');
         control(d).closest('.sidebar-overflow').querySelector('.sidebar-menu-toggle').click();
         const remove=d.querySelector('body > .sidebar-menu-panel [data-bookmark="'+key+'"]');
         if(mobile)assert(remove.getBoundingClientRect().height>=44,'phone menu thumb target');remove.click();
-        await until(()=>!api.state.bookmarkQueues.size);live.api.state.inventoryNextPoll=0;await live.api.poll();await sleep(30);
+        await until(()=>!fx.bookmarks[key]);await live.api.loadBookmarks?.();await sleep(30);
         assert(!fx.bookmarks[key]&&!head(ld).querySelector('.program-bookmark-mark')&&!head(d).querySelector('.program-bookmark-mark'),'shared removal on ordinary live cadence');
         assert(fx.posts.slice(beforePosts).length===2&&fx.posts.slice(beforePosts).every(p=>p.path==='/api/bookmarks'),'only bookmark writes');
         assert(JSON.stringify(fx.stars)===beforeStars&&JSON.stringify(api.state.showcase)===beforePins,'stars and visual pins unchanged');
@@ -146,8 +147,8 @@
         assert(api.state.bookmarks[key]&&fx.bookmarks[key],'per-key writes keep click order');
         fx.failWrite=true;await api.toggleBookmark(key);assert(api.state.bookmarks[key]&&fx.bookmarks[key],'failed unbookmark rolls back');
         await api.toggleBookmark(key);
-        let release;const held=new Promise(resolve=>release=resolve);api.state.bookmarkQueues.set(key,held);
-        const queued=api.toggleBookmark(key);await api.setView('week');await api.setView('history');release();await queued;
+        let release;fx.holdBookmarkWrite=new Promise(resolve=>release=resolve);
+        const queued=api.toggleBookmark(key);await sleep(10);await api.setView('week');await api.setView('history');fx.holdBookmarkWrite=null;release();await queued;
         assert(api.state.bookmarks[key]&&fx.bookmarks[key]&&fx.bookmarks[other].pinned_at===22,'source switches do not cancel find-again marks');
         await api.toggleBookmark(key);delete fx.bookmarks[other];await api.loadBookmarks();
       });

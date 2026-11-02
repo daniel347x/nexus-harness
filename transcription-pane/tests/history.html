@@ -9,9 +9,10 @@
   try {
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async(name,from=base)=>(await fetch(new URL(name,from))).text();
-    const [sessionsHtml,sessionsCss,sessionsJs,reading,quotaHalt,handleLinks,mHtml,mCss,mJs,progHtml,progCss,marked,purify,markdown,defaults,core,refineView,seenLatest,highlighter,diffView,diffCss]=
+    const [sessionsHtml,sessionsCss,sessionsJs,reading,quotaHalt,handleLinks,mHtml,mCss,mJs,progHtml,progCss,marked,purify,markdown,defaults,core,refineView,seenLatest,highlighter,diffView,diffCss,marksJs,shim]=
       await Promise.all(['sessions.html','sessions.css','sessions.js','tool-reading.js','quota-halt.js','handle-links.js','m.html','m.css','m.js','m-programs.html','m-programs.css',
-        'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','diff-view.css'].map(n=>read(n)));
+        'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js','seen-latest.js','vendor/highlight.min.js','diff-view.js','diff-view.css',
+        'marks.js','../tests/marks-legacy-shim.js'].map(n=>read(n)));
     const [records,previews]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(n=>read(n,sharedBase)));
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
     const inline=(page,styles,scripts)=>page.replace(/<link[^>]+>/g,'').replace('</head>',()=>styles.map(s=>'<style>'+s+'</style>').join('')+'</head>')
@@ -88,7 +89,7 @@
       };`;
     // ---------------------------------------------------------------- desktop: the actual sidebar and conversation viewer
     const desk=document.getElementById('desktop');
-    desk.srcdoc=inline(sessionsHtml,[sessionsCss],[transport,records,previews,reading,quotaHalt,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.desk=history;'),handleLinks]);
+    desk.srcdoc=inline(sessionsHtml,[sessionsCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,reading,quotaHalt,marksJs,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.desk=history;'),handleLinks]);
     await new Promise(r=>desk.onload=r);
     const dw=desk.contentWindow,dd=dw.document,$=id=>dd.getElementById(id),api=fx.desk,reqs=(from=0,list=fx.requests)=>list.slice(from).map(([u])=>u);
     await until(()=>$('sessions-list').textContent.includes('LIVE_MANAGER'),'live list');
@@ -101,9 +102,6 @@
     const staleStar=api.starButton('program:HISTRY',true),stalePin=dd.querySelector('.session-showcase');
     api.openProgramCards('HISTRY');await until(()=>dd.querySelector('.program-card-keep'),'live card');
     const staleKeep=dd.querySelector('.program-card-keep'),staleClear=dd.querySelector('.program-card-clear');
-    let release;const held=new Promise(resolve=>release=resolve);
-    api.state.starQueues.set('program:HISTRY',held);api.state.showcaseQueues.set('program:HISTRY',held);
-    api.state.starQueues.set('program:CARDQQ',held);
     const queued=[api.toggleStar('program:HISTRY'),api.toggleShowcase('program:HISTRY'),api.changeProgramCards('clear',['CARDQQ'])];
     const readonly=async(api,doc,label,stale=[])=>{
       const at=fx.posts.length,stars=JSON.stringify(api.state.stars),pins=JSON.stringify(api.state.showcase);
@@ -134,8 +132,11 @@
     };
     $('sessions-role').value='showcase';api.inventory(true);
     const startedAt=performance.now();select.value='history';select.dispatchEvent(new dw.Event('change'));
-    release();await Promise.all(queued);
-    check('desktop: live star/pin/card actions still queued at the source switch never dispatch a POST in History',fx.posts.length===0&&!api.state.starQueues.size&&!api.state.showcaseQueues.size);
+    await Promise.all(queued);
+    // The marks layer keeps no per-view queues: a live action begun just before the switch lands its own write (once), and
+    // History dispatches none of its own (the readonly controls below and the write-free checks after them carry that half).
+    check('desktop: live star/pin actions begun at the source switch write only their own live marks, once each; a card press begun live is dropped by its live-only route',fx.posts.map(([path])=>path).sort().join(',')==='/api/pins,/api/showcase');
+    const liveWrites=fx.posts.length;
     await until(()=>$('sessions-list').textContent.includes('archived program'),'History list');
     fx.deskDrawMs=Math.round(performance.now()-startedAt);
     check('desktop: a live card popup is dismissed when entering History',!dd.querySelector('#program-cards-overlay'));
@@ -182,7 +183,7 @@
       /^📦 /.test($('history-title').textContent)&&$('history-activity').textContent==='📦 Archived conversation · read-only'&&$('history-events').textContent.includes('ARCHIVED_PROMPT')&&
       bar?.classList.contains('archived-call')&&bar.querySelector('.tool-preview').textContent.includes('scan code')&&$('history-target').disabled);
     const before=fx.requests.length;bar.click();await sleep(50);
-    check('desktop: an archived tool bar has no Inspect',!reqs(before).some(u=>u.includes('/inspect'))&&fx.posts.length===0&&bar.getAttribute('aria-disabled')==='true');
+    check('desktop: an archived tool bar has no Inspect',!reqs(before).some(u=>u.includes('/inspect'))&&fx.posts.length===liveWrites&&bar.getAttribute('aria-disabled')==='true');
     check('desktop: it was read through /api/history/events only',reqs(liveAt).filter(u=>u.startsWith('/api/history/events')).length===1&&
       !reqs(liveAt).some(u=>/^\/api\/(claude|opencode)\//.test(u)));
     $('history-events').querySelector('.oc-child-link').click();
@@ -200,7 +201,7 @@
     api.startRename(liveRow,liveOpen);const rename=dd.querySelector('.session-rename-input');rename.value='Must not rename live work';
     await api.setView('history');rename.dispatchEvent(new dw.Event('blur'));
     await until(()=>!dd.querySelector('.session-rename-input'),'deferred list replacement after rename blur');
-    check('desktop: a rename input opened live cannot save on blur after switching to History',fx.posts.length===0&&!api.state.renaming);
+    check('desktop: a rename input opened live cannot save on blur after switching to History',fx.posts.length===liveWrites&&!api.state.renaming);
     await api.setView('week');
     // ---------------------------------------------------------------- phone: Programs' Read › opens it read-only in Chat
     const phone=document.getElementById('phone');
@@ -210,7 +211,7 @@
     Object.defineProperty(m('glimpse-frame'),'src',{configurable:true,set(){this.setAttribute('src','about:blank');}});
     await until(()=>m('managers').children.length>=1,'phone Manager chips');
     const programs=m('programs-frame');
-    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,records,previews,quotaHalt,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.programs=history;'),handleLinks]);
+    programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,quotaHalt,marksJs,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.programs=history;'),handleLinks]);
     m('view-programs').click();
     let pd;await until(()=>(pd=programs.contentDocument)&&pd.getElementById('sessions-list').textContent.includes('LIVE_MANAGER'),'phone Programs list');
     check('phone: the Programs selector has the same fourth entry',[...pd.getElementById('sessions-view').options].map(o=>o.value).join(',')==='week,month,all,history');
