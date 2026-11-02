@@ -236,7 +236,9 @@
         }
         // The real native popover, not a second list mount or a portal that can outlive a rebuilt row.
         const more=item(message).querySelector('.opc-stars-more');
-        scroller.scrollTop+=Math.round(more.getBoundingClientRect().bottom-scroller.getBoundingClientRect().bottom+8);
+        // reviewNotes remounted the list above; use this mount, not the previous scroller. The Programs fallback
+        // fixture also lives below its page's normal main, so bring its host into view before testing adjacency.
+        more.scrollIntoView({block:'nearest'});await sleep(5);
         more.click();await sleep(5);
         const popup=menu(message),bounds=popup.getBoundingClientRect(),buttons=[...popup.querySelectorAll('button')];
         record(prefix+': ⋯ opens Copy and Delete note in a viewport-fitted top-layer popover, each hit-testable '+JSON.stringify([bounds.left,bounds.top,bounds.right,bounds.bottom]),

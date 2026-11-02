@@ -4321,7 +4321,7 @@ older arriving last) never repainting the older note, for two notes and for a st
 `conversation-notes` adds a starred row's 📝 and a noted row's note line outlined while RA&S refines and saves, also once
 the rows are rebuilt, each on its own, then the done cue, a failure clearing it (phone and desktop). `item-stars` adds the ★ list's note rendered as Markdown under the entry's head (a heading, a list, its link opening in a new tab
 without toggling the entry, a plain tap toggling it), Note in the ★ list (multi-line,
- the list repainting under the window, an unstarred entry's note, Copy's indented note, the keyboard-up viewport).
+the list repainting under the window, an unstarred entry's note, Copy's indented note, the keyboard-up viewport).
 `conversation-notes` checks the note lines in the actual `/m` and desktop viewer: a store change alone showing, changing and
 removing a note; a retained call's note on its closed bar and its ✎ opening the window; taps and selections never toggling
 the bar or Inspecting; a note arriving above, or inside, the row being read leaving that line in place; Following staying
@@ -4598,10 +4598,10 @@ saved copy), an opened one's short buttons in one row, its reader (a call's Inpu
 the exact saved copy, a message's Markdown rendered and Source exact, a JSON call prettified with its multi-line
 string a document block, Pretty and Raw, Wrap, the choice and a reader's scroll kept through a repaint, a text
 selection holding the repaint) and ⤢ Expand (full screen, the same choices, Escape and Close closing only it),
- ⋯ → Copy, a note, Unstar kept listed and ☆ Star without a ref; the ★ and 📝 switches (both, either alone, the one lit
+⋯ → Copy, a note, Unstar kept listed and ☆ Star without a ref; the ★ and 📝 switches (both, either alone, the one lit
 handing over, the filter and scope on noted only, the ways in lighting what they promise and dropping a filter, the choice
 remembered across a fresh mount); leaving the tab and coming back keeps an unstarred noted item under
- 📝 Noted, not starred after the stars (its saved copy, Show ↗ · Note · ☆ Star · ⋯ · ▴ and no Unstar, the filter
+📝 Noted, not starred after the stars (its saved copy, Show ↗ · Note · ☆ Star · ⋯ · ▴ and no Unstar, the filter
  reaching its note, "N starred · 1 noted"), and ☆ Star from there restores it (B: fails on the code before it, which
  drops it); Delete note in ⋯ on starred and 📝 entries, absent without a note, on desktop, phone and the Programs
  frame: cancelled confirm changes nothing, accepted writes empty text once (star kept, unstarred entry leaves the 📝 group),
