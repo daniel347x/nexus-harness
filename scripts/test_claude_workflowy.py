@@ -282,9 +282,38 @@ def test_failed_first_connection_restores_actual_tools_before_host_send(tmp_path
                 assert reconnect['request']['serverName'] == 'workflowy'
                 assert uuid.UUID(reconnect['request_id']).version == 4
                 assert requests[-1]['request']['subtype'] == 'mcp_status'  # ack followed by observed catalog
+                initialization = host.store.get('controls', session.sid, session.record['initialize_request_id'])
+                duplicate = {'type': 'control_response', 'response': initialization['response']}
+                session.project(duplicate, json.dumps(duplicate), 'test:duplicate-initialize')
+                assert session.record['state'] == 'ready' and session.record['workflowy_ready'] is True
             finally:
                 await teardown(host, serving)
         asyncio.run(run())
+
+
+def test_send_waits_in_initializing_and_the_existing_socket_guard_sees_it_busy(tmp_path, monkeypatch):
+    from oc_backend import seat_busy
+    async def run():
+        host, serving, client, row, session = await setup(tmp_path)
+        release = asyncio.Event()
+        async def ready(_session):
+            await release.wait()
+            session.update(workflowy_ready=True, state='ready')
+        monkeypatch.setattr(controls, 'ensure_workflowy_ready', ready)
+        try:
+            session.update(state='initializing', workflowy_readiness_required=True, workflowy_ready=False)
+            assert seat_busy(session.record) is True
+            mid = str(uuid.uuid4())
+            send = asyncio.create_task(client.acall('send', execution_id=row['execution_id'], generation=1,
+                                                    mid=mid, submitted='job', original='job'))
+            await asyncio.sleep(.03)  # Fixture observation only; no product deadline.
+            assert not send.done() and host.store.get('receipts', session.sid, mid) is None
+            release.set()
+            assert (await asyncio.wait_for(send, 5))['status'] == 'accepted'
+        finally:
+            release.set()
+            await teardown(host, serving)
+    asyncio.run(run())
 
 
 def test_wait_ready_and_deliver_do_not_send_to_failed_first_catalog(tmp_path):

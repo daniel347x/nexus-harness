@@ -924,7 +924,7 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-#   comment=Projects primary lifecycles while isolating Agent scopes; observes Workflowy outcomes for same-key recovery without changing model-facing results, retains task receipts, and checks Bash/Grep/Glob root-search witnesses and fork-notice evidence.,
+#   comment=Projects primary lifecycles while isolating Agent scopes; keeps fresh tool-less owners initializing and observes Workflowy outcomes for same-key recovery without changing model-facing results; retains task receipts and checks root-search and fork-notice witnesses.,
     # ]
     def project(self, event, text, cursor):
         typ = event.get('type')
@@ -1064,8 +1064,9 @@ class NativeSession:
                     confirmed = initialize_confirms_subscription(account)
                     self.update(initialized=response.get('subtype') == 'success',
                                 initialize_max_confirmed=confirmed,
-                                state='ready' if confirmed and response.get('subtype') == 'success'
-                                 else 'launch_blocked')
+                                state=('initializing' if self.record.get('workflowy_readiness_required')
+                                       and not self.record.get('workflowy_ready') else 'ready')
+                                 if confirmed and response.get('subtype') == 'success' else 'launch_blocked')
                     if confirmed and response.get('subtype') == 'success':
                         task = asyncio.create_task(self.verify_initial_settings())
                         self.control_tasks.add(task)
@@ -1730,14 +1731,13 @@ class NativeSession:
                 return previous  # no second semantic write, including uncertain receipts
             if self.record.get('observation_transition') or getattr(self.host, 'observer_switch', None):
                 raise RuntimeError('account transition is retiring this exact observer-only owner; reconnect after its exit')
+            from .controls import ensure_workflowy_ready
+            if self.record.get('initialized') and self.record.get('initialize_max_confirmed'):
+                await ensure_workflowy_ready(self)
             if self.record['state'] != 'ready' or self.process.returncode is not None:
                 raise RuntimeError('native session not initialized and Max-confirmed/ready')
             if self.record.get('stdout_eof'):
                 raise RuntimeError('native stdout EOF; no observed reply channel, input withheld')
-            from .controls import ensure_workflowy_ready
-            await ensure_workflowy_ready(self)
-            if self.process.returncode is not None:
-                raise RuntimeError('native process exited while waiting for Workflowy; nothing sent')
             # A steer is the native queued message (no priority field = "next"): written while the
             # turn runs, Claude Code hands it to the model at its next tool step in the same turn, or
             # it starts the next turn if this one ends first. Only the open turn, and a native retry

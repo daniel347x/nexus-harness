@@ -1136,7 +1136,7 @@ def workflowy_status(record):
 #   id=opc@ensure_workflowy_ready,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Waits for this native process's Workflowy catalog before input: status then reconnect failed connections then re-observe tools; keeps the same process and never sends a health-probe model turn.,
+#   comment=Keeps a fresh generation initializing until its actual Workflowy catalog returns: native status then reconnect failed connections then re-observe tools; input waits on that same process without a health-probe model turn.,
 # ]
 async def ensure_workflowy_ready(session):
     """Same process, no deadline/refusal/reseat; callers may stop observing without stopping it."""
@@ -1151,6 +1151,9 @@ async def ensure_workflowy_ready(session):
             session.update(workflowy_ready=ready, workflowy_status=server,
                            workflowy_status_request_id=status['request_id'])
             if ready:
+                if (session.record.get('state') == 'initializing' and session.record.get('initialized')
+                        and session.record.get('initialize_max_confirmed')):
+                    session.update(state='ready')
                 session.event('workflowy_tools_ready', {'request_id': status['request_id'],
                                                        'tools': len(server['tools'])})
                 return

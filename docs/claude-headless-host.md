@@ -231,6 +231,8 @@ Workflowy connection is retried with `mcp_reconnect {serverName:"workflowy"}` in
 then status is read again. Only `connected` **with an actual nonempty tools list** sets
 `workflowy_ready:true`. A reconnect acknowledgement alone does not. The launch-owned wait keeps
 running if a caller disconnects; `send` also waits at its own boundary, covering pane callers.
+The generation remains `initializing` until then, so the existing seat/socket busy rules still
+see a waiting launch as work in progress, not an idle seat available for a second launch.
 There is no model health-probe turn, kill/reseat, new launch refusal or execution deadline.
 The oc_* ready watch retains its one-hour observation budget, with nothing sent or stopped when
 that watch ends; it prints the current Workflowy state while waiting. Health advertises
