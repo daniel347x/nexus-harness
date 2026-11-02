@@ -490,10 +490,10 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with the target generation's own account quota rather than the new-work default; retain composition/receipts and only confirmed Conductor delivery supersedes a current halted card, never queued-only input or direct worker steer.,
+#   comment=Steer with the target generation's account quota; record-only recovery preserves full unknown errors without redelivery. Only confirmed Conductor delivery supersedes a halted card, never queued-only input or worker steer.,
 # ]
 async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str) -> int:
-    """Deliver/record a steer with process-account quota; only confirmed Conductor delivery stamps a halt resumed."""
+    """Deliver once, recover its record separately, and stamp a halt resumed only on confirmed Conductor delivery."""
     host, eid, record = target["host"], target["id"], target["record"]
     role = str(record.get("role") or "?")
     is_worker = role in oc_backend.SEAT_ROLES or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS
@@ -657,7 +657,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
                                        worker_socket=worker_socket, is_worker=is_worker)
             j = note_json(reply)
             if j and j.get("success") is False:
-                print(f"❌ --record failed: {json.dumps(j.get('error'))[:300]}")
+                print(f"❌ --record failed: {reply}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
                 return 1
             handle = ""
             if j:
@@ -669,7 +669,7 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
             if not handle:
                 print(f"   (capture reply: {reply[:300]})")
         except Exception as e:  # noqa: BLE001
-            print(f"❌ --record failed: {str(e)[:300]}  (the steer WAS delivered)")
+            print(f"❌ --record failed: {e}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
             return 1
     return 0
 
@@ -679,12 +679,13 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 #   role=record_steer,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Record an already delivered steer under the worker socket or program; the Workflowy client recovers only this capture under its invocation key and never resends the steer.,
 # ]
 async def record_steer(program: str, short: str, row: dict | None, sid: str, message: str, status: str,
                        delivered: str, *, worker_socket: str | None = None, is_worker: bool = False) -> str:
     """Capture the steer as an AP. Conductor steer → program root, `for -NNN`.
     Worker steer → beside the worker's socket when known (`for worker [ap:X]`), else the root (`for worker ‹sid›`).
-    Returns the tool's reply text (JSON)."""
+    Returns the tool's reply text (JSON). Delivery is outside this record-only recovery path."""
     if is_worker:
         for_whom = f"for worker {worker_socket}" if worker_socket else f"for worker {sid[:12]}"
         parent = worker_socket or program
@@ -711,10 +712,10 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and relay a Dan steer on either backend; preserve direct-worker and receipt rules, and stamp a current halted card only after confirmed delivery to its Conductor, never dry-run or pending inbox acceptance.,
+#   comment=Resolve and relay a Dan steer on either backend; record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor.,
 # ]
 async def run(args: argparse.Namespace) -> int:
-    """Relay/confirm on either backend; direct workers and pending-only messages never stamp a program resume."""
+    """Relay/confirm on either backend; record failures never redeliver, and only confirmed Conductors stamp a resume."""
     switching = bool(getattr(args, "model", None) or getattr(args, "variant", None))
     if switching and args.sid and not is_claude_handle(args.sid):
         print("❌ --model/--variant are not implemented yet for OpenCode sessions; nothing sent.")
@@ -816,7 +817,7 @@ async def run(args: argparse.Namespace) -> int:
                                        worker_socket=worker_socket, is_worker=is_worker)
             j = note_json(reply)
             if j and j.get("success") is False:
-                print(f"❌ --record failed: {json.dumps(j.get('error'))[:300]}")
+                print(f"❌ --record failed: {reply}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
                 return 1
             handle = ""
             if j:
@@ -828,7 +829,7 @@ async def run(args: argparse.Namespace) -> int:
             if not handle:
                 print(f"   (capture reply: {reply[:300]})")
         except Exception as e:  # noqa: BLE001
-            print(f"❌ --record failed: {str(e)[:300]}  (the steer WAS delivered)")
+            print(f"❌ --record failed: {e}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
             return 1
     return 0
 

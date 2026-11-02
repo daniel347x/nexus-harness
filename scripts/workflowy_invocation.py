@@ -1,0 +1,215 @@
+"""Invocation identity and recovery shared by the two script-side Workflowy clients.
+
+No transport, SDK or daemon imports: both adapters supply initialize/reopen/send.
+"""
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+import errno
+import json
+import uuid
+
+META_KEY = "workflowy-nexus/invocation"
+
+# Used ONLY when an old daemon cannot retain answers. These individual operations
+# are read-safe; unknown verbs are not assumed safe from their family name.
+READ_SAFE = {
+    "node": {"read", "search", "scry", "export", "ancestors", "resolve", "describe"},
+    "anchor": {"dock.list", "dock.peek", "dock.render", "dock.get_description", "point.read",
+               "point.resolve", "search", "describe"},
+    "beacon": {"snippet", "resolve", "check", "describe"},
+    "glimpse": {"run", "estate", "describe"},
+    "lightning_rod": {"gather", "render_tags", "render_search", "render_symbols", "render_nodes", "describe"},
+    "slice_group": {"list", "get", "render", "sift", "merge.render", "purge.preview", "describe"},
+    "system": {"ping", "broker.status", "config.get", "job.status", "archives.list", "describe"},
+    "tag": {"purge.preview", "describe"},
+}
+
+
+def as_dict(value):
+    if isinstance(value, dict):
+        return value
+    dump = getattr(value, "model_dump", None)
+    return dump(by_alias=True, exclude_none=True) if dump else {}
+
+
+def capable(initialize_result):
+    meta = as_dict(initialize_result).get("_meta")
+    advertisement = meta.get(META_KEY) if isinstance(meta, dict) else None
+    return isinstance(advertisement, dict) and advertisement.get("protocol") == 1
+
+
+def mint_invocation_id():
+    return f"nxi1-{uuid.uuid4()}"
+
+
+def arguments(verb, params, invocation_id=None, intent="invoke"):
+    """Copy, never mutate a caller's semantic arguments; preserve string params."""
+    copied = deepcopy(params) if params is not None else {}
+    if invocation_id:
+        string_params = isinstance(copied, str)
+        obj = json.loads(copied) if string_params else copied
+        obj["_nexus"] = {"protocol": 1, "invocation_id": invocation_id, "intent": intent}
+        copied = json.dumps(obj) if string_params else obj
+    return {"verb": verb, "params": copied}
+
+
+def result_text(result):
+    obj = as_dict(result)
+    structured = obj.get("structuredContent")
+    if isinstance(structured, (dict, list)):
+        return json.dumps(structured)
+    return "\n".join(c["text"] for c in obj.get("content", []) if c.get("type") == "text")
+
+
+def tool_error(result):
+    obj = as_dict(result)
+    payload = obj.get("structuredContent")
+    if not isinstance(payload, dict):
+        try:
+            payload = json.loads(result_text(obj))
+        except (ValueError, TypeError):
+            return {}
+    error = payload.get("error") if isinstance(payload, dict) else None
+    return error if isinstance(error, dict) else {}
+
+
+def error_result(error):
+    payload = {"success": False, "error": error}
+    return {"isError": True, "structuredContent": payload,
+            "content": [{"type": "text", "text": json.dumps(payload)}]}
+
+
+class TransportFailure(RuntimeError):
+    def __init__(self, message, *, not_sent=False):
+        super().__init__(message)
+        self.not_sent = not_sent
+
+
+class RPCFailure(RuntimeError):
+    def __init__(self, error):
+        super().__init__(f"Workflowy MCP: {json.dumps(error)}")
+        self.error = error
+
+
+class OutcomeUnknown(RuntimeError):
+    def __init__(self, invocation_id, message):
+        self.error = {"code": "upstream_outcome_unknown", "message": message,
+                      "retryable": False, "outcome": "unknown", "invocation_id": invocation_id,
+                      "recovery": "read_back_before_retry"}
+        super().__init__(json.dumps({"success": False, "error": self.error}))
+
+
+def _leaves(exc):
+    nested = getattr(exc, "exceptions", None)
+    if nested:
+        return [leaf for item in nested for leaf in _leaves(item)]
+    if exc.__cause__ is not None:
+        return _leaves(exc.__cause__)
+    return [exc]
+
+
+def not_sent(exc):
+    """Only evidence about THIS request, never a stale recovery's original send."""
+    leaves = _leaves(exc)
+    return all(_not_sent_one(item) for item in leaves)
+
+
+def _not_sent_one(exc):
+    if isinstance(exc, TransportFailure):
+        return exc.not_sent
+    if isinstance(exc, ConnectionRefusedError) or getattr(exc, "errno", None) == errno.ECONNREFUSED:
+        return True
+    # Both httpx and the SDK's httpx2 expose connect-only failures this way.
+    if type(exc).__name__ in {"ConnectError", "ConnectTimeout", "PoolTimeout"}:
+        return True
+    error = as_dict(getattr(exc, "error", None))
+    return error.get("code") == -32600 and error.get("message", "").lower() == "session terminated"
+
+
+def transport_loss(exc):
+    for item in _leaves(exc):
+        status = getattr(getattr(item, "response", None), "status_code", None)
+        if status is not None and 400 <= status < 500:
+            continue  # authentication/endpoint errors are replies, not reconnect loops
+        if isinstance(item, (TransportFailure, OSError, EOFError, TimeoutError)):
+            return True
+        if type(item).__module__.split(".")[0] in {"httpx", "httpx2", "httpcore", "anyio"}:
+            return True
+        text = str(item).lower()
+        if any(s in text for s in ("session terminated", "session task", "connection closed",
+                                   "closed resource", "sse stream ended", "failed to parse json response",
+                                   "timed out", "session is not running", "client is not connected")):
+            return True
+    return False
+
+
+async def connect_with_retry(open_once):
+    delay = 1
+    while True:
+        try:
+            return await open_once()
+        except Exception as exc:
+            if not transport_loss(exc):
+                raise
+            # Initialize carries no semantic work. Keep the adapters' existing
+            # socket budgets; these waits add no execution deadline or refusal.
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 30)
+
+
+# @beacon[
+#   id=workflowy-invocation@call_with_recovery,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Both script clients share one per-call key and recovery loop: initialize capability controls injection; refused sends retry and ambiguous keyed sends recover only; unknown outcomes never become fresh writes.,
+# ]
+async def call_with_recovery(client, family, verb, params=None, *, invocation_id=None):
+    """One logical call across fresh sessions; original tool errors stay results."""
+    key = invocation_id or mint_invocation_id()
+    params = deepcopy(params)  # bind the invocation before any await or caller mutation
+    client.last_invocation_id = key
+    client.last_result = None
+    intent, delay = "invoke", 1
+    read_safe = verb in READ_SAFE.get(family, set())
+    while True:
+        keyed = client._invocation_capable
+        if intent == "recover" and not keyed and not read_safe:
+            raise OutcomeUnknown(key, "The reply was lost and this daemon cannot recover invocation receipts; read back before retry.")
+        try:
+            result = as_dict(await client._send_tool(family, arguments(verb, params, key if keyed else None, intent)))
+        except Exception as exc:
+            # Resource/prompt-style errors can also arrive from an MCP peer.
+            rpc_error = as_dict(getattr(exc, "error", None))
+            data = rpc_error.get("data")
+            if isinstance(data, dict) and data.get("code") in {"restarting", "upstream_outcome_unknown", "invocation_key_conflict"}:
+                result = error_result(data)
+            elif not_sent(exc) or transport_loss(exc):
+                if not not_sent(exc):
+                    if keyed:
+                        intent = "recover"
+                    elif not read_safe:
+                        raise OutcomeUnknown(key, f"Workflowy reply lost ({exc}); read back before retry, not blindly resend.") from exc
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+                await client._reopen()
+                continue
+            else:
+                raise
+        error = tool_error(result)
+        if error.get("code") in {"upstream_outcome_unknown", "invocation_key_conflict"}:
+            client.last_result = result
+            return result
+        if keyed and error.get("code") == "forbidden_parameter" and "_nexus" in json.dumps(error):
+            client._invocation_capable = False
+            # A refusal of a recovery says nothing about the original execution.
+            if intent == "recover" and not read_safe:
+                raise OutcomeUnknown(key, "This daemon refuses receipt recovery; the original call remains unknown. Read back before retry.")
+            continue
+        if error.get("outcome") == "not_sent" and error.get("retryable") is True:
+            await asyncio.sleep(float(error.get("retry_after") or delay))
+            await client._reopen()
+            continue
+        client.last_result = result
+        return result

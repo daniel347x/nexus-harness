@@ -28,10 +28,13 @@ def validate_birth(purpose, owed=None, *, by='launcher'):
 
 
 async def write_birth(wf, root, *, purpose, owed=None, by='launcher', kind=None):
-    """One best-effort birth write; failure never abandons an already born root."""
+    """One best-effort birth write; an unknown write requires read-back, not a blind repair command."""
     try:
         return await ProgramCards().write(wf, root, by=by, purpose=purpose, owed=owed, kind=kind)
     except Exception as error:
+        if 'upstream_outcome_unknown' in str(error) or 'invocation_key_conflict' in str(error):
+            print(f'⚠️ program {root} card outcome: {error}\n   Read back the card before retrying its write.', flush=True)
+            return None
         repair = ['oc.sh', 'card', root, '--purpose', purpose, '--by', by]
         for item in ([owed] if isinstance(owed, str) else owed or []):
             repair += ['--owed', item]
@@ -69,7 +72,7 @@ def parser():
 #   id=oc-card@run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The one card CLI: replace supplied parts through ProgramCards, with writer/revision stamps and inferred quick state; an open heals from Workflowy and keeps the last local copy readable on read failure.,
+#   comment=The one card CLI: replace parts through ProgramCards using keyed Workflowy writes; retry a failed local projection through read-only sync, never the write. An open retains the local fallback.,
 # ]
 async def run(args):
     cards = ProgramCards()
@@ -80,8 +83,15 @@ async def run(args):
     try:
         async with WorkflowyHTTP() as wf:
             if writing:
-                card = await cards.write(wf, args.program, by=args.by, purpose=args.purpose,
-                                         result=args.result, owed=args.owed, state=args.state, why=args.why)
+                try:
+                    card = await cards.write(wf, args.program, by=args.by, purpose=args.purpose,
+                                             result=args.result, owed=args.owed, state=args.state, why=args.why)
+                except OSError:
+                    # An acknowledged Workflowy write is not the Library publish.
+                    # Heal that projection on its own; never repeat cards.write.
+                    card = await cards.sync(wf, args.program, source='sync')
+                    if card is None:
+                        raise
             else:
                 card = await cards.sync(wf, args.program, source='fresh')
             if card and not args.json and (args.show or not writing):

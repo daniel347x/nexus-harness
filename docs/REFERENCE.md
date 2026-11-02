@@ -27,6 +27,14 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
 - **Upgrade OpenCode:** `scripts/oc_upgrade.sh --check`, then without `--check` (`--rollback` undoes the last one).
 - **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
   is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
+- **Workflowy daemon restarts:** the SDK and stdlib script clients negotiate invocation receipts during initialize.
+  Refused requests retry automatically; a lost keyed reply is recovered under the same key, not executed again.
+  Safe reads and job polls reopen their sessions. Older daemons remain usable without keys, including a fallback
+  if they reject `_nexus`; an ambiguous unkeyed write instead reports `upstream_outcome_unknown` for read-back.
+  Socket timeouts are unchanged. `map_refresh` prints its invocation key before launch and its job id afterwards,
+  then follows that same job through reconnects; never re-fire it after an unknown launch. `steer --record` recovers
+  only the record, never delivery. `card` recovers its Workflowy write and heals a failed local projection separately.
+  `seat wait` still distinguishes UNKNOWN from done and prints its existing re-arm instruction.
 - `oc.sh session ledgers` shows each Ledger's held items as groups (name and count; an item joins a group with ` · group=‹name›` on its Curation line) and every open item still needing a fate; `items` lists a group's items by condition, `curate` appends fates or groups for chosen items or whole groups, `bundle` promotes any chosen items into one new AP. `--full` prints whole notes; repeatable `--program "[ap:X]"` scopes any of them. Details: `oc.sh session ledgers --help`.
   Ledger content, discovery and stamp checks read the daemon's existing in-memory cache, not the Workflowy API.
   For a multi-command pass, `oc.sh session ledgers batch --file curations.json --session 227` takes a JSON array of
