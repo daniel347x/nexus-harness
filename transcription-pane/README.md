@@ -511,9 +511,8 @@ Under Everything live, once both lists have loaded, the count names only program
 sealed, never resumed). A root that still points at a seal with no index line says *sealed in Workflowy · index line
 missing* and offers **Finish**; the hourly seal-note check adds *🔒 seal record missing · Ask a Manager*, *🔒 seal
 record lost · Seal again*, and *Archived with the program: can't be unsealed. ★ keeps its conversations.* 📦 History
-offers only **🔒 Sealed**, read-only. Claude conversations trimmed after a seal can be restored (`oc.sh history
-restore`) only once the Claude host has had its owed guarded restart (History done right); OpenCode ones restore
-today.
+offers only **🔒 Sealed**, read-only. Conversations trimmed after a seal can be restored (`oc.sh history restore`),
+Claude and OpenCode alike.
 **Clear all N forgettable** clears exactly the cores shown in that rendered group, even if a
 recommendation changes before the press arrives. Clear → ordinary ★ on restores the
 same whole star entry as ★ off/on. **Undo** also restores their original fields without
