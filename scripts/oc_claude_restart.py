@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""oc_claude_restart.py — the guarded Claude host restart, queued FROM INSIDE a Claude Code Manager's own turn.
+"""oc_claude_restart.py — one queued warm/guarded Claude host lifecycle.
+
+  oc.sh claude_restart --warm                                        # keep sessions; no end-turn wait
+
+Warm mode starts immediately, keeps native processes and authorizes no Manager follow-up.
+Status/recover retain its mode and operation ID. Guarded mode below moves/ends processes.
 
 claude_restart.sh refuses (exit 3) while any session is unsettled, and the Manager's own turn IS one. So this script
 detaches one operation-keyed job and returns QUEUED, not restarted. Only typed same-ID
@@ -49,6 +54,25 @@ def bind_operation(args):
     return args, operation_id
 
 
+def queue_request(args):
+    """Resolve warm grammar/mode before detach; only recover/status read the stored request."""
+    from claude_headless.restart import build_parser, validate_warm_options
+    parser = build_parser()
+    parsed = parser.parse_args(args)
+    validate_warm_options(parser, parsed)
+    if parsed.warm and (parsed.status or parsed.operations or parsed.recover):
+        parser.error('status/operations/recover use the stored request; do not resupply --warm')
+    if parsed.recover or parsed.status:
+        from claude_headless.restart_state import read_operations
+        from claude_headless.host import STATE_ROOT
+        record = read_operations(parsed.state_root or STATE_ROOT, parsed.recover or parsed.status)
+        if record and record.get('transition'):
+            return record['transition']['request']
+    return {'mode': 'warm' if parsed.warm else 'guarded',
+            'namespace': {key: str(getattr(parsed, key)) if getattr(parsed, key) else None
+                          for key in ('socket_path', 'state_root')}}
+
+
 def restart_envelope(text, operation_id=None):
     """Machine envelope only; prose/exit code can never authorize retry or success claims."""
     found = None
@@ -92,6 +116,9 @@ def retryable(envelope):
 
 
 def outcome_text(envelope, operation_id):
+    if envelope and (envelope.get('request') or {}).get('mode') == 'warm':
+        from claude_headless.restart_state import warm_outcome_text
+        return warm_outcome_text(envelope)
     if not envelope:
         return f'Outcome unknown. Operation {operation_id}; query its status, do not repeat the switch.'
     service, manager, notice = (envelope.get(k) or {} for k in ('service', 'manager', 'notice'))
@@ -113,11 +140,13 @@ def outcome_text(envelope, operation_id):
 #   id=opc@queued_claude_restart_worker,
 #   slice_labels=opc-basic,opc-pane,opc-claude-restart,
 #   kind=ast,
-#   comment=Consume one engine envelope under a preallocated ID: retry only typed pre-stop transients, keep viable startup observation beyond the queue budget, preserve cancellation/partial effects and derive service/Manager/notice popup claims from retained facts rather than argv.,
+#   comment=One queued lifecycle under its retained ID: warm starts without the guarded end-turn delay and reports exact continuity/start recovery; guarded retries only typed pre-stop transients; viable startup has no queue deadline.,
 # ]
 def worker(script: str, args: list[str], timeout: int, interval: int, control=None) -> int:
     """Queue the one engine; typed pre-stop retry only, never another post-stop transition."""
     args, operation_id = bind_operation(args)
+    request = queue_request(args)
+    warm = request.get('mode') == 'warm'
     def cancelled():
         return control is not None and control.phase() == 'cancelled'
 
@@ -132,7 +161,7 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
             time.sleep(min(left, 0.2) if control is not None else left)
 
     t0, attempt = time.time(), 0
-    if wait(3):
+    if not warm and wait(3):
         return CANCELLED_EXIT
     while True:
         if cancelled():
@@ -154,20 +183,27 @@ def worker(script: str, args: list[str], timeout: int, interval: int, control=No
             return REFUSED
         if wait(interval):
             return CANCELLED_EXIT
-    if r.returncode == 0:
+    code = r.returncode
+    if warm and (not envelope or envelope.get('service', {}).get('state') != 'ready'):
+        code = code or 1
+        if not envelope:
+            from claude_headless.restart_state import commands
+            envelope = {'operation_id': operation_id, 'request': request,
+                        'commands': commands(operation_id, request), 'service': {'state': 'unknown'}}
+    if code == 0:
         popup('Claude host restart: DONE' if envelope and envelope.get('service', {}).get('state') == 'ready' else
               'Claude host restart: OUTCOME UNKNOWN', outcome_text(envelope, operation_id))
     else:
         popup("Claude host restart: FAILED",
               outcome_text(envelope, operation_id))
-    return r.returncode
+    return code
 
 
 # @beacon[
 #   id=opc@queued_claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=Allocates/parses every restart request ID before detach and returns QUEUED with status/recover commands, never a restart result; child attempts retain the same ID and canonical engine envelope.,
+#   comment=Validate warm grammar before effects, allocate the request ID before detach and return QUEUED with status/recover; warm never asks the Manager to end its turn; child/recover keep the same mode and journal.,
 # ]
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -178,6 +214,7 @@ def main() -> int:
     ap.add_argument("--_script", default=str(HERE / "claude_restart.sh"), help=argparse.SUPPRESS)
     ap.add_argument('--_control', type=Path, default=None, help=argparse.SUPPRESS)
     a, passthrough = ap.parse_known_args()
+    request = queue_request(passthrough)
     passthrough, operation_id = bind_operation(passthrough)
     if a._worker:
         return worker(a._script, passthrough, a.timeout, a.interval,
@@ -191,9 +228,15 @@ def main() -> int:
                          start_new_session=True, env=os.environ.copy())
     from claude_headless.restart_state import commands
     print(json.dumps({'schema': 'claude-restart-queue/1', 'status': 'QUEUED', 'operation_id': operation_id,
-        'commands': commands(operation_id, {})}))
-    print(f'QUEUED, not restarted. Operation {operation_id}; only typed pre-stop holds retry every {a.interval}s '
-          f'within {a.timeout}s. END YOUR TURN NOW. Log: {LOG}')
+        'commands': commands(operation_id, request if request.get('mode') == 'warm' else {}),
+        **({'mode': 'warm'} if request.get('mode') == 'warm' else {})}))
+    if request.get('mode') == 'warm':
+        pointers = commands(operation_id, request)
+        print(f'QUEUED, not restarted. Operation {operation_id}; mode warm; no end-turn wait. Log: {LOG}\n'
+              f"{pointers['status']}\n{pointers['recover']}")
+    else:
+        print(f'QUEUED, not restarted. Operation {operation_id}; only typed pre-stop holds retry every {a.interval}s '
+              f'within {a.timeout}s. END YOUR TURN NOW. Log: {LOG}')
     return 0
 
 

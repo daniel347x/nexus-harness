@@ -677,7 +677,65 @@ stopped maintenance may mirror. Install with ONE ordinary guarded host restart, 
 pane-server restart and reload, arranged by the Manager at a quiet moment, never by a worker.
 Recurring selection needs no restart; existing processes continue honestly labelled.
 
+### Warm host restart: keep work running
+
+After the installation restart installs the channel reader and hour-long hook wait, use:
+
+```bash
+bash scripts/oc.sh claude_restart --warm
+```
+
+This queues **the existing restart lifecycle**, not another service. It prints **QUEUED, not
+restarted**, an operation ID, and the exact status/recover commands. There is no quiet check,
+settlement wait or Manager end-turn requirement: a running Manager and background jobs keep
+going. The coordinator journals warm mode before effects, verifies the exact old host's
+PID/start witness, sends that host one SIGTERM, observes that witness gone, then observes or
+starts the replacement on the same root and socket. A dark socket alone is not exit proof.
+Ordinary health and one list page prove the new service; native-absence checks are deliberately
+skipped. No native process is closed, signalled, interrupted or sent user input by warm mode.
+
+Channel sessions keep their process, UUID, generation, account and launch snapshot. Tools and
+model calls can keep running during the gap; their next host-dependent call may wait. Adoption
+is not a new turn: a Manager receives no automatic continue, resume or restart notice. Pipe
+sessions (pre-installation, or a failed/pending binary probe) are **pipe, interrupted**, not
+adopted; they use crash recovery after proved exit, with no automatic Manager continuation.
+An uncertain session is left untouched for inspection or a later compatible host to adopt.
+
+The result and pop-up say **N adopted · E ended · P pipe, interrupted · U uncertain**, taken
+from the replacement's `health.warm` ID lists. Each category names its sessions and path;
+partial continuity is a prominent warning. Exit 0 proves a replacement, not finished tasks.
+Status retains these facts even after the coordinator exits:
+
+```bash
+bash scripts/claude_restart.sh --status OPERATION_ID
+bash scripts/claude_restart.sh --recover OPERATION_ID
+```
+
+Recover reads the stored mode; do not resupply `--warm` or process-moving options. It observes
+an already-started successor before attempting any start and never stops another PID. A slow,
+viable starter stays **starting** without a startup death deadline or kill. If startup fails,
+the command exits nonzero and the log/pop-up says **host not ready; sessions wait at their next
+tool call**, with `<state-root>/service.log` and the same-ID recover command. Fix startup or
+restore a host with the channel reader, then recover that operation; do not queue a new restart.
+
+Host-code changes normally use `--warm`. A Claude Code binary update alone needs no host
+restart: future processes use it and the automatic binary probe chooses channels or pipes.
+Prompts, settings, role and MCP changes reach a generation only through a new process, not
+through adoption of its existing process.
+
 ### Move everything now (restart): Manager-requested maintenance outcome
+
+The default remains **guarded**. Use it to move every process to one account or launch
+snapshot, for the one installation restart, or before rolling back to a host without the
+channel reader. Unlike warm mode it ends native processes after settlement. For example:
+
+```bash
+bash scripts/oc.sh claude_restart --account LABEL --close-idle --resume MANAGER_UUID --notify-manager
+```
+
+`--account`, `--close-idle`, `--resume`, `--launch-manager` and `--notify-manager` belong to
+guarded mode. Combining any of them with `--warm` is an argument error before queue detachment
+or host effects. Ordinary **Use LABEL for new work** remains immediate and restarts nothing.
 
 #### Observation-only full restart maintenance
 
@@ -794,8 +852,9 @@ the description cap16384, eager tool setting and empty attribution/no-git-instru
 The single inventory, rationale and rollback switches are in
 [Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations-u06c).
 Resume retains the original role policy from `launch.json` (pre-policy runs use append/default),
-as well as immutable prompt/settings/MCP except the audited Workflowy URL token migration. Python code changes require an idle guarded host restart;
-use `scripts/claude_restart.sh`, not an occupied-host stop. The script sends no turn unless its
+as well as immutable prompt/settings/MCP except the audited Workflowy URL token migration. After the installation restart,
+Python host-code changes normally use `oc.sh claude_restart --warm`, keeping existing processes and snapshots;
+use the guarded path above to replace those processes. Warm sends no turn. Guarded sends no turn unless its
 explicit account-switch `--notify-manager` option requests the labelled outcome notice above.
 
 Every Manager launch/resume also generates `agents.json` from `quick-worker/AGENTS.md` via
