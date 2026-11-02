@@ -17,13 +17,14 @@ limit to a pixel floor: 86 CSS px with Tool hidden, 230px with Dictation + Tool 
 144px Tool), or 144px for Tool alone, even on a wide desktop. Its 40% default and 80% maximum are unchanged;
 old saved widths remain draggable and new narrower widths survive reload. The inner divider can give Tool up
 to 85% of their combined width, subject to those pixel floors; Dictation's controls and help wrap rather than
-holding the width. The sessions dividers are unchanged. Five header toggles
-(**✎ Dictation · ⚙ Tool · ☰ Programs · 💬 Conversation · 📄 View**, Claude mode; in OpenCode mode the first four are
+holding the width. The sessions dividers are unchanged. Six header toggles
+(**✎ Dictation · ⚙ Tool · ☰ Programs · 💬 Conversation · 📄 View · ★ Starred**, Claude mode; in OpenCode mode the first four and ★ Starred are
 disabled and 📄 View opens View's sheet over the pane) show or hide those panes in any combination, remembered in this
 browser: a hidden pane is hidden by CSS, never reloaded, its divider goes with it and the visible panes take its
 room (all off leaves only the header). **📄 View** is a pane of its own right of the conversation, with its own divider,
 and starts hidden (a layout saved before it keeps it hidden); a handle opened in View shows it, and View's Show in
-conversation shows a hidden conversation again. **Usage**, right of the header's **Status**, shows or hides the Claude
+conversation shows a hidden conversation again. **★ Starred** is the same again, at the right (☆ Starred items, below).
+**Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
 Claude switch in progress marks the button (**· switching…**). The tool inspector lives in
 its own full-height column right of the transcription column, present from page load (round 9a:
@@ -2359,10 +2360,25 @@ program ★ and trimming: a starred item never keeps its program or conversation
   state (the index's mtime and size) but does not order two; on disk every write is a fresh read-modify-write of the one
   index under its locks (`item_stars.py` `_change`), so writes to different keys never clobber each other. Session notes
   keep their own rule (`loadSessionNotes`: a read is adopted only when no save was in flight as it was sent or landed).
-- **★ Starred list.** `/m` Chat ⋯ → ★ Starred (opening at This conversation), Programs' global ⋯ → ★ Starred (All, in
-  /m's sheet), the desktop ribbon's ★ Starred (This conversation) and its global ⋯ (All): a full-screen sheet on the
-  phone, a pop-over on the desktop (`item-stars.js` `openList`, one renderer). This conversation / This program / All
-  (This program only where the conversation's program is known), a text filter, newest star first. Each entry: 🔧 tool ·
+- **★ Starred pane.** The list of what you starred or noted has a place of its own, one renderer on both devices
+  (`item-stars.js` `openList`), mounted on first show and left mounted. **Desktop:** the title bar's sixth pane toggle
+  **★ Starred** shows a column at the right of the sessions frame (`#stars-pane`, its own divider `--stars-width`,
+  `pane_stars_width_v1`; `app.js` `paneToggles` marks the frame `stars-on`, the shown state under its own key
+  `pane_stars_pane_v1`, hidden unless it says `shown`, so a layout saved before it is unchanged). It behaves as the other
+  panes do: pressed = shown, hidden is only hidden (no repaint; its place, opened entries and choices wait for it), the
+  others take its room, and beside it the columns give way evenly down to 150 px for the conversation. **Phone:** a **★**
+  tab of its own between Programs and Context (`#m-starred`, `showPhoneView`), the one composer under it, its maximize at
+  the list's head for the whole screen; coming back to the tab finds the list where it was. **The ways in** stay and lead
+  here, each showing the pane or tab: the desktop ribbon's ★ Starred (This conversation), the global ⋯ (All, `sessions.js`
+  `openStars`), the 📝 badge beside the Rounds pill (This conversation), `/m`'s ⋯ → ★ Starred (This conversation) and
+  Programs' global ⋯ (All, `opcStarredList`, `phoneStarred`). A way in lights what it promises if its switch was off and
+  drops any filter (`aimList`); with nothing to change it changes nothing, the list keeping its place. Escape does not
+  hide the pane (a pane closes with its toggle) and closes only the large reader over it. This conversation / This
+  program / All (This program only where the conversation's program is known; both follow the conversation on screen, and
+  another scope or conversation starts at the list's top) and **★ Starred · 📝 Noted**, two switches: both lit is the stars
+  then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list, newest note first;
+  tapping the one lit switch hands over to the other. The scope and switches are remembered per device
+  (`pane_stars_list_v1`). A text filter, newest star first. Each entry: 🔧 tool ·
   status or 💬 who, the excerpt, where and when, its note (whole, yellow, rendered as Markdown, just under the head and outside its button: its links open, its text
   selects, a plain tap opens or closes the entry); collapsed, that is all it shows. A head or plain note tap keeps that
   entry's top at the same place on screen, opening downward or closing in place, through the saved copy's later load too
@@ -2372,9 +2388,10 @@ program ★ and trimming: a starred item never keeps its program or conversation
   copy in the tool inspector's reader (`tool-reading.js`, as the phone's tool view uses it; `item-stars.js`
   `savedReader`): a call's Input and Output as two regions (size, caption and an exact Copy each), a message's text with
   its Markdown rendered. On top: **Readable · Pretty · Raw** (a call, where they change something) or **Rendered ·
-  Source** (a message), **Wrap**, **Copy** (the exact saved copy) and **⤢ Expand** (`expandSaved`: the same reader full
-  screen in the phone's sheet, a large panel over the desktop pop-over; Close, Escape or a press outside returns to the
-  list; the rounds list's press-and-hold opens a whole message in this same reader, `readWhole`). The choices are the entry's while the list is open: a repaint keeps them and each reader's scroll, and waits for
+  Source** (a message), **Wrap**, **Copy** (the exact saved copy) and **⤢ Expand** (`expandSaved`: the same reader, in the
+  page's overlay host: full screen in the phone's `#m-stars`, a large panel over the sessions page in the desktop's
+  `#item-stars`, never squeezed into the column; Close, Escape or a press outside returns to the
+  list; the rounds list's press-and-hold opens a whole message in this same reader, `readWhole`). The choices are the entry's while the list is mounted: a repaint keeps them and each reader's scroll, and waits for
   a text selection in the list to end. Below: **Show** (in conversation); **⧉ Manager** copies a Markdown block (what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key, the
   excerpt); **Note** opens the Edit Note window (`editNote`, below); **Delete note**, beside it on every entry with a
@@ -2383,8 +2400,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
   its collapsed row with the saved note under its head, on desktop and phone (its **RA&S** folds it at once, the refined
   note arriving under the head once it has saved, the entry outlined until then). Cancel, Escape or a failed save leave it
   open; other entries, their readers, the list's scroll, filter and scope stay as they were. Notes edited from elsewhere
-  do not open or close a list entry. **★ Unstar** keeps the entry listed, dimmed, until the
-  list closes, its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
+  do not open or close a list entry. **★ Unstar** keeps the entry listed, dimmed, until you
+  leave the pane (hide it, or go to another phone tab: `listShown`), its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
   edited). A never-starred call still needs its ☆ first; re-starring brings its note back. **An unstarred item that
   still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
   `retainedNoted`, newest note first by its `noted` time, else its star's), in the same scope and text filter; it opens
@@ -2392,7 +2409,9 @@ program ★ and trimming: a starred item never keeps its program or conversation
   **Tap the entry's heading or plain note text first** to reach these buttons; deleting its note removes that unstarred
   entry from the group at once. The count line says "N starred · M noted".
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
-  without ever changing the Send target or the draft: on `/m` another Manager opens as a viewed session (✕ returns; its
+  in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
+  with ★ Starred beside it; the phone goes to Chat, and the ★ tab comes back to the list), without ever changing the Send
+  target or the draft: on `/m` another Manager opens as a viewed session (✕ returns; its
   own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
   the viewer opens it view-only (`showStar`, `showTurn`, `browse`'s `state.viewOnly`, shown as "· view only" in the
   ribbon) and stays so through its own Reload, scope changes and reconnects, until a deliberate ▤ in the list, another
@@ -2400,7 +2419,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   is opened, whether the item moved earlier or later by any distance, including when the other reader's copy is
   already on screen. Only the row (or tool bar) carrying that stamped key is flashed, never a neighbour. The saved
   position is not transferred between live host, native transcript and History readers; a whole-conversation scan
-  has no page or elapsed-time cutoff. If the item is truly absent, it says so; a conversation no longer live (including
+  has no page or elapsed-time cutoff. If the item is truly absent, it says so (on the desktop in the page's toast too, for Programs hidden); a conversation no longer live (including
   a still-listed Claude trim tombstone) opens its 📦 History copy. Found nowhere, the saved copy remains.
 - **Activation:** server routes and stamping need the pane-server restart; the page parts need a reload.
 
@@ -2411,10 +2430,10 @@ note's ✎ in Programs) and a starred or unstarred item's (Note in the ★ list,
 or in its press-and-hold reader). It is created on the page's body when it
 opens and removed when it closes, so it is never left hidden over the page and no redraw of the Programs tree or the ★ list
 touches its text. **Phone:** the whole visible screen, on the same `--m-viewport-top` / `--m-viewport-height` that keep the
-★ sheet and the maximized text box above the keyboard; the Programs frame asks `/m` to open it (as it does for ★ Starred),
+large reader and the maximized text box above the keyboard; the Programs frame asks `/m` to open it (as it does for ★ Starred),
 and focus goes into the box at once so the keyboard comes up. **Desktop:** a large panel over the page. Notes are
 multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
-why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the ★ list's own Escape) and closes it
+why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the large reader's own Escape) and closes it
 keeping unsaved text; Ctrl/⌘+Enter saves. **Delete note** is a separate red button at the bottom, only when a saved note
 exists (not while adding a new note, even with an unsaved draft). It asks **Delete this note?**, just as the ★ list's
 button does, then calls the note's own save with empty text: success clears this device's draft, runs the caller's
@@ -3488,8 +3507,8 @@ that carry a note (messages and tool calls, starred or not: the notes ★ Starre
 its row, one above the loaded rows by its row in the conversation's outline once that is read, and one the ★ store
 alone knows (no outline read yet, or a conversation that reads none) by its time against the first loaded row, so the
 count is the whole conversation's from the start (`seen-latest.js` `noted`, `paintNotes`; recounted with the pill and
-at every ★ store change; no request of its own). A tap opens ★ Starred at This conversation, where every one of them
-is listed with its note whole. Session notes (Programs) have no place in the conversation and are not counted.
+at every ★ store change; no request of its own). A tap shows the ★ Starred pane or tab at This conversation with 📝 lit,
+where every one of them is listed with its note whole. Session notes (Programs) have no place in the conversation and are not counted.
 Starred-and-noted entries are not counted apart. Both are a little larger than before (desktop 15.5 px, phone 15 px,
 16 px in ☀ glare). Activation: a page reload.
 A live round is the run of rows that ends in its end-of-turn receipt (your message or a wake-up such as a
@@ -3783,7 +3802,8 @@ first tap and kept while you switch tabs (its document, scroll and choices stay)
 page container, not a sandbox. It follows ☀ at once, and reads nothing until you choose and nothing
 while hidden; meanwhile the phone page polls only Send receipts, controls and the selected Manager's state (for
 the text box under it), as for Programs. On a
-390 or 375 px phone all four tabs, **View** included, are in view at once.
+390 or 375 px phone all five tabs, **View** included, are in view at once (**★ Starred** is a tab of its own, under
+☆ Starred items above).
 
 **Context** shows four sections, in this order. **Manager context**: one line each, the desktop's
 context gauge, percent and `current / allowed` (e.g. `412K / 1M`) for every live Claude Manager and
@@ -3858,7 +3878,7 @@ Context the notes show the same way over that view's panel, above the text box u
 These browser-only changes activate with a page reload after merge, no server restart.
 
 **The text box under every view.** The one text box (the same box, drafts, chips and buttons) is the last block
-of the page, under **Chat, Programs, View and Context**, so you can talk about what is on screen without going
+of the page, under **Chat, Programs, ★, View and Context**, so you can talk about what is on screen without going
 back to Chat. It always talks to the **selected Manager** (the lit chip in Chat): Send, Refine, RA&S, Interrupt and
 Re-check act on it from every view, and outside Chat the page reads that Manager's state every 3 s
 (`OBSERVE_AWAY_MS` in `m.js`) so Interrupt stays honest (Send re-reads it before it posts anyway). Outside Chat, and
@@ -3928,7 +3948,7 @@ both where positions count from the visible screen (iOS WebKit) and where they c
 page's layout (Chrome). Your own touch, press or wheel lets the line go, and a conversation
 following its newest message keeps following. A
 finger on one of the text box's buttons (Refine, After ---, ⋯ and RA&S and their menus' items, Send, maximize) or the
-top view buttons (Chat, Programs, Context, View), the **Rounds** pill or its 📝 notes badge holds the
+top view buttons (Chat, Programs, ★, Context, View), the **Rounds** pill or its 📝 notes badge holds the
 frame still until that tap is done: the keyboard resizing or the box losing
 focus waits until the click has landed (heard before any control's own handler, so ☆ and ● count too), or for the
 action row until the lift it acts on, or the touch was cancelled, moved off beyond a tap's slop, or the next touch
@@ -4238,7 +4258,7 @@ geometry alongside the existing minimal/quiet/auto folds. Focused `expand-all:` 
 background Doorbell versus foreground helper wait, inferred ancestors, collapsed counts, ◉/auto,
 shell-only redraw/completion, independent conversation evidence and failed/stale shell observations.
 `sidebar-click-press` first checks that nothing lies over the sidebar (no `[hidden]` element of the actual
-markup displayed, as the closed ★ Starred pop-over's backdrop once was; each control hit-testing to itself), then
+markup displayed, as the closed large reader's backdrop once was; each control hit-testing to itself), then
 uses real headless CDP mouse-down/up across a forced background redraw on a
 header, session, a row's ⋯ and the sticky Manager's ⋯ (each then choosing 💬 in its menu with a real click, the
 glance staying open); it also checks release outside the list,
@@ -4330,7 +4350,7 @@ frame, every message whole in large white type, no read of its own, following th
 at the place scrolled to, Close, closing with the glance) and the glance in glare mode (bright, larger, and back), with the
 frame storing nothing; and the pinned Manager family's one-line fold (folded by default, real touch taps showing and folding
 it, the kept choice, its busy count, sideways and iPad-sized frames). `phone-glare.html` loads the actual `/m` and `/m-programs.html` markup and styles with `glare.js`
-where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the four views
+where they load it, in `<head>`: off at the first paint by default, the ☀ at the end of the views row with the views
 keeping their thumb width and sliding on 390 and 375 px phones, the normal colours and sizes untouched, one tap on (kept as `pane_m_v1:glare`,
 greys near white, small print larger), a Programs frame and a View frame opened then starting lit with no storage of their own, a tap off
 reaching the frames at once, another tab's change followed, and a reload starting lit before the first paint.
@@ -4469,7 +4489,7 @@ unchanged; the desktop row focused). Every piece fails on the code before it (A:
 `data-opc-no-handles`; B and C: A's code). E (each device): the yellow 📝 notes badge left of the grey "Rounds" pill on
 its line, in the notes' yellow, the pill at least 15 px: on a middle round "📝 ↑1 ↓2" (a reply above the loaded rows, a
 message and a reply below), the reply on screen counted ● with the rest by where their rows are, a note saved on a message
-counted at once and gone with it (phone), and a tap opening ★ Starred at This conversation.
+counted at once and gone with it (phone), and a tap showing the ★ Starred pane or tab at This conversation.
 `marks.test.cjs` (node, offline) checks the marks client and the rounds engine's read state, `peek` by session key (the
 watched rule, `rev`, a server without `session=`), and that `unread` counts exactly the pill's total for the same rows and
 marks, live and History; the notes badge's counts (`noted`: rows above, across, on and below the screen, a message spread
@@ -4486,12 +4506,15 @@ observable) with `item-stars.js` against inert readers whose rows carry stamped 
 ☆ only on settled heads and tool bars (none while streaming), thumb-sized without lifting a head; one tap posts that
 item's key, ref and label, nothing moved; the bar's ☆ never opens the bar and the opened top row shows the same ★; a failed
 save rolls back with its note; with the keyboard up a ☆ press keeps the keyboard and holds the shell until its click; ⋯ →
-★ Starred opens the full-screen sheet at This conversation, All, the filter, a collapsed entry bare (no buttons, no
+★ Starred goes to the ★ tab at This conversation (every tab on the 390 px row, the composer under the list, maximize and
+back), All, the filter, a collapsed entry bare (no buttons, no
 saved copy), an opened one's short buttons in one row, its reader (a call's Input and Output regions exact, Copy of
 the exact saved copy, a message's Markdown rendered and Source exact, a JSON call prettified with its multi-line
 string a document block, Pretty and Raw, Wrap, the choice and a reader's scroll kept through a repaint, a text
 selection holding the repaint) and ⤢ Expand (full screen, the same choices, Escape and Close closing only it),
-⧉ Manager, a note, Unstar kept listed and ☆ Star without a ref; the list reopened keeps an unstarred noted item under
+⧉ Manager, a note, Unstar kept listed and ☆ Star without a ref; the ★ and 📝 switches (both, either alone, the one lit
+handing over, the filter and scope on noted only, the ways in lighting what they promise and dropping a filter, the choice
+remembered across a fresh mount); leaving the tab and coming back keeps an unstarred noted item under
 📝 Noted, not starred after the stars (its saved copy, Show · ⧉ Manager · Note · ☆ Star and no Unstar, the filter
  reaching its note, "N starred · 1 noted"), and ☆ Star from there restores it (B: fails on the code before it, which
  drops it); Delete note beside Note on starred and 📝 entries, absent without a note, on desktop, phone and the Programs
@@ -4501,10 +4524,19 @@ selection holding the repaint) and ⤢ Expand (full screen, the same choices, Es
 another Manager opens it as a viewed session at exactly the starred row with the selection, saved target and draft
 unchanged; a History-set position opened live, an already-on-screen Claude trim tombstone opening History before
 `prunedAt` is filled, live row 443 opened at History row 230 from the ★ list, and an OpenCode History tool's own bar;
-Programs' opener and Escape. On the desktop a deliberate open targets (the control), the ribbon's ★ and the
-global ⋯ open the pop-over (entries bare until opened; an opened message rendered; ⤢ Expand a panel larger than the
-list, Escape and a press outside closing only it), and Show in conversation opens the other Manager view only at exactly the starred row with
-no target action, through its Reload too, until Use as Send / Refine target.
+Programs' opener, the list's place through leaving the tab (the entry open, its reader's scroll), and Escape leaving the
+view alone. On the desktop a deliberate open targets (the control), the ribbon's ★ and the
+global ⋯ show the pane (entries bare until opened; an opened message rendered; This conversation following the conversation on screen; the switches and
+ways in; ⤢ Expand a panel larger than the
+pane, Escape and a press outside closing only it), and Show in conversation opens the other Manager view only at exactly the starred row with
+no target action, the pane staying with its entry open, through its Reload too, until Use as Send / Refine target.
+`pane-toggles` loads the actual editor with the actual sessions frame and `item-stars.js`: all 64 combinations of hidden panes
+(the room the rest take, dividers, nothing crushed or overflowing), ★ Starred mounted on first show, its divider, a list
+scrolled with an entry open through hide and show, a mark from another device painting nothing while hidden and arriving
+on show, the ribbon's ★, the global ⋯ and the 📝 badge each showing the hidden pane (pressed, remembered) at its scope, a
+way in with nothing to change keeping the place, This conversation following the conversation, Show in conversation with ★
+Starred alone on screen landing in the conversation pane, a Show that cannot land saying so with Programs hidden, ⤢ Expand
+over the whole page, Escape leaving the pane, and a reload.
 `?app=` loads another `m.js` for a before/after comparison. `phone-caret.html` taps the actual `/m` text box for
 real at the end of a long draft scrolled to its end: the caret lands in the last paragraph, and nothing under the finger
 ever changes (iOS places the caret after the focus event, possibly later still; Chrome resolves the click earlier and cannot

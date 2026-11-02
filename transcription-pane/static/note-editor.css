@@ -31,7 +31,7 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-button:disabled { opacity: .5; cursor: default; }
 .opc-note-save { border-color: #6f9a5c; background: #24412a; font-weight: 650; }
 /* Delete is separate from Cancel / RA&S / Save, and shares the ★ list's destructive colour. */
-.opc-note-delete, :is(#m-stars, #item-stars) .opc-stars-note-delete { border-color: #a65951; background: #3a1d1d; color: #ffb4ab; }
+.opc-note-delete, :is(#m-stars, #m-starred, #item-stars, #stars-pane) .opc-stars-note-delete { border-color: #a65951; background: #3a1d1d; color: #ffb4ab; }
 .opc-note-delete { margin-left: 8px; }
 /* RA&S (Refine or After ---, then Save) between Cancel and Save, the main box's RA&S colours; its two choices pop up over
    it, as the main box's menu does, moving nothing. */

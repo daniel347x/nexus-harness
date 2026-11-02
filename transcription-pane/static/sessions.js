@@ -37,9 +37,10 @@
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
   const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
-  // The page's two column dividers (sideDivider): the session list's width, and View's, measured from the right.
+  // The page's column dividers (sideDivider): the session list's width, and View's and ★ Starred's, measured from the right.
   const COLUMNS = Object.freeze({side: {divider: 'sessions-divider', property: '--side-width', key: SIDE_WIDTH, initial: SIDE_DEFAULT, min: SIDE_MIN, max: SIDE_MAX, state: 'sideWidth'},
-    view: {divider: 'view-divider', property: '--view-width', key: 'pane_view_width_v1', initial: 40, min: 16, max: 70, state: 'viewWidth', fromRight: true}});
+    view: {divider: 'view-divider', property: '--view-width', key: 'pane_view_width_v1', initial: 40, min: 16, max: 70, state: 'viewWidth', fromRight: true},
+    stars: {divider: 'stars-divider', property: '--stars-width', key: 'pane_stars_width_v1', initial: 34, min: 16, max: 70, state: 'starsWidth', fromRight: true}});
   // This tab's last accepted Inspect and the conversation it was clicked in (sessionStorage: survives a reload, not the tab).
   const HELD_CALL = 'pane_tool_held';
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
@@ -2080,12 +2081,13 @@
     // Hidden, View is only hidden, never reloaded; it never covers the conversation.
     function viewApi() { try{return $('desktop-view-frame')?.contentWindow?.opcGlimpseView || null;}catch(_){return null;} }
     function viewShown() { return !!doc.documentElement?.classList?.contains('view-on'); }
-    // A pane the editor's toggles hid ('view', 'conversation') shown again through the editor, so its toggle and saved
-    // layout follow; a page on its own has only View to show, by its own mark.
+    // A pane the editor's toggles hid ('view', 'stars', 'conversation') shown again through the editor, so its toggle and
+    // saved layout follow; a page on its own has only View and ★ Starred to show, by their own marks.
     function revealPane(pane) {
       let up=null;try{up=view?.parent && view.parent!==view?view.parent.opcRevealPane:null;}catch(_){up=null;}
       if(typeof up==='function')return void up(pane);
       if(pane==='view'){doc.documentElement?.classList?.add('view-on');viewChanged();}
+      if(pane==='stars'){doc.documentElement?.classList?.add('stars-on');starsChanged();}
     }
     // Called whenever view-on may have changed (the editor calls it after every pane toggle): View coming on screen loads
     // on first use, or a View already loaded picks up a history another desktop View changed (resume).
@@ -2156,7 +2158,7 @@
         if(key && state.next===next)break; // a failed page cannot render the located item; do not spin on that read
       }
       row=row || onScreen(true);
-      if(!row){notice(key?'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':'That turn is not in this conversation any more.',true);return false;}
+      if(!row){if(key)starNotice('That starred item is not in this conversation any more; its saved copy stays in the ★ list.');else notice('That turn is not in this conversation any more.',true);return false;}
       if(turn.kind==='thinking')for(const block of row.thinking)if(!block.node.classList.contains('thinking-empty'))block.node.open=true;
       const starCall=key?(row.speakEvent?.calls || []).find(c=>c.star?.key===key):null;
       const call=starCall?row.calls.find(c=>c.id===starCall.id && c.block===starCall.block):turn.call?row.calls.find(c=>c.id===turn.call):null,target=call?.node || row.node;
@@ -2178,17 +2180,38 @@
       const core=!session?null:isOpenCode(session)?state.oc.rows.find(r=>r.id===session.id)?.program:session.lineage?.program;
       return /^[A-Z0-9]{6}$/.test(core || '')?core:null;
     }
+    function starsShown() { return !!doc.documentElement?.classList?.contains('stars-on'); }
+    // @beacon[
+    //   id=opc-pane@desktopStarsPane,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The desktop ★ Starred pane, a column of its own at the right, shown while this page's root carries stars-on (the editor's ★ Starred pane toggle, app.js paneToggles, or on a page on its own its own button): called whenever that may have changed, it mounts the shared list (item-stars.js openList) on first show, in #stars-pane with #item-stars as the large reader's overlay, and otherwise tells it the pane left or came back (listShown). Hidden, it is only hidden, never remounted. This conversation and This program are the conversation on screen (ribbon repaints the list as that changes); Show in conversation is showStar.,
+    // ]
+    function starsChanged() {
+      const on=starsShown(),was=!!state.starsOn,stars=globalThis.opcItemStars;
+      $('pane-stars')?.setAttribute('aria-pressed',String(on));
+      if(on && $('stars-pane') && stars?.available && stars.openList && !stars.listOpen()) {
+        state.starsOn=on;
+        return void stars.openList({host:$('stars-pane'),overlay:$('item-stars'),here:()=>({session:conversationKey(),program:sessionProgram()}),show:(key,entry)=>showStar(key,entry)});
+      }
+      if(on===was)return;
+      state.starsOn=on;stars?.listShown?.(on);
+    }
     // @beacon[
     //   id=opc-pane@desktopOpenStars,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=★ Starred on the desktop: the ribbon's ★ (This conversation) or the global ⋯ (All) opens the shared list (item-stars.js openList) as a pop-over over the viewer; This conversation and This program are the conversation on screen; Show in conversation is showStar. On the phone's Programs page the global ⋯ asks /m around it to open its own sheet (opcStarredList), so the jump lands in Chat.,
+    //   comment=A way into ★ Starred on the desktop: the ribbon's ★ (This conversation), the 📝 badge (This conversation, 📝 lit) or the global ⋯ (All) shows the pane (revealPane, so its toggle and the saved layout follow) and points the list at that scope (item-stars.js aimList); a pane already there at that scope keeps its place. On the phone's Programs page the global ⋯ asks /m around it for its ★ view (opcStarredList), so the jump lands in Chat.,
     // ]
-    function openStars(scope) {
+    function openStars(scope,kind='starred') {
       if(sidebarOnly){try{view.parent?.opcStarredList?.('all');}catch(_){/* not this origin's page */}return false;}
-      const host=$('item-stars');if(!host || !globalThis.opcItemStars?.available)return false;
-      return opcItemStars.openList({host,scope,here:()=>({session:conversationKey(),program:sessionProgram()}),show:(key,entry)=>showStar(key,entry)});
+      if(!$('stars-pane') || !globalThis.opcItemStars?.available)return false;
+      if(!starsShown())revealPane('stars');
+      starsChanged();
+      return opcItemStars.aimList({scope,kind});
     }
+    // What a ★ list jump could not do, said where it is seen with Programs hidden, not only under the list's controls.
+    function starNotice(text) { notice(text,true);globalThis.opcItemStars?.showNote?.(text,true); }
     // @beacon[
     //   id=opc-pane@desktopShowStar,
     //   slice_labels=opc-pane,
@@ -2197,7 +2220,7 @@
     // ]
     async function showStar(key,entry) {
       let where;
-      try{where=await opcItemStars.resolve(key);}catch(e){notice('Cannot find that starred item: '+e.message,true);return false;}
+      try{where=await opcItemStars.resolve(key);}catch(e){starNotice('Cannot find that starred item: '+e.message);return false;}
       showPane('conversation');
       const live=where.live,title=entry?.label?.title || null,attempted=new Set();let missing=false,failure=null;
       const readerOf=(session,scope)=>archived(session)?{backend:'history',address:[session.key]}:
@@ -2239,10 +2262,10 @@
           if(row && await turn(historySession(row)))return true;
         } catch(e){if(e.code!==404)failure=e.message;}
       }
-      notice(failure?'Cannot find that starred item: '+failure:missing?
+      starNotice(failure?'Cannot find that starred item: '+failure:missing?
         'That starred item is not in this conversation any more; its saved copy stays in the ★ list.':
         state.archive && live?'That conversation is not in 📦 History; switch the list back to live sessions to open it. Its saved copy stays in the ★ list.':
-        'That conversation is not available any more; its saved copy stays in the ★ list.',true);
+        'That conversation is not available any more; its saved copy stays in the ★ list.');
       return false;
     }
     function lineageOpen(key,fallback) { return state.foldOpen.has(key)?state.foldOpen.get(key):state.lineageOpen.has(key)?state.lineageOpen.get(key):fallback; }
@@ -5094,6 +5117,8 @@
       if(again){again.disabled=!!state.reconnecting;again.dataset.attention=String(stale);text(again,state.reconnecting?'⟳ Reconnecting …':'⟳ Reconnect');}
       const button=$('history-follow');if(!button)return;
       latestBadge();
+      // ★ Starred's This conversation and This program follow the conversation on screen.
+      const here=conversationKey()+'\n'+sessionProgram();if(here!==state.starsHere){state.starsHere=here;globalThis.opcItemStars?.repaintList?.();}
       // Following lit means pinned to the newest turn the server has: a view that stopped updating
       // (an expired handle, a refused read) never shows it, whatever the toggle was.
       button.setAttribute('aria-pressed',String(state.follow && !stale));
@@ -6450,12 +6475,12 @@
       $('sessions-refresh').onclick=()=>{if(state.archive){useSource(true);void historyPage();return;}void list();void ocList();void pollHostActivity();void pollOpenCodeActivity(true);};
       if($('sessions-actions')){
         const cards=cardButton('📇','program-cards-open',()=>openProgramCards());cards.dataset.menuLabel='Favorite program cards';
-        // ★ Starred messages and tool calls, at All (the phone's Programs page opens /m's sheet); shown once the server has them.
+        // ★ Starred messages and tool calls: the pane at All (the phone's Programs page, /m's ★ view); shown once the server has them.
         const stars=cardButton('★','item-stars-open',()=>openStars('all'));stars.dataset.menuLabel='★ Starred messages and tool calls';stars.hidden=true;
         $('sessions-refresh').dataset.menuLabel='Refresh the session list';
         $('sessions-actions').append(overflowMenu([$('sessions-refresh'),cards,stars],'Programs actions','global-menu'));
       }
-      void globalThis.opcItemStars?.ready.then(ok=>{for(const node of doc.querySelectorAll('.item-stars-open, #ribbon-stars'))node.hidden=!ok;});
+      void globalThis.opcItemStars?.ready.then(ok=>{for(const node of doc.querySelectorAll('.item-stars-open, #ribbon-stars'))node.hidden=!ok;if(ok)starsChanged();});
       $('sessions-load-history')?.addEventListener?.('click',()=>void list(true));
       $('sessions-native-history')?.addEventListener?.('toggle',()=>{if($('sessions-native-history').open && !state.nativeHistoryLoaded && !state.inventoryBusy)void list(true);});
       compactHeader(!sidebarOnly && storedOpen(COMPACT_HEADER));
@@ -6468,7 +6493,7 @@
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       if($('sessions-favorites')){$('sessions-favorites').onclick=()=>foldFavorites();favoritesLabel();}
       if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
-      sideDivider();sideDivider(COLUMNS.view);
+      sideDivider();sideDivider(COLUMNS.view);sideDivider(COLUMNS.stars);
       // Choosing a live seal filter reads the latest status scan once (loadSealScan); a change drops an open Seal all preview.
       $('sessions-role').onchange=()=>{state.seals.preview=null;if(!state.archive && ['seal:unfinished','seal:finished','seal:sealed'].includes($('sessions-role').value))void loadSealScan();inventory();};
       if($('sessions-view')){$('sessions-view').value=setView();$('sessions-view').onchange=()=>void setView($('sessions-view').value);}
@@ -6476,8 +6501,9 @@
       if(sidebarOnly)view?.addEventListener?.('opc-glare',()=>inventory(true));
       setInterval(()=>{if(!doc.hidden && !doc.defaultView?.frameElement?.closest?.('[hidden]'))tickGlanceTimes();},1000);
       if(sidebarOnly)return; // This page is the existing sidebar, not a second conversation/editor.
-      // 📄 View on a page on its own (inside the editor its header's pane toggle does this, and the button is not shown).
+      // 📄 View and ★ Starred on a page on its own (inside the editor its header's pane toggles do this, and the buttons are not shown).
       if($('pane-view'))$('pane-view').onclick=()=>{if(!viewShown())return void showPane('view');doc.documentElement.classList.remove('view-on');viewChanged();};
+      if($('pane-stars'))$('pane-stars').onclick=()=>{if(!starsShown())return void revealPane('stars');doc.documentElement.classList.remove('stars-on');starsChanged();};
       $('history-scope').onchange=()=>void browse(state.session,state.session.scopes.find(x=>x.scopeRef===$('history-scope').value));
       $('history-leaf').onchange=()=>void browse(state.session,state.scope,$('history-leaf').value || null);
       // Reload reads the conversation again and lands on its newest turn, Following.
@@ -6489,8 +6515,8 @@
       // The Rounds pill always opens the rounds panel (roundsPanel); the panel's own ↓ Latest is the old jump (⟳ Reconnect
       // on a view that stopped updating); ✕, Escape or a press outside the panel and the pill only close it.
       if($('history-latest-badge'))$('history-latest-badge').onclick=()=>roundsPanel(!state.roundsShown);
-      // The yellow notes badge beside it: ★ Starred at This conversation, where every entry it counts is listed, its note whole.
-      if($('history-notes-badge'))$('history-notes-badge').onclick=()=>{roundsPanel(false);openStars('conversation');};
+      // The yellow notes badge beside it: the ★ Starred pane at This conversation with 📝 lit, where every entry it counts is listed, its note whole.
+      if($('history-notes-badge'))$('history-notes-badge').onclick=()=>{roundsPanel(false);openStars('conversation','noted');};
       if($('history-rounds')){
         $('history-rounds-close').onclick=()=>roundsPanel(false,true);
         $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
@@ -6521,9 +6547,8 @@
       // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
       if($('history-follow'))$('history-follow').onclick=()=>state.session && (state.blocked || state.resyncWarn)?void reconnect():setFollow(!state.follow);
       if($('ribbon-reconnect'))$('ribbon-reconnect').onclick=()=>void reconnect();
-      // ★ Starred, at This conversation; Escape closes it first. (A star's display hints come from starContext.)
+      // The ★ Starred pane, at This conversation. (A star's display hints come from starContext.)
       if($('ribbon-stars'))$('ribbon-stars').onclick=()=>openStars('conversation');
-      doc.addEventListener?.('keydown',event=>{if(event.key==='Escape' && globalThis.opcItemStars?.listOpen?.()){event.preventDefault?.();event.stopPropagation?.();opcItemStars.closeList();}},true);
       if($('ribbon-subagents'))$('ribbon-subagents').onclick=()=>setActivityHidden(!state.activityHidden);
       if($('ribbon-tools'))$('ribbon-tools').onclick=()=>{$('history-tools').checked=!$('history-tools').checked;$('history-tools').onchange();};
       if($('ribbon-thinking'))$('ribbon-thinking').onclick=()=>{
@@ -6596,7 +6621,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,
       compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
@@ -6610,14 +6635,14 @@
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again; the editor around this frame
-    // opens handles in View here, tells it when its 📄 View pane toggle changed (changed), and asks for the inspector's
+    // opens handles in View here, tells it when its 📄 View or ★ Starred pane toggle changed (changed), and asks for the inspector's
     // held call's turn (turnOf) and ☆ star (starOf).
     if(document.body?.dataset?.view!=='programs') {
       globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
       globalThis.opcRevealSession=key=>history.revealInList(key);
       globalThis.opcShowTurn=turn=>history.showTurn(turn);
       globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
-        changed:()=>history.viewChanged(),turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef)});
+        changed:()=>{history.viewChanged();history.starsChanged();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef)});
     }
   }
 })();

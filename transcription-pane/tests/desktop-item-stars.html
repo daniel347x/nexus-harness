@@ -198,8 +198,8 @@
     inert.stars[hcall]={session:hs,backend:'claude',seq:455,pinned_at:1761869001,kind:'call',tool:'Read',excerpt:'Annual tool',label:{title:hr.title}};
     inert.revision++;await hw.opcItemStars.refresh();await api.setView('history');
     const writes=inert.posts.length,jumpStart=inert.requests.length;api.openStars('all');await sleep(30);
-    he('item-stars').querySelector('.opc-stars-item[data-key="'+hkey+'"] .opc-stars-head').click();await sleep(60);  // its buttons show once it is opened
-    he('item-stars').querySelector('.opc-stars-item[data-key="'+hkey+'"] .opc-stars-show').click();await sleep(200);
+    he('stars-pane').querySelector('.opc-stars-item[data-key="'+hkey+'"] .opc-stars-head').click();await sleep(60);  // its buttons show once it is opened
+    he('stars-pane').querySelector('.opc-stars-item[data-key="'+hkey+'"] .opc-stars-show').click();await sleep(200);
     record('desktop: from ★ in History, live 443 lands on History 230, outside the newest page '+JSON.stringify({backend:api.state.session?.backend,key:api.state.session?.key,notice:he('sessions-notice')?.textContent,status:he('history-status')?.textContent,requests:inert.requests.slice(jumpStart),errors:hw.fixture.errors}),!!api.state.archive&&api.state.session?.backend==='history'&&
       api.state.session?.key===hs&&he('history-events').querySelector('.reveal-flash .event-prose')?.textContent.trim()==='Annual report: the exact saved item'&&
       inert.requests.slice(jumpStart).some(([url])=>url.startsWith('/api/history/events?')&&new URL(url,'http://x').searchParams.get('fromSeq')==='210')&&

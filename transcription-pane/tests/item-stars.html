@@ -3,12 +3,14 @@
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="claude-sessions-frame" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
 <script>
 // One tap on a ☆ saves that exact item (its reader's stamped star), never opening a tool bar, moving the conversation or
-// dropping the keyboard; the ★ list (This conversation / This program / All, filter, saved copy, note, ⧉ For a Manager,
-// Unstar / Star again) opens from Chat ⋯ and Programs' ⋯ on the phone, the ribbon and the global ⋯ on the desktop; its Show in
-// conversation opens the conversation read-only at the row carrying the key and never changes the Send target or the draft.
+// dropping the keyboard; the ★ list (This conversation / This program / All, the ★ and 📝 switches, filter, saved copy, note,
+// ⧉ For a Manager, Unstar / Star again) lives in the phone's ★ view and the desktop's ★ Starred pane, reached from the ★ tab,
+// Chat ⋯ and Programs' ⋯ on the phone, the ribbon and the global ⋯ on the desktop; its Show in conversation opens the
+// conversation read-only at the row carrying the key and never changes the Send target or the draft.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
-  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  // ?shot=phone-both stops the run with the phone's ★ view on screen, both switches lit, for a screenshot.
+  const SHOT=new URLSearchParams(location.search).get('shot'),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   // ---- the item store, as /api/item-stars answers (one per page): captures by key + ref, unstar keeps it retained,
   // a star with no ref only restores, notes, saved copies and resolve.
@@ -243,7 +245,7 @@
   // The actual list renderer on both pages, scrolled well into tall entries. Keep several saved readers open above the
   // tap: paintList moves those mounted boxes into its fragment before replacing the rows. That layout change is part of
   // the repaint too. A held body read separates the forced toggle paint from its later saved-copy paint.
-  const scrollEntries=async(w,host,S,prefix)=>{
+  const scrollEntries=async(w,host,S,prefix,leave=null)=>{
     const api=w.opcItemStars,d=w.document,keys=[],session='opencode:ses_scroll_entries';
     const long=Array.from({length:100},(_,n)=>'Saved line '+n+' — the complete text, read by scrolling onward.').join('\n');
     for(let n=0;n<44;n++){
@@ -321,6 +323,15 @@
         S.stars[keys[0]].note+='\nChanged while selected';S.rev++;await api.refresh();
         const selecting=head(keys[24])===selected;d.getSelection().removeAllRanges();await until(()=>head(keys[24])!==selected,'selection release');
         record(prefix+' scroll: '+mode+' never rebuilt under a text selection; its end catches up',selecting);
+      }
+      // Leaving the pane and coming back: the same place, the opened entry and its reader's scroll as they were.
+      if(leave){
+        const kept=keys[20];head(kept).click();await until(()=>item(kept)?.querySelector('.opc-stars-reader'),'entry to keep');
+        await place(kept);const reader=item(kept).querySelector('.opc-stars-reader');reader.scrollTop=90;const before=sample(kept),readerTop=reader.scrollTop;
+        await leave();await sleep(20);const away=!host.getClientRects().length;await leave(true);await sleep(40);
+        stays('leaving the pane and coming back keeps the place',before,sample(kept));
+        record(prefix+' scroll: leaving the pane and coming back keeps the entry open and its reader\'s scroll ['+readerTop+' → '+item(kept)?.querySelector('.opc-stars-reader')?.scrollTop+']',
+          away&&open(kept)&&item(kept).querySelector('.opc-stars-reader')===reader&&readerTop>0&&Math.abs(reader.scrollTop-readerTop)<=1);
       }
     }finally{
       S.heldBodies=null;api.closeList();
@@ -441,15 +452,24 @@
       shellOn&&keptStar&&held&&released&&plainOff);
     w.visualViewport.height=w.innerHeight;w.visualViewport.dispatchEvent(new w.Event('resize'));await sleep(10);
 
-    // ⋯ → ★ Starred: a full-screen sheet at This conversation (this Manager's two stars, not B's).
-    const sheet=el('stars'),items=()=>[...sheet.querySelectorAll('.opc-stars-item')],keys=()=>items().map(n=>n.dataset.key);
+    // ⋯ → ★ Starred: the ★ view at This conversation (this Manager's two stars, not B's). The ★ tab beside Chat and Programs goes there too.
+    const sheet=el('starred'),bigHost=el('stars'),items=()=>[...sheet.querySelectorAll('.opc-stars-item')],keys=()=>items().map(n=>n.dataset.key);
     const scope=name=>sheet.querySelector('[data-scope="'+name+'"]');
-    check('phone: ⋯ shows ★ Starred once the server has item stars',!el('stars-open').hidden);
+    const tabs=[...el('views').children];
+    check('phone: ★ is a tab of its own beside Chat and Programs, every tab on the 390px row, and ⋯ still shows ★ Starred once the server has item stars ['+tabs.map(n=>n.textContent).join(' · ')+']',
+      !el('stars-open').hidden&&tabs.map(n=>n.id).join()==='m-view-chat,m-view-programs,m-view-starred,m-view-context,m-view-glimpse'&&!el('view-starred').hidden&&
+      el('view-starred').getBoundingClientRect().height>=30&&el('view-starred').getBoundingClientRect().width>=34&&el('views').scrollWidth<=el('views').clientWidth+1);
     el('more').click();await sleep(10);el('stars-open').click();await sleep(40);
-    const sb=sheet.getBoundingClientRect();
-    check('phone: ★ Starred opens a full-screen sheet at This conversation: this Manager\'s own stars, newest first ['+keys().join(' | ')+']',
-      !sheet.hidden&&sb.top<=1&&sb.height>=w.innerHeight-2&&scope('conversation').getAttribute('aria-checked')==='true'&&
-      keys().join()===[callKey,userKey].join()&&scope('program').hidden&&el('more-menu').hidden);
+    const sb=sheet.getBoundingClientRect(),cb=el('composer').getBoundingClientRect();
+    check('phone: ⋯ → ★ Starred goes to the ★ view at This conversation, the tab pressed, the composer under it: this Manager\'s own stars, newest first ['+keys().join(' | ')+']',
+      !sheet.hidden&&api.state.view==='starred'&&d.body.dataset.view==='starred'&&el('view-starred').getAttribute('aria-pressed')==='true'&&el('chat-view').hidden&&sb.bottom<=cb.top+1&&sb.height>=200&&
+      scope('conversation').getAttribute('aria-checked')==='true'&&keys().join()===[callKey,userKey].join()&&scope('program').hidden&&el('more-menu').hidden);
+    const maxButton=el('starred-max');maxButton.click();await sleep(30);
+    const mb=sheet.getBoundingClientRect();
+    check('phone: its maximize, in the list\'s head, gives the list the whole screen over the composer; again restores it '+JSON.stringify([mb.top,mb.height,w.innerHeight]),
+      sheet.contains(maxButton)&&mb.top<=1&&mb.height>=w.innerHeight-2&&w.getComputedStyle(el('composer')).display==='none'&&maxButton.getAttribute('aria-pressed')==='true');
+    maxButton.click();await sleep(30);
+    check('phone: restored, the composer is back under the list',maxButton.getAttribute('aria-pressed')==='false'&&sheet.getBoundingClientRect().bottom<=el('composer').getBoundingClientRect().top+1);
     check('phone: each entry says what it is, the excerpt, where and when ['+items().map(n=>n.querySelector('.opc-stars-what').textContent).join(' | ')+']',
       items()[0].querySelector('.opc-stars-what').textContent==='🔧 Bash · stored'&&items()[1].querySelector('.opc-stars-what').textContent==='💬 You'&&
       items()[1].querySelector('.opc-stars-excerpt').textContent==='Please check the build'&&/Manager A/.test(items()[1].querySelector('.opc-stars-where').textContent));
@@ -550,11 +570,11 @@
     check('phone: an unstarred entry\'s note is saved (the retained entry\'s) and shown on it',PS.posts.at(-1).note==='ask about flaky tests\nand the retry count\n\nstill open'&&
       PS.retained[userKey]?.note==='ask about flaky tests\nand the retry count\n\nstill open'&&item(userKey)?.dataset.unstarred==='true'&&
       starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);
-    // B: the list closed and opened again keeps the unstarred noted item, under 📝 Noted, not starred (after the stars), with
+    // B: leaving the ★ view and coming back keeps the unstarred noted item, under 📝 Noted, not starred (after the stars), with
     // Show, ⧉ Manager, Note and ☆ Star (never Unstar), in the same scope and filter; ☆ Star restores it exactly.
-    w.opcItemStars.closeList();api.starred('all');await sleep(30);
+    api.showView('chat');api.starred('all');await sleep(30);
     const group=()=>sheet.querySelector('.opc-stars-group'),groupKeys=()=>{const g=group();return g?[...sheet.querySelectorAll('.opc-stars-item')].filter(n=>n.compareDocumentPosition(g)&2).map(n=>n.dataset.key):[];};
-    check('phone B: reopened, the unstarred noted item is still listed, under "📝 Noted, not starred" after every star ['+group()?.textContent+'] ['+groupKeys().join()+'] '+
+    check('phone B: come back to, the unstarred noted item is still listed, under "📝 Noted, not starred" after every star ['+group()?.textContent+'] ['+groupKeys().join()+'] '+
       sheet.querySelector('.opc-stars-count')?.textContent,!!group()&&/^📝 Noted, not starred · 1$/.test(group().textContent)&&groupKeys().join()===userKey&&
       item(userKey)?.dataset.noted==='true'&&item(userKey)?.dataset.unstarred==='true'&&starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&
       /\d+ starred · 1 noted$/.test(sheet.querySelector('.opc-stars-count')?.textContent || ''));
@@ -565,6 +585,38 @@
     const filtered=keys().join();groupFilter.value='five';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
     const other=keys().join()+'|'+(group()?'group':'');groupFilter.value='';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
     check('phone B: the text filter reaches the 📝 group too (its note) ['+filtered+'] and leaves it out when nothing matches ['+other+']',filtered===userKey&&other===bKey+'|');
+    // The ★ and 📝 switches: both lit is the stars, then the 📝 group; off, one leaves its items out; 📝 alone is every item
+    // with a note, starred or not, one list; the one lit switch tapped hands over to the other. Remembered on this device.
+    PS.stars[bKey].note='A starred item with a note';PS.stars[bKey].noted=1760009000;PS.rev++;await w.opcItemStars.refresh();await sleep(20);
+    const kind=name=>sheet.querySelector('.opc-stars-kinds [data-kind="'+name+'"]'),lit=()=>[...sheet.querySelectorAll('.opc-stars-kinds button')].filter(b=>b.getAttribute('aria-pressed')==='true').map(b=>b.dataset.kind).join();
+    const countLine=()=>sheet.querySelector('.opc-stars-count').textContent,savedKinds=()=>JSON.parse(w.localStorage.getItem('pane_stars_list_v1') || '{}').kinds;
+    const allKeys=keys();
+    check('phone switches: ★ Starred and 📝 Noted both lit by default: the stars, then the 📝 group ['+lit()+' · '+countLine()+']',lit()==='starred,noted'&&!!group()&&keys().includes(userKey)&&keys().includes(callKey)&&/starred · 1 noted$/.test(countLine()));
+    if(SHOT==='phone-both')throw new Error('stopped for the phone-both screenshot');
+    kind('noted').click();await sleep(20);
+    check('phone switches: 📝 off: starred only, a starred item\'s note still on it, the 📝 group gone ['+lit()+' · '+countLine()+' · '+keys().length+']',lit()==='starred'&&!group()&&!keys().includes(userKey)&&keys().includes(callKey)&&keys().includes(bKey)&&
+      starsNote(item(bKey))==='A starred item with a note'&&/^\d+ starred$/.test(countLine())&&savedKinds()==='starred');
+    kind('starred').click();await sleep(20);
+    check('phone switches: the one lit switch tapped hands over: noted only, every item with a note, starred or not, one list, no heading, newest note first ['+lit()+' · '+countLine()+' · '+keys().join(' | ')+']',
+      lit()==='noted'&&!group()&&keys().join()===[userKey,bKey].join()&&item(userKey).dataset.unstarred==='true'&&item(bKey).dataset.unstarred!=='true'&&countLine()==='2 noted'&&savedKinds()==='noted');
+    const notedFilter=sheet.querySelector('.opc-stars-filter');notedFilter.value='starred item';notedFilter.dispatchEvent(new w.Event('input'));await sleep(20);
+    check('phone switches: the filter and the scope work on noted only ['+keys().join()+' · '+countLine()+']',keys().join()===bKey&&countLine()==='1 shown');
+    scope('conversation').click();await sleep(20);
+    const noneHere=keys().length===1&&keys()[0]===userKey||!keys().length;
+    notedFilter.value='';notedFilter.dispatchEvent(new w.Event('input'));await sleep(20);
+    check('phone switches: noted only at This conversation lists this conversation\'s ['+keys().join()+']',noneHere&&keys().join()===userKey);
+    el('more').click();await sleep(10);el('stars-open').click();await sleep(30);
+    check('phone ways in: ⋯ → ★ Starred with ★ off lights it, keeping 📝 ['+lit()+']',lit()==='starred,noted'&&scope('conversation').getAttribute('aria-checked')==='true');
+    kind('noted').click();await sleep(20);notedFilter.value='build';notedFilter.dispatchEvent(new w.Event('input'));await sleep(20);
+    el('notes').click();await sleep(30);
+    check('phone ways in: the 📝 badge with 📝 off lights it and drops the filter, so everything it counts is listed ['+lit()+' · filter "'+notedFilter.value+'"]',lit()==='starred,noted'&&notedFilter.value===''&&keys().includes(userKey));
+    w.opcItemStars.closeList();w.opcItemStars.openList({host:sheet,overlay:bigHost,corner:el('starred-max'),here:()=>({session:api.conversationKey(),program:null}),show:(k,e)=>api.showItem(k,e)});await sleep(20);
+    kind('starred').click();await sleep(20);w.opcItemStars.closeList();
+    api.showView('chat');await sleep(20);el('view-starred').click();await sleep(30);
+    check('phone switches: the choice is remembered on this device: a list mounted afresh opens with it, the ★ tab mounting it ['+lit()+' · '+scope('conversation').getAttribute('aria-checked')+']',lit()==='noted'&&scope('conversation').getAttribute('aria-checked')==='true');
+    kind('starred').click();await sleep(20);
+    scope('all').click();await sleep(20);delete PS.stars[bKey].note;delete PS.stars[bKey].noted;PS.rev++;await w.opcItemStars.refresh();await sleep(20);
+    check('phone switches: restored for the checks below',lit()==='starred,noted'&&keys().length===allKeys.length);
     await openItem(userKey);item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>w.opcItemStars.isStarred(userKey),'star again');await sleep(20);
     check('phone B: ☆ Star from the 📝 group restores it among the stars; the group goes ['+(group()?.textContent || 'no group')+']',!group()&&item(userKey)?.dataset.noted!=='true');
     check('phone: Star again restores it exactly (no ref sent), with the note as last edited',PS.posts.at(-1).starred===true&&!('ref' in PS.posts.at(-1))&&
@@ -618,11 +670,11 @@
     record('phone: a text selection in a reader holds the list\'s repaint until it ends',kept&&item(jsonKey)!==heldItem&&!item(finalKey));
     // ⤢ Expand: the same reader over the whole sheet, the same choices; Escape closes only it.
     item(jsonKey)?.querySelector('.opc-stars-expand')?.click();await sleep(20);
-    const layer=sheet.querySelector('.opc-stars-expanded'),lb=layer?.getBoundingClientRect(),out=layer?.querySelector('.opc-stars-reader[data-region="output"]');
+    const layer=bigHost.querySelector('.opc-stars-expanded'),lb=layer?.getBoundingClientRect(),out=layer?.querySelector('.opc-stars-reader[data-region="output"]');
     const expandedView={rect:lb&&[lb.top,lb.height,w.innerHeight],what:layer?.querySelector('.opc-stars-what')?.textContent,
       tools:[...layer?.querySelectorAll('.opc-stars-tools button') || []].map(b=>b.textContent).join('|'),pretty:layer?.querySelector('[data-mode="pretty"]')?.getAttribute('aria-pressed'),
       maxHeight:out&&w.getComputedStyle(out).maxHeight,inner:out&&[out.scrollHeight,out.clientHeight]};
-    record('phone: ⤢ Expand lays the saved copy over the whole sheet: full screen, its toggles on top (no Expand), Pretty kept, readers at full height '+JSON.stringify(expandedView),
+    record('phone: ⤢ Expand lays the saved copy over the whole screen (the large reader\'s own sheet): its toggles on top (no Expand), Pretty kept, readers at full height '+JSON.stringify(expandedView),
       !!layer&&lb.top<=1&&lb.height>=w.innerHeight-2&&expandedView.what==='🔧 Write · stored'&&expandedView.tools==='Readable|Pretty|Raw|Wrap|Copy'&&
       expandedView.pretty==='true'&&expandedView.maxHeight==='none'&&Math.abs(out.scrollHeight-out.clientHeight)<=1);
     layer?.querySelector('[data-mode="readable"]')?.click();await sleep(10);
@@ -630,9 +682,9 @@
       item(jsonKey)?.querySelector('[data-mode="readable"]')?.getAttribute('aria-pressed')==='true');
     if(layer){
       d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
-      record('phone: Escape closes the Expand view only: the sheet stays, the entry still open',!sheet.querySelector('.opc-stars-expanded')&&!sheet.hidden&&item(jsonKey)?.dataset.open==='true');
-      item(jsonKey)?.querySelector('.opc-stars-expand')?.click();await sleep(20);sheet.querySelector('.opc-stars-expanded-close')?.click();await sleep(20);
-      record('phone: Close closes it as cleanly',!sheet.querySelector('.opc-stars-expanded')&&!sheet.hidden);
+      record('phone: Escape closes the Expand view only: the ★ view stays, the entry still open',!bigHost.querySelector('.opc-stars-expanded')&&bigHost.hidden&&!sheet.hidden&&item(jsonKey)?.dataset.open==='true');
+      item(jsonKey)?.querySelector('.opc-stars-expand')?.click();await sleep(20);bigHost.querySelector('.opc-stars-expanded-close')?.click();await sleep(20);
+      record('phone: Close closes it as cleanly',!bigHost.querySelector('.opc-stars-expanded')&&bigHost.hidden&&!sheet.hidden);
     }else record('phone: Escape and Close (no Expand view to close)',false);
 
     // Show in conversation: an item that is gone says so, never a neighbour.
@@ -659,11 +711,14 @@
       JSON.stringify({viewing:api.state.viewing?.executionId,selected:api.state.selected,from:chat().from,flashed:flashed?.querySelector('.m-prose')?.textContent}),
       api.state.viewing?.executionId===B.executionId&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched'&&
       flashed?.querySelector('.m-prose')?.textContent.trim()==='B answer five'&&d.querySelectorAll('.m-flash').length===1&&chat().from===0&&!el('target').hidden);
-    // Programs' global ⋯ asks /m for the sheet at All.
-    w.opcStarredList();await sleep(30);
-    check('phone: Programs\' ⋯ → ★ Starred opens the same sheet at All',!sheet.hidden&&scope('all').getAttribute('aria-checked')==='true');
+    // Show left the list where it was: the ★ tab comes back to it, the entry still open.
+    el('view-starred').click();await sleep(30);
+    check('phone: after Show in conversation the ★ tab comes back to the list, the entry still open',api.state.view==='starred'&&!sheet.hidden&&item(bKey)?.dataset.open==='true');
+    // Programs' global ⋯ asks /m for the ★ view at All.
+    api.showView('programs');await sleep(20);scope('conversation').click();w.opcStarredList();await sleep(30);
+    check('phone: Programs\' ⋯ → ★ Starred goes to the same ★ view at All',!sheet.hidden&&api.state.view==='starred'&&scope('all').getAttribute('aria-checked')==='true');
     d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
-    check('phone: Escape closes the sheet',sheet.hidden&&!d.body.classList.contains('m-stars-open'));
+    check('phone: Escape leaves the ★ view as it is: a view changes by its tabs',!sheet.hidden&&api.state.view==='starred');
 
     // Reader coordinates are not interchangeable, in either direction. The new checks keep going on a red so a
     // before-fix run records every case rather than hiding the later ones behind its first failed jump.
@@ -696,7 +751,11 @@
       api.state.viewing?.key===ocSession&&d.querySelector('.m-flash')?.matches('details.m-tool')&&d.querySelector('.m-flash summary')?.textContent.includes('Bash')&&
       PS.posts.length===beforeJumpPosts&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
-    api.starred('all');await reviewNotes(w,sheet,PS,'phone');await scrollEntries(w,sheet,PS,'phone');w.opcItemStars.closeList();
+    // The shared checks mount the list themselves; here it keeps the head's maximize, as the page's own mount does.
+    const mountList=w.opcItemStars.openList;w.opcItemStars.openList=options=>mountList({corner:maxButton,...options});
+    api.starred('all');await reviewNotes(w,sheet,PS,'phone');
+    await scrollEntries(w,sheet,PS,'phone',async back=>{if(back)el('view-starred').click();else api.showView('chat');});w.opcItemStars.closeList();
+    w.opcItemStars.openList=mountList;
 
     // The Programs-frame fallback: no editor in the frame; item-stars.js calls the actual /m parent's window.
     const [programsHTML,programsCSS,sidebarCSS]=await Promise.all(['m-programs.html','m-programs.css','sessions.css'].map(read));
@@ -706,8 +765,8 @@
     const loaded=new Promise(r=>programs.onload=r);
     programs.srcdoc=programsHTML.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</head>',()=>'<style>'+sidebarCSS+programsCSS+'</style></head>')
-      .replace('</body>',()=>'<div id="item-stars" hidden></div>'+[frameMock,records,reading,marked,purify,markdown,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
-    await loaded;const fw=programs.contentWindow,fh=fw.document.getElementById('item-stars');await fw.opcItemStars.ready;
+      .replace('</body>',()=>'<div id="stars-pane" style="display:flex;height:600px"></div>'+[frameMock,records,reading,marked,purify,markdown,itemStars].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+    await loaded;const fw=programs.contentWindow,fh=fw.document.getElementById('stars-pane');await fw.opcItemStars.ready;
     fw.opcItemStars.openList({host:fh});await reviewNotes(fw,fh,FS,'phone Programs frame / parent editor',w);fw.opcItemStars.closeList();programs.remove();
 
     // ---------------------------------------------------------------- the desktop viewer inside its editor frame
@@ -753,7 +812,7 @@
       .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,seenLatest,defaults,core,noteEditor,itemStars,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>desk.onload=r);await sleep(200);
-    const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('item-stars');
+    const dw=desk.contentWindow,dd=dw.document,dapi=dw.fixture.api,de=id=>dd.getElementById(id),pop=de('stars-pane'),dbigHost=de('item-stars'),rect=n=>n.getBoundingClientRect();
     const drow=text=>[...de('history-events').children].find(n=>n.querySelector('.event-prose')?.textContent.trim()===text);
     const ditems=()=>[...pop.querySelectorAll('.opc-stars-item')].map(n=>n.dataset.key),dscope=name=>pop.querySelector('[data-scope="'+name+'"]');
     await until(()=>dapi.state.inventory?.length===2&&dw.opcItemStars.available,'desktop inventory').catch(e=>{throw new Error(e.message+' ['+deskFixture.errors.join(' | ')+']');});
@@ -763,13 +822,30 @@
     check('desktop: a deliberate open of a live Manager targets it (the editor hears hello) ['+hellos.length+']',hellos.length>=1);
     check('desktop: the ribbon shows ★ Starred and the global ⋯ its ★ entry once the server has item stars',!de('ribbon-stars').hidden&&
       !!dd.querySelector('.global-menu .item-stars-open')&&!dd.querySelector('.global-menu .item-stars-open').hidden);
+    check('desktop: before any way in, no column and no list: the page is as it was',!rect(pop).width&&!pop.children.length&&!dd.documentElement.classList.contains('stars-on'));
     de('ribbon-stars').click();await sleep(40);
-    check('desktop: the ribbon\'s ★ opens the pop-over at This conversation ['+ditems().join(' | ')+']',!pop.hidden&&dscope('conversation').getAttribute('aria-checked')==='true'&&
-      ditems().join()===d1Key&&dscope('program').hidden);
+    check('desktop: the ribbon\'s ★ shows the pane, a column right of the conversation, at This conversation ['+ditems().join(' | ')+']',rect(pop).width>200&&rect(pop).left>=rect(de('history')).right&&dd.documentElement.classList.contains('stars-on')&&
+      dbigHost.hidden&&dscope('conversation').getAttribute('aria-checked')==='true'&&ditems().join()===d1Key&&dscope('program').hidden&&de('pane-stars').getAttribute('aria-pressed')==='true');
     dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
-    check('desktop: Escape closes it',pop.hidden);
+    check('desktop: Escape leaves it: a pane closes with its toggle',rect(pop).width>200&&dd.documentElement.classList.contains('stars-on'));
+    // This conversation follows the conversation on screen; the pane is never modal over it.
+    await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u2));await until(()=>ditems().join()===d2Key,'the list following the conversation');
+    check('desktop: with the pane on screen another conversation\'s stars take This conversation\'s place ['+ditems().join(' | ')+']',dscope('conversation').getAttribute('aria-checked')==='true');
+    await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u1));await until(()=>ditems().join()===d1Key&&drow('Desktop answer one'),'and back');await sleep(40);
     dd.querySelector('.global-menu .item-stars-open').click();await sleep(40);
-    check('desktop: the global ⋯ entry opens it at All ['+ditems().length+']',!pop.hidden&&dscope('all').getAttribute('aria-checked')==='true'&&ditems().length===2);
+    check('desktop: the global ⋯ entry points it at All ['+ditems().length+']',rect(pop).width>200&&dscope('all').getAttribute('aria-checked')==='true'&&ditems().length===2);
+    // The switches, on the desktop's own markup.
+    const dkind=name=>pop.querySelector('.opc-stars-kinds [data-kind="'+name+'"]'),dlit=()=>[...pop.querySelectorAll('.opc-stars-kinds button')].filter(b=>b.getAttribute('aria-pressed')==='true').map(b=>b.dataset.kind).join();
+    DS.stars[d2Key].note='A desktop note';DS.stars[d2Key].noted=1760009000;DS.rev++;await dw.opcItemStars.refresh();await sleep(20);
+    check('desktop switches: both lit by default ['+dlit()+']',dlit()==='starred,noted'&&ditems().length===2);
+    dkind('starred').click();await sleep(20);
+    check('desktop switches: ★ off: only what carries a note ['+dlit()+' · '+ditems().join()+' · '+pop.querySelector('.opc-stars-count').textContent+']',dlit()==='noted'&&ditems().join()===d2Key&&pop.querySelector('.opc-stars-count').textContent==='1 noted');
+    de('ribbon-stars').click();await sleep(30);
+    check('desktop ways in: the ribbon\'s ★ with ★ off lights it, keeping 📝 ['+dlit()+']',dlit()==='starred,noted'&&dscope('conversation').getAttribute('aria-checked')==='true');
+    dkind('noted').click();await sleep(20);de('history-notes-badge').click();await sleep(30);
+    check('desktop ways in: the 📝 badge with 📝 off lights it ['+dlit()+']',dlit()==='starred,noted');
+    delete DS.stars[d2Key].note;delete DS.stars[d2Key].noted;DS.rev++;await dw.opcItemStars.refresh();await sleep(20);
+    dscope('all').click();await sleep(20);
     const ditem=key=>pop.querySelector('.opc-stars-item[data-key="'+key+'"]');
     record('desktop: a collapsed entry is its head alone',[...pop.querySelectorAll('.opc-stars-item')].every(n=>n.querySelectorAll('button').length===1&&!n.querySelector('.opc-stars-actions')));
     ditem(d2Key).querySelector('.opc-stars-head').click();
@@ -779,14 +855,14 @@
       ditem(d2Key).querySelector('.opc-stars-reader .inspector-md-rendered p')?.textContent==='D2 answer five'&&
       dtexts('.opc-stars-actions button')==='Show|⧉ Manager|Note|★ Unstar'&&dtexts('.opc-stars-tools button')==='Rendered|Source|Wrap|Copy|⤢ Expand');
     ditem(d2Key).querySelector('.opc-stars-expand')?.click();await sleep(30);
-    const dlayer=pop.querySelector('.opc-stars-expanded'),dpanel=dlayer?.querySelector('.opc-stars-expanded-panel')?.getBoundingClientRect(),dlist=pop.querySelector('.opc-stars-panel').getBoundingClientRect();
-    record('desktop: ⤢ Expand opens a large panel over the list, wider and taller than it ['+JSON.stringify(dpanel&&[Math.round(dpanel.width),Math.round(dpanel.height),Math.round(dlist.width),Math.round(dlist.height)])+']',
-      !!dlayer&&dpanel.width>dlist.width&&dpanel.height>dlist.height&&dlayer.querySelector('.opc-stars-reader .inspector-md-rendered p')?.textContent==='D2 answer five');
+    const dlayer=dbigHost.querySelector('.opc-stars-expanded'),dpanel=dlayer?.querySelector('.opc-stars-expanded-panel')?.getBoundingClientRect(),dlist=pop.querySelector('.opc-stars-panel').getBoundingClientRect();
+    record('desktop: ⤢ Expand opens a large panel over the page, wider than the pane ['+JSON.stringify(dpanel&&[Math.round(dpanel.width),Math.round(dpanel.height),Math.round(dlist.width),Math.round(dlist.height)])+']',
+      !!dlayer&&!dbigHost.hidden&&dpanel.width>dlist.width&&dlayer.querySelector('.opc-stars-reader .inspector-md-rendered p')?.textContent==='D2 answer five');
     if(dlayer){
       dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
-      record('desktop: Escape closes the Expand view first, the list stays open',!pop.querySelector('.opc-stars-expanded')&&!pop.hidden&&ditem(d2Key)?.dataset.open==='true');
-      ditem(d2Key).querySelector('.opc-stars-expand').click();await sleep(20);pop.querySelector('.opc-stars-expanded').click();await sleep(20);
-      record('desktop: a press outside the Expand panel closes it alone',!pop.querySelector('.opc-stars-expanded')&&!pop.hidden);
+      record('desktop: Escape closes the Expand view alone, the list stays as it was',!dbigHost.querySelector('.opc-stars-expanded')&&dbigHost.hidden&&rect(pop).width>200&&ditem(d2Key)?.dataset.open==='true');
+      ditem(d2Key).querySelector('.opc-stars-expand').click();await sleep(20);dbigHost.querySelector('.opc-stars-expanded').click();await sleep(20);
+      record('desktop: a press outside the Expand panel closes it alone',!dbigHost.querySelector('.opc-stars-expanded')&&dbigHost.hidden&&rect(pop).width>200);
     }else record('desktop: Escape and a press outside (no Expand view to close)',false);
     await reviewNotes(dw,pop,DS,'desktop');
     await scrollEntries(dw,pop,DS,'desktop');
@@ -796,9 +872,9 @@
     ditem(d2Key).querySelector('.opc-stars-show').click();
     await until(()=>dapi.state.session?.uuid===u2&&!dapi.state.loading&&de('history-events').querySelector('.reveal-flash'),'desktop jump').catch(e=>{throw new Error(e.message+' '+JSON.stringify({uuid:dapi.state.session?.uuid,loading:dapi.state.loading,notice:de('sessions-notice')?.textContent,status:de('history-status')?.textContent,rows:dapi.state.rows.size,viewOnly:dapi.state.viewOnly,errors:deskFixture.errors,req:deskFixture.requests.filter(u=>/events|item-stars/.test(u)).slice(-6)}));});await sleep(300);
     const dflash=[...de('history-events').querySelectorAll('.reveal-flash')];
-    check('desktop: Show in conversation opens the other Manager view only at exactly the starred row, with no target action (no hello) '+
+    check('desktop: Show in conversation opens the other Manager view only at exactly the starred row, with no target action (no hello), the pane staying with its entry open '+
       JSON.stringify({hellos:hellos.length,viewOnly:dapi.state.viewOnly,flashed:dflash.map(n=>n.querySelector('.event-prose')?.textContent),ribbon:de('ribbon-session').textContent}),
-      pop.hidden&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&dflash[0].querySelector('.event-prose')?.textContent.trim()==='D2 answer five'&&
+      rect(pop).width>200&&ditem(d2Key)?.dataset.open==='true'&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&dflash[0].querySelector('.event-prose')?.textContent.trim()==='D2 answer five'&&
       /· view only$/.test(de('ribbon-session').textContent));
     de('history-reload').click();await until(()=>!dapi.state.loading&&drow('D2 message 129'),'reload');await sleep(300);
     check('desktop: Reload of that view-only conversation still targets nothing ['+hellos.length+']',hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2);
