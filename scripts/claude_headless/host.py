@@ -3157,6 +3157,9 @@ class Host:
             identity = binary_identity(CLI)
         except Exception:
             identity = None
+        if identity is None:
+            self.stdio_proof = {'ok': False, 'reason': 'installed binary identity is unavailable', 'identity': None}
+            return self.stdio_proof
         if self.stdio_proof is None or self.stdio_proof.get('identity') != identity:
             try:
                 verdict = await asyncio.wait_for(self.stdio_probe(CLI), STDIO_PROBE_BUDGET_SECONDS)

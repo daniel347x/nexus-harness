@@ -72,7 +72,7 @@ async def _dispose(process):
 #   id=opc@stdio_probe.probe,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Credential-free 60 s FIFO/file transport check through channels.spawn: isolated home and no user/tools/MCP, correlated initialize/get_settings/end_session replies and exit. Failure returns a reason, cleans only its exact owned PID and never refuses native work; no version decision.,
+#   comment=Credential-free 60 s FIFO/file check through channels.spawn: isolated home, no user/tools/MCP, correlated initialize/get_settings/end_session and exit. Failure or interruption cleans only its owned PID; even a cleanup error returns a negative verdict, never a native-work refusal or version rule.,
 # ]
 async def probe(cli, budget=PROBE_BUDGET_SECONDS):
     """Return {ok, reason}; isolated protocol messages only, with no auth or model call and no version policy."""
@@ -109,14 +109,22 @@ async def probe(cli, budget=PROBE_BUDGET_SECONDS):
     except Exception as error:
         return {'ok': False, 'reason': f'its stdio check could not run ({type(error).__name__})'}
     finally:
+        cleanup_error = None
         if tail_task is not None:
             tail_task.cancel()
             await asyncio.gather(tail_task, return_exceptions=True)
         try:
             if process is not None:
                 await _dispose(process)
+        except Exception as error:
+            cleanup_error = type(error).__name__
         finally:
             if lock_fd is not None:
-                os.close(lock_fd)
+                try:
+                    os.close(lock_fd)
+                except OSError as error:
+                    cleanup_error = type(error).__name__
             if home is not None:
                 shutil.rmtree(home, ignore_errors=True)
+        if cleanup_error is not None:
+            return {'ok': False, 'reason': f'its stdio check cleanup could not finish ({cleanup_error})'}

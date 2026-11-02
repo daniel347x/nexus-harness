@@ -62,11 +62,29 @@ artifact or authority to send. Never pass `cc-UUID` through OpenCode's fuzzy `se
 
 ### Kernel-channel transport
 
-Production launches use pipes unless the host has a successful stdio proof. The internal
-`Host(stdio_proof={"ok": true})` injection exercises the channel lane; it is not an operator setting
-or a command-line switch. Without that proof, argv, environment, account, permission policy and
-pipe behavior are unchanged. A channel preparation failure before spawn also falls back to pipes,
-with `channels_off_reason`; a possible child is never replaced by a fallback launch.
+Before every fresh launch, fork or same-UUID resume, the host compares the installed CLI's
+**binary identity** (resolved target, size and modification time), never its version string. At
+the first launch in a host, and whenever that identity changes, it automatically checks FIFO/file
+stdio on an isolated scratch home: no login, no user message, no tools or MCP, and therefore no
+model call or quota. The check uses the same channel spawner, requires correlated initialize,
+get_settings and end_session replies plus process exit, and removes its own files/process. Its
+60-second budget bounds only this side check, not the launched session's work.
+
+A passing verdict selects channels. Failure, timeout or an unavailable check selects today's
+pipes **without refusing launch**. The verdict is held in memory for that binary identity; a new
+host proves again. No version pin, allowlist, persistent proof key, background probe or human step.
+`health.stdio_proof` exposes the current verdict/reason/identity. A failed identity gets one
+existing incident addressed to Dan; that alert is not a launch or recovery gate. Each fallback
+generation keeps `channels_off_reason`, which `oc.sh claude` and `oc.sh seat` info/wait disclose
+in one line: warm reboot is unavailable for that generation and a host restart interrupts it.
+Wait prints that line once per watch, not every polling lap.
+
+The lane is fixed for a generation: a later verdict changes future launches only and never ends
+or relabels an existing channels process. Argv, environment, cwd, model, account and permission
+policy do not depend on the lane. A channel preparation failure **before** spawn also takes pipes;
+a possible child is never replaced by a fallback launch. Synthetic hosts with a test builder or
+auth check skip the real probe and keep pipes, unless handed the existing internal
+`Host(stdio_proof={"ok": true})` injection; neither is an operator setting or command-line switch.
 
 A channel generation carries `channels: 1`. In its private run directory, fd 0 is `stdin.fifo`
 (0600), opened **O_RDWR by the CLI** so disappearance of the host cannot deliver EOF. Its capacity
