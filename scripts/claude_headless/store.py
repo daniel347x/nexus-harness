@@ -145,7 +145,7 @@ class RowSetCounters:
 #   id=opc@ClaudeEventStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Private append-only native bytes with durable event cursors and exact send receipts; stream ends and task-input indexes commit with their events after raw fsync; old task generations back-fill only on lookup; independent alarms and observations retain exact obligations without session holds; batch() commits each native read once and only then updates session-record and row-health caches.,
+#   comment=Private append-only native bytes with durable event cursors and exact send receipts; raw fsync precedes each read batch and its committed caches. Session inventories omit undecodable rows without changing their bytes while exact lookup still raises; independent alarms and observations retain exact obligations.,
 # ]
 class Store:
     def __init__(self, root):
@@ -233,6 +233,7 @@ class Store:
         # the first cached_sessions() (the host's, at open) and changed only when a record write commits. None = not
         # filled yet, or dropped by a failed write or a rollback (the next read decodes the table again).
         self.session_cache = None
+        self.unreadable_sessions = {}  # in-memory inventory only; exact lookups never substitute a record
         migrate_at = time.monotonic()
         self.migrate(indexing)
         migrate_ms = (time.monotonic() - migrate_at) * 1000
@@ -250,7 +251,7 @@ class Store:
     #   id=opc@Store.migrate,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One-time store upgrade on open, journaled in meta (migration_unit2) and the service log: the events_by_session index and old records' result copies moved into results rows; a record it cannot read is left as it is, never a failed start.,
+    #   comment=One-time store upgrade on open, journaled in existing meta and the service log: index and old result copies move to their rows; invalid UTF-8, JSON or non-object records are read as bytes and left untouched, never a failed start.,
     # ]
     def migrate(self, indexing):
         """One-time store upgrades, journaled in ``meta`` and the service log: the events index (built on first open)
@@ -259,11 +260,11 @@ class Store:
         for the result copies; a second open finds nothing to do."""
         self.migrate_rows()
         started, moved = time.monotonic(), 0
-        rows = self.db.execute("SELECT sid, record FROM sessions WHERE record LIKE '%\"result_identities\"%' "
+        rows = self.db.execute("SELECT sid, CAST(record AS BLOB) FROM sessions WHERE record LIKE '%\"result_identities\"%' "
                                "OR record LIKE '%\"synthetic_results\"%'").fetchall()
         for sid, text in rows:
             try:
-                record = json.loads(text)
+                record = self.decode_session(text)
                 if not isinstance(record, dict) or not {'result_identities', 'synthetic_results'} & set(record):
                     continue
                 for identity in record.pop('result_identities', None) or []:
@@ -425,7 +426,10 @@ class Store:
         if table == 'sessions':
             if sid in self.dirty:
                 return json.loads(json.dumps(self.dirty[sid], ensure_ascii=False))
-            row = self.db.execute('SELECT record FROM sessions WHERE sid=?', (sid,)).fetchone()
+            # A bad TEXT cell must fail here, not in sqlite's implicit UTF-8 conversion while an
+            # inventory is being fetched. decode_session is also strict for BLOB-stored UTF-16 JSON.
+            row = self.db.execute('SELECT CAST(record AS BLOB) FROM sessions WHERE sid=?', (sid,)).fetchone()
+            return self.decode_session(row[0]) if row else None
         else:
             column = 'mid' if table == 'receipts' else 'rid'
             row = self.db.execute(f'SELECT body FROM {table} WHERE sid=? AND {column}=?',
@@ -449,20 +453,47 @@ class Store:
             raise
         self.cache_sessions([(sid, data)])
 
+    @staticmethod
+    def decode_session(text):
+        """A session is a UTF-8 JSON object, never an invented replacement for damaged bytes."""
+        record = json.loads(text.decode('utf-8') if isinstance(text, bytes) else text)
+        if not isinstance(record, dict):
+            raise ValueError('session record is not a JSON object')
+        return record
+
+    # @beacon[
+    #   id=opc@Store.session_records,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Read session cells as bytes so one invalid UTF-8 or JSON value cannot fail an inventory; remember only its UUID/error in memory, omit it, and never write a replacement. Exact get remains strict.,
+    # ]
+    def session_records(self):
+        """Decode inventory rows independently; unreadable_sessions is diagnostics, not record authority."""
+        self.unreadable_sessions = {}
+        for sid, raw in self.db.execute('SELECT sid, CAST(record AS BLOB) FROM sessions'):
+            try:
+                text = raw.decode('utf-8')
+                record = self.decode_session(text)
+            except (ValueError, TypeError, RecursionError) as error:
+                self.unreadable_sessions[sid] = type(error).__name__
+                continue
+            yield sid, record, text
+
     def sessions(self):
-        records = {row[0]: row[1] for row in self.db.execute('SELECT sid, record FROM sessions')}
-        records.update({sid: json.dumps(record, ensure_ascii=False) for sid, record in self.dirty.items()})
-        return [json.loads(text) for text in records.values()]
+        """Fresh decoded inventory, including the open batch, but no stand-ins for unreadable rows."""
+        records = {sid: record for sid, record, _ in self.session_records()}
+        records.update({sid: json.loads(json.dumps(record, ensure_ascii=False)) for sid, record in self.dirty.items()})
+        return list(records.values())
 
     # @beacon[
     #   id=opc@Store.cached_sessions,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The session records from memory (list, the orphan recheck, the five-hour notice's Manager): what sessions() would decode, in its order with the open batch overlaid, filled once and changed only by committed record writes; choose with the cached record, hand out Store.fresh copies.,
+    #   comment=Decoded session records from memory for list/orphan/notice reads, in document order with the open batch overlaid; fill once through per-row byte decoding, omit damaged rows without changing them, then update only from committed writes; hand out fresh copies.,
     # ]
     def cached_sessions(self):
-        """Every session record as ``(sid, record, text)``: what :meth:`sessions` would decode, in the same order and
-        with the open batch's records overlaid, from memory instead of decoding the whole table.
+        """Every decodable session record as ``(sid, record, text)``: what :meth:`sessions` would decode, in the same
+        order with the open batch overlaid. Undecodable rows remain untouched and named in unreadable_sessions.
 
         ``record`` is the cache's own object (mid-batch, the writer's): choose with it, never change it or hand it
         out; ``Store.fresh(record, text)`` is the copy to hand out (``text``, its committed JSON, is None for a record
@@ -470,8 +501,7 @@ class Store:
         committed record write changes it (:meth:`put`, :meth:`batch`), and a failed write or a rollback drops it so
         the next call decodes the table as it now is."""
         if self.session_cache is None:
-            self.session_cache = {sid: (json.loads(text), text)
-                                  for sid, text in self.db.execute('SELECT sid, record FROM sessions')}
+            self.session_cache = {sid: (record, text) for sid, record, text in self.session_records()}
         if not self.dirty:
             return [(sid, record, text) for sid, (record, text) in self.session_cache.items()]
         entries = dict(self.session_cache)

@@ -49,6 +49,7 @@ import math
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1554,7 +1555,7 @@ def validate_warm_options(parser, args):
 #   id=opc@claude_restart_main,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One command family for warm/guarded restart and same-ID status/recover; validates warm grammar before effects, reports retained health continuity and failed-start recovery without a Manager turn; guarded follow-up remains outside the physical lock.,
+#   comment=One command family for warm/guarded restart and same-ID status/recover; validates warm grammar before effects and reports retained continuity or in-flight operation facts on refusal without claiming no earlier stop; guarded follow-up remains outside the physical lock.,
 # ]
 def main(argv=None) -> int:
     parser = build_parser()
@@ -1688,7 +1689,7 @@ def main(argv=None) -> int:
         report['prompt_preflight'] = prepared
     except RestartRefused as error:
         report = getattr(error, 'report', None) or unadmitted_receipt(operation_id, args, policy, error)
-        print(f'REFUSED - no host signal; retained partial effects matter: {error}', file=sys.stderr)
+        print(f'REFUSED - inspect recorded effects: {error}', file=sys.stderr)
         exit_code = CANCELLED_EXIT if report.get('requested_transition') == 'cancelled' else REFUSED_EXIT
     except RestartError as error:
         report = getattr(error, 'report', None) or unadmitted_receipt(operation_id, args, policy, error)
@@ -1735,16 +1736,22 @@ def main(argv=None) -> int:
     return exit_code
 
 
+# @beacon[
+#   id=opc@unadmitted_restart_receipt,
+#   slice_labels=opc-basic,opc-claude-restart,
+#   kind=ast,
+#   comment=Truth for an unadmitted request: its own effects stay empty, but a refused warm/recover also reads the unfinished recorded operation for operator reporting. Read-only observation never starts, signals, retries or changes either operation.,
+# ]
 def unadmitted_receipt(operation_id, args, policy, error):
-    """Machine truth for initial refusal/storage/transport failures before recipe admission."""
-    from .restart_state import commands
+    """Before-admission truth for this request, plus any in-flight operation's independent recorded facts."""
+    from .restart_state import commands, physical_pending, read_operations, read_receipt
     request = {'kind': 'account_switch' if args.account else 'restart', 'account': args.account,
         'close_idle': args.close_idle, 'manager': policy, 'notify': bool(args.notify_manager),
         'namespace': {'state_root': str(args.state_root) if args.state_root else None,
                        'socket_path': str(args.socket_path) if args.socket_path else None}}
     if args.warm:
         request['mode'] = 'warm'
-    return {'schema': 'claude-restart/1', 'operation_id': operation_id, 'admitted': False,
+    result = {'schema': 'claude-restart/1', 'operation_id': operation_id, 'admitted': False,
         'request': request, 'phase': 'waiting', 'requested_transition': 'refused',
         'service': {'state': 'unchecked'}, 'manager': {'policy': policy['policy'], 'state': 'not_requested'},
         'notice': {'status': 'not_scheduled'}, 'publication': {'status': 'not_requested'}, 'effects': [],
@@ -1752,6 +1759,19 @@ def unadmitted_receipt(operation_id, args, policy, error):
         'retry': {'classification': getattr(error, 'classification', 'permanent'),
                   'safe_pre_stop_retry': getattr(error, 'safe_pre_stop_retry', False), 'reason': str(error)},
         'commands': commands(operation_id, request)}
+    if args.warm:
+        from .host import STATE_ROOT
+        root = args.state_root or STATE_ROOT
+        try:
+            records = sorted(read_operations(root), key=lambda r: r['operation_id'] != operation_id)
+            active = next((r for r in records if physical_pending(r)), None)
+            if active is not None:
+                observed = read_receipt(root, active['operation_id'])
+                if observed is not None:
+                    result['in_flight'] = observed  # output only; neither recipe nor a new journal field
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            pass  # no observation is UNKNOWN, never proof that nobody else stopped the host
+    return result
 
 
 if __name__ == "__main__":

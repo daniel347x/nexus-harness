@@ -203,8 +203,10 @@ def recovery_escalations(store, record, recovery):
 
 
 def escalation(record, category):
-    """Human-owned auth/quota/transport qualification alerts go to Dan; task-specific alerts keep their owner."""
-    target = ('Dan' if record.get('role') == 'Manager' or category in ('auth', 'financial_entitlement', 'quota_halt', 'stdio_probe_failed')
+    """Unknown-record and human-owned transport/auth alerts go to Dan; readable tasks keep their owner."""
+    unknown = record is None
+    record = record or {}
+    target = ('Dan' if unknown or record.get('role') == 'Manager' or category in ('auth', 'financial_entitlement', 'quota_halt', 'stdio_probe_failed')
               else 'owning_conductor')
     return {'status': 'pending', 'target': target,
             'owning_conductor': record.get('owning_conductor'), 'parent': record.get('parent'),
@@ -231,9 +233,21 @@ class Supervisor:
         from .quota_wake import QuotaWake
         self.quota_wake = QuotaWake(host, clock)
 
+    # @beacon[
+    #   id=opc@Supervisor.incident,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=The single incident feed and stable-key dedupe; attention updates a real session only. An unreadable UUID uses record=None plus sid, keeps generation unknown, alerts Dan, and can never save a stand-in over damaged bytes.,
+    # ]
     def incident(self, record, category, handler='retain', source_cursor=None, mids=None,
-                 detail=None, attention=False, key=None):
-        sid, gen = record['native_uuid'], record['generation']
+                 detail=None, attention=False, key=None, *, sid=None):
+        """record=None names an undecodable row: persist the incident, never a replacement session."""
+        if record is None:
+            if sid is None:
+                raise ValueError('an incident without a record requires its UUID')
+            gen = None
+        else:
+            sid, gen = record['native_uuid'], record['generation']
         key = key or hashlib.sha256(json.dumps([gen, category, source_cursor, mids], sort_keys=True).encode()).hexdigest()
         existing = self.store.get('incidents', sid, key)
         if existing:
@@ -246,7 +260,7 @@ class Supervisor:
         cursor = self.store.event(sid, gen, 'incident', body)
         body['cursor'] = cursor
         self.store.put('incidents', sid, body, key)
-        if attention:
+        if attention and record is not None:
             ids = record.setdefault('pending_escalations', [])
             if key not in ids:
                 ids.append(key)

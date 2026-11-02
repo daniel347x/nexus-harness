@@ -3,6 +3,7 @@ import asyncio
 import base64
 from collections import deque
 from datetime import datetime, timezone
+import errno
 import fcntl
 import gc
 import hashlib
@@ -621,13 +622,27 @@ class NativeSession:
             self.record.update(stored)
             self.pending = set(stored.get('pending_message_uuids') or [])
 
+    # @beacon[
+    #   id=opc@NativeSession.failed_storage,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Pause channel parsing without losing unread bytes; a real ENOSPC or SQLITE_FULL becomes the existing SpaceExhausted type even before the root tick, so positive space releases it. Other storage errors and the pipe lane keep their existing explicit release.,
+    # ]
     def failed_storage(self, error):
+        """Record the storage failure; only proved channel disk-full errors join automatic release."""
         if self.on_channels:
             self.process.pause()  # retain every unread byte; release rewinds to committed stream ends
         if not self.infrastructure_error:
             self.record['state_before_infrastructure_error'] = self.record.get('state')
             self.record['infrastructure_error_at'] = time.time()
-        self.infrastructure_error = type(error).__name__
+        code = getattr(error, 'sqlite_errorcode', None)
+        full = (isinstance(error, channels.SpaceExhausted) or getattr(error, 'errno', None) == errno.ENOSPC
+                or (isinstance(code, int) and code & 0xff == sqlite3.SQLITE_FULL))
+        if self.on_channels and full:
+            self.channel_space_loss = True
+            self.infrastructure_error = channels.SpaceExhausted.__name__
+        else:
+            self.infrastructure_error = type(error).__name__
         self.record['infrastructure_error'] = self.infrastructure_error
         self.record['state'] = 'infrastructure_error'
         try:
@@ -1998,7 +2013,7 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open/reconstruct the exclusive Store and row seeds, retain an in-memory automatic binary stdio proof (test builders/auth checks stay on pipes unless injected) and tail/shutdown/account state; recover frozen retirements without binding early.,
+    #   comment=Open/reconstruct the exclusive Store and row seeds; omit undecodable session bytes with one detached escalation and warm-uncertain UUID, never a stand-in record. Retain binary stdio proof and tail/shutdown/account state; recover frozen retirements without binding early.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
@@ -2038,7 +2053,7 @@ class Host:
         self.stdio_warned = set()  # warning dedupe only; launch verdicts are never read from Store
         self.stopping, self.shutdown_task = False, None
         self.channel_tail_task = None
-        self.disk_full_sessions = set()  # only sessions this host's zero-space tick flipped
+        self.disk_full_sessions = set()  # typed channel disk-full failures, whether their write or the tick noticed first
         self.warm = {'adopted': [], 'ended': [], 'pipe': [], 'uncertain': []}  # health.warm: what this start found
         self.adopted_starts = []  # built by reconstruction, which has no loop; adoption.start runs them
         self.list_cursor_scope = secrets.token_hex(16)  # An old host's cursor cannot resume on its replacement.
@@ -2080,6 +2095,11 @@ class Host:
         # separate reconstruction_failed marker; the next record never shares that transaction.
         stream_ends_before = self.store.db.execute('SELECT COUNT(*) FROM stream_ends').fetchone()[0]
         reconstruct_at = time.monotonic()
+        for sid, error in self.store.unreadable_sessions.items():
+            self.warm['uncertain'].append('cc-' + sid)
+            self.supervisor.incident(None, 'reconstruction_failed', 'escalate', attention=True, sid=sid,
+                key='undecodable-session-record', detail={'reason': 'session record cannot be decoded: ' + error,
+                    'execution_action': 'none; bytes untouched; repair the row so a compatible host can adopt it'})
         for _, stored, text in self.store.cached_sessions():
             record = self.store.fresh(stored, text)  # never mutate the committed record cache before commit
             try:
@@ -3457,9 +3477,10 @@ class Host:
     #   id=opc@Host.channel_storage_tick,
     #   slice_labels=opc-basic,opc-claude-restart,
     #   kind=ast,
-    #   comment=One statvfs per one-second lifecycle tick: exactly zero available bytes pauses live channel readers through failed_storage, with unknown native loss; positive space releases only sessions this tick flipped and retries a failed release on the next tick.,
+    #   comment=One statvfs per one-second lifecycle tick: zero available bytes pauses live channel readers with unknown loss; positive space releases typed SpaceExhausted failures whether the tick or a native read/write noticed full storage first, retrying a failed release on the next tick.,
     # ]
     def channel_storage_tick(self):
+        """Observe zero space once per root; release only the existing typed channel disk-full failures."""
         volume = os.statvfs(self.root)
         empty = volume.f_bavail * volume.f_frsize == 0
         for sid, session in list(self.sessions.items()):

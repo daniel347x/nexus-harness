@@ -141,11 +141,13 @@ On a storage failure channel readers pause. `clear_infrastructure_error` rewinds
 committed checkpoints, so an uncommitted suffix is parsed normally, without skipping bytes or
 replaying input. The existing one-second lifecycle tick makes one `statvfs` call on the state
 root. At **zero** available bytes it marks live channel sessions infrastructure-error, with
-native output loss length unknown. When space returns it automatically journals and releases
-only those failures it marked, sets protocol attention and takes one native readback. Freeing
+native output loss length unknown. An ENOSPC or SQLite full-disk error noticed by a channel write
+or read first carries the same `SpaceExhausted` type. When space returns the tick automatically
+journals and releases these typed failures, sets protocol attention and takes one native readback. Freeing
 space is the only human step. There is no reserve threshold, launch gate, truncation or rotation.
-A fill-and-free wholly between ticks or during a host gap is not detected; a missing native
-reply may need a readback or steer. Native transcripts and tools' files are not removed.
+A fill-and-free wholly between ticks or during a host gap is not detected. The same holds if the
+disk cannot persist the flip, the host dies, and space is freed in the gap; a missing native reply
+may need a readback or steer. Native transcripts and tools' files are not removed.
 
 SIGTERM stops the listener and new mutating admissions, leaves responses in channel files, and
 drains already admitted writer frames and transport buffers for at most 30 seconds. A stuck
@@ -192,6 +194,7 @@ protocol question, never a fixture edit; the fixture is never regenerated.
 | Witness gone, UUID lock free | The same session object with exit already known: the normal loop parses to end of file and exit runs the normal path into the classifier. The code is `exit_code: null, exit_code_unknown: true`. A reused PID counts as gone and is never touched. |
 | No `channels` (pipes, or from before channels) | Today's reconstruction, then the classifier once exit is proved. Reported as pipe, interrupted, never adopted. A Manager on pipes gets no automatic continue. |
 | Unknown `channels`, identity mismatch or an exception, witness alive | `ownership_unknown` and one `adoption_failed` escalation naming the reason and PID. **Nothing else is written:** no gap row, receipt change or cleared marker, no signal, no second writer. The host always starts. |
+| Session row is invalid UTF-8/JSON, or JSON but not an object | Its bytes stay untouched and the row is omitted from inventories. The host starts and names the UUID once in an escalation to Dan and `health.warm.uncertain`; exact lookup and launch on that UUID still raise. Repairing the row lets a compatible host adopt its live child. No substitute session record is saved. |
 | Witness gone, UUID lock held | The same, until the orphan recheck finds the lock free and takes the ended path. |
 | Witness gone, lock free, raw missing or shorter than its stream end, or a protocol this host cannot read | `protocol_attention` and the reconcile route: escalated, never an empty-history genesis, never a blind replay. |
 | Frozen by an observer retirement (`observation_transition` set, `/proc` state `T`) | Stays out of `host.sessions` for `recover_frozen_retirements`, then the ended path once it exits. Set but not frozen: the transition is cleared, its rows stay as evidence, and it is adopted. |
@@ -867,6 +870,9 @@ viable starter stays **starting** without a startup death deadline or kill. If s
 the command exits nonzero and the log/pop-up says **host not ready; sessions wait at their next
 tool call**, with `<state-root>/service.log` and the same-ID recover command. Fix startup or
 restore a host with the channel reader, then recover that operation; do not queue a new restart.
+A recover or second warm refused during an unfinished operation reports that recorded operation's
+effects, service state and status/recover commands. Its own empty effects do not mean the old host
+was never signalled or replaced.
 
 Host-code changes normally use `--warm`. A Claude Code binary update alone needs no host
 restart: future processes use it and the automatic binary probe chooses channels or pipes.

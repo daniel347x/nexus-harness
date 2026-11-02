@@ -169,10 +169,17 @@ def envelope(record, *, admitted=True, episode=None, public=False):
 #   id=opc@claude_restart_warm_outcome,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=One warm operator report for command and popup: retained health ID counts and exception paths with prominent partial continuity or host-not-ready/log/same-ID recover instructions; never a Manager follow-up claim.,
+#   comment=One warm command/popup report from retained facts: an unadmitted competing request displays the in-flight operation's recorded effects and service state, not its own empty effects; preserve continuity counts and same-ID recovery without a Manager follow-up claim.,
 # ]
 def warm_outcome_text(result):
-    """Operator words from retained health facts, never guessed continuity or a Manager turn."""
+    """Operator words from the recorded operation, not a refused observer's empty effect list."""
+    lines = []
+    active = result.get('in_flight')
+    if result.get('admitted') is False and isinstance(active, dict):
+        lines.append('This request was refused; observing recorded operation ' + active['operation_id'] + '.')
+        effects = sorted({str(e.get('kind')) for e in active.get('effects') or [] if e.get('kind')})
+        lines.append('Recorded effect intents/outcomes: ' + (', '.join(effects) or 'none recorded') + '.')
+        result = active
     operation_id = result['operation_id']
     service = result.get('service') or {}
     warm = result.get('warm', service.get('warm'))
@@ -180,11 +187,14 @@ def warm_outcome_text(result):
             all(isinstance(sid, str) for sid in warm[key]) for key in ('adopted', 'ended', 'pipe', 'uncertain')):
         warm = None
     commands_ = result.get('commands') or {}
-    lines = []
-    if result.get('requested_transition') in ('refused', 'cancelled') and not any(
+    if result.get('admitted') is False:
+        lines.append('This request was not admitted; its empty effects do not establish the current host state.')
+    elif result.get('requested_transition') in ('refused', 'cancelled') and not any(
             effect.get('kind') == 'host_signal' for effect in result.get('effects') or []):
         lines.append('Warm restart stopped before any host signal; original host was not replaced.')
     elif service.get('state') != 'ready':
+        if service.get('state') == 'starting':
+            lines.append('Replacement still starting; its recorded effects are retained.')
         root = ((result.get('request') or {}).get('namespace') or {}).get('state_root')
         log = str(Path(root).expanduser() / 'service.log') if root else (
             '~/.local/state/opencode-companion/claude-headless/service.log')
