@@ -279,6 +279,20 @@ class Route(unittest.TestCase):
         self.assertEqual(connection.getresponse().status, 403)
         connection.close()
 
+    def test_a_long_turn_goes_whole_and_past_the_limit_is_a_plain_refusal(self):
+        turn = 'x' * (2 * 1024 * 1024)  # far past a note's 32 KiB crop
+        self.assertEqual(self.post({**self.good(), 'user': turn})[0], 200)
+        self.assertEqual(self.calls[-1][1], turn, 'nothing on this route cuts the text')
+        connection = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=10)
+        connection.putrequest('POST', '/api/note-writer')
+        connection.putheader('Content-Type', 'application/json')
+        connection.putheader('Content-Length', str(note_writer.BODY_LIMIT + 1))
+        connection.endheaders()
+        response = connection.getresponse()
+        self.assertEqual((response.status, json.loads(response.read())['status']), (413, 'body-limit'))
+        connection.close()
+        self.assertEqual(len(self.calls), 1)
+
     def test_writer_errors_keep_their_code_and_words(self):
         self.answer = note_writer.WriterError(409, 'switching', 'a Claude account switch is in progress; try again once it settles')
         self.assertEqual(self.post(self.good()), (409, {'schemaVersion': 1, 'status': 'switching',

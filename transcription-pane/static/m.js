@@ -1589,7 +1589,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMakeRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, ● read, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the ● after it shows only on a Manager conversation's finished reply (paintRead: ● red unread, ○ dim read, one tap toggling its round), sized like the ☆ so the head never grows, its twin made here for the reply's bottom right (placeReadEnd); the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row),
+  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, ● read, ↩ reply: phoneReply, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the ● after it shows only on a Manager conversation's finished reply (paintRead: ● red unread, ○ dim read, one tap toggling its round), sized like the ☆ so the head never grows, its twin made here for the reply's bottom right (placeReadEnd); the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row),
   // ]
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
@@ -1610,7 +1610,11 @@ const phoneManager = (() => {
     row.read=globalThis.opcMarks ? readDot('m-read') : null;
     row.readEnd=row.read ? readDot('m-read m-read-end') : null;
     row.readRoom=row.readEnd ? element('span',undefined,'m-read-room') : null; row.readRoom?.append(row.readEnd);
-    row.head.append(row.role,row.time,...(row.addNote ? [row.addNote] : []),...(row.star ? [row.star] : []),...(row.read ? [row.read] : []),row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
+    // ↩ reply to this turn (reply.js): the reply view over the whole screen, no star needed; lit while it has a reply waiting (paintReply).
+    row.reply=globalThis.opcReply ? element('button','↩','m-reply') : null;
+    if (row.reply) { row.reply.type='button'; row.reply.hidden=true; row.reply.title='Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn'; row.reply.setAttribute('aria-label','Reply to this message');
+      row.reply.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReply(chat,row.event); }); }
+    row.head.append(row.role,row.time,...(row.addNote ? [row.addNote] : []),...(row.star ? [row.star] : []),...(row.read ? [row.read] : []),...(row.reply ? [row.reply] : []),row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
     // Its note, under the head (shown only while it has one).
     row.note=globalThis.opcItemStars?.noteLine?.(()=>row.event?.star,noteHint,'m-note') || null;
     chat.rows.set(key,row); return row;
@@ -1659,6 +1663,23 @@ const phoneManager = (() => {
   function toggleRead(row) {
     const chat=shown(), reads=roundReads(chat), key=row.event?.star?.key, entry=key && state.readKeys?.get(key);
     if (reads && entry) void reads.set(key,!entry.read);
+  }
+  // @beacon[
+  //   id=opc-pane@phoneReply,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=A message head's ↩ on the phone: reply.js's view on that turn, from its stamped star (key and ref; the store is not involved), in any conversation Chat shows, the Manager's own, a viewed session's or 📦 History; the reply always goes to the selected Manager, and reply.js names the turn's conversation when it is another. The view covers the text box.,
+  // ]
+  function phoneReply(chat, event) {
+    if (!event?.star) return;
+    globalThis.opcReply?.open({star:event.star,who:event.kind === 'user' ? 'user' : 'assistant',speaker:chat.label || 'Manager',time:event.time,
+      title:state.viewing?.title || state.target?.title || '',text:typeof event.text === 'string' ? event.text : ''});
+  }
+  // ↩ shows on a settled message (it has a stamped star, as ☆), gold while that turn has a reply waiting.
+  function paintReply(row) {
+    if (!row?.reply) return;
+    const key=row.event?.star?.key, on=row.head && !!key;
+    row.reply.hidden=!on; row.reply.dataset.waiting=String(!!on && opcReply.waiting(key));
   }
   function speakable(event) { return !!globalThis.opcReadAloud && prose(event) && !event.partial && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid || ''); }
   // @beacon[
@@ -1789,6 +1810,7 @@ const phoneManager = (() => {
       if (row.star) opcItemStars.paint(row.star,event.star);
       if (row.note) opcItemStars.paintNote(row.note);
       if (row.addNote) opcItemStars.paintNote(row.addNote);
+      paintReply(row);
       if (row.text !== event.text || row.partial !== !!event.partial) {
         row.body.dataset.partial=String(!!event.partial);
         const source=typeof event.text === 'string' ? event.text : '';
@@ -4683,7 +4705,7 @@ const phoneManager = (() => {
       updatePhoneViewport();  // the screen's size now, then fit
     }
     document.addEventListener('pointerdown',event=>{
-      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-notes, #m-rounds, #m-messages .m-star, #m-messages .m-read, #m-stars, #m-starred')) {
+      if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-notes, #m-rounds, #m-messages .m-reply, #m-messages .m-star, #m-messages .m-read, #m-stars, #m-starred')) {
         // A press on a held control while another is held takes the hold over: its own lift or click now ends it.
         const lift=event.pointerType !== 'mouse' && event.isPrimary && !!event.target.closest('#m-actions > button'), node=event.target.closest('[id]');
         press={blurred:!!press?.blurred,id:event.pointerId,touch:event.pointerType !== 'mouse',lift,x:event.clientX,y:event.clientY,pan:pressPan(),
@@ -5153,7 +5175,7 @@ const phoneManager = (() => {
     };
     for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars','starred','notes'])
       $(action).addEventListener('pointerdown',keepKeyboard);
-    $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star, .m-read')) keepKeyboard(event); });
+    $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star, .m-read, .m-reply')) keepKeyboard(event); });
     // A draft chip, ＋ and a chip's menu: switching drafts with the keyboard up keeps it up, on the same box.
     $('composer').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.dr-row, .dr-menu')) keepKeyboard(event); });
     // After --- follows the selection through the events the box and the document already fire; no polling.
@@ -5165,7 +5187,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, ★ Starred, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred and the ★ tab following the server's item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/★/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end (its pointerdown cancelled, its touch pointerup and click the focusing tap) and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, ★ Starred, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred and the ★ tab following the server's item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), the reply view's layout, host and ↩ chips (reply.js configure, shelf), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/★/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end (its pointerdown cancelled, its touch pointerup and click the focusing tap) and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -5240,6 +5262,16 @@ const phoneManager = (() => {
     // The Edit Note window (note-editor.js; the Programs frame opens it here): the whole visible screen above the keyboard;
     // its RA&S holds the screen awake while it refines and saves, as the text box's RA&S does.
     globalThis.opcNoteEditor?.configure({sheet:true,setup:'Chat → Refine setup (under the text box)',awake:holdScreenAwake});
+    // The reply view (reply.js): the same whole-screen layout; its message is one ordinary draft sent by the ordinary Send, a stopped
+    // Send leaving it on a chip. Its ↩ chips sit at the end of the draft row, and a reply changing repaints the heads' ↩.
+    globalThis.opcReply?.configure({sheet:true,setup:'Chat → Refine setup (under the text box)',prefix:NS+'replies:',host:{
+      target:()=>{ const t=state.target; if (!t) return null; const id=mid(t); return {session:OC_SID.test(id || '') ? 'opencode:'+id : 'claude:'+id,name:t.title || 'the Manager'}; },
+      send(text) {
+        if (!drafts) throw new Error('drafts are unavailable on this page');
+        const d=drafts.stage(text); void paneActivity('send',phoneSend)(true,d.id); return d.id;
+      }}});
+    if (drafts) globalThis.opcReply?.shelf($('drafts'));
+    globalThis.opcReply?.subscribe(()=>{ for (const row of shown()?.rows?.values() || []) paintReply(row); });
     globalThis.opcItemStars?.setContext(()=>{
       const v=state.viewing, t=state.target, index=t ? globalThis.opcManagerOrder?.index?.(...managerNames(t)) : null;
       return v ? {title:v.title,role:v.label,program:v.program || undefined} : t ? {title:t.title || mid(t),role:'Manager',managerSession:index || undefined} : null;

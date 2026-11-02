@@ -272,11 +272,15 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) h3 { font-size: 1.06em; } :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(h4, h5, h6) { font-size: 1em; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(ul, ol) { padding-left: 1.5em; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) blockquote { margin: .6em 0; padding: .1em .8em; border-left: 3px solid #8392aa; color: #cad8ee; }
+/* A quote that opens on a heading (a reply's block, reply.js section) starts at its top, not a heading's distance below it. */
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) blockquote > :is(h1, h2, h3, h4, h5, h6):first-child { margin-top: .2em; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) code { font: .88em/1.45 var(--mono); padding: .1em .3em; border-radius: 3px; background: #0e1219; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) pre { display: block; max-width: 100%; overflow-x: auto; padding: 9px; border: 1px solid var(--line); border-radius: 5px; background: #0e1219; white-space: pre; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) pre code { padding: 0; background: transparent; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: .7em 0; }
-:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(th, td) { padding: 5px 8px; border: 1px solid #627083; }
+/* anywhere permits mid-word wrapping but also one-letter intrinsic widths. Give every column a readable floor;
+   automatic layout still shares the remaining room, and a truly wide table keeps its own horizontal scroller. */
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(th, td) { min-width: 8ch; padding: 5px 8px; border: 1px solid #627083; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) th { background: #303a4a; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) hr { border: 0; border-top: 1px solid #627083; margin: .9em 0; }
 .m-tools > .m-prose { margin: 2px 0 3px; padding: 3px 8px; border-left: 2px solid var(--mid-accent); border-radius: 0 3px 3px 0; background: var(--mid-bg); }
@@ -769,8 +773,19 @@ body.m-tune-open { overflow: hidden; }
 :is(#m-stars, #m-starred) .opc-stars-note { display: flex; align-items: flex-start; gap: 6px; margin-top: 4px; font-size: 14px; line-height: 1.4; color: #ffe3a3; cursor: text; -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
 :is(#m-stars, #m-starred) .opc-stars-note::before { content: '📝'; flex: none; }
 :is(#m-stars, #m-starred) .opc-stars-note-text { flex: 1 1 auto; min-width: 0; }
-:is(#m-stars, #m-starred) .opc-stars-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+:is(#m-stars, #m-starred) .opc-stars-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 8px; }
 :is(#m-stars, #m-starred) .opc-stars-action { min-height: 40px; padding: 6px 10px; font-size: 14px; border-radius: 8px; }
+/* Only the entry's bottom row: compact whole labels plus two thumb-sized icon targets fit 375 px. */
+:is(#m-stars, #m-starred) .opc-stars-actions > button { flex: none; min-height: 44px; padding-inline: 8px; white-space: nowrap; }
+:is(#m-stars, #m-starred) .opc-stars-actions > :is(.opc-stars-more, .opc-stars-collapse) { min-width: 44px; padding-inline: 4px; font-size: 18px; }
+:is(#m-stars, #m-starred) .opc-stars-outgoing { font-size: .85em; }
+/* A native popover stays in its row but paints in the top layer, outside the scroller's clip. */
+:is(#m-stars, #m-starred) .opc-stars-menu { position: fixed; inset: auto; margin: 0; min-width: 160px; max-width: calc(100vw - 16px); padding: 4px;
+  border: 1px solid var(--control-border); border-radius: 10px; background: var(--control); color: inherit; box-shadow: 0 6px 24px #0009; }
+:is(#m-stars, #m-starred) .opc-stars-menu:popover-open { display: flex; flex-direction: column; gap: 4px; }
+:is(#m-stars, #m-starred) .opc-stars-menu button { min-height: 44px; padding: 8px 12px; border: 0; background: transparent; text-align: left; }
+:is(#m-stars, #m-starred) .opc-stars-menu button:active { background: #2d3a4f; }
+:is(#m-stars, #m-starred) .opc-stars-menu .opc-stars-note-delete { color: #ffbdad; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, with the tool view's reading blocks above), the
    toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
 :is(#m-stars, #m-starred) .opc-stars-reading { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-top: 8px; }

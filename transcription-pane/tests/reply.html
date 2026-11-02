@@ -1,0 +1,369 @@
+<!doctype html><meta charset="utf-8"><title>Reply to an earlier turn: the reply view's three phases, its store and its Send (fetch and the page's host stubbed)</title>
+<link rel="stylesheet" href="../static/drafts.css"><link rel="stylesheet" href="../static/note-editor.css"><link rel="stylesheet" href="../static/reply.css">
+<style>body{margin:0;font:14px system-ui}pre{white-space:pre-wrap}</style>
+<div id="row" class="dr-row"></div><pre id="results">running…</pre>
+<script src="../static/vendor/marked.umd.js"></script><script src="../static/vendor/purify.min.js"></script><script src="../static/message-markdown.js"></script>
+<script src="../static/refine-defaults.js"></script><script src="../static/refine-core.js"></script><script src="../static/drafts.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
+<script>
+// reply.js with the real prompts, Refine core and note-editor engine. fetch is stubbed: note-context answers the turn's context, the
+// provider (OpenRouter, for its plain JSON) and /api/note-writer each wait for the check to answer them; the host stands in for the page.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const R=globalThis.opcReply,layer=()=>document.querySelector('.opc-reply'),$=s=>layer()?.querySelector(s),$$=s=>[...(layer()?.querySelectorAll(s)||[])],box=()=>$('textarea'),status=()=>$('.opc-note-status')?.textContent||'';
+  const type=t=>{box().value=t;box().dispatchEvent(new Event('input',{bubbles:true}));},tap=n=>{n.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));n.click();};
+  const json=(c,b)=>new Response(JSON.stringify(b),{status:c,headers:{'Content-Type':'application/json'}}),M=NOTE_WRITER_BLOCK_MARK;
+  const SID='ses_replyTest1',key='item:opencode:'+SID+'@msg_7',star={key,ref:'r1.fresh'},reads=[],models=[],writes=[];
+  const ctx={schemaVersion:1,key,kind:'message',item:'A message from the assistant:\nThe retry bug is fixed. Pricing is open.',history:'[USER]\nWhere are we?',historyBoundaries:[{id:'u',end:19}],historyBytes:20480,after:'[USER]\nThanks.',afterBytes:2048,unavailable:null};
+  let context=()=>json(200,ctx);
+  globalThis.fetch=(url,init={})=>new Promise((resolve,reject)=>{
+    init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});
+    const u=new URL(String(url),location.href);
+    if(u.pathname==='/api/item-stars/note-context'){reads.push(u);Promise.resolve(context()).then(resolve,reject);return;}
+    if(u.pathname==='/api/note-writer'){writes.push({body:JSON.parse(init.body),resolve});return;}
+    if(u.host==='openrouter.ai'){models.push({body:JSON.parse(init.body),resolve});return;}
+    reject(new Error('unexpected '+u));
+  });
+  const cleaned=(n,t)=>models[n].resolve(json(200,{choices:[{finish_reason:'stop',message:{content:t}}]}));
+  const blocks=(t,n=writes.length-1)=>writes[n].resolve(json(200,{schemaVersion:1,text:t}));
+  const reach=async(list,n)=>{for(let i=0;i<200&&list.length<n;i++)await sleep(5);};
+  const sent=[],BREAKS='\n\n---\n\n';let refuse=null,target={session:'opencode:'+SID,name:'Manager-Session-244'};
+  const open=(text='The retry bug is fixed. Pricing is open.')=>R.open({star,who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text});
+  try {
+    localStorage.clear();localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','k');localStorage.setItem('refine_openrouter_model','anthropic/claude-opus-5.5');
+    R.configure({host:{target:()=>target,send(text){if(refuse)throw new Error(refuse);sent.push(text);return 'd1';}}});R.shelf(document.getElementById('row'));
+    // ---- Phase 1: an empty box, the standard Refine
+    check('it opens at once, empty, the box focused, over the text box',open()&&box().value===''&&document.activeElement===box()&&getComputedStyle(layer()).position==='fixed'&&$('.opc-note-title').textContent.startsWith('↩ Replying to Manager’s reply'));
+    check('Phase 1 reads Refine · After --- · RA&B · Blocks; the turn shows; no pills, no card',$('.opc-note-refine').textContent==='Refine'&&$('.opc-note-ras').textContent==='RA&B'&&$('.opc-note-save').textContent==='✍️ Blocks'&&!$('.opc-reply-turn').hidden&&$('.opc-reply-pills').hidden&&$('.opc-reply-card').hidden);
+    check('nothing typed, nothing stored',R.keys().length===0&&!R.waiting(key));
+    type('the pricing bit\n\n---\n\nsloppy words');tap($('.opc-note-after'));await reach(models,1);
+    let u=models[0].body.messages,all=JSON.stringify(u);const q=reads[0];
+    check('After --- is the standard Refine: the turn read by key and ref (no star), its passage, the rest as draft-before, REPLY MODE says instruction, no NOTE MODE',q.searchParams.get('key')===key&&q.searchParams.get('ref')==='r1.fresh'&&
+      all.includes('<replied-turn>')&&all.includes('its INSTRUCTION'.replace('its','his'))&&all.includes('<draft-before>')&&all.includes('<transcription>\\nsloppy words\\n</transcription>')&&!all.includes('NOTE MODE')&&all.includes('<chat-history>'));
+    check('the Refine button waits; After --- reads Cancel',$('.opc-note-after').textContent==='Cancel'&&$('.opc-note-refine').disabled);
+    cleaned(0,'Sloppy words.');await sleep(10);
+    check('its result replaces only that passage; Undo shows',box().value==='the pricing bit\n\n---\n\nSloppy words.'&&!$('.opc-note-undo').hidden);
+    tap($('.opc-note-undo'));check('Undo puts it back, Redo returns it',box().value.endsWith('sloppy words')&&$('.opc-note-undo').textContent==='Redo');tap($('.opc-note-undo'));
+    check('the words are kept on this device',JSON.parse(localStorage.getItem('pane_replies_v1:'+key)).instruction.text.endsWith('Sloppy words.')&&R.waiting(key)&&document.querySelector('.opc-reply-chip'));
+    // ---- Phase 2: the blocks
+    type('pricing and the retry');tap($('.opc-note-save'));await reach(writes,1);
+    const w=writes[0].body;
+    check('Blocks: the sealed call with the reply prompt; his instruction as the existing text; the box stays his; Stop Claude',w.system.includes('THIS TIME THE BLOCKS ARE FOR A REPLY')&&w.system.includes(M)&&w.user.includes('<existing-note>\npricing and the retry\n</existing-note>')&&
+      w.user.includes('following Dan\'s instruction')&&w.user.includes('<subject>\nA message from the assistant:')&&!box().readOnly&&$('.opc-note-save').textContent==='Stop Claude'&&reads.length===1);
+    blocks(M+'\n**Retry** fixed.\n'+M+'\nPricing open.\n'+M+'\nDeploy Friday.');await sleep(10);
+    check('several blocks: the checkbox sheet, OK disabled at none',$$('.opc-note-block').length===3&&$('.opc-note-picker-ok').disabled&&$('.opc-note-picker-ok').textContent==='OK · 0 of 3');
+    $$('.opc-note-block input')[0].click();$$('.opc-note-block input')[1].click();tap($('.opc-note-picker-ok'));await sleep(5);
+    // ---- Phase 3: one pill per block
+    let pills=$$('.opc-reply-pill');
+    check('two pills in the draft chips\' look, the first in the box, its summary on the card, the box empty and ringed; Send waits',pills.length===2&&pills[0].getAttribute('aria-pressed')==='true'&&$('.opc-reply-summary').textContent.includes('Retry fixed.')&&box().value===''&&box().dataset.ring==='true'&&
+      $('.opc-note-save').textContent==='Send'&&$('.opc-note-save').disabled&&$('.opc-note-ras').disabled&&$('.opc-reply-turn').hidden&&document.activeElement===box());
+    type('ship it');
+    check('words tick the pill: Send · 1, the chip marked',$('.opc-note-save').textContent==='Send · 1'&&pills[0].dataset.mark==='goes'&&$('.opc-reply-tick input').checked);
+    tap($('.opc-note-refine'));await reach(models,2);
+    all=JSON.stringify(models[1].body.messages);
+    check('a pill\'s Refine: the summary as read-only context, what he says, the turn, no second context read',all.includes('<replying-to>\\n**Retry** fixed.\\n</replying-to>')&&all.includes('<replied-turn>')&&all.includes('<transcription>\\nship it\\n</transcription>')&&reads.length===1);
+    tap(pills[1]);await sleep(2);
+    check('he moves to the next pill while the first refines: its chip pulses, the box and card are the second\'s',box().value===''&&$('.opc-reply-summary').textContent.includes('Pricing open.')&&pills[0].dataset.mark==='refining');
+    type('ten percent');cleaned(1,'Ship it.');await sleep(10);
+    check('the result lands in its own pill, away from the box',R.reply(key).pills[0].text==='Ship it.'&&box().value==='ten percent'&&pills[0].dataset.mark==='goes');
+    // an edit while a Refine runs keeps the edit
+    tap($('.opc-note-refine'));await reach(models,3);type('ten percent, firm');cleaned(2,'Ten percent.');await sleep(10);
+    check('an edit meanwhile stays; the result waits as Use result',box().value==='ten percent, firm'&&$('.opc-note-undo').textContent==='Use result');
+    $('.opc-reply-tick input').click();
+    check('the tick holds a pill back: Send · 1',$('.opc-note-save').textContent==='Send · 1');
+    // ---- Send
+    refuse='all 24 draft colours are in use';tap($('.opc-note-save'));
+    check('a refused Send keeps every pill and says why',/Not sent: all 24/.test(status())&&R.reply(key).pills.length===2);
+    refuse=null;tap($('.opc-note-save'));
+    const m=sent[0];
+    check('one message: the header names the turn in this conversation, the id, the summary quoted, User says, his words',sent.length===1&&m.startsWith('**↩ REPLY TO AN EARLIER MESSAGE.** This answers your reply of ')&&m.includes('in this conversation, not your latest message.')&&m.includes('It began: “The retry bug is fixed.')&&m.includes('Turn id: `'+key+'`')&&
+      m.includes('**Summary of what I am replying to:**\n\n> **Retry** fixed.\n\n**User says:**\n\nShip it.')&&!m.includes('---'));
+    check('the sent pill vanishes; the held-back one stays; the view stays',$$('.opc-reply-pill').length===1&&!!layer()&&/Sent 1 to Manager-Session-244/.test(status())&&box().value==='ten percent, firm');
+    tap($('.opc-reply-close'));
+    check('✕ keeps the pill: the ↩ chip brings it back with its words',!layer()&&R.waiting(key)&&(document.querySelector('.opc-reply-chip').click(),box().value==='ten percent, firm'));
+    tap($('.dr-add'));await sleep(2);
+    check('＋ goes back to an empty instruction, the pill still in its row',box().value===''&&$('.opc-note-save').textContent==='✍️ Blocks'&&$$('.opc-reply-pill').length===1);
+    tap($('.opc-note-save'));await reach(writes,2);blocks('One more topic.');await sleep(10);
+    check('one block skips the sheet: straight to its pill',!$('.opc-note-picker')&&$$('.opc-reply-pill').length===2&&/One block/.test(status()));
+    type('and this');$$('.opc-reply-pill')[0].click();await sleep(2);$('.opc-reply-tick input').click();
+    target={session:'claude:cc-other',name:'Manager-Session-245'};tap($('.opc-note-ras'));await reach(models,4);
+    check('RA&S refines only what is not refined as it stands: two pills, one call each',models.length>=4);
+    await reach(models,5);cleaned(3,'Ten percent firm.');cleaned(4,'And this.');await sleep(15);
+    const m2=sent[1];
+    check('RA&S then sends both as one message, a --- line between; the last pills gone, the view closed, nothing left behind',sent.length===2&&m2.split('\n\n---\n\n').length===2&&!layer()&&!R.waiting(key)&&R.keys().length===0&&localStorage.getItem('pane_replies_v1:'+key)===null&&!document.querySelector('.opc-reply-chip'));
+    check('from another Manager, the header names where the turn came from',m2.includes('This answers the reply from Manager of ')&&m2.includes('in another conversation, “Manager-Session-244” (session `'+SID+'`)'));
+    // ---- blank, failures, what stays
+    open();context=()=>json(404,{error:'no saved item for that key'});tap($('.opc-note-save'));await reach(writes,3);
+    check('blank is allowed, and an old server (404) falls back on the row\'s own text',writes[2].body.user.includes('with no instruction from him')&&writes[2].body.user.includes('The retry bug is fixed. Pricing is open.')&&reads.length===1);
+    writes[2].resolve(json(409,{schemaVersion:1,status:'switching',error:'a Claude account switch is in progress'}));await sleep(10);
+    check('a failed block write says why and keeps the box',/couldn’t write the blocks: a Claude account switch/.test(status())&&!!layer()&&$('.opc-note-status').dataset.error==='true');
+    type('kept');document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+    check('Escape closes it keeping the words',!layer()&&R.reply(key).instruction.text==='kept');
+    open();check('↩ on that turn brings them back',box().value==='kept');type('');tap($('.opc-reply-close'));
+    check('emptied and closed, it leaves nothing',!R.waiting(key)&&localStorage.getItem('pane_replies_v1:'+key)===null);
+    // ---- garbage collection
+    const entryOf=(k,at)=>({schemaVersion:1,key:k,ref:null,turn:{who:'assistant',speaker:'',time:null,title:'',session:'opencode:'+SID,excerpt:'x'},instruction:{text:'w',alt:null,refined:''},pills:[],active:null,at});
+    const old=(k,at)=>localStorage.setItem('pane_replies_v1:'+k,JSON.stringify(entryOf(k,at))),wipe=()=>{for(const k of Object.keys(localStorage))if(k.startsWith('pane_replies_v1:'))localStorage.removeItem(k);R.configure({prefix:'pane_replies_v1:'});};
+    for(let i=0;i<14;i++)old('item:opencode:'+SID+'@n'+i,Date.now()-i*1000);old('item:opencode:'+SID+'@old',Date.now()-R.GC_AGE-5000);
+    R.configure({prefix:'pane_replies_v1:'});
+    check('on load: past 36 hours gone, only the 12 newest stay',R.keys().length===12&&!R.waiting('item:opencode:'+SID+'@old')&&!R.waiting('item:opencode:'+SID+'@n13'));
+    wipe();
+    // ---- a damaged record: whatever is in the store, the page starts, and the words stay readable on a ↩ chip
+    const D='item:opencode:'+SID+'@bad',good=entryOf(D+'good',Date.now()),damaged=[
+      ['no turn',JSON.stringify({schemaVersion:1,key:D+0,instruction:{text:'Words to keep'},pills:[],active:null,at:Date.now()})],
+      ['a pill id that would break a selector',JSON.stringify({...entryOf(D+1,Date.now()),pills:[{id:'p"]x',summary:'s',color:0,text:'Quoted pill words'}]})],
+      ['a pill with no colour to paint',JSON.stringify({...entryOf(D+2,Date.now()),pills:[{id:'pok',summary:'s',color:-1,text:'Colourless pill words'}]})],
+      ['text that is not text',JSON.stringify({...entryOf(D+3,Date.now()),instruction:{text:5}})],
+      ['an age that is not a number',JSON.stringify({...entryOf(D+4,Date.now()),at:'soon'})],
+      ['another turn\'s key',JSON.stringify(entryOf(D+'other',Date.now()))],
+      ['not JSON','{ half a record: Words at the end'],['not an object','"a string"'],['null','null']];
+    damaged.forEach(([,raw],i)=>localStorage.setItem('pane_replies_v1:'+D+i,raw));localStorage.setItem('pane_replies_v1:'+good.key,JSON.stringify(good));
+    let threw=null;try{R.configure({prefix:'pane_replies_v1:'});R.shelf(document.getElementById('row'));}catch(e){threw=e;}
+    check('every kind of damaged record loads without a throw, each a reply of its own on a ↩ chip '+(threw?.message||''),!threw&&R.keys().length===damaged.length+1&&document.querySelectorAll('.opc-reply-chip').length===damaged.length+1);
+    damaged.forEach(([name,raw],i)=>{check('damaged, '+name+': its raw text is in its box',(R.open({star:{key:D+i,ref:'r'},text:'x'}),box().value===raw));tap($('.opc-reply-close'));});
+    check('a sound record beside them is untouched',R.reply(good.key).instruction.text==='w'&&R.reply(good.key).turn.excerpt==='x');
+    check('a mended record is an ordinary one from then on',JSON.parse(localStorage.getItem('pane_replies_v1:'+D+0)).turn.session==='opencode:'+SID&&(R.configure({prefix:'pane_replies_v1:'}),R.keys().length===damaged.length+1));
+    wipe();
+    // ---- tabs share the store: a second real document on it (a same-origin frame), so storage events cross; two calls in one task are a tab
+    // the other's event has not reached yet
+    const K='item:opencode:'+SID+'@tabs',stored=()=>JSON.parse(localStorage.getItem('pane_replies_v1:'+K)||'null'),sentThere=[],opening={star:{key:K,ref:'r2'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Two tabs.'};
+    const frame=document.createElement('iframe');frame.style.cssText='position:fixed;left:-3000px;width:420px;height:400px';
+    frame.srcdoc='<!doctype html><div id="row" class="dr-row"></div>'+['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','drafts.js','note-editor.js','reply.js'].map(n=>'<script src="../static/'+n+'"><\/script>').join('');
+    document.body.append(frame);await new Promise(r=>frame.onload=r);
+    const T=frame.contentWindow,B=T.opcReply,inT=s=>T.document.querySelector('.opc-reply '+s),typeThere=t=>{const b=inT('textarea');b.value=t;b.dispatchEvent(new T.Event('input',{bubbles:true}));};
+    B.configure({host:{target:()=>target,send(text){sentThere.push(text);return 'd2';}}});B.shelf(T.document.getElementById('row'));
+    R.open(opening);type('Initial words');await sleep(20);
+    check('another tab follows the store with no reload: its gold ↩ and its chip',B.waiting(K)&&!!T.document.querySelector('.opc-reply-chip'));
+    B.open(opening);
+    check('it opens on those words',B.text()==='Initial words');
+    type('LATEST WORDS ONLY HERE');B.close();await sleep(20);
+    check('a stale tab that merely closes publishes nothing over newer words',stored()?.instruction.text==='LATEST WORDS ONLY HERE'&&box().value==='LATEST WORDS ONLY HERE'&&B.reply(K).instruction.text==='LATEST WORDS ONLY HERE');
+    B.open(opening);await sleep(5);
+    type('Newer here');await sleep(20);
+    check('a clean open view follows the store as it changes',B.text()==='Newer here');
+    type('kept in this tab');typeThere('kept in the other tab');await sleep(20);
+    const bothTexts='kept in this tab\n\n---\n\nkept in the other tab';
+    check('words edited in two tabs at once both stay, nothing chosen, no prompt, said where he reads it',stored()?.instruction.text===bothTexts&&box().value===bothTexts&&B.text()===bothTexts&&/Another tab changed this too/.test(inT('.opc-note-status').textContent));
+    B.close();await sleep(10);type('held words');await sleep(10);
+    const aged=Date.now()-R.GC_AGE-5000,age=async()=>{R.reply(K).at=aged;localStorage.setItem('pane_replies_v1:'+K,JSON.stringify(R.reply(K)));document.dispatchEvent(new Event('visibilitychange'));await sleep(10);B.reply(K).at=aged;B.collect();await sleep(20);};
+    await age();
+    check('another tab\'s GC cannot collect a turn open here: it goes back into the store, and that tab follows',stored()?.instruction.text==='held words'&&R.isOpen()&&box().value==='held words'&&B.waiting(K)&&Date.now()-stored().at<5000);
+    tap($('.opc-reply-close'));await sleep(10);
+    await age();
+    check('with nothing open here, GC elsewhere goes for this tab too: its ↩ and chip follow',!R.waiting(K)&&!document.querySelector('.opc-reply-chip')&&stored()===null);
+    const withPill={...entryOf(K,Date.now()),instruction:{text:'',alt:null,refined:''},pills:[{id:'ptab',summary:'One topic.',color:0,text:'Send me once',alt:null,refined:''}],active:'ptab'};
+    localStorage.setItem('pane_replies_v1:'+K,JSON.stringify(withPill));await sleep(20);
+    R.open(opening);B.open(opening);await sleep(5);
+    const before=sent.length;inT('.opc-note-save').click();tap($('.opc-note-save'));await sleep(20);
+    check('a pill sent in another tab is not sent again from a stale one: that tap stops and says so',sentThere.length===1&&sent.length===before&&/this Send stopped/.test(status()));
+    check('when why it vanished cannot be known his words stay: on the open view and back in the store',$$('.opc-reply-pill').length===1&&box().value==='Send me once'&&stored()?.pills[0].text==='Send me once');
+    tap($('.opc-reply-close'));wipe();await sleep(10);
+    // a page that slept: its storage events never came (a document hears none of its own writes), twelve newer replies arrived, GC took its open one
+    R.open(opening);type('HELD FRESH WORDS');for(let i=0;i<12;i++)old('item:opencode:'+SID+'@other'+i,Date.now()+i+1);localStorage.removeItem('pane_replies_v1:'+K);
+    dispatchEvent(new Event('pageshow'));await sleep(5);
+    check('a page back from sleep after count GC elsewhere: the open reply keeps its words, goes back into the store, and says so',R.isOpen()&&box().value==='HELD FRESH WORDS'&&stored()?.instruction.text==='HELD FRESH WORDS'&&/Your words are kept here/.test(status()));
+    tap($('.opc-reply-close'));wipe();await sleep(10);
+    R.open(opening);type('Fresh and alone');localStorage.removeItem('pane_replies_v1:'+K);document.dispatchEvent(new Event('visibilitychange'));await sleep(5);
+    check('with nothing to explain it, the same: uncertain keeps his words',box().value==='Fresh and alone'&&stored()?.instruction.text==='Fresh and alone');
+    tap($('.opc-reply-close'));wipe();await sleep(10);
+    localStorage.setItem('pane_replies_v1:'+K,JSON.stringify(withPill));await sleep(20);
+    R.open(opening);B.open(opening);await sleep(5);inT('.opc-note-save').click();type('Words only here');await sleep(20);
+    check('words edited here on a pill sent elsewhere stay here',$$('.opc-reply-pill').length===1&&box().value==='Words only here'&&stored()?.pills[0].text==='Words only here');
+    R.close();B.close();wipe();frame.remove();
+    // ---- RA&S sends exactly what its tap chose
+    const S='item:opencode:'+SID+'@ras',reply=()=>R.reply(S),turnS={star:{key:S,ref:'r3'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Three topics.'},pillsOpen=async(text='A\n'+M+'\nB\n'+M+'\nC')=>{
+      R.open(turnS);tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(M+'\n'+text);await sleep(10);for(const b of $$('.opc-note-block input'))b.click();if($('.opc-note-picker-ok'))tap($('.opc-note-picker-ok'));await sleep(5);};
+    await pillsOpen();type('ready words');const asks=models.length,sentBefore=sent.length;tap($('.opc-note-ras'));await reach(models,asks+1);
+    tap($$('.opc-reply-pill')[1]);await sleep(2);type('UNFINISHED NEW DICTATION');
+    check('RA&S leaves the switching and the typing free while it runs',box().value==='UNFINISHED NEW DICTATION'&&models.length===asks+1);
+    cleaned(asks,'Ready words.');await sleep(15);
+    const ras=sent[sentBefore];
+    check('RA&S sends only the pill its tap chose',sent.length===sentBefore+1&&ras.includes('Ready words.')&&!ras.includes('UNFINISHED')&&ras.split(BREAKS).length===1);
+    check('the pill typed meanwhile stays, in the box, for a later Send',!!layer()&&box().value==='UNFINISHED NEW DICTATION'&&$$('.opc-reply-pill').length===2&&reply().pills[0].text==='UNFINISHED NEW DICTATION'&&$$('.opc-reply-pill')[0].getAttribute('aria-pressed')==='true');
+    R.close();wipe();
+    await pillsOpen();type('first words');tap($$('.opc-reply-pill')[1]);await sleep(2);type('second words');const asks2=models.length,sentBefore2=sent.length;tap($('.opc-note-ras'));await reach(models,asks2+2);
+    cleaned(asks2,'First words.');await sleep(10);tap($$('.opc-reply-pill')[0]);await sleep(2);type('First words, and an edit after it landed');cleaned(asks2+1,'Second words.');await sleep(15);
+    check('a chosen pill edited after its Refine landed stops the Send: its witness fails, nothing goes, its words stay',sent.length===sentBefore2&&/RA&S stopped/.test(status())&&box().value==='First words, and an edit after it landed'&&reply().pills.length===3);
+    R.close();wipe();
+    await pillsOpen('A');type('words');const asks3=models.length,sentBefore3=sent.length;tap($('.opc-note-ras'));await reach(models,asks3+1);
+    tap($('.dr-add'));await sleep(2);type('more blocks, please');cleaned(asks3,'Words.');await sleep(15);
+    check('an instruction typed meanwhile survives the last pill going: the view stays on it',sent.length===sentBefore3+1&&!!layer()&&box().value==='more blocks, please'&&reply().instruction.text==='more blocks, please'&&/Your instruction stays here/.test(status()));
+    R.close();wipe();
+    // ---- selection parity with the main box, per pill
+    await pillsOpen('A\n'+M+'\nB');type('one two three');box().focus();box().setSelectionRange(4,7);const asks4=models.length;tap($('.opc-note-refine'));await reach(models,asks4+1);cleaned(asks4,'TWO');await sleep(10);
+    check('a Refine in the middle of the text leaves its result selected, as the main box does',box().value==='one TWO three'&&box().selectionStart===4&&box().selectionEnd===7);
+    box().setSelectionRange(0,3);tap($('.opc-note-after'));await reach(models,asks4+2);cleaned(asks4+1,'ONE');await sleep(10);
+    check('a selection is After ---\'s passage too, and stays selected',box().value==='ONE TWO three'&&box().selectionStart===0&&box().selectionEnd===3);
+    box().setSelectionRange(0,0);tap($('.opc-note-refine'));await reach(models,asks4+3);cleaned(asks4+2,'One two three.');await sleep(10);
+    check('a Refine of the whole text leaves the caret at its end',box().selectionStart===box().value.length&&box().selectionEnd===box().value.length);
+    box().setSelectionRange(2,5);tap($$('.opc-reply-pill')[1]);await sleep(2);type('other words');box().setSelectionRange(1,3);tap($$('.opc-reply-pill')[0]);await sleep(2);
+    check('each pill keeps its own selection: back on one, it is where it was',box().selectionStart===2&&box().selectionEnd===5);
+    tap($$('.opc-reply-pill')[1]);await sleep(2);
+    check('and so does the other',box().selectionStart===1&&box().selectionEnd===3);
+    type('a b c');box().setSelectionRange(2,3);const asks5=models.length;tap($('.opc-note-refine'));await reach(models,asks5+1);tap($$('.opc-reply-pill')[0]);await sleep(2);cleaned(asks5,'B');await sleep(10);tap($$('.opc-reply-pill')[1]);await sleep(2);
+    check('a Refine that landed in the background shows its result selected on coming back',box().value==='a B c'&&box().selectionStart===2&&box().selectionEnd===3);
+    R.close();wipe();
+    // ---- moving between pills with another tab's write not yet taken in (no event in this document): each pill keeps its own words
+    await pillsOpen('A\n'+M+'\nB');type('first words');tap($$('.opc-reply-pill')[1]);await sleep(2);type('second words');tap($$('.opc-reply-pill')[0]);await sleep(2);
+    const elsewhere=JSON.parse(localStorage.getItem('pane_replies_v1:'+S));elsewhere.instruction.text='from another tab';localStorage.setItem('pane_replies_v1:'+S,JSON.stringify(elsewhere));
+    tap($$('.opc-reply-pill')[1]);await sleep(2);
+    check('moving between pills on a stale copy mixes nothing',R.reply(S).pills[0].text==='first words'&&R.reply(S).pills[1].text==='second words'&&box().value==='second words'&&R.reply(S).instruction.text==='from another tab');
+    R.close();wipe();
+    // ---- the whole turn, end to end, and what he sees at a limit
+    const L='item:opencode:'+SID+'@long',TOPIC='THE-MIDDLE-TOPIC-HE-NAMED',longTurn='A message from the assistant:\n'+'H'.repeat(24*1024)+'\n'+TOPIC+'\n'+'T'.repeat(24*1024);
+    context=()=>json(200,{...ctx,key:L,item:longTurn,availability:'full'});const readsLong=reads.length,asks6=models.length,writing=writes.length;
+    R.open({star:{key:L,ref:'r4'},who:'assistant',speaker:'Manager',text:'Long.'});type('the middle topic');tap($('.opc-note-refine'));await reach(models,asks6+1);
+    all=JSON.stringify(models[asks6].body.messages);
+    check('a reply asks for the whole turn, and its middle reaches Refine',reads[readsLong].searchParams.get('subject')==='whole'&&all.includes(TOPIC)&&!/left out/.test(all));
+    cleaned(asks6,'The middle topic.');await sleep(10);tap($('.opc-note-save'));await reach(writes,writing+1);
+    check('and the block writer, told it is whole',writes[writing].body.user.includes(TOPIC)&&writes[writing].body.user.includes('Dan is replying to, whole')&&!writes[writing].body.user.includes('left out'));
+    blocks('One block.');await sleep(10);R.close();wipe();
+    const X='item:opencode:'+SID+'@huge',writing3=writes.length;context=()=>json(200,{...ctx,key:X,item:'x'.repeat(8*1024*1024),availability:'full'});
+    R.open({star:{key:X,ref:'r7'},who:'assistant',speaker:'Manager',text:'Huge.'});type('kept instruction');tap($('.opc-note-save'));await sleep(40);
+    check('past the 8 MiB one call can take he reads what happened and what to do, nothing goes, and his words stay',writes.length===writing3&&/over the 8 MiB one call can take; choose Budgeted history/.test(status())&&$('.opc-note-status').dataset.error==='true'&&box().value==='kept instruction');
+    R.close();wipe();
+    const P='item:opencode:'+SID+'@part';context=()=>json(200,{...ctx,key:P,availability:'oversize'});const writing2=writes.length;
+    R.open({star:{key:P,ref:'r5'},who:'assistant',speaker:'Manager',text:'Huge.'});tap($('.opc-note-save'));await reach(writes,writing2+1);
+    check('a turn over the reader\'s own limit goes as far as it can, and says so',/only part of this turn could be read/.test(status()));
+    tap($('.opc-reply-close'));wipe();context=()=>json(200,ctx);
+    // ---- the picker keeps the box and the keyboard (the phone's layout, its keyboard up: the visual viewport shorter than the window)
+    const F='item:opencode:'+SID+'@focus',up=h=>Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>h}),press=n=>{const e=new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch'});n.dispatchEvent(e);return e.defaultPrevented;};
+    R.configure({sheet:true});up(innerHeight-300);
+    const opened={star:{key:F,ref:'r6'},who:'assistant',speaker:'Manager',text:'Focus.'};R.open(opened);tap($('.opc-note-save'));await reach(writes,writes.length+1);
+    type('and the deadline');
+    check('Phase 2 leaves the box editable, so the keyboard has no reason to go; what he says meanwhile lands in it',!box().readOnly&&R.reply(F).instruction.text==='and the deadline');
+    blocks(M+'\nA\n'+M+'\nB');await sleep(10);
+    const ticksF=$$('.opc-note-block input');
+    check('with the keyboard up, a press on a checkbox, its row or the sheet leaves the box its focus',press(ticksF[0])&&press($('.opc-note-block'))&&press($('.opc-note-picker'))&&document.activeElement===box());
+    up(innerHeight);
+    check('with the keyboard down the press keeps its native default, so it cannot revive the keyboard',!press(ticksF[0])&&!press($('.opc-note-refine')));
+    up(innerHeight-300);ticksF[0].click();ticksF[1].click();ticksF[0].focus();
+    check('(a checkbox that did take the focus, as a browser may)',document.activeElement===ticksF[0]);
+    $('.opc-note-picker-ok').click();await sleep(5);
+    check('OK hands the box its focus back inside the tap',document.activeElement===box()&&$$('.opc-reply-pill').length===2);
+    check('words said while Claude wrote are kept, on the instruction, with the box still on them',R.reply(F).instruction.text==='and the deadline'&&box().value==='and the deadline'&&/what you said while Claude wrote stays here/.test(status()));
+    tap($$('.opc-reply-pill')[0]);await sleep(2);type('words');$('.opc-reply-tick').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));
+    check('the pill\'s own tick leaves the box its focus too',press($('.opc-reply-tick'))&&document.activeElement===box());
+    R.close();delete visualViewport.height;R.configure({sheet:false});wipe();
+    R.open(opened);tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(M+'\nA\n'+M+'\nB');await sleep(10);
+    $$('.opc-note-block input')[1].click();$$('.opc-note-block input')[1].focus();$('.opc-note-picker-ok').click();await sleep(5);
+    check('on a plain OK the first new pill takes the box and the instruction empties, the focus back on it',document.activeElement===box()&&$('.opc-note-save').textContent==='Send'&&R.reply(F).instruction.text==='');
+    R.close();wipe();
+    // ---- with the keyboard up a tap acts as the finger lifts, one activation whether or not a click follows (the late click: .click() after it)
+    const touch=(n,{dx=0,cancel=false}={})=>{const b=n.getBoundingClientRect(),x=b.left+b.width/2,y=b.top+b.height/2,go=(type,extra={})=>n.dispatchEvent(new PointerEvent(type,{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:7,clientX:x,clientY:y,...extra}));go('pointerdown');go(cancel?'pointercancel':'pointerup',{clientX:x+dx});};
+    R.configure({sheet:true});up(innerHeight-300);R.open(opened);tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(M+'\nA\n'+M+'\nB');await sleep(10);
+    let marks=$$('.opc-note-block input');touch(marks[0]);
+    check('a tap ticks with no click following, the box keeping its focus',marks[0].checked&&document.activeElement===box());
+    marks[0].click();
+    check('the click that does follow is swallowed: one toggle',marks[0].checked);
+    touch(marks[0]);check('a second tap unticks, once',!marks[0].checked);
+    touch($$('.opc-note-block')[1]);check('a tap on a row ticks its box',marks[1].checked);
+    touch(marks[0],{dx:40});touch(marks[0],{cancel:true});
+    check('a finger that moved or panned activates nothing',!marks[0].checked);
+    touch($('.opc-note-picker-cancel'));await sleep(2);
+    check('Cancel acts on the lift',!$('.opc-note-picker')&&document.activeElement===box());
+    tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(M+'\nA\n'+M+'\nB');await sleep(10);
+    marks=$$('.opc-note-block input');touch(marks[0]);touch(marks[1]);touch($('.opc-note-picker-ok'));await sleep(2);
+    check('OK acts on the lift, the box keeping its focus',$$('.opc-reply-pill').length===2&&document.activeElement===box());
+    type('words');touch($$('.opc-reply-pill')[1]);await sleep(2);
+    check('a pill switches on the lift',box().value===''&&$('.opc-reply-summary').textContent.includes('B'));
+    $$('.opc-reply-pill')[1].click();touch($$('.opc-reply-pill')[0]);await sleep(2);
+    const ticked=()=>$('.opc-reply-tick input').checked;touch($('.opc-reply-tick'));
+    check('a pill\'s tick acts on the lift',!ticked());
+    $('.opc-reply-tick input').click();check('and only once',!ticked());
+    touch($('.opc-reply-tick'));check('and back',ticked());
+    const asksT=models.length;touch($('.opc-note-refine'));await reach(models,asksT+1);$('.opc-note-refine').click();await sleep(5);
+    check('the action row too: Refine starts once, and its late click does not cancel it',models.length===asksT+1&&$('.opc-note-refine').textContent==='Cancel');
+    cleaned(asksT,'Words.');await sleep(10);
+    up(innerHeight);touch($('.opc-reply-tick'));
+    check('with the keyboard down the lift acts on nothing',ticked());
+    $('.opc-reply-tick input').click();check('and the native click stands',!ticked());
+    delete visualViewport.height;R.configure({sheet:false});touch($('.opc-reply-tick'));
+    check('on the desktop the lift acts on nothing',!ticked());
+    $('.opc-reply-tick input').click();check('and the native click stands there too',ticked());
+    R.close();wipe();
+    // ---- a heading on every block: asked of Claude, drawn as a real heading, carried into the quote; no heading anywhere changes nothing
+    const H='item:opencode:'+SID+'@heads',turnH={star:{key:H,ref:'r8'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Two topics.'};
+    const E=opcNoteEditor.engine,asked=E.writerRequest({context:{item:H}},{item:'x'},'',{addition:REPLY_WRITER_SYSTEM_ADDITION,item:REPLY_WRITER_ITEM_PREAMBLE,task:REPLY_WRITER_TASK,rules:REPLY_WRITER_RULES}),note=E.writerRequest({context:{item:H}},{item:'x'},'');
+    check('the reply prompt asks for a heading on every block and shows the shape',asked.system.includes('EVERY block opens with its own heading')&&asked.user.includes(M+'\n### A few words naming the first topic\nThe first block\'s text.'));
+    check('the note writer\'s own prompt is untouched',!note.system.includes('EVERY block opens')&&!note.user.includes('### A few words')&&note.user.includes(M+'\nThe first block\'s text.'));
+    R.open(turnH);tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(M+'\n### Retry fix ships Friday\nYou said **Friday**.\n'+M+'\nNo heading on this one, and it runs on past what a chip can show.\n'+M+'\n## `Pricing` **open** ##\n\nTen percent.');await sleep(10);
+    const heads=$$('.opc-note-block-text');
+    check('on the sheet a block\'s heading is a real heading, above its text and larger',heads[0].firstElementChild?.tagName==='H3'&&heads[0].firstElementChild.textContent==='Retry fix ships Friday'&&parseFloat(getComputedStyle(heads[0].firstElementChild).fontSize)>parseFloat(getComputedStyle(heads[0].querySelector('p')).fontSize));
+    check('a block with no heading is drawn as it stands',!heads[1].querySelector('h1,h2,h3,h4,h5,h6')&&heads[1].textContent.startsWith('No heading on this one'));
+    for(const t of $$('.opc-note-block input'))t.click();tap($('.opc-note-picker-ok'));await sleep(5);
+    const chipName=n=>$$('.opc-reply-pill')[n].querySelector('.dr-label').textContent,chipTip=n=>$$('.opc-reply-pill')[n].title;
+    check('a pill is named by its block\'s heading alone',chipName(0)==='Retry fix ships Friday'&&chipName(2)==='Pricing open');
+    check('its tooltip opens on the heading, without its marks, then the text',chipTip(0)==='Retry fix ships Friday\nYou said **Friday**.');
+    check('a block with no heading keeps its chip and tooltip as ever',chipName(1)===opcDrafts.label('No heading on this one, and it runs on past what a chip can show.')&&chipTip(1).startsWith('No heading on this one'));
+    check('the card shows the heading rendered',$('.opc-reply-summary').firstElementChild?.tagName==='H3'&&$('.opc-reply-summary').firstElementChild.textContent==='Retry fix ships Friday');
+    const sectionOf=n=>R.section(R.reply(H),R.reply(H).pills[n],target),drawn=n=>{const d=document.createElement('div');opcMessageMarkdown.render(d,sectionOf(n),true);return d;};
+    check('the raw message keeps the heading inside the quote, plainly readable',sectionOf(0).includes('**Summary of what I am replying to:**\n\n> ### Retry fix ships Friday\n> You said **Friday**.\n\n**User says:**'));
+    check('rendered, it is a heading inside the quote',drawn(0).querySelector('blockquote > h3')?.textContent==='Retry fix ships Friday'&&drawn(0).querySelector('blockquote > p')?.textContent==='You said Friday.');
+    check('a block with no heading is quoted as it stands',sectionOf(1).includes('\n\n> No heading on this one, and it runs on past what a chip can show.\n\n**User says:**')&&!drawn(1).querySelector('blockquote h1,blockquote h2,blockquote h3'));
+    check('REPLY MODE\'s summary is the block as written',R.reply(H).pills[0].summary.startsWith('### Retry fix'));
+    R.close();wipe();
+    const oldPill={...entryOf(H,Date.now()),instruction:{text:'',alt:null,refined:''},pills:[{id:'pold',summary:'**Old** stored summary.\nIts second line.',color:2,text:'Old words',alt:null,refined:''}],active:'pold'};
+    localStorage.setItem('pane_replies_v1:'+H,JSON.stringify(oldPill));R.configure({prefix:'pane_replies_v1:'});R.open(turnH);
+    check('an old stored pill with no heading opens as it did: its chip, its tooltip, its card, its words',box().value==='Old words'&&chipName(0)===opcDrafts.label(oldPill.pills[0].summary)&&chipTip(0)===oldPill.pills[0].summary&&$('.opc-reply-summary').textContent.includes('Old stored summary.'));
+    check('and quotes as it did',R.section(R.reply(H),R.reply(H).pills[0],target).includes('> **Old** stored summary.\n> Its second line.\n\n**User says:**\n\nOld words'));
+    R.close();wipe();
+    // ---- the help text: each button's tip says what it does now, set with its label
+    const tip=s=>$(s).title,noPhase=()=>!$$('button,label').some(n=>/phase/i.test(n.title));target={session:'opencode:'+SID,name:'Manager-Session-247'};
+    R.open(turnH);
+    check('the instruction\'s Refine says it only tidies the instruction and nothing goes to the block writer yet',/instruction you will give Claude/.test(tip('.opc-note-refine'))&&/nothing goes to that agent until ✍️ Blocks/.test(tip('.opc-note-refine'))&&/the turn and its conversation go as context/.test(tip('.opc-note-refine')));
+    check('After --- says the same of the last section',/after the last --- line \(or the selection\)/.test(tip('.opc-note-after'))&&/until ✍️ Blocks/.test(tip('.opc-note-after')));
+    check('RA&B says what it chains, ✍️ Blocks says an empty box is fine',/Refine and Blocks in one tap/.test(tip('.opc-note-ras'))&&/Leave the box empty for one block per topic/.test(tip('.opc-note-save'))&&/on your subscription/.test(tip('.opc-note-save')));
+    type('the pricing bit');const asksH=models.length;tap($('.opc-note-refine'));await reach(models,asksH+1);
+    check('a button reading Cancel says Cancel: Refine and the chain alike',$('.opc-note-refine').textContent==='Cancel'&&/^Stop this Refine/.test(tip('.opc-note-refine'))&&$('.opc-note-ras').textContent==='Cancel'&&/^Stop this Refine/.test(tip('.opc-note-ras')));
+    cleaned(asksH,'The pricing bit.');await sleep(10);
+    check('Undo\'s tip goes with its label, both ways',$('.opc-note-undo').textContent==='Undo'&&/from before the last Refine/.test(tip('.opc-note-undo'))&&(tap($('.opc-note-undo')),$('.opc-note-undo').textContent==='Redo'&&/refined text back/.test(tip('.opc-note-undo'))));
+    tap($('.opc-note-undo'));tap($('.opc-note-save'));await reach(writes,writes.length+1);
+    check('✍️ Blocks reading Stop Claude says so',$('.opc-note-save').textContent==='Stop Claude'&&/^Stop Claude writing/.test(tip('.opc-note-save')));
+    blocks(M+'\n### A\nOne.\n'+M+'\n### B\nTwo.');await sleep(10);
+    check('the sheet\'s OK and Cancel say what they do',/Make a pill for each checked block/.test(tip('.opc-note-picker-ok'))&&/your instruction stays in the box/.test(tip('.opc-note-picker-cancel')));
+    for(const t of $$('.opc-note-block input'))t.click();tap($('.opc-note-picker-ok'));await sleep(5);
+    check('on a pill the same two buttons have changed meaning, and their tips with them',/Refine and Send in one tap/.test(tip('.opc-note-ras'))&&/every pill with a check mark goes to Manager-Session-247 as one message/.test(tip('.opc-note-save'))&&/Nothing is sent yet/.test(tip('.opc-note-refine'))&&/Nothing is sent yet/.test(tip('.opc-note-after')));
+    check('the tick says what a check means',/goes with Send/.test(tip('.opc-reply-tick')));
+    target=null;type('words');
+    check('with no Manager selected Send says the Manager',/goes to the Manager as one message/.test(tip('.opc-note-save')));
+    target={session:'opencode:'+SID,name:'Manager-Session-247'};type('words');const asksS=models.length;tap($('.opc-note-ras'));await reach(models,asksS+1);
+    check('RA&S reading Cancel says nothing is sent',$('.opc-note-ras').textContent==='Cancel'&&/^Stop RA&S: nothing is sent/.test(tip('.opc-note-ras')));
+    tap($('.opc-note-ras'));await sleep(10);
+    check('no tip says phase, and back on the instruction the tips are the instruction\'s',noPhase()&&(tap($('.dr-add')),/Refine and Blocks in one tap/.test(tip('.opc-note-ras'))&&/one block per topic/.test(tip('.opc-note-save'))));
+    R.close();wipe();
+    check('on the desktop there is no ?',(R.open(turnH),!$('.opc-reply-help')));R.close();wipe();
+    // ---- the phone's help: the same words under a ?, the box keeping its focus, by the view's tap rule (touch: a finger; a late click follows it or not)
+    R.configure({sheet:true});up(innerHeight-300);R.open(turnH);type('words');
+    const helpOpen=()=>$('.opc-reply-help-sheet'),topBefore=$('.opc-note-top').getBoundingClientRect().height,boxBefore=box().getBoundingClientRect().height;
+    check('the ? sits in the title row and costs it no height',$('.opc-note-top').contains($('.opc-reply-help'))&&$('.opc-reply-help').getBoundingClientRect().height<=topBefore&&$('.opc-note-title').getBoundingClientRect().width>0);
+    touch($('.opc-reply-help'));
+    check('a tap shows this step\'s help, the box keeping its focus and its place',!!helpOpen()&&document.activeElement===box()&&box().getBoundingClientRect().height===boxBefore&&helpOpen().dataset.step==='instruction');
+    const dts=()=>[...helpOpen().querySelectorAll('dt')].map(n=>n.textContent),dd=n=>[...helpOpen().querySelectorAll('dd')][dts().indexOf(n)]?.textContent;
+    check('it lists the buttons on screen, the main action first, word for word their tips',JSON.stringify(dts())===JSON.stringify(['✍️ Blocks','RA&B','Refine','After ---','✕'])&&dd('Refine')===tip('.opc-note-refine')&&dd('✍️ Blocks')===tip('.opc-note-save'));
+    $('.opc-reply-help').click();
+    check('the click that follows is swallowed: one tap, one opening',!!helpOpen());
+    const scrolled=helpOpen();touch(scrolled,{dx:40});touch(scrolled,{cancel:true});
+    check('a finger that moved or panned on it leaves it open',!!helpOpen());
+    touch(scrolled);
+    check('a tap on it closes it, the box still focused',!helpOpen()&&document.activeElement===box());
+    touch($('.opc-reply-help'));type('dictated while reading');
+    check('words reaching the box close it',!helpOpen()&&box().value==='dictated while reading');
+    touch($('.opc-reply-help'));document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+    check('Escape closes the help and not the view',!helpOpen()&&R.isOpen());
+    tap($('.opc-note-save'));await reach(writes,writes.length+1);touch($('.opc-reply-help'));blocks(M+'\n### A\nOne.\n'+M+'\n### B\nTwo.');await sleep(10);
+    check('the step changing under it closes it',!helpOpen()&&!!$('.opc-note-picker'));
+    const pickerHelp=$('.opc-note-picker .opc-reply-help');touch(pickerHelp);
+    check('the sheet has its own ?, with the sheet\'s help, over the sheet',!!helpOpen()&&helpOpen().dataset.step==='picker'&&dts()[0].startsWith('OK')&&dts()[1]==='Cancel'&&document.activeElement===box()&&+getComputedStyle(helpOpen()).zIndex>+getComputedStyle($('.opc-note-picker')).zIndex);
+    touch(helpOpen());for(const t of $$('.opc-note-block input'))touch(t);touch($('.opc-note-picker-ok'));await sleep(5);touch($('.opc-reply-help'));
+    check('on a pill it is the pill\'s help, Send naming the Manager and every control of that step',helpOpen().dataset.step==='pill'&&/Manager-Session-247/.test(dd('Send'))&&dts().includes('goes with Send')&&dts().includes('Drop')&&dts().includes('＋')&&dts().includes('RA&S')&&document.activeElement===box());
+    touch(helpOpen());
+    up(innerHeight);tap($('.opc-reply-help'));
+    check('with the keyboard down the native click opens it',!!helpOpen());
+    tap(helpOpen());check('and closes it',!helpOpen());
+    R.close();delete visualViewport.height;R.configure({sheet:false});wipe();
+  } catch(e){checks.push({name:'threw: '+e.message,passed:false});}
+  const failed=checks.filter(c=>!c.passed).length;
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks},null,1);
+  document.body.dataset.testPassed=String(!failed&&checks.length>0);
+})();
+</script>

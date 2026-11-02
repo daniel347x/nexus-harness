@@ -533,6 +533,25 @@
     check('desktop C: Close returns to the rounds panel as it was',!dbig()&&de('item-stars').hidden&&!dpanel.hidden);
     });
     await piece('desktop D',()=>reviewWholeNotes({w:dw,S:DS,R:DR,list:dlist,panel:dpanel,host:de('item-stars'),filter:de('history-rounds-starred'),row:()=>dli('D34'),conversationRow:()=>drow('D34 answer'),prefix:'desktop',desktop:true}));
+    // F: the panel is sized by the pane, not a fixed box: at a very wide column and at the 190 px a dragged column reaches it fills
+    // most of the pane, the list most of the panel, its ✕ and foot inside, the pill clear below it, a press in the margin closing it. (rounds-map: the same size with no rows.)
+    await piece('desktop F',async()=>{
+      const root=dd.documentElement,main=dd.querySelector('main'),pane=de('history'),box=n=>n.getBoundingClientRect(),side=main.style.getPropertyValue('--side-width');
+      if(dpanel.hidden){badge.click();await sleep(60);}
+      const fills=async(label,frame,hide,column,wide)=>{
+        desk.style.width=frame+'px';root.classList.toggle('hide-sidebar',hide);main.style.setProperty('--side-width','75%');await sleep(40);
+        const p=box(pane),b=box(dpanel),pill=box(badge),inside=[de('history-rounds-close'),de('history-rounds-latest')].every(n=>{const r=box(n);return r.left>=b.left&&r.right<=b.right&&r.top>=b.top&&r.bottom<=b.bottom;});
+        const margin=Math.min(b.left-p.left,p.right-b.right,b.top-p.top),hit=dd.elementFromPoint(pill.left+pill.width/2,pill.top+pill.height/2);
+        check('desktop F: at a '+label+' column the open panel fills most of the pane, the pill clear below it '+[p.width,p.height,b.width,b.height].map(Math.round),
+          column(p.width)&&b.width/p.width>=wide&&b.height/p.height>=.85&&margin>=10&&b.bottom<=pill.top&&hit===badge&&inside&&dlist.clientHeight/b.height>=.75);
+        return p;
+      };
+      await fills('very wide',1800,true,w=>w>=1600,.95);
+      const p=await fills('190 px',828,false,w=>w>=180&&w<=195,.8);
+      const at=dd.elementFromPoint(p.left+5,p.top+5);at.dispatchEvent(new dw.PointerEvent('pointerdown',{bubbles:true,composed:true}));await sleep(20);
+      check('desktop F: a press in the margin closes it',dpanel.hidden);
+      desk.style.width='';root.classList.remove('hide-sidebar');if(side)main.style.setProperty('--side-width',side);else main.style.removeProperty('--side-width');
+    });
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);

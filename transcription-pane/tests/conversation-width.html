@@ -1,0 +1,216 @@
+<!doctype html><meta charset="utf-8"><title>Conversation keeps its place when its column changes width: actual pane markup, real frames</title>
+<style>body{margin:0}#pane{width:1400px;height:930px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual pane markup, inert transport"></iframe><pre id="results">running…</pre>
+<script>
+// Closing or opening a pane, dragging a divider and resizing the window are one event for the conversation: its column changes
+// width. What was being read stays on screen (sessions.js readingPoint / restoreReading), Following stays pinned, a reading
+// pause stays paused. The real editor page, sessions page, toggles and item-stars.js, in real time: a ResizeObserver needs real
+// frames (virtual time has none) and the divider a real mouse, so this runs through run_sidebar_click_browser.cjs.
+(async()=>{
+  const checks=[],record=(name,ok)=>{checks.push({name,passed:!!ok});return !!ok;},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const frames=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>requestAnimationFrame(r));await sleep(15);};
+  let serial=0;
+  try{
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,app,defaults,refineCore,refineView,historyHTML,historyJS,historyCSS,itemStars,marked,purify,markdown]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','sessions.html','sessions.js','sessions.css','item-stars.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js'].map(read));
+    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
+    const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32);
+    window.inert={requests:[],channels:[],stores:{editor:new Map(),viewer:new Map()},stars:{},starsRev:0};
+    const t={schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),leafRef:ref('L'),fileEpoch:ref('E'),
+      scope:'main',source:'host',uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,title:'Fixture Manager',role:'Manager',generation:1,
+      executionId:'cc-11111111-1111-4111-8111-111111111111',contextIdentity:ref('C'),capabilities:{history:true,nativeInput:false,controls:false}};
+    const session={...t,cwd:'fixture only',status:'ready',scopes:[{scopeRef:t.scopeRef,label:'main'}]};
+    const SK='claude:cc-'+t.uuid,starKey=n=>'item:'+SK+'@msg_'+n,FIRST_SEQ=100;
+    const call=n=>({block:0,id:'toolu_'+n,callRef:'call'+n,name:'Read',status:'stored',inputBytes:12,outputBytes:24,previewData:{schemaVersion:1,status:'unavailable',reason:'fixture'}});
+    const prose=n=>'fixture prose '+n+'\n\n'+'a line of conversation. '.repeat(5);
+    // Row 40 is far taller than the viewport at any width, with prose and code that do not reflow alike; row 44 is mostly tool bars.
+    const tall=Array.from({length:30},(_,i)=>'para-'+i+' '+'words of a long reply that wrap with the column. '.repeat(i%3?10:3)+(i%5===4?'\n\n```\ncode-'+i+' stays one line whatever the width\n'.repeat(6)+'```':'')).join('\n\n');
+    const events=Array.from({length:60},(_,n)=>({seq:FIRST_SEQ+n,recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text:n===40?'row 40\n\n'+tall:prose(n),
+      calls:n===44?Array.from({length:30},(_,i)=>call(i)):[],star:{key:starKey(n),ref:'ref'+n}}));
+    for(let n=0;n<60;n++)inert.stars[starKey(n)]={session:SK,seq:FIRST_SEQ+n,pinned_at:1761869000-n,time:1761860000+n,kind:'message',role:'assistant',excerpt:('Saved entry '+n+'. ').repeat(8),label:{title:'Fixture Manager',role:'Manager',program:'ABC123'}};
+    const page=env({...t,events,branches:[],diagnostics:[],traces:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('D'),targetInfo:t,liveState:{status:'ready',owner:'live'}});
+    inert.transport=async(url,opts)=>{
+      inert.requests.push(url);let d;
+      if(url.startsWith('/api/claude/sessions'))d=env({sessions:[session],status:'complete',hasMore:false});
+      else if(url==='/api/pins')d={schemaVersion:1,pins:{}};
+      else if(url.startsWith('/api/claude/events')||url.startsWith('/api/claude/target'))d=page;
+      else if(url==='/api/tool-selection')d={epoch:'mail',revision:0,selection:null};
+      else if(url==='/api/claude/launch-defaults')d=env({name:'Manager-Session-185',model:'claude-opus-5-5',effort:'xhigh'});
+      else if(url==='/api/claude/first-messages')d=env({manager:'Hello, Manager-Session-{N}.',subSession:'Sub-session {N}-{letter}.'});
+      else if(url==='/api/active-session')d={sessionId:'ses_fixture',title:'CodeNomad',age_s:0,revision:1};
+      else if(url==='/oc/api/session/ses_fixture')d={data:{title:'CodeNomad',agent:'manager'}};
+      else if(url.startsWith('/api/item-stars/resolve')){const q=new URL(url,'http://inert').searchParams,key=q.get('key'),n=Number(key.split('msg_')[1]);
+        d=q.get('reader')?{schemaVersion:1,key,session:SK,seq:FIRST_SEQ+n,available:true,complete:true}:{schemaVersion:1,key,session:SK,seq:FIRST_SEQ+n,live:{backend:'claude',executionId:t.executionId,uuid:t.uuid},history:null};}
+      else if(url.startsWith('/api/item-stars')){const q=new URL(url,'http://inert').searchParams,key=q.get('key');
+        d=key?{schemaVersion:1,key,entry:inert.stars[key],body:{kind:'message',text:'The saved copy of '+key}}:q.get('rev')===String(inert.starsRev)?{schemaVersion:1,revision:String(inert.starsRev),unchanged:true}:
+          {schemaVersion:1,revision:String(inert.starsRev),stars:inert.stars,retainedNotes:{},retainedNoted:{}};}
+      else return new Response(JSON.stringify(env({})));
+      return new Response(JSON.stringify(d));
+    };
+    const mock=owner=>`
+      window.fixture={errors:[],owner:${JSON.stringify(owner)}};addEventListener('error',e=>fixture.errors.push(e.message));
+      const inert=top.inert,store=inert.stores[${JSON.stringify(owner)}];window.fetch=(...args)=>inert.transport(...args);
+      Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      window.BroadcastChannel=class{constructor(){inert.channels.push(this);}postMessage(data){for(const other of inert.channels)if(other!==this)queueMicrotask(()=>other.onmessage?.({data}));}close(){}};
+    `;
+    const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>`<script>${safe(mock('editor'))}<\/script><script>${safe(defaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(refineView)}<\/script><script>${safe(app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,desktopOpenInView,wire,initializeTargetState};wire();initializeTargetState();')}<\/script></body>`);
+    const viewerMarkup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>[mock('viewer'),shared,preview,marked,purify,markdown,itemStars,historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    const frame=document.getElementById('pane');
+    frame.srcdoc=editorMarkup;await new Promise(r=>frame.onload=r);await sleep(80);
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id);
+    if(!d.body.classList.contains('claude-mode'))w.fixture.api.setBackend('claude');
+    const inner=el('claude-sessions-frame');inner.srcdoc=viewerMarkup;await new Promise(r=>inner.onload=r);await sleep(120);
+    const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api,state=api.state;
+    const waitFor=async(test,ms=3000)=>{for(const end=Date.now()+ms;Date.now()<end;await sleep(25))if(test())return true;return !!test();};
+    const until=async(test,what)=>{if(!await waitFor(test))throw new Error(what+' did not settle');};
+    const button=pane=>d.querySelector(`[data-pane-toggle="${pane}"]`),PANES=['dictation','tool','sidebar','conversation','view','stars'];
+    const setHidden=async hidden=>{for(const p of PANES)if((button(p).getAttribute('aria-pressed')==='false')!==hidden.includes(p))button(p).click();await frames();};
+    const viewport=he('history-viewport'),width=()=>viewport.clientWidth;
+    const row=n=>[...he('history-events').children].find(node=>new RegExp('^\\s*fixture prose '+n+'\\b|^\\s*row '+n+'\\b').test(node.querySelector('.event-prose')?.textContent||''));
+    const middle=()=>viewport.getBoundingClientRect().top+viewport.clientTop+viewport.clientHeight/2;
+    // The line in the middle is what holds, so across a width a row's own centre may shift by about a line (its label wraps differently).
+    const offCentre=node=>{const r=node.getBoundingClientRect();return Math.round(r.top+r.height/2-middle());},LINE=24;
+    // Inside the viewport, wholly or (a row taller than it) filling it.
+    const inView=node=>{const r=node.getBoundingClientRect(),v=viewport.getBoundingClientRect();return Math.min(r.bottom,v.bottom)-Math.max(r.top,v.top)>=Math.min(r.height,viewport.clientHeight)-2;};
+    const atBottom=()=>viewport.scrollHeight-viewport.scrollTop-viewport.clientHeight<=1;
+    const stars=()=>he('stars-pane'),entry=n=>stars().querySelector('.opc-stars-item[data-key="'+starKey(n)+'"]');
+    const show=async n=>{ // ★ Starred's own Show in conversation, pressed, landing with the row flashed
+      if(entry(n)?.dataset.open!=='true')entry(n).querySelector('.opc-stars-head').click();
+      await until(()=>entry(n)?.querySelector('.opc-stars-show'),'the entry to show');
+      for(const node of hd.querySelectorAll('.reveal-flash'))node.classList.remove('reveal-flash');
+      entry(n).querySelector('.opc-stars-show').click();
+      await until(()=>hd.querySelector('.reveal-flash'),'Show landing in the conversation');await frames();
+      return row(n);
+    };
+    const squeeze=async()=>{he('stars-divider').focus();he('stars-divider').dispatchEvent(new hw.KeyboardEvent('keydown',{key:'End',bubbles:true,cancelable:true}));await frames();};
+    const pause=async n=>{ // a reading pause on row n, centred
+      api.setFollow(false,{byScroll:true});const node=row(n),r=node.getBoundingClientRect();
+      viewport.scrollTop+=r.top+r.height/2-middle();await frames();return node;};
+    const pagePoint=node=>{const a=frame.getBoundingClientRect(),b=inner.getBoundingClientRect(),r=node.getBoundingClientRect();return {x:a.left+b.left+r.left+r.width/2,y:a.top+b.top+r.top+60};};
+    const mouse=async(action,x,y)=>{const token=++serial;window.mouseRequest={action,x,y,token};await until(()=>window.mouseApplied===token,'the mouse');};
+
+    await api.browse(session);await until(()=>he('history-events').children.length>=60&&row(59),'the conversation');
+    await setHidden(['tool','view']);button('stars').getAttribute('aria-pressed');
+    await until(()=>entry(10),'the ★ list');
+    await squeeze();
+
+    // Dan's case: Show in a squeezed conversation, then ★ Starred closed.
+    const narrow=width(),shown=await show(30);
+    record('fixture: the conversation is squeezed ('+narrow+'px) and Show centres the row ('+offCentre(shown)+'px off)',narrow<300&&Math.abs(offCentre(shown))<=2&&!state.follow);
+    button('stars').click();await frames();
+    const wide=width();
+    record('★ Starred closed: the column jumps wide ('+narrow+' → '+wide+'px) and the row just shown is still in the middle of the view ('+offCentre(shown)+'px off)',wide>narrow*2&&inView(shown)&&Math.abs(offCentre(shown))<=LINE);
+    record('nothing else moved: Following stayed off, the pause stayed a pause',!state.follow&&state.followPaused);
+
+    // The reverse: a pane opened, the column narrows and the rows grow.
+    button('stars').click();await frames();
+    record('★ Starred opened: the column narrows ('+wide+' → '+width()+'px), the same row in the middle ('+offCentre(shown)+'px off)',width()<wide/2&&inView(shown)&&Math.abs(offCentre(shown))<=3);
+    for(let i=0;i<6;i++){button('stars').click();await frames();}
+    record('six more times back and forth, the same width: no creep ('+offCentre(shown)+'px off)',Math.abs(offCentre(shown))<=3);
+
+    // A real divider drag: every step of it, and back.
+    const held=await pause(20),divider=he('stars-divider'),from=pagePoint(divider);
+    await mouse('move',from.x,from.y);await mouse('press',from.x,from.y);
+    const during=[];let x=from.x;
+    for(const step of [160,240,320,400,280,140]){x=from.x+step;await mouse('drag',x,from.y);await frames(2);during.push([width(),offCentre(held)]);}
+    await mouse('release',x,from.y);await frames();
+    record('a divider dragged with the mouse: at every step the row held the middle ['+during.map(p=>p.join('px:')).join(' · ')+']',new Set(during.map(p=>p[0])).size>=4&&during.every(p=>Math.abs(p[1])<=LINE));
+    record('the drag ended with the pause a pause and the row where it was',!state.follow&&state.followPaused&&Math.abs(offCentre(held))<=LINE);
+
+    // The window itself.
+    const heldW=await pause(25),before=width();frame.style.width='1000px';await frames();
+    record('the window narrowed ('+before+' → '+width()+'px): the row held ('+offCentre(heldW)+'px off)',width()!==before&&Math.abs(offCentre(heldW))<=LINE);
+    frame.style.width='1400px';await frames();
+
+    // A row far taller than the view: the line in the middle stays there, not merely the row.
+    await squeeze();
+    const tallRow=await pause(40);viewport.scrollTop+=500;await frames();
+    const blockAt=()=>{const y=middle();return [...tallRow.querySelectorAll('p,pre')].find(n=>{const r=n.getBoundingClientRect();return r.top<=y&&r.bottom>y;});};
+    const line=blockAt(),heightBefore=tallRow.getBoundingClientRect().height,text=line?.textContent.slice(0,8);
+    button('stars').click();await frames();
+    const nowAt=blockAt();
+    record('a row taller than the view ('+Math.round(heightBefore)+' → '+Math.round(tallRow.getBoundingClientRect().height)+'px, prose and code reflowing differently): the block in the middle stays there ['+text+' → '+nowAt?.textContent.slice(0,8)+']',!!line&&nowAt===line);
+    button('stars').click();await frames();
+    record('and back again',blockAt()===line);
+
+    // A tool bar shown deep in a row of tool bars.
+    const barRow=row(44),bar=barRow.querySelectorAll('.tool-bar')[25];
+    await hw.opcShowTurn({session:{descriptor:{identity:api.identityOf(state.session),backend:'claude'}},seq:FIRST_SEQ+44,uuid:'uuid-44',call:'toolu_25'});await frames();
+    const barBefore=offCentre(bar);button('stars').click();await frames();
+    record('Show on a tool bar deep in its row: the bar stays in the view ('+barBefore+' → '+offCentre(bar)+'px off centre)',inView(bar)&&Math.abs(offCentre(bar)-barBefore)<=30);
+    button('stars').click();await frames();
+
+    // Following: untouched, pinned through it all.
+    api.setFollow(true,{byScroll:true});await frames();
+    const pinned=[atBottom()&&state.follow];
+    button('stars').click();await frames();pinned.push(atBottom()&&state.follow);
+    button('stars').click();await frames();pinned.push(atBottom()&&state.follow);
+    const fromF=pagePoint(divider);await mouse('move',fromF.x,fromF.y);await mouse('press',fromF.x,fromF.y);
+    for(const step of [120,240,60]){await mouse('drag',fromF.x+step,fromF.y);await frames(2);pinned.push(atBottom()&&state.follow);}
+    await mouse('release',fromF.x+60,fromF.y);await frames();pinned.push(atBottom()&&state.follow);
+    record('Following stays lit and pinned to the bottom through ★ closed, ★ opened and a drag ['+pinned.join(' ')+']',pinned.every(Boolean));
+
+    // A restore is the viewer's own scroll: it neither resumes Following nor loads a page, even just after a wheel.
+    await setHidden(['tool','view']);await squeeze();
+    let edges=0,busy=false;Object.defineProperty(state,'edgeBusy',{configurable:true,get:()=>busy,set:v=>{if(v)edges++;busy=v;}});
+    const near=await pause(5);state.scrollIntent=Date.now();
+    button('stars').click();await frames(6);
+    record('a restore near the top just after a wheel loads no page ('+edges+' edge loads), and stays a pause ('+offCentre(near)+'px off)',edges===0&&!state.follow&&state.followPaused);
+    button('stars').click();await frames();
+    const last=await pause(57);state.scrollIntent=Date.now();
+    button('stars').click();await frames(6);
+    record('a width change landing near the bottom just after a wheel does not resume Following',!state.follow&&state.followPaused&&inView(last));
+    button('stars').click();await frames();
+    delete state.edgeBusy;state.edgeBusy=false;
+
+    // The browser clamps a shrunken scroller, and here says so before the observer has run (a layout forced in the same task):
+    // that scroll must not replace what the observer is about to put back.
+    const mid=await pause(50),deep=viewport.scrollTop;
+    state.scrollIntent=0;button('stars').click();void hd.documentElement.offsetHeight;
+    const cut=viewport.scrollTop;await frames();
+    record('the column widened with a forced layout: the browser clamped first ('+Math.round(deep)+' → '+Math.round(cut)+'), and the row still holds ('+offCentre(mid)+'px off)',cut<deep&&inView(mid)&&Math.abs(offCentre(mid))<=LINE);
+    button('stars').click();await frames();
+    const clamped=await show(58);
+    state.scrollIntent=0;button('stars').click();void hd.documentElement.offsetHeight;void viewport.scrollTop;await frames();
+    record('closed at the very end, with the browser\'s clamp arriving first: the row stays in view',inView(clamped));
+    button('stars').click();await frames();
+    record('and opening again, the row shown near the end stays in view ('+offCentre(clamped)+'px off)',inView(clamped));
+
+    // The top of the conversation stays the top.
+    await pause(30);viewport.scrollTop=0;await frames();
+    button('stars').click();await frames();const topWide=viewport.scrollTop;button('stars').click();await frames();
+    record('at the very top nothing is held: it stays the top, either way ['+topWide+' · '+viewport.scrollTop+']',topWide===0&&viewport.scrollTop===0);
+
+    // The conversation column hidden and shown again, the room changing while it is away.
+    const away=await pause(35);button('conversation').click();await frames();
+    record('fixture: the conversation hidden',!viewport.getClientRects().length);
+    button('stars').click();await frames();button('conversation').click();await frames();
+    record('the conversation hidden and shown again, at another width: the row held ('+offCentre(away)+'px off), still a pause',inView(away)&&Math.abs(offCentre(away))<=LINE&&!state.follow&&state.followPaused);
+    button('stars').click();await frames();
+
+    // Hidden, then Show: Show decides what is being read, not the place from before it was hidden.
+    await pause(15);button('conversation').click();await frames();
+    const fromHidden=await show(50);await frames(4);
+    record('Show with the conversation hidden: it comes back on that row, not on the place it left ('+offCentre(fromHidden)+'px off)',!!fromHidden&&inView(fromHidden)&&Math.abs(offCentre(fromHidden))<=3);
+
+    // A row repainted while it is being read: its block is gone, the row itself still holds.
+    const repainted=await pause(33),gone=repainted.querySelector('.event-prose p');
+    api.reconcile([{...events[33],text:prose(33)+' Repainted.'}],'delta',ref('E'));await frames();
+    button('stars').click();await frames();
+    record('a row repainted under the reading position: its block is gone, the row holds the middle ('+offCentre(repainted)+'px off)',!gone.isConnected&&repainted.isConnected&&inView(repainted)&&Math.abs(offCentre(repainted))<=LINE);
+    button('stars').click();await frames();
+
+    // A row growing changes nothing here, and the place after it is the new one.
+    const grown=await pause(30),scrolled=viewport.scrollTop;
+    he('history-events').lastElementChild.append(hd.createElement('div'));he('history-events').lastElementChild.lastElementChild.style.height='400px';await frames();
+    record('rows growing below move nothing, with no width change',viewport.scrollTop===scrolled&&Math.abs(offCentre(grown))<=2);
+    he('history-events').lastElementChild.lastElementChild.remove();await frames();
+    record('the page initialized and ran without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
+    if(hw.fixture.errors.length)record('errors: '+hw.fixture.errors.join(' | '),false);
+  }catch(e){checks.push({name:e.message,passed:false});}
+  window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};document.getElementById('results').textContent=JSON.stringify(testResults,null,2);document.body.dataset.testPassed=String(testResults.failed===0);
+})();
+</script>

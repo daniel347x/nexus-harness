@@ -112,6 +112,8 @@
     close.click();pill.click();await sleep(30);
     check(prefix+' ★: an empty History filter is usable and says No starred round here',!panel.hidden&&list.children.length===0&&!empty.hidden&&empty.textContent==='No starred round here.'&&
       S.isStarred('another-conversation-native-mark')&&S.isStarred('mark-set-during-save'));
+    if(device==='desktop'){const box=panel.getBoundingClientRect(),line=empty.getBoundingClientRect(),head=panel.querySelector('.rounds-head').getBoundingClientRect(),foot=panel.querySelector('.rounds-foot').getBoundingClientRect();
+      check(prefix+': with no rows the panel keeps its full size, the empty line under the head and the foot at the bottom',box.height/panel.parentElement.getBoundingClientRect().height>=.85&&line.top-head.bottom<=24&&box.bottom-foot.bottom<=16&&foot.top-line.bottom>=100);}
     filter.click();close.click();delete w.opcItemStars;await sleep(30);
   };
   try {

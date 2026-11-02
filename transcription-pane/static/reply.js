@@ -1,0 +1,672 @@
+/* Reply to an earlier turn: one dedicated view over the whole screen, opened by the ↩ on a message head (m.js, sessions.js through
+ * its parent), in the page that holds the text box, so it covers that box and there are never two. Three phases in one window,
+ * around ONE textarea (the phone's keyboard never drops between them):
+ *   1. His instruction: an empty box; the standard Refine (selection, After ---, Undo) with the turn's own conversation as context.
+ *   2. The blocks: Claude's sealed note-writer call with the reply prompt, each block opening with a ### heading; a checkbox sheet (one
+ *      block skips it). The heading is simply the block's first line, so it renders on the sheet and the card and stays in the quote of the
+ *      message; a block without one (an old stored pill, or Claude left it out) is read whole, as ever.
+ *   3. One pill per block, in the draft chips' look: its summary, and the box for his own words, each pill refining on its own.
+ * Send sends the ticked pills (words in a pill tick it) as ONE ordinary draft through the page's ordinary Send (host.send: journal,
+ * receipt, steer, reconnect), so a refused Send leaves the whole message on a draft chip; sent pills vanish, the rest stay.
+ * A reply is per turn and per device: kept in browser storage, read back, one entry per turn, garbage-collected on every load and
+ * save (GC_AGE untouched, GC_COUNT newest). Tabs share the store: a tab's copy follows it (storage events, and a look before every
+ * write), so a stale tab never writes over newer words and words edited in two tabs both stay. A record that fails validation becomes
+ * a reply holding its raw text, so nothing about it can stop a page. Nothing is stored anywhere else, and a turn needs no star
+ * (context.ref: the row's ref). The context is the whole turn, however long (context.whole), never the note's head-and-tail crop.
+ * The prompts are fixed defaults (REPLY_* in refine-defaults.js); the rest is note-editor.js's engine, so neither keeps a copy.
+ * What each control does at this moment is one table (TIPS): the desktop's hover text, set with each label in paint, and on the phone the
+ * same words under a ? (showHelp). */
+(() => {
+  'use strict';
+  const GC_AGE = 36 * 3600 * 1000, GC_COUNT = 12, EXCERPT = 160, BREAK = '\n\n---\n\n', WRITER_LIMIT = 8 * 1024 * 1024;  // WRITER_LIMIT: note_writer.BODY_LIMIT
+  const config = { sheet: false, setup: 'the editor’s ⚙ Refine settings (desktop)', prefix: 'pane_replies_v1:', host: null };
+  const replies = new Map(), texts = new Map(), contexts = new Map(), jobs = new Map(), listeners = new Set();  // texts: the turn's text, page memory only
+  const seen = new Map(), carets = new WeakMap();  // seen: the exact entry this page last read or wrote; carets: each target's selection, page memory only
+  let view = null, shelfRow = null, loaded = false;
+
+  const engine = () => globalThis.opcNoteEditor.engine;
+  function el(tag, cls, content) { const n = document.createElement(tag); if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; }
+  function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
+  const clock = seconds => Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '';
+  const palette = () => globalThis.opcDrafts?.PALETTE || [['yellow', '#f5c518'], ['cyan', '#22c7e8'], ['pink', '#ff5fa2'], ['green', '#3fcf6a']];
+  // A block's heading, its first line when that is a Markdown heading, without the marks; '' when it has none.
+  const HEADING_MARK = /^\s*#{1,6}[ \t]+/;
+  const headingOf = summary => HEADING_MARK.test(summary) ? summary.replace(HEADING_MARK, '').split('\n')[0].replace(/(?:[ \t]+#+)?[ \t]*$/, '').replace(/[*`]/g, '') : '';
+  const hasWork = r => !!r.pills.length || !!r.instruction.text.trim();
+  const blank = () => ({ text: '', alt: null, refined: '' });
+  const targetId = (r, target) => target === r.instruction ? 'i:' + r.key : target.id;
+  const shownTarget = r => r.pills.find(p => p.id === r.active) || r.instruction;
+  const goes = p => !!p.text.trim() && p.ticked !== false;
+  // The box is the truth for the target it shows, and only that one: mid-move it still holds the last target's words.
+  const settle = r => { if (view?.reply === r && view.shown === shownTarget(r)) view.shown.text = view.box.value; };
+  // A press on one of the view's controls leaves the box its focus, so its selection and the phone's keyboard stay; with the phone's
+  // keyboard already down the press keeps its native default, because preventing it can revive the box's old focus on iOS (m.js
+  // wirePasteSelection's rule).
+  const keyboardUp = () => { const viewport = globalThis.visualViewport; return document.activeElement === view?.box && (!viewport || viewport.height < globalThis.innerHeight); };
+  function keep(event) { if (!config.sheet || keyboardUp()) event.preventDefault(); }
+  // A press keep cancels leaves the click to the browser, and nothing here depends on one: on the phone with the keyboard up a tap acts as
+  // the finger lifts, inside the tap (m.js wireTapOnLift's rule), a finger that moved or panned acts on nothing, and the click that may
+  // follow is swallowed once, so one tap is one activation either way. With the keyboard down, or on a desktop, the native click stands.
+  let lift = null, swallowUntil = 0;
+  function wireLift() {
+    globalThis.addEventListener('pointerdown', event => {
+      swallowUntil = 0;
+      const on = view && config.sheet && event.pointerType !== 'mouse' && event.isPrimary && keyboardUp() && view.layer.contains(event.target);
+      const control = on ? event.target.closest?.('a, button, label, .opc-reply-help-sheet') : null;
+      lift = control && control.tagName !== 'A' ? { control, id: event.pointerId, x: event.clientX, y: event.clientY } : null;
+    }, true);
+    globalThis.addEventListener('pointercancel', () => { lift = null; }, true);
+    globalThis.addEventListener('pointerup', event => {
+      const t = lift, control = t?.control.control || t?.control; lift = null;  // a label's own input: clicking the label would hand it the focus
+      if (!t || event.pointerId !== t.id || control.disabled || Math.hypot(event.clientX - t.x, event.clientY - t.y) > 12) return;
+      control.click(); swallowUntil = performance.now() + 1000;
+    }, true);
+    globalThis.addEventListener('click', event => {
+      if (!swallowUntil) return;
+      const late = performance.now() < swallowUntil; swallowUntil = 0;
+      if (late) { event.preventDefault(); event.stopImmediatePropagation(); }
+    }, true);
+  }
+
+  // ---- the store: one verified entry per turn; what is empty or old goes. Tabs share it: anything there but what seen holds was
+  // written by another tab, and sync takes that in, at once on a storage event and always before anything is written over it.
+  function emit() { for (const fn of [...listeners]) { try { fn(); } catch (_) { listeners.delete(fn); } } paintShelf(); }
+  function forget(key) { replies.delete(key); seen.delete(key); try { store()?.removeItem(config.prefix + key); } catch (_) { /* a stale entry goes at the next load */ } }
+  const stored = key => { try { return store()?.getItem(config.prefix + key) ?? null; } catch (_) { return null; } };
+  const held = r => view?.reply.key === r.key || r.pills.some(p => jobs.has(p.id)) || jobs.has('i:' + r.key);
+  const newest = () => [...replies.values()].sort((a, b) => b.at - a.at);
+  // GC's one rule.
+  const stale = r => Date.now() - r.at > GC_AGE || newest().indexOf(r) >= GC_COUNT;
+  // @beacon[
+  //   id=opc-pane@replyCollect,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The reply store's garbage collection, on every load and save: an entry untouched for GC_AGE (36 hours) goes, and only the GC_COUNT (12) newest stay (stale); the reply on screen and one with a Refine running are spared until they settle (held), and so is an entry another tab wrote since this page last looked, which sync takes in instead. A tab cannot see what is open in another, so a held reply collected elsewhere goes back into the store with a fresh age (reconcile). Unsent pills are per device and never pile up.,
+  // ]
+  function collect() {
+    for (const r of newest()) if (!held(r) && stale(r) && stored(r.key) === (seen.get(r.key) ?? null)) forget(r.key);
+  }
+  // Every field a painter, a Send or a merge reads, so a record that passes can stop nothing.
+  const isObject = o => !!o && typeof o === 'object' && !Array.isArray(o);
+  const isTarget = t => isObject(t) && typeof t.text === 'string' && typeof (t.refined ?? '') === 'string' && (t.alt == null || (isObject(t.alt) && typeof t.alt.text === 'string'));
+  const isPill = p => isTarget(p) && typeof p.id === 'string' && /^p[0-9a-z]*$/.test(p.id) && typeof p.summary === 'string' && Number.isSafeInteger(p.color) && p.color >= 0;
+  const isReply = (r, key) => isObject(r) && r.schemaVersion === 1 && r.key === key && Number.isFinite(r.at) && (r.ref == null || typeof r.ref === 'string') && (r.active == null || typeof r.active === 'string')
+    && isObject(r.turn) && typeof r.turn.session === 'string' && typeof r.turn.excerpt === 'string' && isTarget(r.instruction) && Array.isArray(r.pills) && r.pills.every(isPill);
+  function read(raw, key) { try { const r = JSON.parse(raw); return isReply(r, key) ? r : null; } catch (_) { return null; } }
+  // A damaged record, whoever wrote it, never reaches a painter: its raw text is the instruction of a reply of its own, on a ↩ chip where he
+  // can read and copy it, and GC takes it like any other.
+  function mended(key, raw) {
+    return { schemaVersion: 1, key, ref: null, turn: { who: 'assistant', speaker: '', time: null, title: '', session: key.startsWith('item:') ? key.slice(5, key.lastIndexOf('@')) : '', excerpt: 'A damaged reply: its stored text is in the box' },
+      instruction: { ...blank(), text: raw }, pills: [], active: null, at: Date.now() };
+  }
+  const words = t => ({ text: t.text, alt: t.alt ?? null, refined: t.refined ?? '', ticked: t.ticked });
+  // Another tab's entry into this page's, in place (the view and a running Refine hold these objects), target by target against what this
+  // page last saw: what changed on one side stands; a target changed on both keeps both, theirs, a --- line, then these, so nothing is chosen.
+  function merge(r, base, theirs) {
+    const change = { ours: false, both: false }, was = id => base?.pills.find(p => p.id === id);
+    const take = (mine, old, other) => {
+      const from = old?.text ?? '';
+      if (mine.text === other.text || mine.text === from) Object.assign(mine, words(other));
+      else if (other.text === from || !other.text.trim()) change.ours = true;
+      else if (!mine.text.trim()) Object.assign(mine, words(other));
+      else { mine.text = other.text.replace(/\s+$/, '') + BREAK + mine.text; mine.refined = ''; change.ours = change.both = true; }
+    };
+    take(r.instruction, base?.instruction, theirs.instruction);
+    const pills = [];
+    for (const other of theirs.pills) {
+      const mine = r.pills.find(p => p.id === other.id), old = was(other.id);
+      if (mine) { take(mine, old, other); pills.push(mine); }
+      else if (!old || other.text !== old.text) pills.push(other);  // new there, or edited there after it left here
+      else change.ours = true;
+    }
+    for (const mine of r.pills) if (!pills.includes(mine)) {
+      const old = was(mine.id);
+      if (!old || mine.text !== old.text) { pills.push(mine); change.ours = true; }  // new here, or edited here after it left there
+    }
+    r.pills = pills; r.ref ||= theirs.ref; r.at = Math.max(r.at, theirs.at);
+    if (r.active && !pills.some(p => p.id === r.active)) r.active = pills[0]?.id || null;
+    return change;
+  }
+  // @beacon[
+  //   id=opc-pane@replyReconcile,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=How tabs share the reply store: the store's copy of one turn (raw, null when gone) into this page, from a storage event or the look before every write (sync, save). Compared with what this page last saw (seen), merge keeps what changed on one side and both texts where both changed, in place, so the view and a running Refine hold their objects; clean entries simply follow, so the gold ↩, the ↩ chip and GC stay true. A vanished entry is never classified, because why it went cannot be known here: sent, emptied or collected. Words this page holds (a held reply, or an unsaved copy) stay, go back into the store and are said; only a clean copy nobody is using follows. A visible leftover costs a glance, and a Send in that same tap stops (vanished), so a pill sent elsewhere is not sent again by accident. While a reply is open no path empties the box without a word. A damaged record becomes a reply holding its raw text (mended). Writes back only when this page now says more than the store, so tabs never bounce writes between them.,
+  // ]
+  function reconcile(key, raw) {
+    const r = view?.reply.key === key ? view.reply : replies.get(key), before = seen.get(key) ?? null, good = read(raw, key);
+    const theirs = raw === null ? null : good || mended(key, raw), unsaved = !!r && JSON.stringify(r) !== before, base = read(before, key);
+    if (raw === null) seen.delete(key); else seen.set(key, raw);
+    if (r) settle(r);
+    if (!r) { if (theirs) { replies.set(key, theirs); if (!good) write(theirs); } return; }
+    if (!theirs) {
+      if (!held(r) && !unsaved) replies.delete(key);
+      else if (hasWork(r)) { write(r); say(r, 'Another tab sent, emptied or cleaned up this reply. Your words are kept here.'); }
+      return;
+    }
+    const had = view?.reply === r ? view.box.value : '', change = merge(r, base, theirs);
+    if (hasWork(r)) replies.set(key, r); else replies.delete(key);
+    if (hasWork(r) && (change.ours || (raw !== null && !good))) write(r);
+    if (view?.reply !== r) return;
+    const shown = shownTarget(r);
+    if (view.shown === shown && view.box.value !== shown.text) {
+      const { selectionStart: start, selectionEnd: end } = view.box;
+      view.box.value = shown.text; view.selection = null;
+      try { view.box.setSelectionRange(start, end); } catch (_) { /* not focusable */ }
+    }
+    if (change.both) say(r, 'Another tab changed this too: both texts are here, a --- line between them.');
+    else if (had.trim() && !shown.text.trim()) say(r, 'Another tab sent or emptied what was here.');
+    paint();
+  }
+  // Takes the store in, and says whether this reply had left it: a Send in that tap stops, because its pills may already have gone from another tab.
+  function vanished(r) { const gone = seen.has(r.key) && stored(r.key) === null; sync(); return gone; }
+  // The store as it stands into this page: every entry it has not seen, any it has seen go.
+  function sync() {
+    const s = store(), keys = new Set(replies.keys());
+    if (view) keys.add(view.reply.key);
+    try { if (s) for (let i = s.length - 1; i >= 0; i--) { const key = s.key(i); if (key?.startsWith(config.prefix)) keys.add(key.slice(config.prefix.length)); } } catch (_) { /* what this page holds stays */ }
+    let moved = false;
+    for (const key of keys) { const raw = stored(key); if (raw !== (seen.get(key) ?? null)) { moved = true; reconcile(key, raw); } }
+    if (moved) emit();
+  }
+  // Nothing in the store may stop a page: it is read here, during the page's own startup.
+  function load() {
+    if (loaded) return; loaded = true;
+    try { sync(); collect(); } catch (e) { console.error('reply store', e); }
+  }
+  // The reply into the store, read back; true once it reads back. seen takes what the store then holds, so a failed write stays this page's own.
+  function write(r) {
+    r.at = Date.now(); replies.set(r.key, r);
+    const entry = JSON.stringify(r);
+    try { store()?.setItem(config.prefix + r.key, entry); } catch (_) { /* the read below says so */ }
+    const back = stored(r.key);
+    if (back === null) seen.delete(r.key); else seen.set(r.key, back);
+    return back === entry;
+  }
+  // True once it reads back; false says the words are only on this page (the status line says so). Another tab's write comes in first, so
+  // an unchanged stale copy publishes nothing over it. A reply this page has since started again (a Refine landing on the emptied one) writes nothing.
+  function save(r) {
+    const current = view?.reply.key === r.key ? view.reply : replies.get(r.key), raw = stored(r.key);
+    if (current && current !== r) return true;
+    if (raw !== (seen.get(r.key) ?? null)) reconcile(r.key, raw);
+    if (!hasWork(r)) { forget(r.key); collect(); emit(); return true; }
+    const kept = write(r);
+    collect(); emit();
+    return kept;
+  }
+
+  // ---- the turn's context: note-editor.js's reader, one per turn while the page lives (a turn never changes).
+  function contextOf(r) {
+    let open = contexts.get(r.key);
+    if (!open) contexts.set(r.key, open = { context: { item: r.key, ref: null, whole: true }, conversation: null });
+    open.context.ref = r.ref;
+    return open;
+  }
+  async function readTurn(r, settings, signal) {
+    let data = null, why = '';
+    try { data = await engine().noteConversation(contextOf(r), settings, signal); }
+    catch (e) { if (signal.aborted) throw e; why = e.message || 'unknown error'; }
+    if (signal.aborted) throw Object.assign(new Error('cancelled'), { userCanceled: true });
+    // What could not come is said where he reads it, never cropped silently: why the conversation is missing, a turn over the reader's limit.
+    const part = data?.availability === 'oversize' ? ' · only part of this turn could be read: it is over the reader’s limit' : '';
+    return { history: data?.history || '', historyBoundaries: data?.historyBoundaries, after: data?.after || '', item: data?.item || texts.get(r.key) || '', why,
+      said: engine().contextSaid(contextOf(r), data) + (why ? ' · ' + why : '') + part };
+  }
+
+  // ---- what is said: the status line while this reply is on screen; a failure with the view closed, a note over the page.
+  function say(r, text, error = false) {
+    if (view?.reply === r) { view.status.textContent = text; view.status.dataset.error = String(!!error); }
+    else if (error) engine().notify('Reply · ' + turnName(r) + ': ' + text, { error: true, reopen: () => show(r) });
+  }
+  function turnName(r) {
+    const t = r.turn, who = t.who === 'user' ? 'your message' : (t.speaker || 'the assistant') + '’s reply', when = clock(t.time);
+    return who + (when ? ' · ' + when : '');
+  }
+
+  // @beacon[
+  //   id=opc-pane@replyRefine,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The standard Refine for the reply view's box, one per target in the background (the instruction, or each pill: jobs): opcRefineCore.passage (the selection on the box shown, else the whole text; After --- the part after the last --- line), the turn's own conversation (readTurn: note-context with the row's ref), buildRequest with this browser's saved parts and dictionary, the standard draft before/after and replyContext's THE TURN, CHAT AFTER and REPLY MODE (Phase 1: an instruction to the block writer; Phase 3: his words on that block's summary), then callWithRetry with the saved provider. A complete result lands in its target only if that text is unchanged, else the edits stay and the result waits as Undo's other side; as in the main box, a result in the middle of the text stays selected and one at the end leaves the caret there, remembered per target for a pill that refined in the background. A second tap cancels. Resolves applied, cancelled, discarded, failed or refused; a failure keeps the text and says so, over the page when the view has closed.,
+  // ]
+  async function refine(r, target, mode) {
+    const id = targetId(r, target), running = jobs.get(id);
+    if (running) { running.controller.abort(); return 'cancelled'; }
+    const core = globalThis.opcRefineCore, E = engine(), settings = E.refineSettings();
+    if (!settings.apiKey) { say(r, 'Refine isn’t set up on this device yet: enter your Refine key in ' + config.setup + '. Your text is unchanged.', true); return 'refused'; }
+    const here = view?.reply === r && shownTarget(r) === target;
+    if (here) target.text = view.box.value;
+    const { start: from, end: to } = here ? selectionOf() : { start: 0, end: 0 }, passage = core.passage(target.text, from, to, mode === 'break');
+    if (!passage.original.trim()) { say(r, 'Nothing to Refine yet.'); return 'refused'; }
+    if (!passage.transcription.trim()) { say(r, passage.sinceBreak ? 'Nothing after the last ---; your text is unchanged.' : 'The selection is empty; your text is unchanged.'); return 'refused'; }
+    const controller = new AbortController(), { signal } = controller, { original, usingSelection, start, end, transcription } = passage, release = E.holdAwake();
+    jobs.set(id, { controller, mode }); paint();
+    try {
+      say(r, 'Refining… reading the turn’s conversation');
+      const turn = await readTurn(r, settings, signal), block = core.replyContext({ turn: turn.item, after: turn.after, summary: target.summary || '' });
+      say(r, 'Refining… ' + turn.said);
+      const request = core.buildRequest({ transcription, parts: E.refineParts(), history: turn.history, historyBoundaries: turn.historyBoundaries, dictionaryTerms: E.dictionary(),
+        draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', between: block.between });
+      if (view) view.lastRequest = request;  // for checks: exactly what went
+      const thinking = core.THINK_LEVELS?.includes(settings.thinking) ? settings.thinking : 'medium';
+      const result = await core.callWithRetry({ provider: settings.provider, model: settings.model, apiKey: settings.apiKey, thinking,
+        ...(Number.isInteger(settings.outputTokens) ? { outputTokens: settings.outputTokens } : {}),
+        system: request.system, user: request.user, anthropicUser: request.anthropicUser, routerCache: true, cacheKey: 'reply:' + r.key, signal });
+      if (signal.aborted) throw Object.assign(new Error('cancelled'), { userCanceled: true });
+      const cleaned = String(result.text).replace(/\s+$/, ''), next = original.slice(0, start) + cleaned + original.slice(end);
+      const live = view?.reply === r && shownTarget(r) === target, tail = end === original.length || passage.sinceBreak;
+      if (live) target.text = view.box.value;
+      if (target.text !== original) {
+        target.alt = { text: next, kind: 'refined', parked: true }; save(r);
+        say(r, 'Refine finished after an edit: your edits stay, and Use result brings the refined text.'); return 'discarded';
+      }
+      target.alt = { text: original, kind: 'original' }; target.text = target.refined = next;
+      // As the main box: a result in the middle of the text stays selected, for another pass; one at the end leaves the caret there. A pill
+      // that refined in the background shows the same when he comes back to it.
+      carets.set(target, tail ? { start: next.length, end: next.length } : { start, end: start + cleaned.length });
+      if (live) { view.box.value = next; place(target); }
+      if (!save(r)) say(r, 'Refined, but this device would not keep it: it is on this page only.', true);
+      else say(r, 'Refined ' + (turn.said.startsWith('(') ? turn.said : '(' + turn.said + ')') + '.');
+      return 'applied';
+    } catch (e) {
+      if (signal.aborted || e.userCanceled) { say(r, 'Refine cancelled; your text is unchanged.'); return 'cancelled'; }
+      say(r, 'Refine failed: ' + (e.message || 'unknown error') + ' · your text is unchanged.', true);
+      return 'failed';
+    } finally { jobs.delete(id); release(); paint(); }
+  }
+  function undo(r) {
+    const target = shownTarget(r), alt = target.alt;
+    if (!alt || jobs.has(targetId(r, target))) return;
+    target.text = view.box.value; target.alt = { text: target.text, kind: alt.kind === 'original' ? 'refined' : 'original' }; target.text = alt.text;
+    view.box.value = target.text; carets.delete(target); view.selection = null; save(r); paint();
+    say(r, target.alt.kind === 'refined' ? 'The text from before Refine is back; Redo brings the refined text.' : 'The refined text is back.');
+  }
+
+  // @beacon[
+  //   id=opc-pane@replyWriteBlocks,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phase 2: Claude writes the blocks, the note writer's sealed subscription call (POST /api/note-writer, no server change) with its request built by note-editor.js writerRequest in the reply's words (REPLY_WRITER_SYSTEM_ADDITION, REPLY_WRITER_TASK, REPLY_WRITER_RULES, which ask for a ### heading on the first line of every block): the turn's conversation, the whole turn (REPLY_WRITER_ITEM_PREAMBLE: never the note's crop), what followed, his instruction as the existing text (blank: one block per topic), this device's model and thinking. The button reads Stop Claude meanwhile and the box stays editable, so the keyboard stays up: words said meanwhile are kept (addPills, against the instruction that went); closing the view stops it. One block goes straight to its pill, several to the checkbox sheet (showPicker). A failure says why, plainly at a size limit, and keeps his instruction.,
+  // ]
+  async function writeBlocks(r) {
+    if (view.writing) { view.writing.abort(); return 'cancelled'; }
+    if (r.instruction === shownTarget(r)) r.instruction.text = view.box.value;
+    if (jobs.has('i:' + r.key)) return 'refused';
+    const E = engine(), settings = E.writerSettings(), label = E.writerLabel(settings), controller = new AbortController(), { signal } = controller, started = Date.now(), release = E.holdAwake();
+    view.writing = controller; save(r); paint();
+    try {
+      say(r, 'Claude is writing the blocks (' + label + ')… reading the turn’s conversation');
+      const turn = await readTurn(r, E.refineSettings(), signal);
+      if (!turn.item.trim()) { say(r, 'Claude can’t write the blocks: the turn could not be read' + (turn.why ? ' (' + turn.why + ')' : '') + '. Nothing was sent; your words are kept.', true); return 'refused'; }
+      const asked = r.instruction.text, request = E.writerRequest({ context: { item: r.key } }, turn, asked, { addition: REPLY_WRITER_SYSTEM_ADDITION, item: REPLY_WRITER_ITEM_PREAMBLE, task: REPLY_WRITER_TASK, rules: REPLY_WRITER_RULES });
+      view.lastWrite = request;  // for checks: exactly what went
+      say(r, 'Claude is writing the blocks (' + label + ') ' + turn.said + ', ' + E.sizeSaid(E.utf8Size(request.system) + E.utf8Size(request.user)) + ' in all… it usually takes under a minute.');
+      const body = JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking });
+      if (E.utf8Size(body) > WRITER_LIMIT) throw new Error('the turn and its conversation come to ' + E.sizeSaid(E.utf8Size(body)) + ', over the 8 MiB one call can take; choose Budgeted history in the Refine settings');
+      const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal, headers: { 'Content-Type': 'application/json' }, body });
+      let reply = null;
+      try { reply = await response.json(); } catch (_) { reply = null; }
+      if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') throw new Error(reply?.error || (response.status === 404 ? 'this pane server is older (restart it with start.sh restart)' : 'HTTP ' + response.status));
+      const blocks = E.parseBlocks(reply.text);
+      if (!blocks.length) throw new Error('Claude answered with no text');
+      const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
+      if (view?.reply !== r) return 'closed';
+      view.writing = null;
+      if (blocks.length === 1) say(r, addPills(r, blocks, asked) || 'One block, in ' + seconds + ' s: say what you want about it, then Send.');
+      else { showPicker(r, blocks, asked); say(r, 'Claude wrote ' + blocks.length + ' blocks in ' + seconds + ' s: check the ones you are replying to, then OK.'); }
+      return 'written';
+    } catch (e) {
+      if (signal.aborted || e.name === 'AbortError' || e.userCanceled) { say(r, 'Stopped; your words are kept.'); return 'cancelled'; }
+      say(r, 'Claude couldn’t write the blocks: ' + (e.message || 'unknown error') + ' · your words are kept.', true);
+      return 'failed';
+    } finally { if (view?.writing === controller) view.writing = null; release(); paint(); }
+  }
+  // The sheet's controls leave the box its focus on the phone, and closing the sheet hands it back inside the tap, so the keyboard stays up.
+  function showPicker(r, blocks, asked) {
+    const sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
+    sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Claude’s blocks');
+    const ticks = blocks.map(text => {
+      const row = el('label', 'opc-note-block'), tick = el('input'), body = el('div', 'opc-note-block-text opc-note-md');
+      tick.type = 'checkbox'; engine().drawBlock(body, text); row.append(tick, body); list.append(row);
+      return tick;
+    });
+    const cancel = el('button', 'opc-note-button opc-note-picker-cancel', 'Cancel'), ok = el('button', 'opc-note-button opc-note-picker-ok', 'OK');
+    cancel.type = ok.type = 'button'; cancel.title = TIPS.picker.cancel; ok.title = TIPS.picker.ok;
+    const count = () => { const n = ticks.filter(t => t.checked).length; ok.textContent = 'OK · ' + n + ' of ' + blocks.length; ok.disabled = !n; };
+    for (const tick of ticks) tick.addEventListener('change', count);
+    sheet.addEventListener('pointerdown', event => { if (config.sheet) keep(event); });
+    cancel.addEventListener('click', () => { closePicker(); say(r, 'The blocks were closed; your words are kept.'); });
+    ok.addEventListener('click', () => { const chosen = blocks.filter((_, i) => ticks[i].checked); if (!chosen.length) return; closePicker(); say(r, addPills(r, chosen, asked) || 'One pill per block: tap a pill, say what you want about it, then Send.'); });
+    if (config.sheet) actions.append(helpButton());
+    actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', 'What are you replying to? Check one or more.'), list, actions); count();
+    view.picker = sheet; view.panel.append(sheet); paint();
+  }
+  function closePicker() { if (view?.picker) { focusBox(); view.picker.remove(); view.picker = null; paint(); } }
+  // Chosen blocks become pills, each in the first colour no pill of this reply holds. The instruction that went has done its work, so it
+  // empties and the first new pill takes the box; words said meanwhile (asked: what went) stay where they are, and it answers what to say.
+  function addPills(r, blocks, asked) {
+    settle(r);
+    let first = null;
+    for (const summary of blocks) {
+      const used = new Set(r.pills.map(p => p.color)), color = palette().findIndex((_, i) => !used.has(i));
+      const pill = { id: 'p' + Math.random().toString(36).slice(2, 10), summary, color: color < 0 ? 0 : color, ...blank() };
+      r.pills.push(pill); first ||= pill;
+    }
+    const there = shownTarget(r) === r.instruction, kept = r.instruction.text !== asked;
+    if (!kept) { r.instruction = blank(); if (there) r.active = first.id; }
+    put(r);
+    return kept ? 'The pills are above; what you said while Claude wrote stays here.' : '';
+  }
+
+  // ---- Send: the section each pill becomes, and one ordinary draft for them all.
+  const quoted = text => String(text).trim().split('\n').map(line => line.trim() ? '> ' + line : '>').join('\n');
+  // @beacon[
+  //   id=opc-pane@replySection,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One pill as the Manager reads it: a universal header saying this replies to an earlier message and not the latest one, naming the turn (whose, when, in this conversation or which other one, how it began, its permanent item key), the block quoted as the summary of what is being replied to, its ### heading line inside the quote (a heading in a blockquote renders on both conversation views and reads plainly raw; a block with none is quoted as it stands), then a User says heading with his words. Sections are joined by --- lines into one message. The selected Manager decides this conversation or another (host.target's session against the turn's own).,
+  // ]
+  function section(r, pill, target) {
+    const t = r.turn, own = !!target?.session && t.session === target.session, when = clock(t.time);
+    const who = t.who === 'user' ? 'my message' : own ? 'your reply' : 'the reply from ' + (t.speaker || 'the assistant');
+    const where = own ? 'in this conversation' : 'in another conversation' + (t.title ? ', “' + t.title + '”' : '') + ' (session `' + t.session.replace(/^(claude|opencode):/, '') + '`)';
+    const lines = ['**↩ REPLY TO AN EARLIER MESSAGE.** This answers ' + who + (when ? ' of ' + when : '') + ' ' + where + ', not your latest message.'];
+    if (t.excerpt) lines.push('It began: “' + t.excerpt + '”');
+    lines.push('Turn id: `' + r.key + '`', '', '**Summary of what I am replying to:**', '', quoted(pill.summary), '', '**User says:**', '', pill.text.trim());
+    return lines.join('\n');
+  }
+  // @beacon[
+  //   id=opc-pane@replySend,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Send: the ticked pills with words (goes), or exactly the set RA&S hands it (only), one section each, joined by --- lines, handed to the page as ONE ordinary draft through its ordinary Send (host.send: drafts.stage, then phoneSend or send by id; journal, receipt, reconnect and steer unchanged, no second route). Another tab's Send comes in first, so a pill it took is not sent twice, and a reply that vanished from the store stops this tap, saying so, with its words kept. The sent pills vanish the moment that draft holds the message, so a refused Send leaves it on its own chip, with the reason in the page's status (the chip carries its ! where the page's Send marks one); a pill still refining holds Send; host.send refusing keeps every pill and says why. The other pills stay, and the box stays where it is; with no words left the view closes and the reply is gone.,
+  // ]
+  function send(r, only = null) {
+    settle(r);
+    if (vanished(r)) { say(r, 'Another tab sent, emptied or cleaned up this reply, so this Send stopped. Your words are kept: Send again if you mean it.'); return 'refused'; }
+    const here = view?.reply === r, chosen = only || r.pills.filter(goes), host = config.host;
+    if (!chosen.length) { say(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
+    if (chosen.some(p => jobs.has(p.id))) { say(r, 'A pill is still refining: Send once it is done (or Cancel it). Nothing was sent.'); return 'refused'; }
+    const target = host?.target?.();
+    if (!target) { say(r, 'Choose a Manager first; nothing was sent and your words are kept.', true); return 'refused'; }
+    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n')); }
+    catch (e) { say(r, 'Not sent: ' + (e.message || 'unknown error') + ' · your words are kept here.', true); return 'failed'; }
+    r.pills = r.pills.filter(p => !chosen.includes(p));
+    if (r.active && !r.pills.some(p => p.id === r.active)) r.active = r.pills[0]?.id || null;
+    if (!hasWork(r)) { if (here) view.box.value = ''; save(r); if (here) close(); return 'sent'; }
+    put(r); say(r, 'Sent ' + chosen.length + ' to ' + (target.name || 'the Manager') + (r.pills.length ? '. The other pills wait here; ✕ keeps them.' : '. Your instruction stays here.'));
+    return 'sent';
+  }
+  // @beacon[
+  //   id=opc-pane@replyRefineAndSend,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=RA&S: every ticked pill not yet refined as it stands is refined (After ---'s rule), in parallel, then Send of exactly the pills the tap chose, by identity, each still as the chain left it (its text the refined text, still there, still ticked). Switching, typing and the background all stay free meanwhile: words typed into another pill stay for a later Send, and any stop sends nothing.,
+  // ]
+  async function refineAndSend(r) {
+    if (view.chain) { for (const job of view.chain) jobs.get(job)?.controller.abort(); return 'cancelled'; }
+    settle(r);
+    const chosen = r.pills.filter(goes);
+    if (!chosen.length) { say(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
+    const todo = chosen.filter(p => p.text !== p.refined), open = view, release = engine().holdAwake();
+    open.chain = todo.map(p => p.id);
+    try {
+      const outcomes = await Promise.all(todo.map(p => refine(r, p, 'break')));
+      if (outcomes.some(o => o !== 'applied')) { say(r, 'RA&S stopped: nothing was sent; your words are kept.', outcomes.includes('failed')); return 'stopped'; }
+      settle(r);
+      if (vanished(r)) { say(r, 'RA&S stopped: another tab sent, emptied or cleaned up this reply, so nothing was sent; your words are kept.'); return 'stopped'; }
+      if (!chosen.every(p => r.pills.includes(p) && goes(p) && p.text === p.refined)) { say(r, 'RA&S stopped: a pill it was sending changed meanwhile, so nothing was sent; your words are kept.'); return 'stopped'; }
+      return send(r, chosen);
+    } finally { open.chain = null; release(); paint(); }
+  }
+  // RA&B: Refine the instruction (After ---'s rule), then Claude's blocks.
+  async function refineAndBlocks(r) {
+    if (jobs.has('i:' + r.key)) { jobs.get('i:' + r.key).controller.abort(); return 'cancelled'; }
+    if (await refine(r, r.instruction, 'break') !== 'applied') return 'stopped';
+    return view?.reply === r ? writeBlocks(r) : 'closed';
+  }
+
+  // ---- the window: one layer, one textarea, painted from the reply.
+  function selectionOf() { const box = view.box; return document.activeElement === box || !view.selection ? { start: box.selectionStart, end: box.selectionEnd } : view.selection; }
+  function focusBox() { try { view.box.focus({ preventScroll: true }); } catch (_) { /* not focusable */ } }
+  // Each target keeps its selection while the box shows another: back on it, that selection and scroll, else the caret at the end.
+  function leave(target) { carets.set(target, { ...selectionOf(), top: view.box.scrollTop }); }
+  function place(target) {
+    const box = view.box, caret = carets.get(target), end = target.text.length;
+    view.selection = null;
+    try { box.setSelectionRange(caret?.start ?? end, caret?.end ?? end); } catch (_) { /* not focusable */ }
+    if (Number.isFinite(caret?.top)) box.scrollTop = caret.top; else if ((caret?.end ?? end) === end) box.scrollTop = box.scrollHeight;
+  }
+  function put(r) { const kept = save(r); paint(); if (!kept) say(r, 'This device would not keep the reply: it is on this page only.', true); }
+  function pick(r, id) {
+    const before = shownTarget(r); before.text = view.box.value; leave(before);
+    r.active = id; save(r); paint();
+    focusBox();
+  }
+  // ---- what each control does at this moment, for someone who has never seen this view: paint sets it with the label, so a tip fits what its
+  // button does now, and the phone's ? lists the same words.
+  const TIPS = {
+    instruction: {
+      title: 'Asking for summary blocks',
+      lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from.',
+      refine: 'Clean up the instruction you will give Claude, the agent that writes the summary blocks: a hint about which topics to summarize, or any other direction. This only tidies your words; nothing goes to that agent until ✍️ Blocks. It cleans up the selection, or the whole text, with your Refine settings; the turn and its conversation go as context.',
+      after: 'Clean up only the part of your instruction after the last --- line (or the selection); the text above it stays as it is. Nothing goes to the agent that writes the blocks until ✍️ Blocks.',
+      chain: 'Refine and Blocks in one tap: cleans up your instruction as After --- does, then asks Claude for the blocks. With an empty box there is nothing to clean up: use ✍️ Blocks.',
+      go: () => 'Ask Claude to write one or more summary blocks of this turn, for you to choose from and reply to. Leave the box empty for one block per topic, or give a hint about which topics you want, or other instructions. Claude reads the turn and writes the blocks, on your subscription.',
+    },
+    pill: {
+      title: 'Replying to this block',
+      lead: 'One pill per block. Tap a pill, say what you want about its block in the box, then Send.',
+      refine: 'Clean up what you are saying about this block, the words the Manager will read under its summary. Nothing is sent yet. It cleans up the selection, or the whole text, with your Refine settings; the turn, its conversation and this block’s summary go as context.',
+      after: 'Clean up only the part after the last --- line (or the selection); the text above it stays as it is. Nothing is sent yet.',
+      chain: 'Refine and Send in one tap: cleans up each checked pill not yet refined, as After --- does, then sends them. If a Refine fails, or a pill changes meanwhile, nothing is sent.',
+      go: manager => 'Once you have said what you want about each block (one pill above per block), send your reply: every pill with a check mark goes to ' + manager + ' as one message, your actual next message, each block’s summary above your words. Sent pills disappear; the others stay for later.',
+    },
+    picker: {
+      title: 'Choosing your blocks',
+      lead: 'Check each block you want to reply to.',
+      ok: 'Make a pill for each checked block. On each pill you say what you want about that block, then Send.',
+      cancel: 'Close the blocks without keeping any; your instruction stays in the box.',
+    },
+    cancel: 'Stop this Refine; your text stays as it is, and nothing goes on to the next step.',
+    cancelChain: 'Stop RA&S: nothing is sent, and your words stay.',
+    stop: 'Stop Claude writing the blocks; your words stay.',
+    undo: 'Put back the text from before the last Refine',
+    redo: 'Bring the refined text back',
+    useResult: 'Refine finished after you edited: swap in its result. Undo then brings your edits back.',
+    tick: 'A checked pill goes with Send. It checks itself once it has your words; uncheck it to hold it back for a later message.',
+  };
+  const stepOf = r => view.picker ? 'picker' : shownTarget(r) === r.instruction ? 'instruction' : 'pill';
+  function helpButton() {
+    const b = el('button', 'opc-note-button opc-reply-help', '?');
+    b.type = 'button'; b.setAttribute('aria-label', 'What each button does here'); b.addEventListener('pointerdown', keep); b.addEventListener('click', showHelp);
+    return b;
+  }
+  function closeHelp() { if (view?.help) { view.help.remove(); view.help = null; } }
+  // @beacon[
+  //   id=opc-pane@replyHelp,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The phone's hover text: there is no hover, so the ? beside ✕ (and on the block sheet, which covers it) lays this step's help over the panel: what the step is, then each control on screen, the step's main action first, with its label and its title, read live, so it is word for word the desktop's tip (TIPS, set in paint) and fits what each button does now. It lives by the view's tap rule: the box keeps its focus and the keyboard stays up (keep, wireLift), a tap anywhere on it closes it, a finger that moved scrolls it. Words reaching the box, a change of step and Escape close it too. Reply view only, phone layout only.,
+  // ]
+  function showHelp() {
+    if (view.help) return closeHelp();
+    const step = stepOf(view.reply), words = TIPS[step], sheet = el('div', 'opc-reply-help-sheet'), list = el('dl', 'opc-reply-help-list');
+    const controls = step === 'picker' ? [view.picker.querySelector('.opc-note-picker-ok'), view.picker.querySelector('.opc-note-picker-cancel')]
+      : [view.go, view.chainButton, view.refine, view.after, view.undo, ...(step === 'pill' ? [view.tickRow, view.drop, view.more] : []), view.shut];
+    for (const control of controls) if (!control.hidden) list.append(el('dt', '', control.textContent.trim()), el('dd', '', control.title));
+    sheet.dataset.step = step; sheet.setAttribute('role', 'note');
+    sheet.append(el('p', 'opc-reply-help-close', 'Tap to close'), el('h3', 'opc-reply-help-title', words.title), el('p', 'opc-reply-help-lead', words.lead), list);
+    sheet.addEventListener('pointerdown', keep); sheet.addEventListener('click', closeHelp);
+    view.help = sheet; view.panel.append(sheet);
+  }
+  function paintPills(r) {
+    const row = view.pills, seen = new Set();
+    row.hidden = !r.pills.length;
+    for (const pill of r.pills) {
+      let chip = row.querySelector('[data-id="' + pill.id + '"]');
+      if (!chip) {
+        chip = el('button', 'dr-chip opc-reply-pill'); chip.type = 'button'; chip.dataset.id = pill.id; chip.append(el('span', 'dr-label'), el('span', 'dr-mark'));
+        chip.addEventListener('pointerdown', keep); chip.addEventListener('click', () => pick(r, pill.id));
+        row.insertBefore(chip, view.more);
+      }
+      seen.add(chip);
+      const refining = jobs.has(pill.id), mark = refining ? 'refining' : goes(pill) ? 'goes' : '';
+      chip.style.setProperty('--dr', palette()[pill.color % palette().length][1]);
+      chip.setAttribute('aria-pressed', String(pill.id === r.active)); chip.dataset.mark = mark;
+      const name = headingOf(pill.summary) || pill.summary;
+      chip.querySelector('.dr-label').textContent = globalThis.opcDrafts?.label?.(name) || name.slice(0, 40);
+      chip.querySelector('.dr-mark').textContent = refining ? '⟳' : goes(pill) ? '✓' : '';
+      chip.title = pill.summary.replace(HEADING_MARK, '').slice(0, 200);
+    }
+    for (const chip of [...row.querySelectorAll('.opc-reply-pill')]) if (!seen.has(chip)) chip.remove();
+  }
+  function paint() {
+    if (!view) return;
+    const r = view.reply, target = shownTarget(r), pill = target === r.instruction ? null : target, job = jobs.get(targetId(r, target)), writing = !!view.writing, sheet = !!view.picker;
+    paintPills(r);
+    view.turn.hidden = !!pill;
+    view.card.hidden = !pill;
+    if (view.shown !== target) {
+      view.shown = target; view.box.value = target.text;
+      view.box.placeholder = pill ? 'What do you want to say about this?' : 'What are you replying to? A few words, or leave it blank for one block per topic.';
+      place(target);
+      if (pill) engine().drawBlock(view.summary, pill.summary);
+    }
+    if (pill) {
+      view.tick.checked = goes(pill); view.tick.disabled = !pill.text.trim();
+      view.box.style.setProperty('--dr-box', palette()[pill.color % palette().length][1]); view.box.dataset.ring = 'true';
+    } else delete view.box.dataset.ring;
+    view.box.dataset.refining = String(!!job);
+    const tips = pill ? TIPS.pill : TIPS.instruction;
+    for (const [button, mode, label, tip] of [[view.refine, 'whole', 'Refine', tips.refine], [view.after, 'break', 'After ---', tips.after]]) {
+      button.textContent = job?.mode === mode ? 'Cancel' : label; button.title = job?.mode === mode ? TIPS.cancel : tip;
+      button.disabled = writing || sheet || (!!job && job.mode !== mode);
+    }
+    view.undo.hidden = !target.alt || !!job; view.undo.textContent = target.alt?.parked ? 'Use result' : target.alt?.kind === 'refined' ? 'Redo' : 'Undo';
+    view.undo.title = target.alt?.parked ? TIPS.useResult : target.alt?.kind === 'refined' ? TIPS.redo : TIPS.undo;
+    const count = r.pills.filter(goes).length, sends = !!pill;
+    view.chainButton.textContent = sends ? (view.chain ? 'Cancel' : 'RA&S') : (jobs.has('i:' + r.key) ? 'Cancel' : 'RA&B');
+    view.chainButton.title = sends ? (view.chain ? TIPS.cancelChain : tips.chain) : (jobs.has('i:' + r.key) ? TIPS.cancel : tips.chain);
+    view.chainButton.disabled = writing || sheet || (sends && !count);
+    view.go.textContent = sends ? 'Send' + (count ? ' · ' + count : '') : (writing ? 'Stop Claude' : '✍️ Blocks');
+    view.go.title = sends ? tips.go(config.host?.target?.()?.name || 'the Manager') : (writing ? TIPS.stop : tips.go());
+    view.go.disabled = sheet || (sends ? !count : !!job);
+    view.more.disabled = !pill || writing || sheet;
+    if (view.help && view.help.dataset.step !== stepOf(r)) closeHelp();
+  }
+  // @beacon[
+  //   id=opc-pane@opcReply.open,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box. The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is Blocks or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
+  // ]
+  function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '' } = {}) {
+    if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
+    load(); sync();
+    const session = star.key.slice(5, star.key.lastIndexOf('@'));
+    let r = replies.get(star.key);
+    if (!r) r = { schemaVersion: 1, key: star.key, ref: star.ref || null, turn: { who, speaker, time, title, session, excerpt: String(text).replace(/\s+/g, ' ').trim().slice(0, EXCERPT) }, instruction: blank(), pills: [], active: null, at: Date.now() };
+    if (star.ref) r.ref = star.ref;
+    if (typeof text === 'string' && text) texts.set(star.key, text);
+    return show(r);
+  }
+  function show(r) {
+    if (view) close();
+    const layer = el('div', 'opc-note-editor opc-reply'), panel = el('div', 'opc-note-panel'), top = el('div', 'opc-note-top');
+    layer.dataset.layout = config.sheet ? 'sheet' : 'panel'; layer.setAttribute('role', 'dialog'); layer.setAttribute('aria-modal', 'true'); layer.setAttribute('aria-label', 'Reply');
+    const button = (label, cls, tip) => { const b = el('button', 'opc-note-button ' + cls, label); b.type = 'button'; b.title = tip || ''; b.addEventListener('pointerdown', keep); return b; };
+    const shut = button('✕', 'opc-reply-close', 'Close: your words and pills stay on this device for a day or so');
+    top.append(el('h2', 'opc-note-title', '↩ Replying to ' + turnName(r))); if (config.sheet) top.append(helpButton()); top.append(shut);
+    const turn = el('p', 'opc-reply-turn', r.turn.excerpt + (r.turn.excerpt.length >= EXCERPT ? '…' : ''));
+    const pills = el('div', 'dr-row opc-reply-pills'), more = el('button', 'dr-add', '＋'); more.type = 'button'; more.title = 'More blocks from this turn: back to the instruction box'; pills.append(more);
+    more.addEventListener('pointerdown', keep);
+    const card = el('div', 'opc-reply-card'), cardHead = el('div', 'opc-reply-card-head'), tickRow = el('label', 'opc-reply-tick'), tick = el('input'), drop = button('Drop', 'opc-reply-drop', 'Drop this pill: its words go too');
+    tick.type = 'checkbox'; tickRow.append(tick, ' goes with Send'); tickRow.title = TIPS.tick; tickRow.addEventListener('pointerdown', keep); cardHead.append(tickRow, drop);
+    const summary = el('div', 'opc-reply-summary opc-note-md'); card.append(cardHead, summary);
+    const box = el('textarea', 'opc-note-text'); box.spellcheck = true; box.setAttribute('autocapitalize', 'sentences'); box.setAttribute('aria-label', 'Your words');
+    const status = el('div', 'opc-note-status'); status.setAttribute('role', 'status');
+    const actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
+    const refineButton = button('Refine', 'opc-note-refine'), afterButton = button('After ---', 'opc-note-after'), undoButton = button('Undo', 'opc-note-undo'); undoButton.hidden = true;
+    const chainButton = button('RA&B', 'opc-note-ras'), go = button('✍️ Blocks', 'opc-note-save');
+    tools.append(refineButton, afterButton, undoButton); end.append(chainButton, go); actions.append(tools, end);
+    panel.append(top, turn, pills, card, box, status, actions); layer.append(panel);
+    view = { reply: r, layer, panel, box, status, turn, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, go, shown: null, selection: null, writing: null, picker: null, chain: null, help: null };
+    const state = view, remember = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
+    refineButton.addEventListener('click', () => void refine(r, shownTarget(r), 'whole'));
+    afterButton.addEventListener('click', () => void refine(r, shownTarget(r), 'break'));
+    undoButton.addEventListener('click', () => undo(r));
+    shut.addEventListener('click', close);
+    more.addEventListener('click', () => { if (more.disabled) return; const t = shownTarget(r); t.text = box.value; leave(t); r.active = null; save(r); paint(); focusBox(); });
+    tick.addEventListener('change', () => { const p = shownTarget(r); if (p !== r.instruction) { p.ticked = tick.checked; put(r); } });
+    drop.addEventListener('click', () => { const p = shownTarget(r); if (p === r.instruction || (p.text.trim() && !globalThis.confirm('Drop this pill and its words?'))) return; jobs.get(p.id)?.controller.abort(); r.pills = r.pills.filter(x => x !== p); r.active = r.pills[0]?.id || null; put(r); });
+    chainButton.addEventListener('click', () => void (r.instruction === shownTarget(r) ? refineAndBlocks(r) : refineAndSend(r)));
+    go.addEventListener('click', () => void (r.instruction === shownTarget(r) ? writeBlocks(r) : send(r)));
+    box.addEventListener('input', () => { closeHelp(); shownTarget(r).text = box.value; if (!save(r)) say(r, 'This device would not keep this text: it is on this page only.', true); paintPills(r); paint(); remember(); });
+    for (const type of ['select', 'keyup', 'pointerup', 'focus']) box.addEventListener(type, remember);
+    state.onSelection = remember; document.addEventListener('selectionchange', remember);
+    state.onKey = event => {
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (state.help) closeHelp(); else if (state.picker) closePicker(); else close(); }
+      else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); go.click(); }
+      else if (event.altKey && !event.ctrlKey && /^r$/i.test(event.key)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }
+    };
+    window.addEventListener('keydown', state.onKey, true);
+    paint();
+    document.body.classList.add('opc-note-open'); document.body.append(layer);
+    focusBox(); place(shownTarget(r));
+    return true;
+  }
+  // Closes the view: a Refine carries on and lands in its pill, Claude's blocks stop, an empty reply leaves nothing. The save comes first,
+  // while the reply still counts as open: another tab's words come in, and an entry another tab's GC took goes back. The desktop's main box
+  // gets the focus back (host.focus; its draft and caret never moved); the phone's keyboard stays as it is.
+  function close() {
+    const open = view; if (!open) return false;
+    const r = open.reply;
+    settle(r); leave(shownTarget(r));
+    open.writing?.abort();
+    save(r);
+    view = null;
+    window.removeEventListener('keydown', open.onKey, true); document.removeEventListener('selectionchange', open.onSelection);
+    open.layer.remove();
+    if (!document.querySelector('.opc-note-editor')) { document.body.classList.remove('opc-note-open'); if (!config.sheet) config.host?.focus?.(); }
+    return true;
+  }
+  // The ↩ chips at the end of the draft row: one per reply left open, a tap brings it back.
+  function paintShelf() {
+    if (!shelfRow) return;
+    for (const chip of [...shelfRow.querySelectorAll('.opc-reply-chip')]) chip.remove();
+    for (const r of newest()) {
+      try {
+        const chip = el('button', 'dr-chip opc-reply-chip'), n = r.pills.length;
+        chip.type = 'button'; chip.title = 'Unsent reply to ' + turnName(r) + (n ? ' · ' + n + (n === 1 ? ' pill' : ' pills') : '');
+        chip.append(el('span', 'dr-label', '↩ ' + (n ? n + ' · ' : '') + r.turn.excerpt.slice(0, 24)));
+        chip.addEventListener('click', () => show(r)); shelfRow.append(chip);
+      } catch (e) { console.error('reply chip', e); }  // nothing about one reply stops the row or the page
+    }
+  }
+  if (globalThis.addEventListener) wireLift();
+  // Other tabs write the store: its storage event says so at once; a page that slept may have missed it.
+  globalThis.addEventListener?.('storage', event => { if (loaded && (event.key === null || event.key?.startsWith(config.prefix))) sync(); });
+  globalThis.addEventListener?.('pageshow', () => { if (loaded) sync(); });
+  globalThis.document?.addEventListener?.('visibilitychange', () => { if (loaded && !document.hidden) sync(); });
+  globalThis.opcReply = Object.freeze({
+    open, close, isOpen: () => !!view,
+    // A shortcut of the page's while the view owns the screen (app.js wire): 'refine' is its Refine, anything else its go action.
+    shortcut(kind) { if (view) (kind === 'refine' ? view.refine : view.go).click(); },
+    // The page's layout, its Refine-key hint, its storage prefix and its host: target() → {session, name} of the selected Manager (or null);
+    // send(text) stages one ordinary draft and sends it by the page's ordinary Send, throwing while nothing was staged; focus() (a desktop
+    // page) takes the focus back as the view closes.
+    configure({ sheet, setup, prefix, host } = {}) {
+      if (typeof sheet === 'boolean') config.sheet = sheet; if (typeof setup === 'string' && setup) config.setup = setup;
+      if (typeof prefix === 'string' && prefix) { config.prefix = prefix; loaded = false; replies.clear(); seen.clear(); } if (host) config.host = host;
+      load(); paintShelf();
+    },
+    shelf(row) { shelfRow = row; load(); paintShelf(); },
+    // Whether this turn has a reply waiting (its ↩ is lit); fn hears every change, answers its unsubscribe.
+    waiting: key => { load(); return replies.has(key); },
+    subscribe(fn) { if (typeof fn !== 'function') return () => {}; listeners.add(fn); return () => listeners.delete(fn); },
+    // For checks.
+    reply: key => replies.get(key) || null, keys: () => [...replies.keys()], request: () => view?.lastRequest ?? null, writeRequest: () => view?.lastWrite ?? null,
+    text: () => view?.box.value ?? null, section, collect, GC_AGE, GC_COUNT,
+  });
+})();

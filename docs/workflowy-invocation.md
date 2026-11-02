@@ -7,6 +7,15 @@ directories are accepted). The restart script installs the file and checks it on
 touching the live service. Activate only with the normal idle OpenCode restart; no daemon restart is needed for
 this plugin itself.
 
+Hot installation into a process that loaded the earlier timeout-only plugin does not activate
+invocation recovery. Its retained state is extended safely and calls continue unkeyed, with the
+existing timeout fix. Core has already captured that old fetch callable; replacing global fetch
+cannot upgrade it. The first activation of invocation recovery therefore needs the normal idle
+**real OpenCode restart**, not `restart_oc_server.sh --activate` alone. Reloading an already
+invocation-aware wrapper preserves its global capability and invocation maps;
+hook-local in-flight adoption across plugin replacement is not qualified here.
+Activation remains the normal idle restart, not a hot-reload guarantee.
+
 For the eight Workflowy family tools, `tool.execute.before` replaces the **input core actually runs** with a copy
 carrying `params._nexus = {protocol: 1, invocation_id: "nxi1-<UUIDv4>", intent: "invoke"}`. The key belongs to the
 session, assistant message and provider tool-call id, not to the arguments. Two intentional identical calls have

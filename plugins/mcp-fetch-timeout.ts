@@ -27,6 +27,8 @@
  * execute.before changes the input core executes; the fetch seam learns initialize capabilities and
  * retries only not-sent requests or lookups of an already-keyed invocation. execute.after keeps an
  * unresolved key for an identical model re-issue when core cannot finish transport recovery.
+ * A hot reload over the earlier timeout-only wrapper extends its state without replacing the
+ * callable core already captured; that transport stays unkeyed until a normal OpenCode restart.
  */
 
 const STATE_KEY = Symbol.for("opencode-companion.mcp-fetch-timeout")
@@ -38,6 +40,7 @@ interface WrapperState {
   workflowy: Set<string>
   capabilities: Map<string, boolean>
   invocations: Map<string, Invocation>
+  invocationTransport: boolean // the installed/captured wrapper implements Workflowy recovery
 }
 
 interface Invocation {
@@ -267,12 +270,29 @@ function hasMcpHeader(input: unknown, init: RequestInit | undefined): boolean {
   return probe(init?.headers) || (input instanceof Request && probe(input.headers))
 }
 
+// @beacon[
+//   id=oc-workflowy@install,
+//   slice_labels=opc-basic,
+//   kind=ast,
+//   comment=Installs one fetch owner or extends its retained state on reload; a captured timeout-only legacy wrapper stays usable unkeyed until the normal process restart.,
+// ]
 function install(): WrapperState {
   const g = globalThis as any
-  if (g[STATE_KEY]) return g[STATE_KEY] as WrapperState
+  if (g[STATE_KEY]) {
+    const state = g[STATE_KEY]
+    // Older timeout-only closures captured `original` directly. Replacing global
+    // fetch cannot upgrade the callable MCP core already holds. Preserve it and
+    // do not inject keys it cannot capability-filter or recover.
+    const invocationTransport = state.workflowy instanceof Set && state.capabilities instanceof Map && state.invocations instanceof Map
+    state.workflowy ??= new Set()
+    state.capabilities ??= new Map()
+    state.invocations ??= new Map()
+    state.invocationTransport ??= invocationTransport
+    return state as WrapperState
+  }
   const original: typeof fetch = g.fetch
   const state: WrapperState = {
-    urls: new Set(), original, hits: 0, workflowy: new Set(), capabilities: new Map(), invocations: new Map(),
+    urls: new Set(), original, hits: 0, workflowy: new Set(), capabilities: new Map(), invocations: new Map(), invocationTransport: true,
   }
 
   const wrapped = function (input: any, init?: any) {
@@ -301,7 +321,7 @@ function install(): WrapperState {
 //   role=McpFetchTimeoutPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Preserves MCP timeout:false and binds Workflowy logical calls to one key through initialize capability, transport recovery and identical unresolved model re-issues; other MCP servers and provider traffic keep their existing behavior.,
+//   comment=Preserves MCP timeout:false and binds Workflowy calls through capability/recovery/re-issue identity; hot reload over a captured timeout-only wrapper remains usable unkeyed until the normal process restart.,
 // ]
 const McpFetchTimeoutPlugin = {
   id: "opencode-companion.mcp-fetch-timeout",
@@ -310,6 +330,7 @@ const McpFetchTimeoutPlugin = {
     const active = new Map<string, Invocation>()
     const pending = new Map<string, Invocation[]>()
     await ctx.tool.hook("execute.before", (event: any) => {
+      if (!state.invocationTransport) return
       if (!FAMILY_TOOL.test(event.tool) || !object(event.input)) return
       if (event.input.params !== undefined && !paramsObject(event.input.params)) return
       const identity = callIdentity(event)

@@ -16,6 +16,9 @@ Sizes are cut here, server-side, so a phone never downloads a huge tool output t
 - a noted message whole up to 32 KiB, else 20 KiB head + 8 KiB tail; a tool call's input whole up to 8 KiB (6 + 2) and
   its output up to 16 KiB (10 + 6); each cut with one marked line, ``[… 41 KB omitted from the middle …]``, never
   splitting a character. A star that kept only a preview (or a part) sends what it kept and says so.
+
+A reply (``whole``) asks for the very turn it answers, so a message comes whole, however long, beside the same history
+and what followed; it never counts against the budget, which only shapes the conversation around it.
 """
 from __future__ import annotations
 
@@ -84,17 +87,18 @@ def call_summary(preview):
 #   id=opc-pane@note_item_text,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The noted item as a note's Refine reads it, from the star's saved copy: a message's author and text (whole up to 32 KiB, else 20 KiB head + 8 KiB tail with one marked middle line), or a tool call's name, status and short summary (its previewData's scalar arguments), then its input (8 KiB: 6 + 2) and output (16 KiB: 10 + 6) cut the same way; a star that kept only a preview, a part or an oversize copy says so.,
+#   comment=The noted item as a note's Refine reads it, from the star's saved copy: a message's author and text (whole up to 32 KiB, else 20 KiB head + 8 KiB tail with one marked middle line; whole: always whole, the reply view's subject), or a tool call's name, status and short summary (its previewData's scalar arguments), then its input (8 KiB: 6 + 2) and output (16 KiB: 10 + 6) cut the same way; a star that kept only a preview, a part or an oversize copy says so.,
 # ]
-def item_text(entry, body):
-    """(text, cut): the noted item, cut head and tail where it is long."""
+def item_text(entry, body, whole=False):
+    """(text, cut): the noted item, cut head and tail where it is long; ``whole`` keeps a message whole."""
     body = body if isinstance(body, dict) else {}
     availability = entry.get('availability') or 'full'
     if body.get('kind') != 'call':
         role = body.get('role') or entry.get('role')
         who = 'the user' if role == 'user' else 'the assistant' + (
             ' (' + entry['label']['role'] + ')' if isinstance((entry.get('label') or {}).get('role'), str) else '')
-        text, cut = elide_middle(body.get('text') if isinstance(body.get('text'), str) else '', MESSAGE)
+        text = body.get('text') if isinstance(body.get('text'), str) else ''
+        text, cut = (text, False) if whole else elide_middle(text, MESSAGE)
         head = 'A message from ' + who + (' · ' + KEPT['oversize'] if availability == 'oversize' else '') + ':'
         return head + '\n' + text, cut
     name = body.get('name') or entry.get('tool') or 'tool'
@@ -226,11 +230,11 @@ def after(read_page, backend, address, last, budget):
 #   id=opc-pane@note_context,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Builds a starred item's note context: the item from its saved copy (item_text, cut head and tail), then its own conversation from the first reader candidate (live, then 📦 History) that holds its key (find: the saved position as a checked hint, else a whole scan): the history before it by Refine's choice (whole, or budgeted at 80% of the budget, newest first, Refine's [USER]/[ASSISTANT] serialization with UTF-16 boundaries) and what followed (20% of the budget, at most 10 KiB, oldest first). A reader that fails or lacks the key leaves the item alone, with unavailable saying why.,
+#   comment=Builds a starred item's note context: the item from its saved copy (item_text, cut head and tail, or whole for a reply), then its own conversation from the first reader candidate (live, then 📦 History) that holds its key (find: the saved position as a checked hint, else a whole scan): the history before it by Refine's choice (whole, or budgeted at 80% of the budget, newest first, Refine's [USER]/[ASSISTANT] serialization with UTF-16 boundaries) and what followed (20% of the budget, at most 10 KiB, oldest first). A reader that fails or lacks the key leaves the item alone, with unavailable saying why.,
 # ]
-def build(key, entry, body, candidates, read_page, mode, budget):
+def build(key, entry, body, candidates, read_page, mode, budget, whole=False):
     """The note-context reply's fields for one starred item; ``candidates`` are (backend, address) readers to try."""
-    item, cut = item_text(entry, body)
+    item, cut = item_text(entry, body, whole)
     reply = {'kind': 'call' if (body or {}).get('kind') == 'call' else 'message', 'item': item,
              'itemBytes': len(item.encode('utf-8')), 'itemCut': cut, 'availability': entry.get('availability') or 'full',
              'history': '', 'historyBoundaries': [], 'historyTurns': 0, 'historyBytes': 0, 'users': 0, 'historyMode': mode,

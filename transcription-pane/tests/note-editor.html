@@ -71,6 +71,28 @@
     check('reopening the same note offers the unsaved text back, and says so',box().value==='unsaved words\nline two'&&/Unsaved text from .* on this device · Cancel drops it\./.test($('.opc-note-restored')?.textContent || ''));
     tap($('.opc-note-cancel'));
     check('Cancel closes without saving and drops the unsaved text',!editor()&&saves.length===savedCount&&!localStorage.getItem('opc_note_draft_v1:session:test:1'));
+    // ---- every Send shortcut saves, heard first: the page's own Send (app.js, on document) never sees it, so the draft this window covers stays where it is
+    const keySaves=[];let keyAnswer=()=>true;const keySaver=text=>{keySaves.push(text);return Promise.resolve().then(()=>keyAnswer());};
+    let pageSend=0;const onSend=e=>{if(['F4','F11','Enter'].includes(e.key))pageSend++;};document.addEventListener('keydown',onSend);
+    const pressKey=init=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{bubbles:true,cancelable:true,...init}));
+    for(const [name,init] of [['F4',{key:'F4'}],['Shift+F11',{key:'F11',shiftKey:true}],['Ctrl+Enter',{key:'Enter',ctrlKey:true}],['Ctrl+Alt+Shift+Enter',{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true}]]){
+      E.open({title:'t',text:'',key:'session:test:keys',save:keySaver});type('saved by '+name);const keyBefore=keySaves.length;pressKey(init);await sleep(10);
+      check(name+' saves the note once, closes the window, and never reaches the page\'s Send',keySaves.length===keyBefore+1&&keySaves.at(-1)==='saved by '+name&&!editor()&&pageSend===0);
+    }
+    E.open({title:'t',text:'',key:'session:test:keys',save:keySaver});type('not by these');const notSaved=keySaves.length;
+    pressKey({key:'F4',ctrlKey:true});pressKey({key:'F4',altKey:true});pressKey({key:'F11'});await sleep(10);
+    check('Ctrl+F4, Alt+F4 and plain F11 are not Save and reach the page as ever',keySaves.length===notSaved&&!!editor()&&pageSend===3);
+    let pageRefine=0;const onRefine=e=>{if(e.altKey&&/^r$/i.test(e.key))pageRefine++;};document.addEventListener('keydown',onRefine);
+    pressKey({key:'r',altKey:true});pressKey({key:'R',altKey:true,shiftKey:true});await sleep(10);
+    check('Alt+R and Alt+Shift+R are heard first: neither reaches the page\'s Refine, nothing saves, the window stays',pageRefine===0&&keySaves.length===notSaved&&!!editor());
+    pressKey({key:'r',altKey:true,ctrlKey:true});await sleep(10);
+    check('Ctrl+Alt+R is not the window\'s Refine and reaches the page as ever',pageRefine===1);
+    document.removeEventListener('keydown',onRefine);
+    tap($('.opc-note-cancel'));
+    let holdSave;keyAnswer=()=>new Promise(r=>{holdSave=r;});
+    E.open({title:'t',text:'',key:'session:test:keys',save:keySaver});type('held');const heldBefore=keySaves.length;pressKey({key:'F4'});pressKey({key:'F4'});await sleep(5);
+    check('a second F4 while it saves saves nothing more, and still never reaches the page',keySaves.length===heldBefore+1&&pageSend===3);
+    holdSave(true);await sleep(10);document.removeEventListener('keydown',onSend);
     E.open({title:'t',text:'first line',key:'session:test:1',save:saver});
     check('after Cancel the saved note opens as it is',box().value==='first line'&&!$('.opc-note-restored'));
     // A newer saved note than the one the unsaved text started from is named.

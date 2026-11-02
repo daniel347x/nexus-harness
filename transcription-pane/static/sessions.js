@@ -98,7 +98,7 @@
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
-      follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
+      follow:true, followPaused:false, selectionPause:false, scrollIntent:0, reading:null, readingWidth:0, readingOwnTop:null, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocGeneration:0, ocAbort:null, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN), foldOpen:new Map(), nativeAll:new Set(),
       ocActivity:null, ocActivityBusy:false, ocActivityNextPoll:0, ocActivityAgain:false,
@@ -340,13 +340,25 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop conversation ribbon names the viewed session beside its context pie, with event/read age and context/as-of but no activity words or background count. Keeps real offline/read, lifecycle and settings warnings; OpenCode context remains its validated Manager's own. Phone Chat is separate and unchanged; no display state drives controls.,
+    //   comment=Desktop conversation ribbon names the viewed session beside its context pie, with event/read age and context/as-of but no activity words or background count. With nothing selected it offers newestManagerRow (Programs' own order) through the deliberate Manager-row open path; its native button stays mounted through repaints. Selected status and warnings are unchanged; phone Chat stays separate.,
     // ]
     function activity(now=Date.now()) {
       haltBanner(now);
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
       const name=$('history-session-name');if(name){const label=row?sessionName(row):'';text(name,label);name.title=label;name.hidden=!label;}
+      const offered=!row && !sidebarOnly?newestManagerRow():null;
+      banner.dataset.offer=String(!!offered);
+      if(offered) {
+        // Keep the actual press/focus target mounted: the clock and list both repaint this bar.
+        let button=$('history-manager-offer');
+        if(!button){button=element('button');button.id='history-manager-offer';button.type='button';banner.replaceChildren(button);}
+        text(button,'Click here to select '+(isOpenCode(offered)?offered.title:displayName(offered)));
+        button.onclick=()=>deliberateOpen(()=>{showPane('conversation');if(isOpenCode(offered))void openOpenCode(offered);else void browse(offered);});
+        banner.dataset.state='unknown';banner.dataset.context='none';
+        banner.title='No conversation selected. Open this Manager and select it as the validated Send / Refine target, just like its row in Programs.';
+        contextGauge();return;
+      }
       if(archived(row)) {
         text(banner,'📦 Archived conversation · read-only');banner.dataset.state='archived';banner.dataset.context='none';
         banner.title='Read from 📦 History: prompts, answers and a one-line preview of each tool call as they were archived. Nothing live is observed for it.';
@@ -2148,7 +2160,7 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View's conversation-turn root and the rounds panel keep their positional jump; the ★ list supplies a position freshly resolved by key in this exact reader. Show the conversation pane read-only for stars, read the located window if needed, and page through it without a key-search page cap; only the stamped message or call can flash, never a neighbour or an Inspect. Send targeting and drafts stay untouched.,
+    //   comment=View's conversation-turn root and the rounds panel keep their positional jump; the ★ list supplies a position freshly resolved by key in this exact reader. Show the conversation pane read-only for stars, read the located window if needed, and page through it without a key-search page cap; only the stamped message or call can flash, never a neighbour or an Inspect. The row it centres becomes the conversation's remembered reading position at once (readingPoint), so a column shown or resized in the same frame keeps Show's place, not the one from before it. Send targeting and drafts stay untouched.,
     // ]
     async function showTurn(turn) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
@@ -2183,6 +2195,7 @@
       if(state.follow)setFollow(false,{byScroll:true});
       const viewport=$('history-viewport'),r=target.getBoundingClientRect(),v=viewport.getBoundingClientRect();
       viewport.scrollTop+=r.top-v.top-Math.max(8,(viewport.clientHeight-Math.min(r.height,viewport.clientHeight))/2);
+      state.readingWidth=viewport.clientWidth;rememberReading(); // what is being read now, at whatever width it landed (a column revealed above)
       target.classList.remove('reveal-flash');void target.offsetWidth;target.classList.add('reveal-flash');
       setTimeout(()=>target.classList.remove('reveal-flash'),2600);
       return true;
@@ -3510,10 +3523,11 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees; History omits live actions/pin placement resets Pinned-only and the live seal filters and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available; a seal filter (sealGroup) draws one flat unpaged list of program rows under its sealHead. Claude rows take the desktop click rule ocItem states: a Manager entry alone opens on its row click, with ▸ on the rail for its children. Live menus margin stars session notes home stubs and independent detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees and immediately repaint the empty conversation's newest-Manager offer as rows arrive. History omits live actions/pin placement resets Pinned-only and the live seal filters and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available; a seal filter draws one flat unpaged list. Claude Manager rows take ▤'s open path, with ▸ for children; live menus marks stubs and independent detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
+      if(!sidebarOnly && !state.session)activity(); // the offer follows arriving inventories, even with Programs hidden
       if(state.archive && ['showcase','seal:unfinished','seal:finished'].includes($('sessions-role').value))$('sessions-role').value='all';
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
@@ -4847,12 +4861,68 @@
       else if(cursor)q.set('cursor',cursor);else if(state.leaf)q.set('leafRef',state.leaf);
       return '/api/claude/events?'+q;
     }
+    const READING_BLOCKS='p,li,pre,table,blockquote,h1,h2,h3,h4,h5,h6,summary,.event-label,.tool-bar';
+    function viewMiddle(v) { return v.getBoundingClientRect().top+v.clientTop+v.clientHeight/2; }
     function anchor() {
       const viewport=$('history-viewport'), top=viewport.getBoundingClientRect().top;
       for(const key of state.order){const row=state.rows.get(key);if(!row.node.hidden && row.node.getBoundingClientRect().bottom>top)return {key,y:row.node.getBoundingClientRect().top};}
       return null;
     }
     function restoreAnchor(saved) { const row=saved&&state.rows.get(saved.key); if(row)$('history-viewport').scrollTop+=row.node.getBoundingClientRect().top-saved.y; }
+    // @beacon[
+    //   id=opc-pane@readingPoint,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The conversation's reading position for a change of width, which arrives unannounced (a pane closed or opened, a divider dragged, the window resized): the Programs list's rule (listAnchor, rememberList, restoreList), remembered on every scroll and content change, put back before paint by the ResizeObserver only when the column's width changed (readingResized). The point is the middle of the view, the one place held in both directions and the place Show centres: going wider everything on screen still fits around it, going narrower it is what stays. It is the innermost block there and the row around it (a repainted row's block is gone), each with how far down it the middle falls, so a row taller than the view holds its line. The two ends hold themselves: the very top keeps nothing, the very end stays the end. Not used while Following, which stays pinned.,
+    // ]
+    function readingPoint() {
+      const v=$('history-viewport');
+      if(!(v.scrollTop>0))return null;
+      if(v.scrollHeight-v.scrollTop-v.clientHeight<1)return {end:true};
+      const y=viewMiddle(v),row=[...$('history-events').children].find(n=>{const r=n.getBoundingClientRect();return r.height>0 && r.bottom>y;});
+      if(!row)return null;
+      let block=row;  // the innermost block on that line (a deeper block comes later in document order), else the next one down
+      for(const n of row.querySelectorAll(READING_BLOCKS)){
+        const r=n.getBoundingClientRect();if(!r.height || r.bottom<=y)continue;
+        if(r.top>y){if(block===row)block=n;break;}
+        block=n;
+      }
+      const at=node=>{const r=node.getBoundingClientRect();return {node,fraction:Math.max(0,(y-r.top)/r.height)};};
+      return {holds:[at(block),at(row)]};
+    }
+    // Remembered while the conversation is on screen (a hidden one keeps the last for when it shows again).
+    function rememberReading() { if($('history-viewport').clientHeight)state.reading=readingPoint(); }
+    // The first hold still drawn goes back to the middle, in whole pixels (WebKit drops a scroll position's fraction).
+    // The memory itself stays until Dan next scrolls, so a drag's many steps start from what he read, never from a rounding.
+    function restoreReading() {
+      const v=$('history-viewport'),saved=state.reading;
+      if(!saved)return false;
+      if(saved.end)v.scrollTop=v.scrollHeight;
+      else {
+        const hold=saved.holds.find(h=>h.node.isConnected && h.node.getBoundingClientRect().height);
+        if(!hold)return false;
+        const r=hold.node.getBoundingClientRect(),move=Math.round(r.top+hold.fraction*r.height-viewMiddle(v));
+        if(move)v.scrollTop+=move;
+      }
+      state.readingOwnTop=v.scrollTop;  // also unmoved: the browser's clamp may have got there first, its scroll event still to come
+      return true;
+    }
+    // The ResizeObserver's half: a new width puts the place back, anything else (rows growing, a new height) only remembers it.
+    // A hidden conversation counts as width 0, so it comes back through the restore: its scroller was gone with its box.
+    function readingResized() {
+      const v=$('history-viewport'),width=v.clientHeight?v.clientWidth:0,moved=width!==state.readingWidth;
+      state.readingWidth=width;
+      if(width && !(moved && !state.follow && restoreReading()))rememberReading();
+    }
+    // The scroll listener's half: false for a scroll that says nothing about Dan's reading, the restore's own write or a layout
+    // the observer has not seen yet (the browser clamping a shrunken scroller), which must not replace the memory the observer
+    // is about to use, resume Following or load a page.
+    function readingScrolled() {
+      const v=$('history-viewport'),own=state.readingOwnTop!==null && Math.abs(v.scrollTop-state.readingOwnTop)<1;
+      state.readingOwnTop=null;
+      if(own || v.clientWidth!==state.readingWidth)return false;
+      rememberReading();return true;
+    }
     function atLatest() {const v=$('history-viewport');return v.scrollHeight-v.scrollTop-v.clientHeight<24;}
     function stickToLatest() {const v=$('history-viewport');v.scrollTop=v.scrollHeight;}
     // The one follow invariant: "Following" lit means pinned to the last pixel. Every path that
@@ -5280,6 +5350,7 @@
       row.starData=!result && event.star?event.star:null;if(row.star)globalThis.opcItemStars?.paint?.(row.star,row.starData);
       if(row.note)globalThis.opcItemStars?.paintNote?.(row.note);
       if(row.addNote)globalThis.opcItemStars?.paintNote?.(row.addNote);
+      paintReply(row);
       const thinking=[];
       for(const b of result?[]:listField(event.thinking,'thinking')) {
         let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
@@ -5510,16 +5581,26 @@
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
+    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
     // ]
+    // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
+    function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
+    function paintReply(row){if(!row.reply)return;const on=!!row.starData;row.reply.hidden=!on;row.reply.dataset.waiting=String(on && !!replyView()?.waiting(row.starData.key));}
+    let replyWatch=null;
+    function watchReplies(){if(replyWatch)return;const view=replyView();if(!view)return;replyWatch=view.subscribe(()=>{for(const row of state.rows.values())paintReply(row);});globalThis.addEventListener('pagehide',()=>replyWatch?.());}
     function makeRow(event,epoch) {
+      watchReplies();
       const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0,starData:null};
       row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
       row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
       pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
       row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
       row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>readAloud(row.speakEvent,'text',row.copySource));
-      row.label.append(row.role,row.model,row.speak,row.copy,row.meta);
+      // ↩ reply to this turn (reply.js, in the editor page around this frame): on hover, gold while it has a reply waiting; no star needed.
+      row.reply=replyView()?element('span','↩','event-reply'):null;
+      if(row.reply){row.reply.title='Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn';row.reply.setAttribute('aria-label','Reply to this message');
+        row.reply.hidden=true;pressable(row.reply,()=>{const e=row.speakEvent;if(row.starData)replyView()?.open({star:row.starData,who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});});}
+      row.label.append(row.role,row.model,...(row.reply?[row.reply]:[]),row.speak,row.copy,row.meta);
       // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation;
       // 📝 just before it while the message is starred with no note yet, so the ★ never moves.
       const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant'});
@@ -6598,12 +6679,13 @@
       // The view changes height when the expander opens or the window resizes: keep following.
       // So does the content itself: any growth (a new row, a streaming row, a subagent group
       // gaining entries, a disclosure opening) re-pins while following, whatever path caused it.
-      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();});
+      // Not following, a new width keeps what was being read (readingPoint); nothing else moves.
+      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();readingResized();});
         observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
         // The floating Rounds pill (and the notes badge) follows every scroll, the viewer's own included (a few unseen rows measured).
         const note=state.roundsNote;latestBadge();if(state.roundsNote!==note)ribbon();
-        if(Date.now()-state.scrollIntent>1500)return;
+        if(!readingScrolled() || Date.now()-state.scrollIntent>1500)return;
         const at=atLatest();
         if(state.follow && !at)setFollow(false,{byScroll:true});
         else if(!state.follow && state.selectionPause && !at){state.selectionPause=false;ribbon();} // now a reading pause

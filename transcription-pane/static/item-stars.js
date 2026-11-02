@@ -469,7 +469,7 @@
     const l = entry.label || {};
     return [l.title, l.role && l.role !== l.title ? l.role : null, l.program ? '[ap:' + l.program + ']' : null].filter(Boolean).join(' · ') || entry.session;
   }
-  // ⧉ For a Manager: what was flagged, where (its session id, program), when, the note (a multi-line note indented under
+  // ⋯ → Copy (formerly ⧉ Manager): what was flagged, where (its session id, program), when, the note (a multi-line note indented under
   // its bullet), the key and the excerpt.
   function forManager(key, entry) {
     const l = entry.label || {}, sid = String(entry.session || '').replace(/^(claude|opencode):/, '');
@@ -812,8 +812,57 @@
       }
     }
   }
-  // noted: an entry of the 📝 group (unstarred, its note kept): offered ☆ Star, never Unstar. Every noted entry's opened
-  // actions include Delete note beside Note: the editor's same confirm, then the existing saveNote(key, '') and repaint.
+  let menuSerial = 0;
+  // @beacon[
+  //   id=opc-pane@opcItemStars.entryMenu,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=An opened entry's ⋯ uses a native auto popover in the top layer: Copy and only with a note Delete note. Kept inside its row so removing that row on a repaint closes it without changing the list's lifecycle; outside taps and Escape dismiss natively. Opens and measures synchronously to fit above or below its button before paint; arrow keys navigate its actions.,
+  // ]
+  function entryMenu(button, controls, doc) {
+    const panel = maker(doc)('div', undefined, 'opc-stars-menu');
+    panel.id = 'opc-stars-menu-' + ++menuSerial;
+    panel.setAttribute('popover', 'auto'); panel.setAttribute('role', 'menu'); panel.setAttribute('aria-label', 'Entry actions');
+    button.setAttribute('popovertarget', panel.id); button.setAttribute('aria-controls', panel.id);
+    button.setAttribute('aria-haspopup', 'menu'); button.setAttribute('aria-expanded', 'false'); button.setAttribute('aria-label', 'More entry actions');
+    for (const control of controls) { control.setAttribute('role', 'menuitem'); panel.append(control); }
+    panel.addEventListener('beforetoggle', event => button.setAttribute('aria-expanded', String(event.newState === 'open')));
+    const show = () => {
+      // showPopover returns with layout available. A beforetoggle microtask can run BEFORE native invocation opens it.
+      panel.showPopover({source: button});
+      const r = button.getBoundingClientRect(), p = panel.getBoundingClientRect(), win = doc.defaultView;
+      const viewport = win.visualViewport, left = viewport?.offsetLeft || 0, top = viewport?.offsetTop || 0;
+      const width = viewport?.width || doc.documentElement.clientWidth, height = viewport?.height || win.innerHeight;
+      panel.style.left = Math.max(left + 8, Math.min(r.right - p.width, left + width - p.width - 8)) + 'px';
+      const below = r.bottom + 4, above = r.top - p.height - 4;
+      panel.style.top = Math.max(top + 8, Math.min(below + p.height <= top + height - 8 ? below : above, top + height - p.height - 8)) + 'px';
+    };
+    button.addEventListener('click', event => {
+      event.preventDefault();  // this synchronous open/place owns invocation; native light-dismiss remains intact
+      if (panel.matches(':popover-open')) panel.hidePopover(); else show();
+    });
+    panel.addEventListener('click', () => panel.hidePopover(), true);
+    button.addEventListener('keydown', event => {
+      if (event.key !== 'ArrowDown') return;
+      event.preventDefault(); show(); controls[0]?.focus({preventScroll: true});
+    });
+    panel.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        event.preventDefault(); event.stopPropagation(); panel.hidePopover(); button.focus({preventScroll: true});
+      } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+        event.preventDefault(); event.stopPropagation();
+        const items = controls.filter(b => !b.disabled), at = items.indexOf(doc.activeElement);
+        items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (at + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length]?.focus({preventScroll: true});
+      }
+    });
+    return panel;
+  }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.listItem,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=One starred or 📝 retained entry, with its unchanged head/note toggle and cached saved reader. Its bottom row keeps Show ↗, Note and ★ Unstar or ☆ Star exposed; ⋯ holds Copy (the Manager Markdown block, feedback in the toast) and Delete note with its existing confirm. The final ▴ collapses from the bottom: first place its head near the list's top, then let the existing toggle/paintList anchor hold it there with the next entries below. No mounting or repaint policy change.,
+  // ]
   function listItem(key, entry, el, doc, noted = false) {
     const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
     li.dataset.key = key; li.dataset.kind = entry.kind || 'message'; if (off) li.dataset.unstarred = 'true'; if (open) li.dataset.open = 'true';
@@ -856,28 +905,42 @@
       box.append(el('p', got?.error ? 'The saved copy could not be read: ' + got.error : 'Reading the saved copy…', 'opc-stars-saved-note')); li.append(box);
     }
     const actions = el('div', undefined, 'opc-stars-actions');
-    const act = (label, cls, fn, title) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; b.addEventListener('click', fn); actions.append(b); return b; };
-    act('Show', 'opc-stars-show', () => void list.show?.(key, entry),
+    const act = (label, cls, fn, title, parent = actions) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; if (fn) b.addEventListener('click', fn); parent?.append(b); return b; };
+    const show = act('Show ', 'opc-stars-show', () => void list.show?.(key, entry),
       'Show in conversation: open its conversation read-only at exactly this item; Send and your draft stay as they are');
-    const copy = act('⧉ Manager', 'opc-stars-copy', async () => { copy.textContent = await copyText(forManager(key, entry), doc) ? '✓ Copied' : 'Copy failed'; },
-      'Copy for a Manager: a Markdown block with what was flagged, where, when, the note and the key');
+    const outgoing = el('span', '↗', 'opc-stars-outgoing'); outgoing.setAttribute('aria-hidden', 'true'); show.append(outgoing); show.setAttribute('aria-label', 'Show in conversation');
     // Only this inline Note button folds its entry after Save succeeds, never a newer list or another note caller.
     if (noteEditor()) act('Note', 'opc-stars-note-edit', () => {
       const opened = list;
       editNote(key, entry, () => { if (list === opened) { opened.open.delete(key); paintList(true); } });
     },
       (note ? 'Edit your note' : 'Add a note') + ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
-    if (note) act('Delete note', 'opc-stars-note-delete', async event => {
+    act(off ? '☆ Star' : '★ Unstar', 'opc-stars-toggle', () => {
+      if (off) void set({key}, true).then(ok => { if (ok && list) { list.gone.delete(key); paintList(); } });
+      else { list.gone.set(key, entry); void set({key}, false); }
+    }, off ? 'Star it again: its saved copy and note come back exactly' : 'Unstar: it stays here until you leave this pane, and its saved copy is kept');
+    const more = act('⋯', 'opc-stars-more', null, 'More entry actions: Copy' + (note ? ' and Delete note' : ''));
+    const copy = act('Copy', 'opc-stars-copy', async () => {
+      const ok = await copyText(forManager(key, entry), doc); showNote(ok ? '✓ Copied for a Manager' : 'Copy failed', !ok);
+    }, 'Copy a Markdown block for pasting into a Manager: what, where, when, the note, key and excerpt; nothing is sent', null);
+    const controls = [copy];
+    if (note) controls.push(act('Delete note', 'opc-stars-note-delete', async event => {
       if (!globalThis.confirm('Delete this note?')) return;
       const button = event.currentTarget; button.disabled = true;
       try { await saveNote(key, ''); }
       catch (e) { showNote('Note not deleted: ' + (e.message || 'unknown error'), true); }
       finally { button.disabled = false; }
-    }, 'Delete this note after confirmation; its star and saved copy stay as they are');
-    act(off ? '☆ Star' : '★ Unstar', 'opc-stars-toggle', () => {
-      if (off) void set({key}, true).then(ok => { if (ok && list) { list.gone.delete(key); paintList(); } });
-      else { list.gone.set(key, entry); void set({key}, false); }
-    }, off ? 'Star it again: its saved copy and note come back exactly' : 'Unstar: it stays here until you leave this pane, and its saved copy is kept');
+    }, 'Delete this note after confirmation; its star and saved copy stay as they are', null));
+    actions.append(entryMenu(more, controls, doc));
+    const collapse = act('▴', 'opc-stars-collapse', event => {
+      // From a long entry's bottom its head is off screen. Bring it to the top BEFORE the existing toggle takes its
+      // anchor, in this same task: paintList then keeps it there (including the last entry's necessary blank tail).
+      const items = list.items;
+      items.scrollTop += Math.round(head.getBoundingClientRect().top - items.getBoundingClientRect().top - 8);
+      toggle();
+      if (event.detail === 0) [...items.children].find(row => row.dataset.key === key)?.querySelector('.opc-stars-head')?.focus({preventScroll: true});
+    }, 'Collapse this entry and bring its heading into view to carry on down the list');
+    collapse.setAttribute('aria-label', 'Collapse entry');
     li.append(actions);
     return li;
   }
@@ -891,7 +954,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one ★ Starred list, mounted once in the page's pane (the desktop's #stars-pane, the phone's #m-starred) and left there: hidden with its pane, never closed, so its place, opened entries, readers and choices survive. This conversation / This program / All (remembered per device, with the kinds; a scope with nothing to follow shows All until it has), ★ Starred and 📝 Noted switches (both lit: the stars, then 📝 Noted, not starred; ★ alone: the stars; 📝 alone: every entry with a note, starred or not, newest note first; the one lit switch tapped hands over to the other), a text filter, newest stars first (scoped: retainedNoted entries still carrying a note, newest note first). A head or plain note tap opens or closes in place: paintList captures the tapped head before moving cached readers and restores its current screen offset on every repaint, the saved-copy load included; closing at the end leaves only the blank tail room needed to avoid end clamping. An intervening scroll is respected, and scope/kinds/filter release the tap anchor; another scope or conversation starts at the list's top. Its savedReader (the inspector's reader, toggles, Copy and Expand into overlay, the page's host for large readers) and actions: Show read-only (the page's reveal; the list stays), ⧉ Manager, Note (editNote; successful Save folds only that entry, RA&S at once; Cancel/Escape/failure leave it open), Delete note beside Note wherever a note exists (the editor's same browser confirm, then saveNote with empty text; a star stays starred, a 📝 entry leaves its group), and Unstar (kept listed until the pane is left: listShown) or Star restoring the exact retained copy. Notes show whole as Markdown outside the head button, links open and text selects. RA&S's pending/done outline follows the editor's status. Repaints on index changes, never under a press or text selection nor while hidden; each opened reader is built once and moved through repaints, its choices and scroll kept. corner, a node of the page's, sits at the head's right end.,
+  //   comment=The one ★ Starred list, mounted once in the desktop's #stars-pane or phone's #m-starred and left mounted while hidden. Remembered conversation/program/all scope and ★ Starred/📝 Noted switches, text filter, stars then retained noted items (noted-only: every note newest first). Head/plain-note taps keep the head in place through saved-copy loads and repaints; bottom ▴ places it near the top before collapsing. savedReader keeps each reader and its choices/scroll, with Expand over the page. The bottom row: Show ↗ read-only, Note (successful Save folds this entry; RA&S at once), ★ Unstar/☆ Star, ⋯ (Copy for a Manager with toast feedback, Delete note with the existing confirm), ▴. Notes stay whole Markdown; links open and text selects. Unstarred entries stay dimmed until the pane is left; retained notes remain listed. Repaints wait under a press/selection or while hidden; menu popovers belong to the rebuilt row and close with it. corner sits at the head's right end.,
   // ]
   function openList({host, overlay = null, corner = null, scope = null, here = null, show = null} = {}) {
     if (!host) return false;

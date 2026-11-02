@@ -71,6 +71,13 @@ class Elision(unittest.TestCase):
         self.assertLessEqual(len(head.encode()), 20 * KB)
         self.assertNotIn('�', head + tail)
 
+    def test_a_reply_reads_a_message_whole_however_long_and_only_a_message(self):
+        text = 'u' * (100 * KB)
+        whole, cut = note_context.item_text({}, {'kind': 'message', 'role': 'user', 'text': text}, whole=True)
+        self.assertEqual((whole, cut), ('A message from the user:\n' + text, False))
+        call, cut = note_context.item_text({}, {'kind': 'call', 'name': 'bash', 'input': 'i' * (9 * KB)}, whole=True)
+        self.assertTrue(cut)
+
     def test_a_message_and_a_call_as_the_refine_agent_reads_them(self):
         small, cut = note_context.item_text({'availability': 'full', 'label': {'role': 'Quick worker'}},
                                             {'kind': 'message', 'role': 'assistant', 'text': 'Done.'})
@@ -180,6 +187,44 @@ class Route(unittest.TestCase):
         self.assertIsNone(data['unavailable'])
         self.assertEqual(self.reads[0], ('opencode', 0))  # the saved position, checked: 20 - 50 → 0
 
+    def test_a_turn_never_starred_is_read_through_its_ref_and_nothing_is_stored(self):
+        import item_keys
+        key = self.conversation(40, 20)
+        self.assertEqual(self.request({'key': key})[0], 404)  # no star and no ref: as before
+        ref = item_keys.make_ref('opencode', [SID], 20)
+        code, data = self.request({'key': key, 'ref': ref, 'historyMode': 'whole', 'budgetBytes': 51200})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data['item'].startswith('A message from the user:\n20:'), data['item'][:60])
+        self.assertTrue(data['history'].startswith('[USER]\n0:'))
+        self.assertTrue(data['after'].startswith('[ASSISTANT]\n21:'))
+        self.assertEqual(self.store.all(), {})  # a reply needs no star and leaves none
+        far = self.conversation(200, 20)  # a ref too far from the key to find it fails plainly; the key decides, never a neighbour
+        code, data = self.request({'key': far, 'ref': item_keys.make_ref('opencode', [SID], 190)})
+        self.assertEqual(code, 409, data)
+
+    def test_a_reply_gets_the_whole_turn_and_the_note_flow_stays_cut(self):
+        import item_keys
+        key = self.conversation(40, 20)
+        text = 'H' * (24 * KB) + '\nTHE-TOPIC-DAN-NAMED [ap:ABC123]\n' + 'T' * (24 * KB)
+        self.rows[20]['text'] = text
+        ref = item_keys.make_ref('opencode', [SID], 20)
+        for mode in ('whole', 'budgeted'):  # the budget shapes the conversation around the turn, never the turn
+            code, data = self.request({'key': key, 'ref': ref, 'subject': 'whole', 'historyMode': mode, 'budgetBytes': 5 * KB})
+            self.assertEqual(code, 200, data)
+            self.assertEqual((data['item'], data['itemCut']), ('A message from the user:\n' + text, False))
+            self.assertEqual(data['itemBytes'], len(data['item'].encode()))
+            self.assertTrue(data['history'].startswith('[USER]\n') or '…' in data['history'])
+        self.assertEqual(self.store.all(), {})  # still no star
+        code, data = self.request({'key': key, 'ref': ref, 'historyMode': 'whole', 'budgetBytes': 51200})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data['itemCut'])
+        self.assertNotIn('THE-TOPIC-DAN-NAMED', data['item'])  # a note's read is exactly as it was
+        self.star(key, {'kind': 'message', 'role': 'user', 'text': text}, seq=20)
+        code, data = self.request({'key': key, 'subject': 'whole'})
+        self.assertEqual((code, data['item'], data['itemCut']), (200, 'A message from the user:\n' + text, False))
+        code, data = self.request({'key': key})
+        self.assertEqual((code, data['itemCut']), (200, True))
+
     def test_budgeted_history_is_80_percent_newest_first_and_after_is_20_percent_at_most_10_KiB(self):
         key = self.conversation(400, 300, turn_bytes=1000)
         self.star(key, {'kind': 'message', 'role': 'user', 'text': 'noted'}, seq=300)
@@ -226,7 +271,8 @@ class Route(unittest.TestCase):
         self.star(key, {'kind': 'message', 'role': 'user', 'text': 'x'}, seq=2)
         for query, expected in ((urlencode({'key': 'item:' + OC + '@msg_never'}), 404), ('', 400), ('key=nope', 400),
                                 (urlencode({'key': key, 'historyMode': 'all'}), 400), (urlencode({'key': key, 'budgetBytes': 1024}), 400),
-                                (urlencode({'key': key, 'budgetBytes': 500 * KB}), 400), (urlencode({'key': key, 'x': 1}), 400)):
+                                (urlencode({'key': key, 'budgetBytes': 500 * KB}), 400), (urlencode({'key': key, 'x': 1}), 400),
+                                (urlencode({'key': key, 'subject': 'cut'}), 400)):
             with self.subTest(query=query):
                 self.assertEqual(self.request(query)[0], expected)
         self.assertEqual(self.request(urlencode({'key': key}), 'POST')[0], 405)
