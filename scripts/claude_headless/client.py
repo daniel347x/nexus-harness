@@ -47,10 +47,15 @@ def connect_host_socket(socket_path, *, wait=False, deadline=None, timeout=None,
     """
     start, next_notice, gap = clock(), 5.0, False
     while True:
+        remaining = None if deadline is None else deadline - clock()
+        if remaining is not None and remaining <= 0:
+            raise HostNotSent(TimeoutError('host connect observer budget elapsed'))
         connection = socket.socket(socket.AF_UNIX)
         try:
-            if timeout is not None:
-                connection.settimeout(timeout)
+            connect_timeout = (timeout if remaining is None else remaining if timeout is None
+                               else min(timeout, remaining))
+            if connect_timeout is not None:
+                connection.settimeout(connect_timeout)
             connection.connect(str(socket_path))
             return connection, gap
         except OSError as error:
@@ -72,6 +77,10 @@ def connect_host_socket(socket_path, *, wait=False, deadline=None, timeout=None,
 
 
 def unpack(response):
+    if (not isinstance(response, dict) or type(response.get('ok')) is not bool
+            or (response['ok'] and 'result' not in response)
+            or (not response['ok'] and not isinstance(response.get('error'), str))):
+        raise HostReplyLost('IPC response lost: invalid host envelope; query exact receipt, never resend')
     if not response.get('ok'):
         raise HostError(f"{response.get('error')}: {response.get('message')}")
     return response['result']

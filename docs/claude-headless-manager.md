@@ -434,7 +434,9 @@ with new turns and active-ID/quota readback remains operator work, not a synthet
 The pane's **＋ New Manager** runs exactly `claude_manager_headless.sh launch --model M --effort E`
 through the running host (`transcription-pane/claude_launch.py` calls this launcher's `run_launch`),
 names the conversation (display only) and selects it for Send once ready. If the host is not
-running it is started first with `claude_host.py start`. The existing Manager keeps running
+running it is started first with `claude_host.py start`. A recorded warm restart or an already
+owned `host.lock` is joined instead: New Manager waits for that host, keeping the staged UUID,
+and never starts a competing replacement. The existing Manager keeps running
 untouched and stays in the list. This is the way out whenever a conversation cannot be reconnected.
 
 ### The Manager's own quick workers
@@ -747,6 +749,43 @@ Native `--resume` has no file for a never-messaged UUID. Only when the complete 
 **no accepted message and no native turn ever occurred**, snapshot restoration uses `--session-id`
 with that same UUID and original snapshots instead. This restores an empty registered conversation,
 not a fresh persona or a fallback for deleted/lost worked history; any uncertainty forbids it.
+
+### Host gaps: commands wait, observers stay bounded
+
+After the installation restart, required launch, resume, steer and Send callers wait when
+the host socket is missing or refuses a connection. There is **no elapsed cutoff on that
+connect wait**. Command-line callers print at five seconds and every thirty seconds after
+that, with the host start and recorded-operation recover commands. Ctrl-C ends the caller's
+wait; it does not cancel or stop a worker. Generic connections never start a host. New
+Manager retains its separate cold-start path and joins an existing warm start instead.
+
+Only a failed **connect**, before any request byte could be written, is retried. Once a
+write may have happened, the caller reads the **same** message receipt, control ID or
+allocated launch UUID. It never sends another copy or allocates another worker to replace
+an unanswered launch. A missing receipt after a lost reply means **UNKNOWN**, not “nothing
+happened”. Keep the draft and inspect the original receipt before deciding what to do next.
+
+The launch-readiness observer keeps its existing one-hour budget. A Send/steer already
+accepted by the host keeps its last durable receipt through a gap in the 120-second
+acknowledgement watch; an expired watch returns that accepted receipt, not a failed Send.
+`oc_seat wait`, socket doorbells, the boom and pane polls make fast attempts inside their
+own existing budgets and show unavailable/UNKNOWN, never “worker failed”, idle or done just
+because the host is away. Pane reads retain their twelve-second budget; Send/control
+preflight and connect waiting do not consume it, and reconnect retains its sixty-second
+response observer. Losing an HTTP response only starts receipt observation, never another
+Send or cancellation of native work.
+
+An existing host connection refreshes its capability health after an observed gap. Paged
+list cursors belong to one host incarnation: a stale continuation restarts the same
+read-only selection once, discarding the old prefix. Event and receipt cursors remain
+durable. Warm adoption must preserve the generation and context binding, so an open pane's
+target still names the same process. New context helpers wait under the existing one-hour
+MCP call budget; an old helper cannot acquire new code, so an in-gap call can report
+UNKNOWN and its next call works with the unchanged binding. No cached count is called fresh.
+
+A fixed background Manager fork has **no startup turn**. Its first input waits for native
+idle/readiness, not a result that will never arrive. A host gap alone never releases that
+fork's live-count slot or triggers another fork.
 
 ### Automatic collection: three hours of verified settlement, not silence
 

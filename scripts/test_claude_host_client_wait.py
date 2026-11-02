@@ -5,7 +5,7 @@ import socket
 import struct
 import threading
 import time
-import uuid
+from pathlib import Path
 
 import pytest
 
@@ -120,6 +120,32 @@ def test_ctrl_c_ends_only_the_connect_wait(tmp_path):
         IPC.connect_host_socket(tmp_path / 'missing.sock', wait=True, sleep=interrupt)
 
 
+@pytest.mark.parametrize('reply', [{}, {'ok': True}, {'ok': False}, {'ok': 1, 'result': 'x'}, []])
+def test_malformed_reply_never_becomes_a_definite_no_effect_refusal(reply):
+    with pytest.raises(IPC.HostReplyLost, match='invalid host envelope'):
+        IPC.unpack(reply)
+
+
+def test_even_enoent_after_a_possible_write_is_lost_not_unsent(tmp_path, monkeypatch):
+    class Connection:
+        def connect(self, path):
+            pass
+        def sendall(self, packet):
+            # A partial write can fail with any OSError subclass. Its class must not
+            # accidentally put it back through the connect retry or 'nothing sent'.
+            raise FileNotFoundError(errno.ENOENT, 'failed after partial write')
+        def close(self):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            self.close()
+    monkeypatch.setattr(IPC.socket, 'socket', lambda *args: Connection())
+    with pytest.raises(B.SeatError) as error:
+        B.HostConnection(tmp_path / 'h.sock').call('send', mid='one-original-id')
+    assert error.value.lost and error.value.exit_code == B.EXIT_UNKNOWN
+
+
 def test_healthy_connection_has_only_existing_health_check_and_no_transport_params(tmp_path):
     server = WireServer(tmp_path / 'h.sock', lambda method, params: HEALTH if method == 'health' else params)
     try:
@@ -206,6 +232,45 @@ def test_steer_lost_after_native_write_reads_same_receipt_once(tmp_path):
         assert [r['method'] for r in server.calls].count('steer') == 1
     finally:
         server.close()
+
+
+def test_real_host_lost_send_reply_and_socket_gap_leave_exactly_one_native_user_frame(tmp_path):
+    from test_oc_claude import ThreadHost
+    native = ThreadHost(tmp_path)
+    path, servers, timers, dropped = tmp_path / 'proxy.sock', [], [], []
+    upstream = IPC.Client(native.host.socket_path)
+    def reply(method, params):
+        answer = upstream.call(method, **params)
+        if method == 'send' and not dropped:
+            dropped.append(params['mid'])
+            old = servers[-1]
+            old.stop.set()
+            old.socket.close()
+            path.unlink()
+            timer = threading.Timer(.05, lambda: servers.append(WireServer(path, reply)))
+            timers.append(timer)
+            timer.start()
+            return None  # the REAL host accepted/wrote; this downstream reply is actually lost
+        return answer
+    servers.append(WireServer(path, reply))
+    try:
+        host = B.connect(path)
+        result = C.start(model='claude-haiku-5-5', effort='low', system_prompt='fixture', prompt='one native frame',
+                         role='worker', cwd=str(tmp_path), host=host, enforce_quota=False, poll=.02,
+                         out=lambda line: None)
+        assert result['acknowledged'] and dropped == [result['message_uuid']]
+        row = host.call('state', execution_id=result['execution_id'])
+        frames = [json.loads(line) for line in (Path(row['run_dir']) / 'stdin.bin').read_bytes().splitlines()]
+        users = [frame for frame in frames if frame.get('type') == 'user']
+        assert len(users) == 1 and users[0]['uuid'] == result['message_uuid']
+        assert users[0]['message']['content'] == 'one native frame'
+        assert sum(request['method'] == 'send' for server in servers for request in server.calls) == 1
+    finally:
+        for timer in timers:
+            timer.join(2)
+        for server in reversed(servers):
+            server.close()
+        native.stop()
 
 
 @pytest.mark.parametrize('operation', [C.deliver, C.steer])

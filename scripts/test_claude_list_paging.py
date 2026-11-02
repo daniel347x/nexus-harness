@@ -171,6 +171,49 @@ def test_async_reader_has_the_same_paging_and_old_host_fallback():
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize('asynchronous', [False, True])
+def test_successor_stale_list_cursor_discards_prefix_and_reenumerates_same_selection_once(asynchronous):
+    from claude_headless.client import HostError, alist_all, list_all
+    calls, successor = [], [False]
+    old = [record(1, label='old prefix'), record(2)]
+    new = [record(1, label='new prefix'), record(2), record(3)]
+    def call(method, **params):
+        calls.append((method, params.copy()))
+        if params.get('cursor') and not successor[0]:
+            successor[0] = True
+            raise HostError('ValueError: invalid or stale list cursor')
+        return list_view(new if successor[0] else old, params,
+                         cursor_scope='successor' if successor[0] else 'old')
+    selection = {'socket': '[ap:SOCKET]', 'summary': True, 'limit': 1}
+    # list_view filters the socket, so name it on both incarnations' records.
+    for row in old + new:
+        row['socket'] = selection['socket']
+    if asynchronous:
+        async def acall(method, **params):
+            return call(method, **params)
+        result = asyncio.run(alist_all(acall, **selection))
+    else:
+        result = list_all(call, **selection)
+    assert [row['label'] for row in result if row.get('label')] == ['new prefix']
+    assert [row['native_uuid'] for row in result] == [record(n)['native_uuid'] for n in (1, 2, 3)]
+    starts = [params for method, params in calls if params['cursor'] is None]
+    assert len(starts) == 2 and starts[0] == starts[1]
+    assert all(method == 'list' for method, params in calls)  # no healthy capability probes
+
+
+def test_repeated_stale_list_cursor_stops_after_one_read_only_restart():
+    from claude_headless.client import HostError, list_all
+    starts = []
+    def call(method, **params):
+        if params['cursor'] is not None:
+            raise HostError('ValueError: invalid or stale list cursor')
+        starts.append(params)
+        return {'records': [record(1)], 'has_more': True, 'cursor': 'host-generated'}
+    with pytest.raises(HostError, match='stale list cursor'):
+        list_all(call, summary=True)
+    assert len(starts) == 2
+
+
 def test_real_isolated_wire_sync_and_async_clients_read_more_than_one_reply(tmp_path, monkeypatch):
     from claude_headless.client import Client, alist_all, list_all
     from test_claude_headless_host import teardown, until

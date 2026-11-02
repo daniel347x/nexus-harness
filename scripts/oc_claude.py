@@ -255,6 +255,8 @@ def _receipt(host: HostConnection, eid: str, record: dict, *, wait: bool | None 
 
 def _resolve(handle: str, host: HostConnection | None, *, wait: bool = False) -> tuple[HostConnection, str]:
     host = host or connect(require_seats=False, wait=wait)
+    if wait and isinstance(host, HostConnection):
+        host.wait = True  # A required operation may have been handed a raw observation connection.
     if not is_claude_handle(handle):
         raise SeatError(f"❌ {handle!r} is not a Claude id (cc-…); OpenCode ids go through oc_seat")
     return host, resolve_claude_id(handle, host, wait=wait)
@@ -264,13 +266,13 @@ def _resolve(handle: str, host: HostConnection | None, *, wait: bool = False) ->
 #   id=oc-claude@status,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Fast data view for info/socket observers: phase, reasons, busy, provenance, recovery and last result; host gaps remain unreadable, never a hidden required wait.,
+#   comment=Data view for info/socket observers uses fast reads by default; required launch preflights opt into wait=True. Phase, provenance, recovery and receipt stay the same, and observers never hide a required wait.,
 # ]
-def status(execution_id: str, *, host: HostConnection | None = None) -> dict:
-    host, eid = _resolve(execution_id, host)
-    record = host.call("state", execution_id=eid, wait=False)
-    recovery = _recovery(host, eid, record, wait=False)
-    receipt = _receipt(host, eid, record, wait=False) if not seat_busy(record) else None
+def status(execution_id: str, *, host: HostConnection | None = None, wait: bool = False) -> dict:
+    host, eid = _resolve(execution_id, host, wait=wait)
+    record = host.call("state", execution_id=eid, wait=wait)
+    recovery = _recovery(host, eid, record, wait=wait)
+    receipt = _receipt(host, eid, record, wait=wait) if not seat_busy(record) else None
     phase, reasons = seat_phase(record, recovery=recovery, receipt=receipt)
     return {"execution_id": eid, "phase": phase, "reasons": reasons, "busy": seat_busy(record),
             "labels": record.get("labels") or {}, "role": record.get("role"), "agent": record.get("agent"),
@@ -871,6 +873,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     if not _CANONICAL.fullmatch(sid):
         raise SeatError(f"❌ execution_id {execution_id!r}: a fresh cc-<canonical uuid> (oc_claude.new_execution_id)")
     host = host or connect()
+    if isinstance(host, HostConnection):
+        host.wait = True
     if fork_from is not None:
         if not host_forks(host):
             raise SeatError("❌ this Claude host predates native forks (its health has no `seat_fork`): they activate "
