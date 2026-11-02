@@ -69,6 +69,7 @@ from oc_view import (  # noqa: E402  — the boom is the reference Workflowy plu
     extract_yaml_block,
     _mcp_url,
 )
+from workflowy_invocation import RPCFailure, TransportFailure  # noqa: E402
 
 __all__ = [
     "AP_RE", "OPENCODE_BASE", "Workflowy", "WorkflowyHTTP", "cached_children", "cached_note", "ago", "extract_yaml_block", "oc_get", "oc_sessions", "oc_status",
@@ -678,13 +679,13 @@ async def guard_sub_sessions(nnn: str, *, wf: Workflowy | None = None) -> None:
 #   id=oc-common@WorkflowyHTTP,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Stdlib Streamable-HTTP MCP client for short Ledger commands: one initialized connection/session, JSON or SSE replies, no SDK/server imports and never a retry of a tool call. Cancelled waiters leave in-flight framing owned until it drains. Other Workflowy callers retain their existing client.,
+#   comment=Stdlib Streamable-HTTP client with capability-negotiated invocation recovery and fresh sessions after restart; JSON/SSE framing stays serialized and cancelled waiters leave the in-flight transaction owned until it drains.,
 # ]
 class WorkflowyHTTP(Workflowy):
     """The Workflowy call interface without importing FastMCP's server stack on every short command.
 
     Requests share one HTTP connection and MCP session. The lock serializes HTTP framing, not Workflowy writes;
-    the daemon remains the sole write/governance authority. A lost reply is an error, never an automatic resend.
+    the daemon remains the sole write/governance authority. Lost keyed replies recover receipts, never fresh writes.
     """
     def __init__(self):
         super().__init__(lightweight=True)
@@ -694,7 +695,7 @@ class WorkflowyHTTP(Workflowy):
         self._lock = asyncio.Lock()
         self._pending = set()
 
-    async def __aenter__(self):
+    async def _open_once(self):
         import http.client
         from urllib.parse import urlsplit
         url = urlsplit(_mcp_url())
@@ -703,17 +704,28 @@ class WorkflowyHTTP(Workflowy):
         self._path = url.path or "/"
         if url.query:
             self._path += "?" + url.query
+        self._headers.pop("Mcp-Session-Id", None)
+        self._headers.pop("MCP-Protocol-Version", None)
         try:
             result = await self._rpc("initialize", {"protocolVersion": "2025-03-26", "capabilities": {},
                                                     "clientInfo": {"name": "oc-ledgers", "version": "1"}})
             self._headers["MCP-Protocol-Version"] = result["protocolVersion"]
+            from workflowy_invocation import capable
+            self._invocation_capable = capable(result)
             await self._rpc("notifications/initialized", {}, notification=True)
+            self._session_generation += 1
         except BaseException:
             self._http.close()
             raise
-        return self
+
+    async def _close_session(self):
+        if self._pending:
+            await asyncio.gather(*self._pending, return_exceptions=True)
+        self._http.close()
+        self._invocation_capable = False
 
     def _post(self, body):
+        had_session = "Mcp-Session-Id" in self._headers
         self._http.request("POST", self._path, json.dumps(body).encode("utf-8"), self._headers)
         response = self._http.getresponse()
         session = response.getheader("Mcp-Session-Id")
@@ -721,24 +733,33 @@ class WorkflowyHTTP(Workflowy):
             self._headers["Mcp-Session-Id"] = session
         raw = response.read().decode("utf-8")
         if response.status not in (200, 202, 204):
-            raise RuntimeError(f"Workflowy MCP HTTP {response.status}: {raw[:300]}")
+            message = f"Workflowy MCP HTTP {response.status}: {raw[:300]}"
+            if response.status == 404 and had_session:
+                raise TransportFailure(message, not_sent=True)
+            if response.status >= 500:
+                raise TransportFailure(message)
+            raise RuntimeError(message)
         if "id" not in body:
             return None
-        if response.getheader("Content-Type", "").split(";", 1)[0] == "text/event-stream":
-            # MCP SSE events can carry progress before the reply and multi-line data fields.
-            messages = []
-            for event in raw.replace("\r\n", "\n").split("\n\n"):
-                data = "\n".join(line[5:].lstrip(" ") for line in event.splitlines() if line.startswith("data:"))
-                if data:
-                    messages.append(json.loads(data))
-        else:
-            messages = [json.loads(raw)] if raw else []
+        try:
+            if response.getheader("Content-Type", "").split(";", 1)[0] == "text/event-stream":
+                # MCP SSE events can carry progress before the reply and multi-line data fields.
+                messages = []
+                for event in raw.replace("\r\n", "\n").split("\n\n"):
+                    data = "\n".join(line[5:].lstrip(" ") for line in event.splitlines() if line.startswith("data:"))
+                    if data:
+                        messages.append(json.loads(data))
+            else:
+                messages = [json.loads(raw)] if raw else []
+        except ValueError as error:
+            raise TransportFailure(f"Workflowy MCP malformed reply: {error}") from error
         for message in messages:
             if message.get("id") == body["id"]:
                 if "error" in message:
-                    raise RuntimeError(f"Workflowy MCP: {json.dumps(message['error'])[:400]}")
-                return message["result"]
-        raise RuntimeError("Workflowy MCP response ended without the request's reply; not retried")
+                    raise RPCFailure(message["error"])
+                if isinstance(message.get("result"), dict):
+                    return message["result"]
+        raise TransportFailure("Workflowy MCP response ended without the request's reply")
 
     async def _rpc(self, method, params, notification=False):
         async def send():
@@ -759,13 +780,14 @@ class WorkflowyHTTP(Workflowy):
         task.add_done_callback(done)
         return await asyncio.shield(task)
 
-    async def call(self, family, verb, params=None):
-        self.calls += 1
-        result = await self._rpc("tools/call", {"name": family, "arguments": {"verb": verb, "params": params or {}}})
-        structured = result.get("structuredContent")
-        if isinstance(structured, (dict, list)):
-            return json.dumps(structured)
-        return "\n".join(c["text"] for c in result.get("content", []) if c.get("type") == "text")
+    async def _send_tool(self, family, arguments):
+        return await self._rpc("tools/call", {"name": family, "arguments": arguments})
+
+    async def call(self, family, verb, params=None, *, invocation_id=None):
+        # This adapter has one HTTP framing stream. Its recovery must finish
+        # before a queued call can borrow a replacement connection/session.
+        async with self._call_lock:
+            return await super().call(family, verb, params, invocation_id=invocation_id)
 
     async def __aexit__(self, *exc):
         if self._pending:

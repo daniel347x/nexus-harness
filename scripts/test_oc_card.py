@@ -6,6 +6,7 @@ import pytest
 
 import oc_card as cli
 from test_program_cards import Workflowy, ROOT, record, store, quick_note
+from test_workflowy_invocation import adapter, Peer, serving  # noqa: F401 — parametrized real adapters
 
 
 @pytest.fixture
@@ -136,3 +137,57 @@ def test_only_current_halt_is_resumed_on_steer(env):
     resumed = cli.resume_card(ROOT, halted_only=True)
     assert resumed['resumed_at'] >= resumed['result']['at']
     assert cli.resume_card(ROOT, halted_only=True) is None
+
+
+def test_lost_capture_and_local_publish_recover_without_repeating_card_write(adapter, monkeypatch, tmp_path):
+    backing, cards = Workflowy(), store(tmp_path)
+    peer = Peer('lost', fault_on=('anchor', 'point.capture'))
+    saves, original_save = [], cards._save
+
+    def fail_publish_once(card):
+        saves.append(card)
+        if len(saves) == 1:
+            raise OSError('local publication interrupted after Workflowy acknowledgement')
+        return original_save(card)
+
+    def read(request):
+        family = request['params']['name']
+        args = request['params']['arguments']
+        params = {k: v for k, v in args['params'].items() if k != '_nexus'}
+        return json.loads(asyncio.run(backing.call(family, args['verb'], params)))
+
+    peer.reader = read
+    monkeypatch.setattr(cards, '_save', fail_publish_once)
+    monkeypatch.setattr(cli, 'ProgramCards', lambda: cards)
+    with serving(peer) as url:
+        monkeypatch.setattr(cli, 'WorkflowyHTTP', lambda: adapter(url))
+        assert cli.main([ROOT, '--purpose', 'Restart-safe card', '--by', 'test']) == 0
+    assert cards.load(ROOT)['purpose']['text'] == 'Restart-safe card'
+    assert len(backing.children) == 1 and len(saves) == 2
+    assert sum(verb == 'point.capture' for _, verb, _ in backing.calls) == 1
+    assert len([e for e in peer.effects if e[:2] == ('anchor', 'point.capture')]) == 1
+
+
+def test_local_projection_failure_retries_only_projection(env, monkeypatch):
+    backing, cards = env
+    original, saves = cards._save, []
+    def interrupted_once(card):
+        saves.append(card)
+        if len(saves) == 1:
+            raise OSError('Library publish lost')
+        return original(card)
+    monkeypatch.setattr(cards, '_save', interrupted_once)
+    assert cli.main([ROOT, '--purpose', 'Already in Workflowy']) == 0
+    assert len(saves) == 2
+    assert sum(verb == 'point.capture' for _, verb, _ in backing.calls) == 1
+
+
+def test_birth_unknown_prints_read_back_not_blind_write_repair(env, capsys):
+    from workflowy_invocation import OutcomeUnknown
+    wf, _ = env
+    async def lost(*args, **kwargs):
+        raise OutcomeUnknown('nxi1-test', 'receipt missing')
+    wf.call = lost
+    assert asyncio.run(cli.write_birth(wf, ROOT, purpose='Purpose')) is None
+    out = capsys.readouterr().out
+    assert 'upstream_outcome_unknown' in out and 'Read back' in out and 'Repair:' not in out

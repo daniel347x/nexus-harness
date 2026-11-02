@@ -40,7 +40,7 @@ REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.0.24
 LOCAL_FILES = ("plugins/chatgpt-cache-affinity.ts", "proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13")
+              "UP-13", "UP-14")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
@@ -75,7 +75,8 @@ def install_preexisting_witnesses(packages: Path) -> Path:
     for rel, text in PREEXISTING_WITNESSES.items():
         path = packages / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text)
+        if not path.exists():
+            path.write_text(text)
     session = packages / "plugin/src/promise/session.ts"
     session.write_text(session.read_text() + "\n" + PLUGIN_SESSION_WITNESS)
     return packages
@@ -333,6 +334,33 @@ def test_up10_checks_each_consumed_hook_shape_not_echoes_in_other_interfaces(tmp
 
 
 # ───────────────────────────── SOURCE witnesses ─────────────────────────────
+
+@pytest.mark.parametrize("rel,old,new", [
+    ("plugin/src/promise/tool.ts", "    input: unknown", "    readonly input: unknown"),
+    ("plugin/src/promise/tool.ts", "    readonly id: Tool.CallID", "    readonly call: Tool.CallID"),
+    ("plugin/src/promise/tool.ts", 'readonly status: "error"', 'readonly status: "failed"'),
+    ("core/src/tool.ts", "executeTool(tool, name, event.input, context)",
+     "executeTool(tool, name, input.call.input, context)"),
+    ("core/src/tool.ts", "return yield* afterEvent.error", "return yield* execution.failure"),
+    ("core/src/mcp/client.ts", "arguments: input.args ?? {}", "arguments: {}"),
+    ("core/src/mcp/client.ts", 'Effect.promise(() => import("./oauth.js"))', "Effect.succeed(McpOAuth)"),
+    ("core/src/mcp/oauth.ts", "const base: FetchLike = fetch", "const base: FetchLike = nativeFetch"),
+    ("core/src/mcp/index.ts", "args: input.args", "args: {}"),
+    ("core/src/mcp/index.ts", "entry.client ? run(entry.client)", "entry.client ? Effect.fail(error)"),
+])
+def test_workflowy_key_carriage_consumed_links_fail_up14(tmp_path, rel, old, new):
+    output = run_checker(mutated_source(tmp_path, rel, old, new)).stdout
+    assert row_marks(output)["UP-14"] == "❌", output
+    assert rel in output and "failure meaning:" in output
+
+
+def test_workflowy_hook_bypass_reaches_upgrade_exit4(tmp_path):
+    packages = install_preexisting_witnesses(mutated_source(tmp_path, "core/src/tool.ts",
+        "executeTool(tool, name, event.input, context)", "executeTool(tool, name, input.call.input, context)"))
+    home = fake_home(tmp_path, packages=packages)
+    result = run_upgrade(home, "--check", "2.0.24")
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert row_marks(result.stdout)["UP-14"] == "❌"
 
 @pytest.mark.parametrize(("rel", "old", "new", "uid"), [
     ("core/src/session/projector.ts", "? lt(SessionMessageTable.seq, boundary.seq)",

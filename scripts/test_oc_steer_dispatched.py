@@ -11,6 +11,9 @@ from types import SimpleNamespace
 import pytest
 
 import oc_steer
+from test_workflowy_invocation import adapter, Peer, serving  # noqa: F401 — parametrized real adapters
+
+REAL_RECORD = oc_steer.record_steer
 
 PROG = "[ap:PROG01]"
 TEXT = "Hold the second wave until the audit lands."
@@ -152,3 +155,21 @@ def test_explicit_legacy_registry_conductor_stamps_without_extra_root_read(env, 
     env.sessions = [{'id': 'ses_old1', 'title': PROG + '-001 · old unlabelled Conductor'}]
     assert steer(env, sid='ses_old1')[0] == 0
     assert reads == [PROG] and env.resumed == [(PROG, {'halted_only': True})]
+
+
+def test_delivered_steer_recovers_only_the_lost_record(env, adapter, monkeypatch):
+    s = dispatched()
+    env.sessions, env.status = [s], {s['id']: 'busy'}
+    peer = Peer('lost', fault_on=('anchor', 'point.capture'))
+    monkeypatch.setattr(oc_steer, 'record_steer', REAL_RECORD)
+    with serving(peer) as url:
+        monkeypatch.setattr(oc_steer, 'Workflowy', lambda: adapter(url))
+        code, out = steer(env, sid=s['id'], record=True)
+    assert code == 0, out
+    assert len(env.sent) == 1
+    captures = [r for r in peer.requests if r['params']['arguments']['verb'] == 'point.capture']
+    assert len(captures) == 2
+    first, second = [r['params']['arguments']['params'] for r in captures]
+    assert first['_nexus']['invocation_id'] == second['_nexus']['invocation_id']
+    assert second['_nexus']['intent'] == 'recover'
+    assert len([e for e in peer.effects if e[:2] == ('anchor', 'point.capture')]) == 1

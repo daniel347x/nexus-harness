@@ -136,6 +136,7 @@ from oc_binding import row_session_id  # noqa: E402  — a registry row's bindin
 from oc_claude_view import is_claude_id, phase_note  # noqa: E402  — Claude Code sessions in OpenCode's shapes
 from oc_claude_view import messages as claude_messages  # noqa: E402
 from oc_ledger import counts as ledger_counts  # noqa: E402  — the one Ledger reader, shared with `session ledgers`
+from workflowy_invocation import TransportFailure, call_with_recovery, capable, connect_with_retry, result_text  # noqa: E402
 
 AP_RE = re.compile(r"\[ap:([A-Za-z0-9]+)\]")
 RULE = "=" * 96
@@ -289,7 +290,7 @@ def _is_forbidden_parameter(txt: str) -> bool:
 #   role=Workflowy,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Shared Workflowy client; whole-note reads split live and archived name lines from their note bodies.,
+#   comment=Shared SDK Workflowy client; capability-negotiated invocation keys recover lost answers across fresh sessions without repeating writes; exact whole-note reads keep live and archive name/body handling.,
 # ]
 class Workflowy:
     def __init__(self, lightweight: bool = False) -> None:
@@ -298,17 +299,37 @@ class Workflowy:
             raise RuntimeError("no Workflowy MCP bearer token found (WORKFLOWY_BROKER_TOKEN / token file)")
         self._auth_headers = {"Authorization": f"Bearer {tok}"}
         self._lightweight = lightweight
-        if not lightweight:
-            from fastmcp import Client
-            self._client = Client(_mcp_url(), auth=tok)
+        self._client = None
+        self._session_task = None
+        self._invocation_capable = False
+        self._call_lock = asyncio.Lock()
+        self._reconnect_lock = asyncio.Lock()
+        self._session_generation = 0
         self.calls = 0
 
     async def __aenter__(self) -> "Workflowy":
+        await connect_with_retry(self._open_once)
+        return self
+
+    async def _open_once(self) -> None:
         # The SDK's read-only client avoids importing FastMCP's server/tool machinery on every boom.
         # Keep dependencies lazy: running and --no-workflowy still need only the standard library.
         if not self._lightweight:
-            await self._client.__aenter__()
-            return self
+            import inspect
+            from fastmcp import Client
+            # Invocation capability is advertised by initialize. Newer SDKs
+            # offer a handshake-free mode; request initialize when supported,
+            # while retaining compatibility with older Windows adapters.
+            handshake = {"mode": "legacy"} if "mode" in inspect.signature(Client).parameters else {}
+            self._client = Client(_mcp_url(), auth=self._auth_headers["Authorization"][7:], **handshake)
+            try:
+                await self._client.__aenter__()
+                self._invocation_capable = capable(self._client.initialize_result)
+                self._session_generation += 1
+            except BaseException:
+                await self._close_session()
+                raise
+            return
         try:
             from contextlib import AsyncExitStack
             from mcp import ClientSession
@@ -316,33 +337,88 @@ class Workflowy:
             from mcp.shared._httpx_utils import create_mcp_http_client
         except ImportError:
             # Older SDKs on Windows may expose only FastMCP's established adapter.
-            from fastmcp import Client
-            self._client = Client(_mcp_url(), auth=self._auth_headers["Authorization"][7:])
             self._lightweight = False
-            await self._client.__aenter__()
-            return self
+            await self._open_once()
+            return
 
-        self._stack = AsyncExitStack()
+        # The SDK's transport task group cancels its owning task on a broken
+        # POST. Own it in a runner, not in the script's task: that lets call()
+        # observe the failure and recover instead of cancelling the whole job.
+        ready = asyncio.get_running_loop().create_future()
+        self._session_stop = asyncio.Event()
+
+        async def runner():
+            try:
+                async with AsyncExitStack() as stack:
+                    http = await stack.enter_async_context(create_mcp_http_client(headers=self._auth_headers))
+                    streams = await stack.enter_async_context(streamable_http_client(_mcp_url(), http_client=http))
+                    self._client = await stack.enter_async_context(ClientSession(streams[0], streams[1]))
+                    self._invocation_capable = capable(await self._client.initialize())
+                    ready.set_result(None)
+                    await self._session_stop.wait()
+            except BaseException as error:
+                if not ready.done():
+                    ready.set_exception(error)
+                raise
+
+        self._session_task = asyncio.create_task(runner())
         try:
-            http = await self._stack.enter_async_context(create_mcp_http_client(headers=self._auth_headers))
-            streams = await self._stack.enter_async_context(streamable_http_client(_mcp_url(), http_client=http))
-            self._client = await self._stack.enter_async_context(ClientSession(streams[0], streams[1]))
-            await self._client.initialize()
+            await ready
+            self._session_generation += 1
         except BaseException:
-            await self._stack.aclose()
+            await self._close_session()
             raise
-        return self
+
+    async def _close_session(self) -> None:
+        try:
+            if self._lightweight and self._session_task:
+                self._session_stop.set()
+                await self._session_task
+            elif self._client:
+                await self._client.__aexit__(None, None, None)
+        except Exception:
+            pass  # transport teardown must not hide a retained reply or prevent reopening
+        finally:
+            self._client, self._session_task = None, None
+            self._invocation_capable = False
+
+    async def _wait_connected(self):
+        async with self._reconnect_lock:
+            pass
+
+    async def _reopen(self, generation=None) -> None:
+        async with self._reconnect_lock:
+            if generation is not None and generation != self._session_generation:
+                return  # another failed call already reopened this generation
+            await self._close_session()
+            await connect_with_retry(self._open_once)
 
     async def __aexit__(self, *exc: Any) -> None:
-        if self._lightweight:
-            await self._stack.__aexit__(*exc)
-        else:
-            await self._client.__aexit__(*exc)
+        await self._close_session()
 
-    async def call(self, family: str, verb: str, params: dict | None = None) -> str:
-        self.calls = getattr(self, "calls", 0) + 1
-        res = await self._client.call_tool(family, {"verb": verb, "params": params or {}})
-        return _result_text(res)
+    async def _send_tool(self, family, arguments):
+        # FastMCP's convenience call_tool raises on isError and loses the typed
+        # restarting envelope; the raw method keeps it and the receipt metadata.
+        client, session_task = self._client, self._session_task
+        if not self._lightweight:
+            return await client.call_tool_mcp(family, arguments)
+        call = asyncio.create_task(client.call_tool(family, arguments))
+        try:
+            done, _ = await asyncio.wait({call, session_task}, return_when=asyncio.FIRST_COMPLETED)
+            if call in done:
+                return call.result()
+            error = session_task.exception()
+            if error:
+                raise error
+            raise TransportFailure("Workflowy SDK session closed before its reply")
+        finally:
+            if not call.done():
+                call.cancel()
+            await asyncio.gather(call, return_exceptions=True)
+
+    async def call(self, family: str, verb: str, params: dict | None = None, *, invocation_id=None) -> str:
+        self.calls += 1
+        return result_text(await call_with_recovery(self, family, verb, params, invocation_id=invocation_id))
 
     async def read_note_text(self, handle: str) -> str:
         """One exact whole-note node.read.
