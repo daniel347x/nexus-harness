@@ -180,6 +180,29 @@ def test_unavailable_binary_and_broken_pidfd_setup_never_raise_or_leave_a_child(
     assert not list((tmp_path / 'tmp').iterdir())
 
 
+def test_cleanup_failure_returns_a_negative_verdict_and_cancellation_reaps_its_child(tmp_path, monkeypatch):
+    cli, receipts = fake_cli(tmp_path)
+    dispose = stdio_probe._dispose
+    async def failed_cleanup(process):
+        await dispose(process)
+        raise OSError('fixture late cleanup error')
+    monkeypatch.setattr(stdio_probe, '_dispose', failed_cleanup)
+    verdict = asyncio.run(stdio_probe.probe(cli))
+    assert not verdict['ok'] and 'cleanup' in verdict['reason']
+    assert_reaped(given(receipts))
+    monkeypatch.setattr(stdio_probe, '_dispose', dispose)
+    fake_cli(tmp_path, 'hang')
+    async def interrupted():
+        task = asyncio.create_task(stdio_probe.probe(cli))
+        await until(lambda: len(given(receipts)) == 2)
+        task.cancel()
+        return await task
+    verdict = asyncio.run(interrupted())
+    assert not verdict['ok'] and 'interrupted' in verdict['reason']
+    assert_reaped(given(receipts))
+    assert not list((tmp_path / 'tmp').iterdir())
+
+
 def production_shape(monkeypatch, cli, tmp_path, callback=None):
     """No builder/auth/proof constructor injections: replace external binary/auth/config I/O at their owners."""
     monkeypatch.setattr(launch_module, 'CLI', cli)
@@ -300,10 +323,10 @@ def test_failed_slow_or_unavailable_proof_launches_on_pipes_and_warns_dan_once(t
     async def check(cli):
         calls.append(cli)
         if failure == 'timeout':
-            await asyncio.sleep(30)
+            await asyncio.sleep(1)
         if failure == 'cannot_run':
             raise OSError('fixture check unavailable')
-        return {'ok': False, 'reason': 'fixture negative proof'}
+        return {'ok': failure == 'unavailable_identity', 'reason': 'fixture negative proof'}
     production_shape(monkeypatch, cli, tmp_path, check)
     monkeypatch.setattr(host_module, 'STDIO_PROBE_BUDGET_SECONDS', .05)
     if failure == 'unavailable_identity':
@@ -312,7 +335,8 @@ def test_failed_slow_or_unavailable_proof_launches_on_pipes_and_warns_dan_once(t
         async with running_host(tmp_path) as host:
             before = time.monotonic()
             first, second = await launched(host, tmp_path), await launched(host, tmp_path)
-            assert time.monotonic() - before < 3 and len(calls) == 1
+            assert time.monotonic() - before < (.75 if failure == 'timeout' else 3)
+            assert len(calls) == (0 if failure == 'unavailable_identity' else 1)
             assert not first.on_channels and not second.on_channels
             assert first.record['channels_off_reason'] and second.record['channels_off_reason']
             await turn(first)  # fallback is usable work, not a qualification refusal
@@ -389,3 +413,13 @@ def test_one_warning_owner_reaches_claude_and_seat_info_and_wait(tmp_path, monke
         assert 'pipe transport (fixture failure not a second line)' in text
     assert oc_claude.channels_warning_line({'channels': 1, 'channels_off_reason': 'old'}) is None
     assert oc_claude.channels_warning_line({}) is None
+
+
+def test_a_long_wait_prints_the_pipe_warning_once_not_each_lap(tmp_path):
+    from test_oc_claude import Clock, nosleep
+    record = live(channels_off_reason='fixture failed proof', primary_turn_open=True,
+                  native_session_state='running')
+    host, output = FakeHost(tmp_path, record), []
+    assert oc_claude.wait(record['execution_id'], host=host, max_s=5, poll=.1,
+                         clock=Clock(), sleep=nosleep, out=output.append) == oc_claude.EXIT_RUNNING
+    assert sum('warm reboot unavailable for this generation' in text for text in output) == 1
