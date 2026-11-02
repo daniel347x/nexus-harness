@@ -233,3 +233,78 @@ test('a 404 makes a single-document kind unavailable for good; another device\'s
   listeners.visibilitychange();await settle();
   assert.match(fake.requests.at(-1).url,/\?rev=/,'becoming visible reads again, with rev');
 });
+
+// U2: the marks that predate the layer, each a single-document kind over its legacy store (stars, showcase, bookmarks,
+// session-notes, view-roots): a generic fake of one such kind, keyed as the server keys it.
+function legacyServer(kind,{entries={},extras={},status=200}={}) {
+  const requests=[];let revision=1,fail=null;
+  const doc=()=>({schemaVersion:1,kind,revision:String(revision),entries:JSON.parse(JSON.stringify(entries)),...extras});
+  async function fetch(url,init={}) {
+    const u=new URL(url,'http://pane.test');requests.push({method:init.method || 'GET',url:u.pathname+u.search,body:init.body?JSON.parse(init.body):null,keepalive:!!init.keepalive});
+    const reply=(code,data)=>({ok:code<400,status:code,text:async()=>JSON.stringify(data)});
+    if(status!==200)return reply(status,{schemaVersion:1,status:'missing',error:'no mark kind '+kind});
+    if(fail)return reply(fail,{schemaVersion:1,status:'read-failure',error:'store write failed'});
+    if((init.method || 'GET')==='GET') {
+      const key=u.searchParams.get('key');
+      if(key){if(!entries['view:'+key])return reply(404,{schemaVersion:1,status:'missing',error:'that root is no longer in the list'});
+        return reply(200,{...doc(),opened:{key,entries:[{id:1,root:true,handle:'[ap:'+key.slice(-6)+']'}],cursor:0,note:''}});}
+      if(u.searchParams.get('rev')===String(revision))return reply(200,{schemaVersion:1,kind,revision:String(revision),unchanged:true});
+      return reply(200,doc());
+    }
+    const body=JSON.parse(init.body);
+    if(body.op==='open'&&!entries['view:'+body.key])return reply(404,{schemaVersion:1,status:'missing',error:'that root is no longer in the list'});
+    if(body.op==='visit'){const k='view:'+body.key;const rest=Object.fromEntries(Object.entries(entries).filter(([x])=>x!==k));
+      for(const x of Object.keys(entries))delete entries[x];Object.assign(entries,{[k]:{root:body.root,count:1,cursor:0,note:''}},rest);}
+    if(body.set)for(const [k,v] of Object.entries(body.set)){if(v===null)delete entries[k];else entries[k]={pinned_at:500,...v};}
+    revision++;return reply(200,doc());
+  }
+  return {fetch,requests,entries,set fail(v){fail=v;}};
+}
+const PROGRAM='program:ABC123',SKEY='session:'+SESSION;
+
+test('U2: stars, showcase, bookmarks and session notes are single-document kinds keyed by their own prefixes',async()=>{
+  const fake=legacyServer('stars',{entries:{[PROGRAM]:{pinned_at:1,mark:'keep'}}}),{marks,ctx}=load(fake),stars=marks.kind('stars');await settle();
+  const notes=[];ctx.document.body.append=node=>{notes.push(node);};
+  assert.equal(stars.shape,'document');assert.equal(stars.available,true);
+  assert.deepEqual(fake.requests.map(r=>r.url),['/api/marks/stars']);
+  assert.equal(stars.get(PROGRAM).mark,'keep');
+  assert.equal(await stars.set(SKEY,{}),true,'a session key is a star key');
+  assert.deepEqual(fake.requests.at(-1).body,{schemaVersion:1,set:{[SKEY]:{}}});
+  assert.equal(await stars.set(PROGRAM,{...stars.get(PROGRAM),mark:null}),true,'Keep travels as the value\'s mark');
+  assert.equal(await stars.set('view:node:ap:ROOT01',{}),false);assert.equal(await stars.set(key('msg_a'),{}),false);
+  fake.fail=502;assert.equal(await stars.remove(SKEY),false);assert.equal(stars.has(SKEY),true,'rolled back');
+  assert.match(notes.at(-1).textContent,/^Star not saved: store write failed/);
+  for(const [name,good,bad,what] of [['showcase',SKEY,'view:node:ap:ROOT01','Pin'],['bookmarks',PROGRAM,SKEY,'Bookmark'],['session-notes',SKEY,PROGRAM,'Session note']]){
+    const f=legacyServer(name),{marks:m,ctx:c}=load(f),kind=m.kind(name);await settle();
+    const said=[];c.document.body.append=node=>{said.push(node);};
+    assert.equal(await kind.set(good,name==='session-notes'?{note:'why'}:{}),true,name);
+    assert.equal(await kind.set(bad,{}),false,name+' refuses another form');
+    f.fail=502;assert.equal(await kind.remove(good),false);assert.match(said.at(-1).textContent,new RegExp('^'+what+' not saved: '));
+  }
+});
+
+test('U2: view-roots keeps the server\'s order and its list fields; send and lookup speak the kind\'s own grammar',async()=>{
+  const card=h=>({root:{id:1,root:true,handle:'[ap:'+h+']'},count:1,cursor:0,note:''});
+  const fake=legacyServer('view-roots',{entries:{'view:node:ap:ROOTB2':card('ROOTB2'),'view:node:ap:ROOTA1':card('ROOTA1')},extras:{limit:30,limits:[10,20,30,50,100],notedMax:100}});
+  const {marks}=load(fake),roots=marks.kind('view-roots');let notices=0;roots.subscribe(()=>notices++);await settle();
+  assert.deepEqual(plain(roots.keys()),['view:node:ap:ROOTB2','view:node:ap:ROOTA1'],'most recently used first, as served');
+  assert.deepEqual(plain(roots.meta()),{limit:30,limits:[10,20,30,50,100],notedMax:100});
+  const before=notices,visit={schemaVersion:1,op:'visit',key:'node:ap:ROOTA1',root:{id:1,root:true,handle:'[ap:ROOTA1]'},device:'phone'};
+  const sent=await roots.send(visit,{keepalive:true});
+  assert.equal(sent.ok,true);assert.equal(sent.data.kind,'view-roots');
+  assert.deepEqual(fake.requests.at(-1),{method:'POST',url:'/api/marks/view-roots',body:visit,keepalive:true});
+  assert.deepEqual(plain(roots.keys()),['view:node:ap:ROOTA1','view:node:ap:ROOTB2'],'the reply adopted, in its order');
+  assert.ok(notices>before,'subscribers hear it');
+  const refused=await roots.send({schemaVersion:1,op:'open',key:'node:ap:NOPE11'});
+  assert.deepEqual([refused.ok,refused.status,refused.data.status],[false,404,'missing']);
+  assert.equal(roots.available,true,'a refused change does not end the kind');
+  const one=await roots.lookup({key:'node:ap:ROOTB2'});
+  assert.equal(one.ok,true);assert.equal(one.data.opened.key,'node:ap:ROOTB2');
+  assert.equal(fake.requests.at(-1).url,'/api/marks/view-roots?key=node%3Aap%3AROOTB2');
+  assert.equal((await roots.lookup({key:'node:ap:NOPE11'})).status,404);
+  assert.equal(roots.available,true);assert.equal(roots.gone(),false,'a missing root is not a missing kind');
+  const plainRead=await roots.lookup();assert.equal(plainRead.ok,true);assert.equal(fake.requests.at(-1).url,'/api/marks/view-roots','a plain read, without rev');
+  const old=legacyServer('view-roots',{status:404}),{marks:m2}=load(old),gone=m2.kind('view-roots');await settle();
+  assert.equal(gone.gone(),true);assert.equal((await gone.lookup()).status,404);
+  assert.equal((await gone.send(visit)).ok,false);
+});

@@ -9,6 +9,7 @@ import functools
 import io
 import json
 import re
+import shlex
 from contextlib import redirect_stdout
 from types import SimpleNamespace
 
@@ -778,3 +779,166 @@ def test_wait_shows_a_conductors_last_word_from_its_background_wake_up(tmp_path)
     out.clear()
     oc_claude.wait(eid, host=host, out=out.append, sleep=lambda s: None)
     assert "background-task wake-up" not in "\n".join(out)
+
+
+# ------------------------------------------------------------------------------------ the bind survives a dropped connection
+
+class ReadError(Exception):
+    """Stands in for httpx2.ReadError: the MCP client's POST lost its connection (2026-11-01, the seal build's bind)."""
+
+
+class DroppingWorkflowy(FakeWorkflowy):
+    """Counts sessions; once a call drops the connection, every later call in that session raises, as the real client's
+    dead session task does, until a new session opens. `drop` = the planned failures of bind edits, in order:
+    'before' (never reaches the daemon) or 'after' (the edit lands, its reply is lost)."""
+
+    def __init__(self, note: str, drop=()):
+        super().__init__(note)
+        self.drop, self.sessions, self.dead, self.log = list(drop), 0, False, []
+
+    async def __aenter__(self):
+        self.sessions += 1
+        self.dead = False
+        return self
+
+    async def read_note(self, handle):
+        if self.dead:
+            raise ReadError("the session's connection is gone")
+        return await super().read_note(handle)
+
+    async def call(self, family, verb, params):
+        if self.dead:
+            raise ReadError("the session's connection is gone")
+        binding = "execution:" in params.get("note_replace", "") or 'opencode_session_id: "' in params.get("note_replace", "")
+        self.log.append((self.sessions, "bind" if binding else "edit"))
+        if binding and self.drop:
+            when = self.drop.pop(0)
+            if when == "after":
+                await super().call(family, verb, params)
+            self.dead = True
+            raise ReadError("")
+        return await super().call(family, verb, params)
+
+
+def dropping(env, monkeypatch, *drop):
+    wf = DroppingWorkflowy(env.wf.note, drop)
+    wf.name = env.wf.name
+    env.wf = wf
+    monkeypatch.setattr(oc_launch, "Workflowy", lambda: wf)
+    monkeypatch.setattr(oc_common, "Workflowy", lambda: wf)
+    return wf
+
+
+def bind_edits(wf) -> int:
+    """Bind edits that reached the note (the fake applies an edit before an 'after' drop loses its reply)."""
+    return sum(1 for p in wf.edits if "execution:" in p["note_replace"])
+
+
+def test_a_connection_dropped_after_ignition_binds_on_a_fresh_session(env, monkeypatch):
+    """The 2026-11-01 incident: the Conductor is created and ignited, then the bind's POST loses its connection. The
+    reading session closed before the launch; the bind retries once on a fresh session and binds; nothing twice."""
+    quick_root(env)
+    wf = dropping(env, monkeypatch, "before")
+    code, out = launch(seeded=True, resume=False, quick=True, variant="high")
+    assert code == 0, out
+    eid = next(iter(env.host.records))
+    assert oc_binding.row_binding(rows_of(wf.note)[1]) == ("claude", eid) and bind_edits(wf) == 1
+    assert "once more on a fresh Workflowy session" in out and "ReadError" in out
+    assert [s for s, kind in wf.log if kind == "bind"] == [2, 3]          # never on the reading session (1)
+    assert len(env.host.records) == 1 and len(env.host.sent) == 1        # one Conductor, one ignition
+
+
+def test_a_lost_bind_reply_is_read_back_and_never_written_twice(env, monkeypatch):
+    quick_root(env)
+    wf = dropping(env, monkeypatch, "after")
+    code, out = launch(seeded=True, resume=False, quick=True, variant="high")
+    assert code == 0, out
+    assert bind_edits(wf) == 1 and [kind for _, kind in wf.log].count("bind") == 1   # read back, found bound, done
+    assert oc_binding.row_backend(rows_of(wf.note)[1]) == "claude"
+
+
+def test_a_bind_that_keeps_failing_names_the_one_way_to_finish_and_the_rerun_binds_without_a_second_conductor(
+        env, monkeypatch):
+    quick_root(env)
+    wf = dropping(env, monkeypatch, "before", "before")
+    code, out = launch(seeded=True, resume=False, quick=True, variant="high")
+    eid = next(iter(env.host.records))
+    assert code == 1 and "bind FAILED" in out and f"{eid} is created and ignited" in out
+    rerun = next(line.strip() for line in out.splitlines() if "oc.sh launch" in line)
+    assert shlex.split(rerun)[2:5] == ["launch", PROG, "--seeded"] and "--quick" in rerun and "LAUNCHED" not in out
+    assert oc_binding.is_reservation(rows_of(wf.note)[1])
+    # the re-run: binds the earlier attempt's Conductor; no launch, no second ignition, no quota needed
+    def no_quota(*a, **k):
+        raise oc_backend.SeatError("❌ quota", oc_backend.EXIT_QUOTA)
+    monkeypatch.setattr(oc_backend, "quota_guard", no_quota)
+    env.host.calls.clear()
+    code, out = launch(seeded=True, resume=False, quick=True, variant="high")
+    assert code == 0, out
+    assert f"ADOPTING {eid}" in out and f"ADOPTED {eid}" in out and f"sid: {eid}" in out
+    assert "launch" not in env.host.methods() and "send" not in env.host.methods()
+    assert len(env.host.records) == 1 and len(env.host.sent) == 1
+    assert oc_binding.row_binding(rows_of(wf.note)[1]) == ("claude", eid)
+    assert "ignition accepted by an earlier attempt" in oc_launch.binding_line(wf.note, 1)
+
+
+def labelled(**kw):
+    rec = live(5, role="conductor", program=PROG, requested_effort="high", last_input_uuid="msg-1",
+               labels={"title": f"{PROG}-001 · ⚡ earlier", "kind": "conductor", "registry_n": 1, "program_core": "PROG01"})
+    rec.update(kw)
+    return rec
+
+
+def test_a_lowercase_rerun_adopts_the_labelled_conductor_instead_of_starting_a_second(env):
+    """The title glance compares case-sensitively; the label match does not, so `[ap:prog01]` cannot start a second."""
+    quick_root(env)
+    env.host.records[eid_of(5)] = labelled()
+    code, out = launch(program="[ap:prog01]", seeded=True, resume=False, quick=True, variant="high")
+    assert code == 0, out
+    assert "launch" not in env.host.methods() and len(env.host.records) == 1
+    assert oc_binding.row_binding(rows_of(env.wf.note)[1]) == ("claude", eid_of(5))
+
+
+@pytest.mark.parametrize("change,why", [
+    ({"last_input_uuid": None}, "no ignition was ever accepted"),
+    ({"requested_effort": "max"}, "its level is 'max'"),
+    ({"requested_model": "claude-fable-5-1"}, "its model is 'claude-fable-5-1'"),
+    ({"program": "[ap:OTHER1]"}, "it was launched for"),
+    (None, "2 Claude sessions are labelled"),
+])
+def test_a_labelled_conductor_a_rerun_cannot_bind_stays_out_of_sync(env, change, why):
+    quick_root(env)
+    env.host.records[eid_of(5)] = labelled(**(change or {}))
+    if change is None:
+        env.host.records[eid_of(6)] = labelled(execution_id=eid_of(6))
+    note, before = env.wf.note, len(env.host.records)
+    code, out = refused(seeded=True, resume=False, quick=True, variant="high")
+    assert "OUT OF SYNC" in str(code) and why in out and "a re-run cannot bind it" in out
+    assert env.wf.note == note and not env.wf.edits and len(env.host.records) == before
+    assert "launch" not in env.host.methods()
+
+
+def test_a_self_resume_whose_predecessor_mark_drops_still_lands_the_bound_successor(env, monkeypatch):
+    assert launch()[0] == 0
+    eid2 = oc_binding.row_session_id(rows_of(env.wf.note)[2])
+    env.host.records[eid2].update(state="ready", setting_control_pending=False, native_session_state="running")
+    wf = dropping(env, monkeypatch)
+    real = wf.call
+    async def drop_mark(family, verb, params):
+        if "handed off to" in params.get("note_replace", ""):
+            raise ReadError("")
+        return await real(family, verb, params)
+    monkeypatch.setattr(wf, "call", drop_mark)
+    code, out = launch(self_resume=True, model=None, variant=None, authority=None)
+    assert code == 0, out
+    assert oc_binding.row_backend(rows_of(wf.note)[3]) == "claude"
+    assert "could not mark predecessor row -002 stopped" in out and "ReadError" in out
+
+
+def test_oc_quick_names_the_created_conductor_and_the_one_command_that_finishes_it():
+    eid = eid_of(9)
+    assert oc_quick.created_sid(f"x\nCREATED {eid}  title label: 't' · Claude Code on Max\n") == eid
+    assert oc_quick.created_sid("CREATED ses_abc  title: 't'") == "ses_abc" and oc_quick.created_sid("no") is None
+    cmd = shlex.split(oc_quick.relaunch_command(PROG, "anthropic/claude-opus-5-5", "xhigh", "Dan, 244 — 'go'", "Seal"))
+    assert cmd[1].endswith("scripts/oc.sh") and cmd[2:] == [
+        "launch", PROG, "--seeded", "--quick", "--model", "anthropic/claude-opus-5-5", "--variant", "xhigh",
+        "--authority", "Dan, 244 — 'go'", "--name", "⚡ Seal"]

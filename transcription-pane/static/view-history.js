@@ -281,9 +281,10 @@ const opcViewHistory = (() => {
       return current();
     }
 
-    // ---- Recent roots (the outer history): the pane server's list through the store glimpse.js hands in. Every write
-    // goes out in order (one chain), each answered with the list; a root becoming current is a visit, a change to its
-    // inner history a save (debounced), a card picked from the list an open whose inner history is adopted.
+    // ---- Recent roots (the outer history): the pane server's list through the store glimpse.js hands in (the marks
+    // layer's view-roots kind, whose cadence also brings the other device's changes). Every write goes out in order (one
+    // chain), each answered with the list; a root becoming current is a visit, a change to its inner history a save
+    // (debounced), a card picked from the list an open whose inner history is adopted.
     const outer = {status: roots ? 'loading' : 'off', list: [], limit: 30, limits: [10, 20, 30, 50, 100], notedMax: 100, error: '', note: '',
       chain: Promise.resolve(), gen: 0, reads: 0, timer: null, pending: false, visiting: null, dirty: false, opening: null, filter: '', editing: null};
     // A card from the list, checked as the inner history checks its own root.
@@ -973,6 +974,9 @@ const opcViewHistory = (() => {
     wire2();
     // Saved views change here or on the other device (marks.js's cadence): the open list, the cards' ★ and ⋯'s item follow.
     saved?.subscribe?.(() => { paintSaveItem(); if ($('roots-panel') && !$('roots-panel').hidden) paintPanel(); });
+    // Recent roots change on the other device too: a store on the marks layer (view-roots, marks.js's cadence) hands every
+    // newer list here, as a read's answer would be.
+    roots?.subscribe?.(reply => accept(reply));
     // The list once at the start (a cold start can go straight back to a recent root); the root on screen, restored from
     // this page's own store and not listed yet (the list is new, or it fell off on another device), is listed again.
     async function startOuter() {

@@ -37,7 +37,9 @@ Then, in order:
      support; registry row 001 reserved for oc_launch to adopt), policy (this program's StageConfiguration instance,
      profile quick) and quick_state (running with its worker, or seeded; no support runs or history summary yet);
   5. the Conductor: oc_launch.py --seeded, which adopts row 001, composes the quick ignition (page, root and job),
-     verifies the session, ignites it and binds it.
+     verifies the session, ignites it and binds it. Not confirmed, it prints the one way to finish: the same launch
+     again, which starts the Conductor if none was created, binds the Claude Conductor an earlier attempt created and
+     ignited, and otherwise refuses and writes nothing (never a second Conductor).
 --dry-run prints the plan and the root note and writes nothing.
 """
 from __future__ import annotations
@@ -46,6 +48,7 @@ import argparse
 import asyncio
 import json
 import re
+import shlex
 import subprocess
 import sys
 from datetime import datetime
@@ -260,6 +263,18 @@ def printed_sid(out: str) -> str | None:
     """The Conductor's id from oc_launch's output (`sid: ses_…`, or `sid: cc-…` for a Claude Conductor)."""
     m = re.search(r"^\s*sid:\s*(ses_\S+|cc-[0-9a-f-]{36})", out, flags=re.M)
     return m.group(1) if m else None
+
+
+def created_sid(out: str) -> str | None:
+    """The Conductor oc_launch created, bound or not (`CREATED cc-…` / `CREATED ses_…`)."""
+    m = re.search(r"^CREATED\s+(ses_\S+|cc-[0-9a-f-]{36})", out, flags=re.M)
+    return m.group(1) if m else None
+
+
+def relaunch_command(root: str, model: str, variant: str, authority: str, title: str) -> str:
+    """The one command that finishes a quick program whose Conductor is not confirmed: oc_launch's own arguments."""
+    return shlex.join(["bash", str(Path(__file__).resolve().parent / "oc.sh"), "launch", root, "--seeded", "--quick",
+                       "--model", model, "--variant", variant, "--authority", authority, "--name", f"⚡ {title}"])
 
 
 # ----------------------------------------------------------------------------- Workflowy
@@ -495,16 +510,21 @@ def main() -> int:
     out = (proc.stdout or "") + (proc.stderr or "")
     print(out.rstrip())
     conductor = printed_sid(out)
+    created = None if conductor else created_sid(out)
 
     print(RULE)
     print(f"QUICK PROGRAM LAUNCHED · {a.title}" if proc.returncode == 0 and conductor else
           f"QUICK PROGRAM CREATED, CONDUCTOR NOT CONFIRMED · {a.title}")
     print(f"  root {root} ({root_uuid}) · job {job} · route {a.route} · maps {', '.join(map_handles) or 'null'}")
-    print(f"  worker {worker_sid or '— (the Conductor starts it)'} · Conductor {conductor or '— (see oc_launch above)'}")
+    print(f"  worker {worker_sid or '— (the Conductor starts it)'} · Conductor "
+          + (conductor or (f"{created} (created, not bound)" if created else '— (see oc_launch above)')))
     print(f"  look: oc.sh view \"{root}\"")
     if proc.returncode != 0 or not conductor:
-        print(f"  ⚠️  oc_launch exited {proc.returncode}: inspect before retrying (never blindly); a later "
-              f"`oc.sh launch \"{root}\" --seeded --authority … --model {a.model} --variant {a.variant}` adopts row 001")
+        print(f"  ⚠️  oc_launch exited {proc.returncode}. Inspect first (look, above). The one way to finish is this "
+              "same launch again: it starts the Conductor if none was created, binds the Claude Conductor an earlier "
+              "attempt created and ignited (checked on the host), and otherwise refuses and writes nothing; it never "
+              "starts a second Conductor. (An unbound OpenCode Conductor is bound by hand, as oc_launch printed above.)")
+        print(f"     {relaunch_command(root, a.model, a.variant, a.authority, a.title)}")
     print(RULE)
     return 0 if (proc.returncode == 0 and conductor) else 1
 

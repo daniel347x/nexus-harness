@@ -1,0 +1,383 @@
+"""U2: the marks that predate the layer as kinds on /api/marks/<kind> (stars, showcase, bookmarks, session-notes,
+view-roots), each over its existing store with no change to its file. Twin pane servers over twin scratch Libraries:
+every change goes through the old route on one and the kind on the other, and the two files must stay byte-identical,
+while a GET never changes a byte and the old routes answer as before."""
+import scratch_settings  # Must precede every project import (including server's lazy stores).
+import http.client
+import json
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+import threading
+from http.server import ThreadingHTTPServer
+import unittest
+from urllib.parse import quote
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
+import marks
+import server
+from bookmarks import Bookmarks
+from oc_pins import SessionPins
+from session_notes import SessionNotes
+from showcase import Showcase
+from view_roots import ViewRoots
+
+
+class Clock:
+    def __init__(self, now=1700000000.0):
+        self.now = now
+
+    def __call__(self):
+        self.now += 1
+        return self.now
+
+
+PROGRAM, OTHER = 'program:ABC123', 'program:XYZ789'
+SESSION = 'session:claude:cc-11111111-2222-4333-8444-555555555555'
+SUBAGENT = SESSION + '/agent-a1bc_2-x'
+OPENCODE = 'session:opencode:ses_abcdef123456'
+FILES = {'stars': 'session-pins.json', 'showcase': 'sidebar-showcase.json', 'bookmarks': 'program-bookmarks.json',
+         'session-notes': 'session-notes.json', 'view-roots': 'view-roots.json'}
+OLD = {'stars': ('/api/pins', 'pins'), 'showcase': ('/api/showcase', 'showcase'),
+       'bookmarks': ('/api/bookmarks', 'bookmarks'), 'session-notes': ('/api/session-notes', 'notes')}
+
+
+def stores(home, clock):
+    """Every legacy store over one scratch Library (home/library/app-marks) and lock home (home/locks)."""
+    marks_dir, locks = home / 'library' / 'app-marks', home / 'locks'
+    made = {}
+    for name, cls in (('stars', SessionPins), ('showcase', Showcase), ('bookmarks', Bookmarks),
+                      ('session-notes', SessionNotes)):
+        made[name] = cls(marks_dir / FILES[name], locks / (FILES[name] + '.lock'), clock=clock)
+    made['view-roots'] = ViewRoots(marks_dir / FILES['view-roots'], locks / 'view-roots.json.lock', clock=clock)
+    return made
+
+
+class Pane:
+    """One ephemeral pane server: the old routes over `stores`, and the marks route's kinds over the same instances."""
+
+    def __init__(self, case, home, clock, metadata=None):
+        self.home, self.stores = home, stores(home, clock)
+        httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        s = self.stores
+        httpd.session_pins, httpd.showcase, httpd.bookmarks = s['stars'], s['showcase'], s['bookmarks']
+        httpd.session_notes, httpd.view_roots = s['session-notes'], s['view-roots']
+        httpd.marks = marks.Registry({
+            'stars': marks.StarsKind(s['stars']), 'showcase': marks.ShowcaseKind(s['showcase']),
+            'bookmarks': marks.BookmarksKind(s['bookmarks']), 'session-notes': marks.SessionNotesKind(s['session-notes']),
+            'view-roots': marks.ViewRootsKind(s['view-roots'], metadata=metadata)})
+        self.httpd = httpd
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join()
+        case.addCleanup(stop)
+
+    def path(self, kind):
+        return self.stores[kind].path
+
+    def bytes(self, kind):
+        path = self.path(kind)
+        return path.read_bytes() if path.exists() else None
+
+    def request(self, route, method='GET', data=None, raw=None):
+        payload = raw if raw is not None else json.dumps(data).encode() if data is not None else None
+        conn = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=15)
+        conn.putrequest(method, route)
+        if payload is not None:
+            conn.putheader('Content-Type', 'application/json')
+            conn.putheader('Content-Length', str(len(payload)))
+        conn.endheaders(payload)
+        reply = conn.getresponse()
+        read = reply.read()
+        conn.close()
+        return reply.status, json.loads(read) if read else None
+
+
+def kind_set(changes):
+    return {'schemaVersion': 1, 'set': changes}
+
+
+class Twins(unittest.TestCase):
+    """Twin panes: `old` driven through the old routes, `new` through /api/marks/<kind>, same clock readings."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(dir='/tmp/opencode'))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.old = Pane(self, self.tmp / 'old', Clock())
+        self.new = Pane(self, self.tmp / 'new', Clock())
+
+    def seed(self, kind, document):
+        """The same legacy file in both Libraries, written as its store writes it (json, indent 1, UTF-8)."""
+        body = json.dumps(document, ensure_ascii=False, indent=1).encode('utf-8')
+        for pane in (self.old, self.new):
+            pane.path(kind).parent.mkdir(parents=True, exist_ok=True)
+            pane.path(kind).write_bytes(body)
+        return body
+
+    def same(self, kind):
+        self.assertEqual(self.old.bytes(kind), self.new.bytes(kind), f'{kind}: the kind wrote other bytes than the old route')
+
+    def kind(self, kind, rev=None, pane=None):
+        route = f'/api/marks/{kind}' + (f'?rev={quote(rev, safe="")}' if rev is not None else '')
+        return (pane or self.new).request(route)
+
+
+class PinKinds(Twins):
+    STARS = {'schemaVersion': 1,
+             'pins': {PROGRAM: {'pinned_at': 1600000000.5, 'mark': 'keep', 'note': 'kept field'},
+                      SESSION: {'pinned_at': 1600000001}},
+             'lineage': {'from': 'cut-over 2026-10-31', 'at': 1600000002},
+             'retained': {OTHER: {'pinned_at': 1500000000, 'mark': 'keep', 'extra': [1, 2]}}}
+
+    def test_stars_read_as_the_old_route_and_round_trip_byte_identical(self):
+        original = self.seed('stars', self.STARS)
+        status, reply = self.kind('stars')
+        old = self.old.request('/api/pins')[1]
+        assert status == 200 and reply == {'schemaVersion': 1, 'kind': 'stars', 'revision': reply['revision'],
+                                           'entries': old['pins']}
+        assert set(reply['entries']) == {PROGRAM, SESSION} and reply['entries'][PROGRAM]['note'] == 'kept field'
+        assert self.new.bytes('stars') == original  # a GET never writes
+        steps = [  # (old route body, kind set)
+            ({'key': OTHER, 'pinned': True}, {OTHER: {}}),                 # retained entry back whole
+            ({'key': OTHER, 'pinned': False}, {OTHER: None}),              # retained again
+            ({'key': SUBAGENT, 'pinned': True}, {SUBAGENT: {}}),           # a new session star
+            ({'key': SUBAGENT, 'pinned': False}, {SUBAGENT: None}),        # session off deletes outright
+            ({'key': PROGRAM, 'pinned': True}, {PROGRAM: {}}),             # repeated star keeps every field
+        ]
+        self.drive(steps)
+        assert self.new.bytes('stars') == original  # the round trip came back to the very bytes it started from
+        self.drive([  # Keep through both, byte for byte (an entry's field order follows the store's own edits)
+            ({'key': PROGRAM, 'mark': None}, {PROGRAM: {'mark': None}}),
+            ({'key': PROGRAM, 'mark': 'keep'}, {PROGRAM: {'pinned_at': 1, 'mark': 'keep'}}),  # server fields ignored
+            ({'key': OTHER, 'mark': 'keep'}, {OTHER: {'mark': 'keep'}}),  # retained: Keep invents no star
+            ({'key': OTHER, 'pinned': True}, {OTHER: {}}),
+            ({'key': OTHER, 'mark': None}, {OTHER: {'mark': None}}),
+            ({'key': OTHER, 'pinned': False}, {OTHER: None}),
+        ])
+        assert json.loads(original)['lineage'] == json.loads(self.new.bytes('stars'))['lineage']
+
+    def drive(self, steps):
+        for old_body, change in steps:
+            assert self.old.request('/api/pins', 'POST', {'schemaVersion': 1, **old_body})[0] == 200
+            status, written = self.new.request('/api/marks/stars', 'POST', kind_set(change))
+            assert status == 200, written
+            assert written['entries'] == self.old.request('/api/pins')[1]['pins'], change
+            self.same('stars')
+
+    def test_keep_never_invents_a_star_and_a_plain_value_keeps_keep(self):
+        self.seed('stars', self.STARS)
+        reply = self.new.request('/api/marks/stars', 'POST', kind_set({OTHER: {'mark': 'keep'}}))[1]
+        assert OTHER not in reply['entries']  # retained, not active: Keep is not a star
+        reply = self.new.request('/api/marks/stars', 'POST', kind_set({OPENCODE: {'mark': 'keep'}}))[1]
+        assert OPENCODE not in reply['entries']
+        reply = self.new.request('/api/marks/stars', 'POST', kind_set({PROGRAM: {}}))[1]
+        assert reply['entries'][PROGRAM]['mark'] == 'keep'  # {} on an active star changes nothing
+        reply = self.new.request('/api/marks/stars', 'POST', kind_set({PROGRAM: {'mark': None}, OPENCODE: {}}))[1]
+        assert 'mark' not in reply['entries'][PROGRAM] and OPENCODE in reply['entries']
+        assert self.new.stores['stars'].standing()['state'] == 'ok'  # the lineage R4 trusts is still there
+
+    def test_showcase_bookmarks_and_notes_round_trip_byte_identical(self):
+        cases = {
+            'showcase': ({'schemaVersion': 1, 'showcase': {PROGRAM: {'pinned_at': 1600000000}}},
+                         [({'key': SESSION, 'pinned': True}, {SESSION: {}}), ({'key': PROGRAM, 'pinned': True}, {PROGRAM: {}}),
+                          ({'key': SESSION, 'pinned': False}, {SESSION: None})]),
+            'bookmarks': ({'schemaVersion': 1, 'bookmarks': {PROGRAM: {'pinned_at': 1600000000}}},
+                          [({'key': OTHER, 'pinned': True}, {OTHER: {}}), ({'key': PROGRAM, 'pinned': True}, {PROGRAM: {'pinned_at': 5}}),
+                           ({'key': OTHER, 'pinned': False}, {OTHER: None})]),
+            'session-notes': ({'schemaVersion': 1, 'notes': {SESSION: {'pinned_at': 1600000000, 'note': 'Line one\nline two'}}},
+                              [({'key': OPENCODE, 'note': '  New\r\nnote  '}, {OPENCODE: {'note': '  New\r\nnote  '}}),
+                               ({'key': SESSION, 'note': 'Line one\nline two'}, {SESSION: {'note': 'Line one\nline two', 'pinned_at': 1}}),
+                               ({'key': OPENCODE, 'note': ''}, {OPENCODE: None})]),
+        }
+        for kind, (document, steps) in cases.items():
+            with self.subTest(kind=kind):
+                original = self.seed(kind, document)
+                route, payload = OLD[kind]
+                status, reply = self.kind(kind)
+                assert status == 200 and reply['entries'] == self.old.request(route)[1][payload]
+                assert self.new.bytes(kind) == original
+                for old_body, change in steps:
+                    assert self.old.request(route, 'POST', {'schemaVersion': 1, **old_body})[0] == 200
+                    status, written = self.new.request(f'/api/marks/{kind}', 'POST', kind_set(change))
+                    assert status == 200, written
+                    assert written['entries'] == self.old.request(route)[1][payload]
+                    self.same(kind)
+                assert self.new.bytes(kind) == original
+
+    def test_a_note_set_to_empty_removes_it_and_an_edit_keeps_the_first_time(self):
+        self.seed('session-notes', {'schemaVersion': 1, 'notes': {SESSION: {'pinned_at': 1600000000, 'note': 'a'}}})
+        reply = self.new.request('/api/marks/session-notes', 'POST', kind_set({SESSION: {'note': 'b'}}))[1]
+        assert reply['entries'][SESSION] == {'pinned_at': 1600000000, 'note': 'b'}
+        reply = self.new.request('/api/marks/session-notes', 'POST', kind_set({SESSION: {'note': '   '}}))[1]
+        assert reply['entries'] == {}
+
+    def test_keys_values_and_bodies_are_checked_before_anything_is_written(self):
+        original = self.seed('stars', self.STARS)
+        bad = {
+            'stars': [{'program:abc': {}}, {'item:' + SESSION[8:] + '@msg': {}}, {'view:node:ap:ABC': {}}, {PROGRAM: 1},
+                      {PROGRAM: {'mark': 'other'}}, {'session:claude:cc-nope': {}}, {OPENCODE: {}, 'program:x': None}],
+            'showcase': [{'view:node:ap:ABC': {}}, {PROGRAM: []}, {'program:abc': {}}],
+            'bookmarks': [{SESSION: {}}, {'program:abc': {}}, {PROGRAM: 'yes'}],
+            'session-notes': [{PROGRAM: {'note': 'x'}}, {SESSION: {}}, {SESSION: {'note': 1}}, {SESSION: {'note': 'x' * 16001}}],
+        }
+        for kind, sets in bad.items():
+            for change in sets:
+                status, reply = self.new.request(f'/api/marks/{kind}', 'POST', kind_set(change))
+                assert (status, reply['status']) == (400, 'schema'), (kind, change, reply)
+            for body in ({'schemaVersion': 1, 'set': {}}, {'schemaVersion': 2, 'set': {PROGRAM: {}}}, {'set': {PROGRAM: {}}},
+                         {'schemaVersion': 1, 'set': {PROGRAM: {}}, 'key': PROGRAM}, {'schemaVersion': 1, 'key': PROGRAM, 'pinned': True},
+                         {'schemaVersion': 1, 'set': {f'program:A{n:05d}': {} for n in range(101)}}):
+                status, reply = self.new.request(f'/api/marks/{kind}', 'POST', body)
+                assert (status, reply['status']) == (400, 'schema'), (kind, body)
+            assert self.new.request(f'/api/marks/{kind}?x=1')[0] == 400
+        assert self.new.bytes('stars') == original
+        for kind in ('showcase', 'bookmarks', 'session-notes'):
+            assert self.new.bytes(kind) is None  # nothing was created
+
+    def test_rev_answers_unchanged_until_any_writer_changes_the_file(self):
+        self.seed('stars', self.STARS)
+        first = self.kind('stars')[1]
+        assert self.kind('stars', first['revision']) == (200, {'schemaVersion': 1, 'kind': 'stars',
+                                                                'revision': first['revision'], 'unchanged': True})
+        # A script (oc.sh starred, star_new_program) writes the same file through its own SessionPins: seen by the next read.
+        store = self.new.stores['stars']
+        SessionPins(store.path, store.lock_path, clock=Clock(1800000000)).set(OPENCODE)
+        status, reply = self.kind('stars', first['revision'])
+        assert status == 200 and OPENCODE in reply['entries'] and reply['revision'] != first['revision']
+        absent = self.kind('bookmarks')[1]
+        assert absent == {'schemaVersion': 1, 'kind': 'bookmarks', 'revision': '0', 'entries': {}}
+
+    def test_an_unreadable_or_unparseable_file_answers_502_and_keeps_its_bytes(self):
+        for kind in ('stars', 'showcase', 'bookmarks', 'session-notes'):
+            with self.subTest(kind=kind):
+                path = self.new.path(kind)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                for junk in (b'{not json', b'[1, 2]'):
+                    path.write_bytes(junk)
+                    status, reply = self.kind(kind)
+                    assert (status, reply['status'], reply['schemaVersion']) == (502, 'read-failure', 1), (kind, junk)
+                    assert path.read_bytes() == junk  # a GET never copies aside
+                    assert self.new.request(OLD[kind][0])[1][OLD[kind][1]] == {}  # the old route: as before, empty
+                path.unlink()
+                path.mkdir()  # unreadable as a file
+                assert self.kind(kind)[0] == 502
+                assert self.new.request(f'/api/marks/{kind}', 'POST', kind_set({SESSION if kind == 'session-notes' else PROGRAM:
+                                                                                 {'note': 'x'} if kind == 'session-notes' else {}}))[0] == 502
+                path.rmdir()
+
+    def test_the_server_registry_wraps_the_very_stores_the_old_routes_use(self):
+        registry = server._marks
+        assert registry.kind('stars').store is server._session_universe.pins
+        assert registry.kind('showcase').store is server._showcase
+        assert registry.kind('bookmarks').store is server._bookmarks
+        assert registry.kind('session-notes').store is server._session_notes
+        assert registry.kind('view-roots').store is server._view_roots
+        assert registry.kind('view-roots').metadata is not None
+        assert set(marks.KINDS) == {'round-reads', 'view-saved', 'stars', 'showcase', 'bookmarks', 'session-notes', 'view-roots'}
+
+
+def root(handle, **extra):
+    return {'id': 1, 'root': True, 'kind': 'node', 'handle': handle, 'how': 'node', 'name': None, 'from': 'outside', **extra}
+
+
+def op(name, **fields):
+    return {'schemaVersion': 1, 'op': name, **fields}
+
+
+class RecentRoots(Twins):
+    def envelope_of(self, old):
+        """The old route's list as the kind's envelope (entries keyed view:<root key>, in its order)."""
+        return {'entries': {'view:' + c['key']: {k: v for k, v in c.items() if k != 'key'} for c in old['roots']},
+                'limit': old['limit'], 'limits': old['limits'], 'notedMax': old['notedMax']}
+
+    def both(self, change):
+        status_old, old = self.old.request('/api/view/roots', 'POST', change)
+        status_new, new = self.new.request('/api/marks/view-roots', 'POST', change)
+        assert status_old == status_new, (change, old, new)
+        if status_old == 200:
+            assert {k: new[k] for k in ('entries', 'limit', 'limits', 'notedMax')} == self.envelope_of(old), change
+            assert new.get('opened') == old.get('opened')
+            assert (new['schemaVersion'], new['kind']) == (1, 'view-roots')
+        self.same('view-roots')
+        return new
+
+    def test_the_history_ops_answer_the_envelope_and_write_the_same_bytes(self):
+        self.both(op('visit', key='node:ap:ROOTA1', root=root('[ap:ROOTA1]'), device='phone'))
+        self.both(op('save', key='node:ap:ROOTA1', entries=[root('[ap:ROOTA1]'), {'id': 2, 'handle': '[ap:DIG001]', 'how': 'node'}],
+                     cursor=1, device='phone'))
+        self.both(op('visit', key='node:ap:ROOTB2', root=root('[ap:ROOTB2]'), device='desktop'))
+        opened = self.both(op('open', key='node:ap:ROOTA1', device='desktop'))['opened']
+        assert opened['key'] == 'node:ap:ROOTA1' and len(opened['entries']) == 2
+        self.both(op('note', key='node:ap:ROOTB2', note='Why it matters\n**bold**'))
+        self.both(op('limit', limit=10))
+        self.both(op('remove', key='node:ap:ROOTA1'))
+        missing = self.both(op('open', key='node:ap:ROOTA1'))
+        assert missing is not None
+        reply = self.new.request('/api/marks/view-roots', 'POST', op('note', key='node:ap:NOPE11', note='x'))
+        assert reply[0] == 404 and reply[1]['status'] == 'missing'
+        assert self.new.request('/api/marks/view-roots', 'POST', op('fly', key='node:ap:ROOTB2'))[1]['status'] == 'schema'
+
+    def test_the_list_reads_as_the_old_route_in_its_order_and_a_key_opens_one_root_unchanged(self):
+        for i, key in enumerate(('node:ap:ROOTA1', 'node:ap:ROOTB2', 'dock:ap:DOCK01')):
+            self.old.request('/api/view/roots', 'POST', op('visit', key=key, root=root('[ap:%s]' % key.split(':')[-1])))
+        self.new.path('view-roots').parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(self.old.path('view-roots'), self.new.path('view-roots'))
+        before = self.new.bytes('view-roots')
+        status, reply = self.kind('view-roots')
+        old = self.old.request('/api/view/roots')[1]
+        assert status == 200 and {k: reply[k] for k in ('entries', 'limit', 'limits', 'notedMax')} == self.envelope_of(old)
+        assert list(reply['entries']) == ['view:dock:ap:DOCK01', 'view:node:ap:ROOTB2', 'view:node:ap:ROOTA1']
+        status, one = self.new.request('/api/marks/view-roots?key=' + quote('node:ap:ROOTA1', safe=''))
+        assert status == 200 and one['opened'] == self.old.request('/api/view/roots?key=node%3Aap%3AROOTA1')[1]['opened']
+        assert list(one['entries']) == list(reply['entries'])  # nothing was visited or reordered
+        assert self.new.request('/api/marks/view-roots?key=node%3Aap%3ANOPE11')[0] == 404
+        assert self.new.request('/api/marks/view-roots?key=nope')[0] == 400
+        assert self.new.bytes('view-roots') == before
+        assert self.kind('view-roots', reply['revision'])[1]['unchanged'] is True
+
+    def test_set_notes_or_removes_a_root(self):
+        for key in ('node:ap:ROOTA1', 'node:ap:ROOTB2'):
+            self.both(op('visit', key=key, root=root('[ap:%s]' % key.split(':')[-1])))
+        self.old.request('/api/view/roots', 'POST', op('note', key='node:ap:ROOTA1', note='kept'))
+        self.old.request('/api/view/roots', 'POST', op('remove', key='node:ap:ROOTB2'))
+        written = self.new.request('/api/marks/view-roots', 'POST',
+                                   kind_set({'view:node:ap:ROOTA1': {'note': 'kept', 'count': 99}, 'view:node:ap:ROOTB2': None}))[1]
+        assert list(written['entries']) == ['view:node:ap:ROOTA1'] and written['entries']['view:node:ap:ROOTA1']['note'] == 'kept'
+        self.same('view-roots')
+        for change in ({'view:nope': None}, {'program:ABC123': None}, {'view:node:ap:ROOTA1': {'note': 'x' * 4001}},
+                       {'view:node:ap:ROOTA1': {}}, {'view:node:ap:ROOTA1': 'x'}):
+            assert self.new.request('/api/marks/view-roots', 'POST', kind_set(change))[0] == 400, change
+        assert self.new.request('/api/marks/view-roots', 'POST', kind_set({'view:node:ap:NOPE11': {'note': 'x'}}))[0] == 404
+
+    def test_describe_goes_through_the_kind_with_the_servers_reader(self):
+        asked = []
+
+        def metadata():
+            def read(kind, handle):
+                asked.append((kind, handle))
+                return 'Root name', 'First line\nsecond'
+            return read
+        pane = Pane(self, self.tmp / 'describe', Clock(), metadata=metadata)
+        pane.request('/api/marks/view-roots', 'POST', op('visit', key='node:ap:ROOTA1', root=root('[ap:ROOTA1]')))
+        status, reply = pane.request('/api/marks/view-roots', 'POST', op('describe', keys=['node:ap:ROOTA1']))
+        assert status == 200 and asked == [('node', '[ap:ROOTA1]')]
+        assert reply['entries']['view:node:ap:ROOTA1']['root']['name'] == 'Root name'
+        assert self.new.request('/api/marks/view-roots', 'POST', op('describe', keys=['node:ap:ROOTA1']))[0] == 400
+
+    def test_an_unparseable_list_answers_502_and_keeps_its_bytes(self):
+        path = self.new.path('view-roots')
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for junk in (b'{not json', b'[]'):
+            path.write_bytes(junk)
+            assert self.kind('view-roots')[0] == 502 and path.read_bytes() == junk
+            assert self.new.request('/api/view/roots')[1]['roots'] == []  # the old route: as before
+
+
+if __name__ == '__main__':
+    unittest.main()

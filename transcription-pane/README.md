@@ -1110,6 +1110,18 @@ handling; no cross-origin OPTIONS grant; no-store):
   **`view-saved`**, View's saved views (`app-marks/view-saved.json`, lock `view-saved.json.lock`): `view:<root key>` →
   `{entries, cursor, note, device, saved, noted}`, the trail checked as Recent roots checks one, the note ≤ 16,000
   characters, `saved`/`noted` stamped by the server when the trail or the note changes (see *View history* below).
+  **The marks that predate the layer are kinds on it too** (U2: `marks.LegacyKind`), each over its existing store with no
+  change to its file, format or lock, answering the same envelope (revision = the legacy file's `mtime_ns-size`; an
+  unreadable or unparseable file answers a GET 502 instead of reading as empty): **`stars`** (★, `SessionPins`,
+  `session-pins.json`: `{}` stars and a program's retained entry comes back whole, `{mark:"keep"|null}` sets or clears Keep
+  on an active star only, `null` unstars), **`showcase`** (📌, `{}` / `null`), **`bookmarks`** (🔖, `program:` keys only),
+  **`session-notes`** (`session:` keys, `{note}`; `{note:""}` or `null` removes it) and **`view-roots`** (Recent roots:
+  every listed root's card keyed `view:<root key>`, most recently used first, beside `limit`, `limits` and `notedMax`;
+  `?key=<root key>` adds that root's `opened` inner history; `set` notes (`{note}`) or removes (`null`) a root, and the
+  list's own changes keep its op grammar, `{schemaVersion:1,op:visit|open|save|note|remove|limit|describe,…}`). Keys are
+  checked by the kind's forms and the store's own key check, every value before anything is written; each change goes
+  through the store's own method. The routes above (`/api/pins`, `/api/showcase`, `/api/bookmarks`,
+  `/api/session-notes`, `/api/view/roots`) answer exactly as before.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -2865,9 +2877,12 @@ The **inner history**, browser-style:
   (one per page context). A reload shows the same entry again, with one render.
 
 **Recent roots** (the outer history): the roots View showed lately, each kept with its own inner history and a note.
-- **One list for the phone and the desktop**, on the pane server (`view_roots.py`, `GET|POST /api/view/roots`, the file
-  `app-marks/view-roots.json` in the Manager Library, with its lock in WSL `lock_dir`; `GET ?key=<root key>` also answers
-  that root's whole inner history without a visit, for a saved view's ★), most recently used first (shown, or dug into):
+- **One list for the phone and the desktop**, on the pane server (`view_roots.py`, the file `app-marks/view-roots.json` in
+  the Manager Library, with its lock in WSL `lock_dir`), read and changed by View through the marks layer's `view-roots`
+  kind (`opcMarks.kind('view-roots')` over `/api/marks/view-roots`, on marks.js's shared ten-second cadence, so a root
+  opened on the other device shows up in an open list; `GET|POST /api/view/roots`, the same store, stays for `oc.sh human`
+  and a page without `marks.js`; `?key=<root key>` also answers that root's whole inner history without a visit, for a
+  saved view's ★), most recently used first (shown, or dug into):
   the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); a root with a note stays past that (up to
   100 more). Each change is one op (visit, open, save, note, remove, limit, or metadata-only describe) answered with the list.
 - **Every fresh root is listed.** Opening a listed root again (a chat link, a pick) shows the root with its earlier digging
@@ -3967,8 +3982,13 @@ foreign keys, Undo's `null`, a 2000-key batch, revisions, locks only under `lock
 `/api/marks/<kind>` route (origin and Serve policy, schemas, `of=`, `rev`, unknown kind, body limit, the 502 envelope), and
 `view-saved` through it (saved/noted stamping, Undo's whole write-back, the key grammar, schemas, 413, 502 then copy-aside);
 `test_mark_document.py` the single-document store (absent, unreadable, unparseable or another kind's document, publish only a
-change, a refused value writing nothing, locks only under `lock_dir`) and the entity-key grammar; `marks.test.cjs` both client
-shapes. The browser suite `view-saved` loads the actual View page twice (the phone's frame and the desktop's) over one fake pane
+change, a refused value writing nothing, locks only under `lock_dir`) and the entity-key grammar; `test_marks_legacy.py` U2's
+kinds over the legacy stores (twin servers: every change through the old route on one and the kind on the other leaves
+byte-identical files, a round trip returns the original bytes, a GET writes nothing, Keep never invents a star, keys and
+values refused before any write, `rev`, 502 without copy-aside, Recent roots' ops, `?key=`, `set` and describe, and the
+server registry wrapping the very store instances the old routes use); `marks.test.cjs` both client shapes, the legacy kinds'
+prefixes and failure notes, and view-roots' `send`, `lookup` and `meta`; the browser suite `view-history` also proves that View
+reads and changes Recent roots only through `/api/marks/view-roots` and shows the other device's new root at the next tick. The browser suite `view-saved` loads the actual View page twice (the phone's frame and the desktop's) over one fake pane
 server: ★ saving the root on screen and a card not on screen (no visit), the copy surviving a dig from an earlier point, *Keep
 the last* and ✕, All ⇄ ★ Saved kept per device, opening a saved view, ↻ Save again, its own note in the actual Edit Note window
 (detached from the Recent-roots note), unstar and Undo, the desktop reading what the phone saved, and a 404 server.
