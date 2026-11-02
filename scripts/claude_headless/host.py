@@ -1745,9 +1745,11 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Journal proved PID exit before drain EOF on either seam, keeping an adopted unknown code explicitly null; close only the local writer and an owned UUID fd, then release the settled owner, never a timeout-driven native kill.,
+    #   comment=Await channel pidfd once (pipes keep their PID-exit observer), then journal exit before drain EOF with adopted unknown codes explicitly null; close only local input/owned UUID fd and release the settled owner, never a timeout-driven kill.,
     # ]
     async def exited(self):
+        if self.on_channels:
+            await self.process.wait()  # pidfd wakes once; no idle per-session polling on channels
         # asyncio Process.wait can wait for pipe EOF as well as PID exit. A tool
         # descendant may retain a pipe: observe the actual native returncode without
         # a deadline, publish exit now, and keep both drains/UUID lock alive separately.

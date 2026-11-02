@@ -164,13 +164,14 @@ class Reader:
 #   id=opc@channels.Process,
 #   slice_labels=opc-basic,opc-claude-restart,
 #   kind=ast,
-#   comment=NativeSession-compatible FIFO/file process seam: pidfd proves exit and waitpid reaps only our child; attach preserves unknown exit codes, readers end only after proved exit, and end_input journals one end_session through the owning session.,
+#   comment=NativeSession-compatible FIFO/file seam: pidfd wakes exit once without idle polls and waitpid reaps only our child; attach preserves unknown codes, readers end after proved exit, and end_input journals one end_session through the owning session.,
 # ]
 class Process:
     def __init__(self, pid, run_dir, proof, *, popen=None, stdout_offset=0, stderr_offset=0):
         self.pid, self.proof, self.popen = pid, proof, popen
         self.returncode = None
         self.exit_code_unknown = False
+        self.gone = asyncio.Event()
         self.pidfd, self.loop = None, None
         self.paused = False
         self.stdin = Input(Path(run_dir) / 'stdin.fifo')
@@ -195,10 +196,11 @@ class Process:
             self._exited()
         else:
             from .host import witness
-            if self.proof is not None and witness(self.pid) != self.proof:
+            if self.popen is None and self.proof is not None and witness(self.pid) != self.proof:
                 os.close(self.pidfd)
                 self.pidfd = None
                 self.returncode, self.exit_code_unknown = 0, True
+                self.gone.set()
                 self.stdin.close()
                 self.stdout.wake.set()
                 self.stderr.wake.set()
@@ -222,6 +224,12 @@ class Process:
                 self.popen.returncode = self.returncode  # no Popen poll/wait reaper beside pidfd
         self.stdout.wake.set()
         self.stderr.wake.set()
+        self.gone.set()
+
+    async def wait(self):
+        if self.returncode is None:
+            await self.gone.wait()  # pidfd notification, no per-session exit poll
+        return self.returncode
 
     async def connect(self):
         if self.returncode is None:
@@ -239,7 +247,7 @@ class Process:
 
     def terminate(self):
         from .host import witness
-        if self.returncode is None and witness(self.pid) == self.proof:
+        if self.returncode is None and self.proof is not None and witness(self.pid) == self.proof:
             os.kill(self.pid, signal.SIGTERM)
 
     def end_input(self):
@@ -347,11 +355,12 @@ def attach(pid, *, run_dir, proof, stdout_offset=0, stderr_offset=0):
     process = Process(pid, run_dir, proof, stdout_offset=stdout_offset, stderr_offset=stderr_offset)
     if alive is None:
         process.returncode, process.exit_code_unknown = 0, True
+        process.gone.set()
         process.stdin.close()
     return process
 
 
-def stdout_drained(process):
+def stdout_drained(process, *, stdout_eof=False):
     """Freeze/retirement seam: all available bytes reached the parser (not necessarily process exit)."""
     if isinstance(process, Process):
         return process.stdout.at_size() and not process.paused
@@ -359,7 +368,7 @@ def stdout_drained(process):
     import termios
     pipe = process._transport.get_pipe_transport(1)
     if pipe is None:
-        return process.stdout.at_eof()
+        return stdout_eof  # preserve the pipe lane's journaled EOF proof, not merely reader EOF
     remaining = array.array('i', [0])
     fcntl.ioctl(pipe.get_extra_info('pipe').fileno(), termios.FIONREAD, remaining, True)
     return remaining[0] == 0 and not process.stdout._buffer

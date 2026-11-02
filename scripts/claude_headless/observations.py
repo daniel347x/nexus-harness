@@ -930,6 +930,6 @@ def _process_state(pid, proof):
 
 
 def _stdout_drained(session):
-    """Frozen writer: the I/O seam proves all available output reached the parser."""
+    """Frozen writer: the seam proves file size reached, or the pipe's original buffered/journaled EOF proof."""
     from .channels import stdout_drained
-    return stdout_drained(session.process)
+    return stdout_drained(session.process, stdout_eof=session.record.get('stdout_eof') is True)

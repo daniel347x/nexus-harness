@@ -497,6 +497,35 @@ def test_reader_waits_for_bytes_and_true_exit_without_idle_wakes(tmp_path):
     asyncio.run(scenario())
 
 
+def test_pipe_drained_without_transport_keeps_its_journaled_eof_proof():
+    process = SimpleNamespace(_transport=SimpleNamespace(get_pipe_transport=lambda fd: None),
+                              stdout=SimpleNamespace(at_eof=lambda: True))
+    assert not _stdout_drained(SimpleNamespace(process=process, record={}))
+    assert _stdout_drained(SimpleNamespace(process=process, record={'stdout_eof': True}))
+
+
+def test_pidfd_reaps_a_fast_own_child_and_terminate_needs_a_real_witness(tmp_path, monkeypatch):
+    async def scenario():
+        lock = owner_lock(tmp_path / 'owner.lock')
+        process = channels.spawn([sys.executable, '-c', 'raise SystemExit(7)'],
+            run_dir=tmp_path, cwd=str(tmp_path), env=dict(os.environ), lock_fd=lock)
+        try:
+            await asyncio.sleep(.1)  # the child can already be a zombie when pidfd observation starts
+            process.start()
+            assert await asyncio.wait_for(process.wait(), 2) == 7
+            assert not process.exit_code_unknown and process.popen.returncode == 7
+            with pytest.raises(ChildProcessError):
+                os.waitpid(process.pid, os.WNOHANG)
+            process.proof, process.returncode = None, None
+            monkeypatch.setattr(channels.os, 'kill', lambda *args: pytest.fail('no witness is not a signal proof'))
+            process.terminate()
+            process.returncode = 7
+        finally:
+            process.close_readers()
+            os.close(lock)
+    asyncio.run(scenario())
+
+
 def test_shutdown_bounds_and_names_a_stuck_writer_without_native_action(tmp_path, monkeypatch):
     import claude_headless.host as module
     class Exited(BaseException):
@@ -571,6 +600,14 @@ def test_forty_idle_processes_have_one_tick_no_reader_wakes_and_bounded_permissi
                 original_tick(reader)
                 costs.append(time.perf_counter() - before)
             monkeypatch.setattr(channels.Reader, 'tick', timed)
+            exit_tasks = {session.tasks[3] for session in sessions}
+            exit_polls = []
+            sleep = asyncio.sleep
+            async def observed_sleep(delay, *args, **kwargs):
+                if asyncio.current_task() in exit_tasks:
+                    exit_polls.append(delay)
+                return await sleep(delay, *args, **kwargs)
+            monkeypatch.setattr(asyncio, 'sleep', observed_sleep)
             for session in sessions:
                 for reader in (session.process.stdout, session.process.stderr):
                     original = reader.wake.set
@@ -579,7 +616,7 @@ def test_forty_idle_processes_have_one_tick_no_reader_wakes_and_bounded_permissi
                         original()
                     monkeypatch.setattr(reader.wake, 'set', set_)
             await asyncio.sleep(.35)  # six/seven real shared idle scans, zero per-reader wakes
-            assert len(costs) >= 80 * 5 and wakes == []
+            assert len(costs) >= 80 * 5 and wakes == [] and exit_polls == []
             scan_ms = sum(costs) / (len(costs) / 80) * 1000
             lag = []
             async def measure_lag():
@@ -599,7 +636,8 @@ def test_forty_idle_processes_have_one_tick_no_reader_wakes_and_bounded_permissi
             # Scheduling/storage jitter is measured separately; the only imposed delay is one 50 ms tick.
             assert max(latencies) < (channels.TAIL_SECONDS + max(lag) + .05) * 1000
             print('CHANNEL_METRICS ' + json.dumps({'processes': 40, 'idle_reader_wakes': 0,
-                'mean_scan_ms': scan_ms, 'permission_ms': latencies, 'loop_lag_ms_max': max(lag) * 1000}))
+                'idle_exit_polls': 0, 'mean_scan_ms': scan_ms, 'permission_ms': latencies,
+                'loop_lag_ms_max': max(lag) * 1000}))
     asyncio.run(scenario())
 
 
