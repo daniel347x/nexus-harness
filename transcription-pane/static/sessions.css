@@ -1123,7 +1123,8 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .inspector-md-rendered pre { white-space:pre; overflow:auto; max-width:100%; padding:10px; background:var(--bg); border:1px solid var(--line); border-radius:4px; }
 :is(#item-stars,#stars-pane) .inspector-md-rendered pre code { padding:0; background:transparent; }
 :is(#item-stars,#stars-pane) .inspector-md-rendered table { display:block; overflow:auto; max-width:100%; border-collapse:collapse; margin:.8em 0; }
-:is(#item-stars,#stars-pane) .inspector-md-rendered :is(th,td) { border:1px solid var(--line-strong); padding:5px 9px; }
+/* As on the phone, anywhere wrapping needs a readable floor before automatic layout shares the remaining room. */
+:is(#item-stars,#stars-pane) .inspector-md-rendered :is(th,td) { min-width:8ch; border:1px solid var(--line-strong); padding:5px 9px; }
 :is(#item-stars,#stars-pane) .inspector-md-rendered th { background:var(--surface-hi); font-weight:650; }
 :is(#item-stars,#stars-pane) .inspector-md-rendered hr { border:0; border-top:1px solid var(--line-strong); margin:1em 0; }
 :is(#item-stars,#stars-pane) .inspector-md-rendered a { color:#9ac3ff; }

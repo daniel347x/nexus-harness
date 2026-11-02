@@ -126,4 +126,5 @@ body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel
 .opc-note-md a { color: #9ac3ff; text-decoration: underline; overflow-wrap: anywhere; cursor: pointer; }
 .opc-note-md hr { margin: .45em 0; border: 0; border-top: 1px solid rgba(255, 227, 163, .35); }
 .opc-note-md table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
-.opc-note-md :is(th, td) { padding: .1em .4em; border: 1px solid rgba(255, 227, 163, .3); }
+/* Keep inherited anywhere wrapping without letting automatic table layout stack a column's letters. */
+.opc-note-md :is(th, td) { min-width: 8ch; padding: .1em .4em; border: 1px solid rgba(255, 227, 163, .3); }

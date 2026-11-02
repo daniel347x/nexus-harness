@@ -20,7 +20,7 @@ from urllib.parse import unquote, urlsplit
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
-          'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown',
+          'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown', 'phone-table-widths',
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-thinking', 'phone-glare', 'opencode-conversations',
           'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',

@@ -246,6 +246,9 @@ stay complete plain text until final. Locally vendored Marked + DOMPurify escape
 source HTML and sanitize rendered markup; images stay text and links open in a
 new tab with noopener/noreferrer. Thinking and tool previews are unchanged; the
 inspector's own Markdown reading view is described with Readable text below. Display formatting never changes stored text or Refine context.
+Phone Markdown table cells keep a font-relative minimum width (8ch), so long identifiers beside prose wrap in readable
+chunks instead of stacked letters. Notes and Starred/whole-message readers share that floor; genuinely wide tables still
+scroll sideways inside their own box, never widening the page. No setting is needed; a page reload loads the CSS.
 **Game boards:** a fenced block in the language `fen` (one FEN line; an optional second line is
 the last move, e.g. `e7e5`, which is highlighted) renders as a static chessboard, White at the
 bottom, with a "Black to move" caption, in the desktop viewer and on the phone alike. The board is
@@ -4212,6 +4215,8 @@ API transport, isolated Chrome profiles, never production 9911):
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns). The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
+`phone-table-widths` measures real rendered three- and four-column Markdown tables with long identifiers beside prose
+at phone/tablet widths, plus a wide table's own horizontal scroll, in chat, tool, Starred/whole-message and note styles.
 
 `sidebar-pinned` exercises actual desktop and phone markup: 📌 round trips, the section order,
 home/favorite stubs (also in Pinned only), empty guidance, keyboard toggles and untouched stars.

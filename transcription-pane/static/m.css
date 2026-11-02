@@ -276,7 +276,9 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) pre { display: block; max-width: 100%; overflow-x: auto; padding: 9px; border: 1px solid var(--line); border-radius: 5px; background: #0e1219; white-space: pre; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) pre code { padding: 0; background: transparent; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: .7em 0; }
-:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(th, td) { padding: 5px 8px; border: 1px solid #627083; }
+/* anywhere permits mid-word wrapping but also one-letter intrinsic widths. Give every column a readable floor;
+   automatic layout still shares the remaining room, and a truly wide table keeps its own horizontal scroller. */
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(th, td) { min-width: 8ch; padding: 5px 8px; border: 1px solid #627083; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) th { background: #303a4a; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) hr { border: 0; border-top: 1px solid #627083; margin: .9em 0; }
 .m-tools > .m-prose { margin: 2px 0 3px; padding: 3px 8px; border-left: 2px solid var(--mid-accent); border-radius: 0 3px 3px 0; background: var(--mid-bg); }

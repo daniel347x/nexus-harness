@@ -1,0 +1,69 @@
+<!doctype html><meta charset="utf-8"><title>Phone Markdown tables — readable columns and contained overflow</title>
+<style>body{margin:0}iframe{display:block;width:428px;height:926px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="phone" title="Phone table layout"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],measurements=[],check=(name,ok)=>checks.push({name,passed:!!ok});
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  try{
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,css,noteCSS,marked,purify,renderer]=await Promise.all([
+      'm.html','m.css','note-editor.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js'].map(read));
+    const frame=document.getElementById('phone'),safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace(/<script src="[^"]+"><\/script>/g,'')
+      .replace('</head>','<style>'+css+'\n'+noteCSS+'</style></head>')
+      .replace('</body>',()=>[marked,purify,renderer].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);
+    const w=frame.contentWindow,d=w.document,messages=d.getElementById('m-messages');
+    // The real message shell and production Markdown renderer, without any Manager/API transport.
+    const row=d.createElement('article');row.className='m-row m-final';
+    const prose=d.createElement('div');prose.className='m-prose';row.append(prose);messages.append(row);
+    const table='| ID | Owner | Findings |\n| --- | --- | --- |\n'+
+      '| A | ReconciliationInvestigation | The automatic layout gives most of the available space to this long explanation, even though the neighbouring identifier also needs enough room to read. '+
+      'A Manager should be able to compare the choices without reading a separate line for every letter. |\n'+
+      '| B | SynchronizationResponsibilities | Keep the words wrapped when necessary, with the explanation beside the identifier rather than a tall stack of letters. |';
+    const widths=table=>[...table.querySelector('tbody tr').cells].map(c=>Math.round(c.getBoundingClientRect().width*100)/100);
+    const contentWidths=table=>[...table.querySelector('tbody tr').cells].map(c=>{
+      const s=w.getComputedStyle(c);return c.getBoundingClientRect().width-parseFloat(s.paddingLeft)-parseFloat(s.paddingRight)-1;
+    });
+    const measure=(surface,width)=>{
+      const t=surface.querySelector('table');
+      return {surface:surface.dataset.surface,viewport:width,columns:widths(t),contentWidths:contentWidths(t),
+        height:Math.round(t.getBoundingClientRect().height),box:t.clientWidth,scroll:t.scrollWidth,
+        overflowWrap:w.getComputedStyle(t.querySelector('td')).overflowWrap};
+    };
+    const surfaces=[prose];prose.dataset.surface='chat';
+    for(const [name,outer,inner] of [['tool','m-io','inspector-md-rendered'],['starred / rounds whole-message','opc-stars-reader','inspector-md-rendered'],['note','opc-item-note-text','opc-note-md']]){
+      const host=d.createElement('div');host.className=outer;
+      const body=d.createElement('div');body.className=inner;body.dataset.surface=name;host.append(body);messages.append(host);surfaces.push(body);
+    }
+    for(const width of [428,390,320,744]){
+      frame.style.width=width+'px';await sleep(30);
+      for(const body of surfaces){
+        w.opcMessageMarkdown.render(body,table,true);
+        const m=measure(body,width);measurements.push(m);
+        check(width+'px '+m.surface+': every column has room for several letters',m.contentWidths.every(n=>n>=40));
+        check(width+'px '+m.surface+': the three-column table fits without sideways scrolling',m.scroll<=m.box+1);
+        check(width+'px '+m.surface+': table never widens the page',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+      }
+    }
+    frame.style.width='428px';await sleep(30);
+    // Uneven tables retain automatic sharing, not fixed/equal columns. Mid-word wrapping remains available.
+    for(const body of surfaces){
+      w.opcMessageMarkdown.render(body,table,true);const m=measure(body,428),t=body.querySelector('table');
+      check(m.surface+': prose receives more space than the short ID column',m.columns[2]>m.columns[0]*1.5);
+      check(m.surface+': long identifiers wrap within their cells',t.querySelector('tbody tr').cells[1].scrollWidth<=m.columns[1]+1&&m.overflowWrap==='anywhere');
+      const four='| ID | State | Owner | Findings |\n| --- | --- | --- | --- |\n| A | Ready | SynchronizationResponsibilities | The explanatory prose can share the available width with three readable neighbours. |';
+      w.opcMessageMarkdown.render(body,four,true);const fourM=measure(body,428);measurements.push({...fourM,kind:'four-column'});
+      check(m.surface+': a typical four-column table stays readable and fits',fourM.contentWidths.every(n=>n>=40)&&fourM.scroll<=fourM.box+1);
+      const wide='| '+Array.from({length:10},(_,i)=>'Column '+i).join(' | ')+' |\n| '+Array(10).fill('---').join(' | ')+' |\n| '+Array(10).fill('UnbrokenIdentifierWithManyLetters').join(' | ')+' |';
+      w.opcMessageMarkdown.render(body,wide,true);const wideM=measure(body,428);measurements.push({...wideM,kind:'wide'});
+      const wideTable=body.querySelector('table');wideTable.scrollLeft=80;
+      check(m.surface+': a genuinely wide table scrolls inside its own box',wideM.scroll>wideM.box+1&&wideTable.scrollLeft>0&&w.getComputedStyle(wideTable).overflowX==='auto');
+      check(m.surface+': the wide table does not widen its reader or page',wideTable.getBoundingClientRect().width<=body.getBoundingClientRect().width+1&&d.documentElement.scrollWidth<=d.documentElement.clientWidth+1);
+    }
+  }catch(e){checks.push({name:e.stack||e.message,passed:false});}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,measurements},null,2);
+  document.body.dataset.testPassed=String(checks.every(c=>c.passed));
+})();
+</script>
