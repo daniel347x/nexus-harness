@@ -3,10 +3,10 @@
 // prefix only. Two shapes, declared in SHAPES: a sharded kind (round-reads) addresses one conversation's document by any
 // stamped item key in it (`of=`), so pages never build or parse a key; a single-document kind (view-saved, and the marks
 // that predate the layer: stars, showcase, bookmarks, session-notes, view-roots) is one permanent document of valued
-// entries, read whole. One refresh cadence for every kind it serves (every 10 s while the page is visible, with `rev`;
-// on becoming visible; and each own write's reply); writes are optimistic and serialized; a failure restores the previous
-// value, tells the subscribers again and shows one short note; a 404 (an older pane server) makes a kind unavailable for
-// good. A later kind is a declaration in SHAPES, not a new client.
+// entries, read whole. One refresh cadence for every kind it serves (every 10 s while the page, and any frame it sits
+// in, is shown, with `rev`; on becoming visible; and each own write's reply); writes are optimistic and serialized; a
+// failure restores the previous value, tells the subscribers again and shows one short note; a 404 (an older pane
+// server) makes a kind unavailable for good. A later kind is a declaration in SHAPES, not a new client.
 (function () {
   'use strict';
   const CADENCE_MS = 10000, BATCH = 2000, kinds = new Map();
@@ -159,12 +159,12 @@
   //   id=opc-pane@opcMarks.document,
   //   slice_labels=opc-pane,opc-marks,
   //   kind=ast,
-  //   comment=A single-document kind's client (the marks layer's second shape: view-saved, and the marks that predate the layer, stars, showcase, bookmarks, session-notes and view-roots): the whole document read at once and on the shared cadence with rev; get(key) (a copy, or null), has, keys, entries() in the server's order; set(key, value) replaces an entry whole and remove(key) deletes it, both optimistic and serialized, the reply adopted (pending writes stay on top), a failure restored with one short note; subscribe(fn) hears every change. A kind whose changes keep their own grammar (view-roots: Recent roots' visit, open, save, limit, describe) uses send(body) and lookup(fields) (answered {ok, status, data, error}, the reply adopted) and meta() (the reply's own fields beside the envelope). available only once the server answered; a 404 to a plain read makes it false for good. Keys are entity keys, checked by the kind's prefix (or prefixes) only; values are the kind's own JSON, which the server validates and stamps.,
+  //   comment=A single-document kind's client (the marks layer's second shape: view-saved, and the marks that predate the layer, stars, showcase, bookmarks, session-notes and view-roots): the whole document read at once and on the shared cadence with rev; get(key) (a copy, or null), has, keys, entries() in the server's order; set(key, value) replaces an entry whole and remove(key) deletes it, both optimistic and serialized, the reply adopted (pending writes stay on top), a failure restored with one short note (error() keeps its reason); subscribe(fn) hears every change. A kind whose changes keep their own grammar (view-roots: Recent roots' visit, open, save, limit, describe) uses send(body) and lookup(fields) (answered {ok, status, data, error}, the reply adopted) and meta() (the reply's own fields beside the envelope). available only once the server answered; a 404 to a plain read makes it false for good. Keys are entity keys, checked by the kind's prefix (or prefixes) only; values are the kind's own JSON, which the server validates and stamps.,
   // ]
   function documentKind(name, spec) {
     const route = '/api/marks/' + encodeURIComponent(name), entries = new Map(), pending = new Map(), listeners = new Set();
     const prefixes = [].concat(spec.prefix || []);
-    let revision = null, gone = false, writes = 0, sent = 0, latest = 0, extras = {}, chain = Promise.resolve();
+    let revision = null, gone = false, writes = 0, sent = 0, latest = 0, extras = {}, lastError = '', chain = Promise.resolve();
     const copy = value => value === null || value === undefined ? null : JSON.parse(JSON.stringify(value));
     const fits = key => typeof key === 'string' && key.length > 0 && key.length <= 512 && (!prefixes.length || prefixes.some(p => key.startsWith(p)));
     const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -217,8 +217,8 @@
             pending.delete(key);
             const was = before.get(key); if (was) entries.set(key, was); else entries.delete(key);
           }
-          writes++; emit();
-          showNote(spec.what + ' not saved: ' + (e.message || 'unknown error'));
+          writes++; emit(); lastError = e.message || 'unknown error';
+          showNote(spec.what + ' not saved: ' + lastError);
           void refresh();
           return false;
         }
@@ -270,7 +270,7 @@
     }
     const api = {available: false, shape: 'document', name, get, has: key => entries.has(key), keys: () => [...entries.keys()],
       entries: () => Object.fromEntries([...entries].map(([key, value]) => [key, copy(value)])), set, remove, subscribe, refresh,
-      send, lookup, meta: () => copy(extras), gone: () => gone};
+      send, lookup, meta: () => copy(extras), gone: () => gone, error: () => lastError};
     kinds.set(name, api);
     startCadence(); void refresh();
     return api;
@@ -279,6 +279,8 @@
     if (timer || typeof setInterval === 'undefined') return;
     timer = setInterval(() => {
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      // A frame the page around keeps hidden (/m's Programs or View while another view shows) reads nothing either.
+      try { if (globalThis.frameElement?.closest?.('[hidden]')) return; } catch (_) { /* a cross-origin parent: read on */ }
       for (const api of kinds.values()) void api.refresh();
     }, CADENCE_MS);
   }

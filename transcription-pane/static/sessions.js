@@ -88,9 +88,9 @@
       newCount:0, targetAction:null, targetSequence:0, channel:null, blocked:false, pollBusy:false, nextPoll:0, failures:0,
       resync:null, resyncBusy:false, resyncWarn:null, readError:null, catchingUp:null, rowsUnreadable:false,
       inventory:[], nativeHistory:[], nativeHistoryLoaded:false, listWindowDays:null, view:'week', viewSupported:{claude:true,opencode:true}, archive:null, sourceGeneration:0,
-      stars:{}, starsAvailable:null, starsBusy:false, starRevision:0, starVersions:new Map(), starQueues:new Map(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
-      showcase:{}, showcaseBusy:false, showcaseRevision:0, showcaseVersions:new Map(), showcaseQueues:new Map(),
-      bookmarks:{}, bookmarksBusy:false, bookmarkRevision:0, bookmarkVersions:new Map(), bookmarkQueues:new Map(), sessionNotes:{}, sessionNotesBusy:false, sessionNotesAvailable:null, sessionNoteRevision:0, sessionNoteVersions:new Map(), sessionNoteQueues:new Map(), marksNextPoll:Date.now()+10000,
+      stars:{}, starsAvailable:null, starRevision:0, starWrites:0, starChain:Promise.resolve(), liveState:null, incidents:[], incidentsKnown:false, incidentOverflow:false, targetInfo:null, tailEvicted:false, observationError:null,
+      showcase:{},
+      bookmarks:{}, sessionNotes:{}, sessionNotesAvailable:null,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
       seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),toasts:[],
         scan:null,scanRows:new Map(),notes:new Map(),scanTried:undefined,scanBusy:false,scanAgain:false,scanError:null,showStarred:false,preview:null},
@@ -855,64 +855,34 @@
       button.setAttribute('aria-label',on?'Unpin from Pinned':'Pin to Pinned');button.setAttribute('aria-pressed',String(on));
       pressable(button,()=>void toggleShowcase(key));return button;
     }
+    // The rows' marks, one opcMarks kind each (null on a page without marks.js: no ★, 📌, 🔖 or 📝 controls).
+    const marks=globalThis.opcMarks?{stars:opcMarks.kind('stars'),showcase:opcMarks.kind('showcase'),bookmarks:opcMarks.kind('bookmarks'),notes:opcMarks.kind('session-notes')}:null;
     // @beacon[
-    //   id=opc-pane@loadShowcase,
-    //   slice_labels=opc-pane,
+    //   id=opc-marks@sidebarMarks,
+    //   slice_labels=opc-pane,opc-marks,
     //   kind=ast,
-    //   comment=Read the separate server-side visual-pin store on the existing inventory cadence, shared by desktop and phone. Reads cannot overwrite a newer local toggle; unavailable reads retain the last display. Never reads or writes favorites, cards or Workflowy.,
+    //   comment=The Programs rows' marks (★ stars, 📌 pins, 🔖 bookmarks, 📝 session notes) on the marks layer: one opcMarks kind each (stars, showcase, bookmarks, session-notes over their unchanged Library files), one client and one cadence for all four (every 10 s while the page is visible, with rev; on becoming visible; after each write), live and 📦 History alike, desktop and phone Programs. adoptMarks copies each kind into the rows' view (state.stars, showcase, bookmarks, sessionNotes; starsAvailable and sessionNotesAvailable: null until the kind answers, false for an older server's 404) whenever a kind reports a change, and the list repaints.,
     // ]
-    async function loadShowcase() {
-      if(state.showcaseBusy)return;
-      state.showcaseBusy=true;const revision=state.showcaseRevision;
-      try {
-        const data=await json('/api/showcase',{},Infinity);
-        if(data?.schemaVersion!==1 || !data.showcase || typeof data.showcase!=='object' || Array.isArray(data.showcase))throw Error('invalid showcase schema');
-        if(revision===state.showcaseRevision && !state.showcaseQueues.size)state.showcase=data.showcase;
-      } catch(_) {/* Keep the last visual pins while the server is unavailable. */}
-      finally {state.showcaseBusy=false;inventory();}
+    function adoptMarks() {
+      if(!marks)return;
+      const known=kind=>kind.available?true:kind.gone()?false:null;
+      state.stars=marks.stars.entries();state.starsAvailable=known(marks.stars);
+      state.showcase=marks.showcase.entries();state.bookmarks=marks.bookmarks.entries();
+      state.sessionNotes=marks.notes.entries();state.sessionNotesAvailable=known(marks.notes);
     }
+    if(marks)for(const kind of Object.values(marks))kind.subscribe(()=>{adoptMarks();inventory();});
+    // A read now (a seal that cleared stars, a card's Clear or Undo; callers of the page's API): the kind's own read, with rev.
+    const loadStars=()=>marks?.stars.refresh(),loadShowcase=()=>marks?.showcase.refresh(),loadBookmarks=()=>marks?.bookmarks.refresh(),loadSessionNotes=()=>marks?.notes.refresh();
     // @beacon[
     //   id=opc-pane@toggleShowcase,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Live-list visual pin/unpin through /api/showcase only; History blocks stale controls and not-yet-dispatched queued writes. Optimistic per-key ordering and stale-read protection retain rollback on failure; no favorites/card or program-record mutation.,
+    //   comment=Live-list visual pin/unpin through the marks layer's showcase kind (Library sidebar-showcase.json): optimistic, serialized and rolled back with one short note by marks.js; History offers no pin. No favorites/card or program-record mutation.,
     // ]
     async function toggleShowcase(key) {
-      if(state.archive)return;
-      const previous=state.showcase[key],on=!Object.hasOwn(state.showcase,key),revision=++state.showcaseRevision;
-      state.showcaseVersions.set(key,revision);
-      if(on)state.showcase[key]={pinned_at:Date.now()/1000};else delete state.showcase[key];inventory(true);
-      const write=(state.showcaseQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>state.archive?null:json('/api/showcase',{
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})},Infinity));
-      state.showcaseQueues.set(key,write);
-      try {
-        const data=await write;
-        if(data===null){if(state.showcaseVersions.get(key)===revision){if(previous)state.showcase[key]=previous;else delete state.showcase[key];}return;}
-        if(data?.schemaVersion!==1 || !data.showcase)throw Error('invalid showcase schema');
-        if(state.showcaseVersions.get(key)===revision){if(data.showcase[key])state.showcase[key]=data.showcase[key];else delete state.showcase[key];}
-      } catch(e) {
-        if(state.showcaseVersions.get(key)===revision){if(previous)state.showcase[key]=previous;else delete state.showcase[key];}
-        notice('Pin was not saved: '+e.message,true);
-      } finally {
-        if(state.showcaseQueues.get(key)===write)state.showcaseQueues.delete(key);
-        inventory(true);
-      }
-    }
-    // @beacon[
-    //   id=opc-pane@loadBookmarks,
-    //   slice_labels=opc-pane,opc-history,
-    //   kind=ast,
-    //   comment=Read independent program bookmarks on the existing sidebar cadence in live and History; revisions and per-key queues prevent a delayed read replacing a newer toggle. Failures keep the last display; no stars cards or live membership reads.,
-    // ]
-    async function loadBookmarks() {
-      if(state.bookmarksBusy)return;
-      state.bookmarksBusy=true;const revision=state.bookmarkRevision;
-      try {
-        const data=await json('/api/bookmarks',{},Infinity);
-        if(data?.schemaVersion!==1 || !data.bookmarks || typeof data.bookmarks!=='object' || Array.isArray(data.bookmarks))throw Error('invalid bookmarks schema');
-        if(revision===state.bookmarkRevision && !state.bookmarkQueues.size)state.bookmarks=data.bookmarks;
-      } catch(_) {/* Keep the last bookmarks while the server is unavailable. */}
-      finally {state.bookmarksBusy=false;inventory();}
+      if(state.archive || !marks)return;
+      const done=Object.hasOwn(state.showcase,key)?marks.showcase.remove(key):marks.showcase.set(key,{});
+      inventory(true);await done;inventory(true);
     }
     function bookmarkButton(key) {
       const on=Object.hasOwn(state.bookmarks,key),button=element('span','🔖','program-bookmark');
@@ -925,43 +895,12 @@
     //   id=opc-pane@toggleBookmark,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=Shared live/History program bookmark toggle through /api/bookmarks alone. Per-key optimistic queues/revisions preserve newer toggles against late reads/replies and roll back failed writes; source switches never cancel a find-again mark. No stars cards showcase membership or trim writes.,
+    //   comment=Shared live/History program bookmark toggle through the marks layer's bookmarks kind (Library program-bookmarks.json): optimistic, serialized and rolled back with one short note by marks.js; source switches never cancel a find-again mark. No stars cards showcase membership or trim writes.,
     // ]
     async function toggleBookmark(key) {
-      const previous=state.bookmarks[key],on=!Object.hasOwn(state.bookmarks,key),revision=++state.bookmarkRevision;
-      state.bookmarkVersions.set(key,revision);
-      if(on)state.bookmarks[key]={pinned_at:Date.now()/1000};else delete state.bookmarks[key];inventory(true);
-      const write=(state.bookmarkQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>json('/api/bookmarks',{
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})},Infinity));
-      state.bookmarkQueues.set(key,write);
-      try {
-        const data=await write;
-        if(data?.schemaVersion!==1 || !data.bookmarks || typeof data.bookmarks!=='object' || Array.isArray(data.bookmarks))throw Error('invalid bookmarks schema');
-        if(state.bookmarkVersions.get(key)===revision){if(Object.hasOwn(data.bookmarks,key))state.bookmarks[key]=data.bookmarks[key];else delete state.bookmarks[key];}
-      } catch(e) {
-        if(state.bookmarkVersions.get(key)===revision){if(previous)state.bookmarks[key]=previous;else delete state.bookmarks[key];}
-        notice('Bookmark was not saved: '+e.message,true);
-      } finally {
-        if(state.bookmarkQueues.get(key)===write)state.bookmarkQueues.delete(key);
-        inventory(true);
-      }
-    }
-    // @beacon[
-    //   id=opc-pane@loadSessionNotes,
-    //   slice_labels=opc-pane,opc-history,
-    //   kind=ast,
-    //   comment=Read session notes on the existing sidebar cadence in live and History, from their own store by permanent session: key. A revision and the per-key write queues (saveSessionNote) keep a read from bringing an old note back: it is adopted only when no save was in flight as it was sent, none started while it travelled and none is in flight as it lands (a save landing on the server after the read would be missing from it). Failures keep the last display; an older server's 404 hides the note controls; no stars cards or live membership reads.,
-    // ]
-    async function loadSessionNotes() {
-      if(state.sessionNotesBusy)return;
-      state.sessionNotesBusy=true;const revision=state.sessionNoteRevision,quiet=!state.sessionNoteQueues.size;
-      try {
-        const data=await json('/api/session-notes',{},Infinity);
-        if(data?.schemaVersion!==1 || !data.notes || typeof data.notes!=='object' || Array.isArray(data.notes))throw Error('invalid session notes schema');
-        state.sessionNotesAvailable=true;
-        if(quiet && revision===state.sessionNoteRevision && !state.sessionNoteQueues.size)state.sessionNotes=data.notes;
-      } catch(e) {if(e.code===404)state.sessionNotesAvailable=false;/* Otherwise keep the last notes while the server is unavailable. */}
-      finally {state.sessionNotesBusy=false;inventory();}
+      if(!marks)return;
+      const done=Object.hasOwn(state.bookmarks,key)?marks.bookmarks.remove(key):marks.bookmarks.set(key,{});
+      inventory(true);await done;inventory(true);
     }
     function sessionNote(key) {
       const note=key && Object.hasOwn(state.sessionNotes,key)?state.sessionNotes[key]?.note:null;
@@ -971,28 +910,16 @@
     //   id=opc-pane@saveSessionNote,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The Edit Note window's Save for a session note, live and History alike: POST /api/session-notes {key, note} ('' clears it), shown on the row at once, then the store's reply for that key. Per-key queues and revisions (as toggleBookmark) keep a later edit and a read already under way from undoing it; a failure restores the row and rejects with why, so the window stays open with the text. No star, Cards or live-list effect.,
+    //   comment=The Edit Note window's Save for a session note, live and History alike, through the marks layer's session-notes kind ({note}; an empty note removes it): shown on the row at once, the store's answer adopted, a later edit or a read already under way never undoing it (marks.js keeps pending writes on top); a failure restores the row and rejects with why, so the window stays open with the text. No star, Cards or live-list effect.,
     // ]
     async function saveSessionNote(key,text) {
       if(typeof key!=='string' || !key.startsWith('session:'))throw Error('this row has no permanent session key');
-      const note=String(text ?? '').replace(/\r\n?/g,'\n').trim(),previous=state.sessionNotes[key],revision=++state.sessionNoteRevision;
-      state.sessionNoteVersions.set(key,revision);
-      if(note)state.sessionNotes[key]={...(previous || {pinned_at:Date.now()/1000}),note};else delete state.sessionNotes[key];inventory(true);
-      const write=(state.sessionNoteQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>json('/api/session-notes',{
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,note})},Infinity));
-      state.sessionNoteQueues.set(key,write);
-      try {
-        const data=await write;
-        if(data?.schemaVersion!==1 || !data.notes || typeof data.notes!=='object' || Array.isArray(data.notes))throw Error('invalid session notes schema');
-        if(state.sessionNoteVersions.get(key)===revision){if(Object.hasOwn(data.notes,key))state.sessionNotes[key]=data.notes[key];else delete state.sessionNotes[key];}
-        return true;
-      } catch(e) {
-        if(state.sessionNoteVersions.get(key)===revision){if(previous)state.sessionNotes[key]=previous;else delete state.sessionNotes[key];}
-        throw e;
-      } finally {
-        if(state.sessionNoteQueues.get(key)===write)state.sessionNoteQueues.delete(key);
-        inventory(true);
-      }
+      if(!marks)throw Error('session notes need the page reloaded');
+      const note=String(text ?? '').replace(/\r\n?/g,'\n').trim();
+      const done=note?marks.notes.set(key,{note}):marks.notes.remove(key);inventory(true);
+      const saved=await done;inventory(true);
+      if(!saved)throw Error(marks.notes.error() || 'the note was not saved');
+      return true;
     }
     // The Edit Note window (note-editor.js): this page's own; the phone's Programs frame asks /m around it, as for ★ Starred.
     function noteEditor() {
@@ -1078,43 +1005,23 @@
       }
       return control;
     }
-    async function loadStars() {
-      if(state.starsBusy || state.starsAvailable===false)return;
-      state.starsBusy=true;const revision=state.starRevision;
-      try {
-        const data=await json('/api/pins');
-        if(data?.schemaVersion!==1 || !data.pins || typeof data.pins!=='object' || Array.isArray(data.pins))throw new Error('invalid pins schema');
-        state.starsAvailable=true;if(revision===state.starRevision && !state.starQueues.size)state.stars=data.pins;
-      } catch(e) {if(e.code===404){state.starsAvailable=false;state.stars={};}}
-      finally {state.starsBusy=false;inventory();}
+    // Every ★-changing write in order (a toggle, Keep, a card's Clear or its Undo), as the per-key queues did;
+    // loadProgramCards takes no card answer while one is under way (starWrites) or once a newer one began (starRevision).
+    function starWrite(run) {
+      ++state.starRevision;state.starWrites++;
+      const done=state.starChain.then(run,run);state.starChain=done.catch(()=>{});
+      return done.finally(()=>{state.starWrites--;});
     }
     // @beacon[
     //   id=opc-pane@toggleStar,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Toggle the same canonical session/subagent star in live or History through SessionPins; program stars and queued program writes stay live-only. Per-key queues/revisions preserve local ordering and rollback without replacing other marks; an older pane's 404 hides stars only.,
+    //   comment=Toggle the same canonical session/subagent star in live or History through the marks layer's stars kind (SessionPins' unchanged session-pins.json: a program's off/on restores its retained entry whole); program stars stay live-only. Optimistic, in order with Keep and the cards' Clear/Undo (starWrite), rolled back with one short note by marks.js; an older pane's 404 hides stars only.,
     // ]
     async function toggleStar(key) {
-      if(state.archive && !key?.startsWith('session:'))return;
-      const previous=state.stars[key],on=!Object.hasOwn(state.stars,key),revision=++state.starRevision;
-      state.starVersions.set(key,revision);
-      if(on)state.stars[key]={pinned_at:Date.now()/1000};else delete state.stars[key];inventory();
-      const write=(state.starQueues.get(key) || Promise.resolve()).catch(()=>{}).then(()=>state.archive && !key.startsWith('session:')?null:json('/api/pins',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,key,pinned:on})}));
-      state.starQueues.set(key,write);
-      try {
-        const data=await write;
-        if(data===null){if(state.starVersions.get(key)===revision){if(previous)state.stars[key]=previous;else delete state.stars[key];}}
-        else {
-          if(data?.schemaVersion!==1 || !data.pins || typeof data.pins!=='object')throw new Error('invalid pins schema');
-          if(state.starVersions.get(key)===revision){if(Object.hasOwn(data.pins,key))state.stars[key]=data.pins[key];else delete state.stars[key];}
-          void list();void ocList();
-        }
-      } catch(e) {
-        if(e.code===404){state.starsAvailable=false;state.stars={};}
-        else {if(state.starVersions.get(key)===revision){if(previous)state.stars[key]=previous;else delete state.stars[key];}
-          message('sessions-status','Star was not saved: '+e.message,true);}
-      }
-      if(state.starQueues.get(key)===write)state.starQueues.delete(key);
+      if(!marks || state.archive && !key?.startsWith('session:'))return;
+      const saved=await starWrite(()=>Object.hasOwn(state.stars,key)?marks.stars.remove(key):marks.stars.set(key,{}));
+      if(saved){void list();void ocList();}
       inventory();void loadProgramCards(true);
     }
     const CARD_GROUP_NAMES={needs_you:'Needs you',running:'Running',forgettable:'Finished and forgettable',unjudged:'Not yet judged'};
@@ -1127,7 +1034,7 @@
         const data=await json('/api/program-cards',{},Infinity);
         if(data?.schemaVersion!==1 || !Array.isArray(data.groups))throw Error('invalid cards schema');
         cards.available=true;sealUpdate(data.seals); // the seal facts and queue ride this same answer; stars don't gate them
-        if(revision!==state.starRevision || state.starQueues.size)return;
+        if(revision!==state.starRevision || state.starWrites)return;
         cards.data=data;cards.cores=new Set(data.card_cores || []);
         for(const group of data.groups)for(const program of group.programs)cards.byCore.set(program.core,program);
         // A single open card may not be a favorite, but follows the same ten-second LOCAL cycle.
@@ -1262,30 +1169,29 @@
         if(next)body.scrollTop+=next.getBoundingClientRect().top-body.getBoundingClientRect().top-reading.offset;}
       if(focus){const next=[...body.querySelectorAll('[data-card-action]')].find(n=>n.dataset.core===focus[0] && n.dataset.cardAction===focus[1]);next?.focus?.({preventScroll:true});}
     }
-    // Share the star owner's per-key queues and revision discipline; no second store or JS grouping rule.
+    // A card's Keep (the marks layer's stars kind: {mark} on an active star only, Keep never inventing a star) or its Clear
+    // and Undo (the card routes, which unstar or restar whole entries in the same ★ file, after which the stars kind reads
+    // it again), in order with every other ★ write (starWrite). No second store or JS grouping rule.
     async function changeProgramCards(action,cores,cleared=null) {
-      if(state.archive)return;
-      const cards=state.cards,keys=cores.map(core=>'program:'+core),revision=++state.starRevision;
-      const previous=new Map(keys.map(key=>[key,state.stars[key]])),cardUndo=action==='restore' && cards.undo.includes(cleared); // not a seal's Undo
-      for(const key of keys)state.starVersions.set(key,revision);
+      if(state.archive || !marks)return;
+      const cards=state.cards,keys=cores.map(core=>'program:'+core),cardUndo=action==='restore' && cards.undo.includes(cleared); // not a seal's Undo
       for(const core of cores)cards.pending.add(core);paintProgramCards(true);
-      const keep=action==='keep' && state.stars[keys[0]]?.mark!=='keep';
-      const path=action==='keep'?'/api/pins':'/api/program-cards/'+action;
-      const body=action==='keep'?{schemaVersion:1,key:keys[0],mark:keep?'keep':null}:action==='clear'?{schemaVersion:1,cores}:{schemaVersion:1,cleared};
-      const write=Promise.all(keys.map(key=>(state.starQueues.get(key) || Promise.resolve()).catch(()=>{})))
-        .then(()=>state.archive?null:json(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},Infinity));
-      for(const key of keys)state.starQueues.set(key,write);
       try {
-        const data=await write;if(data===null)return;if(data?.schemaVersion!==1 || !data.pins)throw Error('invalid pins schema');
-        for(const key of keys)if(state.starVersions.get(key)===revision){if(data.pins[key])state.stars[key]=data.pins[key];else delete state.stars[key];}
-        if(action==='keep' && !data.pins[keys[0]])notice('Not starred: Keep marks an existing favorite. Use ★ to star it.');
+        if(action==='keep') {
+          const key=keys[0];
+          const saved=await starWrite(()=>{const entry=state.stars[key];return marks.stars.set(key,{...(entry || {}),mark:entry?.mark==='keep'?null:'keep'});});
+          if(saved && !marks.stars.has(key))notice('Not starred: Keep marks an existing favorite. Use ★ to star it.');
+          return;
+        }
+        const body=action==='clear'?{schemaVersion:1,cores}:{schemaVersion:1,cleared};
+        const data=await starWrite(()=>state.archive?null:json('/api/program-cards/'+action,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},Infinity));
+        if(data===null)return;if(data?.schemaVersion!==1 || !data.pins)throw Error('invalid pins schema');
+        await loadStars();
         if(action==='clear' && data.cleared?.length)cards.undo.push(data.cleared);
         if(action==='restore' && cards.undo.at(-1)===cleared)cards.undo.pop();
-      } catch(e) {for(const key of keys)if(state.starVersions.get(key)===revision){if(previous.get(key))state.stars[key]=previous.get(key);else delete state.stars[key];}
-        notice('Card action was not saved: '+e.message,true);
-      } finally {
-        for(const key of keys)if(state.starQueues.get(key)===write)state.starQueues.delete(key);
-        for(const core of cores)if(state.starVersions.get('program:'+core)===revision)cards.pending.delete(core);
+      } catch(e) {notice('Card action was not saved: '+e.message,true);}
+      finally {
+        for(const core of cores)cards.pending.delete(core);
         if(cardUndo)cards.undoBusy=false;paintCardUndo();paintProgramCards(true);inventory();
         await loadProgramCards(true);void list();void ocList();
       }
@@ -4111,12 +4017,12 @@
     //   id=opc-pane@listClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads visual pins session stars session notes program bookmarks and cards, never Workflowy, beside Manager-family placement. First-page host load old-server fallback and native history keep their existing paths.,
+    //   comment=Page host summaries with native=0/details=0 and the page-local view; the same ten-second cycle independently reads cards, never Workflowy, beside Manager-family placement (the rows' ★/📌/🔖/📝 come from marks.js's cadence, sidebarMarks). First-page host load old-server fallback and native history keep their existing paths.,
     // ]
     async function list(withHistory=false) {
       if(state.archive)return; // never while 📦 History is the list's source (a resync of a live conversation waits)
       state.inventoryBusy=true;
-      void loadShowcase();void loadStars();void loadSessionNotes();void loadBookmarks();void loadProgramCards();void loadManagerFamily();const selectedView=setView();
+      void loadProgramCards();void loadManagerFamily();const selectedView=setView();
       const generation=++state.listGeneration; state.listAbort?.abort(); state.listAbort=new AbortController();
       const rows=[],seen=new Set(),diagnostics=[],first=!state.inventory.length,at=Date.now();let cursor=null,pages=0,status='',listWindowDays=null;
       try {
@@ -4247,7 +4153,7 @@
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();
-      if(history){state.marksNextPoll=Date.now()+10000;void loadStars();void loadSessionNotes();void loadBookmarks();void loadProgramCards();}
+      if(history)void loadProgramCards();
     }
     // @beacon[
     //   id=opc-pane@historyRows,
@@ -6158,14 +6064,13 @@
     //   id=opc-pane@pollClaudeHistory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The existing poll clock refreshes local cards and History's shared session stars/session notes/program bookmarks on the sidebar's ten-second cadence with no extra timer. History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
+    //   comment=The existing poll clock refreshes local cards on the sidebar's ten-second cadence with no extra timer; the rows' ★/📌/🔖/📝 marks, live and History alike, come from marks.js's own one cadence (sidebarMarks). History reads no live sidebar data; host activity Manager glances and optional details retain their lanes; conversation paging is unchanged.,
     // ]
     async function poll() {
       if(!sidebarOnly)flushRepaints();
       if(doc.hidden || doc.defaultView?.frameElement?.closest?.('[hidden]'))return;
       // Card files are local and must not wait behind a minutes-long inventory or conversation page.
       if(Date.now()>=state.cards.nextPoll)void loadProgramCards();
-      if(state.archive && Date.now()>=state.marksNextPoll){state.marksNextPoll=Date.now()+10000;void loadStars();void loadSessionNotes();void loadBookmarks();}
       if(state.pollBusy)return;state.pollBusy=true;
       try {
         // The live sidebar readers below run only while the list's source is live: none while 📦 History is (useSource).
