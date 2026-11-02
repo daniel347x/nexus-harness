@@ -216,6 +216,55 @@ def test_old_schema_migration_and_readonly_plan(trim_env):
         migrated.close()
 
 
+@pytest.mark.parametrize('backend', ['opencode', 'claude'])
+def test_restored_child_keeps_deleting_parent_automatic_only(trim_env, backend):
+    e = trim_env
+    if backend == 'opencode':
+        child = 'ses_restoredChild'
+        e.sources.infos.append(oc_info(child, parentID=SID, metadata={}))
+        e.sources.messages[child] = []
+        parent, key = OC, 'opencode:' + child
+    else:
+        jsonl(e.path.with_suffix('') / 'subagents/agent-child.jsonl', [record('user', 'child')])
+        e.sources._transcripts = None
+        parent, key = CC, CC + '/agent-child'
+    archive_and_export(e)
+    h._mark_restored(e.con, [key])
+    assert {key, parent}.isdisjoint(e.plan(automatic=True)['eligible'])
+    assert {key, parent} <= set(e.plan()['eligible'])
+
+
+def test_sweep_keeps_hand_restored_both_backends(trim_env, monkeypatch):
+    from dataclasses import replace
+    e = trim_env
+    h.meta_set(e.con, 'seals_backfilled_at', MS)
+    h._mark_restored(e.con, [CC, OC])
+    calls = fake_oc_delete(e, monkeypatch)
+    result = h.sweep(e.con, replace(h.oc_history_settings.load(), trim_enabled=True),
+                     sources=e.sources, telemetry=e.telemetry, workflowy_factory=lambda: e.wf,
+                     host=e.host, pins=e.pins)
+    assert result['trim']['plan']['eligible'] == [] and calls == []
+    assert result['trim']['deleted'] == []
+
+
+def test_rebuild_legacy_images_without_restored_fact(trim_env):
+    e = trim_env
+    settings = h.oc_history_settings.load()
+    for path in Path(settings.export_dir).glob('*.jsonl.gz'):
+        with gzip.open(path, 'rt') as source:
+            rows = [json.loads(line) for line in source]
+        for row in rows:
+            row.pop('restored_at', None)
+        with gzip.open(path, 'wt') as target:
+            target.writelines(json.dumps(row) + '\n' for row in rows)
+    rebuilt = h.rebuild(settings.export_dir, e.tmp / 'legacy-rebuilt.sqlite3')
+    con = h.open_archive(rebuilt['path'])
+    try:
+        assert all(row[0] is None for row in con.execute('SELECT restored_at FROM sessions'))
+    finally:
+        con.close()
+
+
 @pytest.mark.parametrize('key,expected', [(SID, OC), (OC, OC), ('cc-' + UUID, CC), (CC + '/agent-x', CC)])
 def test_restore_cli_key_normalization(key, expected):
     assert h.parser().parse_args(['restore', key]).key == expected

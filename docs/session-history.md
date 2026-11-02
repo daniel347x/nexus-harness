@@ -615,8 +615,9 @@ If the host lacks `reinstate`, the files are back for native `claude --resume
 UUID` from the original cwd, but the host needs the Manager's guarded restart;
 run the same command afterwards. A pending `forget` writes nothing: run it again
 when the host has finished removing the files. A conflict leaves existing data
-alone. As trimming currently stands, the next sweep can trim a restored
-conversation in a sealed program again; restore does not change trim policy.
+alone. A verified hand restore keeps that conversation live through later
+automatic sweeps, even in a sealed program. Explicit `history prune` may still
+trim it; restoring does not unseal or star the program.
 
 The unattended round trip uses `scripts/history_restore_proof.py`, a real
 scratch OpenCode server, host and rebuilt History, with no credentials or live
