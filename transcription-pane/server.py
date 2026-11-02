@@ -58,7 +58,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   failing soft to the local copy; same origin policy as /m on every card route
   POST /api/program-cards/clear    {schemaVersion 1, group forgettable | cores [...]}: unstar, never seal
   POST /api/program-cards/restore  {schemaVersion 1, cleared [...]}: Undo with original pin timestamps/fields
-  GET  /api/program-seal           the seal queue: paused and every queued, running and recent entry
+  GET  /api/program-seal           the seal queue (paused, every queued, running and recent entry) and the last
+                                   status scan (every unsealed program's status word, 🗄️, and the seal-note check)
   POST /api/program-seal           {schemaVersion 1, action seal | unseal | cancel | resume | dismiss, …}: queue a
                                    Seal (items [{core, outcome, clear_star}], via, batch), an Unseal/Undo (cores,
                                    via), cancel not-started entries, Resume after a pause, forget shown rows
@@ -149,7 +150,7 @@ from universe import UniverseEvidence  # noqa: E402  (the one live-universe evid
 from program_cards import ProgramCards, core_of as program_card_core  # noqa: E402
 import pane_program_cards  # noqa: E402
 import oc_seal_ledger  # noqa: E402  (the Library seal index: sealed now, and reopen lines for Seal again)
-from seal_queue import SealQueue, QueueError  # noqa: E402  (started in main only)
+from seal_queue import SealQueue, SealScan, QueueError  # noqa: E402  (started in main only)
 from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots, _description as view_root_description  # noqa: E402
 from showcase import Showcase  # noqa: E402  (the visual-only 📌 store beside the one ★ store)
 from bookmarks import Bookmarks  # noqa: E402  (🔖 find-again programs, independent of live membership)
@@ -164,6 +165,7 @@ import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for ev
 _session_universe = UniverseEvidence()
 _program_cards = ProgramCards()
 _seal_queue = None  # the one SealQueue; main() creates and starts it, tests attach their own to the server
+_seal_scan = None   # the status scan thread (SealScan); main() starts it
 # The visual-only 📌 showcase keeps its own file beside the ★ store; it is never fed
 # into favorites, cards or program records, and a ★ pin never reaches it.
 _showcase = Showcase()  # its own Library file and WSL lock from the one settings loader
@@ -2818,9 +2820,11 @@ class Handler(BaseHTTPRequestHandler):
         sealed = {core: {key: entry.get(key) for key in ('sealed_at', 'seal', 'via')}
                   | {'outcome': oc_seal_ledger.outcome(entry)}
                   for core, entry in latest.items() if entry.get('state') != 'reopened'}
+        scan = getattr(self.server, 'seal_scan', None) or _seal_scan
         return {'sealed': sealed, 'reopened': sorted(core for core, entry in latest.items()
                                                       if entry.get('state') == 'reopened'),
-                'queue': queue.status() if queue else None}
+                'queue': queue.status() if queue else None,
+                'scan_as_of': scan.status()['as_of'] if scan else None}
 
     # @beacon[
     #   id=opc-pane@Handler._program_seal_route,
@@ -2838,7 +2842,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == 'GET':
                 if query:
                     raise ReaderError(400, 'schema', 'the seal queue takes no query')
-                return self._json(200, {'schemaVersion': 1, **self._seal_block()})
+                scan = getattr(self.server, 'seal_scan', None) or _seal_scan
+                return self._json(200, {'schemaVersion': 1, **self._seal_block(),
+                                        'scan': scan.status() if scan else None})
             if self.command != 'POST':
                 raise ReaderError(405, 'method', 'program seal is GET or POST')
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
@@ -4109,8 +4115,9 @@ def main() -> int:
     httpd.nexus_checkout = nexus_checkout
     httpd.nexus_checkout_error = nexus_checkout_error
     HistorySweep().start()  # the daily history sweep: waits sweep_start_delay_minutes, then checks every sweep_check_minutes
-    global _seal_queue
+    global _seal_queue, _seal_scan
     _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
+    _seal_scan = SealScan().start()    # the status scan: a minute after start, then every universe_idle_scan_minutes
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)
     try:
         httpd.serve_forever()

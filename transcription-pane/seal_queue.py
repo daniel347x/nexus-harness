@@ -336,3 +336,77 @@ class SealQueue:
                 self._wake.clear()
             else:
                 self._stop.wait(self.gap)
+
+
+SCAN_DEADLINE = 300.0         # one listing child's wall-clock deadline
+NOTES_EVERY = 3600.0          # the seal-note check (A8, C8, an Unseal that will refuse): hourly
+
+
+# @beacon[
+#   id=opc-pane@SealScan,
+#   slice_labels=opc-pane,opc-history,
+#   kind=ast,
+#   comment=The status scan's pane thread: every universe_idle_scan_minutes one nice-19 child `oc.sh seal --unsealed --json` (with --seal-notes hourly) reads every unsealed program's root by handle, archived roots answered; the last answer is kept in memory for the ⏳/🔓 filters, the 🗄️ marker and the A8/C8 rows. A failed or slow child keeps the last answer and says so; never a Workflowy read in a request thread.,
+# ]
+class SealScan:
+    def __init__(self, *, runner=None, clock=time.time, every=None, delay=60.0, deadline=SCAN_DEADLINE):
+        self.runner = runner or _child
+        self.clock, self.delay, self.deadline = clock, delay, deadline
+        self.every = every
+        self._mutex = threading.Lock()
+        self._stop = threading.Event()
+        self._last = {'as_of': None, 'programs': [], 'seal_notes': [], 'notes_as_of': None, 'error': None,
+                      'running': False}
+
+    def status(self):
+        with self._mutex:
+            return deepcopy(self._last)
+
+    def argv(self, notes):
+        return ['nice', '-n', '19', 'bash', str(OC_SH), 'seal', '--unsealed', '--json'] + (
+            ['--seal-notes'] if notes else [])
+
+    def run_once(self):
+        """One listing child → the kept answer. The seal-note check rides along once an hour."""
+        with self._mutex:
+            last_notes = self._last['notes_as_of']
+            self._last['running'] = True
+        notes = last_notes is None or self.clock() - last_notes >= NOTES_EVERY
+        try:
+            code, out, err = self.runner(self.argv(notes), self.deadline)
+            data = None
+            for line in reversed((out or '').strip().splitlines()):
+                try:
+                    data = json.loads(line)
+                    break
+                except ValueError:
+                    continue
+            if code == 'deadline' or not isinstance(data, dict) or not isinstance(data.get('programs'), list):
+                raise RuntimeError('the status scan passed its deadline' if code == 'deadline' else
+                                   f'the status scan gave no answer (exit {code}): {(err or "").strip()[-200:]}')
+            with self._mutex:
+                self._last.update(as_of=data.get('as_of') or self.clock(), programs=data['programs'], error=None)
+                if notes and isinstance(data.get('seal_notes'), list):
+                    self._last.update(seal_notes=data['seal_notes'], notes_as_of=self.clock())
+        except Exception as error:  # noqa: BLE001 — the last answer stays, and says it is old
+            with self._mutex:
+                self._last['error'] = str(error)[:300]
+        finally:
+            with self._mutex:
+                self._last['running'] = False
+        return self.status()
+
+    def start(self):
+        threading.Thread(target=self._loop, name='seal-scan', daemon=True).start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+
+    def _loop(self):
+        if self._stop.wait(self.delay):
+            return
+        while not self._stop.is_set():
+            self.run_once()
+            every = self.every or 60.0 * oc_history_settings.load().universe_idle_scan_minutes
+            self._stop.wait(every)

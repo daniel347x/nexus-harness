@@ -10,7 +10,7 @@ THE CLI CONTRACT (locked; docs/session-history.md § *The seal script's interfac
                          [--clear-star] [--no-archive] [--json] [--dry-run]
     oc.sh seal ‹program› --reopen [--via …] [--authority TEXT] [--session NNN] [--json]
     oc.sh seal ‹program› --root-missing --authority TEXT [--outcome …] [--json]            (Manager only)
-    oc.sh seal --unsealed [--under ‹handle› …] [--json]                                     (read-only)
+    oc.sh seal --unsealed [--under ‹handle› …] [--seal-notes] [--json]                      (read-only)
 
 ‹program› is `[ap:CORE]` or `CORE`.
 
@@ -22,12 +22,13 @@ THE CLI CONTRACT (locked; docs/session-history.md § *The seal script's interfac
                finished and its card owes nothing, else stopped. With `app:*` a `completed` request on a record that
                does not say finished is sealed `stopped` with a warning: unfinished work is never `completed`.
   --clear-star after a confirmed seal, remove the program ★; the removed entry comes back for Undo.
-  --no-archive do not start the History archive child (Seal all runs one sweep at its end).
+  --no-archive do not start the History archive child (a Seal all leaves the History copy to the daily sweep).
   --reopen     Unseal: the seal note goes to `state: reopened` plus a transition, then a reopen index line.
   --root-missing  Manager only: the root is in neither Workflowy nor any archive; the seal note goes into the seals
                Dock, composed from History's facts. Refused with `--via app:*`.
   --unsealed   list unsealed programs with their status; `--under` keeps those whose root sits beneath one of the
-               given handles (Manager Session Docks), and warns when the seals Dock sits beneath one.
+               given handles (Manager Session Docks), and warns when the seals Dock sits beneath one. `--seal-notes`
+               also checks every sealed program's seal note (the Manager App's hourly check: missing, lost, archived).
   --json       one JSON object on stdout; the human transcript goes to stderr.
   --dry-run    Manager only: print the seal, write nothing.
 
@@ -44,7 +45,8 @@ JSON reply (seal and reopen; schema 1):
   writes, in the order they landed: capture (under the root) · capture_dock · note_edit · pointer · index ·
           archive_child · board · star.
 JSON reply (--unsealed; schema 1): {"schema": 1, "action": "list", "ok": true, "as_of": epoch s, "programs": [status
-    rows, see oc_seal_status.scan], "warnings": [...]}
+    rows, see oc_seal_status.scan], "warnings": [...]}, plus "seal_notes": [rows, see oc_seal_status.seal_notes] with
+    --seal-notes.
 
 Refusal classes:
   running     something of the program is running or waiting (Seal only). Nothing written.
@@ -1106,6 +1108,8 @@ async def run_reopen(args, reply: Reply) -> int:
 async def run_unsealed(args) -> int:
     async with client() as wf:
         data = await oc_seal_status.unsealed(wf, args.under or (), seals_dock=oc_history_settings.load().seals_dock)
+        if args.seal_notes:
+            data["seal_notes"] = await oc_seal_status.seal_notes(oc_seal_ledger.read(), wf)
     if args.json:
         print(json.dumps(data, ensure_ascii=False))
         return 0
@@ -1189,6 +1193,7 @@ def parser() -> argparse.ArgumentParser:
     ap.add_argument("--root-missing", action="store_true", help="Manager only: the root is in no store")
     ap.add_argument("--unsealed", action="store_true", help="list unsealed programs (read-only)")
     ap.add_argument("--under", action="append", help="with --unsealed: roots beneath this handle (repeatable)")
+    ap.add_argument("--seal-notes", action="store_true", help="with --unsealed: also check every sealed program's seal note")
     ap.add_argument("--json", action="store_true", help="one JSON object on stdout; the transcript on stderr")
     ap.add_argument("--dry-run", action="store_true", help="Manager only: print the seal, write nothing")
     return ap

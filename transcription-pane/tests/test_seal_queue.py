@@ -16,7 +16,7 @@ import oc_seal_ledger
 from oc_history_settings import load
 from oc_pins import SessionPins
 from program_cards import ProgramCards
-from seal_queue import SealQueue, RETRY_AFTER
+from seal_queue import SealQueue, SealScan, RETRY_AFTER, NOTES_EVERY
 from universe import UniverseEvidence
 
 
@@ -171,6 +171,31 @@ class Queue(unittest.TestCase):
         assert self.q.status()['entries'] == []
 
 
+class Scan(unittest.TestCase):
+    def test_scan_keeps_the_last_answer_and_checks_seal_notes_hourly(self):
+        now, calls = [5000.0], []
+        answers = [
+            (0, json.dumps({'as_of': 5000, 'programs': [{'core': 'ARCH01', 'status': 'Finished', 'archived': True}],
+                            'seal_notes': [{'core': 'SEAL01', 'state': 'lost'}]}) + '\n', ''),
+            (1, 'Traceback', 'boom'),
+            ('deadline', '', ''),
+            (0, json.dumps({'as_of': 9000, 'programs': [], 'seal_notes': []}), '')]
+
+        def runner(argv, deadline):
+            calls.append(argv)
+            return answers.pop(0)
+        scan = SealScan(runner=runner, clock=lambda: now[0])
+        first = scan.run_once()
+        assert calls[0][:2] == ['nice', '-n'] and calls[0][-3:] == ['--unsealed', '--json', '--seal-notes']
+        assert first['programs'][0]['archived'] is True and first['seal_notes'][0]['state'] == 'lost'
+        assert scan.run_once()['error'] and scan.status()['programs'][0]['core'] == 'ARCH01'   # kept, says why
+        assert '--seal-notes' not in calls[1]
+        assert 'deadline' in scan.run_once()['error']
+        now[0] += NOTES_EVERY
+        last = scan.run_once()
+        assert '--seal-notes' in calls[3] and last['programs'] == [] and last['error'] is None
+
+
 class Route(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -187,6 +212,8 @@ class Route(unittest.TestCase):
         self.httpd.program_cards = self.cards
         self.httpd.session_universe = UniverseEvidence(settings=settings, pins=self.pins, ledger=lambda: self.ledger)
         self.httpd.seal_queue = self.queue
+        self.httpd.seal_scan = SealScan(runner=lambda argv, deadline: (0, json.dumps(
+            {'as_of': 77, 'programs': [{'core': 'ARCH01', 'archived': True}]}), ''))
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
         assert 'ManagerLibrary' not in load().library_dir
 
@@ -212,6 +239,10 @@ class Route(unittest.TestCase):
         status, cards = self.request('/api/program-cards')
         assert status == 200 and [e['state'] for e in cards['seals']['queue']['entries']] == ['done', 'queued']
         assert 'LIVE01' not in cards['seals']['sealed']   # the fake child writes no index line
+        assert cards['seals']['scan_as_of'] is None and 'scan' not in cards['seals']   # the 10 s answer stays small
+        self.httpd.seal_scan.run_once()
+        status, full = self.request('/api/program-seal')
+        assert status == 200 and full['scan']['programs'][0]['archived'] is True and full['scan_as_of'] == 77
         status, answer = self.request('/api/program-seal', 'POST',
                                       {'schemaVersion': 1, 'action': 'unseal', 'via': 'app:phone', 'cores': ['ARCH01']})
         assert status == 200 and answer['unseal'][0]['cancelled']
