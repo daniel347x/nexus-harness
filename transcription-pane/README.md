@@ -481,6 +481,17 @@ close only if the sheet maximized it. **📇 Cards** in the global **⋯** opens
 away ones included: Needs you as whole cards, Running with purpose only, the other two groups as
 one-line cards that expand on a tap. Desktop uses two or three columns; phone uses one.
 Every card has **Keep** (tap again to remove the mark) and **Clear** (unstar, never seal).
+**Sealing from the Manager App.** Every card also has **Seal & clear** (sealed `completed` when its card says done
+with nothing owed, else `stopped`, then unstarred); a card with Owed lines offers **Accept it** (`completed`) or **Just
+stop it** (`stopped`) instead, and the *Finished and forgettable* group has **Seal & clear all N** beside *Clear all N
+forgettable*. A press is queued on the server (*Queued*, with Cancel, then *Sealing…*) and runs `oc.sh seal` there,
+one program at a time; it toasts once on the device that pressed it, *Sealed (stopped) · trims in 7 days*, with
+**Undo** (an Unseal, then the star put back). A sealed program shows **🔒 sealed Oct 28 · stopped · trims from Nov 4**
+on its heading and card. A refusal stays on its program's row in plain words (*Running: … Can't seal while it runs.
+Ask a Manager to stop it.*; *This seal was archived with the program and can't be changed. Star it to keep its
+conversations.*) until its ✕. A Workflowy account refusal, two seals in a row past their 10-minute deadline, or two
+refusals from an unwritable seals Dock pause every seal, with one bar and **Resume**. 📦 History shows the 🔒 marker
+but never Seal or Unseal; to unseal a trimmed program, ask a Manager.
 **Clear all N forgettable** clears exactly the cores shown in that rendered group, even if a
 recommendation changes before the press arrives. Clear → ordinary ★ on restores the
 same whole star entry as ★ off/on. **Undo** also restores their original fields without
@@ -842,7 +853,10 @@ paths and the sections drawing them. The phone steps by tap count; desktop reads
 Global **⋯** holds **⟳ Refresh** and **📇 Cards**; there is no global expand-all.
 Each program keeps **◉** exposed: close everything, then open only the paths to busy or waiting sessions.
 Its right-side **⋯** holds **⊟ Collapse everything**, **⊞ Expand everything**, **auto**, its durable program
-**☆/★**, **📌**, **🔖 Bookmark / Remove bookmark**, the one-line heading toggle and **📇** where a card exists. The same menus work on desktop
+**☆/★**, **📌**, **🔖 Bookmark / Remove bookmark**, the one-line heading toggle, **📇** where a card exists, and the seal
+items: **🔒 Seal** (recorded `stopped`), **✓ Seal and accept** (`completed`, only when its card says done with nothing
+owed), **🔒 Seal again** for a reopened program, or **🔓 Unseal** for a sealed one (*Sealing from the Manager App*,
+under Cards below). The same menus work on desktop
 and phone; phone targets are at least 44 px high. Choices close the menu; Escape or a tap outside dismisses
 it, arrow keys move between its actions, and background list replacement waits while it is open.
 **⊟** closes every expander and quiet bar; reopening shows only the first level. **⊞** opens every descendant
@@ -1138,6 +1152,22 @@ handling; no cross-origin OPTIONS grant; no-store):
   `{schemaVersion:1,cleared:[…]}` and returns `restored` plus `pins`, restoring original fields
   only where no star is currently active (never clobbering newer active edits), and removing
   the restored retained copies. Both use the same-origin JSON policy.
+- `GET /api/program-cards` also carries `seals`: `{sealed: {CORE: {sealed_at, seal, via, outcome}}, reopened: [CORE…],
+  queue, scan_as_of}`, from the Library seal index and the seal queue, never Workflowy. `GET /api/program-seal` answers
+  the same block plus `scan` (the last status scan: every unsealed program's status word, 🗄️ `archived`, `accepts`,
+  `session_stars`, and the hourly `seal_notes` check). `POST /api/program-seal` (same-origin JSON, schema 1) takes
+  `{action:"seal", via:"app:phone"|"app:desktop", items:[{core, outcome:"auto"|"completed"|"stopped", clear_star}],
+  batch?}`, `{action:"unseal", via, cores}` (a seal of that core still queued is cancelled instead),
+  `{action:"cancel", ids | batch}` (entries not yet started), `{action:"resume"}` and `{action:"dismiss", ids}`, and
+  answers the `seals` block. The route never runs the seal script itself: one `SealQueue` worker (`seal_queue.py`)
+  does, one `oc.sh seal … --via app:… --json` child at a time, two seconds apart, each with a 10-minute
+  process-group deadline. The queue lives in the Library (`app-marks/seal-queue.json`, lock
+  `seal-queue.json.lock` under `lock_dir`) and survives a restart: an entry that was running is looked at again ten
+  minutes later (the script looks before it writes). An `account` refusal pauses everything until Resume and nothing
+  is re-sent; two deadlines, or two unwritable-seals-Dock refusals, in a row pause too; an `uncertain` reply runs
+  again after ten minutes; every other refusal stays on its row. A Seal all leaves the History copy to the daily
+  sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json` (nice 19) a minute after start and every
+  `universe_idle_scan_minutes`, with `--seal-notes` hourly, keeping the last answer when one fails.
 - `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
   control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
   same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a

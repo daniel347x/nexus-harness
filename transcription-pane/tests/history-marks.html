@@ -41,7 +41,7 @@
           return response({schemaVersion:1,bookmarks:fx.bookmarks});}
         if(u.pathname==='/api/session-notes')return response({schemaVersion:1,notes:fx.notes});
         if(u.pathname==='/api/showcase')return response({schemaVersion:1,showcase:{}});
-        if(u.pathname==='/api/program-cards')return response({schemaVersion:1,groups:[],card_cores:[]});
+        if(u.pathname==='/api/program-cards')return response({schemaVersion:1,groups:[],card_cores:[],...(fx.seals?{seals:fx.seals}:{})});
         if(u.pathname==='/api/claude/sessions')return response({schemaVersion:1,backend:'claude',status:'complete',sessions:[main],hasMore:false});
         if(u.pathname==='/api/claude/subagents')return response({schemaVersion:1,backend:'claude',status:'complete',sessions:[sub],hasMore:false});
         if(u.pathname==='/api/opencode/programs')return response({schemaVersion:1,backend:'opencode',status:'complete',sessions:[lead,child],observedAt:now});
@@ -150,6 +150,24 @@
         const queued=api.toggleBookmark(key);await api.setView('week');await api.setView('history');release();await queued;
         assert(api.state.bookmarks[key]&&fx.bookmarks[key]&&fx.bookmarks[other].pinned_at===22,'source switches do not cancel find-again marks');
         await api.toggleBookmark(key);delete fx.bookmarks[other];await api.loadBookmarks();
+      });
+      await test(prefix+': no Seal or Unseal in 📦 History; the 🔒 marker stays there, read-only',async()=>{
+        const ld=live.document,head=doc=>doc.querySelector('.program-head[data-anchor="p:MARK01"]'),line=doc=>head(doc)?.parentElement.querySelector(':scope > .program-seal-line');
+        const marker='🔒 sealed Oct 28 · stopped · trims from Nov 4',posts=fx.posts.length,reload=async()=>{
+          await live.api.loadProgramCards();await api.loadProgramCards();live.api.inventory(true);api.inventory(true);await sleep(30);};
+        try {
+          fx.seals={sealed:{MARK01:{sealed_at:Date.UTC(2026,9,28,12),seal:'[ap:SEALMK]',via:'app:desktop',outcome:'stopped'}},reopened:[],scan_as_of:null,
+            queue:{paused:{class:'account',at:Date.now()/1000,message:'Seals are paused: fixture'},as_of:Date.now()/1000,
+              entries:[{id:'refusal1',core:'MARK01',action:'seal',via:'app:desktop',outcome:'stopped',batch:null,state:'refused',message:'Refused for the fixture',reply:null}]}};
+          await reload();
+          assert(head(ld).querySelector('[data-seal-action="program-unseal"]')&&line(ld)?.querySelector('.program-seal-refusal .program-seal-dismiss')&&ld.getElementById('sessions-seal-paused'),'live: Unseal, the refusal row and the paused bar');
+          assert(!d.querySelector('[data-seal-action]'),'History offers no Seal, Unseal, Cancel, ✕ or Resume');
+          assert(line(d)?.querySelector('.program-seal-marker')?.textContent===marker&&line(ld).querySelector('.program-seal-marker').textContent===marker,'the same read-only marker in both');
+          assert(!line(d).querySelector('.program-seal-refusal')&&!d.querySelector('.program-seal-paused'),'no refusal row or paused bar in History');
+          assert(fx.posts.length===posts,'nothing written');
+        } finally {fx.seals=null;}
+        await reload();
+        assert(!ld.querySelector('.program-seal-line,[data-seal-action]')&&!ld.getElementById('sessions-seal-paused'),'a server without seals shows no seal control');
       });
     }
     assert(!marksFixture.errors.length,marksFixture.errors.join(' | '));

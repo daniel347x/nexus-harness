@@ -212,7 +212,7 @@ oc.sh seal ‹program› [--via manager|app:phone|app:desktop] [--outcome comple
                      [--clear-star] [--no-archive] [--json] [--dry-run]
 oc.sh seal ‹program› --reopen [--via …] [--authority TEXT] [--session NNN] [--json]
 oc.sh seal ‹program› --root-missing --authority TEXT [--outcome …] [--json]      (Manager only)
-oc.sh seal --unsealed [--under ‹handle› …] [--json]                               (read-only)
+oc.sh seal --unsealed [--under ‹handle› …] [--seal-notes] [--json]              (read-only)
 ```
 
 - **`--via`**: `manager` (default) needs `--authority` and keeps the
@@ -230,7 +230,8 @@ oc.sh seal --unsealed [--under ‹handle› …] [--json]                       
   program whose root is in neither Workflowy nor any archive, into the seals
   Dock. **`--unsealed`** lists unsealed programs and their status; `--under`
   keeps those beneath the given handles and warns when the seals Dock is
-  beneath one. **`--json`** prints one JSON object on stdout and the human
+  beneath one; `--seal-notes` also checks every sealed program's seal note (the
+  Manager App's hourly check). **`--json`** prints one JSON object on stdout and the human
   transcript on stderr.
 
 **JSON reply** (seal and reopen, schema 1): `action`, `core`, `program`,
@@ -241,7 +242,7 @@ oc.sh seal --unsealed [--under ‹handle› …] [--json]                       
 `star`), `warnings`, `notes`, `refusal` (`{class, message}` or null), `star`
 (`{key, entry}` for Undo, or null) and `message` (one plain line for a toast).
 `--unsealed --json` answers `{schema, action: "list", ok, as_of, programs,
-warnings}`.
+warnings}`, plus `seal_notes` with `--seal-notes`.
 
 **Refusal classes:** `running` (nothing written) · `unreadable` (root in no
 store, or the seal note the index names unreadable) · `transient` (Workflowy,

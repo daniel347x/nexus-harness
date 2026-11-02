@@ -462,3 +462,17 @@ def test_transition_edit_appends_at_the_end_of_the_list():
     block = yaml.safe_load(new.split('```yaml\n', 1)[1].split('```', 1)[0])['program_seal']
     assert block['state'] == 'reopened' and block['transitions'][-1]['to'] == 'reopened'
     assert block['transitions'][-1]['authority'] == "a 'b'"
+
+
+def test_unsealed_listing_with_seal_notes_is_read_only(env, capsys, monkeypatch):
+    async def listing(wf, under, seals_dock=None):
+        return {'schema': 1, 'action': 'list', 'ok': True, 'as_of': 1, 'programs': [], 'warnings': []}
+
+    async def notes(entries, wf):
+        return [{'core': core, 'state': 'ok'} for core in entries]
+    monkeypatch.setattr(oc_seal.oc_seal_status, 'unsealed', listing)
+    monkeypatch.setattr(oc_seal.oc_seal_status, 'seal_notes', notes)
+    oc_seal_ledger.append(CORE, 1, '[ap:SEAL01]', 'oc_seal')
+    args = oc_seal.parser().parse_args(['--unsealed', '--seal-notes', '--json'])
+    assert asyncio.run(oc_seal.run(args)) == 0
+    assert reply(capsys)['seal_notes'] == [{'core': CORE, 'state': 'ok'}] and env.wf.writes == []

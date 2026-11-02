@@ -144,6 +144,7 @@ async def scan(cores, wf, *, cards=None, live=None, latest=None, clock=time.time
             'kind': (parsed or {}).get('kind') or (card or {}).get('kind'),
             'status': POINTER_NO_LINE if finish else word, 'word': word,
             'finished': word == FINISHED, 'finish': finish,
+            'accepts': card_verdict(card) == 'done' and not ((card or {}).get('owed') or {}).get('items'),
             'reopened': bool(line and line.get('state') == 'reopened'),
             'archived': root['archived'], 'pointer': (parsed or {}).get('pointer'),
             'parent_id': root.get('parent_id'), 'owed': ((card or {}).get('owed') or {}).get('items') or [],
@@ -235,6 +236,33 @@ def known_cores() -> set[str]:
     return {core for core in cores if isinstance(core, str) and re.fullmatch(r'[A-Z0-9]{6}', core)}
 
 
+def session_star_counts(cores) -> dict[str, int]:
+    """{core: how many of its conversations carry a session ★} from the star store and History's session keys.
+    A session ★ does not hold trimming, so Seal all's preview names these (gap 2)."""
+    import oc_history_settings
+    try:
+        from oc_pins import SessionPins
+        starred = {key[len('session:'):] for key in SessionPins().all() if key.startswith('session:')}
+    except Exception:  # noqa: BLE001
+        return {}
+    if not starred:
+        return {}
+    counts: dict[str, int] = {}
+    try:
+        import oc_history
+        con = oc_history.open_archive(oc_history_settings.load().archive_path, readonly=True)
+        try:
+            wanted = set(cores)
+            for key, core in con.execute('SELECT key, program_core FROM sessions WHERE program_core IS NOT NULL'):
+                if core in wanted and key in starred:
+                    counts[core] = counts.get(core, 0) + 1
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001 — no archive: no counts, never a failure
+        return {}
+    return counts
+
+
 async def ancestors_of(wf, parent_id: str | None, memo: dict, limit: int = 12) -> list[str]:
     """Ancestor ids, nearest first, by cached depth-0 reads (memoized; archived parents answered too)."""
     chain = []
@@ -251,7 +279,7 @@ async def ancestors_of(wf, parent_id: str | None, memo: dict, limit: int = 12) -
 #   id=opc-history@oc_seal_status.unsealed,
 #   slice_labels=opc-history,
 #   kind=ast,
-#   comment=oc.sh seal --unsealed: every program the Library knows minus the sealed index, scanned for status; --under keeps roots beneath the given handles (resolved by cached reads) and warns when the seals Dock sits beneath one, since an export would take every archived program's seal with it.,
+#   comment=oc.sh seal --unsealed: every program the Library knows minus the sealed index, scanned for status, each row with its session ★ count (Seal all's preview); --under keeps roots beneath the given handles (resolved by cached reads) and warns when the seals Dock sits beneath one, since an export would take every archived program's seal with it.,
 # ]
 async def unsealed(wf, under=(), *, seals_dock=None) -> dict:
     """The listing's JSON: {schema, action: list, ok, as_of, programs, warnings}."""
@@ -259,6 +287,9 @@ async def unsealed(wf, under=(), *, seals_dock=None) -> dict:
     cores = sorted(known_cores() - set(oc_seal_ledger.read()))
     cards = ProgramCards().all(cores)
     rows = await scan(cores, wf, cards=cards)
+    stars = session_star_counts(cores)
+    for row in rows:
+        row['session_stars'] = stars.get(row['core'], 0)
     warnings = []
     if under:
         memo: dict = {}

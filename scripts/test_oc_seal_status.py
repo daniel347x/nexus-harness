@@ -102,3 +102,24 @@ def test_unsealed_listing_under_a_block_warns_about_the_seals_dock(monkeypatch):
     assert data['programs'][0]['status'] == 'Halted' and data['programs'][0]['archived'] is True
     assert any('Seals of archived programs' in w for w in data['warnings'])
     assert not asyncio.run(st.unsealed(wf, ['SESS300'], seals_dock='DOCK'))['warnings']
+
+
+def test_accepts_and_session_star_counts(monkeypatch):
+    wf = Cache({'[ap:FULL01]': ('f', FULL_ROOT, None, False)})
+    card = {'result': {'state': 'done', 'at': 1}, 'owed': {'items': []}}
+    row = asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': card}, latest={}))[0]
+    assert row['accepts'] is True
+    owing = {**card, 'owed': {'items': ['Dan: look']}}
+    assert asyncio.run(st.scan(['FULL01'], wf, cards={'FULL01': owing}, latest={}))[0]['accepts'] is False
+    import sqlite3
+    import oc_history
+    from oc_pins import SessionPins
+    con = sqlite3.connect(':memory:')
+    con.execute('CREATE TABLE sessions (key TEXT, program_core TEXT)')
+    con.executemany('INSERT INTO sessions VALUES (?, ?)', (
+        ('claude:cc-00000000-0000-0000-0000-000000000001', 'FULL01'),
+        ('claude:cc-00000000-0000-0000-0000-000000000002', 'FULL01'), ('opencode:ses_abc', 'OTHER1')))
+    monkeypatch.setattr(oc_history, 'open_archive', lambda path, readonly=False: con)
+    SessionPins().set('session:claude:cc-00000000-0000-0000-0000-000000000001')
+    SessionPins().set('session:opencode:ses_abc')
+    assert st.session_star_counts(['FULL01']) == {'FULL01': 1}
