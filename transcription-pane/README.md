@@ -110,6 +110,13 @@ the same holds forward (scrolling to the bottom, ↓, **Load later messages**). 
 five quick clicks are five moves, in order. ⤒ First reopens the conversation at its first page
 (paused) and lands on its first message; Following resumes only at the true newest turn. **Following lit always means pinned to
 the last pixel**: every growth path pins, and a one-second check re-pins anything else.
+**A change of the conversation column's width keeps what was being read:** a pane closed or opened, a divider dragged, the window
+resized and the column shown again are one event. Not Following, the line in the middle of the view stays in the middle
+(`readingPoint`, on the Programs list's rule: remembered on every scroll and content change, put back by the ResizeObserver
+before paint, when the width changed and only then). The middle because going wider everything on screen still fits around
+it, going narrower it is what stays, and it is where Show in conversation centres a row; the row's innermost block and how far
+down it the middle falls, so a row taller than the view keeps its line. The very top stays the top and the very end the end.
+The restore is the viewer's own scroll: it never pauses or resumes Following and never loads a page. Following is untouched.
 **One contiguous run, never a silent gap (round 9b).** Every page row carries its position (`seq`) and
 the viewer keeps exactly one contiguous run of rows: a row is mounted only where it extends either end,
 and over the 200-event bound rows leave from an end only (following: the oldest; paused: the oldest above
@@ -4269,6 +4276,12 @@ reversed Manager row click on both backends, with its fold chip, role filters, H
 the offer agreeing with Programs' newest Manager, the same button surviving a real mouse press across
 repaints, Enter/Space, the normal selected bar and the offer returning. Both backends' clicks reach the
 actual parent editor's validated Send / Refine target; named screenshots accompany its CDP receipt.
+`conversation-width` runs the actual editor, sessions page, toggles and `item-stars.js` in real time (a ResizeObserver needs real
+frames, which virtual time does not give) with a real mouse: Show in a squeezed conversation with ★ Starred then closed, and
+reopened, a divider drag at every step, the window resized, a row taller than the view, a tool bar deep in its row, a row
+repainted under the reading position, Following pinned through all of it, a pause staying a pause and no page loaded just after
+a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width, and
+Show with the column hidden.
 `sidebar-sections` checks the eight section options on both real selects, full trees and filtered
 Running now/Pinned, ordinary leading and starred chronological home stubs, section folds, paging,
 active-only and compact/one-line headings. Focused `section filters:` Node cases also cover every

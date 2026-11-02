@@ -1,6 +1,6 @@
 // Windows Node + isolated Chrome CDP for a suite that needs REAL browser mouse input: a redraw between button-down
 // and button-up must be shown not to swallow the click (a scripted .click() would never model the browser's target
-// loss). The fixture asks with window.mouseRequest {action:'move'|'press'|'release', x, y, token} in page pixels;
+// loss). The fixture asks with window.mouseRequest {action:'move'|'drag'|'press'|'release', x, y, token} in page pixels;
 // this dispatches that real MouseEvent and sets window.mouseApplied=token. Called by run_browser_checks.py; all page
 // IO is the inert fixture server, never the production pane. The empty-Manager offer also asks for native keyboard
 // activation (keyRequest) and named screenshots (shotRequest), so its repaint, focus and appearance are real browser facts.
@@ -14,6 +14,7 @@ function call(method,params={}){return new Promise((resolve,reject)=>{const id=+
 async function evaluate(expression){const r=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result?.value;}
 async function mouse({action,x,y}){
   if(action==='move')return call('Input.dispatchMouseEvent',{type:'mouseMoved',x,y,button:'none',buttons:0});
+  if(action==='drag')return call('Input.dispatchMouseEvent',{type:'mouseMoved',x,y,button:'left',buttons:1});
   if(action==='press')return call('Input.dispatchMouseEvent',{type:'mousePressed',x,y,button:'left',buttons:1,clickCount:1});
   if(action==='release')return call('Input.dispatchMouseEvent',{type:'mouseReleased',x,y,button:'left',buttons:0,clickCount:1});
   throw Error('unknown mouse action '+action);

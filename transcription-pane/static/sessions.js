@@ -98,7 +98,7 @@
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
-      follow:true, followPaused:false, selectionPause:false, scrollIntent:0, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
+      follow:true, followPaused:false, selectionPause:false, scrollIntent:0, reading:null, readingWidth:0, readingOwnTop:null, expanded:new Set(), collapsed:new Set(), childCache:new Map(),
       activity:new Map(), subagentActivity:new Map(), agents:new Map(), runs:new Map(), groupClosed:new Set(storedList(GROUPS_CLOSED)), activityHidden:false, parentLive:null, parentLiveAt:0,
       oc:{rows:[],status:'loading',error:null,stale:false}, ocBusy:false, ocGeneration:0, ocAbort:null, ocNextPoll:0, glances:new Map(), glanceBusy:new Set(), glancePolling:false, glanceNextPoll:0, glanceLarge:null, ocTurns:new Map(), lineageOpen:storedPairs(LINEAGE_OPEN), foldOpen:new Map(), nativeAll:new Set(),
       ocActivity:null, ocActivityBusy:false, ocActivityNextPoll:0, ocActivityAgain:false,
@@ -2160,7 +2160,7 @@
     //   id=opc-pane@desktopShowTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=View's conversation-turn root and the rounds panel keep their positional jump; the ★ list supplies a position freshly resolved by key in this exact reader. Show the conversation pane read-only for stars, read the located window if needed, and page through it without a key-search page cap; only the stamped message or call can flash, never a neighbour or an Inspect. Send targeting and drafts stay untouched.,
+    //   comment=View's conversation-turn root and the rounds panel keep their positional jump; the ★ list supplies a position freshly resolved by key in this exact reader. Show the conversation pane read-only for stars, read the located window if needed, and page through it without a key-search page cap; only the stamped message or call can flash, never a neighbour or an Inspect. The row it centres becomes the conversation's remembered reading position at once (readingPoint), so a column shown or resized in the same frame keeps Show's place, not the one from before it. Send targeting and drafts stay untouched.,
     // ]
     async function showTurn(turn) {
       const d=turn?.session?.descriptor;if(sidebarOnly || !d || typeof d.identity!=='string' || !Number.isSafeInteger(turn.seq))return false;
@@ -2195,6 +2195,7 @@
       if(state.follow)setFollow(false,{byScroll:true});
       const viewport=$('history-viewport'),r=target.getBoundingClientRect(),v=viewport.getBoundingClientRect();
       viewport.scrollTop+=r.top-v.top-Math.max(8,(viewport.clientHeight-Math.min(r.height,viewport.clientHeight))/2);
+      state.readingWidth=viewport.clientWidth;rememberReading(); // what is being read now, at whatever width it landed (a column revealed above)
       target.classList.remove('reveal-flash');void target.offsetWidth;target.classList.add('reveal-flash');
       setTimeout(()=>target.classList.remove('reveal-flash'),2600);
       return true;
@@ -4860,12 +4861,68 @@
       else if(cursor)q.set('cursor',cursor);else if(state.leaf)q.set('leafRef',state.leaf);
       return '/api/claude/events?'+q;
     }
+    const READING_BLOCKS='p,li,pre,table,blockquote,h1,h2,h3,h4,h5,h6,summary,.event-label,.tool-bar';
+    function viewMiddle(v) { return v.getBoundingClientRect().top+v.clientTop+v.clientHeight/2; }
     function anchor() {
       const viewport=$('history-viewport'), top=viewport.getBoundingClientRect().top;
       for(const key of state.order){const row=state.rows.get(key);if(!row.node.hidden && row.node.getBoundingClientRect().bottom>top)return {key,y:row.node.getBoundingClientRect().top};}
       return null;
     }
     function restoreAnchor(saved) { const row=saved&&state.rows.get(saved.key); if(row)$('history-viewport').scrollTop+=row.node.getBoundingClientRect().top-saved.y; }
+    // @beacon[
+    //   id=opc-pane@readingPoint,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The conversation's reading position for a change of width, which arrives unannounced (a pane closed or opened, a divider dragged, the window resized): the Programs list's rule (listAnchor, rememberList, restoreList), remembered on every scroll and content change, put back before paint by the ResizeObserver only when the column's width changed (readingResized). The point is the middle of the view, the one place held in both directions and the place Show centres: going wider everything on screen still fits around it, going narrower it is what stays. It is the innermost block there and the row around it (a repainted row's block is gone), each with how far down it the middle falls, so a row taller than the view holds its line. The two ends hold themselves: the very top keeps nothing, the very end stays the end. Not used while Following, which stays pinned.,
+    // ]
+    function readingPoint() {
+      const v=$('history-viewport');
+      if(!(v.scrollTop>0))return null;
+      if(v.scrollHeight-v.scrollTop-v.clientHeight<1)return {end:true};
+      const y=viewMiddle(v),row=[...$('history-events').children].find(n=>{const r=n.getBoundingClientRect();return r.height>0 && r.bottom>y;});
+      if(!row)return null;
+      let block=row;  // the innermost block on that line (a deeper block comes later in document order), else the next one down
+      for(const n of row.querySelectorAll(READING_BLOCKS)){
+        const r=n.getBoundingClientRect();if(!r.height || r.bottom<=y)continue;
+        if(r.top>y){if(block===row)block=n;break;}
+        block=n;
+      }
+      const at=node=>{const r=node.getBoundingClientRect();return {node,fraction:Math.max(0,(y-r.top)/r.height)};};
+      return {holds:[at(block),at(row)]};
+    }
+    // Remembered while the conversation is on screen (a hidden one keeps the last for when it shows again).
+    function rememberReading() { if($('history-viewport').clientHeight)state.reading=readingPoint(); }
+    // The first hold still drawn goes back to the middle, in whole pixels (WebKit drops a scroll position's fraction).
+    // The memory itself stays until Dan next scrolls, so a drag's many steps start from what he read, never from a rounding.
+    function restoreReading() {
+      const v=$('history-viewport'),saved=state.reading;
+      if(!saved)return false;
+      if(saved.end)v.scrollTop=v.scrollHeight;
+      else {
+        const hold=saved.holds.find(h=>h.node.isConnected && h.node.getBoundingClientRect().height);
+        if(!hold)return false;
+        const r=hold.node.getBoundingClientRect(),move=Math.round(r.top+hold.fraction*r.height-viewMiddle(v));
+        if(move)v.scrollTop+=move;
+      }
+      state.readingOwnTop=v.scrollTop;  // also unmoved: the browser's clamp may have got there first, its scroll event still to come
+      return true;
+    }
+    // The ResizeObserver's half: a new width puts the place back, anything else (rows growing, a new height) only remembers it.
+    // A hidden conversation counts as width 0, so it comes back through the restore: its scroller was gone with its box.
+    function readingResized() {
+      const v=$('history-viewport'),width=v.clientHeight?v.clientWidth:0,moved=width!==state.readingWidth;
+      state.readingWidth=width;
+      if(width && !(moved && !state.follow && restoreReading()))rememberReading();
+    }
+    // The scroll listener's half: false for a scroll that says nothing about Dan's reading, the restore's own write or a layout
+    // the observer has not seen yet (the browser clamping a shrunken scroller), which must not replace the memory the observer
+    // is about to use, resume Following or load a page.
+    function readingScrolled() {
+      const v=$('history-viewport'),own=state.readingOwnTop!==null && Math.abs(v.scrollTop-state.readingOwnTop)<1;
+      state.readingOwnTop=null;
+      if(own || v.clientWidth!==state.readingWidth)return false;
+      rememberReading();return true;
+    }
     function atLatest() {const v=$('history-viewport');return v.scrollHeight-v.scrollTop-v.clientHeight<24;}
     function stickToLatest() {const v=$('history-viewport');v.scrollTop=v.scrollHeight;}
     // The one follow invariant: "Following" lit means pinned to the last pixel. Every path that
@@ -6622,12 +6679,13 @@
       // The view changes height when the expander opens or the window resizes: keep following.
       // So does the content itself: any growth (a new row, a streaming row, a subagent group
       // gaining entries, a disclosure opening) re-pins while following, whatever path caused it.
-      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();});
+      // Not following, a new width keeps what was being read (readingPoint); nothing else moves.
+      if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();readingResized();});
         observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
         // The floating Rounds pill (and the notes badge) follows every scroll, the viewer's own included (a few unseen rows measured).
         const note=state.roundsNote;latestBadge();if(state.roundsNote!==note)ribbon();
-        if(Date.now()-state.scrollIntent>1500)return;
+        if(!readingScrolled() || Date.now()-state.scrollIntent>1500)return;
         const at=atLatest();
         if(state.follow && !at)setFollow(false,{byScroll:true});
         else if(!state.follow && state.selectionPause && !at){state.selectionPause=false;ribbon();} // now a reading pause
