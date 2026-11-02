@@ -220,7 +220,7 @@ def quiescence(rows: list[dict], program: str) -> tuple[bool, list[str], list[st
 #   id=oc_seal@claude_quiescence,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seal quiescence from every Claude summary through the shared page reader with old-host fallback: program members and their helpers must be quiet; busy and background waits and scheduled recovery or unknown ownership block, and so does a silent host.,
+#   comment=Seal quiescence from explicitly all-time Claude summaries through the shared page reader with old-host fallback: program members and their helpers must be quiet; busy and background waits and scheduled recovery or unknown ownership block, and so does a silent host.,
 # ]
 def claude_quiescence(rows: list[dict], program: str, program_ids: set) -> tuple[list[str], list[str]]:
     """→ (notes, blockers) for the program's Claude Code sessions OTHER than its registry rows (those are checked one by
@@ -237,7 +237,7 @@ def claude_quiescence(rows: list[dict], program: str, program_ids: set) -> tuple
     blockers: list[str] = []
     try:
         host = oc_claude.connect(require_seats=False)
-        records = list_all(host.call, summary=True)  # every record: a program may outlive the list window
+        records = list_all(host.call, all=True, summary=True)  # every record: a program may outlive the list window
     except oc_backend.SeatError as e:
         if e.exit_code == oc_backend.EXIT_NO_HOST and not oc_backend.host_socket().exists():
             notes.append("no Claude host (no socket file): no Claude Code session can exist")

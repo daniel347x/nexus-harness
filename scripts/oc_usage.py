@@ -743,10 +743,11 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
 def claude_frame_line(rows: list[dict] | None = None, account: dict | None = None) -> str | None:
     """Fallback: the host's newest native rate-limit frame for the account named (default: the SELECTED one; an
     explicit read names any enrolled account), or None when the host is unreachable. Frames of any other account are
-    never printed as the current quota."""
+    never printed as the current quota. The default-window list consumes every page with old-host fallback."""
     try:
         from oc_backend import connect, quota_line, quota_snapshot
-        rows = connect(require_seats=False).call("list") if rows is None else rows
+        from claude_headless.client import list_all
+        rows = list_all(connect(require_seats=False).call) if rows is None else rows
         return quota_line(quota_snapshot(rows, account=account))
     except Exception:  # noqa: BLE001
         return None

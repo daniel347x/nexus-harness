@@ -477,9 +477,10 @@ def _host_refused_busy(e: oc_backend.SeatError) -> bool:
 
 
 def claude_quota(host, record) -> str:
-    """This generation's quota, not the selector; an ended generation is explicitly historical."""
+    """This generation's quota over every default-window page; an ended generation is explicitly historical."""
     try:
-        line = oc_backend.quota_line(oc_backend.quota_snapshot(host.call("list"),
+        from claude_headless.client import list_all
+        line = oc_backend.quota_line(oc_backend.quota_snapshot(list_all(host.call),
                                                              account=oc_claude.process_account(record)))
         return line + (' · last generation (resume uses the new-work default)' if record.get('owner') == 'gone' else '')
     except oc_backend.SeatError:

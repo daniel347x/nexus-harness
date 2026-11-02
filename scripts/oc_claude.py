@@ -557,7 +557,7 @@ def known_window(host: HostConnection, model: str, record: dict | None = None) -
     from claude_headless.controls import compare_model
     rows = [record or {}]
     try:
-        rows += list_all(host.call)
+        rows += list_all(host.call, all=True)
     except SeatError:
         pass
     for row in rows:
@@ -954,10 +954,10 @@ def process_account(record: dict) -> dict:
 
 
 def _quota(host: HostConnection, record: dict | None = None) -> str:
-    """A generation's own quota; generic socket observers explicitly label the new-work default."""
+    """A generation's own quota over every default-window page; socket observers label the new-work default."""
     try:
         account = process_account(record) if record is not None else selected_account()
-        line = quota_line(quota_snapshot(host.call("list"), account=account))
+        line = quota_line(quota_snapshot(list_all(host.call), account=account))
         return line if record is not None else 'default for new work (not a process reading): ' + line
     except SeatError:
         return "🔋 Max quota: unavailable"
@@ -1274,7 +1274,7 @@ def session_row(record: dict) -> dict:
 def sessions_on_socket(socket: str, *, host: HostConnection | None = None) -> list[dict]:
     host = host or connect(require_seats=False)
     # "Ever started": every record on the socket, at any age (the default list is two weeks plus live/busy).
-    rows = [session_row(r) for r in list_all(host.call, socket=socket) if same_socket(r.get("socket"), socket)]
+    rows = [session_row(r) for r in list_all(host.call, all=True, socket=socket) if same_socket(r.get("socket"), socket)]
     return sorted(rows, key=lambda r: r.get("created") or 0, reverse=True)
 
 
@@ -1282,7 +1282,7 @@ def sessions_on_socket(socket: str, *, host: HostConnection | None = None) -> li
 #   id=oc-claude@busy_on_socket,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=The one-session-per-socket guard's Claude half → (known, busy rows); a scheduled recovery or unknown ownership counts as busy; no host socket file at all = known and empty.,
+#   comment=The one-session-per-socket guard's Claude half → (known, busy rows) from every default-window page, with old-host array fallback; scheduled recovery or unknown ownership counts as busy; no socket file = known and empty.,
 # ]
 def busy_on_socket(socket: str, *, host: HostConnection | None = None) -> tuple[bool, list[dict]]:
     """(status known?, busy Claude sessions on this socket). No host socket file at all: (True, []) — no Claude session
@@ -1295,7 +1295,7 @@ def busy_on_socket(socket: str, *, host: HostConnection | None = None) -> tuple[
                 return True, []
             return False, []
     try:
-        rows = host.call("list")
+        rows = list_all(host.call)
     except SeatError:
         return False, []
     return True, [session_row(r) for r in rows if same_socket(r.get("socket"), socket)
@@ -1530,7 +1530,7 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_DONE
         if a.cmd == "quota":
             host = connect(require_seats=False)
-            rows = host.call("list")
+            rows = list_all(host.call)
             print(quota_line(quota_snapshot(rows)))
             busy = [r for r in rows if r.get("role") != "Manager" and seat_busy(r)]
             settings = load_settings()

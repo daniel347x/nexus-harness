@@ -19,10 +19,10 @@ def unpack(response):
 
 
 def _list_requests(params):
-    """One paging/fallback state machine shared by sync and async transports."""
+    """One paging/fallback state machine; preserve the caller's exact list selection."""
     cursor, seen, records = None, set(), []
     while True:
-        reply = yield {**params, 'all': True, 'paged': True, 'cursor': cursor}
+        reply = yield {**params, 'paged': True, 'cursor': cursor}
         if isinstance(reply, list):
             if cursor is not None:
                 raise HostError('list reply changed format during enumeration')
@@ -44,10 +44,10 @@ def _list_requests(params):
 #   id=opc@list_all,
 #   slice_labels=opc-claude-restart,opc-claude-seats,
 #   kind=ast,
-#   comment=Every host record through one caller-supplied transport: consume byte-bounded list pages or accept an old host's one complete array; shape-detect anew for each enumeration with no cached capability or retry. Repeated or malformed continuations fail rather than loop; async callers share the same state machine through alist_all.,
+#   comment=Every page of the caller's exact host-list selection: default window or explicit window/ids/programs/live/socket; all=True alone widens to all time. Consume byte-bounded pages or accept an old host's one complete array; shape-detect each enumeration without capability caching or retry. Async alist_all shares the state machine.,
 # ]
 def list_all(call, **params):
-    """Enumerate through Client.call, HostConnection.call or the pane's budgeted call adapter."""
+    """Read every selected page through any call adapter; pass all=True for an unwindowed inventory."""
     requests = _list_requests(params)
     request = next(requests)
     while True:

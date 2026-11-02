@@ -248,7 +248,7 @@ def claude_records(host: "oc_backend.HostConnection | None", *, required: bool) 
     try:
         from claude_headless.client import list_all
         host = host or oc_claude.connect(require_seats=required)
-        return host, {r.get("execution_id"): r for r in list_all(host.call)}, None  # every record: registry ids and title clashes
+        return host, {r.get("execution_id"): r for r in list_all(host.call, all=True)}, None  # every record: registry ids and title clashes
     except oc_backend.SeatError as e:
         if required:
             raise

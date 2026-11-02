@@ -1117,7 +1117,7 @@ def other_busy_conductors(rows: list[dict], live_row: dict | None, by_id: dict, 
     if any(row_backend(x) == "claude" for x in others):
         try:
             from claude_headless.client import list_all
-            records = {rec.get("execution_id"): rec for rec in list_all(oc_claude.connect(require_seats=False).call)}
+            records = {rec.get("execution_id"): rec for rec in list_all(oc_claude.connect(require_seats=False).call, all=True)}
         except oc_backend.SeatError as e:
             if not oc_backend.host_socket().exists():
                 records = {}

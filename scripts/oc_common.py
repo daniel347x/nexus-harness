@@ -301,7 +301,7 @@ def claude_live_checker():
             from claude_headless.client import list_all
             try:
                 host = oc_claude.connect(require_seats=False)
-                known["ids"] = {r.get("execution_id") for r in list_all(host.call, summary=True)}
+                known["ids"] = {r.get("execution_id") for r in list_all(host.call, all=True, summary=True)}
             except oc_backend.SeatError:
                 known["ids"] = set() if not oc_backend.host_socket().exists() else None
         return True if known["ids"] is None else sid in known["ids"]

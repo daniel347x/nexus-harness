@@ -23,7 +23,7 @@ def packet_size(page):
 
 def enumerate_view(rows, **params):
     from claude_headless.client import list_all
-    return list_all(lambda method, **request: list_view(rows, request), **params)
+    return list_all(lambda method, **request: list_view(rows, request), all=True, **params)
 
 
 def test_pages_cross_a_boundary_without_changing_full_or_summary_selection():
@@ -40,11 +40,11 @@ def test_pages_cross_a_boundary_without_changing_full_or_summary_selection():
 def test_every_reply_fits_exact_utf8_wire_envelope_near_the_limit():
     rows = [record(n, label='漢🙂\\\n' * (20 + n)) for n in range(1, 15)]
     params = {'all': True, 'paged': True, 'limit': 100}
-    first = list_view(rows, {**params, 'limit': 2})
+    first = list_view(rows, {**params, 'limit': 2}, now=100)
     budget = packet_size(first)  # Exact boundary: two rows and the nonterminal cursor just fit.
     pages, answered = [], []
     while True:
-        page = list_view(rows, params, ipc_limit=budget)
+        page = list_view(rows, params, now=100, ipc_limit=budget)
         assert packet_size(page) <= budget
         pages.append(page)
         answered.extend(page['records'])
@@ -125,7 +125,7 @@ def test_new_client_old_host_uses_one_list_and_returns_the_original_array():
         calls.append((method, params))
         assert method == 'list' and params['all'] is True
         return rows  # Old list_view ignores unknown paging parameters.
-    assert list_all(old_host, summary=True) is rows
+    assert list_all(old_host, all=True, summary=True) is rows
     assert len(calls) == 1  # No health read, no retry or second list.
 
 
@@ -135,11 +135,11 @@ def test_detection_is_not_cached_when_the_same_client_talks_to_a_replacement():
     def call(method, **params):
         calls.append(method)
         return list_view(rows, params) if new[0] else rows
-    assert list_all(call, limit=2) == rows and calls == ['list']
+    assert list_all(call, all=True, limit=2) == rows and calls == ['list']
     new[0] = True  # Same object/socket path, replaced host process.
-    assert list_all(call, limit=2) == rows and calls == ['list'] * 4
+    assert list_all(call, all=True, limit=2) == rows and calls == ['list'] * 4
     new[0] = False
-    assert list_all(call, limit=2) is rows and calls == ['list'] * 5
+    assert list_all(call, all=True, limit=2) is rows and calls == ['list'] * 5
 
 
 @pytest.mark.parametrize('reply', [None, {}, {'records': [], 'has_more': True, 'cursor': 'x'},
@@ -166,8 +166,8 @@ def test_async_reader_has_the_same_paging_and_old_host_fallback():
             return list_view(rows, params)
         async def old_host(method, **params):
             return rows
-        assert await alist_all(new_host, limit=2) == rows
-        assert await alist_all(old_host) is rows
+        assert await alist_all(new_host, all=True, limit=2) == rows
+        assert await alist_all(old_host, all=True) is rows
     asyncio.run(scenario())
 
 
@@ -185,8 +185,8 @@ def test_real_isolated_wire_sync_and_async_clients_read_more_than_one_reply(tmp_
         try:
             await until(lambda: host.socket_path.exists())
             client = Client(host.socket_path)
-            assert len(await alist_all(client.acall)) == len(rows)
-            assert len(await asyncio.to_thread(list_all, client.call, summary=True)) == len(rows)
+            assert len(await alist_all(client.acall, all=True)) == len(rows)
+            assert len(await asyncio.to_thread(list_all, client.call, all=True, summary=True)) == len(rows)
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())

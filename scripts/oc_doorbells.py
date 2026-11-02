@@ -751,7 +751,7 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 #   id=oc-doorbells@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only doorbell inventory for BOTH Manager kinds: all Claude summaries through the shared page reader (one array on old hosts; absence never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing Manager selectors and re-arm commands retain explicit unknowns; never registers waits or controls anything.,
+#   comment=Read-only doorbell inventory for BOTH Manager kinds: explicitly all-time Claude summaries through the shared page reader (one array on old hosts; absence never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing selectors and re-arm commands retain explicit unknowns; never registers waits or controls anything.,
 # ]
 def main(argv=None, *, environ=None):
     parser = argparse.ArgumentParser(prog="oc.sh doorbells", description=__doc__)
@@ -769,7 +769,7 @@ def main(argv=None, *, environ=None):
         try:
             from claude_headless.client import list_all
             host = oc_backend.connect(env.get("CC_CONTEXT_HOST_SOCKET") or None, require_seats=False)
-            records = list_all(host.call, summary=True)
+            records = list_all(host.call, all=True, summary=True)
         except (oc_backend.SeatError, OSError) as e:
             asking = calling_runtime(env, runtime)
             explicit_claude = bool(args.manager) and not str(args.manager).strip().startswith("ses_")

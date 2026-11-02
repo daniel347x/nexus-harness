@@ -98,7 +98,7 @@ def status_token(phase: str, reasons: list[str]) -> str | None:
 #   id=oc-claude-view@inventory,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Every Claude host record as an OpenCode-shaped session plus the live-status map (busy · bg-wait · starting · recovering · unknown via seat_phase) through the shared summary page reader with old-host fallback; an unreachable host is ok False with a note, never "no Claude sessions".,
+#   comment=Every Claude host record with explicit all=True as an OpenCode-shaped session plus the live-status map (busy · bg-wait · starting · recovering · unknown via seat_phase) through the shared summary page reader with old-host fallback; an unreachable host is ok False with a note, never "no Claude sessions".,
 # ]
 def inventory(host=None) -> dict:
     """{"ok", "sessions", "status", "note"} for every Claude session the host knows (any age).
@@ -109,7 +109,7 @@ def inventory(host=None) -> dict:
     from claude_headless.client import list_all
     try:
         host = host or oc_backend.connect(require_seats=False)
-        rows = list_all(host.call, summary=True)
+        rows = list_all(host.call, all=True, summary=True)
     except oc_backend.SeatError as e:
         if e.exit_code == oc_backend.EXIT_NO_HOST and not oc_backend.host_socket().exists():
             return {"ok": True, "sessions": [], "status": {}, "note": ""}

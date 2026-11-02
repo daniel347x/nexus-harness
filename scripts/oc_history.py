@@ -581,6 +581,12 @@ class Sources:
                         parent.key + '/' + path.name.removesuffix('.meta.json'))
         return links
 
+    # @beacon[
+    #   id=opc@history_host_list,
+    #   slice_labels=opc-history,
+    #   kind=ast,
+    #   comment=History's selected host-list reader: every page of the exact program/id selection with one-array old-host fallback; LIST only and no health probe. Retains per-selection timing and metrics.,
+    # ]
     def host_list(self, **selector):
         start = time.perf_counter()
         self.metrics.host_calls.append(selector)
@@ -589,7 +595,8 @@ class Sources:
                 from oc_backend import HostConnection, host_socket
                 # connect() additionally calls health. This reader's contract is LIST ONLY.
                 self._host = HostConnection(host_socket())
-            rows = self._host.call('list', summary=True, **selector)
+            from claude_headless.client import list_all
+            rows = list_all(self._host.call, summary=True, **selector)
             if not isinstance(rows, list):
                 raise ValueError('host list did not return rows')
             return rows

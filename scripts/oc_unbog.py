@@ -76,7 +76,7 @@ def describe(record, reasons):
 
 
 def snapshot(client):
-    rows = list_all(client.call)
+    rows = list_all(client.call, all=True)
     blocking, historical = partition_unsettled(rows)
     return rows, blocking, historical
 
@@ -102,7 +102,7 @@ def show(client):
 
 
 def interrupt(client, ids):
-    rows = {r.get('execution_id'): r for r in list_all(client.call)}
+    rows = {r.get('execution_id'): r for r in list_all(client.call, all=True)}
     for execution_id in ids:
         record = rows.get(execution_id)
         if record is None:
@@ -162,7 +162,7 @@ def stop_idle(client, execution_id):
     context MCP helper. Anything else refuses and changes nothing.
     """
     def record_now():
-        for row in list_all(client.call):
+        for row in list_all(client.call, all=True):
             if row.get('execution_id') == execution_id:
                 return row
         return None
