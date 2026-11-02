@@ -147,6 +147,21 @@
   }
 
   // @beacon[
+  //   id=opc-pane@replyRefineContext,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The reply view's request blocks for buildRequest, the STANDARD Refine with the standard draft wrappers (no `wrappers`): `between` = THE TURN (stable, cached with the history before it), CHAT AFTER IT, then REPLY MODE: with no summary (Phase 1) the text is an instruction to the block writer; with a summary (Phase 3) it is what Dan says about that block, the summary read-only in its own tags. Fixed wrappers from refine-defaults.js, so saved prompt overrides keep working.,
+  // ]
+  function replyContext({ turn = '', after = '', summary = '' } = {}) {
+    turn = String(turn || ''); after = String(after || ''); summary = String(summary || '');
+    const between = [];
+    if (turn.trim()) between.push({ text: substitute(REPLY_TURN_PREAMBLE, { '{{turn}}': turn }), stable: true });
+    if (after.trim()) between.push({ text: substitute(REPLY_AFTER_TURN_PREAMBLE, { '{{chat_after}}': after }) });
+    between.push({ text: summary.trim() ? substitute(REPLY_MODE_MESSAGE, { '{{summary}}': summary }) : REPLY_MODE_INSTRUCTION });
+    return { between };
+  }
+
+  // @beacon[
   //   id=opc-pane@refinePassage,
   //   slice_labels=opc-pane,
   //   kind=ast,
@@ -518,7 +533,7 @@
     throw lastErr || new Error('Refine request failed');
   }
 
-  globalThis.opcRefineCore = Object.freeze({ buildRequest, noteContext, passage, callOnce, callWithRetry,
+  globalThis.opcRefineCore = Object.freeze({ buildRequest, noteContext, replyContext, passage, callOnce, callWithRetry,
     refineOutputPolicy, thinkClampFor, THINK_LEVELS, thinkingReminder, protectedBlock, responseText, incompleteResponse,
     readAnthropicStream, estimateAnthropicCost, cacheSummary });
 })();

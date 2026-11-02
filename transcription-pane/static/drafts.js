@@ -149,6 +149,13 @@
         active = d.id; sweep(active); persistIndex(); changed('switch');
         return d;
       },
+      // A text that goes straight to Send (the reply view's message): a draft of its own that leaves the box as it is. A stopped
+      // Send leaves it on its chip with its text, as any draft.
+      stage(text) {
+        const d = make(String(text));
+        persistIndex(); changed('paint');
+        return d;
+      },
       mark(id, mark, note = '') {
         const d = drafts.get(id); if (!d) return;
         if (mark === 'sending' || mark === 'sent') { live.set(id, { mark, note }); changed('mark'); return; }

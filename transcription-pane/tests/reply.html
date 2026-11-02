@@ -1,0 +1,113 @@
+<!doctype html><meta charset="utf-8"><title>Reply to an earlier turn: the reply view's three phases, its store and its Send (fetch and the page's host stubbed)</title>
+<link rel="stylesheet" href="../static/drafts.css"><link rel="stylesheet" href="../static/note-editor.css"><link rel="stylesheet" href="../static/reply.css">
+<style>body{margin:0;font:14px system-ui}pre{white-space:pre-wrap}</style>
+<div id="row" class="dr-row"></div><pre id="results">running…</pre>
+<script src="../static/vendor/marked.umd.js"></script><script src="../static/vendor/purify.min.js"></script><script src="../static/message-markdown.js"></script>
+<script src="../static/refine-defaults.js"></script><script src="../static/refine-core.js"></script><script src="../static/drafts.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
+<script>
+// reply.js with the real prompts, Refine core and note-editor engine. fetch is stubbed: note-context answers the turn's context, the
+// provider (OpenRouter, for its plain JSON) and /api/note-writer each wait for the check to answer them; the host stands in for the page.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const R=globalThis.opcReply,layer=()=>document.querySelector('.opc-reply'),$=s=>layer()?.querySelector(s),$$=s=>[...(layer()?.querySelectorAll(s)||[])],box=()=>$('textarea'),status=()=>$('.opc-note-status')?.textContent||'';
+  const type=t=>{box().value=t;box().dispatchEvent(new Event('input',{bubbles:true}));},tap=n=>{n.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));n.click();};
+  const json=(c,b)=>new Response(JSON.stringify(b),{status:c,headers:{'Content-Type':'application/json'}}),M=NOTE_WRITER_BLOCK_MARK;
+  const SID='ses_replyTest1',key='item:opencode:'+SID+'@msg_7',star={key,ref:'r1.fresh'},reads=[],models=[],writes=[];
+  const ctx={schemaVersion:1,key,kind:'message',item:'A message from the assistant:\nThe retry bug is fixed. Pricing is open.',history:'[USER]\nWhere are we?',historyBoundaries:[{id:'u',end:19}],historyBytes:20480,after:'[USER]\nThanks.',afterBytes:2048,unavailable:null};
+  let context=()=>json(200,ctx);
+  globalThis.fetch=(url,init={})=>new Promise((resolve,reject)=>{
+    init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});
+    const u=new URL(String(url),location.href);
+    if(u.pathname==='/api/item-stars/note-context'){reads.push(u);Promise.resolve(context()).then(resolve,reject);return;}
+    if(u.pathname==='/api/note-writer'){writes.push({body:JSON.parse(init.body),resolve});return;}
+    if(u.host==='openrouter.ai'){models.push({body:JSON.parse(init.body),resolve});return;}
+    reject(new Error('unexpected '+u));
+  });
+  const cleaned=(n,t)=>models[n].resolve(json(200,{choices:[{finish_reason:'stop',message:{content:t}}]}));
+  const blocks=(t,n=writes.length-1)=>writes[n].resolve(json(200,{schemaVersion:1,text:t}));
+  const reach=async(list,n)=>{for(let i=0;i<200&&list.length<n;i++)await sleep(5);};
+  const sent=[];let refuse=null,target={session:'opencode:'+SID,name:'Manager-Session-244'};
+  const open=(text='The retry bug is fixed. Pricing is open.')=>R.open({star,who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text});
+  try {
+    localStorage.clear();localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','k');localStorage.setItem('refine_openrouter_model','anthropic/claude-opus-5.5');
+    R.configure({host:{target:()=>target,send(text){if(refuse)throw new Error(refuse);sent.push(text);return 'd1';}}});R.shelf(document.getElementById('row'));
+    // ---- Phase 1: an empty box, the standard Refine
+    check('it opens at once, empty, the box focused, over the text box',open()&&box().value===''&&document.activeElement===box()&&getComputedStyle(layer()).position==='fixed'&&$('.opc-note-title').textContent.startsWith('↩ Replying to Manager’s reply'));
+    check('Phase 1 reads Refine · After --- · RA&B · Blocks; the turn shows; no pills, no card',$('.opc-note-refine').textContent==='Refine'&&$('.opc-note-ras').textContent==='RA&B'&&$('.opc-note-save').textContent==='✍️ Blocks'&&!$('.opc-reply-turn').hidden&&$('.opc-reply-pills').hidden&&$('.opc-reply-card').hidden);
+    check('nothing typed, nothing stored',R.keys().length===0&&!R.waiting(key));
+    type('the pricing bit\n\n---\n\nsloppy words');tap($('.opc-note-after'));await reach(models,1);
+    let u=models[0].body.messages,all=JSON.stringify(u);const q=reads[0];
+    check('After --- is the standard Refine: the turn read by key and ref (no star), its passage, the rest as draft-before, REPLY MODE says instruction, no NOTE MODE',q.searchParams.get('key')===key&&q.searchParams.get('ref')==='r1.fresh'&&
+      all.includes('<replied-turn>')&&all.includes('its INSTRUCTION'.replace('its','his'))&&all.includes('<draft-before>')&&all.includes('<transcription>\\nsloppy words\\n</transcription>')&&!all.includes('NOTE MODE')&&all.includes('<chat-history>'));
+    check('the Refine button waits; After --- reads Cancel',$('.opc-note-after').textContent==='Cancel'&&$('.opc-note-refine').disabled);
+    cleaned(0,'Sloppy words.');await sleep(10);
+    check('its result replaces only that passage; Undo shows',box().value==='the pricing bit\n\n---\n\nSloppy words.'&&!$('.opc-note-undo').hidden);
+    tap($('.opc-note-undo'));check('Undo puts it back, Redo returns it',box().value.endsWith('sloppy words')&&$('.opc-note-undo').textContent==='Redo');tap($('.opc-note-undo'));
+    check('the words are kept on this device',JSON.parse(localStorage.getItem('pane_replies_v1:'+key)).instruction.text.endsWith('Sloppy words.')&&R.waiting(key)&&document.querySelector('.opc-reply-chip'));
+    // ---- Phase 2: the blocks
+    type('pricing and the retry');tap($('.opc-note-save'));await reach(writes,1);
+    const w=writes[0].body;
+    check('Blocks: the sealed call with the reply prompt; his instruction as the existing text; the box read-only; Stop Claude',w.system.includes('THIS TIME THE BLOCKS ARE FOR A REPLY')&&w.system.includes(M)&&w.user.includes('<existing-note>\npricing and the retry\n</existing-note>')&&
+      w.user.includes('following Dan\'s instruction')&&w.user.includes('<subject>\nA message from the assistant:')&&box().readOnly&&$('.opc-note-save').textContent==='Stop Claude'&&reads.length===1);
+    blocks(M+'\n**Retry** fixed.\n'+M+'\nPricing open.\n'+M+'\nDeploy Friday.');await sleep(10);
+    check('several blocks: the checkbox sheet, OK disabled at none',$$('.opc-note-block').length===3&&$('.opc-note-picker-ok').disabled&&$('.opc-note-picker-ok').textContent==='OK · 0 of 3');
+    $$('.opc-note-block input')[0].click();$$('.opc-note-block input')[1].click();tap($('.opc-note-picker-ok'));await sleep(5);
+    // ---- Phase 3: one pill per block
+    let pills=$$('.opc-reply-pill');
+    check('two pills in the draft chips\' look, the first in the box, its summary on the card, the box empty and ringed; Send waits',pills.length===2&&pills[0].getAttribute('aria-pressed')==='true'&&$('.opc-reply-summary').textContent.includes('Retry fixed.')&&box().value===''&&box().dataset.ring==='true'&&
+      $('.opc-note-save').textContent==='Send'&&$('.opc-note-save').disabled&&$('.opc-note-ras').disabled&&$('.opc-reply-turn').hidden&&document.activeElement===box());
+    type('ship it');
+    check('words tick the pill: Send · 1, the chip marked',$('.opc-note-save').textContent==='Send · 1'&&pills[0].dataset.mark==='goes'&&$('.opc-reply-tick input').checked);
+    tap($('.opc-note-refine'));await reach(models,2);
+    all=JSON.stringify(models[1].body.messages);
+    check('a pill\'s Refine: the summary as read-only context, what he says, the turn, no second context read',all.includes('<replying-to>\\n**Retry** fixed.\\n</replying-to>')&&all.includes('<replied-turn>')&&all.includes('<transcription>\\nship it\\n</transcription>')&&reads.length===1);
+    tap(pills[1]);await sleep(2);
+    check('he moves to the next pill while the first refines: its chip pulses, the box and card are the second\'s',box().value===''&&$('.opc-reply-summary').textContent.includes('Pricing open.')&&pills[0].dataset.mark==='refining');
+    type('ten percent');cleaned(1,'Ship it.');await sleep(10);
+    check('the result lands in its own pill, away from the box',R.reply(key).pills[0].text==='Ship it.'&&box().value==='ten percent'&&pills[0].dataset.mark==='goes');
+    // an edit while a Refine runs keeps the edit
+    tap($('.opc-note-refine'));await reach(models,3);type('ten percent, firm');cleaned(2,'Ten percent.');await sleep(10);
+    check('an edit meanwhile stays; the result waits as Use result',box().value==='ten percent, firm'&&$('.opc-note-undo').textContent==='Use result');
+    $('.opc-reply-tick input').click();
+    check('the tick holds a pill back: Send · 1',$('.opc-note-save').textContent==='Send · 1');
+    // ---- Send
+    refuse='all 24 draft colours are in use';tap($('.opc-note-save'));
+    check('a refused Send keeps every pill and says why',/Not sent: all 24/.test(status())&&R.reply(key).pills.length===2);
+    refuse=null;tap($('.opc-note-save'));
+    const m=sent[0];
+    check('one message: the header names the turn in this conversation, the id, the summary quoted, User says, his words',sent.length===1&&m.startsWith('**↩ REPLY TO AN EARLIER MESSAGE.** This answers your reply of ')&&m.includes('in this conversation, not your latest message.')&&m.includes('It began: “The retry bug is fixed.')&&m.includes('Turn id: `'+key+'`')&&
+      m.includes('**Summary of what I am replying to:**\n\n> **Retry** fixed.\n\n**User says:**\n\nShip it.')&&!m.includes('---'));
+    check('the sent pill vanishes; the held-back one stays; the view stays',$$('.opc-reply-pill').length===1&&!!layer()&&/Sent 1 to Manager-Session-244/.test(status())&&box().value==='ten percent, firm');
+    tap($('.opc-reply-close'));
+    check('✕ keeps the pill: the ↩ chip brings it back with its words',!layer()&&R.waiting(key)&&(document.querySelector('.opc-reply-chip').click(),box().value==='ten percent, firm'));
+    tap($('.dr-add'));await sleep(2);
+    check('＋ goes back to an empty instruction, the pill still in its row',box().value===''&&$('.opc-note-save').textContent==='✍️ Blocks'&&$$('.opc-reply-pill').length===1);
+    tap($('.opc-note-save'));await reach(writes,2);blocks('One more topic.');await sleep(10);
+    check('one block skips the sheet: straight to its pill',!$('.opc-note-picker')&&$$('.opc-reply-pill').length===2&&/One block/.test(status()));
+    type('and this');$$('.opc-reply-pill')[0].click();await sleep(2);$('.opc-reply-tick input').click();
+    target={session:'claude:cc-other',name:'Manager-Session-245'};tap($('.opc-note-ras'));await reach(models,4);
+    check('RA&S refines only what is not refined as it stands: two pills, one call each',models.length>=4);
+    await reach(models,5);cleaned(3,'Ten percent firm.');cleaned(4,'And this.');await sleep(15);
+    const m2=sent[1];
+    check('RA&S then sends both as one message, a --- line between; the last pills gone, the view closed, nothing left behind',sent.length===2&&m2.split('\n\n---\n\n').length===2&&!layer()&&!R.waiting(key)&&R.keys().length===0&&localStorage.getItem('pane_replies_v1:'+key)===null&&!document.querySelector('.opc-reply-chip'));
+    check('from another Manager, the header names where the turn came from',m2.includes('This answers the reply from Manager of ')&&m2.includes('in another conversation, “Manager-Session-244” (session `'+SID+'`)'));
+    // ---- blank, failures, what stays
+    open();context=()=>json(404,{error:'no saved item for that key'});tap($('.opc-note-save'));await reach(writes,3);
+    check('blank is allowed, and an old server (404) falls back on the row\'s own text',writes[2].body.user.includes('with no instruction from him')&&writes[2].body.user.includes('The retry bug is fixed. Pricing is open.')&&reads.length===1);
+    writes[2].resolve(json(409,{schemaVersion:1,status:'switching',error:'a Claude account switch is in progress'}));await sleep(10);
+    check('a failed block write says why and keeps the box',/couldn’t write the blocks: a Claude account switch/.test(status())&&!!layer()&&$('.opc-note-status').dataset.error==='true');
+    type('kept');document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+    check('Escape closes it keeping the words',!layer()&&R.reply(key).instruction.text==='kept');
+    open();check('↩ on that turn brings them back',box().value==='kept');type('');tap($('.opc-reply-close'));
+    check('emptied and closed, it leaves nothing',!R.waiting(key)&&localStorage.getItem('pane_replies_v1:'+key)===null);
+    // ---- garbage collection
+    const old=(k,at)=>localStorage.setItem('pane_replies_v1:'+k,JSON.stringify({schemaVersion:1,key:k,ref:null,turn:{excerpt:'x'},instruction:{text:'w',alt:null,refined:''},pills:[],active:null,at}));
+    for(let i=0;i<14;i++)old('item:opencode:'+SID+'@n'+i,Date.now()-i*1000);old('item:opencode:'+SID+'@old',Date.now()-R.GC_AGE-5000);localStorage.setItem('pane_replies_v1:junk','{');
+    R.configure({prefix:'pane_replies_v1:'});
+    check('on load: past 36 hours gone, only the 12 newest stay, junk removed',R.keys().length===12&&!R.waiting('item:opencode:'+SID+'@old')&&!R.waiting('item:opencode:'+SID+'@n13')&&localStorage.getItem('pane_replies_v1:junk')===null);
+  } catch(e){checks.push({name:'threw: '+e.message,passed:false});}
+  const failed=checks.filter(c=>!c.passed).length;
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks},null,1);
+  document.body.dataset.testPassed=String(!failed&&checks.length>0);
+})();
+</script>

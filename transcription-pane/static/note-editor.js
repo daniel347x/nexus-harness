@@ -120,7 +120,7 @@
     const mode = settings.historyMode === 'budgeted' ? 'budgeted' : 'whole';
     const budget = Math.max(5, Math.min(400, Number(settings.budgetKb) || 50)) * 1024, ask = mode + ':' + budget;
     if (open.conversation?.ask === ask) return open.conversation.data;
-    const query = new URLSearchParams({ key: open.context.item || open.context.session, historyMode: mode, budgetBytes: String(budget) });
+    const query = new URLSearchParams({ key: open.context.item || open.context.session, ...(open.context.ref ? { ref: open.context.ref } : {}), historyMode: mode, budgetBytes: String(budget) });
     const response = await fetch('/api/item-stars/note-context?' + query, { cache: 'no-store', credentials: 'same-origin', signal });
     let data = null;
     try { data = await response.json(); } catch (_) { data = null; }
@@ -242,7 +242,7 @@
   // The call's two texts from the note's context (noteConversation's data) and the text already in the box: the system
   // prompt, then the conversation before the subject · THE SUBJECT (the item, or the session's whole conversation) · what
   // followed it · the existing note text (only when there is some) · the task; empty parts are left out.
-  function writerRequest(open, data, existing) {
+  function writerRequest(open, data, existing, words = {}) {
     const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim();
     if (open.context?.session) {
       const title = String(open.context.title || '').trim();
@@ -253,8 +253,8 @@
       if (data.after?.trim()) parts.push(fill(NOTE_WRITER_AFTER_PREAMBLE, values({ after: data.after })));
     }
     if (own) parts.push(fill(NOTE_WRITER_EXISTING_PREAMBLE, values({ existing: own })));
-    parts.push(fill(NOTE_WRITER_TASK, values({ existing_rule: NOTE_WRITER_EXISTING_RULES[own ? 'given' : 'empty'] })));
-    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT, values({})), user: parts.join('\n\n') };
+    parts.push(fill(words.task || NOTE_WRITER_TASK, values({ existing_rule: (words.rules || NOTE_WRITER_EXISTING_RULES)[own ? 'given' : 'empty'] })));
+    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT + (words.addition || ''), values({})), user: parts.join('\n\n') };
   }
   // The reply's blocks, deterministically: split on the lines that are exactly NOTE_WRITER_BLOCK_MARK (spaces around it
   // allowed); text before the first marker is a block of its own; empty blocks drop out; a reply wrapped whole in one
@@ -685,6 +685,10 @@
       watchers.add(fn);
       return () => { watchers.delete(fn); };
     },
+    // The pieces the reply view (reply.js) shares with this window, so neither keeps a copy: this browser's Refine settings,
+    // prompts and dictionary, a turn's context read, Claude's model, request and reply parser, a block's drawing, the note over the page.
+    engine: Object.freeze({ refineSettings, refineParts, dictionary, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
+      sizeSaid, utf8Size, drawBlock, notify, holdAwake }),
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,
     request: () => current?.lastRequest ?? null,

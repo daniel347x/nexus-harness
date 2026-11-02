@@ -3077,7 +3077,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing editor's dictation (with drafts.js: the chip row, the old draft migrated into the first draft, another tab's drafts), backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts; the outer divider reaches CSS pixel floors and the tool divider allows 85 percent; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
+//   comment=The existing editor's dictation (with drafts.js: the chip row, the old draft migrated into the first draft, another tab's drafts), the reply view's host and ↩ chips (reply.js), backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts; the outer divider reaches CSS pixel floors and the tool divider allows 85 percent; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -3094,6 +3094,20 @@ function wire() {
       paintDraftBox();
     } catch (e) { drafts = null; $('drafts').hidden = true; status('drafts unavailable (' + e.message + '); the box keeps one draft as before', 'err'); }
   } else if ($('drafts')) $('drafts').hidden = true;
+  // The reply view (reply.js) over this page, covering the text box: its message is one ordinary draft sent by the ordinary Send, a
+  // stopped Send leaving it on a chip; the ↩ on the conversation's heads (sessions frame) opens it through parent.opcReply.
+  globalThis.opcReply?.configure({ host: {
+    target() {
+      const oc = state.ocManagerTarget, t = state.claudeTarget;
+      if (state.backend === 'claude' && oc) return { session: 'opencode:' + oc.sessionId, name: oc.title || 'the Manager' };
+      if (state.backend === 'claude') return t ? { session: 'claude:' + t.executionId, name: t.title || 'the Manager' } : null;
+      return state.target ? { session: 'opencode:' + state.target.id, name: state.target.title || 'the session' } : null;
+    },
+    send(text) {
+      if (!drafts) throw new Error('drafts are unavailable on this page');
+      const d = drafts.stage(text); void send(d.id); return d.id;
+    } } });
+  if (drafts) globalThis.opcReply?.shelf?.($('drafts'));
   box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;

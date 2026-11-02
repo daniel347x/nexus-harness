@@ -5280,6 +5280,7 @@
       row.starData=!result && event.star?event.star:null;if(row.star)globalThis.opcItemStars?.paint?.(row.star,row.starData);
       if(row.note)globalThis.opcItemStars?.paintNote?.(row.note);
       if(row.addNote)globalThis.opcItemStars?.paintNote?.(row.addNote);
+      paintReply(row);
       const thinking=[];
       for(const b of result?[]:listField(event.thinking,'thinking')) {
         let block=row.thinking.find(x=>x.blockIndex===b.blockIndex);
@@ -5510,16 +5511,26 @@
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
+    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
     // ]
+    // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
+    function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
+    function paintReply(row){if(!row.reply)return;const on=!!row.starData;row.reply.hidden=!on;row.reply.dataset.waiting=String(on && !!replyView()?.waiting(row.starData.key));}
+    let replyWatch=null;
+    function watchReplies(){if(replyWatch)return;const view=replyView();if(!view)return;replyWatch=view.subscribe(()=>{for(const row of state.rows.values())paintReply(row);});globalThis.addEventListener('pagehide',()=>replyWatch?.());}
     function makeRow(event,epoch) {
+      watchReplies();
       const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0,starData:null};
       row.role=element('span',undefined,'event-role');row.meta=element('span',undefined,'event-meta');row.model=element('span',undefined,'event-model');
       row.copy=element('span','⧉','event-copy');row.copy.title='Copy this message (Markdown source; no thinking or tools)';row.copy.setAttribute('aria-label','Copy message');
       pressable(row.copy,()=>{if(row.copySource!==null)copyText(row.copy,row.copySource);});
       row.speak=element('span','🔊','event-speak');row.speak.title='Read this message aloud: rewritten for listening, then spoken (a second click replays the saved reading)';
       row.speak.setAttribute('aria-label','Read message aloud');pressable(row.speak,()=>readAloud(row.speakEvent,'text',row.copySource));
-      row.label.append(row.role,row.model,row.speak,row.copy,row.meta);
+      // ↩ reply to this turn (reply.js, in the editor page around this frame): on hover, gold while it has a reply waiting; no star needed.
+      row.reply=replyView()?element('span','↩','event-reply'):null;
+      if(row.reply){row.reply.title='Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn';row.reply.setAttribute('aria-label','Reply to this message');
+        row.reply.hidden=true;pressable(row.reply,()=>{const e=row.speakEvent;if(row.starData)replyView()?.open({star:row.starData,who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});});}
+      row.label.append(row.role,row.model,...(row.reply?[row.reply]:[]),row.speak,row.copy,row.meta);
       // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation;
       // 📝 just before it while the message is starred with no note yet, so the ★ never moves.
       const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant'});

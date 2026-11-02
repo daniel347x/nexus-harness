@@ -858,6 +858,13 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .event-speak:not([hidden]) + .event-copy { margin-left:0; }
 .history-event:hover > .event-label > .event-speak,.event-speak:focus-visible { opacity:1; }
 .event-speak:hover,.thinking-speak:hover { background:var(--surface-3); }
+/* ↩ reply to this turn (reply.js): on hover, a lit one (a reply waiting) always, just before 🔊. */
+.event-reply { margin-left:auto; flex:none; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
+.event-reply[hidden] { display:none; }
+.event-reply:not([hidden]) + .event-speak { margin-left:0; }
+.history-event:hover > .event-label > .event-reply,.event-reply:focus-visible,.event-reply[data-waiting=true] { opacity:1; }
+.event-reply:hover { background:var(--surface-3); }
+.event-reply[data-waiting=true] { color:#e8bd58; }
 /* ☆ item stars (item-stars.js): after the date on each message and beside (never inside) each tool bar, so they stand
    in one column at the right; shown on hover, a lit ★ always. */
 :is(.event-star,.tool-star) { flex:none; margin:0; padding:1px 3px; background:none; border:0; border-radius:3px; cursor:pointer; user-select:none; font:inherit; font-size:calc(var(--copy-fs) + 2px); line-height:1; color:var(--copy-color); opacity:0; }

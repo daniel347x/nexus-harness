@@ -180,6 +180,21 @@ class Route(unittest.TestCase):
         self.assertIsNone(data['unavailable'])
         self.assertEqual(self.reads[0], ('opencode', 0))  # the saved position, checked: 20 - 50 → 0
 
+    def test_a_turn_never_starred_is_read_through_its_ref_and_nothing_is_stored(self):
+        import item_keys
+        key = self.conversation(40, 20)
+        self.assertEqual(self.request({'key': key})[0], 404)  # no star and no ref: as before
+        ref = item_keys.make_ref('opencode', [SID], 20)
+        code, data = self.request({'key': key, 'ref': ref, 'historyMode': 'whole', 'budgetBytes': 51200})
+        self.assertEqual(code, 200, data)
+        self.assertTrue(data['item'].startswith('A message from the user:\n20:'), data['item'][:60])
+        self.assertTrue(data['history'].startswith('[USER]\n0:'))
+        self.assertTrue(data['after'].startswith('[ASSISTANT]\n21:'))
+        self.assertEqual(self.store.all(), {})  # a reply needs no star and leaves none
+        far = self.conversation(200, 20)  # a ref too far from the key to find it fails plainly; the key decides, never a neighbour
+        code, data = self.request({'key': far, 'ref': item_keys.make_ref('opencode', [SID], 190)})
+        self.assertEqual(code, 409, data)
+
     def test_budgeted_history_is_80_percent_newest_first_and_after_is_20_percent_at_most_10_KiB(self):
         key = self.conversation(400, 300, turn_bytes=1000)
         self.star(key, {'kind': 'message', 'role': 'user', 'text': 'noted'}, seq=300)
