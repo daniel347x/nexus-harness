@@ -2937,13 +2937,13 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
 - **Layout (2026-11-01, one header row):** one row of controls at the very top, in every mode and width: ‹ · *the name of
   what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
-  up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **⋯** · maximize (below, under *View history*).
+  up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) · **⋯** · maximize (below, under *View history*).
   Everything else is one tap away in **⋯**, each item its own sheet or panel, never a fold inside a fold: 🕘 Recent roots,
-  ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
+  ★ Saved views, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
   Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). A *★ Save this view* belongs first in that second
   part. Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
   daemon's notices, the archives line, the catalog's errors, short notes such as *Copied*), the **Outline**, the document.
-  Nothing shown yet, there is no header row: the empty View offers Recent roots (with its count), Docks, Slice groups and
+  Nothing shown yet, there is no header row: the empty View offers Recent roots (with its count), Saved views, Docks, Slice groups and
   Paste, one tap each. Phone and desktop share this; the desktop is denser.
 - **Divider:** a horizontal grip (a hairline with an iOS-style pill, 26 px tall for a thumb) between the outline and the
   document. Drag it with a thumb or a mouse (pointer capture, `touch-action: none` on the grip), or focus it and press
@@ -3236,6 +3236,13 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
   (`pane_view_roots_show_v1:‹embed›`). A saved card shows its own frozen depth, *↳ at n/N* and when it was saved; picking
   it puts that trail back at its cursor (and makes it that root's Recent-roots place). **↻ Save again** (on the saved
   card of the root on screen, or ⋯ once saved) replaces the copy with where you are now.
+- **Straight to Saved:** the header's **★** button (phone too, including Maximized), **⋯ → Saved views** right after
+  Recent roots, and the empty View's **Saved views** open this same panel with **★ Saved** selected and its filter cleared.
+  This selects Saved for that opening only: Recent roots keeps its remembered All/Saved choice. The switch inside the
+  panel still remembers explicit choices as before. ★ switches an open Recent-roots list to Saved; pressed again while
+  Saved is open, it closes the panel. Only the header door for the displayed mode lights. These doors remain with no
+  saved views yet (the panel explains how to save one), and hide only while the saved kind is unavailable. A page reload
+  loads these browser-only controls; no restart.
 - **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
   `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
   the desktop sidebar page load it), else the card's note box. A ★ copies the card's note once; after that the two are
@@ -3247,9 +3254,10 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 **The header row** (2026-11-01; it replaced the three-row strip and the Controls bar) sits at the very top of View whenever
 there is a root, and never folds: ‹ · the name of the entry on screen (a root's real name, however it was opened; under it,
 dimmer, n/N while there is more than one entry, and its description, else its source) · › · 🕘 Recent roots (where the row
-has room) · **⋯** · **maximize**. A tap on the name opens the inner-history sheet; its root card opens the root's pop-up.
+has room) · **★ Saved views** (one icon, phone too) · **⋯** · **maximize**. A tap on the name opens the inner-history sheet; its root card opens the root's pop-up.
 **⋯** (`toggleMenu` in `glimpse.js`) drops a menu from its button (Layout, above); a tap outside, Escape or ⋯ again closes
-it; Up/Down move between items. 🕘 (or ⋯'s first item, or the empty View's button) drops Recent roots under the row. In a
+it; Up/Down move between items. 🕘 (or ⋯'s first item, or the empty View's button) drops Recent roots under the row;
+★ (or ⋯ → Saved views, or the empty View's Saved views) opens the same panel already on Saved. In a
 short frame (the phone's keyboard up) the row folds away, as the strip did.
 
 **Two modes:** View as it is (the header row, the outline, the status lines, the document) and **Maximized**: the maximize

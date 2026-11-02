@@ -134,7 +134,7 @@
 :root[data-glare="on"] .g-pos-handle { color: #c9e0ff; font-size: 14.5px; }
 :root[data-glare="on"] #g-hist-list .g-hcard[data-ahead="true"] { opacity: .8; }
 /* Recent roots: 🕘, the cards' small print and the notes; ⋯ and the maximize button */
-:root[data-glare="on"] :is(#g-roots-open, #g-roots-count, #g-max, #g-menu-open) { color: #fff; font-size: 15.5px; }
+:root[data-glare="on"] :is(#g-roots-open, #g-roots-count, #g-saved-open, #g-max, #g-menu-open) { color: #fff; font-size: 15.5px; }
 /* View's ⋯ menu and the empty View's choices: their items white, their one-line explanation bright and larger. */
 :root[data-glare="on"] :is(#g-menu button, .g-empty-act, .g-empty-what) { color: #fff; }
 :root[data-glare="on"] :is(#g-menu small, .g-empty-act small, #g-empty-roots-count) { color: #e1e9f5; font-size: 14px; }
