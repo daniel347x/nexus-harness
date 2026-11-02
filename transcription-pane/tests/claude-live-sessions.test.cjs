@@ -4,14 +4,16 @@ const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
+const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf8');
+const shimSource=fs.readFileSync(path.join(__dirname,'marks-legacy-shim.js'),'utf8');
 const env=x=>({schemaVersion:1,backend:'claude',...x});
 const host={sessionRef:'host',uuid:'native-uuid',executionId:'cc-native-uuid',generation:2,role:'manager',source:'host',title:'Manager',cwd:'fixture',state:{owner:'owned',retry:{active:true}},capabilities:{nativeInput:false},scopes:[{scopeRef:'main',label:'main'}]};
 const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string',characters:Array.from(value).length,jsonCharacters:Array.from(JSON.stringify(value)).length,head:Array.from(value).slice(0,128).join(''),tail:Array.from(value).slice(-128).join('')}});
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
-function fixture(transport,{opencode,telemetry,storage,pins,showcase,sidebarOnly=false,family}={}) {
-  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],familyRequests=[];let selection=null,clock=null,familyPending=false;
+function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,sidebarOnly=false,family}={}) {
+  const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[];let selection=null,clock=null,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
   // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
   const familyClaude=url=>url.startsWith('/api/claude/sessions') && /[?&]role=Manager(?:&|$)/.test(url);
@@ -25,6 +27,7 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,sidebarOnly
     replaceChildren(...items){for(const x of this.children)x.parentNode=null;this.children=[];this.append(...items);}
     remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
     setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k];}
+    addEventListener(){}removeEventListener(){}focus(){}scrollIntoView(){}
     get scrollHeight(){return this.id==='history-viewport' ? el('history-events').children.length*100 : 100;}
     getBoundingClientRect(){const top=this.parentNode?.id==='history-events'?this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop:0;return {top,bottom:top+100};}
   }
@@ -32,10 +35,12 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,sidebarOnly
   const doc={hidden:false,activeElement:null,body:{dataset:{view:sidebarOnly?'programs':''}},getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>selection,addEventListener:(n,f)=>listeners.set(n,f)};
   if(storage)doc.defaultView={localStorage:storage};
   let mail=env({epoch:'mail',revision:1,selection:null});
-  const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
+  const context={Date:class extends Date{static now(){return clock ?? Date.now();}},TextEncoder,TextDecoder,AbortController,URL,URLSearchParams,Response,setTimeout:(f,ms)=>ms===0?queueMicrotask(f):0,clearTimeout(){},setInterval(){},BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,opts)=>{
     // OpenCode's program rows are their own channel (never counted with the Claude reads): offline unless a test answers.
     if(url==='/api/pins'){pinRequests.push([url,opts]);const d=await pins?.(url,opts) ?? {schemaVersion:1,pins:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
     if(url==='/api/showcase'){showcaseRequests.push([url,opts]);const d=await showcase?.(url,opts) ?? {schemaVersion:1,showcase:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
+    if(url==='/api/bookmarks'){bookmarkRequests.push([url,opts]);const d=await bookmarks?.(url,opts) ?? {schemaVersion:1,bookmarks:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
+    if(url==='/api/session-notes'){noteRequests.push([url,opts]);const d=await notes?.(url,opts) ?? {schemaVersion:1,notes:{}};return d instanceof Response?d:new Response(JSON.stringify(d));}
     // Cards are another local-only lane. These legacy viewer tests emulate an older pane; the actual-markup
     // program-cards fixtures exercise the supported API, text and action requests independently.
     if(url==='/api/program-cards')return new Response(JSON.stringify({error:'older fixture server'}),{status:404});
@@ -52,9 +57,9 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,sidebarOnly
     if(data===undefined){if(url.startsWith('/api/claude/sessions'))data=env({sessions:[host],status:'complete',hasMore:false});else if(url.startsWith('/api/claude/turns'))data=env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null});else if(url.startsWith('/api/claude/events'))data=page([tool(1)]);else if(url==='/api/claude/inspect'){mail=env({epoch:'mail',revision:mail.revision+1,selection:JSON.parse(opts.body)});data=mail;}else if(url==='/api/tool-selection')data=mail;else throw new Error('No live network: '+url);}
     return data instanceof Response?data:new Response(JSON.stringify(data));
   }};
-  vm.runInNewContext(shared+'\n'+core+'\n'+source,context);
+  vm.runInNewContext(shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
-  return {api,doc,el,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
+  return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('Programs opens host summaries only; native history is one deliberate read and stays through later host refreshes',async()=>{
   const native={...host,source:'linux-history',sessionRef:'native-old',executionId:null,uuid:'native-old',title:'An unmanaged transcript'};
@@ -984,7 +989,7 @@ test('Favorite programs preserves OpenCode running hover holds and restores plac
   assert.equal(find(favorite(),'program').length,1);
   await f.api.toggleStar('program:FAVOC1');
   assert.ok(Object.hasOwn(f.api.state.stars,'program:FAVOC1'));assert.equal(f.api.state.placed.get('p:FAVOC1'),'favorite');
-  assert.equal(find(favorite(),'program').length,1);assert.match(f.el('sessions-status').textContent,/Star was not saved/);
+  assert.equal(find(favorite(),'program').length,1);assert.match(f.marks.kind('stars').error(),/fixture write failed/);
 });
 
 for(const sidebarOnly of [false,true])test(`Pinned showcase section and only filter keep full top-level entries, independent of stars on ${sidebarOnly?'phone':'desktop'}`,async()=>{
@@ -1057,13 +1062,13 @@ test('Pinned showcase round trips, failed writes, rapid toggles and stale reads 
   }});
   await f.api.loadShowcase();await f.api.toggleShowcase('program:PIN001');assert.equal(saved['program:PIN001'].pinned_at,123);
   const reload=fixture(undefined,{showcase:()=>({schemaVersion:1,showcase:{...saved}})});await reload.api.loadShowcase();assert.ok(reload.api.state.showcase['program:PIN001']);
-  fail=true;await f.api.toggleShowcase('program:PIN001');assert.ok(f.api.state.showcase['program:PIN001']);assert.match(f.el('sessions-notice').textContent,/Pin was not saved.*disk unavailable/);
+  fail=true;await f.api.toggleShowcase('program:PIN001');assert.ok(f.api.state.showcase['program:PIN001']);assert.match(f.marks.kind('showcase').error(),/disk unavailable/);
   fail=false;await Promise.all([f.api.toggleShowcase('program:PIN001'),f.api.toggleShowcase('program:PIN001')]);
   assert.deepEqual(writes.slice(-2).map(b=>b.pinned),[false,true]);assert.ok(saved['program:PIN001']);
   release=null;const old=f.api.loadShowcase();await f.flush();const finish=release;
   await f.api.toggleShowcase('program:PIN002');finish();await old;assert.ok(f.api.state.showcase['program:PIN002'],'old GET cannot erase new intent');
   assert.ok(writes.every(b=>JSON.stringify(Object.keys(b).sort())==='["key","pinned","schemaVersion"]'));
-  assert.equal(f.pinRequests.length,0);assert.equal(f.messages.length,0);
+  assert.equal(f.pinRequests.filter(([,o])=>o?.method==='POST').length,0);assert.equal(f.messages.length,0);
 });
 
 test('U2.2 inventory reaches beyond the former 1024 server-page cap',async()=>{
