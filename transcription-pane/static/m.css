@@ -272,6 +272,8 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) h3 { font-size: 1.06em; } :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(h4, h5, h6) { font-size: 1em; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) :is(ul, ol) { padding-left: 1.5em; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) blockquote { margin: .6em 0; padding: .1em .8em; border-left: 3px solid #8392aa; color: #cad8ee; }
+/* A quote that opens on a heading (a reply's block, reply.js section) starts at its top, not a heading's distance below it. */
+:is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) blockquote > :is(h1, h2, h3, h4, h5, h6):first-child { margin-top: .2em; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) code { font: .88em/1.45 var(--mono); padding: .1em .3em; border-radius: 3px; background: #0e1219; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) pre { display: block; max-width: 100%; overflow-x: auto; padding: 9px; border: 1px solid var(--line); border-radius: 5px; background: #0e1219; white-space: pre; }
 :is(.m-prose, .m-io .inspector-md-rendered, .opc-stars-reader .inspector-md-rendered) pre code { padding: 0; background: transparent; }

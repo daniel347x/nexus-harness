@@ -362,7 +362,7 @@
     d.querySelector('.opc-reply textarea').value='';d.querySelector('.opc-reply textarea').dispatchEvent(new w.Event('input',{bubbles:true}));d.querySelector('.opc-reply-close').click();await sleep(10);
     const keys=()=>[...Array(w.localStorage.length)].map((_,i)=>w.localStorage.key(i)),sends=[],realFetch=w.fetch;
     w.fetch=(url,init)=>{ if(String(url).startsWith('/api/claude/send')) sends.push(String(init?.body || '')); return realFetch(url,init); };
-    phoneFixture.writerText='**What this answers:** the retry fix.';
+    phoneFixture.writerText='### The retry fix\n**What this answers:** the retry fix.';
     const pl=await openReply(),pbox=pl.querySelector('textarea');
     pbox.value='thanks for the fix';pbox.dispatchEvent(new w.Event('input',{bubbles:true}));
     pl.querySelector('.opc-note-save').click();
@@ -377,6 +377,13 @@
       pillOk&&sends.length-sendsBefore===1&&(sends[sendsBefore] || '').includes('**↩ REPLY TO AN EARLIER MESSAGE.**')&&(sends[sendsBefore] || '').includes('ship it')&&
       journals.length===1&&/↩ REPLY TO AN EARLIER MESSAGE/.test(w.localStorage.getItem(journals[0]) || '')&&!d.querySelector('.opc-reply')&&PS.posts.length===postsReply);
     w.fetch=realFetch;
+    // The message as it went, in a real user row of this page: the block's heading is a heading inside the quote, and the raw text reads plainly.
+    const replyMessage=Object.values(JSON.parse(sends[sendsBefore])).find(v=>typeof v==='string'&&v.includes('REPLY TO AN EARLIER'));
+    const inRow=(win,prose,source)=>{const before=prose._messageSource,keep=[...prose.childNodes];win.opcMessageMarkdown.render(prose,source,true);const q=prose.querySelector('blockquote'),h=q?.querySelector(':scope > h3'),p=q?.querySelector(':scope > p'),size=n=>parseFloat(win.getComputedStyle(n).fontSize);
+      const seen={heading:h?.textContent,first:q?.firstElementChild===h,larger:!!h&&!!p&&size(h)>size(p),bold:!!h&&+win.getComputedStyle(h).fontWeight>=600,gap:h?Math.round(h.getBoundingClientRect().top-q.getBoundingClientRect().top):null};prose.replaceChildren(...keep);prose._messageSource=before;return seen;};
+    const phoneSeen=inRow(w,rowWith('A message 16').querySelector('.m-prose'),replyMessage);
+    check('phone: in a real user row the block\'s heading renders as a heading inside the quote; raw, the Manager reads ### in the quote '+JSON.stringify(phoneSeen),
+      phoneSeen.heading==='The retry fix'&&phoneSeen.first&&phoneSeen.larger&&phoneSeen.bold&&phoneSeen.gap<=8&&replyMessage.includes('\n\n> ### The retry fix\n> **What this answers:** the retry fix.\n\n**User says:**\n\nship it'));
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
 
     // ================================================================ the desktop viewer (sessions.html)
@@ -588,6 +595,9 @@
     check('desktop: ✕ closes it, the row and its star as they were '+JSON.stringify({row:drow('noted row').outerHTML===drowHtml}),
       !dlayer()&&!DR.isOpen()&&!!dreply(dnotedRow)&&!dreply(dnotedRow).hidden&&dw.opcItemStars.isStarred(DK.noted)===dWasStarred&&
       DS.posts.length===dpostsReply&&drow('noted row').outerHTML===drowHtml);
+    const deskSeen=inRow(dw,dplain.querySelector('.event-prose'),replyMessage);
+    check('desktop: in a real user row the block\'s heading renders as a heading inside the quote '+JSON.stringify(deskSeen),
+      deskSeen.heading==='The retry fix'&&deskSeen.first&&deskSeen.larger&&deskSeen.bold&&deskSeen.gap<=8);
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,ms:Math.round(performance.now()),checks},null,2);

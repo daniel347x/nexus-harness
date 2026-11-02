@@ -547,6 +547,10 @@ const REPLY_WRITER_SYSTEM_ADDITION = [
   '  how he wants it summarized. Follow it. It names what to keep: leave the other topics out. It is never a block of its own.',
   '  With no such text, write one block per topic of the whole subject.',
   '- A block never answers the subject and never says what Dan thinks: he says that himself, under it.',
+  '- EVERY block opens with its own heading, whatever is said above about headings: first line, one short Markdown heading',
+  '  (### …), a few words naming what that block is about. Dan chooses among the blocks by these headings, without reading',
+  '  each one through, so make each name its own topic ("### Retry fix ships Friday"), never "### Summary" or "### Block 1".',
+  '  It adds to the block\'s text and does not repeat it.',
 ].join('\n');
 
 // In the note's place: a reply's subject is the whole turn, never the note's head and tail.
@@ -561,11 +565,13 @@ const REPLY_WRITER_ITEM_PREAMBLE = [
 const REPLY_WRITER_TASK = [
   '===== YOUR TASK =====',
   'Write the blocks now, as your instructions describe: blocks by meaning about what Dan is replying to in THE SUBJECT,',
-  '{{existing_rule}}. Answer with the blocks only, each beginning with a line containing exactly {{block_mark}}. The shape, for',
-  'two blocks (one topic means one block):',
+  '{{existing_rule}}. Answer with the blocks only, each beginning with a line containing exactly {{block_mark}}, then its ###',
+  'heading line. The shape, for two blocks (one topic means one block):',
   '{{block_mark}}',
+  '### A few words naming the first topic',
   'The first block\'s text.',
   '{{block_mark}}',
+  '### A few words naming the second topic',
   'The second block\'s text.',
 ].join('\n');
 

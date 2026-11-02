@@ -2580,7 +2580,9 @@ focus in the view. Closing it leaves the main draft and caret as they were and, 
    `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
    (an instruction to the block writer). **RA&B** is Refine, then Blocks. Blank is allowed.
 2. **The blocks:** **✍️ Blocks** is the note writer's sealed call (`POST /api/note-writer`), built by `writerRequest` with `REPLY_WRITER_*`; his
-   instruction goes as the existing text. The box stays editable meanwhile: words said while Claude writes stay, on the instruction, and the
+   instruction goes as the existing text. Every block opens with a short `###` heading line, so he can choose by the headings without reading each
+   block through (the reply's prompt only; `NOTE_WRITER_*` is unchanged). It is simply the block's first line: the sheet and the card render it, a
+   pill's chip is named by it (`headingOf`), and a block without one (an old stored pill, or Claude left it out) works as ever. The box stays editable meanwhile: words said while Claude writes stay, on the instruction, and the
    pills wait above them. Several blocks come on a checkbox sheet, whose controls leave the box its focus while the phone's keyboard is up and
    whose OK or Cancel hand it back inside the tap; one block goes straight to its pill.
 3. **One pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
@@ -2591,7 +2593,8 @@ focus in the view. Closing it leaves the main draft and caret as they were and, 
 
 **Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them; each section says it replies to an earlier
 message and not the latest one, names the turn (whose, when, this conversation or which other one, how it began, its item key), quotes the
-block and heads his words *User says:*. It goes as **one ordinary draft through the page's ordinary Send** (`host.send`: `drafts.stage`, then
+block and heads his words *User says:*. The block's heading stays inside the quote (`> ### …`): it renders as a heading in the quote on both
+conversation views and reads plainly as raw text for the Manager. It goes as **one ordinary draft through the page's ordinary Send** (`host.send`: `drafts.stage`, then
 `phoneSend(true, id)` or `send(id)`), so the journal, receipt, reconnect and steer are unchanged and there is no second route. The sent pills vanish
 at once; a refused Send leaves the whole message on its own draft chip with the reason in the page's status, the chip carrying its `!` where
 the page's Send marks one (not every early return does: no selected or ready Manager, an earlier Send still unresolved and the like leave a
@@ -2599,6 +2602,14 @@ plain chip); if nothing could be staged every pill stays and it says why. **RA&S
 parallel, then sends exactly the pills its tap chose, by identity and only if each still reads as the chain left it; words typed into another
 pill meanwhile stay for a later Send, and switching and background work stay free. A background result or failure with the view closed lands
 in its pill or says so over the page, with Open.
+
+**Help says what each step really does.** `TIPS` is one table of plain words: `paint` sets each button's hover text with its label, so a tip always
+fits what the button does now (RA&B or RA&S, ✍️ Blocks, Stop Claude or Send, Cancel, Undo, Redo or Use result), and the block sheet's OK and Cancel have
+theirs. Send's names the selected Manager (`host.target`), else *the Manager*. The phone has no hover: a **?** beside ✕ (and at the left of the block
+sheet's buttons, since the sheet covers it) lays this step's help over the panel (`showHelp`), the step's main action first, reading each control's own
+label and tip live, so the two cannot differ. It sits in the title, whose text gives up the width, so no row grows. It follows the view's tap rule: the
+box keeps its focus and the keyboard stays up, a tap anywhere on it closes it, a finger that moved scrolls it; words reaching the box and a change of
+step close it too.
 
 **The store** is per device: one verified `localStorage` entry per turn (`pane_replies_v1:<key>`, phone `pane_m_v1:replies:<key>`), so an iOS tab
 reload loses nothing, with no server store. `collect` runs on every load and save: an entry untouched for 36 hours goes, and only the 12 newest

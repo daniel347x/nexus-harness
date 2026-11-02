@@ -940,6 +940,8 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .event-prose h1 { font-size:1.45em; } .event-prose h2 { font-size:1.25em; } .event-prose h3 { font-size:1.1em; }
 .event-prose ul,.event-prose ol { padding-left:1.7em; }
 .event-prose blockquote { margin:0.7em 0; padding:0.2em 0.9em; border-left:3px solid #8392aa; color:#cad8ee; }
+/* A quote that opens on a heading (a reply's block, reply.js section) starts at its top, not a heading's distance below it. */
+.event-prose blockquote > :is(h1,h2,h3,h4,h5,h6):first-child { margin-top:0.2em; }
 .event-prose code { font:0.9em/1.45 var(--mono); background:var(--bg); padding:0.1em 0.3em; border-radius:3px; }
 .event-prose pre { white-space:pre; overflow:auto; max-width:100%; padding:10px; background:var(--bg); border:1px solid var(--line); border-radius:4px; }
 .event-prose pre code { padding:0; background:transparent; }
