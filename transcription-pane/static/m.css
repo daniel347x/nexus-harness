@@ -764,6 +764,13 @@ body.m-tune-open { overflow: hidden; }
 :is(#m-stars, #m-starred) .opc-stars-item { flex: none; padding: 8px 10px 10px; border: 1px solid var(--line); border-left: 4px solid #ffd75e; border-radius: 0 10px 10px 0; background: #1b212c; }
 :is(#m-stars, #m-starred) .opc-stars-item[data-unstarred="true"] { border-left-color: var(--line); opacity: .72; }
 :is(#m-stars, #m-starred) .opc-stars-head { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 0; text-align: left; border: 0; background: transparent; }
+/* Show is a sibling, not a button nested in the head; subgrid keeps excerpt/place full-width underneath. */
+:is(#m-stars, #m-starred) .opc-stars-heading { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 6px; }
+:is(#m-stars, #m-starred) .opc-stars-heading > .opc-stars-head { grid-area: 1 / 1 / 4 / 3; display: grid; grid-template-columns: subgrid; grid-template-rows: subgrid; min-width: 0; }
+:is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-line { grid-area: 1 / 1; align-self: center; gap: 4px; }
+:is(#m-stars, #m-starred) .opc-stars-heading :is(.opc-stars-excerpt, .opc-stars-where) { grid-column: 1 / -1; }
+:is(#m-stars, #m-starred) .opc-stars-heading > .opc-stars-show { grid-area: 1 / 2; align-self: center; z-index: 1; min-height: 44px; padding-inline: 6px; white-space: nowrap; }
+:is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-when { white-space: nowrap; }
 :is(#m-stars, #m-starred) .opc-stars-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 :is(#m-stars, #m-starred) .opc-stars-what { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :is(#m-stars, #m-starred) :is(.opc-stars-when, .opc-stars-where) { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; }

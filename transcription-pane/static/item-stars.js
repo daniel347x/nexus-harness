@@ -456,10 +456,23 @@
   // readWhole); wholeReading: a whole read's reader choices by key, kept while the page lives (the list keeps its own).
   let list = null, bigView = null;
   const wholeReading = new Map();
-  function clock(seconds) {
+  function clock(seconds, withDate = false) {
     if (!Number.isFinite(seconds)) return '';
     const date = new Date(seconds * 1000), today = new Date().toDateString() === date.toDateString();
-    return date.toLocaleString([], today ? {hour: 'numeric', minute: '2-digit'} : {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
+    if (!Number.isFinite(date.getTime())) return '';
+    return date.toLocaleString([], today && !withDate ? {hour: 'numeric', minute: '2-digit'} :
+      {month: 'short', day: 'numeric', ...(withDate && date.getFullYear() !== new Date().getFullYear() ? {year: 'numeric'} : {}), hour: 'numeric', minute: '2-digit'});
+  }
+  // The list always identifies the item's conversation time, even in Noted-only. Missing there: the known star time,
+  // explicitly labelled, never a guessed note-creation/edit time (the store has only the note's last-change stamp).
+  function entryWhen(entry, el) {
+    const conversation = clock(entry.time, true), starred = clock(entry.pinned_at, true);
+    const when = el('span', undefined, 'opc-stars-when'), basis = conversation ? (entry.kind === 'call' ? 'called' : 'sent') : starred ? 'starred' : 'time unknown';
+    when.append(el('span', conversation || starred || '—', 'opc-stars-date'), el('span', ' (' + basis + ')', 'opc-stars-basis'));
+    const full = seconds => Number.isFinite(seconds) && Number.isFinite(new Date(seconds * 1000).getTime()) ? new Date(seconds * 1000).toLocaleString() : 'not recorded';
+    when.title = 'In conversation: ' + full(entry.time) + '\nStarred: ' + full(entry.pinned_at) +
+      (entry.note ? '\nNote last changed: ' + full(entry.noted) : '');
+    return when;
   }
   function what(entry) {
     if (entry.kind === 'call') return '🔧 ' + (entry.tool || 'Tool call') + (entry.status ? ' · ' + entry.status : '');
@@ -861,7 +874,7 @@
   //   id=opc-pane@opcItemStars.listItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One starred or 📝 retained entry, with its unchanged head/note toggle and cached saved reader. Its bottom row keeps Show ↗, Note and ★ Unstar or ☆ Star exposed; ⋯ holds Copy (the Manager Markdown block, feedback in the toast) and Delete note with its existing confirm. The final ▴ collapses from the bottom: first place its head near the list's top, then let the existing toggle/paintList anchor hold it there with the next entries below. No mounting or repaint policy change.,
+  //   comment=One starred or 📝 retained entry: its top row keeps what, the conversation date/time (sent or called; missing there, starred), then Show ↗ as a sibling of the head button, never nested or toggling the entry. Head/plain-note taps and the cached saved reader are unchanged. The bottom row retains its own identical Show, Note, ★ Unstar or ☆ Star, ⋯ (Copy and confirmed Delete note) and ▴ (collapse from the bottom with its head near the list's top). No order, mounting or repaint policy change.,
   // ]
   function listItem(key, entry, el, doc, noted = false) {
     const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
@@ -870,7 +883,7 @@
     if (pending) li.dataset.notePending = pending;  // its note on its way (RA&S in the background), then just saved
     const head = el('button', undefined, 'opc-stars-head'); head.type = 'button'; head.setAttribute('aria-expanded', String(open));
     head.title = open ? 'Close this entry' : 'Open it: the saved copy, kept whole when you starred it, and its buttons';
-    const line = el('span', undefined, 'opc-stars-line'); line.append(el('span', what(entry), 'opc-stars-what'), el('span', clock(entry.time), 'opc-stars-when'));
+    const line = el('span', undefined, 'opc-stars-line'); line.append(el('span', what(entry), 'opc-stars-what'), entryWhen(entry, el));
     head.append(line, el('span', entry.excerpt || '(no text)', 'opc-stars-excerpt'), el('span', place(entry) + (off ? ' · unstarred' : ''), 'opc-stars-where'));
     const toggle = () => {
       list.anchor = key;  // the entry's top stays put, opening or closing from its head or its note
@@ -878,7 +891,17 @@
       paintList(true);
     };
     head.addEventListener('click', toggle);
-    li.append(head);
+    const heading = el('div', undefined, 'opc-stars-heading'); heading.append(head); li.append(heading);
+    // Both Shows are the same action. The top one is head's SIBLING: a button inside head would be invalid HTML and
+    // would also toggle the entry. The shared grid lends only its top-right cell to Show, keeping the excerpt full width.
+    const actions = el('div', undefined, 'opc-stars-actions');
+    const act = (label, cls, fn, title, parent = actions) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; if (fn) b.addEventListener('click', fn); parent?.append(b); return b; };
+    const show = parent => {
+      const button = act('Show ', 'opc-stars-show', () => void list.show?.(key, entry),
+        'Show in conversation: open its conversation read-only at exactly this item; Send and your draft stay as they are', parent);
+      const outgoing = el('span', '↗', 'opc-stars-outgoing'); outgoing.setAttribute('aria-hidden', 'true'); button.append(outgoing); button.setAttribute('aria-label', 'Show in conversation');
+    };
+    show(heading);
     // The note, whole and rendered as Markdown, on every entry, opened or not (a starred one's, or an unstarred one's kept
     // note), just under the head, outside its button, so its links open and its text can be selected; a plain tap on it
     // opens or closes the entry as the head does.
@@ -892,7 +915,7 @@
       });
       li.append(shown);
     }
-    // Collapsed, an entry is its head alone; opened, its saved copy's reader, then its own buttons.
+    // Collapsed: its head, Show and note; opened: its saved copy's reader, then its own bottom buttons as well.
     if (!open) return li;
     const got = list.bodies.get(key);
     if (got?.data) {
@@ -904,11 +927,7 @@
       const box = el('div', undefined, 'opc-stars-reading');
       box.append(el('p', got?.error ? 'The saved copy could not be read: ' + got.error : 'Reading the saved copy…', 'opc-stars-saved-note')); li.append(box);
     }
-    const actions = el('div', undefined, 'opc-stars-actions');
-    const act = (label, cls, fn, title, parent = actions) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; if (fn) b.addEventListener('click', fn); parent?.append(b); return b; };
-    const show = act('Show ', 'opc-stars-show', () => void list.show?.(key, entry),
-      'Show in conversation: open its conversation read-only at exactly this item; Send and your draft stay as they are');
-    const outgoing = el('span', '↗', 'opc-stars-outgoing'); outgoing.setAttribute('aria-hidden', 'true'); show.append(outgoing); show.setAttribute('aria-label', 'Show in conversation');
+    show(actions);
     // Only this inline Note button folds its entry after Save succeeds, never a newer list or another note caller.
     if (noteEditor()) act('Note', 'opc-stars-note-edit', () => {
       const opened = list;

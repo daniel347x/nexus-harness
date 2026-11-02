@@ -2406,9 +2406,16 @@ program ★ and trimming: a starred item never keeps its program or conversation
   another scope or conversation starts at the list's top) and **★ Starred · 📝 Noted**, two switches: both lit is the stars
   then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list, newest note first;
   tapping the one lit switch hands over to the other. The scope and switches are remembered per device
-  (`pane_stars_list_v1`). A text filter, newest star first. Each entry: 🔧 tool ·
-  status or 💬 who, the excerpt, where and when, its note (whole, yellow, rendered as Markdown, just under the head and outside its button: its links open, its text
-  selects, a plain tap opens or closes the entry); collapsed, that is all it shows. A head or plain note tap keeps that
+  (`pane_stars_list_v1`). A text filter, newest star first. Each entry's top row, desktop and phone: 🔧 tool ·
+  status or 💬 who, **date and time** (today included), **(sent)** for a message or **(called)** for a tool call, then
+  **Show ↗** at the far right. This is the item's time in its conversation, in every list mode, not when it was starred
+  or its note changed; if that time was not recorded, the star's date/time says **(starred)** instead (neither known:
+  **— (time unknown)**). A past year is included; hover gives the full conversation, star and note-last-changed stamps.
+  Show is a sibling of the head button, never nested inside it: one tap shows the item without opening or closing the
+  entry, loading its saved copy or moving the list. The type elides first so date, meaning and Show stay on one line at
+  375 and 390 px, in normal and glare mode. The excerpt and place still use the full width below, then its note (whole,
+  yellow, rendered as Markdown, just under the head and outside its button: its links open, its text
+  selects, a plain tap opens or closes the entry). A head or plain note tap keeps that
   entry's top at the same place on screen, opening downward or closing in place, through the saved copy's later load too
   (`paintList`: a keyed head anchor captured before cached readers move, with native scroll anchoring off on the list).
   Scrolling while it loads keeps your new reading position, never an old tap offset. Closing at the end leaves just
@@ -2440,7 +2447,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
   `retainedNoted`, newest note first by its `noted` time, else its star's), in the same scope and text filter; it opens
   its saved copy as any entry, with Show ↗, Note, ☆ Star (restoring it exactly), ⋯ (Copy and Delete note) and ▴, never Unstar.
-  **Tap the entry's heading or plain note text first** to reach these buttons; deleting its note removes that unstarred
+  **Tap the entry's heading or plain note text first** for the saved copy and bottom buttons; its top-right Show is already there. Deleting its note removes that unstarred
   entry from the group at once. The count line says "N starred · M noted".
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
@@ -4631,8 +4638,10 @@ observable) with `item-stars.js` against inert readers whose rows carry stamped 
 item's key, ref and label, nothing moved; the bar's ☆ never opens the bar and the opened top row shows the same ★; a failed
 save rolls back with its note; with the keyboard up a ☆ press keeps the keyboard and holds the shell until its click; ⋯ →
 ★ Starred goes to the ★ tab at This conversation (every tab on the 390 px row, the composer under the list, maximize and
-back), All, the filter, a collapsed entry bare (no buttons, no
-saved copy), an opened one's short buttons in one row, its reader (a call's Input and Output regions exact, Copy of
+  back), All, the filter, a collapsed entry's head and sibling Show (no bottom buttons or
+  saved copy), its always-dated time and true parenthetical (sent/called, fallback starred, unknown), today's date,
+  starred and retained-noted rows on one line at 375/390 px in normal/glare, both Shows sharing the same callback without
+  toggling, loading or moving the list; an opened one's short bottom buttons in one row, its reader (a call's Input and Output regions exact, Copy of
 the exact saved copy, a message's Markdown rendered and Source exact, a JSON call prettified with its multi-line
 string a document block, Pretty and Raw, Wrap, the choice and a reader's scroll kept through a repaint, a text
 selection holding the repaint) and ⤢ Expand (full screen, the same choices, Escape and Close closing only it),

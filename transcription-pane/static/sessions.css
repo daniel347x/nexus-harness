@@ -1083,6 +1083,13 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .opc-stars-item { flex:none; padding:6px 10px 8px; border:1px solid var(--line); border-left:4px solid #ffd75e; border-radius:0 8px 8px 0; background:var(--surface-2); }
 :is(#item-stars,#stars-pane) .opc-stars-item[data-unstarred=true] { border-left-color:var(--line); opacity:.7; }
 :is(#item-stars,#stars-pane) .opc-stars-head { display:flex; flex-direction:column; gap:2px; width:100%; padding:0; text-align:left; border:0; background:transparent; }
+/* Sibling buttons, one shared top row; excerpt/place still use the whole width of the head's three-row grid. */
+:is(#item-stars,#stars-pane) .opc-stars-heading { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:2px 6px; }
+:is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-head { grid-area:1 / 1 / 4 / 3; display:grid; grid-template-columns:subgrid; grid-template-rows:subgrid; min-width:0; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-line { grid-area:1 / 1; align-self:center; }
+:is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-excerpt, .opc-stars-where) { grid-column:1 / -1; }
+:is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-show { grid-area:1 / 2; align-self:center; z-index:1; white-space:nowrap; padding-inline:8px; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-when { flex:none; white-space:nowrap; }
 :is(#item-stars,#stars-pane) .opc-stars-line { display:flex; align-items:baseline; gap:8px; min-width:0; }
 :is(#item-stars,#stars-pane) .opc-stars-what { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 :is(#item-stars,#stars-pane) :is(.opc-stars-when, .opc-stars-where) { font-size:var(--fs-small,12px); color:var(--text-dim); overflow-wrap:anywhere; }
