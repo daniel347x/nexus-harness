@@ -62,6 +62,70 @@ async function fixture(peer, { capable = true, session = "session-one", initiali
 
 test.afterEach(() => { globalThis.fetch = originalFetch; delete globalThis[STATE] })
 
+test("hot reload extends a captured timeout-only state without breaking or keying its calls", async () => {
+  const calls = []
+  const urls = new Set(["http://old.example/mcp"])
+  const raw = Object.assign(async (input, init) => {
+    calls.push({ input, init })
+    return result(JSON.parse(init.body).id)
+  }, { preconnect: () => "legacy-extra" })
+  const legacy = { urls, original: raw, hits: 7 }
+  // This is the old plugin's real closure shape: core can retain this callable
+  // even after a later plugin setup. Its `original` is not a mutable dispatch.
+  const captured = Object.assign((input, init) => {
+    if (init.timeout === undefined && urls.has(input)) {
+      legacy.hits++
+      return raw(input, { ...init, timeout: false })
+    }
+    return raw(input, init)
+  }, { preconnect: raw.preconnect })
+  globalThis[STATE] = legacy
+  globalThis.fetch = captured
+  const hooks = {}
+  const setup = () => Plugin.setup({
+    tool: { hook: async (name, callback) => { hooks[name] = callback } },
+    mcp: { transform: async (callback) => callback({ list: () => [["workflowy", { type: "remote", url: URL }]] }) },
+  })
+  await setup()
+  assert.equal(globalThis[STATE], legacy)
+  assert.equal(globalThis.fetch, captured, "never stack another wrapper over core's stale capture")
+  assert.equal(legacy.urls, urls)
+  assert.equal(legacy.original, raw)
+  assert.equal(legacy.hits, 7)
+  assert.ok(legacy.workflowy instanceof Set)
+  assert.ok(legacy.capabilities instanceof Map)
+  assert.ok(legacy.invocations instanceof Map)
+  assert.equal(legacy.invocationTransport, false)
+  const e = event("legacy-hot")
+  const input = e.input
+  hooks["execute.before"](e)
+  assert.equal(e.input, input, "the old transport cannot capability-filter a carrier")
+  await captured(URL, { method: "POST", body: JSON.stringify({ id: 1, params: { arguments: e.input } }) })
+  assert.equal(calls[0].init.timeout, false)
+  assert.equal(JSON.parse(calls[0].init.body).params.arguments.params._nexus, undefined)
+  assert.equal(captured.preconnect(), "legacy-extra")
+  await setup()
+  assert.equal(legacy.invocationTransport, false, "a second reload does not bless the unchanged old callable")
+  assert.equal(globalThis.fetch, captured)
+})
+
+test("reload of an invocation-aware state retains its live maps and execution seam", async () => {
+  const f = await fixture((_input, _init, frame) => result(frame.id))
+  const state = globalThis[STATE]
+  const wrapped = globalThis.fetch
+  const maps = [state.urls, state.workflowy, state.capabilities, state.invocations]
+  // Model a previous invocation-aware release, before the additive flag existed.
+  delete state.invocationTransport
+  await Plugin.setup({ tool: { hook: async () => {} }, mcp: { transform: async () => {} } })
+  assert.equal(globalThis.fetch, wrapped)
+  assert.equal(state.invocationTransport, true)
+  assert.deepEqual([state.urls, state.workflowy, state.capabilities, state.invocations], maps)
+  const e = event("retained-aware")
+  f.before(e)
+  await f.call(e)
+  assert.match(f.tools()[0].frame.params.arguments.params._nexus.invocation_id, keyPattern)
+})
+
 test("one UUID per logical call; core-style 404 replay reuses it, intentional identical calls do not", async () => {
   let calls = 0
   const f = await fixture((_input, _init, frame) => ++calls === 1 ? new Response("Session not found", { status: 404 }) : result(frame.id))
