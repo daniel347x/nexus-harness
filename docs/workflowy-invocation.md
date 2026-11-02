@@ -32,7 +32,7 @@ Recovery stays inside the original SDK abort signal and one-hour execution budge
   is resolved; the next identical call is new. Concurrent intentional calls do not share keys.
 - Unkeyed ambiguous writes are not retried. Other MCP tools, model requests and the other plugins are unchanged.
 
-For keyed replies, the wrapper inspects a clone through the matching JSON-RPC response before returning the
+For these Workflowy calls (keyed or compatibility-unkeyed), the wrapper inspects a clone through the matching JSON-RPC response before returning the
 original response to the SDK. JSON and SSE bytes are preserved, but this buffers the original branch until its
 reply is known; SSE progress does not reach the SDK ahead of that reply. No new size limit, timeout or deadline
 is introduced. The existing MCP idle-timeout fix and all configured hour budgets remain unchanged.

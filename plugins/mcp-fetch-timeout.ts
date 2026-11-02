@@ -84,8 +84,8 @@ function capabilityKey(url: string, headers: Headers): string {
 }
 
 function toolError(result: any): any {
-  if (object(result?.structuredContent?.error)) return result.structuredContent.error
   if (!result?.isError) return
+  if (object(result?.structuredContent?.error)) return result.structuredContent.error
   for (const part of result.content ?? []) {
     if (part.type !== "text") continue
     try { const value = JSON.parse(part.text); if (object(value?.error)) return value.error } catch {}

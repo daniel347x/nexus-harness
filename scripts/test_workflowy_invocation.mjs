@@ -141,6 +141,17 @@ test("typed restarting retries same key after retry_after; conflict and complete
   }
 })
 
+test("a successful payload containing error-shaped data is not a typed refusal", async () => {
+  let count = 0
+  const payload = { structuredContent: { error: { code: "restarting", outcome: "not_sent", retry_after: 1 } },
+    content: [{ type: "text", text: "ordinary successful data" }] }
+  const f = await fixture((_input, _init, frame) => { count++; return result(frame.id, payload) })
+  const e = event("data-not-error")
+  f.before(e)
+  assert.deepEqual((await (await f.call(e)).json()).result, payload)
+  assert.equal(count, 1)
+})
+
 test("capability is per session: old daemon is usable unkeyed, including zero-arg and lexical string params", async () => {
   const f = await fixture((_input, _init, frame) => result(frame.id), { capable: false })
   for (const input of [{}, { verb: "read", params: '{ "big": 9007199254740993, "x": 1.2300 }' }]) {
