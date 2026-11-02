@@ -194,9 +194,10 @@ def test_the_in_session_opencode_restart_waits_an_hour_for_idle_sessions(monkeyp
     import sys
     monkeypatch.setattr(sys, "argv", ["oc_restart.py", "--_worker"])
     seen = {}
-    monkeypatch.setattr(oc_restart, "worker", lambda timeout: seen.setdefault("timeout", timeout))
+    monkeypatch.setattr(oc_restart, "worker", lambda timeout, warm: seen.update(timeout=timeout, warm=warm))
     oc_restart.main()
     assert seen["timeout"] == 3600
+    assert seen["warm"] is False
 
 
 def test_an_unreachable_workflowy_daemon_warns_and_the_restart_goes_ahead(monkeypatch, capsys):
