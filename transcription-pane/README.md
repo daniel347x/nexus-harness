@@ -590,11 +590,14 @@ the primary first, then `a`, `b`, `c` …, Claude and OpenCode together, every c
 Desktop list refreshes read the existing unwindowed Manager summaries so a sibling outside the view's age window
 is not lost; phone Programs uses `/m`'s already-read full Manager picker. With no chosen family (including a fresh
 page load), the highest Manager-Session index's whole group is pinned; if no name is numbered, the newest Manager
-is used. Native subagent expanders stay with their
+is used. On desktop the newest Manager's whole family **always** stays in this always-visible section, ahead of Running
+now and home: open an older Manager and its family draws beneath the newest one, the opened row visibly selected, and
+each Manager here leaves its stub in Manager Sessions. Phone Programs pins the selected family alone: the phone reaches a
+Manager through the `/m` chip strip, whose first chip is always the newest. Native subagent expanders stay with their
 rows; only the clicked conversation is selected, and drafts, stars and saved folds are unchanged. Selecting a
 non-Manager conversation **keeps the last chosen Manager family at the top**, on desktop and phone.
 Only choosing another Manager or one of its sub-sessions swaps that family; the previous group returns to its normal
-home/Running now placement. This is list placement only, never a Send target change. Line 1 of every row starts with the session's real
+home/Running now placement, unless it is the newest. This is list placement only, never a Send target change. Line 1 of every row starts with the session's real
 **role word** (`displayRole`: Manager · Conductor · Lead seat · Quick worker · Helper · Worker ·
 History), then its name on the same line (desktop ellipsis; phone names continue beside the label and wrap naturally, using every line's remaining space; the whole name, UUID, folder and role source on
 hover); the host registry role, refined by the oc_* seat labels — `labels.quick` → quick worker,
@@ -730,6 +733,11 @@ On desktop **clicking a session row toggles its immediate children**, never its 
 with no children, that click does nothing. There are no per-session chevrons. **▤**, always visible
 at the right, opens the conversation and selects that session (a Manager follows the existing Send-target
 validation). **⋯ → 💬** still opens/closes only the inline glance. Phone row taps keep their tree/glance meaning.
+**A Manager entry alone is the reverse**, on either backend and wherever it is drawn (the top section, Running now,
+Manager Sessions, a role filter): a click anywhere on its row does what **▤** does (conversation, Send-target validation,
+the top section), and a small **▸ / ▾** beside **▤**, drawn only when it has children, opens and closes them. **▤** itself
+still works there. A Manager's forks, workers and subagents are not Manager entries and keep the ordinary click. A 📦
+History Manager row opens on a click too, read-only, as its **▤** does, and folds from the same **▸ / ▾**.
 A thin outline marks the entry (session or
 subagent) whose conversation is on screen. Background list redraws wait through a desktop mouse
 press, in the scrolling list and sticky Manager family, so replacing the pressed node cannot swallow
@@ -823,7 +831,7 @@ choices flatten the programs into one list with a one-line breadcrumb (`[ap:CORE
 …`) under each match; a program group's "Show more" counts programs (12 at a time). **Live programs
 first** (round 8): within a home group unstarred live programs lead, then newest;
 starred programs keep their chronological stub positions. **Running now** (round 9b) leads the whole list, with **Favorite programs** immediately after it:
-every *active* root entry — full or quick program, Manager Session or other session — except the pinned Manager. A session is active while its turn is open (the spinner:
+every *active* root entry — full or quick program, Manager Session or other session — except the Managers in the top section. A session is active while its turn is open (the spinner:
 `primary_turn_open` or an unanswered Send) or while it is **waiting** (turn closed, a background task still
 open in `background_tasks`: it is woken when one completes); a program is active when any session in it is,
 so the whole program moves there. Each lifted or pinned entry leaves a dim, non-clickable stub in its home group,
@@ -2417,7 +2425,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   target or the draft: on `/m` another Manager opens as a viewed session (✕ returns; its
   own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
   the viewer opens it view-only (`showStar`, `showTurn`, `browse`'s `state.viewOnly`, shown as "· view only" in the
-  ribbon) and stays so through its own Reload, scope changes and reconnects, until a deliberate ▤ in the list, another
+  ribbon) and stays so through its own Reload, scope changes and reconnects, until a deliberate ▤ or Manager row click in the list, another
   conversation or Use as Send / Refine target. The key is located in the exact destination reader before its window
   is opened, whether the item moved earlier or later by any distance, including when the other reader's copy is
   already on screen. Only the row (or tool bar) carrying that stamped key is flashed, never a neighbour. The saved
@@ -4172,6 +4180,8 @@ than a `file://` opaque origin for their direct parent handshake.
 
 `sidebar-pinned` exercises actual desktop and phone markup: 📌 round trips, the section order,
 home/favorite stubs (also in Pinned only), empty guidance, keyboard toggles and untouched stars.
+`sidebar-manager-rows` checks the newest Manager's family holding the top section (a closed newest included) and the
+reversed Manager row click on both backends, with its fold chip, role filters, History and the unchanged phone.
 `sidebar-sections` checks the eight section options on both real selects, full trees and filtered
 Running now/Pinned, ordinary leading and starred chronological home stubs, section folds, paging,
 active-only and compact/one-line headings. Focused `section filters:` Node cases also cover every

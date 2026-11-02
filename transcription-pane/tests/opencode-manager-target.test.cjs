@@ -109,12 +109,11 @@ test('a listed root OpenCode Manager GET-validates by its full sid and auto-targ
   const items=[...find(f.el('sessions-pinned'),'oc-item'),...find(f.el('sessions-list'),'oc-item')];
   const managerItem=items.find(item=>/Manager:/.test(item.textContent));
   assert.ok(managerItem,'the root Manager row is listed as a Manager');
-  assert.match(managerItem.children[0].title,/selects the validated Manager for Send\/Refine/);
-  managerItem.children[0].onclick();await f.flush();
-  assert.equal(f.api.state.session,null,'a childless Manager row click neither browses nor targets');
-  assert.ok(!f.requests.some(r=>r.url.startsWith('/api/opencode/manager?')),'row clicks never start target validation');
+  assert.match(managerItem.children[0].title,/select the validated Manager for Send\/Refine/);
+  assert.equal(f.api.state.session,null,'listing a Manager neither browses nor targets');
+  assert.ok(!f.requests.some(r=>r.url.startsWith('/api/opencode/manager?')),'listing never starts target validation');
   assert.equal(f.messages.length,0);
-  find(managerItem,'session-conversation')[0].onclick();await f.flush();
+  managerItem.children[0].onclick();await f.flush(); // a Manager's row click takes its ▤ path
   const session=f.api.state.session;
   assert.equal(session.id,SID);assert.equal(session.managerClaim,'row');
   assert.equal(session.manager.target.sessionId,SID);assert.equal(session.manager.target.witness,WITNESS);
@@ -226,14 +225,15 @@ test('clicking any Manager sub-session pins the complete cross-backend family, p
     [c.id]:{page:()=>openCodePage(c.id,{title:c.title}),reply:()=>managerState(c.id,{title:c.title})}}});
   await f.api.list();await f.api.ocList();
   const names=()=>find(f.el('sessions-pinned'),'session-item').map(item=>find(item,'name-text')[0].textContent);
-  const expected=['Manager-Session-226','Manager-Session-226-a','Manager-Session-226-b','Manager-Session-226-c'];
+  // The newest Manager always leads the top section; the chosen family sits beneath it.
+  const family=['Manager-Session-226','Manager-Session-226-a','Manager-Session-226-b','Manager-Session-226-c'],expected=['Manager-Session-227',...family];
   const clickA=find(f.el('sessions-list'),'oc-item').find(item=>item.textContent.includes(a.title));
   find(clickA,'session-conversation')[0].onclick();await f.flush();
   assert.deepEqual(names(),expected,'a click on -a brings primary, closed -b and unwindowed -c along');
   assert.equal(find(f.el('sessions-pinned'),'selected').length,1,'only the clicked conversation is selected, never the whole family');
   assert.ok(f.requests.some(r=>r.url.includes('role=Manager')),'closed Claude siblings use the existing unwindowed Manager summary read');
   assert.ok(f.requests.some(r=>r.url==='/api/opencode/programs'),'closed OpenCode siblings use the cached unwindowed inventory');
-  assert.doesNotMatch(f.el('sessions-pinned').textContent,/227|mentioned by a worker/,'family names never confer Manager membership');
+  assert.doesNotMatch(f.el('sessions-pinned').textContent,/mentioned by a worker/,'family names never confer Manager membership');
   const clickC=find(f.el('sessions-pinned'),'oc-item').find(item=>item.textContent.includes(c.title));
   find(clickC,'session-conversation')[0].onclick();await f.flush();assert.deepEqual(names(),expected,'clicking a different sub-session never changes family order');
   const reads=f.requests.length;f.api.inventory();f.api.inventory();assert.equal(f.requests.length,reads,'rendering makes no family reads');
@@ -242,12 +242,12 @@ test('clicking any Manager sub-session pins the complete cross-backend family, p
   await f.api.openOpenCode(WORKER);assert.deepEqual(names(),expected,'browsing a helper keeps the chosen family');
   await f.api.openOpenCode('ses_familychild');assert.deepEqual(names(),expected,'browsing a child keeps the chosen family');
   const browseReads=f.requests.length;f.api.inventory();assert.equal(f.requests.length,browseReads,'the browse reads were the conversation, not the family');
-  // No session at all (a reload, a closed editor): the remembered 226 family still outranks the newest 227.
+  // No session at all (a reload, a closed editor): the remembered 226 family stays, beneath the newest 227.
   f.api.state.session=null;f.api.inventory();assert.deepEqual(names(),expected,'an explicit choice is retained with no selection');
-  f.api.state.session=other;f.api.inventory();assert.deepEqual(names(),['Manager-Session-227'],'another numbered family replaces it');
+  f.api.state.session=other;f.api.inventory();assert.deepEqual(names(),['Manager-Session-227'],'choosing the newest leaves it alone at the top');
   f.api.state.session=null;f.api.inventory();assert.deepEqual(names(),['Manager-Session-227'],'the newer choice is the one retained');
   // A deliberate swap to an older, closed family outside the window comes from the same unwindowed summaries.
-  f.api.state.session=old;f.api.inventory();assert.deepEqual(names(),['Manager-Session-205'],'an old closed numbered family replaces it too');
+  f.api.state.session=old;f.api.inventory();assert.deepEqual(names(),['Manager-Session-227','Manager-Session-205'],'an old closed numbered family sits beneath the newest too');
   assert.equal(f.requests.filter(r=>r.method==='POST').length,0,'family placement never sends or changes saved choices');
 });
 

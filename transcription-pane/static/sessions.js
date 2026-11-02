@@ -1498,26 +1498,38 @@
     function isManagerRow(row) {
       return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent');
     }
-    // The top group is a browsing preference, never the editor's Send target. Explicit Manager choices
-    // stick until another Manager is chosen; with none, every new inventory can improve the newest-index fallback.
-    function selectedManager() {
+    // The newest Manager by the one Manager order, chosen once per render (inventory clears it): every new
+    // inventory can improve it.
+    function newestManagerRow() {
       if(state.archive)return null;
-      const row=sidebarOnly?state.sidebarManager:state.session;
-      if(isManagerRow(row))state.topManager=row;
-      if(state.topManager)return state.topManager;
       if(state.fallbackManager)return state.fallbackManager;
       const rows=[...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])].filter(isManagerRow);
       const key=r=>({names:managerNames(r),created:r.createdAt,id:identityOf(r)}),compare=globalThis.opcManagerOrder?.compare;
       rows.sort((a,b)=>compare?compare(key(a),key(b)):(b.createdAt || 0)-(a.createdAt || 0));
       return state.fallbackManager=rows[0] || null;
     }
+    // The top group is a browsing preference, never the editor's Send target. Explicit Manager choices
+    // stick until another Manager is chosen; with none, the newest Manager's family stands in.
+    function selectedManager() {
+      if(state.archive)return null;
+      const row=sidebarOnly?state.sidebarManager:state.session;
+      if(isManagerRow(row))state.topManager=row;
+      return state.topManager || newestManagerRow();
+    }
     function sameManagerFamily(row,selected=selectedManager()) {
       if(!selected)return false;
       const parse=globalThis.opcManagerOrder?.parse,a=parse?.(...managerNames(row)),b=parse?.(...managerNames(selected));
       return a && b?a.index===b.index:identityOf(row)===identityOf(selected);
     }
+    // @beacon[
+    //   id=opc-pane@inTopSection,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Who the always-visible top section holds. Desktop: the opened Manager's family and always the newest Manager's family (newestManagerRow), so opening an older Manager never sends the newest down to Running now or home; Manager order draws the newest first. Phone Programs: the selected family alone, because the phone reaches Managers through the /m chip strip, whose first chip is always the newest.,
+    // ]
+    function inTopSection(row) { return sameManagerFamily(row) || !sidebarOnly && sameManagerFamily(row,newestManagerRow()); }
     function familyRows(rows,opencode=false) {
-      return (rows || []).filter(row=>(opencode?openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent') && sameManagerFamily(row));
+      return (rows || []).filter(row=>(opencode?openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent') && inTopSection(row));
     }
     // @beacon[
     //   id=opc-pane@paintPinnedFold,
@@ -1569,7 +1581,7 @@
     //   id=opc-pane@loadManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop reads existing unwindowed Manager summaries on the list cadence, keeping every numbered family available for sticky browsing and newest-index reload fallback, including closed old siblings. Both backends publish independently; no transcripts, targeting or universe changes, and superseded sources/History cannot publish.,
+    //   comment=Desktop reads existing unwindowed Manager summaries on the list cadence, keeping every numbered family available for sticky browsing and for the always-on-top newest family (inTopSection), including closed siblings. Both backends publish independently; no transcripts, targeting or universe changes, and superseded sources/History cannot publish.,
     // ]
     async function loadManagerFamily() {
       if(sidebarOnly || state.archive)return;
@@ -1603,14 +1615,14 @@
     //   id=opc-pane@placeOf,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The sole whole-entry placement decision: live visual pins in Pinned first then sticky Manager family active/pointer-held work in Running now starred programs in Favorites else home. Section/Pinned filters project the same placement with stubs; History ignores live pins and stars. Roles stay flattened.,
+    //   comment=The sole whole-entry placement decision: live visual pins in Pinned first then the top section (inTopSection: the sticky Manager family and on desktop always the newest Manager's family, ahead of activity) active/pointer-held work in Running now starred programs in Favorites else home. Section/Pinned filters project the same placement with stubs; History ignores live pins and stars. Roles stay flattened.,
     // ]
     function placeOf(entry) {
       const whole=wholeFilter($('sessions-role').value || 'all');
       if(!state.archive && whole && Object.hasOwn(state.showcase,showcaseKey(entry)))return 'showcase';
-      if(whole && entry.node?.backend==='opencode' && !entry.node.parent && entry.node.lin.kind==='manager' && sameManagerFamily(entry.node.row))return 'pinned';
+      if(whole && entry.node?.backend==='opencode' && !entry.node.parent && entry.node.lin.kind==='manager' && inTopSection(entry.node.row))return 'pinned';
       if(whole && entry.key.startsWith('r:') &&
-        realRole(entry.row)==='manager' && role(entry.row)!=='subagent' && sameManagerFamily(entry.row))return 'pinned';
+        realRole(entry.row)==='manager' && role(entry.row)!=='subagent' && inTopSection(entry.row))return 'pinned';
       if(activityOf(entry.key).any)return 'running';
       if(state.sidebarHover && state.placed.get(entry.key)==='running')return 'running';
       if(whole && programStarred(entry))return 'favorite';
@@ -1725,11 +1737,17 @@
       const rare=[...actions.children].filter(n=>n.className!=='session-conversation');
       actions.append(overflowMenu(rare,'Session actions','session-menu'));
     }
+    // A deliberate open (▤, a desktop Manager row click): a conversation the ★ list showed view-only targets as usual again (browse).
+    function deliberateOpen(action) { state.viewOnly=null;action(); }
     function conversationChip(action,selected,manager=false) {
       const chip=element('span','▤','session-conversation');
       chip.title='Open conversation'+(manager?' and select this Manager as the validated Send / Refine target':'');
-      // A deliberate open: a conversation the ★ list showed view-only targets as usual again (browse).
-      chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-pressed',String(selected));pressable(chip,()=>{state.viewOnly=null;action();});return chip;
+      chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-pressed',String(selected));pressable(chip,()=>deliberateOpen(action));return chip;
+    }
+    // A desktop Manager's children: its row click opens the conversation, so this rail chip beside ▤ folds them. Only a Manager with children draws one.
+    function managerFoldChip(open,toggle) {
+      const chip=element('span',open?'▾':'▸','session-children-fold');chip.title=(open?'Hide':'Show')+' the sessions under this Manager';
+      chip.setAttribute('aria-label',chip.title);chip.setAttribute('aria-expanded',String(open));pressable(chip,toggle);return chip;
     }
     // Copy the text already drawn, including late-arriving times and each telemetry line, not another read.
     function sessionSummary(id,line,meta,tele) {
@@ -3293,7 +3311,7 @@
       return element('div',teleText(entry,entry.segments.at(-1)?.live===true || busy),'tele-detail');
     }
     // A tree row's yellow ▸ children/descendants at the right end of its name line, just left of its controls: display only
-    // (the row click opens them), left out of ⧉'s copy; a row with nothing under it shows none.
+    // (the row click opens them; on a desktop Manager, its ▸ chip), left out of ⧉'s copy; a row with nothing under it shows none.
     function kidsMark(it) {
       if(!it?.children.length)return null;
       const all=subtree(it).length-1,mark=element('span',undefined,'session-kids');
@@ -3301,11 +3319,15 @@
       mark.title=it.children.length+' session'+(it.children.length===1?'':'s')+' directly under it · '+all+' in all beneath it';mark.setAttribute('aria-label',mark.title);
       return mark;
     }
+    // A desktop Manager row's own tooltip line, on both backends.
+    function managerClickHow(history,children) {
+      return 'Click to open this conversation'+(history?' (read-only).':' and select the validated Manager for Send/Refine.')+(children?' ▸ at the right opens or closes its children.':'')+' 💬 opens a quick glance under this row.';
+    }
     // @beacon[
     //   id=opc-pane@ocItem,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared desktop/phone OpenCode rows show owned-shell waiting and background doorbells separately from busy foreground waits and inferred ancestor waits; source failures stay unknown. A root Manager's row shows its unread rounds after its name (unreadOf). A session note sits under the row. Existing inline counts stars menus conversation icons History and detail lanes remain intact.,
+    //   comment=Shared desktop/phone OpenCode rows show owned-shell waiting and background doorbells separately from busy foreground waits and inferred ancestor waits; source failures stay unknown. A root Manager's row shows its unread rounds after its name (unreadOf). A session note sits under the row. On desktop a row click folds its children and ▤ opens the conversation, reversed on a Manager entry alone (History's read-only copy included): its click takes ▤'s path and ▸ on the rail folds. Existing inline counts stars menus conversation icons History and detail lanes remain intact.,
     // ]
     function ocItem(it,crumb=null,treeHidden=false,tap=null,under=null) {
       const r=it.row,roleName=nodeRole(it),open=state.glances.has(r.id),entry=activityOf(it.key),fact=ocEvidence(r),blocking=blockingWaits(r),background=waitsOf(r),waits=[...blocking,...background];
@@ -3353,7 +3375,10 @@
       if(tele)button.append(tele);
       if(it.note)button.append(element('span',it.note,'session-note'));
       if(crumb)button.append(element('span',crumb,'session-crumb'));
+      // Only a Manager entry reverses the desktop click: never its forks, workers or subagents.
+      const managerClick=!sidebarOnly && roleName==='manager' && !r.parentId;
       const how=sidebarOnly?(tap?'Tap to open or close the sessions it started; 💬 opens a glance.':'Tap for a glance under this row; its Read conversation › opens the whole conversation in Chat.'):
+        managerClick?managerClickHow(archived(r),!!tap):
         'Click to open or close its immediate children (no action if it has none). ▤ opens its conversation'+(roleName==='manager'?' and selects the validated Manager for Send/Refine':' (view only)')+'; 💬 opens a quick glance under this row.';
       const title=()=>[ocTurnLine(r),r.title,r.id,'OpenCode · '+(r.agent || 'agent unknown')+(r.model?' · '+r.model:''),it.note,how].filter(Boolean).join('\n');
       button.title=title();
@@ -3376,18 +3401,18 @@
         if(tap){button.onclick=tap.toggle;button.setAttribute('aria-expanded',String(tap.open));}
         actions.append(readChip({backend:'opencode',id:r.id,title:r.title || r.id,label:ROLE_BADGE[roleName] || 'OpenCode',program:sessionProgram(r)}));
       } else {
-        // Desktop: row = children, ▤ = conversation/validated Manager target, 💬 = glance.
-        const selected=ocSelected(r.id);item.classList.toggle('selected',selected);
-        if(tap)button.setAttribute('aria-expanded',String(tap.open));
-        button.onclick=()=>tap?.toggle();
-        actions.append(conversationChip(()=>{showPane('conversation');void openOpenCode(r);},selected,roleName==='manager'));
+        // Desktop: row = children, ▤ = conversation/validated Manager target, 💬 = glance. A Manager entry: row = ▤, ▸ = children.
+        const selected=ocSelected(r.id),openConversation=()=>{showPane('conversation');void openOpenCode(r);};item.classList.toggle('selected',selected);
+        if(tap && !managerClick)button.setAttribute('aria-expanded',String(tap.open));
+        button.onclick=managerClick?()=>deliberateOpen(openConversation):()=>tap?.toggle();
+        actions.append(conversationChip(openConversation,selected,roleName==='manager'));
         item.append(button);
       }
       actions.append(glanceChip());if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
       const pin=!crumb && it.home.forest && !it.parent?showcaseButton('session:opencode:'+r.id):null;if(pin)actions.append(pin);
       const star=sessionStar(line,'session:opencode:'+r.id,item);if(star)actions.append(star);
       const noteTitle=shortTitle(r.title) || r.title || r.id,noteEdit=/^ses_[A-Za-z0-9]+$/.test(r.id || '')?noteButton('session:opencode:'+r.id,noteTitle):null;if(noteEdit)actions.append(noteEdit);
-      sessionActions(actions);item.append(actions);
+      sessionActions(actions);if(managerClick && tap)actions.append(managerFoldChip(tap.open,tap.toggle));item.append(actions);
       const note=noteBlock('session:opencode:'+r.id,it.key,noteTitle);if(note)item.append(note);
       const links=waitLinks(waits);if(links)item.append(links);
       const detail=teleDetail(r.id,entry.own!=='quiet');if(detail){detail.dataset.anchor=it.key+':tele';item.append(detail);}
@@ -3485,7 +3510,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees; History omits live actions/pin placement resets Pinned-only and the live seal filters and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available; a seal filter (sealGroup) draws one flat unpaged list of program rows under its sealHead. Live menus margin stars session notes home stubs and independent detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees; History omits live actions/pin placement resets Pinned-only and the live seal filters and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available; a seal filter (sealGroup) draws one flat unpaged list of program rows under its sealHead. Claude rows take the desktop click rule ocItem states: a Manager entry alone opens on its row click, with ▸ on the rail for its children. Live menus margin stars session notes home stubs and independent detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -3625,6 +3650,8 @@
         item.classList.toggle('selected',isSelected(row));item.classList.toggle('live',writable(row));item.classList.toggle('active',entry.own==='busy');
         item.classList.toggle('in-active-program',inActive);
         const open=element(sidebarOnly?'div':'button',undefined,'session-open');open.type='button';
+        // Only a Manager entry reverses the desktop click: never its forks, workers or subagents.
+        const managerClick=!sidebarOnly && realRole(row)==='manager' && role(row)!=='subagent' && !node?.parent,openConversation=()=>{showPane('conversation');void browse(row);};
         item.classList.toggle('reveal-flash',flashing(activityKey));
         const name=handleName(node?nodeName(node):displayName(row),node?treeHandle(node):typeof row.socket==='string'?row.socket.trim():null),background=backgroundCount(row);
         const waits=entry.own==='waiting'?waitsOf(row):[],recogniser=waits[0]?.recogniser;
@@ -3699,7 +3726,7 @@
           pencil.setAttribute('aria-label','Rename session');pressable(pencil,()=>startRename(row,open));actions.append(pencil);
         }
         if(typeof row.uuid==='string' && row.uuid){const copy=element('span','⧉','session-copy');copy.title=(sidebarOnly?'Copy session UUID ':'Copy session summary · ')+row.uuid;copy.setAttribute('aria-label',sidebarOnly?'Copy session UUID':'Copy session summary');pressable(copy,()=>copyText(copy,sidebarOnly?row.uuid:sessionSummary(row.uuid,line,meta,tele)));actions.append(copy);}
-        if(!sidebarOnly)actions.append(conversationChip(()=>{showPane('conversation');void browse(row);},isSelected(row),role(row)==='manager'));
+        if(!sidebarOnly)actions.append(conversationChip(openConversation,isSelected(row),role(row)==='manager'));
         if(twin) {
           const link=element('span','↳ its native transcript','session-twin');link.title='The same conversation as Claude Code stored it (may hold history from before the host owned it). View only.';
           link.setAttribute('aria-pressed',String(isSelected(twin)));if(!sidebarOnly)pressable(link,()=>{showPane('conversation');void browse(twin);});item.append(link);
@@ -3715,6 +3742,7 @@
         if(tap)sessionFoldControls(actions,tap.open,tap.fold,tap.expand);
         else if(canExpand)sessionFoldControls(actions,expanded,()=>toggleNative('running'),()=>toggleNative('all'));
         if(visualPin)actions.append(visualPin);sessionActions(actions);
+        if(managerClick && (tap || canExpand))actions.append(managerFoldChip(tap?tap.open:expanded,tap?tap.toggle:toggleNative));
         if(actions.children.length)item.append(actions);
         if(glancing) {
           const glance=glanceBox(glanceId,{title:name,label:ROLE_BADGE[realRole(row)] || 'Session',activity:entry.own,open:readable(row)?claudeOpen(row,displayName(row)):null,halt:halted?.line || null});
@@ -3733,7 +3761,10 @@
           else if(state.expanded.has(key))state.expanded.delete(key);else{state.expanded.add(key);void peekChildren(row);}
           inventory();
         }
-        if(!sidebarOnly) {
+        if(managerClick) {
+          open.onclick=()=>deliberateOpen(openConversation);
+          open.title+='\n'+managerClickHow(archived(row),!!(tap || canExpand));
+        } else if(!sidebarOnly) {
           open.onclick=()=>{if(tap)tap.toggle();else if(canExpand)toggleNative();};
           if(tap || canExpand)open.setAttribute('aria-expanded',String(tap?tap.open:expanded));
           open.title+='\nClick to open or close its immediate children (no action if it has none). ▤ opens the conversation; 💬 opens a glance.';
@@ -4358,7 +4389,7 @@
     //   id=opc-pane@browse,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Opens either backend in the one viewer, newest Following on a switch; a different conversation clears the tool pane's held call (leaveHeld). Manager selection remembers its whole numbered family at the top; browsing workers/children keeps that family and the editor target. Claude main Managers and GET-validated OpenCode Managers alone auto-target, except view-only (readOnly, the ★ list's Show in conversation: state.viewOnly holds that identity through its own reloads, scopes and reconnects until a deliberate ▤, another conversation or Use as Send / Refine target); History stays read-only and no browsing wakes a process.,
+    //   comment=Opens either backend in the one viewer, newest Following on a switch; a different conversation clears the tool pane's held call (leaveHeld). Manager selection remembers its whole numbered family at the top, beneath the newest Manager's family on desktop (inTopSection); browsing workers/children keeps that family and the editor target. Claude main Managers and GET-validated OpenCode Managers alone auto-target, except view-only (readOnly, the ★ list's Show in conversation: state.viewOnly holds that identity through its own reloads, scopes and reconnects until a deliberate ▤ or Manager row click, another conversation or Use as Send / Refine target); History stays read-only and no browsing wakes a process.,
     // ]
     async function browse(session, scope=null, leaf=null, {readOnly=false}={}) {
       const childGeneration=state.childGeneration;
@@ -4538,7 +4569,7 @@
     //   id=opc-pane@openOpenCode,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop entry point for an OpenCode conversation: a sidebar conversation icon, a subagent call's child link or the editor's browse-opencode notice (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following. A genuine root Manager is GET-validated by that full sid and auto-targets its parent editor; any other session stays view-only, never a glance, a Send or an Inspect. A 📦 History row opens read-only as its historySession, never validated. The phone's sidebar-only page never opens one here.,
+    //   comment=The desktop entry point for an OpenCode conversation: a sidebar conversation icon, a Manager row click, a subagent call's child link or the editor's browse-opencode notice (a bare ses_ id, listed or not) opens it through browse in the same viewer at its newest rows, Following. A genuine root Manager is GET-validated by that full sid and auto-targets its parent editor; any other session stays view-only, never a glance, a Send or an Inspect. A 📦 History row opens read-only as its historySession, never validated. The phone's sidebar-only page never opens one here.,
     // ]
     async function openOpenCode(rowOrId,{readOnly=false}={}) {
       if(sidebarOnly)return;

@@ -166,7 +166,8 @@ test('a native expander requires known children: the watch discovers silently, a
   // Real children draw one expander and the live child list; success leaves the status line empty.
   stage='page';f.api.state.childNextPoll=0;await f.api.poll();
   assert.equal(find(rowOf('Manager-Session-210'),'session-toggle').length,0);
-  assert.equal(find(rowOf('Manager-Session-210'),'session-open')[0].getAttribute('aria-expanded'),'true');
+  assert.equal(find(rowOf('Manager-Session-210'),'session-open')[0].getAttribute('aria-expanded'),undefined,'a Manager row is no disclosure: its click opens it');
+  assert.equal(find(rowOf('Manager-Session-210'),'session-children-fold')[0].getAttribute('aria-expanded'),'true');
   assert.match(f.el('subagents-list').textContent,/exp-a/);assert.equal(f.el('subagents-status').textContent,'');
   assert.equal(f.el('subagents-more').hidden,false);assert.equal(f.el('subagents-refresh').hidden,true);
   const controlBox=f.el('subagents-more').parentNode;
@@ -185,10 +186,10 @@ test('a native expander requires known children: the watch discovers silently, a
   assert.equal(f.el('subagents-status').dataset.error,'true');
   assert.equal(f.el('subagents-block').hidden,false);assert.match(f.el('subagents-list').textContent,/exp-b/);
   assert.equal(f.el('subagents-refresh').hidden,false);
-  find(rowOf('Manager-Session-210'),'session-open')[0].onclick();
+  find(rowOf('Manager-Session-210'),'session-children-fold')[0].onclick();
   assert.equal(f.el('subagents-block').hidden,true,'a discovery error cannot force collapsed children open');
-  find(rowOf('Manager-Session-210'),'session-open')[0].onclick();
-  assert.equal(f.el('subagents-block').hidden,false,'the same row click reopens retained children and their error');
+  find(rowOf('Manager-Session-210'),'session-children-fold')[0].onclick();
+  assert.equal(f.el('subagents-block').hidden,false,'the same chip reopens retained children and their error');
   // A visible non-watched capable row is discovered once through the optional queue, then draws its expander.
   const peekable={...host,sessionRef:'peek-row',uuid:U(220),executionId:cc(220),role:'worker',displayRole:'quick-worker',
     capabilities:{nativeInput:false,subagents:true},title:'peek row',cwd:'/r/quick-worker'};
@@ -630,7 +631,7 @@ test('a pane-server restart (every handle re-issued) never lists the watched par
   assert.equal(count(),1,'still once after the restart');
   // Dan opens the parent's subagent toggle (re-issued handle): the children must not also stay
   // in a detached "subagents of the selected session" block.
-  const toggle=()=>sidebarItems(f).map(n=>find(n,'session-open')[0]).find(n=>n.getAttribute('aria-expanded')!==undefined);
+  const toggle=()=>sidebarItems(f).map(n=>find(n,'session-children-fold')[0]).find(Boolean);
   const seen=[];
   for(const _ of [1,2]){toggle().onclick();await f.flush();await f.flush();seen.push(count());}
   assert.ok(seen.every(n=>n<=1),'never twice (nested AND in a detached block): '+seen);
@@ -1820,7 +1821,7 @@ test('U9.B3: age comes from the first turn in Eastern calendar days, with midnig
 test('U9.A1: Claude hover starts with two turn lines and retains every old non-time detail from line three',async()=>{
   const row={...host,turnFacts:u9Facts(at('2026-10-15T23:02:00Z'),at('2026-10-16T01:48:00Z'))};
   const f=fixture(sessionsOf(row));f.setNow(Date.parse('2026-10-17T16:00:00Z'));await f.api.list();
-  assert.deepEqual(sidebarItems(f)[0].children[0].title.split('\n'),['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET','Manager','UUID native-uuid','fixture','Manager · role from the host registry','Click to open or close its immediate children (no action if it has none). ▤ opens the conversation; 💬 opens a glance.']);
+  assert.deepEqual(sidebarItems(f)[0].children[0].title.split('\n'),['First: Thu Oct 15, 7:02 PM ET','Last: Thu Oct 15, 9:48 PM ET','Manager','UUID native-uuid','fixture','Manager · role from the host registry','Click to open this conversation and select the validated Manager for Send/Refine. 💬 opens a quick glance under this row.']);
 });
 test('U9.A2: native-subagent hover puts two turn lines before its full title, recorded-model text and native warning',async()=>{
   for(const facts of [u9Facts(at('2026-10-15T23:02:00Z'),at('2026-10-16T01:48:00Z')),undefined]) {
