@@ -406,8 +406,8 @@ limit or expiry; it is distinct from the selected Manager's placement at the top
 In the whole-tree live view, a **program header's ★** also puts it in **Favorite programs**,
 the expandable section directly below **Running now**, above Manager Sessions and the other homes,
 on desktop and phone Programs. It is one flat list: full programs first, then quick programs, each
-in its home order, with every favorite shown (no Show more). The existing `/api/pins` program key
-is the only favorite store; session, worker and helper stars keep their existing meaning and never
+in its home order, with every favorite shown (no Show more). The ★ store's program key (`SessionPins`, read and written
+by the page through the marks layer's `stars` kind) is the only favorite store; session, worker and helper stars keep their existing meaning and never
 add favorites here. Every new program is starred automatically at birth: `oc.sh quick` stars its root
 as soon as its AP-ID is assigned (fork, fresh or scouted, forklifted or not); a full program's first
 `oc.sh launch --seeded` stars it when reserving or adopting row 001. The scripts write this same
@@ -453,12 +453,12 @@ ordinary view needs no empty section. Choose **Show: every session**, a section 
 the selection without changing saved folds. Desktop and phone Programs use this same code. The independent
 `showcase.py` store is `app-marks/sidebar-showcase.json` in the Manager Library, with its lock in WSL `lock_dir`, shared by both devices
 and retained across pane restarts. It keeps pinned whole units available outside the live age window,
-without starring them or changing lifecycle. Other devices pick up changes on the list's usual cycle.
+without starring them or changing lifecycle. Other devices pick up changes on the marks layer's ten-second cadence (its `showcase` kind).
 **🔖 Program bookmarks mean “find this again”.** Every program's **⋯ → Bookmark / Remove bookmark** works in
 the live list and 📦 History, desktop and phone Programs; a bookmarked row carries a small 🔖. The independent
 `Bookmarks` store writes only the Library's `app-marks/program-bookmarks.json`, keys `program:CORE`, with its
 WSL lock. It never changes program ★, 📇 Cards, live-list inclusion (`universe`) or trimming. No confirmation,
-cap or expiry; a second tap removes the bookmark. Both sources read this same store on the ordinary sidebar cycle.
+cap or expiry; a second tap removes the bookmark. Both sources read this same store through the marks layer's `bookmarks` kind.
 **📝 Session notes say why a session matters, on the session.** A note shows under its row in yellow, whole, rendered as
 Markdown with its line breaks kept (`opcItemStars.renderNote`, below), wherever the row appears in Programs: desktop and phone, live and 📦 History, Claude rows, OpenCode rows
 and native subagents alike (`noteBlock`, for all three row builders). It sits outside the row's tap target, so a tap on
@@ -468,9 +468,9 @@ under it; a closed parent still hides what is under it, as does a closed section
 not keep a session in the live list the way a star does. The independent `SessionNotes` store writes only the Library's
 `app-marks/session-notes.json`, keyed by the same permanent `session:` key as the star, with its WSL lock, so a note
 outlives an unstar and needs no star; trimming, archiving and rebuilding never touch it, and the key lines up again
-after a restore. Both sources read it on the ordinary sidebar cycle. **⋯ → 📝 Note** (beside Star, on every row with a
-permanent key, live and History) and the note's **✎** open the Edit Note window (*The Edit Note window* below); Save posts
-`/api/session-notes` (`saveSessionNote`, an empty note clears it), shown on the row at once, and a read already under
+after a restore. Both sources read it through the marks layer's `session-notes` kind. **⋯ → 📝 Note** (beside Star, on every row with a
+permanent key, live and History) and the note's **✎** open the Edit Note window (*The Edit Note window* below); Save writes
+the `session-notes` kind (`saveSessionNote`, an empty note clears it), shown on the row at once, and a read already under
 way cannot bring the old note back.
 **Self-explaining stars:** each program ★ is red for **Needs you**, green for **Finished and
 forgettable**, grey for **Not yet judged**, and ordinary gold for **Running**. A program heading
@@ -540,7 +540,7 @@ or in Chat through Read › (phone): its prompts, answers and a one-line preview
 older turns as Dan scrolls, a call's **↳ Open child conversation** opening the archived child; it is never a Send,
 Refine, Inspect or context target. Before the first sweep the list says the archive is empty.
 History session rows show the same lit **★** margin mark and **⋯ → Star / Unstar** as their live counterparts,
-trimmed or not: one conversation, one `session:` + `archived.key` in `SessionPins` through `/api/pins`.
+trimmed or not: one conversation, one `session:` + `archived.key` in `SessionPins` through the `stars` kind.
 The per-program **★ Starred sessions** and global button work across the whole archive, not just loaded pages:
 they reveal the minimal paths to every starred session (the per-program one collapses an open program first). The existing
 `/api/history/sessions?keys=` reads (at most 80 keys and 4096 query characters per batch), then whole-unit reads,
@@ -552,8 +552,8 @@ stay inert there too. Read ›, glances, Copy, folds, filters and Show more rema
 Live 📌 pins never place archived copies in Pinned; Pinned-only is hidden in History (a prior selection returns to every session).
 Each program with a local 📇 card can open its current Purpose, Result and Owed read-only (not an archived snapshot),
 using the same pop-over/phone sheet, with no Keep, Clear, Undo, editing or fresh Workflowy heal. Local card metadata
-and shared ★/🔖 marks refresh on the existing ten-second sidebar cadence, so a mark set in the other view appears
-without reloading. No mark is pruned because its conversation or program is no longer live. A quiet **also live** marks an archived unit seen in this browser's last
+refreshes on the existing ten-second sidebar cadence and the shared ★/🔖/📝 marks on the marks layer's, so a mark set in
+the other view appears without reloading. No mark is pruned because its conversation or program is no longer live. A quiet **also live** marks an archived unit seen in this browser's last
 loaded live list, frozen when entering History; it makes no extra live read. An absent mark does not mean trimmed.
 The bookmark route needs the guarded pane-server restart; then reload desktop and phone pages for these controls.
 Activate with the Manager's guarded host restart (`program_activity` in health `implemented`),
@@ -1151,8 +1151,10 @@ handling; no cross-origin OPTIONS grant; no-store):
   `?key=<root key>` adds that root's `opened` inner history; `set` notes (`{note}`) or removes (`null`) a root, and the
   list's own changes keep its op grammar, `{schemaVersion:1,op:visit|open|save|note|remove|limit|describe,…}`). Keys are
   checked by the kind's forms and the store's own key check, every value before anything is written; each change goes
-  through the store's own method. The routes above (`/api/pins`, `/api/showcase`, `/api/bookmarks`,
-  `/api/session-notes`, `/api/view/roots`) answer exactly as before.
+  through the store's own method. The Programs rows (desktop and phone, live and 📦 History) read and write ★, 📌, 🔖 and
+  📝 only through these kinds (`sessions.js` `adoptMarks`, one cadence for all four), and View its Recent roots. The routes
+  above (`/api/pins`, `/api/showcase`, `/api/bookmarks`, `/api/session-notes`, `/api/view/roots`) still answer exactly as
+  before, as aliases: a page not yet reloaded still uses them, and `oc.sh human` writes Recent roots' visits.
 - `GET /api/program-cards` — schema 1, epoch-seconds `as_of`, and `groups` in order
   `needs_you`, `running`, `forgettable`, `unjudged`, each with every favorite's local Purpose,
   Result, Owed, title, group/reason, live/sealed/mark, card/root and `from_workflowy_at`.
@@ -3580,7 +3582,8 @@ the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js`
 mode, not a copied program renderer: no targeting, rename, launch or CodeNomad focus actions are
 wired there, and a conversation opens only in the phone's own Chat (**Read ›**, below). Fold/filter
 choices stay local display preferences; ★, Keep, Clear and Undo write only the shared pin store
-through `/api/pins` and `/api/program-cards/{clear,restore}`; 🔖 program bookmarks use only `/api/bookmarks`, and session notes only `/api/session-notes`.
+through the marks layer's `stars` kind and `/api/program-cards/{clear,restore}`; 🔖 program bookmarks use only the `bookmarks`
+kind, and session notes only `session-notes`.
 History shares session ★ and 🔖 while keeping the live-work controls unavailable, as above. The coloured stars, 📇 single card and
 📇 Cards list work as on desktop (above), with thumb-sized Keep/Clear buttons and a sheet that
 covers the whole screen, not just the Programs frame. On the phone a tap
@@ -4039,7 +4042,9 @@ byte-identical files, a round trip returns the original bytes, a GET writes noth
 values refused before any write, `rev`, 502 without copy-aside, Recent roots' ops, `?key=`, `set` and describe, and the
 server registry wrapping the very store instances the old routes use); `marks.test.cjs` both client shapes, the legacy kinds'
 prefixes and failure notes, and view-roots' `send`, `lookup` and `meta`; the browser suite `view-history` also proves that View
-reads and changes Recent roots only through `/api/marks/view-roots` and shows the other device's new root at the next tick. The browser suite `view-saved` loads the actual View page twice (the phone's frame and the desktop's) over one fake pane
+reads and changes Recent roots only through `/api/marks/view-roots` and shows the other device's new root at the next tick.
+The Programs fixtures (sidebar, phone Programs, cards, History marks) load the actual `marks.js` and reach their own fakes of
+the old routes through `tests/marks-legacy-shim.js` (`legacyMarks`: the legacy kinds' envelope as transport). The browser suite `view-saved` loads the actual View page twice (the phone's frame and the desktop's) over one fake pane
 server: ★ saving the root on screen and a card not on screen (no visit), the copy surviving a dig from an earlier point, *Keep
 the last* and ✕, All ⇄ ★ Saved kept per device, opening a saved view, ↻ Save again, its own note in the actual Edit Note window
 (detached from the Recent-roots note; its card outlined while RA&S refines and saves it), unstar and Undo, the desktop reading what the phone saved, and a 404 server.
