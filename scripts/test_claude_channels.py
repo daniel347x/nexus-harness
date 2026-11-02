@@ -277,6 +277,36 @@ def test_short_file_is_attention_never_a_new_parse_origin(tmp_path):
     asyncio.run(scenario())
 
 
+def test_storage_failure_in_eof_batch_retries_unterminated_tail_before_settling(tmp_path, monkeypatch):
+    async def scenario():
+        async with running(tmp_path) as (host, session):
+            raw = b'{"type":"future","value":"final partial"}'
+            start = channels.stream_end(host.store, session.sid, 1, 'stdout')
+            await emit(session, raw, reply=False)
+            await until(lambda: session.process.stdout.offset == start + len(raw))
+            event, failed = session.event, [False]
+            def fail_eof(kind, *args, **kwargs):
+                if kind == 'stdout_eof' and not failed[0]:
+                    failed[0] = True
+                    raise sqlite3.OperationalError('fixture EOF commit cut')
+                return event(kind, *args, **kwargs)
+            monkeypatch.setattr(session, 'event', fail_eof)
+            session.record['close_reason'] = 'manual'  # fixture cleanup is intentionally not crash recovery
+            session.process.terminate()
+            await until(lambda: bool(session.infrastructure_error))
+            assert session.record['owner'] != 'gone' and not session.tasks[1].done()
+            assert channels.stream_end(host.store, session.sid, 1, 'stdout') == start
+            assert not [row for row in events(session, 'unknown_frame') if row['offset'] == start]
+            monkeypatch.setattr(session, 'event', event)
+            session.clear_infrastructure_error('EOF storage works again')
+            await until(lambda: session.record.get('owner') == 'gone')
+            suffix = [row for row in events(session, 'unknown_frame') if row['offset'] == start]
+            assert len(suffix) == 1 and suffix[0]['length'] == len(raw)
+            assert len(events(session, 'stdout_eof')) == 1
+            assert not events(session, 'raw_resync_fragment')
+    asyncio.run(scenario())
+
+
 def test_full_fifo_and_over_capacity_frame_do_not_block_another_session(tmp_path):
     async def scenario():
         async with running(tmp_path) as (host, blocked):

@@ -932,6 +932,10 @@ class NativeSession:
             except Exception as error:
                 self.restore_committed()
                 self.failed_storage(error)
+                if self.on_channels:
+                    # Even the EOF batch (including a final unterminated frame) can roll back.
+                    # Stay a drain awaited by exited(); release rewinds before this loop reads again.
+                    return await self.stdout()
 
     def frame(self, data, offset, length, unsupported=False, unterminated=False, arrival_time=None):
         raw_ref = {'stream': 'stdout', 'offset': offset, 'length': length,
@@ -1734,6 +1738,8 @@ class NativeSession:
                 self.event('stderr_eof')
             except Exception as error:
                 self.failed_storage(error)
+                if self.on_channels:
+                    return await self.stderr()
 
     # @beacon[
     #   id=opc@NativeSession.exited,
@@ -3336,11 +3342,15 @@ class Host:
         for sid, session in list(self.sessions.items()):
             if not isinstance(session.process, channels.Process):
                 continue
+            if session.record.get('infrastructure_error') == channels.SpaceExhausted.__name__:
+                self.disk_full_sessions.add(sid)  # the existing typed error survives a host change
+                session.channel_space_loss = True
             if empty:
+                if session.process.returncode is None:
+                    session.channel_space_loss = True
                 if session.process.returncode is None and not session.infrastructure_error:
                     self.disk_full_sessions.add(sid)
-                    session.channel_space_loss = True
-                    session.failed_storage(OSError(28, 'state filesystem has zero available bytes'))
+                    session.failed_storage(channels.SpaceExhausted(28, 'state filesystem has zero available bytes'))
             elif sid in self.disk_full_sessions:
                 try:
                     session.clear_infrastructure_error('state filesystem has available bytes again')
@@ -3401,6 +3411,8 @@ class Host:
                 or session.infrastructure_error or session.record.get('owner') != 'gone'):
             return
         del self.sessions[session.sid]
+        if isinstance(session.process, channels.Process):
+            session.process.close_readers()
         for phase in ('silence', 'collection'):
             self.supervisor.session_passed(session.sid, phase)
 

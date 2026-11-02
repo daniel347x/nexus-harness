@@ -27,6 +27,10 @@ class ShortFile(OSError):
     """A channel is shorter than its committed checkpoint. Never parse a replacement prefix."""
 
 
+class SpaceExhausted(OSError):
+    """The root tick observed zero available bytes; distinguish its automatic release after a host gap."""
+
+
 class WriteProtocol(asyncio.streams.FlowControlMixin):
     """StreamWriter's normal flow control plus the close waiter FlowControlMixin lacks."""
     def __init__(self):
@@ -136,8 +140,6 @@ class Reader:
                     self.yield_read = True
                     return data
                 if self.process.returncode is not None:
-                    os.close(self.fd)
-                    self.fd = None
                     return b''
             await self.wake.wait()
 
@@ -192,7 +194,16 @@ class Process:
         except ProcessLookupError:
             self._exited()
         else:
-            self.loop.add_reader(self.pidfd, self._exited)
+            from .host import witness
+            if self.proof is not None and witness(self.pid) != self.proof:
+                os.close(self.pidfd)
+                self.pidfd = None
+                self.returncode, self.exit_code_unknown = 0, True
+                self.stdin.close()
+                self.stdout.wake.set()
+                self.stderr.wake.set()
+            else:
+                self.loop.add_reader(self.pidfd, self._exited)
 
     def _exited(self):
         if self.pidfd is not None:
@@ -238,6 +249,12 @@ class Process:
 
     def pause(self):
         self.paused = True
+
+    def close_readers(self):
+        for reader in (self.stdout, self.stderr):
+            if reader.fd is not None:
+                os.close(reader.fd)
+                reader.fd = None
 
     def resume(self, stdout_offset, stderr_offset):
         # Validate both before releasing either reader.
