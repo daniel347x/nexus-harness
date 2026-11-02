@@ -5,6 +5,37 @@ restarted by OpenCode itself): 127.0.0.1:4096, Basic auth with user `opencode` a
 `~/.config/opencode/service.json`. Plain `opencode` (and the web app, OpenChamber, CodeNomad) attaches to it.
 `opencode service status | start | stop | restart | get | set` manage it.
 
+## Activate changes without a restart
+
+Install this repo's files while sessions keep running, from PowerShell:
+
+```powershell
+wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh --activate"
+```
+
+Edit the repository copies, commit and push, then run `--activate`. It runs the same throwaway-server check as a
+restart **before installing anything**, then uses the same installer for `opencode.json`, `~/AGENTS.md`, plugins
+and agents. A failed probe stops with its diagnostic: nothing is installed or reloaded. The previous config is
+kept as `opencode.json.bak-prev-sync`; the installer reports which files changed.
+
+OpenCode 2 watches plugins and agent files: copying them activates them automatically, with no reload. Agent
+updates reach a running session at its next turn. `~/AGENTS.md` reaches new sessions; existing sessions retain
+instructions they already read. A change to **`opencode.json` alone** triggers one `POST /api/location/reload`,
+which activates configuration and rebuilds MCP connections without restarting or stopping running turns. An
+unchanged config causes no reload, even when other files changed. Immediately after a reload, a step can lack
+MCP tools until they reconnect; this is why plugin/agent-only changes never reload.
+
+`--activate` does not check sessions, wait for quiet, ask for confirmation, change service settings or touch the
+proxy. Its output says whether it reloaded and why, and what still needs a restart. OpenCode silently drops a
+malformed config and can then bypass the payload proxy, so the throwaway-server probe stays in front of every reload.
+
+**A real OpenCode restart is still needed for** the OpenCode binary, service environment changes, and the
+`mcp-fetch-timeout` fetch wrapper, which is installed once per process. Proxy code needs **only a proxy restart**,
+not an OpenCode restart; `--activate` does not activate proxy code. Keep using the guarded restart below for these
+OpenCode process changes.
+
+## Guarded restart
+
 Install this repo's files and restart, from PowerShell:
 
 ```powershell
@@ -43,3 +74,8 @@ A Workflowy cache reset is separate and lives in `workflowy-nexus-mcp-tools/scri
 daemon first, then run this script.
 
 Tests (WSL): `python3 -m pytest scripts/test_opencode_server.py -q`.
+
+Scratch activation checks can set `HOME` to an isolated home (including its own `.config/opencode` and a
+`.opencode/bin/opencode` symlink to the binary), `OPENCODE_BASE` and `OPENCODE_PASSWORD` to their scratch server,
+and `OPENCODE_PROBE_PORT` to a separate unused probe port. Give that server its own config, data and state homes;
+these overrides do not change the default live paths or ports. Use neither 4096, 4097 nor 4098 for scratch servers.

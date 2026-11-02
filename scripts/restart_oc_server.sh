@@ -6,6 +6,7 @@
 # would reject the candidate config. An unreachable Workflowy MCP daemon only warns: the restart ends
 # "READY WITHOUT WORKFLOWY MCP".
 #   --check   check the candidate config only; install and restart nothing.
+#   --activate   probe, install, reload only changed opencode.json; no session check or service/proxy restart.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 exec python3 "$HERE/opencode_server.py" "$@"

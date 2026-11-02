@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Restart OpenCode's background service with this repo's configuration, and report when it is ready.
+"""Activate this repo's files without a restart, or restart OpenCode and report when it is ready.
 
 Run through restart_oc_server.sh from PowerShell or WSL. The service is OpenCode's own (`opencode service`,
 127.0.0.1:4096, password in ~/.config/opencode/service.json); this script installs the repo's files into
@@ -25,12 +25,15 @@ Nothing is installed, and the running service is not touched, unless:
     agent. (OpenCode does not reject a bad config: it logs a diagnostic and DROPS the bad value, or the whole file if
     the JSON is malformed or fails final validation; an agent file it cannot use is left out without a word; an
     unknown top-level key is ignored silently, which no check here can see.) And
-  · no session is running on the live service.
+  · no session is running on the live service (the restart path only).
 Then: the service settings (port, hostname, UV_PROJECT_ENVIRONMENT) are checked, the payload proxy is restarted when a
 provider routes through it, `opencode service restart` runs, and the script waits for a new server process and a
 connected Workflowy MCP.
 
-  --check   the config check alone: installs nothing, restarts nothing.
+  --check      the config check alone: installs nothing, restarts nothing.
+  --activate   probe, then install the same files; reload only if opencode.json changed. No session check,
+               service changes or proxy restart. Plugins and agents hot-load; existing sessions retain instructions
+               they already read. Binary, service environment and the process-wide MCP fetch wrapper need a restart.
 """
 from __future__ import annotations
 
@@ -58,13 +61,13 @@ BINARY = HOME / '.opencode/bin/opencode'
 CONFIG_HOME = HOME / '.config/opencode'
 HOSTNAME, PORT = '127.0.0.1', 4096
 SERVICE_ENV = {'UV_PROJECT_ENVIRONMENT': '.venv-wsl'}   # keeps WSL uv out of Windows-built .venv dirs ([ap:RQZ6AT])
-PROBE_PORT = 4098                                       # the throwaway config-check server; never the live port
+PROBE_PORT = int(os.environ.get('OPENCODE_PROBE_PORT', '4098'))  # override for isolated scratch checks
 # What the throwaway server logs about a config it could not fully use (anything else it logs, e.g. an MCP server
 # that cannot connect from the probe's environment, is not a property of the config and does not fail the check).
 PROBE_FAILURES = ('message="configuration normalization diagnostic"', 'message="failed to load plugin"')
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_client import oc_get, oc_info, oc_status  # noqa: E402  — the live service, with its password
+from oc_client import oc_call, oc_get, oc_info, oc_status  # noqa: E402  — service auth and OPENCODE_BASE override
 
 
 def http_get(base: str, path: str, password: str, timeout: float = 5):
@@ -161,13 +164,12 @@ def probe_failures(log_text: str, staged: Path) -> list[str]:
 
 # @beacon[
 #   id=oc-server@probe_candidate_config,
-#   role=probe_candidate_config,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Before the live service is touched: stage the config this restart WILL install (installed files overlaid with the repo's) in temp homes and have a throwaway OpenCode on PROBE_PORT load it; a configuration diagnostic, a plugin that fails to load, or a repo agent missing from /api/agent refuses the restart and leaves the working service running.,
+#   comment=Before installing or reloading or restarting: stage the installed files overlaid with the repo's in temp homes and have a throwaway OpenCode on PROBE_PORT load them; configuration diagnostics or failed plugins or missing repo agents stop the operation with the running service untouched.,
 # ]
 def probe_candidate_config() -> str | None:
-    """None if OpenCode accepts the config this restart is about to install, else what went wrong.
+    """None if OpenCode accepts the candidate files about to be installed, else what went wrong.
 
     The staged tree mirrors the install below (copy-only overlay): the installed opencode.json, agents/ and plugins/,
     then the repo's config/opencode.json, plugins/*.ts and agents/agent/*.md on top. (agents/AGENTS.md is not
@@ -302,18 +304,19 @@ def copy_if_changed(src: Path, dst: Path) -> bool:
 
 # @beacon[
 #   id=oc-server@install_files,
-#   role=install_files,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Install the repo's config, plugins and agent files into ~/.config/opencode (copy-only; the previous opencode.json kept as .bak-prev-sync; Claude-Code-only agent files never installed, D6), and the worker instructions agents/AGENTS.md into ~/AGENTS.md (removing any global copy, so it never reaches the Manager in manager-sessions). Runs only after the config check and the idle check.,
+#   comment=Shared post-probe installer for activation and restart: copy config and plugins and OpenCode agents plus home worker instructions; retain the previous config and remove global instructions and Claude-only agents. Return whether opencode.json changed so activation reloads only for that change.,
 # ]
-def install_files() -> None:
+def install_files() -> bool:
     """The repo's files into ~/.config/opencode, and the worker instructions into ~/AGENTS.md. Copy-only: never
     deletes an installed file, except a global ~/.config/opencode/AGENTS.md, which would reach every session, and an
-    installed copy of a Claude-Code-only agent file (claude_code_only), which OpenCode must never run."""
+    installed copy of a Claude-Code-only agent file (claude_code_only), which OpenCode must never run.
+    Returns whether opencode.json changed (byte comparison), not whether any other installed file changed."""
     dest = CONFIG_HOME / 'opencode.json'
     data = (REPO / 'config/opencode.json').read_bytes()
-    if dest.is_file() and dest.read_bytes() == data:
+    config_changed = not dest.is_file() or dest.read_bytes() != data
+    if not config_changed:
         print('Installed opencode.json: already current.', flush=True)
     else:
         if dest.is_file():
@@ -342,6 +345,7 @@ def install_files() -> None:
                 removed.append(p.name)
         print(f"Not installed (Claude Code only, `backend: claude-code`): {', '.join(p.name for p in claude_only)}"
               + (f"; removed the installed copies of {', '.join(removed)}" if removed else "") + ".", flush=True)
+    return config_changed
 
 
 def ensure_service_settings() -> None:
@@ -385,17 +389,20 @@ def restart_proxy(cfg: dict) -> None:
 
 # @beacon[
 #   id=auto-beacon@main-o7pk,
-#   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Probe the candidate once before any install; --activate installs through the shared owner and reloads only changed config without session checks or service or proxy changes; the default guarded restart and --check retain their lifecycle.,
 # ]
 def main() -> int:
     check_only = '--check' in sys.argv[1:]
+    activate = '--activate' in sys.argv[1:]
     lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if not BINARY.is_file():
         raise RuntimeError(f'OpenCode binary missing: {BINARY}')
-    cfg = repo_config()
+    # Activation lets the existing probe diagnose even malformed JSON before anything is installed.
+    # The restart path still reads the config first for its daemon/proxy checks.
+    cfg = {} if activate else repo_config()
     # manager-quick.md is generated from quick-worker/AGENTS.md (its one source) before the config check reads the agents.
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import build_manager_quick_agent
@@ -405,14 +412,32 @@ def main() -> int:
     import build_manager_gpt_agent
     if build_manager_gpt_agent.build():
         print('Regenerated agents/agent/manager-gpt.md from manager.md + agents/manager-gpt/ (commit it).', flush=True)
-    gate = None if check_only else workflowy_gate(cfg)
+    gate = None if check_only or activate else workflowy_gate(cfg)
     problem = probe_candidate_config()
     if problem:
-        raise RuntimeError('OpenCode would REJECT the config this restart is about to install, so nothing was '
+        raise RuntimeError('OpenCode would REJECT the candidate config, so nothing was '
                            f'installed and the running service is untouched. Fix it in the repo and rerun.\n  {problem}')
     print(f'Config check: the candidate config loads cleanly with all {len(repo_agents())} repo agents '
           '(throwaway server, own homes).', flush=True)
     if check_only:
+        return 0
+
+    if activate:
+        config_changed = install_files()
+        if config_changed:
+            try:
+                oc_call('POST', '/api/location/reload')
+            except (OSError, RuntimeError) as e:
+                raise RuntimeError(f'Files were installed, but config reload completion was not confirmed: {e}. '
+                                   'OpenCode and the proxy were not restarted.') from e
+            print('Reloaded OpenCode once: opencode.json changed (POST /api/location/reload).', flush=True)
+        else:
+            print('No reload: opencode.json is unchanged.', flush=True)
+        print('Plugins and agent files hot-load automatically; agent updates reach running sessions at their next turn. '
+              '~/AGENTS.md reaches new sessions; existing sessions keep instructions they already read.', flush=True)
+        print('No OpenCode restart; proxy untouched. Still requires a real OpenCode restart: binary upgrades, service '
+              'environment changes, and the process-wide mcp-fetch-timeout fetch wrapper. Proxy code needs only a '
+              'proxy restart.', flush=True)
         return 0
 
     old_pid = service_pid()

@@ -7,11 +7,14 @@ import json
 import sys
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import opencode_server as s  # noqa: E402
+import build_manager_gpt_agent  # noqa: E402
+import build_manager_quick_agent  # noqa: E402
 
 
 class InstallTests(unittest.TestCase):
@@ -30,8 +33,8 @@ class InstallTests(unittest.TestCase):
             (home / 'plugins/kept.ts').write_text('installed by hand')
             (home / 'AGENTS.md').write_text('old global prompt')
             with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', home), patch.object(s, 'HOME', user):
-                s.install_files()
-                s.install_files()                                   # a second run changes nothing
+                self.assertTrue(s.install_files())
+                self.assertFalse(s.install_files())                  # a second run changes nothing
             self.assertEqual((home / 'opencode.json').read_text(), '{"new": true}')
             self.assertEqual((home / 'opencode.json.bak-prev-sync').read_text(), '{"old": true}')
             self.assertEqual((user / 'AGENTS.md').read_text(), 'prompt')       # the home folder, not the config
@@ -95,6 +98,138 @@ class ProxyTests(unittest.TestCase):
             run.assert_not_called()
             s.restart_proxy(routed)
             self.assertEqual(run.call_args.args[0][-1], 'restart')
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.stack = ExitStack()
+        self.addCleanup(self.stack.close)
+        temp = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        self.repo, self.config, self.home = temp / 'repo', temp / 'config', temp / 'home'
+        for directory in ('config', 'plugins', 'agents/agent'):
+            (self.repo / directory).mkdir(parents=True)
+        self.config.mkdir()
+        self.home.mkdir()
+        self.old_config = b'{"model":"p/old"}'
+        (self.config / 'opencode.json').write_bytes(self.old_config)
+        (self.repo / 'config/opencode.json').write_bytes(self.old_config)
+        (self.repo / 'plugins/test.ts').write_text('new plugin')
+        (self.repo / 'agents/agent/test.md').write_text('---\nmodel: p/m\n---\nnew agent')
+        (self.repo / 'agents/AGENTS.md').write_text('new instructions')
+        binary = temp / 'opencode'
+        binary.touch()
+        for name, value in [('REPO', self.repo), ('CONFIG_HOME', self.config), ('HOME', self.home), ('BINARY', binary)]:
+            self.stack.enter_context(patch.object(s, name, value))
+        for builder in (build_manager_gpt_agent, build_manager_quick_agent):
+            self.stack.enter_context(patch.object(builder, 'build', return_value=False))
+        self.stack.enter_context(patch.object(s.fcntl, 'flock'))  # unit logic never takes the real lifecycle lock
+        self.probe = self.stack.enter_context(patch.object(s, 'probe_candidate_config', return_value=None))
+        self.reload = self.stack.enter_context(patch.object(s, 'oc_call', return_value=None, create=True))
+        # Activation must never enter any of these restart-only owners, even while sessions run.
+        self.restart_only = {}
+        for name in ('service_pid', 'oc_status', 'workflowy_gate', 'ensure_service_settings', 'restart_proxy'):
+            self.restart_only[name] = self.stack.enter_context(
+                patch.object(s, name, side_effect=AssertionError(f'activation called {name}')))
+        self.run = self.stack.enter_context(patch.object(s.subprocess, 'run', side_effect=AssertionError('service command')))
+
+    def invoke(self, *args):
+        with patch.object(sys, 'argv', ['opencode_server.py', *args]):
+            return s.main()
+
+    def test_agent_and_plugin_activation_installs_after_probe_without_reload_or_session_check(self):
+        def probe():
+            self.assertFalse((self.config / 'plugins/test.ts').exists())
+            self.assertFalse((self.config / 'agents/test.md').exists())
+            self.assertFalse((self.home / 'AGENTS.md').exists())
+        self.probe.side_effect = probe
+        self.assertEqual(self.invoke('--activate'), 0)
+        self.probe.assert_called_once_with()
+        self.reload.assert_not_called()
+        for owner in self.restart_only.values():
+            owner.assert_not_called()
+        self.run.assert_not_called()
+        self.assertEqual((self.config / 'plugins/test.ts').read_text(), 'new plugin')
+        self.assertIn('new agent', (self.config / 'agents/test.md').read_text())
+        self.assertEqual((self.home / 'AGENTS.md').read_text(), 'new instructions')
+
+    def test_changed_config_reloads_exactly_once_after_probe_and_install(self):
+        candidate = b'{"model":"p/new"}'
+        (self.repo / 'config/opencode.json').write_bytes(candidate)
+        def probe():
+            self.assertEqual((self.config / 'opencode.json').read_bytes(), self.old_config)
+        def reload(method, path):
+            self.probe.assert_called_once_with()
+            self.assertEqual((self.config / 'opencode.json').read_bytes(), candidate)
+            self.assertTrue((self.config / 'plugins/test.ts').is_file())
+        self.probe.side_effect, self.reload.side_effect = probe, reload
+        self.assertEqual(self.invoke('--activate'), 0)
+        self.reload.assert_called_once_with('POST', '/api/location/reload')
+        self.assertEqual((self.config / 'opencode.json.bak-prev-sync').read_bytes(), self.old_config)
+
+    def test_unchanged_config_never_reloads_even_on_repeated_activation(self):
+        self.assertEqual(self.invoke('--activate'), 0)
+        self.assertEqual(self.invoke('--activate'), 0)
+        self.reload.assert_not_called()
+        self.assertFalse((self.config / 'opencode.json.bak-prev-sync').exists())
+
+    def test_malformed_config_is_diagnosed_by_probe_and_installs_nothing(self):
+        (self.repo / 'config/opencode.json').write_text('{broken JSON')
+        self.probe.return_value = 'configuration normalization diagnostic: malformed JSON'
+        with self.assertRaisesRegex(RuntimeError, 'nothing was installed.*\n  configuration normalization diagnostic'):
+            self.invoke('--activate')
+        self.probe.assert_called_once_with()
+        self.reload.assert_not_called()
+        self.assertEqual((self.config / 'opencode.json').read_bytes(), self.old_config)
+        self.assertEqual(sorted(p.name for p in self.config.iterdir()), ['opencode.json'])
+        self.assertEqual(list(self.home.iterdir()), [])
+
+    def test_reload_error_reports_installed_files_without_retrying_or_restarting(self):
+        (self.repo / 'config/opencode.json').write_text('{}')
+        self.reload.side_effect = RuntimeError('HTTP 503 scratch failure')
+        with self.assertRaisesRegex(RuntimeError, 'Files were installed, but config reload completion was not confirmed'):
+            self.invoke('--activate')
+        self.reload.assert_called_once_with('POST', '/api/location/reload')
+        self.assertEqual((self.config / 'opencode.json').read_text(), '{}')
+
+    def test_check_still_probes_but_never_installs_or_reloads(self):
+        self.assertEqual(self.invoke('--check'), 0)
+        self.probe.assert_called_once_with()
+        self.reload.assert_not_called()
+        self.assertFalse((self.config / 'plugins').exists())
+
+    def test_default_restart_still_refuses_busy_sessions_before_install(self):
+        self.restart_only['workflowy_gate'].side_effect = None
+        self.restart_only['service_pid'].side_effect = None
+        self.restart_only['service_pid'].return_value = 123
+        self.restart_only['oc_status'].side_effect = None
+        self.restart_only['oc_status'].return_value = True, {'ses_busy': 'busy'}
+        with self.assertRaisesRegex(RuntimeError, r'1 session\(s\) running: ses_busy'):
+            self.invoke()
+        self.probe.assert_called_once_with()
+        self.reload.assert_not_called()
+        self.run.assert_not_called()
+        self.assertFalse((self.config / 'plugins').exists())
+
+    def test_default_restart_keeps_service_proxy_and_readiness_sequence(self):
+        order = []
+        self.probe.side_effect = lambda: order.append('probe')
+        self.restart_only['workflowy_gate'].side_effect = lambda cfg: order.append('daemon')
+        self.restart_only['service_pid'].side_effect = [123, 456]
+        self.restart_only['oc_status'].side_effect = lambda: (True, {})
+        for name in ('ensure_service_settings', 'restart_proxy'):
+            self.restart_only[name].side_effect = lambda *args, name=name: order.append(name)
+        installed = s.install_files
+        def install():
+            order.append('install')
+            return installed()
+        self.run.side_effect = lambda *args, **kwargs: (order.append('service') or Mock(returncode=0, stdout='ok', stderr=''))
+        with patch.object(s, 'install_files', side_effect=install), \
+                patch.object(s, 'oc_info', return_value={'pid': 456, 'version': 'scratch'}), \
+                patch.object(s, 'oc_get', return_value=[{'name': 'workflowy', 'status': {'status': 'connected'}}]):
+            self.assertEqual(self.invoke(), 0)
+        self.assertEqual(order, ['daemon', 'probe', 'install', 'ensure_service_settings', 'restart_proxy', 'service'])
+        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'restart'])
+        self.reload.assert_not_called()
 
 
 if __name__ == '__main__':
