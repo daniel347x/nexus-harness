@@ -20,7 +20,7 @@
   const type=text=>{box().value=text;box().dispatchEvent(new Event('input',{bubbles:true}));};
   const tap=node=>{node.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));node.click();};
   const json=(code,body)=>new Response(JSON.stringify(body),{status:code,headers:{'Content-Type':'application/json'}});
-  const M=NOTE_WRITER_BLOCK_MARK,itemKey='item:opencode:ses_w1@msg_3',sessionKey='session:claude:5b0c2f4e-1111-4222-8333-944455556666';
+  const M=typeof NOTE_WRITER_BLOCK_MARK==='string'?NOTE_WRITER_BLOCK_MARK:'<<<NOTE-BLOCK>>>',itemKey='item:opencode:ses_w1@msg_3',sessionKey='session:claude:5b0c2f4e-1111-4222-8333-944455556666';
   const ctx={schemaVersion:1,key:itemKey,kind:'message',item:'A message from the assistant:\nThe retry bug is fixed. Pricing is still open. Deploy Friday.',
     history:'[USER]\nWhere are we on the three things?',historyBoundaries:[{id:'u',end:40}],historyBytes:20480,after:'[USER]\nThanks.',afterBytes:12288,unavailable:null};
   const sessionCtx={schemaVersion:1,key:sessionKey,kind:'session',item:'',history:'[USER]\nBuild the picker.\n---\n[ASSISTANT]\nBuilt it.',historyBoundaries:[],historyBytes:4096,
