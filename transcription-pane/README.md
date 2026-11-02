@@ -88,7 +88,14 @@ in blue, with a maximum width, ellipsis and the whole name on hover. It keeps th
 last-event age (OpenCode: read age), context and as-of time, without activity words or
 background counts. Offline/observation failures, sleeping/ended states and settings-unverified
 warnings remain because they describe a real limitation, not routine activity. The phone's
-Chat ribbon is unchanged. It is the only status line always shown: the
+Chat ribbon is unchanged. **With no conversation selected**, this long top bar has a dashed blue
+outline and offers **Click here to select Manager-Session-NNN**, naming the same newest Manager as
+the top of Programs, even with Programs hidden. Click (or focus it and press Enter/Space) takes the
+Manager row's existing conversation/validated Send and Refine selection path, with no confirmation.
+Before a Manager is known it keeps **Choose a session**; selecting a conversation restores the ordinary
+bar, and losing the selection brings the offer back. The phone already has its newest-first Manager
+chips and is unchanged. A page reload activates this browser-only change.
+It is the only status line always shown: the
 session details, scope/leaf, target, paging controls, Tools only, preview lines, status
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
 means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (five-hour), resets 14:50.* The host's five-hour `quota_recovery_check` adds one line: *Manager recovery check due at … / sent / delivery problem …*. The current Manager receives one labelled notice at the structured reset + 5 min and coordinates Conductors; no interrupted turn is replayed. Manual Send/account switching and resume remain available. Other windows have no automatic notice. The row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that text on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
@@ -4258,6 +4265,10 @@ at phone/tablet widths, plus a wide table's own horizontal scroll, in chat, tool
 home/favorite stubs (also in Pinned only), empty guidance, keyboard toggles and untouched stars.
 `sidebar-manager-rows` checks the newest Manager's family holding the top section (a closed newest included) and the
 reversed Manager row click on both backends, with its fold chip, role filters, History and the unchanged phone.
+`empty-manager-offer` checks the integrated desktop with Programs hidden: unloaded/empty/pending lists,
+the offer agreeing with Programs' newest Manager, the same button surviving a real mouse press across
+repaints, Enter/Space, the normal selected bar and the offer returning. Both backends' clicks reach the
+actual parent editor's validated Send / Refine target; named screenshots accompany its CDP receipt.
 `sidebar-sections` checks the eight section options on both real selects, full trees and filtered
 Running now/Pinned, ordinary leading and starred chronological home stubs, section folds, paging,
 active-only and compact/one-line headings. Focused `section filters:` Node cases also cover every

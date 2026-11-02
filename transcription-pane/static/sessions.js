@@ -340,13 +340,25 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop conversation ribbon names the viewed session beside its context pie, with event/read age and context/as-of but no activity words or background count. Keeps real offline/read, lifecycle and settings warnings; OpenCode context remains its validated Manager's own. Phone Chat is separate and unchanged; no display state drives controls.,
+    //   comment=Desktop conversation ribbon names the viewed session beside its context pie, with event/read age and context/as-of but no activity words or background count. With nothing selected it offers newestManagerRow (Programs' own order) through the deliberate Manager-row open path; its native button stays mounted through repaints. Selected status and warnings are unchanged; phone Chat stays separate.,
     // ]
     function activity(now=Date.now()) {
       haltBanner(now);
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
       const name=$('history-session-name');if(name){const label=row?sessionName(row):'';text(name,label);name.title=label;name.hidden=!label;}
+      const offered=!row && !sidebarOnly?newestManagerRow():null;
+      banner.dataset.offer=String(!!offered);
+      if(offered) {
+        // Keep the actual press/focus target mounted: the clock and list both repaint this bar.
+        let button=$('history-manager-offer');
+        if(!button){button=element('button');button.id='history-manager-offer';button.type='button';banner.replaceChildren(button);}
+        text(button,'Click here to select '+(isOpenCode(offered)?offered.title:displayName(offered)));
+        button.onclick=()=>deliberateOpen(()=>{showPane('conversation');if(isOpenCode(offered))void openOpenCode(offered);else void browse(offered);});
+        banner.dataset.state='unknown';banner.dataset.context='none';
+        banner.title='No conversation selected. Open this Manager and select it as the validated Send / Refine target, just like its row in Programs.';
+        contextGauge();return;
+      }
       if(archived(row)) {
         text(banner,'📦 Archived conversation · read-only');banner.dataset.state='archived';banner.dataset.context='none';
         banner.title='Read from 📦 History: prompts, answers and a one-line preview of each tool call as they were archived. Nothing live is observed for it.';
@@ -3510,10 +3522,11 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees; History omits live actions/pin placement resets Pinned-only and the live seal filters and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available; a seal filter (sealGroup) draws one flat unpaged list of program rows under its sealHead. Claude rows take the desktop click rule ocItem states: a Manager entry alone opens on its row click, with ▸ on the rail for its children. Live menus margin stars session notes home stubs and independent detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees and immediately repaint the empty conversation's newest-Manager offer as rows arrive. History omits live actions/pin placement resets Pinned-only and the live seal filters and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available; a seal filter draws one flat unpaged list. Claude Manager rows take ▤'s open path, with ▸ for children; live menus marks stubs and independent detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
+      if(!sidebarOnly && !state.session)activity(); // the offer follows arriving inventories, even with Programs hidden
       if(state.archive && ['showcase','seal:unfinished','seal:finished'].includes($('sessions-role').value))$('sessions-role').value='all';
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}

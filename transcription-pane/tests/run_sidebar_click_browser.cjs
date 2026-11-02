@@ -2,7 +2,8 @@
 // and button-up must be shown not to swallow the click (a scripted .click() would never model the browser's target
 // loss). The fixture asks with window.mouseRequest {action:'move'|'press'|'release', x, y, token} in page pixels;
 // this dispatches that real MouseEvent and sets window.mouseApplied=token. Called by run_browser_checks.py; all page
-// IO is the inert fixture server, never the production pane.
+// IO is the inert fixture server, never the production pane. The empty-Manager offer also asks for native keyboard
+// activation (keyRequest) and named screenshots (shotRequest), so its repaint, focus and appearance are real browser facts.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=8400+Math.floor(Math.random()*500);
 const chrome=spawn(chromePath,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check',
@@ -33,6 +34,21 @@ async function mouse({action,x,y}){
         const {action,x,y,token}=JSON.parse(request);
         await mouse({action,x,y});
         await evaluate('window.mouseRequest=null;window.mouseApplied='+JSON.stringify(token));
+      }
+      const key=await evaluate('window.keyRequest?JSON.stringify(window.keyRequest):""');
+      if(key){
+        const {key:word,code,token}=JSON.parse(key),virtual=word==='Tab'?9:word==='Enter'?13:32;
+        await call('Input.dispatchKeyEvent',{type:'keyDown',key:word,code,windowsVirtualKeyCode:virtual,...(word==='Tab'?{}:{text:word==='Enter'?'\r':' '})});
+        await call('Input.dispatchKeyEvent',{type:'keyUp',key:word,code,windowsVirtualKeyCode:virtual});
+        await evaluate('window.keyRequest=null;window.keyApplied='+JSON.stringify(token));
+      }
+      const shot=await evaluate('window.shotRequest?JSON.stringify(window.shotRequest):""');
+      if(shot){
+        const {name,token}=JSON.parse(shot);
+        if(!/^[a-z0-9-]+$/.test(name))throw Error('invalid fixture screenshot name');
+        const image=await call('Page.captureScreenshot',{format:'png'});
+        fs.writeFileSync(path.join(receipt,suite+'-'+name+'.png'),Buffer.from(image.data,'base64'));
+        await evaluate('window.shotRequest=null;window.shotApplied='+JSON.stringify(token));
       }
       await sleep(30);
     }

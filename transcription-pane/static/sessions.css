@@ -673,6 +673,12 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-activity[data-state=retrying]::before { background:var(--activity-dot-retrying); }
 #history-activity[data-state=permission]::before { background:var(--activity-dot-permission); }
 #history-activity[data-state=busy]::before { background:var(--activity-dot-tool); box-shadow:0 0 6px var(--activity-dot-tool); }
+/* No conversation selected: an invitation, not a live-status claim. The native button owns the whole bar. */
+#history-activity[data-offer=true] { padding:0; border-style:dashed; border-color:var(--link); background:var(--surface); }
+#history-activity[data-offer=true]::before { display:none; }
+#history-manager-offer { display:block; width:100%; padding:6px 10px; border:0; border-radius:inherit; background:transparent; color:var(--link); font:inherit; text-align:left; overflow-wrap:anywhere; cursor:pointer; }
+#history-manager-offer:hover { background:var(--surface-hi); }
+#history-manager-offer:focus-visible { outline:2px solid var(--focus); outline-offset:-3px; }
 #history-halt { flex:none; margin:4px 0 0; padding:5px 10px; border:1px solid var(--halt-border); border-radius:5px; background:var(--halt-bg); color:var(--halt-text); font-size:var(--activity-fs); font-weight:600; overflow-wrap:anywhere; white-space:pre-line; }
 /* While the halt line still sits inside the status topbar, it takes a whole second row of it. */
 #history-topbar > #history-halt { order:3; flex:0 0 100%; }
