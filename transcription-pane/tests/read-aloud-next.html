@@ -1,4 +1,4 @@
-<!doctype html><meta charset="utf-8"><title>Read Aloud's ✓ Read &amp; next and Next unread — actual /m page and desktop viewer, actual read-aloud.js and marks.js, one in-memory store</title>
+<!doctype html><meta charset="utf-8"><title>Read Aloud's ✓ Read &amp; next, Next unread (with its count) and auto-play — actual /m page and desktop viewer, actual read-aloud.js and marks.js, one in-memory store</title>
 <style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1000px;height:700px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
 <script>
@@ -104,7 +104,7 @@
       ${AUDIO}
       const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
       Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});
-      const store=new Map();
+      const store=parent.F.phoneStore||(parent.F.phoneStore=new Map());  // this device's storage, kept across its reloads
       Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
         setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       const env=x=>({schemaVersion:1,backend:'claude',...x});
@@ -211,7 +211,9 @@
     const build=()=>{reset();const C=conversation(M.uuid,'m');C.later();for(const word of WORDS)C.round(word);
       const doc=RR.docs[C.session]={};for(const word of [...FILL,'Charlie'])doc[C.keyOf(word)]={read:true,at:1};
       const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);
-      F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];return C;};
+      F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];
+      F.phoneStore=new Map();try{localStorage.removeItem('pane_read_aloud_autoplay_v1');}catch(_){}  // auto-play off on both devices
+      return C;};
     const reply=(C,word)=>C.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'));
     // The player in a page's window: its spec (what it reads), its two buttons and the note line beneath them.
     const player=w=>{const q=s=>w.document.querySelector(s);return {spec:()=>w.opcReadAloud?.current?.spec||null,row:()=>q('.ra-next'),
@@ -226,7 +228,7 @@
       P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
       const a=pl.read(),b=pl.skip(),ra=a?.getBoundingClientRect(),rb=b?.getBoundingClientRect();
       check(dev+': both buttons at the top of the player, side by side, plain words, at least 44 px tall ['+(a&&b?[a.textContent,b.textContent,Math.round(ra.height),Math.round(rb.height),Math.round(ra.top),Math.round(rb.top)].join():'none')+']',
-        pl.shown()&&pl.row().previousElementSibling?.classList.contains('ra-head')&&a.textContent==='✓ Read & next'&&b.textContent==='Next unread'&&
+        pl.shown()&&pl.row().previousElementSibling?.classList.contains('ra-head')&&a.textContent==='✓ Read & next'&&b.textContent==='Next unread · 3 more'&&
         ra.height>=44&&rb.height>=44&&Math.abs(ra.top-rb.top)<1&&rb.left>=ra.right-1&&!a.disabled&&!b.disabled);
       // Next unread: Bravo plays, Alpha stays unread, nothing written; the conversation is brought to Bravo's round.
       const posts=RR.posts.length;
@@ -249,7 +251,7 @@
       await tap(pl,'read');await until(()=>playing('Alpha'),dev+' Read & next opens Alpha');await sleep(80);
       check(dev+': ✓ Read & next from the wrapped reply plays the next unread after it (Alpha)',P.state('Early')===true&&P.state('Alpha')===false);
       await tap(pl,'read');await until(()=>playing('Delta'),dev+' Read & next opens Delta again');await sleep(300);
-      check(dev+': the last unread round: Next unread disabled, ✓ Read & next still offered',pl.shown()&&pl.skip().disabled&&!pl.read().disabled);
+      check(dev+': the last unread round: Next unread disabled and says so, ✓ Read & next still offered ['+pl.skip().textContent+']',pl.shown()&&pl.skip().disabled&&pl.skip().textContent==='No more unread'&&!pl.read().disabled);
       await tap(pl,'read');await until(()=>/All read/.test(pl.note()),dev+' All read');await sleep(80);
       check(dev+': ✓ Read & next on the last unread marks it read, stays on it and says All read ['+pl.note()+']',
         playing('Delta')&&P.state('Delta')===true&&P.total()===0&&pl.note()==='✓ Marked read · All read'&&pl.skip().disabled);
@@ -286,6 +288,84 @@
       await until(()=>pl.spec()?.message===F.EW.find(e=>e.kind==='assistant'&&String(e.text).startsWith('Wtwo answer')).uuid,'desktop Conductor reading');await sleep(300);
       check('desktop: a Conductor\'s conversation has no ✓ Read & next and no Next unread',!pl.shown()&&pl.row()?.hidden===true&&RR.posts.length===0&&F.errors.length===0);
     });
+
+    // ================================================================ auto-play and the count left on Next unread
+    // The fixture plays nothing: a reading's natural end is its audio element's own onended, called once the reading plays
+    // (as a real element calls it when its last part plays out).
+    const audioOf=w=>w.opcReadAloud?.current?.audio,playingNow=w=>!!w.opcReadAloud?.current?.player?.playing;
+    const playOut=async(w,what)=>{await until(()=>playingNow(w),what+' playing',600);audioOf(w).onended();await sleep(60);};
+    const countdown=w=>{const r=w.document.querySelector('.ra-countdown');return r&&!r.hidden?r.querySelector('.ra-countdown-text').textContent:'';};
+    const phoneP=p=>({w:p.w,speak:word=>p.rowOf(word+' answer').querySelector('.m-speak').click(),state:p.state,has:p.has,total:()=>p.rounds().total,
+      mark:word=>p.rowOf(word+' answer').querySelector('.m-read').click(),poll:text=>until(()=>p.has(text)&&p.settled(),'phone '+text)});
+    const deskP=q=>({w:q.dw,speak:word=>q.drow(word+' answer').querySelector('.event-speak').click(),state:q.dstate,has:text=>!!q.drow(text),total:()=>q.drounds().total,
+      mark:word=>q.drow(word+' answer').querySelector('.event-read').click(),poll:text=>q.dpoll(text)});
+    const phoneOpen=async()=>{await blank();const p=await phone();await p.ready();await until(()=>p.rounds().rounds?.length===20,'phone outline').catch(()=>{});await sleep(60);return phoneP(p);};
+    const deskOpen=async()=>{await blank();const q=await desktop();await q.open('s1','Delta answer');await until(()=>q.drounds().rounds?.length===20,'desktop outline').catch(()=>{});await sleep(80);return deskP(q);};
+    const autoplay=async(dev,open,C)=>{
+      let P=await open(),pl=player(P.w);const playing=word=>pl.spec()?.message===reply(C,word).uuid,toggle=()=>P.w.document.querySelector('.ra-auto');
+      P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
+      check(dev+': Auto-play next is under the two buttons, off by default ['+toggle()?.textContent+']',
+        pl.shown()&&toggle()?.textContent==='Auto-play next: Off'&&toggle().getAttribute('aria-pressed')==='false'&&toggle().getBoundingClientRect().height>=44&&toggle().parentElement===pl.row());
+      await playOut(P.w,dev+' Alpha (off)');await sleep(400);
+      check(dev+': with auto-play off a reply played to its end advances nothing and marks nothing',playing('Alpha')&&!countdown(P.w)&&RR.posts.length===0&&P.state('Alpha')===false);
+      toggle().click();await sleep(60);
+      check(dev+': one tap switches it on ['+toggle().textContent+']',toggle().textContent==='Auto-play next: On'&&toggle().getAttribute('aria-pressed')==='true');
+      // Kept on this device: the page reloaded and the player opened again, still on.
+      P=await open();pl=player(P.w);
+      P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens after a reload');await sleep(300);
+      check(dev+': the choice is kept on this device across a reload ['+toggle()?.textContent+']',toggle()?.textContent==='Auto-play next: On');
+      // On: played to its end, a countdown with one large Cancel, then Alpha read and Bravo plays, in the same element.
+      let element=audioOf(P.w),made=RA.audios.length;
+      await playOut(P.w,dev+' Alpha (on)');
+      const cancel=P.w.document.querySelector('.ra-countdown-cancel');
+      check(dev+': played to its end, it counts down in plain words with a large Cancel ['+countdown(P.w)+']',
+        /^Next unread plays in [1-5] s$/.test(countdown(P.w))&&cancel?.textContent==='Cancel'&&cancel.getBoundingClientRect().height>=44&&RR.posts.length===0&&P.state('Alpha')===false);
+      await until(()=>playing('Bravo'),dev+' auto-play opens Bravo',1600);await sleep(80);
+      check(dev+': then that reply is marked read (one exact write) and the next unread plays in the same audio element ['+JSON.stringify(RR.posts.at(-1)?.set)+' · '+pl.note()+']',
+        P.state('Alpha')===true&&RR.posts.length===1&&JSON.stringify(RR.posts.at(-1)?.set)===JSON.stringify({[C.keyOf('Alpha')]:true})&&pl.note()==='✓ Marked the last one read'&&
+        audioOf(P.w)===element&&RA.audios.length===made);
+      // Cancel: nothing marked, nothing plays next, the reply stays.
+      await playOut(P.w,dev+' Bravo');await until(()=>!!countdown(P.w),dev+' Bravo countdown',200);
+      P.w.document.querySelector('.ra-countdown-cancel').click();await sleep(5600);
+      check(dev+': Cancel keeps the reply: still on it, still unread, nothing written ['+pl.note()+']',
+        playing('Bravo')&&P.state('Bravo')===false&&RR.posts.length===1&&!countdown(P.w)&&pl.note()==='Auto-play cancelled · this reply stays as it is');
+      // A skip past the end is not a reply played out; neither is one closed part-way.
+      P.w.opcReadAloud.current.player.restart();await until(()=>playingNow(P.w),dev+' Bravo again',600);
+      P.w.document.querySelector('.ra-forward').click();await sleep(500);
+      check(dev+': +10 s past the end finishes the reply with no countdown and no mark ['+P.w.document.querySelector('.ra-state')?.textContent+']',
+        playing('Bravo')&&!countdown(P.w)&&RR.posts.length===1&&/^Finished/.test(P.w.document.querySelector('.ra-state').textContent));
+      P.w.opcReadAloud.current.player.restart();await until(()=>playingNow(P.w),dev+' Bravo once more',600);
+      P.w.document.querySelector('.ra-close').click();await sleep(1000);
+      check(dev+': a reply closed part-way is never marked and nothing plays next',!P.w.opcReadAloud.current&&!P.w.document.querySelector('.ra-overlay')&&RR.posts.length===1&&P.state('Bravo')===false);
+      // Delta played out: none after it, so the oldest unread before it (Early), with the notice; Delta read.
+      P.speak('Delta');await until(()=>playing('Delta'),dev+' Delta opens');await sleep(300);
+      element=audioOf(P.w);made=RA.audios.length;
+      await playOut(P.w,dev+' Delta');await until(()=>playing('Early'),dev+' auto-play wraps to Early',7000);await sleep(80);
+      check(dev+': from the last unread after it, auto-play wraps to the oldest unread and says so ['+pl.note()+']',
+        P.state('Delta')===true&&pl.note()==='✓ Marked the last one read · No more after this one: going back to the oldest unread'&&audioOf(P.w)===element&&RA.audios.length===made);
+      // Early played out: Bravo, the one unread left; Bravo played out: nothing left, marked read at once, All read, it stays.
+      await playOut(P.w,dev+' Early');await until(()=>playing('Bravo'),dev+' auto-play opens Bravo again',7000);await sleep(300);
+      await playOut(P.w,dev+' Bravo (last)');await until(()=>/All read/.test(pl.note()),dev+' All read',400);await sleep(200);
+      check(dev+': at the last unread it marks the reply read, says All read and stops there ['+pl.note()+']',
+        playing('Bravo')&&P.state('Early')===true&&P.state('Bravo')===true&&P.total()===0&&pl.note()==='✓ Marked read · All read'&&!countdown(P.w)&&
+        audioOf(P.w)===element&&RA.audios.length===made&&F.errors.length===0);
+    };
+    const counting=async(dev,open,C)=>{
+      const P=await open(),pl=player(P.w),label=()=>pl.skip()?.textContent||'';
+      P.speak('Alpha');await until(()=>pl.spec()?.message===reply(C,'Alpha').uuid,dev+' Alpha opens');await sleep(300);
+      check(dev+': Next unread says how many unread replies are left besides this one: the pill\'s 4 less Alpha ['+label()+' · pill '+P.total()+']',label()==='Next unread · 3 more'&&P.total()===4);
+      P.mark('Alpha');await until(()=>P.state('Alpha')===true,dev+' Alpha marked');await sleep(400);
+      check(dev+': with this reply read, the button and the pill count the same rounds and agree ['+label()+' · pill '+P.total()+']',label()==='Next unread · 3 more'&&P.total()===3);
+      RR.docs[C.session][C.keyOf('Bravo')]={read:true,at:2};RR.revs[C.session]=(RR.revs[C.session]||0)+1;
+      await P.w.opcMarks.kind('round-reads').refresh();await until(()=>label()==='Next unread · 2 more',dev+' other device',400).catch(()=>{});
+      check(dev+': a mark written by the other device lowers it ['+label()+' · pill '+P.total()+']',label()==='Next unread · 2 more'&&P.total()===2);
+      C.round('Echo');await P.poll('Echo answer');await until(()=>label()==='Next unread · 3 more',dev+' new round',600).catch(()=>{});
+      check(dev+': a round that finishes meanwhile raises it ['+label()+' · pill '+P.total()+'] · no page error ['+F.errors.join(' | ')+']',label()==='Next unread · 3 more'&&P.total()===3&&F.errors.length===0);
+    };
+    await scenario('phone auto-play',async()=>{const C=build();await autoplay('phone',phoneOpen,C);});
+    await scenario('desktop auto-play',async()=>{const C=build();await autoplay('desktop',deskOpen,C);});
+    await scenario('phone count',async()=>{const C=build();await counting('phone',phoneOpen,C);});
+    await scenario('desktop count',async()=>{const C=build();await counting('desktop',deskOpen,C);});
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));

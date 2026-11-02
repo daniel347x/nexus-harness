@@ -5351,7 +5351,7 @@
     //   id=opc-pane@readAloudNext,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The player's ✓ Read & next and Next unread on the desktop (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation's main path (managerConversation, D1) while the message read belongs to a finished round of the conversation still on screen (seen-latest.js roundOf). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (jumpRound; no read state changes).,
+    //   comment=The player's ✓ Read & next and Next unread on the desktop (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation's main path (managerConversation, D1) while the message read belongs to a finished round of the conversation still on screen (seen-latest.js roundOf); state also answers the unread replies left besides it (the pill's state.rounds.total, less this round while unread) for Next unread · N more. go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (jumpRound; no read state changes).,
     // ]
     function readAloudNext(event) {
       const key=roundsKey(),uuid=event.uuid,openable=entry=>speakable({uuid:entry.info.reply?.uuid});
@@ -5363,7 +5363,9 @@
         return entry && typeof entry.read==='boolean' && entry.info.readKey?{reads,entry}:null;
       };
       return {
-        state(){const at=current();return at?{read:at.entry.read,next:!!opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable)}:null;},
+        // more: the unread replies left besides this one, from the pill's own count (state.rounds.total), less this round while unread.
+        state(){const at=current();return at?{read:at.entry.read,next:!!opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable),
+          more:Math.max(0,(state.rounds?.total || 0)-(at.entry.read===false?1:0))}:null;},
         async go({markCurrent=false,open}={}) {
           const at=current();if(!at)throw new Error('this round is no longer in the conversation on screen');
           const marked=markCurrent && at.entry.read===false;if(marked)void at.reads.set(at.entry.info.readKey,true);

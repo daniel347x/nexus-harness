@@ -12,6 +12,8 @@
 (() => {
   'use strict';
   const RATE_KEY = 'pane_read_aloud_rate_v1';
+  // Auto-play the next unread reply when one plays to its end: this browser's choice ('on'; off by default), and its countdown.
+  const AUTO_KEY = 'pane_read_aloud_autoplay_v1', AUTO_SECONDS = 5;
   const RATES = [0.75, 1, 1.1, 1.2, 1.25, 1.35, 1.5, 1.75, 2];
   const DEFAULT_MODELS = { anthropic: 'claude-opus-5-5', openrouter: 'anthropic/claude-opus-5.5', deepinfra: 'zai-org/GLM-5.2' };
   const PROVIDER_LABEL = { anthropic: 'Anthropic', openrouter: 'OpenRouter', deepinfra: 'DeepInfra' };
@@ -332,7 +334,7 @@
   //   id=opc-pane@readAloudPlayer,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One audio element over stable saved parts (legacy or paragraph-sized): a block tap pauses the old audio and requests that exact part immediately, bypassing intervening synthesis; latest intent wins late replies/errors. The next part alone prefetches while playing. Pass growth appends without moving blocks; end-of-ready holds then resumes. Whole-reading seek, cumulative cross-part 10s skips, pending pause, speed and replay remain shared by phone and desktop.,
+  //   comment=One audio element over stable saved parts (legacy or paragraph-sized): a block tap pauses the old audio and requests that exact part immediately, bypassing intervening synthesis; latest intent wins late replies/errors. The next part alone prefetches while playing. Pass growth appends without moving blocks; end-of-ready holds then resumes. Whole-reading seek, cumulative cross-part 10s skips, pending pause, speed and replay remain shared by phone and desktop. Only a reading that genuinely played out (its last part ending while playing, or a playing hold meeting a complete rewrite) calls view.ended: a skip or seek past the end, a paused hold and a failed or cancelled rewrite (finish(false)) never do.,
   // ]
   function createPlayer(view, item) {
     const audio = view.audio, count = () => item.chunks.length;
@@ -394,7 +396,7 @@
           audio.pause();
           try { audio.currentTime = entry.seconds; } catch (_) {}
           P.switching = false; P.playing = false;
-          return P.more ? hold(play) : finished();
+          return P.more ? hold(play, true) : finished();
         }
         try { audio.currentTime = Math.max(0, Math.min(offset, (entry.seconds || offset) - 0.05)); } catch (_) {}
         audio.defaultPlaybackRate = audio.playbackRate = view.rate; // a new src resets playbackRate to the default (Safari)
@@ -417,10 +419,16 @@
         throw e;
       }
     }
-    function finished() { P.held = null; P.playing = false; P.ended = true; view.paint(); view.status('Finished · ⏮ or ▶ to hear it again'); }
+    // played: the reading genuinely played out (its last part ended while playing, or a playing hold met a complete
+    // rewrite), not a skip or seek past the end, a paused hold, or a rewrite that failed or was cancelled; view.ended hears it.
+    function finished(played = false) {
+      P.held = null; P.playing = false; P.ended = true; view.paint(); view.status('Finished · ⏮ or ▶ to hear it again');
+      if (played) view.ended?.();
+    }
     // The end of what is rewritten so far while more is coming: wait there, and carry on by itself if it was playing.
-    function hold(play) {
-      P.held = { play }; P.playing = false; P.ended = false;
+    // skipped: reached by a skip or seek past the end, so that end is never played out.
+    function hold(play, skipped = false) {
+      P.held = { play, skipped }; P.playing = false; P.ended = false;
       view.paint(); view.status(play ? 'Waiting for the next part of the rewrite…' : 'Paused · the rest is still being rewritten');
     }
     function run(promise) { promise.catch(e => { if (!P.destroyed) { P.playing = false; view.fail(e); } }); }
@@ -430,7 +438,7 @@
       if (P.destroyed || P.switching) return;
       if (P.index + 1 < count()) run(playFrom(P.index + 1));
       else if (P.more) hold(true);
-      else finished();
+      else finished(true);
     };
     audio.onpause = () => { if (!P.switching && !audio.ended) { P.playing = false; view.paint(); } };
     audio.onplay = () => { P.playing = true; view.paint(); };
@@ -448,12 +456,13 @@
         if (P.destroyed) return;
         if (P.held) {
           const play = P.held.play;
-          if (count() > before) run(playFrom(before, 0, play)); else if (!P.more) finished();
+          if (count() > before) run(playFrom(before, 0, play)); else if (!P.more) finished(play && !P.held.skipped);
         } else if (count() > before && P.index + 1 === before && P.playing && !P.switching) load(before).catch(() => {});
         view.paint();
       },
-      // No more parts are coming (the rewrite finished, failed or was cancelled): a hold becomes the end.
-      finish() { P.more = false; if (P.held) finished(); view.paint(); },
+      // No more parts are coming (complete: the rewrite finished; false: it failed or was cancelled): a hold becomes the
+      // end, played out only when it was playing into a complete rewrite.
+      finish(complete = true) { P.more = false; if (P.held) finished(complete && P.held.play && !P.held.skipped); view.paint(); },
       toggle() {
         if (P.held) {
           P.held.play = !P.held.play;
@@ -658,9 +667,10 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared phone/desktop Read Aloud sheet: opens and unlocks audio inside the tap; saved readings replay unchanged, new pass parts append as soon as saved. Paragraph-sized keyboard/touch targets render real headings safely, ignore scroll/long-press/text selection and don't auto-scroll a reader inspecting blocks. Tap starts that part with immediate synthesis priority; unrevised future text stays labelled until its pass lands. Existing seek/skips/speed/Regenerate/Cancel/Copy remain; closing stops audio but not the rewrite. With the page's spec.next (its own rounds ledger and read store), two large buttons at the top, ✓ Read & next and Next unread, shown while spec.next.state() says so: go() marks the round read (or not) and opens the next unread reply here, in the same unlocked audio element, its spec.notice on the line beneath them.,
+  //   comment=Shared phone/desktop Read Aloud sheet: opens and unlocks audio inside the tap; saved readings replay unchanged, new pass parts append as soon as saved. Paragraph-sized keyboard/touch targets render real headings safely, ignore scroll/long-press/text selection and don't auto-scroll a reader inspecting blocks. Tap starts that part with immediate synthesis priority; unrevised future text stays labelled until its pass lands. Existing seek/skips/speed/Regenerate/Cancel/Copy remain; closing stops audio but not the rewrite. With the page's spec.next (its own rounds ledger and read store), two large buttons at the top, ✓ Read & next and Next unread (with the unread replies left besides this one: Next unread · N more), shown while spec.next.state() says so: go() marks the round read (or not) and opens the next unread reply here, in the same unlocked audio element, its spec.notice on the line beneath them. Under them Auto-play next (this browser, off by default): a reading that plays to its end counts down AUTO_SECONDS with a large Cancel, then goes on as ✓ Read & next; a stop, skip, close, replacement or error never does.,
   // ]
-  // spec.next (optional, the page's): {state() -> null (no buttons) | {read, next} (next: a next unread reply exists),
+  // spec.next (optional, the page's): {state() -> null (no buttons) | {read, next, more} (next: a next unread reply exists;
+  // more: the unread replies left besides this one),
   // go({markCurrent, open}) -> a note to show when no next reading was opened}; open(nextSpec, notice) opens it in this
   // player's place (false once this player is closed). spec.audio: an element an earlier tap already unlocked.
   function open(spec) {
@@ -678,7 +688,14 @@
     const nextRow = element(doc, 'div', null, 'ra-next');
     const readNext = element(doc, 'button', '✓ Read & next', 'ra-read-next', { type: 'button', title: 'Mark this round read, then play the next unread reply' });
     const skipNext = element(doc, 'button', 'Next unread', 'ra-next-unread', { type: 'button', title: 'Play the next unread reply; this round stays as it is' });
-    nextRow.append(readNext, skipNext); nextRow.hidden = true;
+    // Auto-play's switch (this device; off by default) under the two, and its countdown that one large tap cancels.
+    const autoToggle = element(doc, 'button', '', 'ra-auto', { type: 'button', 'aria-pressed': 'false',
+      title: 'When a reply plays to its end, mark it read and play the next unread one (kept in this browser)' });
+    nextRow.append(readNext, skipNext, autoToggle); nextRow.hidden = true;
+    const autoRow = element(doc, 'div', null, 'ra-countdown', { role: 'status' });
+    const autoText = element(doc, 'span', '', 'ra-countdown-text');
+    const autoCancel = element(doc, 'button', 'Cancel', 'ra-countdown-cancel', { type: 'button', title: 'Stay on this reply: nothing is marked read and nothing plays next' });
+    autoRow.append(autoText, autoCancel); autoRow.hidden = true;
     const nextNote = element(doc, 'div', spec.notice || '', 'ra-next-note', { role: 'status' });
     const settingsHost = element(doc, 'div', null, 'ra-settings-host');
     settingsHost.hidden = true;
@@ -705,7 +722,7 @@
     const copy = element(doc, 'button', 'Copy text', 'ra-copy', { type: 'button', title: 'Copy the spoken version' });
     const info = element(doc, 'div', null, 'ra-info');
     foot.append(regen, cancel, bare, copy);
-    panel.append(head, nextRow, nextNote, settingsHost, statusRow, jobText, controls, textBox, foot, info);
+    panel.append(head, nextRow, autoRow, nextNote, settingsHost, statusRow, jobText, controls, textBox, foot, info);
     overlay.append(panel);
     for (const b of [play, restart, back, forward, seek, regen, copy]) b.disabled = true; // the speed stays live: a choice made early applies when playback starts
     cancel.hidden = true; bare.hidden = true;
@@ -857,7 +874,7 @@
         if (generation !== view.generation || view.closed) return;
         if (e && e.contextFailed) bare.hidden = false;
         if (view.item) { // the passes already rewritten keep playing; the failure (or Cancel) is said beneath them
-          view.player?.finish(); jobLine((e && e.message) || String(e), 'error'); regen.disabled = false;
+          view.player?.finish(false); jobLine((e && e.message) || String(e), 'error'); regen.disabled = false;
           info.textContent = describe({ ...view.item, complete: true }, view.config);
           return;
         }
@@ -876,11 +893,16 @@
       try { now = spec.next?.state?.() || null; } catch (_) { now = null; }
       if (nextRow.hidden !== !now) nextRow.hidden = !now;
       readNext.disabled = nextBusy; skipNext.disabled = nextBusy || !now?.next;
+      // The unread replies left besides this one (the page's ledger: its pill's count, less this round while it is unread).
+      const label = typeof now?.more !== 'number' ? 'Next unread' : now.more > 0 ? 'Next unread · ' + now.more + ' more' : 'No more unread';
+      if (skipNext.textContent !== label) skipNext.textContent = label;
+      const on = autoOn(), says = 'Auto-play next: ' + (on ? 'On' : 'Off');
+      if (autoToggle.textContent !== says) { autoToggle.textContent = says; autoToggle.setAttribute('aria-pressed', String(on)); }
     }
     const openNext = (next, notice) => { if (view.closed) return false; open({ ...next, audio, notice }); return true; };
     function goNext(markCurrent) {
       if (nextBusy || !spec.next || nextRow.hidden) return;
-      nextBusy = true; paintNext(); nextLine(markCurrent ? 'Marking this round read · finding the next unread…' : 'Finding the next unread…');
+      stopCountdown(); nextBusy = true; paintNext(); nextLine(markCurrent ? 'Marking this round read · finding the next unread…' : 'Finding the next unread…');
       Promise.resolve().then(() => spec.next.go({ markCurrent, open: openNext })).then(note => {
         if (view.closed) return;
         nextBusy = false; nextLine(note || ''); paintNext();
@@ -891,9 +913,37 @@
     }
     readNext.onclick = () => goNext(true);
     skipNext.onclick = () => goNext(false);
+    // Auto-play: a reading that played to its end (createPlayer's view.ended; never a stop, a skip or seek past the end, a
+    // close, a replacement or an error) goes on as ✓ Read & next does once AUTO_SECONDS have passed; Cancel, either button,
+    // playing it again or switching auto-play off stops that. With no next unread it marks this one read and says All read.
+    function autoOn() { try { return store()?.getItem(AUTO_KEY) === 'on'; } catch (_) { return false; } }
+    let countdown = null;
+    function stopCountdown() { if (!countdown) return false; clearInterval(countdown); countdown = null; autoRow.hidden = true; return true; }
+    view.ended = () => {
+      if (view.closed || !autoOn() || nextBusy || !spec.next || nextRow.hidden) return;
+      let now = null;
+      try { now = spec.next.state(); } catch (_) { now = null; }
+      if (!now) return;
+      if (!now.next) { goNext(true); return; }
+      let left = AUTO_SECONDS;
+      const say = () => { autoText.textContent = 'Next unread plays in ' + left + ' s'; };
+      stopCountdown(); say(); autoRow.hidden = false; nextLine('');
+      countdown = setInterval(() => { if (--left > 0) { say(); return; } stopCountdown(); goNext(true); }, 1000);
+    };
+    autoCancel.onclick = () => { if (stopCountdown()) nextLine('Auto-play cancelled · this reply stays as it is'); };
+    autoToggle.onclick = () => {
+      const on = !autoOn();
+      try { store()?.setItem(AUTO_KEY, on ? 'on' : 'off'); } catch (_) {}
+      if (!on && stopCountdown()) nextLine('Auto-play off · this reply stays as it is');
+      paintNext();
+    };
     paintNext();
 
-    const tick = setInterval(() => { if (view.readyAt === null) paintElapsed(); view.paint(); paintNext(); }, 250);
+    const tick = setInterval(() => {
+      if (view.readyAt === null) paintElapsed();
+      view.paint(); paintNext();
+      if (countdown && view.player?.playing) stopCountdown();  // heard again (▶, ⏮, a block): it stays
+    }, 250);
     function onKey(event) {
       if (view.closed) return;
       if (event.key === 'Escape') { event.preventDefault(); close(); return; }
@@ -909,7 +959,7 @@
     doc.addEventListener('keydown', onKey, true);
     view.dispose = () => {
       view.closed = true; view.generation++;
-      clearInterval(tick); doc.removeEventListener('keydown', onKey, true);
+      clearInterval(tick); stopCountdown(); doc.removeEventListener('keydown', onKey, true);
       view.detach?.();
       if (view.player) view.player.destroy(); else { try { audio.pause(); } catch (_) {} }
       overlay.remove();

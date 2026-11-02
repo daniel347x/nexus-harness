@@ -13,10 +13,18 @@
 .ra-sub { color:var(--ra-dim); font-size:12.5px; flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .ra-close { margin-left:auto; }
 /* ✓ Read & next and Next unread (spec.next): two large buttons side by side at the top, plain words for a thumb in a car. */
-.ra-next { display:flex; gap:8px; }
+.ra-next { display:flex; flex-wrap:wrap; gap:8px; }
 .ra-next[hidden] { display:none; }
 .ra-overlay .ra-next button { flex:1 1 0; min-width:0; min-height:48px; padding:8px 10px; font-size:16px; font-weight:600; }
 .ra-overlay .ra-next .ra-read-next { background:#1d3a2b; border-color:#2f6b4a; }
+/* Auto-play's switch: its own line under the two (this browser's choice), lit while on. */
+.ra-overlay .ra-next .ra-auto { flex:1 0 100%; min-height:44px; font-size:15px; font-weight:400; }
+.ra-overlay .ra-next .ra-auto[aria-pressed="true"] { border-color:var(--ra-accent); color:var(--ra-accent); }
+/* Its countdown after a reply played to its end: the words, and one large Cancel. */
+.ra-countdown { display:flex; gap:10px; align-items:center; font-size:16px; color:var(--ra-accent); }
+.ra-countdown[hidden] { display:none; }
+.ra-countdown-text { flex:1; min-width:0; }
+.ra-overlay .ra-countdown .ra-countdown-cancel { min-height:54px; min-width:40%; font-size:18px; font-weight:600; }
 .ra-next-note { font-size:13px; color:var(--ra-ok); overflow-wrap:anywhere; margin-top:-2px; }
 .ra-next-note:empty { display:none; }
 .ra-next-note[data-kind="error"] { color:var(--ra-error); }

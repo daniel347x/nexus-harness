@@ -2523,7 +2523,10 @@ and read by ElevenLabs in a pop-over player.
   of the pop-over, only in a Manager conversation where the ● read dot shows (`managerConversation` / `managerChat`), on a
   message of a finished round; never in a worker's conversation, on a thinking block or a round still under way. **✓ Read
   & next** marks that round read (the same round-reads store and write as the ●), then plays the next unread round's
-  final reply; **Next unread** plays it and leaves the round as it was. Next unread is the first unread finished round
+  final reply; **Next unread** plays it and leaves the round as it was, and says how many unread replies are left besides
+  this one ("Next unread · 3 more", "No more unread" at none: the ↓ Latest pill's own count, less this round while it is
+  unread, so it equals the pill once this one is read; it follows marks from either device and rounds finishing). Next
+  unread is the first unread finished round
   after this one in conversation order; with none after, the oldest unread before it ("No more after this one: going
   back to the oldest unread" on the line under the buttons); with none at all Next unread is disabled and ✓ Read & next
   says "All read". The next reply opens in the same player (its saved reading replays at once), reusing the audio
@@ -2532,6 +2535,14 @@ and read by ElevenLabs in a pop-over player.
   `phoneJumpRound`; no read state changes). The page supplies them as `spec.next` (`readAloudNext` /
   `phoneReadAloudNext` over its own rounds ledger and `seen-latest.js` `roundOf` / `nextUnread`); `read-aloud.js` stays
   page-agnostic.
+- **Auto-play next** (the switch under the two buttons; kept in this browser as `pane_read_aloud_autoplay_v1`, **off** by
+  default): a reply that **plays to its end** shows "Next unread plays in 5 s" with one large **Cancel**, then goes on
+  exactly as ✓ Read & next does (that reply marked read, the next unread by the same rule and notice; with none left it
+  marks it read and says "All read" at once, and stops). Only a genuine end counts (`createPlayer` `view.ended`: the last
+  part ending while playing, or a playing hold meeting a complete rewrite): a pause, ⏮ or a block tap during the
+  countdown, a skip or seek past the end, closing, ↻ Regenerate and a failed or cancelled rewrite never mark or advance;
+  Cancel, either button or switching it off stops the countdown. It acts only where the two buttons show, in the same
+  unlocked audio element (no new tap needed).
 - **Tap a block to start there:** playback of the old block stops immediately. Ready audio plays at once; an
   unsynthesized block is requested directly, ahead of the intervening parts, even while an earlier prefetch is still
   in flight. The most recent tap wins late replies and errors. Each block is one synthesis part, so its start is exact,
@@ -4080,7 +4091,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/receipts/pane-browser-receipt
 
-`--suite NAME` (repeatable) runs only those suites, for a targeted check. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
+`--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns). The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 
@@ -4365,7 +4376,12 @@ both buttons at the top, side by side, at least 44 px; Next unread playing the n
 it was; ✓ Read & next writing exactly that round read and passing over a read round; with none after, the oldest unread
 before it, said on the note line, read whole by its position; the conversation brought to each round; the last unread
 round with Next unread disabled, then "All read"; one audio element for every reading; none of it in a Conductor's
-conversation. It fails on the code before the buttons.
+conversation. It fails on the code before the buttons. Its auto-play walk (each device): the switch off by default and
+kept across a reload; with it off a reply played out advances nothing; on, the countdown with its Cancel, then that reply
+written read and the next playing in the same element; Cancel, +10 s past the end and closing part-way marking and
+advancing nothing; the wrap with its notice; at the last unread "✓ Marked read · All read" and a stop. Its count walk:
+"Next unread · 3 more" against the pill's 4, then equal to the pill once the reply is read, falling with a write from
+the other device and rising when a round finishes. Those fail on the code before auto-play (6988bd7).
 `rounds-list` loads the actual `/m` page and the actual desktop viewer with the actual `handle-links.js`, `item-stars.js` and
 `note-editor.js` against inert readers and an in-memory `/api/item-stars`: no handle in the rounds list is tinted; a tap
 (phone) or click (desktop) on an `[ap:…]` handle, a bare AP core or a short UUID in a round's preview jumps to that message

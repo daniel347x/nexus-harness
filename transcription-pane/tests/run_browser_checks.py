@@ -32,6 +32,9 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
 CDP_SUITES = ('phone-caret', 'desktop-toast')
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs'}
+# Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
+# 5 s countdowns on both devices.
+VIRTUAL_MS = {'read-aloud-next': 120000}
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'refine-and-send', 'phone-send-reading', 'phone-send-state')
@@ -158,7 +161,7 @@ def main():
                     (receipt / 'browser.json').write_text(json.dumps(results, indent=2) + '\n')
                     continue
                 process = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run',
-                    '--no-default-browser-check', '--virtual-time-budget=16000', '--window-size=1400,1000',
+                    '--no-default-browser-check', f'--virtual-time-budget={VIRTUAL_MS.get(suite, 16000)}', '--window-size=1400,1000',
                     '--user-data-dir=' + str(profile).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/'), '--dump-dom',
                     f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html'],
                     capture_output=True, timeout=45)
