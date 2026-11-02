@@ -135,7 +135,7 @@ def transport_loss(exc):
             continue  # authentication/endpoint errors are replies, not reconnect loops
         if isinstance(item, (TransportFailure, OSError, EOFError, TimeoutError)):
             return True
-        if type(item).__module__.split(".")[0] in {"httpx", "httpx2", "httpcore", "anyio"}:
+        if type(item).__module__.split(".")[0] in {"httpx", "httpx2", "httpcore", "httpcore2", "anyio"}:
             return True
         text = str(item).lower()
         if any(s in text for s in ("session terminated", "session task", "connection closed",
@@ -151,7 +151,7 @@ async def connect_with_retry(open_once):
         try:
             return await open_once()
         except Exception as exc:
-            if not transport_loss(exc):
+            if not (not_sent(exc) or transport_loss(exc)):
                 raise
             # Initialize carries no semantic work. Keep the adapters' existing
             # socket budgets; these waits add no execution deadline or refusal.
