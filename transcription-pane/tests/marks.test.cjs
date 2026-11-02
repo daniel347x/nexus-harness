@@ -146,6 +146,73 @@ test('the rounds engine: unread only through reads, never by being on screen; no
   assert.equal(count({reads}).total,0);assert.deepEqual(plain(previous),{[key('r2')]:null});
 });
 
+test('the notes badge: noted entries by place (the page, the outline, the ★ store alone), each once, this conversation only',()=>{
+  const win={IntersectionObserver:class {observe() {}},frameElement:null};
+  const doc={hidden:false,defaultView:win},viewport={ownerDocument:doc,getClientRects:()=>[{}],getBoundingClientRect:()=>({top:0,bottom:500,height:500})};
+  const ctx={setTimeout,clearTimeout};vm.runInNewContext(seenSource,ctx);
+  const tracker=ctx.opcSeenLatest.create(viewport),S=key,X=m=>key(m,OTHER);
+  const node=(top,bottom)=>({isConnected:true,getClientRects:()=>[{}],getBoundingClientRect:()=>({top,bottom})});
+  const hidden={isConnected:true,getClientRects:()=>[],getBoundingClientRect:()=>({top:0,bottom:0})};
+  // The window (seq 10–17): 10 above the screen, 11 across its top, 12 on it with a noted tool call, 13 below; message m14
+  // spread over a row above and a row below (it spans the screen); 16 not laid out (Tools only), placed against 11, the
+  // first row on screen.
+  const items=[
+    {seq:10,kind:'user',time:110,node:node(-300,-100),keys:[S('m10')]},
+    {seq:11,kind:'assistant',time:111,node:node(-50,40),keys:[S('m11')]},
+    {seq:12,kind:'assistant',time:112,node:node(100,200),keys:[S('m12'),S('m12/c1')]},
+    {seq:13,kind:'user',time:113,node:node(600,700),keys:[S('m13')]},
+    {seq:14,kind:'assistant',time:114,node:node(-400,-350),keys:[S('m14')]},
+    {seq:15,kind:'assistant',time:115,node:node(800,900),keys:[S('m14')]},
+    {seq:16,kind:'assistant',time:116,node:hidden,keys:[S('m16')]},
+    {seq:17,kind:'result',time:117,node:null},
+  ];
+  // The outline (rows before the window): a noted call and a noted message; a row of the window again (skipped).
+  const outline={epoch:'e',end:12,items:[{seq:2,kind:'assistant',time:102,keys:[S('m2'),S('m2/c9')],shown:true},
+    {seq:5,kind:'user',time:105,keys:[S('m5')],shown:true},{seq:11,kind:'assistant',time:111,keys:[S('m11')],shown:true}]};
+  const notes=new Map([[S('m10'),'a'],[S('m11'),'b'],[S('m12/c1'),'a call'],[S('m13'),'d'],[S('m14'),'e'],[S('m16'),'f'],
+    [S('m2/c9'),'an outline call'],[S('m5'),'an outline message'],[S('old'),'the store alone, older'],[S('new'),'the store alone, newer'],
+    [S('timeless'),'the store alone, no time'],[X('x'),'another conversation']]);
+  const times={[S('old')]:50,[S('new')]:500};
+  const store={available:true,noteOf:k=>notes.get(k) || '',noted:()=>[...notes.keys()].map(k=>({key:k,time:times[k] ?? null}))};
+  // above: m10, m2/c9, m5, old (before the window's first row), timeless; on screen: m11, m12/c1, m14; below: m13, m16, new.
+  assert.deepEqual(plain(tracker.noted(items,{epoch:'e',outline,notes:store})),{above:5,here:3,below:3,total:11});
+  // Without the outline (not read yet, or another epoch's), its two entries are the store's alone, placed by time (none: above).
+  assert.deepEqual(plain(tracker.noted(items,{epoch:'e',outline:null,notes:store})),{above:5,here:3,below:3,total:11});
+  assert.deepEqual(plain(tracker.noted(items,{epoch:'f',outline,notes:store})),{above:5,here:3,below:3,total:11});
+  times[S('m5')]=900;  // known only to the store, a time after the window's start: below
+  assert.deepEqual(plain(tracker.noted(items,{epoch:'f',outline,notes:store})),{above:4,here:3,below:4,total:11});
+  assert.deepEqual(plain(tracker.noted(items,{epoch:'e',outline,notes:store})),{above:5,here:3,below:3,total:11});  // the outline places it
+  notes.delete(S('m13'));notes.delete(S('m14'));
+  assert.deepEqual(plain(tracker.noted(items,{epoch:'e',outline,notes:store})),{above:5,here:2,below:2,total:9});
+  // No store, a store not answered yet, or one without noted(): no badge at all.
+  assert.equal(tracker.noted(items,{epoch:'e',notes:null}),null);
+  assert.equal(tracker.noted(items,{epoch:'e',notes:{...store,available:false}}),null);
+  assert.equal(tracker.noted(items,{epoch:'e',notes:{available:true,noteOf:store.noteOf}}),null);
+  // A conversation with no noted entry: zero, and the badge hidden.
+  assert.deepEqual(plain(tracker.noted(items.slice(-1),{epoch:'e',notes:{available:true,noteOf:()=>'',noted:()=>[]}})),{above:0,here:0,below:0,total:0});
+  const button={hidden:true,textContent:'',title:'',attrs:{},setAttribute(k,v){this.attrs[k]=v;}};
+  ctx.opcSeenLatest.paintNotes(button,{above:5,here:1,below:0,total:6});
+  assert.equal(button.hidden,false);assert.equal(button.textContent,'📝 ↑5 ●1');
+  assert.equal(button.attrs['aria-label'],'5 noted entries above, 1 noted entry on screen: open ★ Starred for this conversation');
+  assert.match(button.title,/^5 noted entries above, 1 noted entry on screen\. Tap for ★ Starred/);
+  ctx.opcSeenLatest.paintNotes(button,{above:0,here:0,below:0,total:0});assert.equal(button.hidden,true);
+  ctx.opcSeenLatest.paintNotes(button,null);assert.equal(button.hidden,true);
+});
+
+test('the list opens at the earliest unread round while one is listed, else at Dan\'s place (placeOpening)',()=>{
+  const ctx={setTimeout,clearTimeout};vm.runInNewContext(seenSource,ctx);
+  const row=(round,top,state=null,at=null)=>({dataset:{round,...(state?{state}:{})},at,getBoundingClientRect:()=>({top})});
+  const make=rows=>({children:rows,scrollTop:0,clientHeight:400,scrollHeight:2000,getBoundingClientRect:()=>({top:0}),
+    querySelector:sel=>sel==='[data-state="first"]'?rows.find(r=>r.dataset.state==='first') || null:null});
+  const you=row('r3',600,null,{seq:30,epoch:'e'}),first=row('r3',700,'first',{seq:31,epoch:'e'});
+  let list=make([row('r1',0,'read',{seq:10,epoch:'e'}),row('r2',300,'read',{seq:20,epoch:'e'}),you,first,row('r4',1000,'unread',{seq:41,epoch:'e'})]);
+  assert.equal(ctx.opcSeenLatest.placeOpening(list,{seq:20,epoch:'e'}),you);  // the round's first row: Dan's message
+  assert.equal(list.scrollTop,600-28);
+  list=make([row('r1',0,'read',{seq:10,epoch:'e'}),row('r2',300,'read',{seq:20,epoch:'e'}),row('r3',600,'read',{seq:31,epoch:'e'})]);
+  assert.equal(ctx.opcSeenLatest.placeOpening(list,{seq:20,epoch:'e'}).at.seq,20);  // nothing unread: Dan's place
+  assert.equal(list.scrollTop,300-28);
+});
+
 test('peek reads any conversation by its session key without watching it: the watched rule, rev, and an older server',async()=>{
   const fake=server({since:1000}),{marks}=load(fake),reads=marks.kind('round-reads');let notices=0;reads.subscribe(()=>notices++);
   fake.shards.set(OTHER,{[key('old',OTHER)]:{read:false,at:5},[key('new',OTHER)]:{read:true,at:6}});

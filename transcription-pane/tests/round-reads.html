@@ -319,7 +319,7 @@
       await until(()=>p.api.state.viewing&&p.chat()?.loaded&&p.settled()&&p.has('Wtwo answer'),'phone Conductor read');await sleep(60);
       const wrow=p.rowOf('Wtwo answer');
       check('phone D1: a Conductor\'s conversation (rounds after since): no ●, nothing unread, the pill grey '+p.say(),
-        ![...p.el('messages').querySelectorAll('.m-read')].some(n=>!n.hidden)&&p.rounds().total===0&&!p.pill.dataset.unseen&&p.pill.textContent==='↓ Latest'&&
+        ![...p.el('messages').querySelectorAll('.m-read')].some(n=>!n.hidden)&&p.rounds().total===0&&!p.pill.dataset.unseen&&p.pill.textContent==='Rounds'&&
         p.w.getComputedStyle(p.pill).backgroundColor==='rgb(42, 49, 61)');
       check('phone D1: its ☆ still there on the reply',!!wrow.querySelector('.m-star')&&!wrow.querySelector('.m-star').hidden&&wrow.querySelector('.m-star').textContent==='☆');
       p.pill.click();await sleep(40);
@@ -332,7 +332,7 @@
       fresh();await blank();const q=await desktop();await q.open('s2','Wtwo answer');
       const wrow=q.drow('Wtwo answer');
       check('desktop D1: a Conductor\'s conversation: no ●, nothing unread, the pill grey '+q.dsay(),
-        ![...q.de('history-events').querySelectorAll('.event-read')].some(n=>!n.hidden)&&q.drounds().total===0&&!q.badge.dataset.unseen&&q.badge.textContent==='↓ Latest');
+        ![...q.de('history-events').querySelectorAll('.event-read')].some(n=>!n.hidden)&&q.drounds().total===0&&!q.badge.dataset.unseen&&q.badge.textContent==='Rounds');
       check('desktop D1: its ☆ still there',!!wrow.querySelector('.opc-star')&&!wrow.querySelector('.opc-star').hidden);
       q.badge.click();await sleep(60);
       check('desktop D1: its panel has no dot and no unread round ['+q.ditems()+']',!q.dlist.querySelector('.round-read')&&q.dreplies().length===2&&

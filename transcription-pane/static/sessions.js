@@ -2990,7 +2990,7 @@
       } catch(e) {state.claudeTurns.set(row.uuid,{...old,generation:row.generation,loading:false,error:String(e.message || e),at:Date.now()});}
     }
     // ------------------------------------------------------------- unread counts on Manager rows
-    // How many finished rounds of each visible Manager conversation are unread, by the ↓ Latest pill's own rule and engine
+    // How many finished rounds of each visible Manager conversation are unread, by the Rounds pill's own rule and engine
     // (seen-latest.js unread over the conversation's lean outline, marks.js's peek of its round-reads shard). Display only:
     // nothing here changes a read state. Kept per conversation by its session key (state.unread); see unreadOf.
     const UNREAD_PEEK_MS=10000,UNREAD_RETRY_MS=30000,UNREAD_PAGES=25;
@@ -3023,7 +3023,7 @@
     //   id=opc-pane@unreadOf,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=A Manager row's unread count (desktop sidebar and the phone's Programs alike; null = not known yet, 0 = none): the conversation on screen takes its own ↓ Latest pill's total (desktop state.pillUnread; the phone's Chat through opcPillUnread); any other one its cached count, recomputed through the sidebar's detail slots (detailWant: visible rows only, two reads at a time) when its activity signature moved, its outline is still being read, or the marks cadence (10 s) is due for its round-reads peek; 30 s after a failure; never for a server without session= peeks. Display only.,
+    //   comment=A Manager row's unread count (desktop sidebar and the phone's Programs alike; null = not known yet, 0 = none): the conversation on screen takes its own Rounds pill's total (desktop state.pillUnread; the phone's Chat through opcPillUnread); any other one its cached count, recomputed through the sidebar's detail slots (detailWant: visible rows only, two reads at a time) when its activity signature moved, its outline is still being read, or the marks cadence (10 s) is due for its round-reads peek; 30 s after a failure; never for a server without session= peeks. Display only.,
     // ]
     function unreadOf(row,key,oc,nodes,active) {
       if(!key)return null;
@@ -3092,7 +3092,7 @@
     function unreadBadge(count) {
       if(!Number.isSafeInteger(count) || count<=0)return null;
       const badge=element('span',String(count),'unread-count');
-      badge.title=count+(count===1?' finished round':' finished rounds')+' unread in this conversation (its ↓ Latest pill counts the same; marking reads changes it, opening does not)';
+      badge.title=count+(count===1?' finished round':' finished rounds')+' unread in this conversation (its Rounds pill counts the same; marking reads changes it, opening does not)';
       badge.setAttribute('aria-label',count+' unread');
       return badge;
     }
@@ -4899,7 +4899,7 @@
       } catch(e) {if(e.code===400)o.unsupported=true;else o.failed=true;}  // an old pane server has no lean pages: the loaded rounds stay
       finally {
         o.reading=false;o.ready=o.ready || o.complete || o.unsupported || o.end>=stop() || state.session!==session;o.tried=true;
-        if(grew){o.view={epoch:o.epoch,end:o.end,items:o.items.slice()};latestBadge();}  // a new object: rounds() takes each once
+        if(grew){o.view={epoch:o.epoch,end:o.end,items:o.items.slice()};latestBadge();aimRounds();}  // a new object: rounds() takes each once
         else if(state.roundsShown)paintRoundsPanel();
       }
     }
@@ -4916,7 +4916,7 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating ↓ Latest pill at the bottom right of the conversation (the phone's, on the desktop), per ROUND (seen-latest.js rounds over state.roundItems, recounted at every repaint and scroll): always shown while a conversation has rows, wherever the reader is (the way into the rounds list); in a Manager conversation its label counts unread completed rounds ↑N above and ↓N below (Dan's explicit marks, roundReads) and ⋯ while a round streams in; red while any completed round is unread, the accent amber while only the streaming round's rows below are new, else grey; pulsing on each arrival and on turning red; the same counts feed the Paused label. Each recount also repaints the ● beside each finished reply's ☆ (paintReads). Its click opens the rounds panel (roundsPanel), repainted here while open,
+    //   comment=The floating Rounds pill at the bottom right of the conversation (the phone's, on the desktop), per ROUND (seen-latest.js rounds over state.roundItems, recounted at every repaint and scroll): always shown while a conversation has rows, wherever the reader is (the way into the rounds list), grey "Rounds" with nothing to count; in a Manager conversation its label counts unread completed rounds ↑N above, ●N on screen and ↓N below (Dan's explicit marks, roundReads) and ⋯ while a round streams in; red while any completed round is unread, the accent amber while only the streaming round's rows below are new; pulsing on each arrival and on turning red; the same counts feed the Paused label. Beside it, the yellow notes badge (any conversation with an item-stars store; hidden at none): the entries carrying a note ↑ above, ● on screen and ↓ below (seen-latest.js noted over the same window and outline, paintNotes); its click opens ★ Starred at This conversation (openStars). Each recount also repaints the ● beside each finished reply's ☆ (paintReads). The pill's click opens the rounds panel (roundsPanel), repainted here while open,
     // ]
     function latestBadge() {
       const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
@@ -4930,14 +4930,18 @@
       if(pill?.key!==state.pillUnread?.key || pill?.total!==state.pillUnread?.total){state.pillUnread=pill;inventory();}
       const badge=$('history-latest-badge');if(typeof badge?.getClientRects!=='function')return; // no layout (a test double): nothing to place
       badge.hidden=!state.session || !state.order.length;
-      if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:rounds,'↓ Latest');
+      if(globalThis.opcSeenLatest)opcSeenLatest.paintBadge(badge,badge.hidden?null:rounds,'Rounds');
+      // The yellow notes badge: the conversation's noted entries by place, over the same window and outline as the rounds.
+      const notes=$('history-notes-badge');
+      if(notes && globalThis.opcSeenLatest?.paintNotes)opcSeenLatest.paintNotes(notes,badge.hidden?null:seen().noted?.(state.roundItems || [],
+        {epoch:state.epoch,outline:state.outlines?.get(roundsKey())?.view,notes:globalThis.opcItemStars}));
       if(state.roundsShown)paintRoundsPanel();
     }
     // @beacon[
     //   id=opc-pane@historyRoundsPanel,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The ↓ Latest pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row, and the one under way, every row previewing its message's start and end; in a Manager conversation each finished reply row's read dot in a left gutter (● unread, ○ read, one click toggling it), an unread round marked as one unit (ringed red on a deep red ground) and the head counting the list itself (roundsHead: ↑N ●N ↓N unread rounds above, in and below the list's view, recounted as it scrolls; red while any round is unread), a click on it (or Enter) bringing the first unread round into view; the round last jumped to marked ↩; opened where you are in the conversation (placeRounds at readingPlace), else at its newest with ↓ Latest focused; a ★ tap places it there again. A row jumps to its message or round (jumpRound through showTurn; no read state changes); with an item-stars store each row has its own ☆ and the head a ★-only filter (only individually starred rows, plus every unread round's rows: open threads), repainted on the stores' notices; ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all read (with a store, once the outline is in) marks every unread round read with a 10 s Undo toast; ✕, Escape or a press outside only close it. Closed by any reset (another conversation, a reconnect),
+    //   comment=The Rounds pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row, and the one under way, every row previewing its message's start and end; in a Manager conversation each finished reply row's read dot in a left gutter (● unread, ○ read, one click toggling it), an unread round marked as one unit (ringed red on a deep red ground) and the head counting the list itself (roundsHead: ↑N ●N ↓N unread rounds above, in and below the list's view, recounted as it scrolls; red while any round is unread), a click on it (or Enter) bringing the first unread round into view; the round last jumped to marked ↩; opened at the earliest unread round while any is unread, else where you are in the conversation (seen-latest.js placeOpening: placeRounds at 'first', else at readingPlace), else at its newest with ↓ Latest focused, the placed row focused; a ★ tap places it again by the same rule, and until you touch the list (state.roundsAim) an earlier unread round the outline brings is placed again (aimRounds). A row jumps to its message or round (jumpRound through showTurn; no read state changes); with an item-stars store each row has its own ☆ and the head a ★-only filter (only individually starred rows, plus every unread round's rows: open threads), repainted on the stores' notices; ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all read (with a store, once the outline is in) marks every unread round read with a 10 s Undo toast; ✕, Escape or a press outside only close it. Closed by any reset (another conversation, a reconnect),
     // ]
     function roundsPanel(open,back=false) {
       const panel=$('history-rounds');if(!panel?.setAttribute || open===!!state.roundsShown)return;
@@ -4949,12 +4953,22 @@
       if(open)void historyOutline();  // also before the first paint: Mark all read waits for it
       latestBadge();  // paints the open panel; the rounds not on the page join the list as their outline arrives
       if(open) {
-        // The list's own scroll, never the conversation's: at your place (the row nearest at or above it, else the first
-        // below), that row focused; no place known, the newest and ↓ Latest focused.
-        const placed=globalThis.opcSeenLatest?.placeRounds?.(list,state.roundsPlace);roundsHead();
+        // The list's own scroll, never the conversation's: at the earliest unread round while any is unread, else at your
+        // place (the row nearest at or above it, else the first below), that row focused; no place known, the newest and
+        // ↓ Latest focused. Until you touch the list, an earlier unread round its outline brings is placed again (aimRounds).
+        const placed=globalThis.opcSeenLatest?.placeOpening?.(list,state.roundsPlace);roundsHead();state.roundsAim=true;
         (placed?.querySelector('.round-jump') || $('history-rounds-latest')).focus?.({preventScroll:true});
       }
       else if(back && !$('history-latest-badge').hidden)$('history-latest-badge').focus?.({preventScroll:true});
+    }
+    // The outline's rounds read in above the open panel: while you have not touched the list since it was placed (a press,
+    // the wheel, a key, a touch: state.roundsAim), the earliest unread round they bring is placed as the opening would
+    // have (seen-latest.js placeOpening), its row focused if the panel holds the focus; nothing unread leaves it alone.
+    function aimRounds() {
+      const list=$('history-rounds-list');
+      if(!state.roundsShown || !state.roundsAim || !state.rounds?.first || !list?.querySelector?.('[data-state="first"]'))return;
+      const placed=globalThis.opcSeenLatest?.placeOpening?.(list,state.roundsPlace);roundsHead();
+      if(placed && $('history-rounds').contains(doc.activeElement))placed.querySelector('.round-jump')?.focus?.({preventScroll:true});
     }
     // Your place in the conversation, where the rounds panel opens (seen-latest.js placeRounds): the row across the middle
     // of the viewport (where showTurn centres a row it shows, so a round just clicked is the place), else the last row
@@ -5331,7 +5345,8 @@
     // are bookkeeping, not conversation: always a one-line flag. The rounds (seen-latest.js) read the same facts, from a
     // row on the page or a lean outline row (historyOutline): its uuid and time, the start of its text (a first line, an
     // OpenCode notice's command) and, past 2000 characters, its end (the rounds list previews both: a lean row's textEnd),
-    // a receipt's fields, History's stored turnEnd, a Claude task's run id (what woke a round) and its existing item star.
+    // a receipt's fields, History's stored turnEnd, a Claude task's run id (what woke a round), its existing item star and
+    // every item key it carries (its own and its calls': the pill's notes badge places noted entries by them).
     // session: the conversation the event is from (the one on screen, or a Programs row's for its unread count).
     function rowFacts(event,calls,thinking,orphans,session=state.session) {
       const result=event.kind==='result',empty=event.kind==='task' || (!result && event.partial!==true && typeof event.text==='string' && !event.text.trim() && !calls && !thinking && !orphans);
@@ -5340,14 +5355,15 @@
         text:!result && (typeof event.text!=='string' || !!event.text.trim()),toolResults:Number.isSafeInteger(event.toolResults)?event.toolResults:null,
         oc:isOpenCode(session)?ocRowFacts(event,calls):null,uuid:typeof event.uuid==='string' && event.uuid?event.uuid:null,time:event.time,
         head:typeof event.text==='string' && !result?event.text.slice(0,2000):'',tail,receipt:result?event.receipt || {}:null,turnEnd:typeof event.turnEnd==='string'?event.turnEnd:null,runId:typeof event.runId==='string'?event.runId:null,
-        star:event.star && typeof event.star==='object'?event.star:null};
+        star:event.star && typeof event.star==='object'?event.star:null,
+        keys:[event.star?.key,...(Array.isArray(event.calls)?event.calls.map(call=>call?.star?.key):[])].filter(key=>typeof key==='string')};
     }
     // One row as the rounds read it (seen-latest.js rounds): a displayed message (yours, the Manager's prose, tools or
     // thinking) carries its node; a lean outline row has none and says shown instead. A text cut at its start carries its
     // end; a lean row cut without one (a server without textEnd) has an unknown end (null).
     function roundItem(f,seq,node) {
       const content=!f.empty && !!(f.kind==='user'?f.text:f.kind==='assistant');
-      return {seq,kind:f.kind,uuid:f.uuid,time:f.time,text:f.head,partial:f.partial,calls:f.calls,receipt:f.receipt,turnEnd:f.turnEnd,runId:f.runId,star:f.star,
+      return {seq,kind:f.kind,uuid:f.uuid,time:f.time,text:f.head,partial:f.partial,calls:f.calls,receipt:f.receipt,turnEnd:f.turnEnd,runId:f.runId,star:f.star,keys:f.keys || [],
         ...(f.tail!==undefined?{end:f.tail}:!node && f.head.length>=2000?{end:null}:{}),node:content && node || null,...(node?{}:{shown:content})};
     }
     // A message the 🔊 can read aloud: a stored record id to key its saved reading by (and cut the context at), and the
@@ -6470,19 +6486,25 @@
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();
-      // ↓ Latest always opens the rounds panel (roundsPanel); its own ↓ Latest is the old jump (⟳ Reconnect on a view that
-      // stopped updating); ✕, Escape or a press outside the panel and the pill only close it.
+      // The Rounds pill always opens the rounds panel (roundsPanel); the panel's own ↓ Latest is the old jump (⟳ Reconnect
+      // on a view that stopped updating); ✕, Escape or a press outside the panel and the pill only close it.
       if($('history-latest-badge'))$('history-latest-badge').onclick=()=>roundsPanel(!state.roundsShown);
+      // The yellow notes badge beside it: ★ Starred at This conversation, where every entry it counts is listed, its note whole.
+      if($('history-notes-badge'))$('history-notes-badge').onclick=()=>{roundsPanel(false);openStars('conversation');};
       if($('history-rounds')){
         $('history-rounds-close').onclick=()=>roundsPanel(false,true);
         $('history-rounds-latest').onclick=()=>{roundsPanel(false);if(state.session && (state.blocked || state.resyncWarn))void reconnect();else setFollow(true);};
         $('history-rounds-seen').onclick=()=>{const reads=roundReads(),s=state.rounds;roundsPanel(false,true);
           if(state.session)void globalThis.opcSeenLatest?.markAllRead?.(document,s,reads,seen());};
         // The ★-only filter (shown only with an item-stars store): the open list starts over with the starred rounds (and
-        // every unseen round, which the filter never hides), or all, placed again at your place (seen-latest.js placeRounds).
+        // every unseen round, which the filter never hides), or all, placed again as it opened: at the earliest unread
+        // round while any is unread, else at your place (seen-latest.js placeOpening).
         if($('history-rounds-starred'))$('history-rounds-starred').onclick=()=>{state.roundsStarred=!state.roundsStarred;
           if(state.roundsShown){state.roundsShown=new Set();$('history-rounds-list').replaceChildren();paintRoundsPanel();
-            globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),state.roundsPlace);roundsHead();}};
+            globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();state.roundsAim=true;}};
+        // Your own hand in the list (a press, the wheel, a key, a touch) ends the opening's aim: an outline arriving later
+        // never moves the list from where you took it (aimRounds).
+        for(const kind of ['pointerdown','wheel','keydown','touchstart'])$('history-rounds').addEventListener?.(kind,()=>{state.roundsAim=false;},{passive:true,capture:true});
         // The head's red "N unseen": a click (or Enter / Space on it) brings the first unseen round into the list's view.
         const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total){globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');roundsHead();}};
         // The head counts the list itself, so it follows the list's own scroll.
@@ -6523,7 +6545,7 @@
       if(typeof view?.ResizeObserver==='function'){const observer=new view.ResizeObserver(()=>{if(state.follow && state.session)stickToLatest();});
         observer.observe(viewport);observer.observe($('history-events'));}
       viewport.addEventListener?.('scroll',()=>{
-        // The floating ↓ Latest badge follows every scroll, the viewer's own included (a few unseen rows measured).
+        // The floating Rounds pill (and the notes badge) follows every scroll, the viewer's own included (a few unseen rows measured).
         const note=state.roundsNote;latestBadge();if(state.roundsNote!==note)ribbon();
         if(Date.now()-state.scrollIntent>1500)return;
         const at=atLatest();
@@ -6566,6 +6588,8 @@
     globalThis.opcItemStars?.setContext?.(starContext);
     // Read/unread changes (here, on the other device, a rollback) repaint the pill, the open panel and the dots.
     globalThis.opcMarks?.kind?.('round-reads').subscribe(()=>latestBadge());
+    // A note saved, changed or deleted anywhere (the ★ store's own reads and writes) recounts the notes badge.
+    globalThis.opcItemStars?.subscribe?.(()=>latestBadge());
     // Note lines (item-stars.js noteLine) change rows from a store change alone: Following stays pinned to the last pixel,
     // and otherwise the line being read stays put (the module anchors on the innermost block at the viewport's top).
     globalThis.opcItemStars?.holdReading?.({scroller:()=>$('history-viewport'),following:()=>state.follow && !!state.session,pin:stickToLatest});

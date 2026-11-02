@@ -59,11 +59,11 @@
     const halt=$('m-halt');halt.textContent='⛔ Halted: Max usage limit reached (five-hour), resets 14:50. Nothing resumes by itself.';halt.hidden=false;
     check('the ⛔ halt banner: a red frame on a dark red ground, light red text',halt.checkVisibility()&&cs(halt,'borderTopColor')==='rgb(255, 92, 92)'&&
       cs(halt,'color')==='rgb(255, 201, 201)'&&cs(halt,'backgroundColor')==='rgb(58, 21, 24)');
-    // The Latest badge's accent "N new ↓" (seen-latest.js sets data-unseen; m.js is not loaded here).
-    const latest=$('m-latest'),accent=on=>{latest.hidden=!on;latest.textContent=on?'2 new ↓':'↓ Latest';if(on)latest.dataset.unseen='true';else delete latest.dataset.unseen;};
+    // The Rounds pill's accent "N new ↓" (seen-latest.js sets data-unseen; m.js is not loaded here).
+    const latest=$('m-latest'),accent=on=>{latest.hidden=!on;latest.textContent=on?'2 new ↓':'Rounds';if(on)latest.dataset.unseen='true';else delete latest.dataset.unseen;};
     accent(true);
-    check('the Latest badge\'s accent "N new ↓": amber with white text, apart from the plain blue',cs(latest,'backgroundColor')==='rgb(138, 82, 0)'&&cs(latest,'color')==='rgb(255, 255, 255)'&&
-      cs(latest,'fontSize')==='13px');
+    check('the Rounds pill\'s accent "N new ↓": amber with white text, apart from the plain blue',cs(latest,'backgroundColor')==='rgb(138, 82, 0)'&&cs(latest,'color')==='rgb(255, 255, 255)'&&
+      cs(latest,'fontSize')==='15px');
     accent(false);
     button().click();await sleep(10);
     check('one tap: glare on, ☀ pressed and lit, the choice kept as pane_m_v1:glare',on(d)&&button().getAttribute('aria-pressed')==='true'&&
@@ -74,7 +74,7 @@
       cs(halt,'backgroundColor')==='rgb(58, 21, 24)');
     accent(true);
     check('in glare the accent badge keeps its amber and white text, its print grown like the rest',cs(latest,'backgroundColor')==='rgb(138, 82, 0)'&&
-      cs(latest,'color')==='rgb(255, 255, 255)'&&cs(latest,'fontSize')==='14px');
+      cs(latest,'color')==='rgb(255, 255, 255)'&&cs(latest,'fontSize')==='16px');
     latest.dataset.unseen='final';
     check('in glare the final-reply badge keeps its red and white text',cs(latest,'backgroundColor')==='rgb(154, 42, 34)'&&cs(latest,'color')==='rgb(255, 255, 255)');
     accent(false);

@@ -116,6 +116,17 @@
     }
   }
   function isStarred(key) { return typeof key === 'string' && stars.has(key); }
+  // Every item that carries a note, starred or not, as {key, time} (the item's own time where its entry has one): the
+  // pill's notes badge counts its conversation's from this (seen-latest.js noted). Memory only, no request.
+  function noted() {
+    const out = [];
+    for (const key of new Set([...stars.keys(), ...retainedNotes.keys()])) {
+      if (!noteOf(key)) continue;
+      const time = (stars.get(key) || retainedNoted.get(key))?.time;
+      out.push({key, time: Number.isFinite(time) ? time : null});
+    }
+    return out;
+  }
   // @beacon[
   //   id=opc-pane@opcItemStars.set,
   //   slice_labels=opc-pane,
@@ -916,7 +927,7 @@
   const api = {available: false, isStarred, set, subscribe, refresh,
     // A's own members (not the A ↔ B interface): the painter, the ★ list and its reads. ready settles with `available`
     // once the store first answers (true) or an older server's 404 (false).
-    button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, editNote, renderNote, resolve, showNote, ready: readyOnce,
+    button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, noted, editNote, renderNote, resolve, showNote, ready: readyOnce,
     noteLine, noteButton, paintNote, holdReading, noteLines: () => [...lines].filter(entry => !entry.add).map(entry => entry.node),
     noteButtons: () => [...lines].filter(entry => entry.add).map(entry => entry.node),
     openList, closeList: () => closeList(), listOpen: () => !!list, readWhole, readerOpen: () => !!bigView, closeReader: () => closeExpanded(),

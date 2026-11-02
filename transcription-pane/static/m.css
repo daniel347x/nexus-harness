@@ -168,10 +168,16 @@ button:disabled { opacity: .5; cursor: default; }
 .running-tool-preview { grid-column:1/-1; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--dim); max-height:3.9em; overflow:auto; }
 #m-conversation { flex: 1 1 0; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; -webkit-overflow-scrolling: touch;
   padding: 8px 8px 2px; border: 1px solid var(--line); border-radius: 10px; background: #12161e; }
-/* ↓ Latest is always on screen (m.js offerLatest): grey while nothing is new, lit below when something is. The
-   conversation ends in room for it, so at the newest message the pill covers nothing. */
-#m-latest { position: absolute; right: 12px; bottom: 10px; padding: 6px 12px; font-size: 13px; font-weight: 600; border-radius: 999px; background: #2a313d; border-color: #6b778b; color: #d3dae5; box-shadow: 0 2px 10px rgba(0,0,0,.45); }
-#m-messages::after { content: ''; display: block; height: 40px; }
+/* The Rounds pill is always on screen (m.js offerLatest): grey "Rounds" while nothing is new, lit below when something
+   is; the yellow notes badge sits left of it while the conversation has noted entries (outlined in the notes' yellow,
+   never filled, so it never reads as the amber of new rows). The conversation ends in room for them, so at the newest
+   message they cover nothing. */
+#m-pills { position: absolute; right: 12px; bottom: 10px; display: flex; align-items: center; gap: 8px; pointer-events: none; }
+:is(#m-latest, #m-notes) { pointer-events: auto; padding: 8px 15px; font-size: 15px; font-weight: 600; border-radius: 999px; white-space: nowrap; box-shadow: 0 2px 10px rgba(0,0,0,.45); }
+#m-latest { background: #2a313d; border-color: #6b778b; color: #d3dae5; }
+#m-notes { background: #3a3218; border-color: #ffd75e; color: #ffe3a3; }
+:is(#m-latest, #m-notes)[hidden] { display: none; }
+#m-messages::after { content: ''; display: block; height: 50px; }
 /* The maximized text box's own rounds pill (m.js offerLatest), the conversation not on screen there: the same rounds
    counted without layout ("2 new", ⋯ while one is under way, grey Rounds otherwise), over the editor's top right corner
    beside the thumb margin. */

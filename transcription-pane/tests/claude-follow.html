@@ -109,14 +109,14 @@
       badge.click();await until(()=>following());await sleep(80);
       check('desktop: the badge jumps to the newest turn and resumes Following; nothing is new any more',following()&&gap()<=1&&badge.hidden&&!badge.dataset.unseen);
       api.state.scrollIntent=Date.now();v.scrollTop=100;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
-      check('desktop: scrolled up again, everything below has been seen: plain ↓ Latest, plain Paused label',!following()&&!badge.hidden&&badge.textContent==='↓ Latest'&&
+      check('desktop: scrolled up again, everything below has been seen: plain Rounds, plain Paused label',!following()&&!badge.hidden&&badge.textContent==='Rounds'&&
         !badge.dataset.unseen&&el('history-follow-label').textContent==='Paused');
       api.state.scrollIntent=0;await grow(ref());await sleep(50);
       check('desktop: another arrival: "1 new ↓"',badge.textContent==='1 new ↓');
       api.state.scrollIntent=Date.now();v.scrollTop=v.scrollHeight;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
       check('desktop: scrolling to the end by hand clears it and resumes Following',following()&&badge.hidden);
       api.state.scrollIntent=Date.now();v.scrollTop=100;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
-      check('desktop: and back up, nothing is new',badge.textContent==='↓ Latest'&&!badge.dataset.unseen);
+      check('desktop: and back up, nothing is new',badge.textContent==='Rounds'&&!badge.dataset.unseen);
       api.state.scrollIntent=0;
       // Red = at least one unseen final reply (turn-final) below, whatever the newest row is; orange = only working turns.
       const arrive=async extra=>{const key='r'+n;w.fixture.events[ref()].push({...w.fixture.event(n++),kind:'assistant',...extra});api.state.nextPoll=0;await until(()=>api.state.rows.has(key));await sleep(50);return key;};
@@ -158,8 +158,8 @@
     await grow(ref());
     check('page reload: growth stays pinned',following()&&gap()<=1);
     api.state.scrollIntent=Date.now();el('history-viewport').scrollTop=100;el('history-viewport').dispatchEvent(new w.Event('scroll'));await sleep(80);
-    check('page reload: what the view opened on counts as seen: scrolled up, the badge is the plain ↓ Latest',!following()&&!el('history-latest-badge').hidden&&
-      el('history-latest-badge').textContent==='↓ Latest'&&!el('history-latest-badge').dataset.unseen);
+    check('page reload: what the view opened on counts as seen: scrolled up, the badge is the plain Rounds',!following()&&!el('history-latest-badge').hidden&&
+      el('history-latest-badge').textContent==='Rounds'&&!el('history-latest-badge').dataset.unseen);
     api.state.scrollIntent=0;await grow(ref());await sleep(50);
     check('page reload: a turn arriving after it, while scrolled up, is new',el('history-latest-badge').textContent==='1 new ↓');
     el('history-latest-badge').click();await until(()=>following());

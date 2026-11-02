@@ -103,7 +103,7 @@
             <div id="m-halt" role="status" hidden></div>
             <div id="m-running-tools" class="running-tools" aria-label="Current running tools" hidden></div>
             <div id="m-conversation" tabindex="0" aria-label="Recent messages"><div id="m-messages"></div></div>
-            <button id="m-latest" type="button" hidden>↓ Latest</button>
+            <div id="m-pills"><button id="m-notes" type="button" hidden></button><button id="m-latest" type="button" hidden>Rounds</button></div>
           </section>
         </div>
         <section id="m-programs" aria-label="Programs and sessions" hidden>
@@ -270,7 +270,7 @@
         <div id="m-tune-status" role="status" aria-live="polite"></div>
       </div>
     </section>
-    <!-- ↓ Latest's tap: the rounds list (seen-latest.js paintRounds), a sheet over the visible screen within thumb reach;
+    <!-- The Rounds pill's tap: the rounds list (seen-latest.js paintRounds), a sheet over the visible screen within thumb reach;
          a round jumps to it, Close or a tap outside leaves the conversation exactly as it was (m.js setRounds). -->
     <section id="m-rounds" role="dialog" aria-modal="true" aria-labelledby="m-rounds-title" hidden>
       <div id="m-rounds-backdrop"></div>

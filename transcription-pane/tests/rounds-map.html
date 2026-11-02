@@ -106,7 +106,7 @@
     check(prefix+' ★ regression: close/reopen remembers the filter and cannot resurrect the question or write another star',
       filter.getAttribute('aria-pressed')==='true'&&!mine(pairedWord)&&star(finalWord).textContent==='★'&&list.children.length===3&&S.calls.length===afterUnstar);
     check(prefix+': no tool or notice ☆, no read dot (not a Manager\'s copy), nothing unread and the pill grey',list.querySelectorAll('.round-star').length===3&&
-      !list.querySelector('.round-read')&&rounds().rounds.every(e=>e.read===null)&&!rounds().streaming&&!rounds().live&&!pill.dataset.unseen&&pill.textContent==='↓ Latest');
+      !list.querySelector('.round-read')&&rounds().rounds.every(e=>e.read===null)&&!rounds().streaming&&!rounds().live&&!pill.dataset.unseen&&pill.textContent==='Rounds');
     // No marks in this conversation: History uses the ordinary empty-filter message, not a read-only refusal.
     for(const item of [final,message,prior])S.external(item.key,false);
     close.click();pill.click();await sleep(30);
@@ -161,13 +161,14 @@
       return {...A,uuid:id,executionId:'cc-'+id,targetRef:'target-'+id,sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}],title};};
     // R02's reply and R04's message are longer than a lean row's 2000 characters: the outline cuts them and keeps their end.
     // F: a third long conversation, its outline first read with the sheet opened ★-only (the sheet's height as rows arrive).
-    const B=manager(7,'Long Manager'),C=manager(8,'Old-server Manager'),F=manager(9,'Starred Manager'),long=()=>{const L=conversation();
+    // G: a fourth, first opened with its outline held and rounds unread in and above the window (the list's late aim).
+    const B=manager(7,'Long Manager'),C=manager(8,'Old-server Manager'),F=manager(9,'Starred Manager'),G=manager(4,'Late Manager'),long=()=>{const L=conversation();
       for(let i=1;i<=30;i++)L.round('R'+String(i).padStart(2,'0'),{by:i%3===0?'run-bell':'you',
         ...(i===2?{answer:'R02 answer. '+'Long words that fill the outline row well past its cut. '.repeat(45)+'R02 closing words.'}:{}),
         ...(i===4?{ask:'# R04\nDan asks about R04 at great length. '+'More of his long dictated question goes here. '.repeat(50)+'R04 closing words.'}:{})});return L;};
-    const LB=long(),LC=long(),LF=long();
+    const LB=long(),LC=long(),LF=long(),LG=long();
     // hold: a Manager's lean outline pages wait for it (holdRef), so a sheet can open before the outline arrives.
-    window.phoneFixture={A,E:P.E,archives,hkey,requests:[],errors:[],tasks:{},managers:[A,B,C,F],convs:{[A.sessionRef]:P.E,[B.sessionRef]:LB.E,[C.sessionRef]:LC.E,[F.sessionRef]:LF.E},oldServer:new Set([C.sessionRef]),hold:null,holdRef:null};
+    window.phoneFixture={A,E:P.E,archives,hkey,requests:[],errors:[],tasks:{},managers:[A,B,C,F,G],convs:{[A.sessionRef]:P.E,[B.sessionRef]:LB.E,[C.sessionRef]:LC.E,[F.sessionRef]:LF.E,[G.sessionRef]:LG.E},oldServer:new Set([C.sessionRef]),hold:null,holdRef:null};
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -246,12 +247,12 @@
     // The conversation scrolled by Dan so that a round's final reply lies across the middle of what he reads.
     const readAt=async label=>{const n=rowOf(label+' answer'),c=conv.getBoundingClientRect();await touchTo(Math.round(conv.scrollTop+n.getBoundingClientRect().top-c.top-conv.clientHeight/2+20));};
 
-    await until(()=>api&&el('managers').children.length===4,'Managers');
-    el('managers').children[0].click();
+    await until(()=>api&&el('managers').children.length===5,'Managers');
+    (el('managers').querySelector('[data-execution-id="'+A.executionId+'"]') || el('managers').children[0]).click();
     await until(()=>chat()?.loaded&&settled()&&has('Fourth answer'),'cold read');
     await until(()=>w.opcMarks.kind('round-reads').available,'the round-reads store');await sleep(60);
-    check('phone: at the newest message, Following, nothing new: the ↓ Latest pill is on screen anyway, grey, "↓ Latest" '+say(),
-      api.state.follow&&!pill.hidden&&pill.textContent==='↓ Latest'&&!pill.dataset.unseen&&rgb(w,pill,'backgroundColor')===GREY&&
+    check('phone: at the newest message, Following, nothing new: the Rounds pill is on screen anyway, grey, "Rounds" '+say(),
+      api.state.follow&&!pill.hidden&&pill.textContent==='Rounds'&&!pill.dataset.unseen&&rgb(w,pill,'backgroundColor')===GREY&&
       w.getComputedStyle(pill).display!=='none'&&/^open the rounds list$/.test(pill.getAttribute('aria-label')));
     const lastRow=el('messages').lastElementChild,pr=pill.getBoundingClientRect(),lr=lastRow.getBoundingClientRect();
     check('phone: at the newest message the pill covers nothing: the conversation ends in room for it '+JSON.stringify({pill:pr.top,last:lr.bottom}),pr.top>=lr.bottom-1);
@@ -321,22 +322,21 @@
       ring(mine('Fifth'))==='rgb(255, 143, 135) 0px 0px 0px 3px inset'&&mine('Fifth').querySelector('.round-wake').textContent==='💬 You'&&
       /^In an unread round: 💬 You\. Fifth\. /.test(mine('Fifth').querySelector('.round-jump').getAttribute('aria-label'))&&
       !mine('Fourth').dataset.unread&&ring(mine('Fourth'))==='rgba(63, 207, 122, 0.55) 0px 0px 0px 1px inset');
-    check('phone: the list agrees with the pill: as many red dots as it counts; the head counts the LIST itself, in red: both unread rounds below its view ['+
+    check('phone: the list agrees with the pill: as many red dots as it counts; the head counts the LIST itself, in red: both unread rounds in its view ['+
       el('rounds-summary').textContent+' | '+rgb(w,el('rounds-summary'),'color')+']',
-      list.querySelectorAll('button.round-read[aria-pressed="false"]').length===2&&rounds().total===2&&pill.textContent==='↓2'&&el('rounds-summary').textContent==='↓2'&&
+      list.querySelectorAll('button.round-read[aria-pressed="false"]').length===2&&rounds().total===2&&pill.textContent==='↓2'&&el('rounds-summary').textContent==='●2'&&
       el('rounds-summary').dataset.unseen==='true'&&rgb(w,el('rounds-summary'),'color')==='rgb(255, 154, 146)');
-    // Where Dan is wins at opening: scrolled to the conversation's top, the list opens there, not on the first unread round;
-    // the head's red count is the way to it.
-    check('phone ◎: opened where Dan is (the conversation\'s top), not on the first unread round: Opening\'s reply in view, Fifth below the list\'s view ['+listAt()+']',
-      inList(li('Opening'))&&!inList(mine('Fifth'))&&!inList(li('Fifth'))&&w.getComputedStyle(el('rounds-summary')).cursor==='pointer');
-    el('rounds-summary').click();await sleep(30);
-    check('phone ◎: a tap on the head\'s red "↓2" brings the first unread round into view from Dan\'s message that opened it ['+listAt()+']',
-      inList(mine('Fifth'))&&inList(li('Fifth'))&&!inList(li('Opening'))&&!sheet.hidden);
+    // The earliest unread round wins at opening (Dan's ruling, 2026-11-02): scrolled to the conversation's top, the list
+    // still opens on the first unread round, from Dan's message that opened it.
+    check('phone ◎: with rounds unread, opened on the earliest unread round, not where Dan is (the conversation\'s top): Fifth\'s rows in view, Opening\'s reply above ['+listAt()+']',
+      inList(mine('Fifth'))&&inList(li('Fifth'))&&!inList(li('Opening'))&&w.getComputedStyle(el('rounds-summary')).cursor==='pointer');
     // D · the head counts the list itself, recounted as the list scrolls (the pill, counting the conversation, unchanged).
     const headNow=el('rounds-summary').textContent;list.scrollTop=0;list.dispatchEvent(new w.Event('scroll'));await sleep(30);
     check('phone D: the head follows the LIST: with both unread rounds in its view "●2", scrolled back to its top "↓2"; the pill still "↓2" ['+headNow+' → '+el('rounds-summary').textContent+']',
       headNow==='●2'&&el('rounds-summary').textContent==='↓2'&&pill.textContent==='↓2'&&/^2 unread rounds below in this list/.test(el('rounds-summary').getAttribute('aria-label')));
     el('rounds-summary').click();await sleep(30);
+    check('phone ◎: a tap on the head\'s red "↓2" brings the first unread round into view from Dan\'s message that opened it ['+listAt()+']',
+      inList(mine('Fifth'))&&inList(li('Fifth'))&&!inList(li('Opening'))&&!sheet.hidden);
     // ☀ glare mode: the same list readable in the sun: the meta grows, the green stripe brightens, the marking kept.
     d.documentElement.dataset.glare='on';await sleep(30);
     check('phone ☀: in glare the rounds list stays readable on 390 px: brighter stripe text, the meta at 14 px, the marking and the 20 px dot kept '+
@@ -367,8 +367,8 @@
     // 📦 History: the same rounds engine and painter; the full outline is ordinary History pages (lean is a 400).
     api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key:hkey,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived conversation'}});
     await until(()=>api.state.viewing&&chat()?.loaded&&settled()&&has('Recovery answer'),'History read');await sleep(60);
-    check('phone 📦: a History conversation (not a Manager\'s copy): the pill grey "↓ Latest", no round under way, nothing unread '+say(),
-      !pill.hidden&&pill.textContent==='↓ Latest'&&!pill.dataset.unseen&&!rounds().streaming&&!rounds().live&&rounds().total===0);
+    check('phone 📦: a History conversation (not a Manager\'s copy): the pill grey "Rounds", no round under way, nothing unread '+say(),
+      !pill.hidden&&pill.textContent==='Rounds'&&!pill.dataset.unseen&&!rounds().streaming&&!rounds().live&&rounds().total===0);
     const hplace=JSON.stringify({scroll:conv.scrollTop,follow:api.state.follow});
     pill.click();await until(()=>replies().length===75,'phone History outline');await sleep(60);
     const hreads=()=>phoneFixture.requests.filter(u=>u.startsWith('/api/history/events')&&new URL(u,location.href).searchParams.get('key')===hkey);
@@ -390,7 +390,7 @@
     pill.click();await until(()=>replies().length===4,'phone OpenCode History rounds');await sleep(40);
     check('phone 📦 OpenCode: exactly four turnEnd rounds, not the intermediate text or steer; the invisible cancelled end survives',
       rounds().rounds.map(e=>e.info.receipt).join()==='4,7,10,12'&&yours().length===3&&rounds().rounds[0].info.you.length===2&&rounds().rounds[2].info.outcome==='cancelled'&&
-      replies().every(n=>n.dataset.state==='read')&&!rounds().streaming&&!rounds().live&&!pill.dataset.unseen&&pill.textContent==='↓ Latest'&&rgb(w,pill,'backgroundColor')===GREY&&
+      replies().every(n=>n.dataset.state==='read')&&!rounds().streaming&&!rounds().live&&!pill.dataset.unseen&&pill.textContent==='Rounds'&&rgb(w,pill,'backgroundColor')===GREY&&
       li('OCwake').querySelector('.round-wake').textContent==='⚙ make'&&replies()[2].querySelector('.round-wake').textContent==='🤖 Review');
     el('rounds-close').click();await sleep(40);
     // 📦 the Manager's own conversation as History (opened as a Manager's copy): the same read state as live, by the same keys.
@@ -573,6 +573,46 @@
       el('rounds-starred').getAttribute('aria-pressed')==='true'&&!li('R18')&&nearTop(li('R19'))&&inList(li('R20'))&&!inList(li('R30')));
     el('rounds-starred').click();el('rounds-close').click();await sleep(30);
     for(let i=19;i<=30;i++)S.external(answerKey(i),false);
+    // ◎ (c) the earliest unread round wins at opening (Dan's ruling, 2026-11-02): with R10 unread above Dan's place (R22)
+    // and R26 below it, the sheet opens on R10 (from his message that opened it), in either list mode, and a ★ tap keeps it
+    // there; with nothing unread it opens at his place as before.
+    const reads=w.opcMarks.kind('round-reads');
+    await reads.setMany({[answerKey(10)]:false,[answerKey(26)]:false});await sleep(40);
+    await readAt('R22');pill.click();await sleep(60);
+    check('phone ◎ (c): rounds unread above (R10) and below (R26) Dan\'s place (R22): opened on the earliest unread round, its message row near the list\'s top, not at his place '+hereAt(),
+      !sheet.hidden&&li('R10').dataset.state==='first'&&nearTop(mine('R10'))&&inList(li('R10'))&&!inList(li('R22')));
+    S.external(answerKey(15),true);el('rounds-starred').click();await sleep(60);
+    check('phone ◎ (c): a ★ tap (★-only) keeps the earliest unread round placed, listed whole though unstarred '+hereAt(),
+      el('rounds-starred').getAttribute('aria-pressed')==='true'&&nearTop(mine('R10'))&&!!li('R26')&&!!li('R15')&&!li('R22'));
+    el('rounds-close').click();await sleep(30);await readAt('R22');pill.click();await sleep(60);
+    check('phone ◎ (c): opened ★-only, on the earliest unread round too '+hereAt(),el('rounds-starred').getAttribute('aria-pressed')==='true'&&nearTop(mine('R10')));
+    el('rounds-starred').click();await sleep(60);
+    check('phone ◎ (c): ★ off again: still on the earliest unread round '+hereAt(),el('rounds-starred').getAttribute('aria-pressed')==='false'&&nearTop(mine('R10')));
+    el('rounds-close').click();await reads.setMany({[answerKey(10)]:null,[answerKey(26)]:null});S.external(answerKey(15),false);await sleep(40);
+    await readAt('R22');pill.click();await sleep(60);
+    check('phone ◎ (c): nothing unread: opened at Dan\'s place (R22) as before '+hereAt(),rounds().total===0&&nearTop(li('R22')));
+    el('rounds-close').click();await sleep(30);
+    // ◎ (d) late: a Manager opened for the first time, its lean outline held, R05 unread above the window and R26 in it: the
+    // sheet opens on R26 (the earliest unread it knows); the outline arrives and the list goes to R05, as the opening would.
+    const lateKey=word=>LG.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer')).star.key;
+    RR.docs[sessionOf(lateKey('R05'))]={[lateKey('R05')]:{read:false,at:SINCE},[lateKey('R26')]:{read:false,at:SINCE}};
+    let releaseLate;phoneFixture.hold=new Promise(r=>releaseLate=r);phoneFixture.holdRef=G.sessionRef;
+    delete w.opcItemStars;await api.selectManager(G.executionId);  // the stub store has no paint(): rows are read without it, as above
+    await until(()=>api.state.chat?.executionId===G.executionId&&chat().loaded&&settled()&&has('R30 answer'),'the late Manager').catch(e=>{throw new Error(e.message+' '+
+      JSON.stringify({exec:api.state.chat?.executionId,viewing:!!api.state.viewing,loaded:chat()?.loaded,busy:chat()?.busy,paging:chat()?.paging,has:has('R30 answer'),
+        errors:phoneFixture.errors.slice(-2),rows:el('messages').children.length,prose:[...el('messages').querySelectorAll('.m-prose')].slice(-3).map(n=>n.textContent.slice(0,24)),reqs:phoneFixture.requests.filter(u=>u.includes('44444444')).slice(0,3)}));});
+    w.opcItemStars=S;
+    await until(()=>rounds().total===1,'R26 unread').catch(e=>{throw new Error(e.message+' '+JSON.stringify({total:rounds().total,states:statesOf(rounds()),
+      store:w.opcMarks.kind('round-reads').available,reqs:phoneFixture.requests.filter(u=>u.startsWith('/api/marks/')).slice(-3)}));});await sleep(60);
+    pill.click();await sleep(60);
+    check('phone ◎ (d): opened before the outline: on the earliest unread round it knows (R26), R05 not listed yet '+hereAt(),!sheet.hidden&&nearTop(mine('R26'))&&!li('R05'));
+    releaseLate();phoneFixture.hold=null;
+    await until(()=>li('R05')&&rounds().total===2,'the late outline');await sleep(300);
+    check('phone ◎ (d): the outline brings an earlier unread round (R05): the list goes to it, as the opening would have '+hereAt(),
+      li('R05').dataset.state==='first'&&nearTop(mine('R05'))&&!sheet.hidden);
+    el('rounds-close').click();await sleep(30);
+    delete w.opcItemStars;await api.selectManager(F.executionId);
+    await until(()=>api.state.chat?.executionId===F.executionId&&chat().loaded&&settled()&&has('R30 answer'),'back to the starred Manager');await sleep(60);w.opcItemStars=S;
     // The maximized text box's pill (the conversation not displayed): the sheet opens where Dan was as he maximized it.
     await readAt('R24');api.maximize('draft');await sleep(40);el('rounds-pill').click();await sleep(60);
     check('phone ◎: from the maximized text box\'s pill, opened where Dan was as he maximized it (R24), the next round (R25) below '+hereAt(),
@@ -654,7 +694,7 @@
     await until(()=>dapi.state.session&&!dapi.state.loading&&drow('Gamma answer'),'desktop open');
     await until(()=>dw.opcMarks.kind('round-reads').available,'desktop store');await sleep(80);
     check('desktop: at the newest turn, Following, nothing new: the pill is on screen anyway, grey '+dsay(),dapi.state.follow&&!badge.hidden&&
-      badge.textContent==='↓ Latest'&&!badge.dataset.unseen&&rgb(dw,badge,'backgroundColor')===GREY);
+      badge.textContent==='Rounds'&&!badge.dataset.unseen&&rgb(dw,badge,'backgroundColor')===GREY);
     const dlast=drow('Gamma answer').getBoundingClientRect(),db=badge.getBoundingClientRect();
     check('desktop: at the newest turn the pill covers nothing '+JSON.stringify({pill:db.top,last:dlast.bottom}),db.top>=dlast.bottom-1);
     badge.click();await sleep(60);
@@ -687,7 +727,7 @@
     await dapi.browse({storeRef:'history',backend:'history',key:hkey,archivedBackend:'claude',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
       title:'Archived conversation',source:'host',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}});
     await until(()=>dapi.state.session?.storeRef==='history'&&!dapi.state.loading&&drow('Recovery answer'),'desktop History open');await sleep(80);
-    check('desktop 📦: a History conversation: the pill grey "↓ Latest", no round under way '+dsay(),!badge.hidden&&badge.textContent==='↓ Latest'&&
+    check('desktop 📦: a History conversation: the pill grey "Rounds", no round under way '+dsay(),!badge.hidden&&badge.textContent==='Rounds'&&
       !badge.dataset.unseen&&!drounds().streaming&&!drounds().live);
     const dhplace=JSON.stringify({scroll:v.scrollTop,follow:dapi.state.follow});
     badge.click();await until(()=>dreplies().length===75,'desktop History outline');await sleep(60);
@@ -710,7 +750,7 @@
     badge.click();await until(()=>dreplies().length===4,'desktop OpenCode History rounds');await sleep(40);
     check('desktop 📦 OpenCode: exactly four turnEnd rounds, no intermediate or user cuts, the cancelled end retained',drounds().rounds.map(e=>e.info.receipt).join()==='4,7,10,12'&&
       dyours().length===3&&drounds().rounds[0].info.you.length===2&&drounds().rounds[2].info.outcome==='cancelled'&&dreplies().every(n=>n.dataset.state==='read')&&
-      !drounds().streaming&&!drounds().live&&!badge.dataset.unseen&&badge.textContent==='↓ Latest'&&rgb(dw,badge,'backgroundColor')===GREY&&
+      !drounds().streaming&&!drounds().live&&!badge.dataset.unseen&&badge.textContent==='Rounds'&&rgb(dw,badge,'backgroundColor')===GREY&&
       dli('OCwake').querySelector('.round-wake').textContent==='⚙ make'&&dreplies()[2].querySelector('.round-wake').textContent==='🤖 Review');
     de('history-rounds-close').click();await sleep(40);
     // 📦 the desktop Manager's own conversation as History (its archived host role Manager): the same read state as live.
@@ -745,6 +785,27 @@
     check('desktop ◎ (a): opened with the conversation on a middle round (D22): its row near the list\'s top and focused, the next round (D23) in view, not the newest '+
       JSON.stringify({list:dlist.scrollTop,focus:dd.activeElement?.closest?.('li')?.querySelector('.round-line')?.textContent.slice(0,12)}),
       !dpanel.hidden&&dnearTop(dli('D22'))&&dinList(dmine('D23'))&&!dinList(dli('D30'))&&dd.activeElement===dli('D22').querySelector('.round-jump'));
+    // ◎ (c) Dan's ruling (2026-11-02): with D10 unread above your place (D22) and D26 below it, the panel opens on the
+    // earliest unread round, its first row focused, in either list mode (a ★ click keeps it); nothing unread: your place.
+    de('history-rounds-close').click();await sleep(40);
+    const dreads=dw.opcMarks.kind('round-reads'),dansKey=word=>DL.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer')).star.key;
+    await dreads.setMany({[dansKey('D10')]:false,[dansKey('D26')]:false});await sleep(40);
+    badge.click();await sleep(80);
+    const dfirst=()=>dmine('D10') || dli('D10'),dfocus=()=>dd.activeElement?.closest?.('li')?.querySelector('.round-line')?.textContent.slice(0,12);
+    check('desktop ◎ (c): rounds unread above (D10) and below (D26) your place (D22): opened on the earliest unread round, its first row near the top and focused, not at your place '+
+      JSON.stringify({list:dlist.scrollTop,focus:dfocus()}),!dpanel.hidden&&dli('D10').dataset.state==='first'&&dnearTop(dfirst())&&
+      dd.activeElement===dfirst().querySelector('.round-jump')&&!dinList(dli('D22')));
+    const DC=stub(true),dstore=dw.opcItemStars;dw.opcItemStars=DC;DC.external(dansKey('D15'),true);
+    de('history-rounds-close').click();await sleep(30);badge.click();await sleep(60);de('history-rounds-starred').click();await sleep(60);
+    check('desktop ◎ (c): a ★ click (★-only) keeps the earliest unread round placed, listed whole though unstarred '+JSON.stringify({focus:dfocus()}),
+      de('history-rounds-starred').getAttribute('aria-pressed')==='true'&&dnearTop(dfirst())&&!!dli('D26')&&!!dli('D15')&&!dli('D22'));
+    de('history-rounds-close').click();await sleep(30);badge.click();await sleep(80);
+    check('desktop ◎ (c): opened ★-only, on the earliest unread round too, focused',de('history-rounds-starred').getAttribute('aria-pressed')==='true'&&
+      dnearTop(dfirst())&&dd.activeElement===dfirst().querySelector('.round-jump'));
+    de('history-rounds-starred').click();await sleep(40);de('history-rounds-close').click();dw.opcItemStars=dstore;
+    await dreads.setMany({[dansKey('D10')]:null,[dansKey('D26')]:null});await sleep(40);
+    badge.click();await sleep(80);
+    check('desktop ◎ (c): nothing unread: opened at your place (D22) as before, focused',drounds().total===0&&dnearTop(dli('D22'))&&dd.activeElement===dli('D22').querySelector('.round-jump'));
     const d02=DL.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('D02 answer'));
     dli('D02').querySelector('.round-jump').click();
     await until(()=>drow('D02 answer')&&!dapi.state.loading,'desktop jump to an outline round');await sleep(120);

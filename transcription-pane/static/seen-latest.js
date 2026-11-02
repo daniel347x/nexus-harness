@@ -2,7 +2,7 @@
 
 // The ROUNDS of a conversation view (the run of rows that ends in one end-of-turn receipt, or History's stored/inferred
 // end) and which of them Dan has not dealt with: UNREAD by his own explicit marks (marks.js round-reads, passed in as
-// `reads` only in a Manager conversation), counted above or below the reading position for the ↓ Latest pill of the
+// `reads` only in a Manager conversation), counted above or below the reading position for the Rounds pill of the
 // phone (m.js) and the desktop viewer (sessions.js) and listed in the rounds pop-up it opens. Scrolling, jumping and
 // Following never change a round's state; the row-level tracker only tells which rows of the round under way are new
 // (the amber pill and the arrival pulse). See createSeenTracker.
@@ -10,7 +10,7 @@
   const PULSE_MS = 5000, SLACK = 4, LEDGERS = 8, PEEK = 28, UNDO_MS = 10000, pulses = new WeakMap(), ledgers = new Map();
   const none = Object.freeze({above: 0, below: 0, total: 0, streaming: false, working: false, fresh: false, first: null, rounds: [], live: null});
   const inert = Object.freeze({enabled: false, track: () => false, quiet() {}, isSeen: () => true, below: () => 0,
-    tally: () => ({count: 0, final: 0}), rounds: () => none});
+    tally: () => ({count: 0, final: 0}), rounds: () => none, noted: () => null});
   const said = text => typeof text === 'string' && !!text.trim();
   const decode = text => text.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
   // The first readable line of a message: Markdown heading, list and quote marks, bold and code ticks left out. It reads
@@ -118,7 +118,7 @@
   //   id=opc-pane@unreadRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=How many finished rounds of one whole conversation are unread, with no page or viewport (the Programs rows' counts, sessions.js unreadCount): the pill's own engine over node-less outline items from the conversation's first row (split for the boundaries, judge for each round's reply key and time), each judged by reads.isRead(key, time) (a marks.js round-reads peek: Dan's explicit marks, else unread from since on); the round under way never counts and a round without a reply key never does. Equals the ↓ Latest pill's total for the same rows and marks. No ledger, no request of its own.,
+  //   comment=How many finished rounds of one whole conversation are unread, with no page or viewport (the Programs rows' counts, sessions.js unreadCount): the pill's own engine over node-less outline items from the conversation's first row (split for the boundaries, judge for each round's reply key and time), each judged by reads.isRead(key, time) (a marks.js round-reads peek: Dan's explicit marks, else unread from since on); the round under way never counts and a round without a reply key never does. Equals the Rounds pill's total for the same rows and marks. No ledger, no request of its own.,
   // ]
   function unread(items, {history = null, reads = null} = {}) {
     if (typeof reads?.isRead !== 'function' || !Array.isArray(items)) return 0;
@@ -143,7 +143,7 @@
   //   id=opc-pane@createSeenTracker,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds and their read state for the Latest pill. Per ROUND, live receipts (History: stored/inferred ends) delimit runs, and a completed round is unread or read only by Dan's explicit marks (rounds' reads: marks.js round-reads, a Manager conversation only): an explicit entry wins, else unread from the store's since on; no scroll, jump, Follow, reload or resync changes it, and without a store nothing is unread. Per ROW (the round under way only): new once a live arrival's END (a zero-height .seen-end sentinel kept as the row's last child) has not been inside a DISPLAYED conversation, watched by one IntersectionObserver plus each recount, for the amber pill and the arrival pulse; quiet() clears that row-level cue (Mark all read). The shared rounds ledger and node-less outline feed both devices' same list and pills. Without IntersectionObserver it is inert.,
+  //   comment=The rounds and their read state for the Rounds pill. Per ROUND, live receipts (History: stored/inferred ends) delimit runs, and a completed round is unread or read only by Dan's explicit marks (rounds' reads: marks.js round-reads, a Manager conversation only): an explicit entry wins, else unread from the store's since on; no scroll, jump, Follow, reload or resync changes it, and without a store nothing is unread. Per ROW (the round under way only): new once a live arrival's END (a zero-height .seen-end sentinel kept as the row's last child) has not been inside a DISPLAYED conversation, watched by one IntersectionObserver plus each recount, for the amber pill and the arrival pulse; quiet() clears that row-level cue (Mark all read). The shared rounds ledger and node-less outline feed both devices' same list and pills. Without IntersectionObserver it is inert.,
   // ]
   function createSeenTracker(viewport, {onChange, isFinal, displayed} = {}) {
     const IO = viewport?.ownerDocument?.defaultView?.IntersectionObserver;
@@ -305,14 +305,76 @@
       return {above, below, total, streaming: !!live, working, fresh, first: first?.id ?? null, rounds: list,
         live: live && {...live, final: !!live.final, target: undefined, node: live.target.node, seq: live.target.seq, uuid: live.target.uuid || null, epoch}};
     }
-    return Object.freeze({enabled: true, track, quiet, isSeen, below, tally, rounds});
+    // @beacon[
+    //   id=opc-pane@notedPlaces,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=The pill's yellow notes badge counts (both pages): how many of the conversation's entries (messages and tool calls) carry an item note (notes: opcItemStars, starred or not, its noted() list), above the conversation's screen, on it and below it. An entry is the conversation's when its item key's session part is one the window or the outline carries; it is placed by its row on the page (by layout; one not laid out, by position against the first row on screen), else by its row in the outline (by position against the window), else, known only to the ★ store (an outline not read yet, a conversation that reads none), by its time against the window's first row. A message spread over several rows counts once (on screen when any part is or it spans the screen). Display only: no request, no read state; null without a notes store.,
+    // ]
+    function noted(items, {epoch = null, outline = null, notes = null} = {}) {
+      if (!notes?.available || typeof notes.noted !== 'function' || typeof notes.noteOf !== 'function') return null;
+      const index = outlineIndex(outline && outline.epoch === epoch ? outline : null), prefixes = new Set(index.prefixes);
+      let lo = Infinity, hi = -Infinity, start = Infinity;
+      for (const item of items) {
+        if (Number.isSafeInteger(item.seq)) { lo = Math.min(lo, item.seq); hi = Math.max(hi, item.seq); }
+        if (Number.isFinite(item.time)) start = Math.min(start, item.time);
+        for (const key of keysOf(item)) prefixes.add(sessionOf(key));
+      }
+      const listed = [...notes.noted()].filter(entry => prefixes.has(sessionOf(entry.key)));
+      const counts = {above: 0, here: 0, below: 0, total: listed.length};
+      if (!listed.length) return counts;
+      const v = viewport.getBoundingClientRect(), wanted = new Set(listed.map(entry => entry.key)), placed = new Map();
+      let top;  // the first row on screen's position (loose rows are placed against it), read once when needed
+      const placeOf = item => {
+        const node = item.node;
+        if (node?.isConnected && node.getClientRects().length) {
+          const r = node.getBoundingClientRect();
+          return r.bottom <= v.top + 1 ? 'above' : r.top >= v.bottom - 1 ? 'below' : 'in';
+        }
+        if (top === undefined) top = items.find(each => each.node?.isConnected && each.node.getClientRects().length &&
+          each.node.getBoundingClientRect().bottom > v.top + 1)?.seq ?? null;
+        return top === null || !Number.isSafeInteger(item.seq) ? 'in' : item.seq < top ? 'above' : 'below';
+      };
+      for (const item of items) for (const key of keysOf(item)) if (wanted.has(key)) {
+        const at = placeOf(item), was = placed.get(key);
+        placed.set(key, !was || was === at ? at : 'in');  // parts above and below: it spans the screen
+      }
+      for (const {key, time} of listed) {
+        const range = index.at.get(key);
+        const at = placed.get(key) || (range ? (range.lo < lo ? 'above' : 'below') : Number.isFinite(time) && Number.isFinite(start) && time >= start ? 'below' : 'above');
+        if (at === 'above') counts.above++; else if (at === 'below') counts.below++; else counts.here++;
+      }
+      return counts;
+    }
+    return Object.freeze({enabled: true, track, quiet, isSeen, below, tally, rounds, noted});
+  }
+  // A row's item keys (its own message's and its tool calls'), and the session part of a key ("item:<session>@").
+  const keysOf = item => Array.isArray(item?.keys) ? item.keys : typeof item?.star?.key === 'string' ? [item.star.key] : [];
+  const sessionOf = key => typeof key === 'string' ? key.slice(0, key.indexOf('@') + 1) : '';
+  // An outline's keyed rows, once per outline object (a new one comes with each growth): every key's first and last
+  // position and the session parts its keys carry.
+  const indexes = new WeakMap(), NO_INDEX = Object.freeze({prefixes: [], at: new Map()});
+  function outlineIndex(outline) {
+    if (!outline || !Array.isArray(outline.items)) return NO_INDEX;
+    let index = indexes.get(outline);
+    if (!index) {
+      const at = new Map(), prefixes = new Set();
+      for (const item of outline.items) for (const key of keysOf(item)) {
+        prefixes.add(sessionOf(key));
+        const range = at.get(key);
+        if (!range) at.set(key, {lo: item.seq, hi: item.seq}); else { range.lo = Math.min(range.lo, item.seq); range.hi = Math.max(range.hi, item.seq); }
+      }
+      indexes.set(outline, index = {prefixes: [...prefixes], at});
+    }
+    return index;
   }
   // The pill's lit states, per ROUND: red (data-unseen="final") while any completed round is unread (D2: wherever it
   // is), the accent amber (data-unseen="true") while none is unread but the streaming round has new rows below, else
-  // plain (the pages' grey; the pill stays on screen to open the rounds list). Its label counts unread completed rounds
-  // above (↑N), on screen (●N) and below (↓N), and ⋯ while a round streams in; compact (no layout: the phone's maximized
-  // text box, the conversation not on screen) counts them all as "N unread", ⋯ while one streams in, amber while only
-  // that round has new rows. Turning red pulses on its own. The click (opening the rounds list) is the page's.
+  // plain (the pages' grey "Rounds": the pill stays on screen to open the rounds list). Its label counts unread completed
+  // rounds above (↑N), on screen (●N) and below (↓N), and ⋯ while a round streams in; compact (no layout: the phone's
+  // maximized text box, the conversation not on screen) counts them all as "N unread", ⋯ while one streams in, amber while
+  // only that round has new rows. Turning red pulses on its own. aria-label and title say the counts and that a tap opens
+  // the rounds list. The click (opening the rounds list) is the page's.
   const onScreen = s => Math.max(0, s.total - s.above - s.below);
   function paintBadge(button, rounds, plain, {compact = false} = {}) {
     const s = rounds || none, done = s.total, here = onScreen(s), parts = [];
@@ -326,7 +388,25 @@
     if (lit === 'final' && was !== 'final') pulseBadge(button);
     const say = n => n + (n === 1 ? ' unread round' : ' unread rounds');
     const where = compact ? (s.total ? [say(s.total)] : []) : [s.above && say(s.above) + ' above', here && say(here) + ' on screen', s.below && say(s.below) + ' below'].filter(Boolean);
-    button.setAttribute('aria-label', [...where, s.streaming && 'a round under way'].filter(Boolean).join(', ') + (where.length || s.streaming ? ': ' : '') + 'open the rounds list');
+    const said = [...where, s.streaming && 'a round under way'].filter(Boolean).join(', ');
+    button.setAttribute('aria-label', said + (said ? ': ' : '') + 'open the rounds list');
+    const title = (said ? said[0].toUpperCase() + said.slice(1) + '. ' : '') + 'Tap for the rounds list';
+    if (button.title !== title) button.title = title;
+  }
+  // The yellow notes badge beside the pill (both pages; seen-latest.js noted counts it): the conversation's entries that
+  // carry a note, above the screen (↑N), on it (●N) and below it (↓N), after a 📝; hidden while it has none. aria-label and
+  // title say the counts and that a tap opens ★ Starred for this conversation (the page's click).
+  function paintNotes(button, counts) {
+    const s = counts || {above: 0, here: 0, below: 0, total: 0};
+    if (button.hidden !== !s.total) button.hidden = !s.total;
+    if (!s.total) return;
+    const label = '📝 ' + [s.above && '↑' + s.above, s.here && '●' + s.here, s.below && '↓' + s.below].filter(Boolean).join(' ');
+    if (button.textContent !== label) button.textContent = label;
+    const say = n => n + (n === 1 ? ' noted entry' : ' noted entries');
+    const said = [s.above && say(s.above) + ' above', s.here && say(s.here) + ' on screen', s.below && say(s.below) + ' below'].filter(Boolean).join(', ');
+    button.setAttribute('aria-label', said + ': open ★ Starred for this conversation');
+    const title = said[0].toUpperCase() + said.slice(1) + '. Tap for ★ Starred in this conversation, every note whole';
+    if (button.title !== title) button.title = title;
   }
   // A short attention pulse (about 5 s), restarted each time new material arrives.
   function pulseBadge(button) {
@@ -347,7 +427,7 @@
   //   id=opc-pane@listSummary,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the ↓ Latest pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Reads the painted rows' layout only; the pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
+  //   comment=The rounds list's own head line (phone sheet and desktop panel alike): its unread rounds counted against the LIST's visible area, never the conversation's (the Rounds pill keeps those): ↑N above the list's view, ●N in view, ↓N below, in the pill's look; "Nothing unread" with none; ⋯ while a round is under way. A round counts by its rows (Dan's message rows and its reply row: in view when any of them is). Reads the painted rows' layout only; the pages recount it at each paint, at the list's placing and on its scroll. Without layout (a hidden list, a test double) it says "N unread". Answers {text, label}.,
   // ]
   function listSummary(list, rounds) {
     const s = rounds || none, spans = new Map(), v = typeof list?.getBoundingClientRect === 'function' ? list.getBoundingClientRect() : null;
@@ -460,7 +540,7 @@
       {round, key: round.id, item: round.state !== 'live' ? round.info.star : null, whole: wholeAt(round.info.reply, 'assistant')}
     ]);
     // Admission and open-list retention are per ROW: a starred reply must not keep an unstarred question listed. An
-    // unread round is always listed whole: the ★ view must never hide what the ↓ Latest pill counts (open threads).
+    // unread round is always listed whole: the ★ view must never hide what the Rounds pill counts (open threads).
     const fresh = state => state === 'first' || state === 'unread';
     for (const row of rows) if (!only || row.item && store.isStarred(row.item.key) || fresh(row.round.state)) shown.add(row.key);
     // The first row in the list's view and where it sits, so rows placed above it leave the list's reading position.
@@ -621,7 +701,7 @@
   //   id=opc-pane@placeRounds,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=Where the rounds list is placed (its own scroll, never the conversation's), phone sheet and desktop panel alike, at its opening and at a ★ tap: at Dan's place in the conversation (at: {seq, epoch} of the row he is reading), the listed row nearest at or above it by position (paintRounds' li.at; a row of another epoch counts as above), else the first listed row below it; at 'first' (the head's "N unread" tapped), the first unread round from its first row. That row goes near the list's top with a sliver of the row above it showing, so the rows after it (the next tap) are in view; no place known, the newest. Answers the row placed.,
+  //   comment=Where the rounds list is placed (its own scroll, never the conversation's), phone sheet and desktop panel alike: at Dan's place in the conversation (at: {seq, epoch} of the row he is reading), the listed row nearest at or above it by position (paintRounds' li.at; a row of another epoch counts as above), else the first listed row below it; at 'first' (the head's "N unread" tapped, and every opening and ★ tap while a round is unread: placeOpening), the earliest unread round from its first row. That row goes near the list's top with a sliver of the row above it showing, so the rows after it (the next tap) are in view; no place known, the newest. Answers the row placed.,
   // ]
   function placeRounds(list, at) {
     const rows = [...list.children];
@@ -639,6 +719,11 @@
     if (Math.abs(list.scrollTop - to) >= 1) list.scrollTop = to;
     return row;
   }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, pulseBadge, paintRounds, placeRounds, summary, listSummary, markAllRead, undoToast, firstLine,
+  // The list's place as the pill opens it and at each ★ tap (both pages, both list modes): the earliest unread round
+  // while the list holds one (paintRounds' data-state="first"; the ★ view never hides an unread round), else Dan's place.
+  function placeOpening(list, at) {
+    return placeRounds(list, list.querySelector('[data-state="first"]') ? 'first' : at);
+  }
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, paintNotes, pulseBadge, paintRounds, placeRounds, placeOpening, summary, listSummary, markAllRead, undoToast, firstLine,
     roundOf, nextUnread, PULSE_MS, UNDO_MS});
 })();
