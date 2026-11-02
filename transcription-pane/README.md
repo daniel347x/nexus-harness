@@ -2511,6 +2511,19 @@ and read by ElevenLabs in a pop-over player.
   running carries on and is saved, and reopening the same turn attaches to it (what is already rewritten plays at once). ↻ Regenerate (a new rewrite and new
   audio), Cancel (while rewriting: the passes left are not sent; what already plays stays), Read without the conversation (offered when the context read fails), Copy text. On a
   phone-sized screen the pop-over is a full-screen sheet.
+- **✓ Read & next and Next unread** (for one reply after another, in the car): two large buttons side by side at the top
+  of the pop-over, only in a Manager conversation where the ● read dot shows (`managerConversation` / `managerChat`), on a
+  message of a finished round; never in a worker's conversation, on a thinking block or a round still under way. **✓ Read
+  & next** marks that round read (the same round-reads store and write as the ●), then plays the next unread round's
+  final reply; **Next unread** plays it and leaves the round as it was. Next unread is the first unread finished round
+  after this one in conversation order; with none after, the oldest unread before it ("No more after this one: going
+  back to the oldest unread" on the line under the buttons); with none at all Next unread is disabled and ✓ Read & next
+  says "All read". The next reply opens in the same player (its saved reading replays at once), reusing the audio
+  element the first tap unlocked (iOS), its text read whole by position when it is above the loaded window (as the
+  rounds list's press-and-hold does), and the conversation behind it is brought to that round (`jumpRound` /
+  `phoneJumpRound`; no read state changes). The page supplies them as `spec.next` (`readAloudNext` /
+  `phoneReadAloudNext` over its own rounds ledger and `seen-latest.js` `roundOf` / `nextUnread`); `read-aloud.js` stays
+  page-agnostic.
 - **Tap a block to start there:** playback of the old block stops immediately. Ready audio plays at once; an
   unsynthesized block is requested directly, ahead of the intervening parts, even while an earlier prefetch is still
   in flight. The most recent tap wins late replies and errors. Each block is one synthesis part, so its start is exact,
@@ -4323,6 +4336,13 @@ the bottom while three rounds arrive leaves all three unread (the pill red "↑2
 unread); R2 a jump to an unread round, reading to its end and scrolling past it leave it unread; R3 the marks made by the
 dots survive a reload and show on a second page (the other device); D1 a Conductor's conversation shows no dot, nothing
 unread, a grey pill and its ☆, and the store is never asked about it. R1–R3 fail on the code before U1 (9939759).
+`read-aloud-next` loads the same actual pages with the actual `read-aloud.js` (every message a saved reading, one fixture
+audio element) over twenty rounds, four unread, the first above both loaded windows: in the player of a Manager's reply
+both buttons at the top, side by side, at least 44 px; Next unread playing the next unread reply and leaving the round as
+it was; ✓ Read & next writing exactly that round read and passing over a read round; with none after, the oldest unread
+before it, said on the note line, read whole by its position; the conversation brought to each round; the last unread
+round with Next unread disabled, then "All read"; one audio element for every reading; none of it in a Conductor's
+conversation. It fails on the code before the buttons.
 `rounds-list` loads the actual `/m` page and the actual desktop viewer with the actual `handle-links.js`, `item-stars.js` and
 `note-editor.js` against inert readers and an in-memory `/api/item-stars`: no handle in the rounds list is tinted; a tap
 (phone) or click (desktop) on an `[ap:…]` handle, a bare AP core or a short UUID in a round's preview jumps to that message

@@ -1615,19 +1615,55 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReadAloud,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone's 🔊 beside a message's copy button: read-aloud.js's full-screen player for that message, with this device's Refine settings and the conversation's prose before it (the Manager's or a viewed session's main path; any OpenCode session).,
+  //   comment=The phone's 🔊 beside a message's copy button: read-aloud.js's full-screen player for that message, with this device's Refine settings and the conversation's prose before it (the Manager's or a viewed session's main path; any OpenCode session), and its ✓ Read & next / Next unread (phoneReadAloudNext).,
   // ]
   function phoneReadAloud(chat, event) {
     if (!event || !speakable(event)) return;
+    opcReadAloud.open({...readAloudSpec(chat,event),next:phoneReadAloudNext(chat,event)});
+  }
+  // The player's spec for one message of the conversation in Chat: its identity, text, speaker and context read.
+  function readAloudSpec(chat, event) {
     const oc=chat.reader.backend === 'opencode', who=chat.label || 'Manager', p=provider();
     const conversation=oc ? chat.sessionRef : ((chat.viewer ? state.viewing?.uuid : state.target?.uuid) || 'claude');
-    opcReadAloud.open({backend:oc ? 'opencode' : 'claude',conversation,message:event.uuid,part:'text',text:event.text,
+    return {backend:oc ? 'opencode' : 'claude',conversation,message:event.uuid,part:'text',text:event.text,
       speaker:event.kind === 'user' ? 'the user' : 'the assistant ('+who+')',
       title:[event.kind === 'user' ? (chat.you || 'You') : who,clockTime(event.time)].filter(Boolean).join(' · '),
       contextQuery:oc ? {backend:'opencode',id:chat.sessionRef} : chat.targetRef ? {backend:'claude',targetRef:chat.targetRef} : null,
       contextNote:'no conversation context (this view has no main conversation path)',
       settings:()=>({provider:p,model:model(p),apiKey:(setting('refine_'+p+'_api_key','') || '').trim(),
-        thinking:setting('refine_think_level','medium'),historyMode:contextMode(),budgetKb:50})});
+        thinking:setting('refine_think_level','medium'),historyMode:contextMode(),budgetKb:50})};
+  }
+  // @beacon[
+  //   id=opc-pane@phoneReadAloudNext,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=The player's ✓ Read & next and Next unread on the phone (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation (managerChat, D1) while the message read belongs to a finished round of the conversation still in Chat (seen-latest.js roundOf). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (phoneJumpRound; no read state changes). Never touches the draft, its focus or the keyboard shell.,
+  // ]
+  function phoneReadAloudNext(chat, event) {
+    const conversation=thinkingMemory(chat).conversation, uuid=event.uuid;
+    const here=()=>{ const c=shown(); return c && thinkingMemory(c).conversation === conversation ? c : null; };  // a resync's fresh chat too
+    const openable=entry=>/^[A-Za-z0-9_.:-]{1,200}$/.test(entry.info.reply?.uuid || '');
+    // The message's round now, in the conversation still in Chat with its read store; null hides the buttons.
+    const current=()=>{
+      const c=here(), reads=c ? roundReads(c) : null; if (!reads) return null;
+      const row=[...c.rows.values()].find(r=>r.event?.uuid === uuid);
+      const entry=globalThis.opcSeenLatest?.roundOf?.(state.rounds,{uuid,node:row?.node || null});
+      return entry && typeof entry.read === 'boolean' && entry.info.readKey ? {chat:c,reads,entry} : null;
+    };
+    return {
+      state() { const at=current(); return at ? {read:at.entry.read,next:!!opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable)} : null; },
+      async go({markCurrent=false,open}={}) {
+        const at=current(); if (!at) throw new Error('this round is no longer in the conversation on screen');
+        const marked=markCurrent && at.entry.read === false; if (marked) void at.reads.set(at.entry.info.readKey,true);
+        const found=opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable);
+        if (!found) return (marked ? '✓ Marked read · ' : '')+'All read';
+        const reply=found.entry.info.reply, row=[...at.chat.rows.values()].find(r=>r.event?.uuid === reply.uuid);
+        const text=typeof row?.event?.text === 'string' ? row.event.text : await wholeText(at.chat,reply);
+        const next={kind:'assistant',uuid:reply.uuid,seq:reply.seq,time:reply.time,text};
+        const notice=[marked && '✓ Marked the last one read',found.wrapped && 'No more after this one: going back to the oldest unread'].filter(Boolean).join(' · ');
+        if (open({...readAloudSpec(at.chat,next),next:phoneReadAloudNext(at.chat,next)},notice) && here()) phoneJumpRound(found.entry.id);
+        return '';
+      }};
   }
   // @beacon[
   //   id=opc-pane@phoneClassify,

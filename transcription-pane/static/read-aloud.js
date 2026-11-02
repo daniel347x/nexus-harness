@@ -658,12 +658,15 @@
   //   id=opc-pane@readAloudOpen,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared phone/desktop Read Aloud sheet: opens and unlocks audio inside the tap; saved readings replay unchanged, new pass parts append as soon as saved. Paragraph-sized keyboard/touch targets render real headings safely, ignore scroll/long-press/text selection and don't auto-scroll a reader inspecting blocks. Tap starts that part with immediate synthesis priority; unrevised future text stays labelled until its pass lands. Existing seek/skips/speed/Regenerate/Cancel/Copy remain; closing stops audio but not the rewrite.,
+  //   comment=Shared phone/desktop Read Aloud sheet: opens and unlocks audio inside the tap; saved readings replay unchanged, new pass parts append as soon as saved. Paragraph-sized keyboard/touch targets render real headings safely, ignore scroll/long-press/text selection and don't auto-scroll a reader inspecting blocks. Tap starts that part with immediate synthesis priority; unrevised future text stays labelled until its pass lands. Existing seek/skips/speed/Regenerate/Cancel/Copy remain; closing stops audio but not the rewrite. With the page's spec.next (its own rounds ledger and read store), two large buttons at the top, ✓ Read & next and Next unread, shown while spec.next.state() says so: go() marks the round read (or not) and opens the next unread reply here, in the same unlocked audio element, its spec.notice on the line beneath them.,
   // ]
+  // spec.next (optional, the page's): {state() -> null (no buttons) | {read, next} (next: a next unread reply exists),
+  // go({markCurrent, open}) -> a note to show when no next reading was opened}; open(nextSpec, notice) opens it in this
+  // player's place (false once this player is closed). spec.audio: an element an earlier tap already unlocked.
   function open(spec) {
     close();
     const doc = spec.doc || document, win = doc.defaultView || globalThis;
-    const audio = new (win.Audio || Audio)();
+    const audio = spec.audio || new (win.Audio || Audio)();
     try { audio.src = SILENT_WAV; const p = audio.play(); if (p && p.then) p.then(() => { if (audio.src === SILENT_WAV) audio.pause(); }, () => {}); } catch (_) {}
     const overlay = element(doc, 'div', null, 'ra-overlay', { role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Read aloud' });
     const panel = element(doc, 'div', null, 'ra-panel');
@@ -671,6 +674,12 @@
     const closeBtn = element(doc, 'button', '✕', 'ra-close', { type: 'button', title: 'Close (Esc) · stops playback', 'aria-label': 'Close' });
     const gear = element(doc, 'button', '⚙', 'ra-gear', { type: 'button', title: 'Read Aloud settings: rewrite model, ElevenLabs key, voice and speech model', 'aria-label': 'Read Aloud settings', 'aria-expanded': 'false' });
     head.append(element(doc, 'strong', '🔊 Read aloud', 'ra-title'), element(doc, 'span', spec.title || '', 'ra-sub'), gear, closeBtn);
+    // The car's two buttons, side by side under the head (spec.next): hidden until the page says this message's round has them.
+    const nextRow = element(doc, 'div', null, 'ra-next');
+    const readNext = element(doc, 'button', '✓ Read & next', 'ra-read-next', { type: 'button', title: 'Mark this round read, then play the next unread reply' });
+    const skipNext = element(doc, 'button', 'Next unread', 'ra-next-unread', { type: 'button', title: 'Play the next unread reply; this round stays as it is' });
+    nextRow.append(readNext, skipNext); nextRow.hidden = true;
+    const nextNote = element(doc, 'div', spec.notice || '', 'ra-next-note', { role: 'status' });
     const settingsHost = element(doc, 'div', null, 'ra-settings-host');
     settingsHost.hidden = true;
     const statusRow = element(doc, 'div', null, 'ra-status', { role: 'status' });
@@ -696,7 +705,7 @@
     const copy = element(doc, 'button', 'Copy text', 'ra-copy', { type: 'button', title: 'Copy the spoken version' });
     const info = element(doc, 'div', null, 'ra-info');
     foot.append(regen, cancel, bare, copy);
-    panel.append(head, settingsHost, statusRow, jobText, controls, textBox, foot, info);
+    panel.append(head, nextRow, nextNote, settingsHost, statusRow, jobText, controls, textBox, foot, info);
     overlay.append(panel);
     for (const b of [play, restart, back, forward, seek, regen, copy]) b.disabled = true; // the speed stays live: a choice made early applies when playback starts
     cancel.hidden = true; bare.hidden = true;
@@ -858,7 +867,33 @@
     view.start = start;
     view.rate = savedRate(null); fillRates();
 
-    const tick = setInterval(() => { if (view.readyAt === null) paintElapsed(); view.paint(); }, 250);
+    // ✓ Read & next / Next unread: the page answers what they can do now (its ledger changes as rounds finish or the
+    // other device marks one), and opens the next reading itself through openNext, reusing this unlocked audio element.
+    let nextBusy = false;
+    const nextLine = (text, kind = '') => { nextNote.textContent = text; nextNote.dataset.kind = kind; };
+    function paintNext() {
+      let now = null;
+      try { now = spec.next?.state?.() || null; } catch (_) { now = null; }
+      if (nextRow.hidden !== !now) nextRow.hidden = !now;
+      readNext.disabled = nextBusy; skipNext.disabled = nextBusy || !now?.next;
+    }
+    const openNext = (next, notice) => { if (view.closed) return false; open({ ...next, audio, notice }); return true; };
+    function goNext(markCurrent) {
+      if (nextBusy || !spec.next || nextRow.hidden) return;
+      nextBusy = true; paintNext(); nextLine(markCurrent ? 'Marking this round read · finding the next unread…' : 'Finding the next unread…');
+      Promise.resolve().then(() => spec.next.go({ markCurrent, open: openNext })).then(note => {
+        if (view.closed) return;
+        nextBusy = false; nextLine(note || ''); paintNext();
+      }, e => {
+        if (view.closed) return;
+        nextBusy = false; nextLine('Next unread not opened: ' + ((e && e.message) || String(e)), 'error'); paintNext();
+      });
+    }
+    readNext.onclick = () => goNext(true);
+    skipNext.onclick = () => goNext(false);
+    paintNext();
+
+    const tick = setInterval(() => { if (view.readyAt === null) paintElapsed(); view.paint(); paintNext(); }, 250);
     function onKey(event) {
       if (view.closed) return;
       if (event.key === 'Escape') { event.preventDefault(); close(); return; }

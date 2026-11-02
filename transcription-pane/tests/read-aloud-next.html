@@ -1,0 +1,293 @@
+<!doctype html><meta charset="utf-8"><title>Read Aloud's ✓ Read &amp; next and Next unread — actual /m page and desktop viewer, actual read-aloud.js and marks.js, one in-memory store</title>
+<style>body{margin:0}#phone{width:390px;height:844px;border:0}#desk{width:1000px;height:700px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><iframe id="desk" title="Actual desktop viewer"></iframe><pre id="results">running…</pre>
+<script>
+// The Read Aloud player's two buttons (read-aloud.js spec.next, built by m.js phoneReadAloudNext and sessions.js
+// readAloudNext over the page's own rounds ledger and the actual marks.js round-reads store kept HERE): both buttons at the
+// top in a Manager conversation; ✓ Read & next marks the round read and plays the next unread reply, Next unread leaves it;
+// the rule (the next unread after, then the oldest unread before it, then none: All read); a reply above the loaded window
+// read whole by position; one audio element across the readings; the conversation brought to the round; none of it in a
+// Conductor's conversation. Every message has a saved reading here, so no rewrite and no provider call is made.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what='fixture wait',n=1200)=>{for(let i=0;i<n;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
+  const scenario=async(name,fn)=>{try{await fn();}catch(e){if(!checks.some(c=>!c.passed&&c.name===e.message))checks.push({name:name+': '+e.message,passed:false});}};
+  // ---- the store, as /api/marks/round-reads answers (round_reads.py): one document per conversation (the session part
+  // of any stamped item key), since = the baseline (a reply older than it counts read unless marked), a revision per write.
+  const T0=1760000000,SINCE=1760500000;
+  const RR={docs:{},revs:{},gets:[],posts:[],gone:false};
+  const reset=()=>{RR.docs={};RR.revs={};RR.gets=[];RR.posts=[];RR.gone=false;};
+  const sessionOf=key=>typeof key==='string'&&key.startsWith('item:')&&key.lastIndexOf('@')>5?key.slice(5,key.lastIndexOf('@')):null;
+  window.roundReads=(url,init)=>{
+    const err=(status,code)=>({status,data:{schemaVersion:1,status:code,error:code}});
+    if(RR.gone)return err(404,'missing');
+    const u=new URL(url,location.href),doc=s=>RR.docs[s]||(RR.docs[s]={}),rev=s=>String(RR.revs[s]||0);
+    const reply=s=>({schemaVersion:1,kind:'round-reads',session:s,since:SINCE,revision:rev(s),reads:JSON.parse(JSON.stringify(doc(s)))});
+    if(!init?.method||init.method==='GET'){
+      const s=sessionOf(u.searchParams.get('of'));RR.gets.push(s);if(!s)return err(400,'bad-request');
+      return u.searchParams.get('rev')===rev(s)?{status:200,data:{schemaVersion:1,kind:'round-reads',session:s,revision:rev(s),unchanged:true}}:{status:200,data:reply(s)};
+    }
+    const body=JSON.parse(init.body),s=body.session;RR.posts.push(body);
+    if(Object.keys(body.set||{}).some(k=>sessionOf(k)!==s))return err(400,'bad-request');
+    for(const [k,v] of Object.entries(body.set)){if(v===null)delete doc(s)[k];else doc(s)[k]={read:v,at:Date.now()/1000};}
+    RR.revs[s]=(RR.revs[s]||0)+1;return {status:200,data:reply(s)};
+  };
+  // No item star is saved here: the ☆ shows, nothing more.
+  // /api/read-aloud/*: every message has a saved, complete one-part reading; GETs and audio elements are counted.
+  window.RA={gets:[],audios:[]};
+  window.readAloud=url=>{
+    const u=new URL(url,location.href),config={configured:true,voiceId:'v',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000};
+    if(u.pathname==='/api/read-aloud/item'){const message=u.searchParams.get('message'),text='Spoken '+message+'.';RA.gets.push(message);
+      return {data:{schemaVersion:1,backend:'read-aloud',found:true,id:'item-'+message,config,item:{id:'item-'+message,key:Object.fromEntries(u.searchParams),sourceHash:'0'.repeat(64),
+        text,chunks:[{index:0,text,chars:text.length,seconds:3}],meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0},createdAt:1,complete:true,voice:null}}};}
+    if(u.pathname==='/api/read-aloud/audio')return {audio:3};
+    if(u.pathname==='/api/read-aloud/settings')return {data:{schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:'v',voiceName:'Fixture voice',
+      modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',voices:[],models:[],rewrite:{provider:null,model:null,thinking:null}}};
+    return {data:{schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:'whole',excluded:0}};
+  };
+  const AUDIO=`
+      class FixtureAudio {
+        constructor(){this._src='';this.readyState=0;this.duration=NaN;this.currentTime=0;this.paused=true;this.error=null;
+          this.playbackRate=1;this.defaultPlaybackRate=1;this.listeners={};parent.RA.audios.push(this);}
+        get src(){return this._src;}
+        set src(v){this._src=v;this.readyState=0;this.currentTime=0;if(!v)return;
+          setTimeout(()=>{if(this._src===v){this.readyState=1;for(const f of this.listeners.loadedmetadata||[])f();}},0);}
+        addEventListener(t,f){(this.listeners[t]=this.listeners[t]||[]).push(f);}
+        removeEventListener(t,f){this.listeners[t]=(this.listeners[t]||[]).filter(g=>g!==f);}
+        play(){this.paused=false;if(this.onplay)this.onplay();return Promise.resolve();}
+        pause(){this.paused=true;if(this.onpause)this.onpause();}
+        removeAttribute(){this._src='';} load(){}
+      }
+      window.Audio=FixtureAudio;
+      const readAloudReply=(url,init)=>{const r=parent.readAloud(url,init);return r.audio?new Response(new Blob(['RA']),{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}}):
+        new Response(JSON.stringify(r.data),{headers:{'Content-Type':'application/json'}});};
+  `;
+  window.itemStars=()=>({schemaVersion:1,revision:'1',stars:{},retainedNotes:{}});
+  // A Claude-shaped conversation whose prose rows carry the stamped item keys a reader gives them; rows added after
+  // later() are timed after the store's since (born unread), the ones before it before (read until marked).
+  const conversation=(uuid,label)=>{const E=[],session='claude:cc-'+uuid;let late=false;
+    const add=(kind,extra={})=>{const n=E.length,e={uuid:label+'-u'+n,recordRef:label+'-r'+n,scope:'main',seq:n,kind,status:'stored',text:'',calls:[],partial:false,time:(late?SINCE:T0)+n*10,...extra};
+      if((kind==='user'||kind==='assistant')&&extra.text)e.star={key:'item:'+session+'@'+label+'-u'+n,ref:'ref-'+label+'-'+n};E.push(e);return e;};
+    const reply=word=>word+' answer. '+'Words that give this reply its height on a phone screen. '.repeat(80);
+    const round=word=>{add('user',{text:'# '+word+'\nDan asks about '+word+'.'});
+      for(let i=0;i<2;i++){const k=E.length;add('assistant',{calls:[{block:0,id:'c'+k,name:'Bash',callRef:'cr'+k,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});add('user',{text:''});}
+      const text=reply(word);add('assistant',{text});add('result',{text,receipt:{subtype:'success',is_error:false}});};
+    const keyOf=word=>E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'))?.star.key;
+    return {E,session,add,round,keyOf,later(){late=true;}};};
+  const ids=n=>{const id=String(n).repeat(8)+'-'+String(n).repeat(4)+'-4'+String(n).repeat(3)+'-8'+String(n).repeat(3)+'-'+String(n).repeat(12);
+    return {uuid:id,executionId:'cc-'+id,targetRef:'target-'+id,sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}]};};
+  const host=(n,role,title)=>({source:'host',role,...ids(n),generation:1,title,createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
+  const M=host(7,'Manager','Reads Manager'),W=host(8,'Conductor','Reads Conductor');
+  window.F={M,W,EM:[],EW:[],requests:[],errors:[]};
+  // A fresh store and a fresh pair of conversations: the Manager's three rounds from before since, the Conductor's after.
+  // A round's state as the engine holds it, by its reply: true read, false unread (the code before U1 has no read: its
+  // seen-ness, false while unseen), undefined when it is not listed.
+  const roundState=(s,word)=>{const e=s.rounds?.find(r=>r.info?.reply?.head?.startsWith(word+' answer'));return e?(e.read!==undefined?e.read:e.seen):undefined;};
+  const fresh=()=>{reset();const C=conversation(M.uuid,'m');for(const word of ['Opening','Second','Third'])C.round(word);C.later();
+    const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];return C;};
+  try {
+    const base=new URL('../static/',location.href),read=async name=>{const r=await fetch(new URL(name,base));return r.ok?r.text():'';};
+    const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,marks,itemStars,noteEditor,noteCSS,raJs,raCss]=await Promise.all([
+      'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
+      'vendor/highlight.min.js','diff-view.js','marks.js','item-stars.js','note-editor.js','note-editor.css','read-aloud.js','read-aloud.css'].map(read));
+    const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
+      read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
+    let loads=0;
+    // ---------------------------------------------------------------- the phone (/m), loaded afresh on every call
+    const pmock=`
+      const fixture=parent.F;
+      addEventListener('error',e=>fixture.errors.push('phone: '+e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('phone rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
+      ${AUDIO}
+      const viewport=new EventTarget();viewport.height=innerHeight;viewport.offsetTop=0;
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
+        setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x});
+      const reply=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+      window.fetch=async(url,init)=>{
+        url=String(url);fixture.requests.push(url);
+        if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return reply(r.data,r.status);}
+        if(url.startsWith('/api/item-stars'))return reply(parent.itemStars(url,init));
+        if(url.startsWith('/api/read-aloud/'))return readAloudReply(url,init);
+        const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
+        const c=[fixture.M,fixture.W].find(m=>m.sessionRef===q.sessionRef||m.executionId===q.executionId||m.targetRef===q.targetRef)||fixture.M,E=c===fixture.W?fixture.EW:fixture.EM;
+        const who={source:'host',role:c.role,executionId:c.executionId,generation:c.generation,targetRef:c.targetRef,uuid:c.uuid};
+        if(url.startsWith('/api/claude/sessions'))return reply(env({sessions:[fixture.M],hasMore:false,status:'complete'}));
+        if(url.startsWith('/api/claude/state'))return reply(env({...who,capabilities:c.capabilities,lifecycle:'live',liveState:{native_session_state:'idle',primary_turn_open:false,background_tasks:{}}}));
+        if(url.startsWith('/api/claude/events')){
+          const at=q.cursor?Number(q.cursor.split(':')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-100);
+          const end=Math.min(E.length,at+100),more=end<E.length;
+          return reply(env({...who,sessionRef:c.sessionRef,scopeRef:c.scopes[0].scopeRef,fileEpoch:'epoch',events:E.slice(at,end).map(e=>JSON.parse(JSON.stringify(e))),eventUpdates:[],
+            status:'complete',hasMore:more,rowsAhead:more,nextCursor:more?'forward:'+end:null,deltaCursor:'delta:'+end}));
+        }
+        throw new Error('No real transport permitted: '+url);
+      };
+    `;
+    const phone=async()=>{
+      const frame=document.getElementById('phone'),loaded=new Promise(r=>frame.onload=r);
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+raCss+'</style></head>')
+        .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,raJs,refineView,noteEditor,marks,itemStars,seenLatest,app+'\nfixture.phone=phoneManager;']
+          .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
+      await loaded;
+      const w=frame.contentWindow,d=w.document,api=F.phone,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest');
+      const chat=()=>api.state.viewing?api.state.viewing.chat:api.state.chat,settled=()=>chat()&&chat().loaded&&!chat().busy&&!chat().paging;
+      const rounds=()=>api.state.rounds||{};
+      const rowOf=text=>[...el('messages').children].find(n=>n.querySelector('.m-prose')?.textContent.startsWith(text));
+      const has=text=>!!rowOf(text);
+      const touchTo=async top=>{conv.dispatchEvent(new w.Event('touchstart'));conv.scrollTop=top;conv.dispatchEvent(new w.Event('scroll'));await sleep(30);await until(settled);await sleep(20);};
+      const arrive=async(fn,text)=>{fn();await until(()=>has(text)&&settled(),'live '+text);await sleep(40);};
+      const list=el('rounds-list'),replies=()=>[...list.children].filter(n=>n.dataset.wake!=='you');
+      const li=word=>replies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
+      const items=()=>replies().map(n=>n.dataset.state+':'+n.querySelector('.round-line').textContent.split(' ')[0]).join();
+      // A round's state as the engine holds it: true read, false unread (old code: its seen-ness, when it has no read).
+      const state=word=>roundState(rounds(),word);
+      const dot=text=>{const n=rowOf(text)?.querySelector('.m-read');return n&&!n.hidden?n.textContent:'';};
+      const say=()=>JSON.stringify({pill:pill.textContent,lit:pill.dataset.unseen||'',above:rounds().above,below:rounds().below,total:rounds().total,follow:api.state.follow});
+      const ready=async()=>{await until(()=>api&&el('managers').children.length===1,'phone Managers');el('managers').children[0].click();
+        await until(()=>chat()?.loaded&&settled()&&has(LAST+' answer'),'phone cold read');
+        // The store's first answer (old code has no store: nothing to wait for).
+        await until(()=>!w.opcMarks||w.opcMarks.kind('round-reads').available,'phone store',200).catch(()=>{});await sleep(40);};
+      return {w,d,api,el,conv,pill,chat,settled,rounds,rowOf,has,touchTo,arrive,list,replies,li,items,state,dot,say,ready};
+    };
+    // ---------------------------------------------------------------- the desktop viewer, loaded afresh on every call
+    const dmock=`
+      window.fixture=parent.F;
+      ${AUDIO}
+      addEventListener('error',e=>fixture.errors.push('desktop: '+e.message));
+      addEventListener('unhandledrejection',e=>fixture.errors.push('desktop rejection: '+String(e.reason?.stack||e.reason).slice(0,400)));
+      const envelope=x=>({schemaVersion:1,backend:'claude',...x});
+      const row=(c,ref,title)=>({sessionRef:ref,uuid:c.uuid,title,sessionLabel:title,cwd:'/work',source:'host',role:c.role,state:'ready',lifecycle:'live',
+        executionId:c.executionId,generation:1,createdAt:1001,capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+ref,label:'main'}]});
+      window.fetch=async(url,init)=>{let data;url=String(url);fixture.requests.push(url);const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
+        if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
+        if(url.startsWith('/api/read-aloud/'))return readAloudReply(url,init);
+        if(url.startsWith('/api/item-stars'))data=parent.itemStars(url,init);
+        else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:[row(fixture.M,'s1','Manager-Session-1'),row(fixture.W,'s2','Conductor-1')],hasMore:false,status:'complete'});
+        else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
+        else if(url.startsWith('/api/claude/events')){const E=q.sessionRef==='s2'?fixture.EW:fixture.EM;
+          data=envelope({sessionRef:q.sessionRef,scopeRef:'scope-'+q.sessionRef,fileEpoch:'epoch-'+q.sessionRef,leafRef:'leaf',targetRef:'target-'+q.sessionRef,
+            events:(q.fromSeq!==undefined?E.slice(Number(q.fromSeq),Number(q.fromSeq)+90):E.slice(-90)).map(e=>JSON.parse(JSON.stringify(e))),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',hasMore:false,deltaCursor:'delta'});}
+        else if(url==='/api/tool-selection')data={epoch:'mail',revision:1,selection:null};
+        else throw new Error('No live request: '+url);
+        return new Response(JSON.stringify(data));};
+    `;
+    const desktop=async()=>{
+      const desk=document.getElementById('desk'),loaded=new Promise(r=>desk.onload=r);
+      desk.srcdoc=dhtml.replace(/<link[^>]+>/,'<style>'+dcss+noteCSS+raCss+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
+        .replace('</body>',()=>[dmock,shared,dcore,marked,purify,dmd,reading,noteEditor,marks,itemStars,seenLatest,defaults,core,raJs,djs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.desk=history;')]
+          .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
+      await loaded;await sleep(100);
+      const dw=desk.contentWindow,dd=dw.document,dapi=F.desk,de=id=>dd.getElementById(id),v=de('history-viewport'),badge=de('history-latest-badge');
+      const drounds=()=>dapi.state.rounds||{};
+      const drow=text=>[...de('history-events').children].find(n=>n.querySelector('.event-prose')?.textContent.startsWith(text));
+      const dscroll=async top=>{dapi.state.scrollIntent=Date.now();v.scrollTop=top;v.dispatchEvent(new dw.Event('scroll'));await sleep(60);};
+      const dpoll=async text=>{dapi.state.nextPoll=0;await until(()=>!!drow(text),'desktop '+text);await sleep(80);};
+      const dlist=de('history-rounds-list'),dpanel=de('history-rounds'),dreplies=()=>[...dlist.children].filter(n=>n.dataset.wake!=='you');
+      const dli=word=>dreplies().find(n=>n.querySelector('.round-line').textContent.startsWith(word));
+      const ditems=()=>dreplies().map(n=>n.dataset.state+':'+n.querySelector('.round-line').textContent.split(' ')[0]).join();
+      const dstate=word=>roundState(drounds(),word);
+      const ddot=text=>{const n=drow(text)?.querySelector('.event-read');return n&&!n.hidden?n.textContent:'';};
+      const dsay=()=>JSON.stringify({pill:badge.textContent,lit:badge.dataset.unseen||'',above:drounds().above,below:drounds().below,total:drounds().total,follow:dapi.state.follow});
+      const open=async(ref,last)=>{await until(()=>dapi.state.inventory?.length===2,'desktop inventory');
+        await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef===ref));
+        await until(()=>dapi.state.session?.sessionRef===ref&&!dapi.state.loading&&drow(last),'desktop open '+ref);
+        await until(()=>!dw.opcMarks||ref!=='s1'||dw.opcMarks.kind('round-reads').available,'desktop store',200).catch(()=>{});await sleep(80);};
+      return {dw,dd,dapi,de,v,badge,drounds,drow,dscroll,dpoll,dlist,dpanel,dreplies,dli,ditems,dstate,ddot,dsay,open};
+    };
+    // Both frames emptied (their timers gone) before a scenario loads its own pages.
+    const blank=async()=>{for(const id of ['phone','desk']){const f=document.getElementById(id),loaded=new Promise(r=>f.onload=r);f.srcdoc='<!doctype html><p>idle '+(++loads)+'</p>';await loaded;}};
+
+    // ================================================================ the suite's conversation
+    // Twenty finished rounds, all after the store's since (born unread): Early (above the phone's and the desktop's loaded
+    // window), fifteen fillers and Charlie marked read in the store beforehand, then Alpha, Bravo, Charlie and Delta. So four
+    // rounds are unread: Early, Alpha, Bravo and Delta. The Conductor's two rounds are after since too.
+    let LAST='Delta';
+    const FILL=Array.from({length:15},(_,i)=>'Fill'+(i+1)),WORDS=['Early',...FILL,'Alpha','Bravo','Charlie','Delta'];
+    const build=()=>{reset();const C=conversation(M.uuid,'m');C.later();for(const word of WORDS)C.round(word);
+      const doc=RR.docs[C.session]={};for(const word of [...FILL,'Charlie'])doc[C.keyOf(word)]={read:true,at:1};
+      const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);
+      F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];return C;};
+    const reply=(C,word)=>C.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'));
+    // The player in a page's window: its spec (what it reads), its two buttons and the note line beneath them.
+    const player=w=>{const q=s=>w.document.querySelector(s);return {spec:()=>w.opcReadAloud?.current?.spec||null,row:()=>q('.ra-next'),
+      read:()=>q('.ra-read-next'),skip:()=>q('.ra-next-unread'),note:()=>q('.ra-next-note')?.textContent||'',
+      shown:()=>{const r=q('.ra-next');return !!r&&!r.hidden&&r.getClientRects().length>0;}};};
+    // A tap once the buttons are there and enabled (a conversation read again around a round hides them until its rows are back).
+    const tap=async(pl,which)=>{await until(()=>pl.shown()&&!pl[which]().disabled,'player '+which+' ready',600);pl[which]().click();};
+    // One device's whole walk: P = {w, speak(word), state(word), has(text), total(), flashed(word)}.
+    const walk=async(dev,P,C)=>{
+      const pl=player(P.w),playing=word=>pl.spec()?.message===reply(C,word).uuid;
+      check(dev+': the ledger holds the four unread rounds, Early above the loaded window ['+P.total()+']',P.total()===4&&!P.has('Early answer')&&P.state('Early')===false);
+      P.speak('Alpha');await until(()=>playing('Alpha'),dev+' Alpha opens');await sleep(300);
+      const a=pl.read(),b=pl.skip(),ra=a?.getBoundingClientRect(),rb=b?.getBoundingClientRect();
+      check(dev+': both buttons at the top of the player, side by side, plain words, at least 44 px tall ['+(a&&b?[a.textContent,b.textContent,Math.round(ra.height),Math.round(rb.height),Math.round(ra.top),Math.round(rb.top)].join():'none')+']',
+        pl.shown()&&pl.row().previousElementSibling?.classList.contains('ra-head')&&a.textContent==='✓ Read & next'&&b.textContent==='Next unread'&&
+        ra.height>=44&&rb.height>=44&&Math.abs(ra.top-rb.top)<1&&rb.left>=ra.right-1&&!a.disabled&&!b.disabled);
+      // Next unread: Bravo plays, Alpha stays unread, nothing written; the conversation is brought to Bravo's round.
+      const posts=RR.posts.length;
+      await tap(pl,'skip');await until(()=>playing('Bravo'),dev+' Next unread opens Bravo');await sleep(80);
+      check(dev+': Next unread plays the next unread reply after this one (Bravo), Alpha left unread, nothing written',P.state('Alpha')===false&&RR.posts.length===posts&&pl.note()==='');
+      check(dev+': the conversation behind the player is brought to that round',P.flashed('Bravo'));
+      // ✓ Read & next on Bravo: Bravo read (one exact write), Charlie (read) passed over, Delta plays.
+      await tap(pl,'read');await until(()=>playing('Delta'),dev+' Read & next opens Delta');await sleep(80);
+      const last=RR.posts.at(-1);
+      check(dev+': ✓ Read & next marks this round read (one exact write) and plays the next unread, past a read round (Delta) ['+JSON.stringify(last?.set)+' · '+pl.note()+']',
+        P.state('Bravo')===true&&RR.posts.length===posts+1&&JSON.stringify(last?.set)===JSON.stringify({[C.keyOf('Bravo')]:true})&&pl.note()==='✓ Marked the last one read');
+      // Next unread on Delta: none after it, so the oldest unread before it, Early, above the loaded window, read whole.
+      await tap(pl,'skip');await until(()=>playing('Early'),dev+' Next unread wraps to Early');await sleep(80);
+      check(dev+': with none after, Next unread goes back to the oldest unread and says so ['+pl.note()+']',pl.note()==='No more after this one: going back to the oldest unread'&&P.state('Delta')===false);
+      check(dev+': a reply above the loaded window plays whole, read by its position ['+String(pl.spec()?.text).length+' of '+reply(C,'Early').text.length+']',
+        pl.spec()?.text===reply(C,'Early').text&&F.requests.some(u=>new URL(u,location.href).searchParams.get('fromSeq')===String(reply(C,'Early').seq)));
+      await until(()=>P.has('Early answer'),dev+' conversation at Early',600).catch(()=>{});
+      check(dev+': the conversation follows to that round, read again around its position',P.has('Early answer'));
+      // ✓ Read & next on Early: Alpha (the next unread after it); on Alpha: Delta; on Delta: nothing left.
+      await tap(pl,'read');await until(()=>playing('Alpha'),dev+' Read & next opens Alpha');await sleep(80);
+      check(dev+': ✓ Read & next from the wrapped reply plays the next unread after it (Alpha)',P.state('Early')===true&&P.state('Alpha')===false);
+      await tap(pl,'read');await until(()=>playing('Delta'),dev+' Read & next opens Delta again');await sleep(300);
+      check(dev+': the last unread round: Next unread disabled, ✓ Read & next still offered',pl.shown()&&pl.skip().disabled&&!pl.read().disabled);
+      await tap(pl,'read');await until(()=>/All read/.test(pl.note()),dev+' All read');await sleep(80);
+      check(dev+': ✓ Read & next on the last unread marks it read, stays on it and says All read ['+pl.note()+']',
+        playing('Delta')&&P.state('Delta')===true&&P.total()===0&&pl.note()==='✓ Marked read · All read'&&pl.skip().disabled);
+      check(dev+': one audio element (the first tap unlocked it) plays every reading ['+RA.audios.length+'] · no page error ['+F.errors.join(' | ')+']',RA.audios.length===1&&F.errors.length===0);
+    };
+
+    // ================================================================ the walk, phone and desktop
+    await scenario('phone walk',async()=>{
+      const C=build();await blank();const p=await phone();await p.ready();
+      await until(()=>p.rounds().rounds?.length===20,'phone outline').catch(()=>{});await sleep(60);
+      await walk('phone',{w:p.w,speak:word=>p.rowOf(word+' answer').querySelector('.m-speak').click(),state:p.state,has:p.has,total:()=>p.rounds().total,
+        flashed:word=>!!p.rowOf(word+' answer')?.classList.contains('m-flash')},C);
+    });
+    await scenario('desktop walk',async()=>{
+      const C=build();await blank();const q=await desktop();await q.open('s1','Delta answer');
+      await until(()=>q.drounds().rounds?.length===20,'desktop outline').catch(()=>{});await sleep(80);
+      await walk('desktop',{w:q.dw,speak:word=>q.drow(word+' answer').querySelector('.event-speak').click(),state:q.dstate,has:text=>!!q.drow(text),total:()=>q.drounds().total,
+        flashed:word=>{const n=q.drow(word+' answer');return !!n&&(n.classList.contains('reveal-flash')||!!n.querySelector('.reveal-flash'));}},C);
+    });
+
+    // ================================================================ hidden outside a Manager conversation
+    await scenario('phone Conductor',async()=>{
+      const C=build();await blank();const p=await phone();await p.ready();
+      p.api.openSession({type:'open-session',schemaVersion:1,session:{backend:'claude',sessionRef:W.sessionRef,scopeRef:W.scopes[0].scopeRef,executionId:W.executionId,uuid:W.uuid,
+        source:'host',title:'Reads Conductor',label:'Conductor'}});
+      await until(()=>p.api.state.viewing&&p.chat()?.loaded&&p.settled()&&p.has('Wtwo answer'),'phone Conductor read');await sleep(60);
+      const pl=player(p.w);p.rowOf('Wtwo answer').querySelector('.m-speak').click();
+      await until(()=>pl.spec()?.message===F.EW.find(e=>e.kind==='assistant'&&String(e.text).startsWith('Wtwo answer')).uuid,'phone Conductor reading');await sleep(300);
+      check('phone: a Conductor\'s conversation has no ✓ Read & next and no Next unread',!pl.shown()&&pl.row()?.hidden===true&&RR.posts.length===0&&F.errors.length===0);
+    });
+    await scenario('desktop Conductor',async()=>{
+      const C=build();await blank();const q=await desktop();await q.open('s2','Wtwo answer');
+      const pl=player(q.dw);q.drow('Wtwo answer').querySelector('.event-speak').click();
+      await until(()=>pl.spec()?.message===F.EW.find(e=>e.kind==='assistant'&&String(e.text).startsWith('Wtwo answer')).uuid,'desktop Conductor reading');await sleep(300);
+      check('desktop: a Conductor\'s conversation has no ✓ Read & next and no Next unread',!pl.shown()&&pl.row()?.hidden===true&&RR.posts.length===0&&F.errors.length===0);
+    });
+  } catch(e) { checks.push({name:e.message,passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

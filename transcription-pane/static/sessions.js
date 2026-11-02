@@ -4910,18 +4910,21 @@
     //   comment=A press-and-hold or right-click on a rounds-panel row (seen-latest.js paintRounds' hold): that message whole (yours, or the round's reply) in the ★ list's large reader over the viewer (item-stars.js readWhole lent #item-stars: Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note with ✎), the panel left open under it as it was (a press in the reader or the Edit Note window never counts as outside the panel); Close, a press outside or Escape returns to it, the row focused again. Its text: the row on the page when resident, else one ordinary page read from its position (the lean outline cuts long text), checked by its uuid.,
     // ]
     function roundWhole(target) {
-      const stars=globalThis.opcItemStars,host=$('item-stars'),item=target?.item,session=state.session,scope=state.scope,epoch=state.epoch;
-      if(!session || !stars?.readWhole || !host || !item)return;
+      const stars=globalThis.opcItemStars,host=$('item-stars'),item=target?.item;
+      if(!state.session || !stars?.readWhole || !host || !item)return;
       const row=[...state.rows.values()].find(r=>item.uuid?rowUuid(r)===item.uuid:r.seq===item.seq),resident=row?.speakEvent?.text;
-      const read=async()=>{
-        const data=await json(address({fromSeq:item.seq}));envelope(data,archived(session)?'history':isOpenCode(session)?'opencode':'claude');
-        const event=data.sessionRef===session.sessionRef && data.scopeRef===scope?.scopeRef && Array.isArray(data.events)?
-          data.events.find(e=>item.uuid?e?.uuid===item.uuid:e?.seq===item.seq && data.fileEpoch===epoch):null;
-        if(typeof event?.text!=='string')throw new Error('that message is not in this conversation any more');
-        return event.text;
-      };
-      stars.readWhole({host,text:typeof resident==='string'?resident:read(),star:item.star,entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},
+      stars.readWhole({host,text:typeof resident==='string'?resident:wholeText(item),star:item.star,entry:{role:item.role,time:item.time,seq:item.seq,uuid:item.uuid},
         back:'Back to the rounds list (Escape)',onClose:()=>{if(target.li?.isConnected)target.li.querySelector('.round-jump')?.focus?.({preventScroll:true});}});
+    }
+    // One message's whole text read by its position (one ordinary page from its seq), checked by its uuid (else its seq in
+    // the same file epoch): rounds above the loaded window come from the lean outline, which cuts long text.
+    async function wholeText(item) {
+      const session=state.session,scope=state.scope,epoch=state.epoch;
+      const data=await json(address({fromSeq:item.seq}));envelope(data,archived(session)?'history':isOpenCode(session)?'opencode':'claude');
+      const event=data.sessionRef===session.sessionRef && data.scopeRef===scope?.scopeRef && Array.isArray(data.events)?
+        data.events.find(e=>item.uuid?e?.uuid===item.uuid:e?.seq===item.seq && data.fileEpoch===epoch):null;
+      if(typeof event?.text!=='string')throw new Error('that message is not in this conversation any more');
+      return event.text;
     }
     function ribbon() {
       const loading=loadState(),again=$('ribbon-reconnect'),stale=loading==='stale',behind=loading==='behind';
@@ -5204,21 +5207,56 @@
     //   id=opc-pane@readAloudTurn,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The 🔊 beside a turn's copy button (and on a thinking block's header) opens read-aloud.js's player for that message: its identity (backend, conversation, record/row id, part), its own text and speaker, and the context read that cuts this conversation's prose at it (a Claude main path's targetRef, any OpenCode session); inside the editor's frame, the editor's own Refine settings.,
+    //   comment=The 🔊 beside a turn's copy button (and on a thinking block's header) opens read-aloud.js's player for that message: its identity (backend, conversation, record/row id, part), its own text and speaker, and the context read that cuts this conversation's prose at it (a Claude main path's targetRef, any OpenCode session); inside the editor's frame, the editor's own Refine settings. A message's text (never a thinking block) also gets ✓ Read & next / Next unread (readAloudNext).,
     // ]
     function readAloud(event,part='text',text=event?.text) {
       if(!event || !speakable(event) || typeof text!=='string' || !text.trim())return;
+      opcReadAloud.open({...readAloudSpec(event,part,text),...(part==='text'?{next:readAloudNext(event)}:{})});
+    }
+    // The player's spec for one message (or thinking block) of the conversation on screen.
+    function readAloudSpec(event,part,text) {
       const session=state.session,oc=isOpenCode(session),thinking=part!=='text';
       const badge=!oc && session?ROLE_BADGE[realRole(session)]:null;
       const label=(badge && !/^(History|Unknown host role)$/.test(badge)?badge:null) || (session?.label!=='Session'?session?.label:null) ||
         (oc?(session?.manager?'OpenCode Manager':session?.agent || 'OpenCode'):'agent');
       const contextQuery=oc?{backend:'opencode',id:session.id}:ref(state.target)?{backend:'claude',targetRef:state.target}:null;
-      opcReadAloud.open({doc,backend:oc?'opencode':'claude',conversation:(oc?session?.id:session?.uuid) || (oc?'opencode':'claude'),
+      return {doc,backend:oc?'opencode':'claude',conversation:(oc?session?.id:session?.uuid) || (oc?'opencode':'claude'),
         message:event.uuid,part,text,
         speaker:event.kind==='user'?'the user':thinking?'the assistant ('+label+'), thinking to itself before it answered':'the assistant ('+label+')',
         title:[session?sessionName(session):'',event.kind==='user'?'You':thinking?label+' · thinking':label,fullTime(event.time)].filter(Boolean).join(' · '),
         contextQuery,contextNote:contextQuery?'':'no conversation context (this view is not a main conversation path)',
-        settings:()=>{try{return parentEditor?.opcRefineSettings?.() || null;}catch(_){return null;}}});
+        settings:()=>{try{return parentEditor?.opcRefineSettings?.() || null;}catch(_){return null;}}};
+    }
+    // @beacon[
+    //   id=opc-pane@readAloudNext,
+    //   slice_labels=opc-pane,opc-rounds,
+    //   kind=ast,
+    //   comment=The player's ✓ Read & next and Next unread on the desktop (read-aloud.js spec.next), from this page's own rounds ledger (state.rounds) and read store (roundReads): shown only in a Manager conversation's main path (managerConversation, D1) while the message read belongs to a finished round of the conversation still on screen (seen-latest.js roundOf). go marks that round read through the store (✓ Read & next; Next unread leaves it), takes seen-latest.js nextUnread (after it, else the oldest unread before it, said on the player's note line; none: All read), reads the reply whole (its row, else wholeText by position above the loaded window), opens it in the player and brings the conversation to that round (jumpRound; no read state changes).,
+    // ]
+    function readAloudNext(event) {
+      const key=roundsKey(),uuid=event.uuid,openable=entry=>speakable({uuid:entry.info.reply?.uuid});
+      // The message's round now, in the conversation still on screen with its read store; null hides the buttons.
+      const current=()=>{
+        const reads=state.session && roundsKey()===key?roundReads():null;if(!reads)return null;
+        const row=[...state.rows.values()].find(r=>rowUuid(r)===uuid);
+        const entry=globalThis.opcSeenLatest?.roundOf?.(state.rounds,{uuid,node:row?.node || null});
+        return entry && typeof entry.read==='boolean' && entry.info.readKey?{reads,entry}:null;
+      };
+      return {
+        state(){const at=current();return at?{read:at.entry.read,next:!!opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable)}:null;},
+        async go({markCurrent=false,open}={}) {
+          const at=current();if(!at)throw new Error('this round is no longer in the conversation on screen');
+          const marked=markCurrent && at.entry.read===false;if(marked)void at.reads.set(at.entry.info.readKey,true);
+          const found=opcSeenLatest.nextUnread(state.rounds,at.entry.id,openable);
+          if(!found)return (marked?'✓ Marked read · ':'')+'All read';
+          const reply=found.entry.info.reply,row=[...state.rows.values()].find(r=>rowUuid(r)===reply.uuid);
+          const resident=typeof row?.copySource==='string'?row.copySource:row?.speakEvent?.text;
+          const text=typeof resident==='string'?resident:await wholeText(reply);
+          const next={kind:'assistant',uuid:reply.uuid,seq:reply.seq,time:reply.time,text};
+          const notice=[marked && '✓ Marked the last one read',found.wrapped && 'No more after this one: going back to the oldest unread'].filter(Boolean).join(' · ');
+          if(open({...readAloudSpec(next,'text',text),next:readAloudNext(next)},notice) && roundsKey()===key)jumpRound(found.entry.id);
+          return '';
+        }};
     }
     // @beacon[
     //   id=opc-pane@messageCopyButtons,

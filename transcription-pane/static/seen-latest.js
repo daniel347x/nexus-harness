@@ -357,6 +357,31 @@
     if (previous) undoToast(doc, 'Marked ' + keys.length + ' read', () => reads.setMany(previous));
     return previous ? keys.length : 0;
   }
+  // The finished round (an entry of rounds().rounds) a message belongs to: by its uuid, the round's reply, its judged row
+  // or one of Dan's messages in it; else by its row on the page (node), one of the round's rows. Null for the round under
+  // way and for a message the ledger does not hold.
+  function roundOf(rounds, {uuid = null, node = null} = {}) {
+    for (const entry of rounds?.rounds || []) {
+      const info = entry.info || {};
+      if (uuid && (info.reply?.uuid === uuid || info.uuid === uuid || (info.you || []).some(message => message.uuid === uuid))) return entry;
+      if (node && (entry.nodes || []).includes(node)) return entry;
+    }
+    return null;
+  }
+  // @beacon[
+  //   id=opc-pane@nextUnread,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=Read Aloud's next unread round (✓ Read & next, Next unread; both pages), over the one rounds ledger in conversation order: the first unread finished round after round id, else the oldest unread before it (wrapped: true), else null. Only Dan's marks make a round unread (entry.read === false); the round under way is never in the list, and openable(entry) skips a round whose reply the page cannot open.,
+  // ]
+  function nextUnread(rounds, id, openable = () => true) {
+    const list = rounds?.rounds || [], at = list.findIndex(entry => entry.id === id);
+    const unread = entry => entry.id !== id && entry.read === false && openable(entry);
+    const after = list.slice(at + 1).find(unread);
+    if (after) return {entry: after, wrapped: false};
+    const before = at > 0 ? list.slice(0, at).find(unread) : null;
+    return before ? {entry: before, wrapped: true} : null;
+  }
   // A message as its preview shows it: a line for each of its lines, blank lines, code fences and rules dropped, Markdown's
   // heading and quote marks, bold, code ticks and link targets left out, a list bullet as •.
   const RULE = /^[\s|:-]*-{3,}[\s|:-]*$|^\s*(?:[*_]\s*){3,}$/;
@@ -584,5 +609,6 @@
     if (Math.abs(list.scrollTop - to) >= 1) list.scrollTop = to;
     return row;
   }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, placeRounds, summary, listSummary, markAllRead, undoToast, firstLine, PULSE_MS, UNDO_MS});
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, placeRounds, summary, listSummary, markAllRead, undoToast, firstLine,
+    roundOf, nextUnread, PULSE_MS, UNDO_MS});
 })();
