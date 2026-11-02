@@ -27,7 +27,14 @@
     return {schemaVersion:1,backend:'history',source:'history',status:'complete',sessionRef:a.sessionRef,scopeRef:a.scopeRef,fileEpoch:'history-epoch',
       events:E.slice(start,end),eventUpdates:[],hasMore:more,rowsAhead:more,nextCursor:more?String(end):null,deltaCursor:null};
   };
+  // S.order (a list): each POST is applied at once, its reply frozen as the store stood right after it, and handed over
+  // only when the check calls its send(), so replies can arrive in any order (two saves landing at the same moment).
   const route=(S,url,init)=>{
+    if(!S.order||init?.method!=='POST')return answer(S,url,init);
+    const out=answer(S,url,init),frozen={status:out.status,data:JSON.parse(JSON.stringify(out.data))};
+    return new Promise(resolve=>S.order.push({key:JSON.parse(init.body).key,send:()=>resolve(frozen)}));
+  };
+  const answer=(S,url,init)=>{
     if(S.holdNote&&init?.method==='POST'&&'note' in JSON.parse(init.body))return S.holdNote.then(()=>route(S,url,init));
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),of=key=>key.slice(5,key.indexOf('@'));
     const ok=data=>({status:200,data}),err=(status,code,error)=>({status,data:{schemaVersion:1,status:code,error:error || code}});
@@ -126,7 +133,7 @@
     // afterSave), nothing else moving; the refined note then lands under its head. The model call is held here.
     const EW=editorWin,realCore=EW.opcRefineCore,held=[];
     EW.localStorage.setItem('refine_provider','anthropic');EW.localStorage.setItem('refine_anthropic_api_key','sk-test');
-    EW.opcRefineCore={...realCore,callWithRetry:options=>new Promise(resolve=>held.push({options,resolve}))};
+    EW.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>held.push({options,resolve,reject}))};
     try{
       // This list (the old-list check above opened a new one): the peer open beside it, the list scrolled a little.
       await open(peer);await open(message);const list=host.querySelector('.opc-stars-items');list.scrollTop=48;
@@ -140,6 +147,57 @@
         JSON.stringify({closed,why,asked,post:S.posts.at(-1)}),closed&&asked&&S.posts.at(-1)?.key===message&&S.posts.at(-1).note==='Refined **and** saved.'&&
         folded(message)&&note(message)?.querySelector('strong')?.textContent==='and'&&isOpen(peer)&&!EW.opcNoteEditor.pending().length);
     }catch(e){record(prefix+': RA&S from the Note: '+(e.message || e),false);}
+    // The pending outline (the Edit Note window's status, painted by listItem): from the close until the save lands the
+    // entry is outlined, through a repaint of the list, then the brief done cue, then nothing; two runs on two entries
+    // each on its own; a failed Refine clears it and keeps its red notice. Each block records on its own.
+    const mark=key=>item(key)?.dataset.notePending || '',shown=key=>note(key)?.innerText.replace(/\n+$/,'') ?? null;
+    const ras=()=>{editor().querySelector('.opc-note-ras').click();editor().querySelector('.opc-note-ras-refine').click();};
+    try{
+      held.length=0;
+      await open(call);edit(call);type('um outline the call');ras();
+      await open(message);edit(message);type('um outline the message');ras();
+      await until(()=>held.length===2,'two RA&S runs');
+      const both=!editor()&&mark(call)==='pending'&&mark(message)==='pending'&&mark(peer)==='';
+      const was=item(call);S.stars[peer].note='A repaint of the list';S.rev++;await api.refresh();await sleep(20);
+      const repainted=item(call)!==was&&shown(peer)==='A repaint of the list'&&mark(call)==='pending'&&mark(message)==='pending';
+      held[0].resolve({text:'Outlined call.'});await until(()=>shown(call)==='Outlined call.','the call\'s note landed');
+      const done=mark(call)==='done'&&mark(message)==='pending';
+      await sleep(1700);
+      const cleared=mark(call)===''&&mark(message)==='pending';
+      held[1].reject(Object.assign(new Error('HTTP 529'),{status:529}));
+      await until(()=>ed.querySelector('.opc-note-toast[data-error="true"]'),'red notice');await sleep(10);
+      const toast=ed.querySelector('.opc-note-toast[data-error="true"]');
+      const failed=mark(message)===''&&/Refine failed: HTTP 529/.test(toast?.textContent || '')&&!!toast?.querySelector('.opc-note-toast-open');
+      toast?.querySelector('.opc-note-toast-dismiss')?.click();
+      record(prefix+': RA&S outlines each entry while its note refines and saves, through a repaint of the list; then the brief done cue, then nothing; a failed Refine clears it, its red notice kept '+
+        JSON.stringify({both,repainted,done,cleared,failed}),both&&repainted&&done&&cleared&&failed);
+    }catch(e){record(prefix+': the pending outline: '+(e.message || e),false);}
+    finally{delete S.stars[peer].note;S.rev++;await api.refresh();}
+    // Newest write wins on screen: two saves at the same moment whose replies come back out of order (the older one last)
+    // never repaint the older store: two notes, then a star and a note. The server applies them in order (route).
+    try{
+      const seen=[],off=api.subscribe(()=>seen.push({m:api.noteOf(message),c:api.noteOf(call),p:api.isStarred(peer),sm:shown(message),sc:shown(call)}));
+      try{
+        S.order=[];const one=api.saveNote(message,'Order: the message, saved first'),two=api.saveNote(call,'Order: the call, saved second');
+        await until(()=>S.order.length===2,'two saves held');
+        S.order[1].send();await until(()=>api.noteOf(call)==='Order: the call, saved second','the newer reply');
+        S.order[0].send();await one;await two;await sleep(30);
+        const from=seen.findIndex(s=>s.c==='Order: the call, saved second');
+        const notes=from>=0&&seen.slice(from).every(s=>s.c==='Order: the call, saved second'&&s.sc==='Order: the call, saved second')&&
+          api.noteOf(message)==='Order: the message, saved first'&&shown(message)==='Order: the message, saved first';
+        // A star and a note: the unstar lands first on the server, so its reply (the note from before) is the older one.
+        seen.length=0;S.order=[];const unstar=api.set({key:peer},false),noted=api.saveNote(message,'Order: a note after the unstar');
+        await until(()=>S.order.length===2,'a star and a note held');
+        const order=S.order.map(o=>o.key);
+        S.order[1].send();await until(()=>api.noteOf(message)==='Order: a note after the unstar','the note\'s reply');
+        S.order[0].send();await unstar;await noted;await sleep(30);
+        const at=seen.findIndex(s=>s.m==='Order: a note after the unstar');
+        const mixed=JSON.stringify(order)===JSON.stringify([peer,message])&&at>=0&&seen.slice(at).every(s=>s.m==='Order: a note after the unstar'&&s.sm==='Order: a note after the unstar')&&
+          !api.isStarred(peer)&&!seen.slice(at).some(s=>s.p);
+        record(prefix+': out-of-order replies (the older arriving last) never repaint the older note: two notes, and a star with a note '+
+          JSON.stringify({notes,mixed,seen:seen.slice(0,6)}),notes&&mixed);
+      }finally{S.order=null;off();await api.set({key:peer},true);}
+    }catch(e){record(prefix+': newest write wins: '+(e.message || e),false);}
     finally{EW.opcRefineCore=realCore;EW.localStorage.removeItem('refine_anthropic_api_key');EW.localStorage.removeItem('refine_provider');if(editor())EW.opcNoteEditor.close();}
     for(const key of keys){delete S.stars[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();

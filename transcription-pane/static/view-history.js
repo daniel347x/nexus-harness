@@ -158,6 +158,19 @@ const opcViewHistory = (() => {
     const $ = id => doc.getElementById('g-' + id);
     const state = {entries: [], cursor: 0, n: 0, lookups: 0};
     const pendingNames = new Set(), described = new Set();
+    // A saved view's note on its way (the Edit Note window's status while an RA&S refines and saves it in the background,
+    // then done briefly) outlines its card (cardNode); a change repaints the open list. One subscription to the window
+    // (this page's or the page around's), dropped as this page goes.
+    let noteWatched = null, noteUnwatch = null;
+    function noteStatus(vkey) {
+      const ed = (() => { try { return editor?.() || null; } catch (_) { return null; } })();
+      if (ed?.subscribe && ed !== noteWatched) {
+        try { noteUnwatch?.(); } catch (_) { /* the previous window's page is gone */ }
+        noteWatched = ed; noteUnwatch = ed.subscribe(key => { if (String(key).startsWith('view:') && $('roots-panel') && !$('roots-panel').hidden) paintPanel(); });
+      }
+      try { return ed?.status ? String(ed.status(vkey) || '') : ''; } catch (_) { return ''; }
+    }
+    doc.defaultView?.addEventListener?.('pagehide', () => { try { noteUnwatch?.(); } catch (_) { /* gone */ } noteWatched = noteUnwatch = null; });
     const storage = () => { try { return doc.defaultView?.localStorage || null; } catch (_) { return null; } };
     const el = (tag, cls, text) => { const n = doc.createElement(tag); if (cls) n.className = cls; if (text !== undefined && text !== null) n.textContent = text; return n; };
     const root = () => state.entries[0] || null, current = () => state.entries[state.cursor] || null;
@@ -719,12 +732,12 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootCard,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One Recent-roots card, or (isSaved) one saved view's card: the root's name and depth badge, its one-line description, its note whole and rendered as Markdown (noteBody: the shared message renderer with breaks, opc-note-md; the exact text without it) or the note box while editing, then source/digging/when (a saved view: when it was saved) on one truncated line beside ★ (lit while a saved copy of that root exists: a join by key; a tap saves or unstars), ↻ Save again (a saved view of the root on screen), 📝 Note and ✕ (never on a saved card). The whole card is the tap target (a link in the note opens in a new tab instead, and selected note text holds the tap).,
+    //   comment=One Recent-roots card, or (isSaved) one saved view's card: the root's name and depth badge, its one-line description, its note whole and rendered as Markdown (noteBody: the shared message renderer with breaks, opc-note-md; the exact text without it) or the note box while editing, then source/digging/when (a saved view: when it was saved) on one truncated line beside ★ (lit while a saved copy of that root exists: a join by key; a tap saves or unstars), ↻ Save again (a saved view of the root on screen), 📝 Note and ✕ (never on a saved card). The whole card is the tap target (a link in the note opens in a new tab instead, and selected note text holds the tap). A saved card whose note an RA&S is refining and saving in the background carries the Edit Note window's status (data-note-pending: outlined, then done briefly).,
     // ]
     function cardNode(card) {
       const t = rootText(card.root, false), box = el('div', 'g-hcard g-hroot g-rcard');
       box.dataset.key = card.key; box.dataset.kind = card.root.kind; box.setAttribute('role', 'button'); box.tabIndex = 0;
-      if (card.isSaved) box.dataset.saved = 'true';
+      if (card.isSaved) { box.dataset.saved = 'true'; const pending = noteStatus(savedKey(card.key)); if (pending) box.dataset.notePending = pending; }
       if (card.here) box.setAttribute('aria-current', 'true');
       if (outer.opening === card.key) box.dataset.busy = 'true';
       const head = el('div', 'g-rcard-head');

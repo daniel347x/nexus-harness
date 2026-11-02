@@ -2278,7 +2278,18 @@ program ★ and trimming: a starred item never keeps its program or conversation
   The lines and 📝 repaint from the ★ store's own reads (no request per row, no scan of the conversation; a row with no note
   is one hidden element), and a note or 📝 appearing, changing or leaving keeps Following pinned and the line being read in
   place (`holdReading`). The ★ Starred list is unchanged. The rounds list shows the same note line, ✎ and 📝 under each
-  row's item, and its press-and-hold reader the same with the item's ☆ (both devices, below).
+  row's item, and its press-and-hold reader the same with the item's ☆ (both devices, below). While RA&S refines and saves
+  a note in the background, its line (or, for a first note, its 📝, shown meanwhile even on an unstarred item) carries the
+  window's pending outline (below).
+- **Newest write wins on screen.** Every `/api/item-stars` reply carries the whole store as the server read it after that
+  request, and two saves at once (two notes, a note and a star, two RA&S runs) can have their replies arrive in either
+  order. `item-stars.js` `settle` adopts a reply whole only when it is known to be newer than everything shown (sent after
+  the last whole adoption arrived, with no other write of this page in flight while it travelled); otherwise a write's reply
+  gives only its own key, a read's is dropped, and one fresh read follows once no write is in flight. One key's writes from a
+  page go one after another (a star, then its note: `queues`), so the newest lands last. The server's `revision` names a
+  state (the index's mtime and size) but does not order two; on disk every write is a fresh read-modify-write of the one
+  index under its locks (`item_stars.py` `_change`), so writes to different keys never clobber each other. Session notes
+  keep their own rule (`loadSessionNotes`: a read is adopted only when no save was in flight as it was sent or landed).
 - **★ Starred list.** `/m` Chat ⋯ → ★ Starred (opening at This conversation), Programs' global ⋯ → ★ Starred (All, in
   /m's sheet), the desktop ribbon's ★ Starred (This conversation) and its global ⋯ (All): a full-screen sheet on the
   phone, a pop-over on the desktop (`item-stars.js` `openList`, one renderer). This conversation / This program / All
@@ -2295,7 +2306,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key, the
   excerpt); **Note** opens the Edit Note window (`editNote`, below): a successful **Save** folds just that entry back to
   its collapsed row with the saved note under its head, on desktop and phone (its **RA&S** folds it at once, the refined
-  note arriving under the head once it has saved). Cancel, Escape or a failed save leave it
+  note arriving under the head once it has saved, the entry outlined until then). Cancel, Escape or a failed save leave it
   open; other entries, their readers, the list's scroll, filter and scope stay as they were. Notes edited from elsewhere
   do not open or close a list entry. **★ Unstar** keeps the entry listed, dimmed, until the
   list closes, its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
@@ -2339,7 +2350,15 @@ the note it began on, the Refine reading that note's own context as the window's
 page simply ends the run and the next open of that note offers the text back. A failed Refine or save is never silent: an
 error note at the top of the screen names the note and says what was kept (it stays until its ×), with **Open** to bring
 that note back with its text. While a note's run is on its way the note does not open again (a note at the top says it is
-still being refined and saved); notes on other items open as ever. Refine's own stops (no Refine key, nothing to refine)
+still being refined and saved); notes on other items open as ever. **The pending outline:** meanwhile that note's row is
+outlined, quietly (a dashed blue outline, `[data-note-pending]` in `note-editor.css`), wherever it is shown: its note line
+or 📝 on a message or tool row and in the rounds list (`item-stars.js` `paintMark`), its ★ list entry, its session's note
+block in Programs (a session with no note yet shows a dim "Note on its way" line there) and a saved view's card in View.
+Once the save lands the note shows with a brief solid green outline, which then clears; a failure clears it at once and
+keeps the error note. The window owns that state (`opcNoteEditor.status(key)`: pending, done, or nothing; `subscribe(fn)`
+hears every change), and each row painter paints it as it paints the row, so a repaint or a rebuilt row keeps it; frames
+(Programs, View) read the window of the page around them and drop their subscription as they go. The run in the window
+(below) has no outline: the window is its cue. Refine's own stops (no Refine key, nothing to refine)
 keep the window open and say that nothing was saved. A note with no key, or on a device whose storage refuses its copy,
 runs RA&S in the window instead: RA&S reads **Cancel** while it refines (a tap cancels), the box is read-only, then Save
 closes it as Save does. On the phone the screen is held awake meanwhile, as for the main box's RA&S (`holdScreenAwake`,
@@ -3384,7 +3403,8 @@ message, Dan's or the round's reply: the ★ list's reader (`item-stars.js` `rea
 screen over the sheet (`#m-stars`, lent for it), **Rendered · Source**, **Wrap**, **Copy**, the item's ☆, 📝 and note
 with ✎, so adding or editing a note is comfortable there. A successful **Save** from this full view's **📝** or **✎**
 closes the full view, returning to the rounds list where it was, with the new note on that row (desktop: the row focused
-again, as with Close); its **RA&S** closes it at once, the refined note showing on the row once it has saved. Cancel, Escape in the Edit Note window or a failed save leave the full view open; a failed save
+again, as with Close); its **RA&S** closes it at once, the row's note (or 📝) outlined until the refined note has saved
+(the Edit Note window's pending outline). Cancel, Escape in the Edit Note window or a failed save leave the full view open; a failed save
 keeps the window and its text with the reason. A late Save from a closed or replaced full view closes nothing else.
 **Close** or **Escape** (the Edit Note window's Escape first) also returns to the list exactly as it was. The list's
 scroll, ★ filter and other rows stay as they were; conversation notes and ⤢ Expand are unchanged.
@@ -3955,10 +3975,11 @@ change, a refused value writing nothing, locks only under `lock_dir`) and the en
 shapes. The browser suite `view-saved` loads the actual View page twice (the phone's frame and the desktop's) over one fake pane
 server: ★ saving the root on screen and a card not on screen (no visit), the copy surviving a dig from an earlier point, *Keep
 the last* and ✕, All ⇄ ★ Saved kept per device, opening a saved view, ↻ Save again, its own note in the actual Edit Note window
-(detached from the Recent-roots note), unstar and Undo, the desktop reading what the phone saved, and a 404 server.
+(detached from the Recent-roots note; its card outlined while RA&S refines and saves it), unstar and Undo, the desktop reading what the phone saved, and a 404 server.
 `sidebar-favorites` also holds the Edit Note window on session rows, desktop and phone (✎ and ⋯ → 📝 Note, the window in the
 editor page or around the Programs frame over the whole visible screen, redraws while it is open, Save end to end with a
-read started before the save unable to bring the old note back, an empty note clearing it). `note-editor` checks the window
+read started before the save unable to bring the old note back, nor one sent while a save is on its way, an empty note
+clearing it) and RA&S's outline on the session row (a dim line for a first note, through a redraw, the done cue, a failure). `note-editor` checks the window
 alone: open, Save, a failed save, Cancel, Escape heard first, unsaved text kept and offered back, removed on close, the
 phone's viewport values, and Refine on the selection, the whole note and After --- (the exact request: a note opened with no
 context, NOTE MODE alone; an item's note with its own conversation read once, the block order, the cache breakpoint
@@ -3970,9 +3991,15 @@ elsewhere closing only the menu), the window closing at once with its afterSave 
 applied result saved for the note it began on and the copy then dropped, two notes at once landing in either order, the
 same note refused while its run is on its way, a failed Refine and a failed save each toasting by name with Open bringing
 the text back, Refine's own stops saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
-a failure, a failed save keeping the window. `item-stars` adds the ★ list's Note → RA&S folding its entry at once (phone,
-the Programs frame's parent editor, desktop) and `rounds-list` a whole read's 📝 → RA&S closing that full view at once,
-each then showing the refined note. `item-stars` adds the ★ list's note rendered as Markdown under the entry's head (a heading, a list, its link opening in a new tab
+a failure, a failed save keeping the window; and the note's row status (pending already as afterSave runs, done then
+cleared, cleared by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
+dropped). `item-stars` adds the ★ list's Note → RA&S folding its entry at once (phone, the Programs frame's parent editor,
+desktop) and `rounds-list` a whole read's 📝 → RA&S closing that full view at once, each then showing the refined note;
+in the same places the entry (or the round's note line) outlined until it has saved, through a repaint, then the done
+cue, a failed Refine clearing it with its red notice kept; and `item-stars` replies held and let go out of order (the
+older arriving last) never repainting the older note, for two notes and for a star with a note.
+`conversation-notes` adds a starred row's 📝 and a noted row's note line outlined while RA&S refines and saves, also once
+the rows are rebuilt, each on its own, then the done cue, a failure clearing it (phone and desktop). `item-stars` adds the ★ list's note rendered as Markdown under the entry's head (a heading, a list, its link opening in a new tab
 without toggling the entry, a plain tap toggling it), Note in the ★ list (multi-line,
 the list repainting under the window, an unstarred entry's note, ⧉ Manager's indented note, the keyboard-up viewport).
 `conversation-notes` checks the note lines in the actual `/m` and desktop viewer: a store change alone showing, changing and

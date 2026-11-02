@@ -54,6 +54,15 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-toast button { flex: none; min-height: 30px; padding: 3px 10px; border: 1px solid var(--control-border, #59667d); border-radius: 6px; background: var(--control, #202837);
   color: inherit; font: inherit; cursor: pointer; touch-action: manipulation; }
 
+/* A note on its way (note-editor.js status, an RA&S refining and saving it in the background): a quiet dashed blue outline
+   on that note's row wherever it is shown (its note line or 📝, its ★ list entry, its session note), painted from that
+   state by each row painter; then, once saved, a brief solid green one. Outline only: nothing moves, and the note's own
+   look, the read dot and the ★ are untouched. */
+[data-note-pending="pending"] { outline: 2px dashed #8fb8ff; outline-offset: 1px; }
+[data-note-pending="done"] { outline: 2px solid #7fd18b; outline-offset: 1px; }
+/* A session with no note yet: its row's place for the note, dim, saying what is on its way. */
+.opc-note-coming { color: var(--text-dim, #8b93a1); font-style: italic; }
+
 /* The phone: the whole visible screen, no backdrop, buttons thumb-sized. */
 .opc-note-editor[data-layout="sheet"] { inset: auto; left: 0; right: 0; top: var(--m-viewport-top, 0px); height: var(--m-viewport-height, 100svh); z-index: 55;
   padding: 0; background: #151922; font-size: 16px; }
