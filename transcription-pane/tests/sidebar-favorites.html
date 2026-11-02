@@ -12,7 +12,7 @@
     const [desktop,phone,css,phoneCss,js,order,core,noteJs,noteCss,refineDefaults,refineCore,marksJs,shim]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css','sessions.js','manager-order.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','note-editor.js','note-editor.css','refine-defaults.js','refine-core.js',
       'marks.js','../tests/marks-legacy-shim.js'].map(read));
-    window.favoritesFixture={calls:[],errors:[],notes:{},notePosts:[],holdNotes:null,holdPost:null};
+    window.favoritesFixture={page:[],calls:[],errors:[],notes:{},notePosts:[],holdNotes:null,holdPost:null};
     const mock=`
       const fx=parent.favoritesFixture;addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason)));
       window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
@@ -59,7 +59,7 @@
       frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
         .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
         .replace('</head>',()=>'<style>'+noteCss+'</style></head>')  // both pages link note-editor.css (the note outline, the Markdown note)
-        .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',core,order,...(mobile?[]:[refineDefaults,refineCore,noteJs]),marksJs,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        .replace('</body>',()=>[mock,shim+'\n{const through=legacyMarks(window.fetch);window.fetch=(url,opts)=>{parent.favoritesFixture.page.push([String(url),opts?.method||"GET"]);return through(url,opts);};}',core,order,...(mobile?[]:[refineDefaults,refineCore,noteJs]),marksJs,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(100);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,prefix=mobile?'phone':'desktop',el=id=>d.getElementById(id);
       await api.ocList();await api.loadStars();await sleep(50);
       const program=()=>d.querySelector('.program-head[data-anchor="p:FAV001"]'),favorites=()=>program().querySelector('.program-favorites');
@@ -256,6 +256,13 @@
       el('sessions-view').value='week';el('sessions-view').dispatchEvent(new w.Event('change'));await sleep(70);
       check(prefix+': ordinary selector returns to live work without a menu escape hatch',api.state.view==='week'&&!api.state.archive&&el('sessions-view-row').checkVisibility());
     }
+    // U2: what the page itself asks (before the fixtures' transport): every mark kind read, the ★ and 📝 writes made, all
+    // at /api/marks/<kind>, and never one of the old routes.
+    const asked=favoritesFixture.page.map(([u,m])=>[new URL(u,'http://fixture').pathname,m]);
+    check('the rows\' ★, 📌, 🔖 and 📝 go through the marks layer only (/api/marks/stars, showcase, bookmarks, session-notes), never the old routes',
+      ['stars','showcase','bookmarks','session-notes'].every(k=>asked.some(([u,m])=>u==='/api/marks/'+k&&m==='GET'))&&
+      asked.some(([u,m])=>u==='/api/marks/stars'&&m==='POST')&&asked.some(([u,m])=>u==='/api/marks/session-notes'&&m==='POST')&&
+      !asked.some(([u])=>['/api/pins','/api/showcase','/api/bookmarks','/api/session-notes'].includes(u)));
     check('favorite paths and History are reads; only four explicit session-menu star writes and eight note saves (the Edit Note window\'s six, two of them by RA&S, and two beside a read), with no source errors · '+JSON.stringify(favoritesFixture.errors),
       favoritesFixture.calls.filter(([u,m])=>m==='POST'&&u.includes('/api/pins')).length===4&&favoritesFixture.notePosts.length===8&&favoritesFixture.errors.length===0);
     document.body.dataset.testPassed='true';
