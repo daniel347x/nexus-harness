@@ -31,7 +31,8 @@
     fx.snapshot=core=>({schemaVersion:1,as_of:Date.now()/1000,card_cores:fx.programs.filter(p=>p.card).map(p=>p.core),seals:fx.sealBlock(),
       ...(core?{program:{...fx.programs.find(p=>p.core===core),starred:!!fx.pins['program:'+core]}}:{groups:names.map(key=>({key,programs:fx.programs.filter(p=>p.group===key&&fx.pins['program:'+p.core]).map(p=>({...p,starred:true}))}))})});
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
-    const [html,css,js,order,phoneCss,glare]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','sessions.js','manager-order.js','m-programs.css','glare.css'].map(read));
+    const [html,css,js,order,phoneCss,glare,marksJs,shim]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','sessions.js','manager-order.js','m-programs.css','glare.css',
+      'marks.js','../tests/marks-legacy-shim.js'].map(read));
     const core=await (await fetch(new URL('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js',base))).text();
     const mock=`
       const fixture=parent.cardsFixture;addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));
@@ -82,7 +83,7 @@
     const ready=new Promise(r=>frame.onload=r);
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</head>',()=>'<style>'+css+(phone?phoneCss+glare:'')+'</style></head>')
-      .replace('</body>',()=>[mock,core,order,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+      .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',core,order,marksJs,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
         'window.api=opcClaudeHistory.create(document);api.state.inventory=fixture.rows;api.state.inventoryAt=Date.now();api.state.oc={rows:[],status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'</script>').join('')+'</body>');
     await ready;await sleep(30);
     const w=frame.contentWindow,d=frame.contentDocument,api=w.api,style=n=>w.getComputedStyle(n);
@@ -151,9 +152,12 @@
     const posted=fx.calls.filter(([u,m])=>u==='/api/program-cards/clear'&&m==='POST').at(-1)[2];
     check('Clear all N sends exactly the rendered cores, never a re-evaluated group',JSON.stringify(posted.cores)===JSON.stringify(saw)&&!Object.hasOwn(posted,'group')&&saw.every(c=>!fx.pins['program:'+c])&&!!fx.pins['program:EXTRA1']);
     fx.holdRestore=true;press(d.querySelector('.program-card-undo-button'));await until(()=>fx.releaseRestore,'restore in flight');
-    press(action('CARD01','keep'));await until(()=>fx.pins['program:CARD01'].mark==='keep'&&!api.state.cards.pending.has('CARD01'),'another Keep while Undo waits');
-    check('another completed action never re-enables an in-flight Undo',api.state.cards.undoBusy&&d.querySelector('.program-card-undo-button').disabled);
-    fx.holdRestore=false;fx.releaseRestore();await until(()=>!api.state.cards.undo.length&&!api.state.cards.pending.size,'Undo ACK');
+    // Every ★ write is one ordered chain now (the marks layer's, and the page's own starWrite): a Keep pressed while the
+    // Undo's restore is in flight queues behind it and cannot finish first.
+    press(action('CARD01','keep'));await sleep(20);
+    check('another star action pressed while Undo waits queues behind it and never re-enables the Undo',api.state.cards.undoBusy&&d.querySelector('.program-card-undo-button').disabled&&!fx.pins['program:CARD01'].mark);
+    fx.holdRestore=false;fx.releaseRestore();await until(()=>!api.state.cards.undo.length&&!api.state.cards.pending.size,'Undo and the queued Keep ACK');
+    await until(()=>fx.pins['program:CARD01']?.mark==='keep','the queued Keep after the Undo');
     check('Undo restores every original pinned_at',saw.every(c=>JSON.stringify(fx.pins['program:'+c])===JSON.stringify(originals['program:'+c])));
     await until(()=>card('CARD01'),'card after undo');press(action('CARD01','clear'));await until(()=>api.state.cards.undo.length&&!api.state.cards.pending.size,'single Clear ACK');
     check('each card has Clear, which only unstars',!fx.pins['program:CARD01']&&fx.programs.some(p=>p.core==='CARD01'));

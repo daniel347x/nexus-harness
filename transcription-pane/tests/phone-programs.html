@@ -14,9 +14,10 @@
     const base=new URL('../static/',location.href),sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const read=async u=>(await fetch(new URL(u,base))).text();
     const readShared=async u=>(await fetch(new URL(u,sharedBase))).text();
-    const [html,css,phoneCss,records,previews,toolReading,js,glareCss,glareJs,managerOrder]=await Promise.all([
+    const [html,css,phoneCss,records,previews,toolReading,js,glareCss,glareJs,managerOrder,marksJs,shim]=await Promise.all([
       read('m-programs.html'),read('sessions.css'),read('m-programs.css'),
-      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),read('sessions.js'),read('glare.css'),read('glare.js'),read('manager-order.js')]);
+      readShared('tool-record-text.js'),readShared('tool-preview-core.js'),read('tool-reading.js'),read('sessions.js'),read('glare.css'),read('glare.js'),read('manager-order.js'),
+      read('marks.js'),read('../tests/marks-legacy-shim.js')]);
     const mock=`
       const fixture=parent.phonePrograms;
       addEventListener('error',e=>fixture.errors.push('error: '+e.message));
@@ -157,7 +158,7 @@
     const frame=document.getElementById('phone');
     frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+phoneCss+'</style><style>'+glareCss+'</style></head>')
       .replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>[mock,glareJs,records,previews,spy,toolReading,managerOrder,
+      .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',glareJs,records,previews,spy,toolReading,managerOrder,marksJs,
         // The page's own history instance, for the one check that runs the open glances' refresh without waiting out its cadence.
         js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();parent.phonePrograms.history=history;')]
         .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
@@ -987,7 +988,7 @@
     const favOrder=groups().map(g=>g.dataset.group),favAt=favOrder.indexOf('programs:favorite');
     check('Favorite programs: the phone draws the always-present section right below Running now and above Manager Sessions',
       favAt>=0&&favAt===favOrder.indexOf('programs:running')+1&&favAt<favOrder.indexOf('managers')&&favHeading()==='Favorite programs · 0');
-    fx.history.state.stars={'session:claude:cc-00000001-0000-4000-8000-000000000000':{pinned_at:1}};fx.history.inventory();
+    fx.pins={'session:claude:cc-00000001-0000-4000-8000-000000000000':{pinned_at:1}};await fx.history.loadStars();
     check('Favorite programs: a session star never fills it on the phone either; only program:CORE stars count',
       favHeading()==='Favorite programs · 0');
     const favPins={'program:FAVF01':{pinned_at:1},'program:FAVF02':{pinned_at:2},'program:FAVQ01':{pinned_at:3},'program:FAVQ02':{pinned_at:4},'program:FAVR01':{pinned_at:5},'program:FAVR02':{pinned_at:6}};
@@ -1001,7 +1002,7 @@
       favSeat(56,'FAVR01','Favorite running full',false,8000,{liveState:{primary_turn_open:true}}),
       favSeat(57,'FAVR02','Favorite running quick',true,8100,{liveState:{primary_turn_open:true}}));
     await redraw(()=>!!groupOf('Full programs')&&!!groupOf('Quick programs'));
-    Object.assign(fx.history.state.stars,fx.pins);fx.history.inventory();await sleep(30);
+    await fx.history.loadStars();fx.history.inventory(true);await sleep(30);
     const favPhoneHead=favHeading(),favPhoneItems=favItemsIn(favGroup()).map(n=>(n.classList.contains('program')?'full:':'stub:')+favNameOf(n)).join('|'),favPhoneRun=favTitlesIn(groupOf('Running now')).join(',');
     check('Favorite programs: running favorites keep their full row only in Running now and lead as plain yellow stubs, full then quick ['+favPhoneHead+' · '+favPhoneItems+' · running: '+favPhoneRun+']',
       favHeading()==='Favorite programs · 6 programs'&&
@@ -1047,7 +1048,7 @@
       fx.pins['program:'+core]={pinned_at:10+i};
     }
     await redraw(()=>!!groupOf('Quick programs'));
-    Object.assign(fx.history.state.stars,fx.pins);fx.history.inventory();await click(favGroup().querySelector('h3'),()=>section('Favorite programs')==='true');
+    await fx.history.loadStars();await click(favGroup().querySelector('h3'),()=>section('Favorite programs')==='true');
     check('Favorite programs: every favorite is drawn on the phone (17 programs here, past the usual twelve) with no Show more foot',
       favPaged.every(t=>favTitlesIn(favGroup()).includes(t))&&!favGroup().querySelector('.group-foot')&&
       favGroup().querySelectorAll(':scope > .program').length===17&&favGroup().querySelectorAll(':scope > .session-stub').length===2);
