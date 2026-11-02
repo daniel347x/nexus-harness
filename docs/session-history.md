@@ -52,10 +52,10 @@ Reads, lists, sweeps and live-universe selection never prune stars, notes or boo
 because a conversation or program is no longer live.
 
 A program's **⋯ → Bookmark / Remove bookmark** sets the separate **🔖** in
-both sources; its row carries a small 🔖. `Bookmarks` and `/api/bookmarks` use
-only `program-bookmarks.json`, keys `program:CORE`, with no effect on Cards,
+both sources; its row carries a small 🔖. `Bookmarks` (the marks layer's `bookmarks` kind; `/api/bookmarks` is
+kept as an alias) uses only `program-bookmarks.json`, keys `program:CORE`, with no effect on Cards,
 live-list inclusion or trimming. A session's note lives apart from its star:
-`SessionNotes` and `/api/session-notes` use only `session-notes.json`, keyed by
+`SessionNotes` (the `session-notes` kind; `/api/session-notes` is kept as an alias) uses only `session-notes.json`, keyed by
 the same `session:` key, shown on the row in both sources; archiving, trimming
 and rebuilding never touch it. History keeps program ★, 📌, Keep/Clear, Undo
 and card editing live-only; a current local card can be read without editing.
