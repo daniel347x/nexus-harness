@@ -280,13 +280,13 @@
   //   id=opc-pane@noteEditorWriteNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=✍️ Claude writes it, the Edit Note window's button for a note with a subject (context.item or context.session; no button otherwise): the window stays open, read-only, the button reading Stop Claude (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line says what it is doing, how much context went and when it is done. The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker); a failure says why and leaves the note unchanged.,
+  //   comment=✍️ Claude writes it, the Edit Note window's button for a note with a subject (context.item or context.session; no button otherwise): the window stays open, read-only, the button reading Stop Claude (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line says what it is doing, how much context went and when it is done; the phone's screen is held awake meanwhile (configure awake). The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker); a failure says why and leaves the note unchanged.,
   // ]
   async function writeNote(open) {
     if (open.writing) { open.writing.controller.abort(); return 'cancelled'; }
     if (!open.context || open.run || open.saving || open.picker) return 'refused';
     const settings = writerSettings(), label = writerLabel(settings), existing = open.box.value;
-    const controller = new AbortController(), signal = controller.signal, started = Date.now();
+    const controller = new AbortController(), signal = controller.signal, started = Date.now(), release = holdAwake();
     open.writing = { controller }; paintButtons(open);
     const show = (text, error = false) => { if (current === open) say(open, text, error); };
     try {
@@ -332,6 +332,7 @@
     } finally {
       if (open.writing?.controller === controller) open.writing = null;
       if (current === open) paintButtons(open);
+      release();
     }
   }
   // One block's preview, drawn as a note is (Markdown with its line breaks kept), else its exact text.
