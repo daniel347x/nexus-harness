@@ -176,6 +176,19 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
     typed.focus();typed.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}));await sleep(80);
     record('Enter on a header still toggles it ['+kbBefore+' → '+headNow()?.getAttribute('aria-expanded')+']',headNow()?.getAttribute('aria-expanded')!==kbBefore);
 
+    // 8 · A Manager entry: a real click anywhere on its row opens its conversation, once, through a background redraw.
+    await settle();
+    const managerName=()=>d.querySelector('#sessions-pinned .session-item > .session-open .name-text');
+    record('nothing is open yet',api.state.session===null);
+    const mrp=center(managerName());
+    await mouse('move',mrp);await mouse('press',mrp);clickLog.length=0;
+    const managerRow=managerName().closest('.session-open');managerRow.__pressMark='manager-row';api.inventory(); // marked under the press: the move itself may redraw
+    record('a real press on a Manager row holds through a background redraw',api.state.listPress===true&&managerRow.isConnected);
+    await mouse('release',mrp);await sleep(120);
+    record('the click reached the pressed Manager row exactly once',clickLog.filter(e=>e.mark==='manager-row').length===1);
+    record('the click opened that Manager, visibly',api.state.session?.title==='Manager-Session-231'&&!!d.querySelector('#sessions-pinned .session-item.selected'));
+    await settle();
+
     record('every fixture read was a GET (no transport mutation)',calls.every(([,method])=>method==='GET'));
     record('the actual scripts had no uncaught errors ['+errors.join('; ')+']',errors.length===0);
   } catch(e) { checks.push({name:'exception: '+String(e.stack||e),passed:false}); }

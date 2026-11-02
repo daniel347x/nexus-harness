@@ -120,15 +120,15 @@ test('compact Programs header: one accessible icon on desktop and at the right o
   assert.equal((phone.match(/id="sessions-compact-header"/g)||[]).length,1);
   assert.match(phone,/id="sessions-view-row"/);
 });
-test('desktop sidebar: Claude Manager row clicks do nothing without children; its icon follows the existing target-validation handshake',async()=>{
+test('desktop sidebar: a Claude Manager row click opens it through the existing target-validation handshake, exactly as its icon does',async()=>{
   const manager={...session,sessionRef:'manager-row',uuid:'11111111-1111-4111-8111-111111111111',source:'host',role:'manager',executionId:'cc-manager',generation:1,
     title:'Manager-Session-240',sessionLabel:'Manager-Session-240',state:'ready',lifecycle:'live',targetRef:'manager-target',capabilities:{nativeInput:true}};
   const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[manager],hasMore:false,status:'complete'}):page([],{sessionRef:manager.sessionRef}));
   const find=(node,cls)=>{if(node.className===cls)return node;for(const child of node.children){const found=find(child,cls);if(found)return found;}};
   await f.api.list();const row=find(f.el('sessions-pinned'),'session-item') || find(f.el('sessions-list'),'session-item');
   const open=find(row,'session-open');assert.equal(open.getAttribute('aria-expanded'),null);
-  open.onclick();assert.equal(f.api.state.session,null);assert.equal(f.messages.length,0);
-  find(row,'session-conversation').onclick();await f.flush();
+  assert.equal(f.api.state.session,null);assert.equal(f.messages.length,0);
+  open.onclick();await f.flush();
   assert.equal(f.api.state.session.uuid,manager.uuid);assert.ok(f.messages.some(m=>m.type==='hello'),'same validated parent-editor targeting seam as before');
   assert.ok(f.requests.every(([,options])=>!options?.method || options.method==='GET'),'selection sends no mutation');
 });

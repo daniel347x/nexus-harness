@@ -295,7 +295,7 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
    children or glances below), each control a full-height fixed-width target; its width never changes. */
 .session-item > .session-actions { grid-column:2; grid-row:1; display:flex; align-items:stretch; align-self:start; padding-right:3px;
   height:calc(1.45 * var(--side-fs) + 1.35 * var(--side-meta-fs) + 2 * var(--row-open-pad)); }
-.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation,.session-fold,.session-expand) { position:static; display:flex; flex:none; align-items:center; justify-content:center;
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation,.session-children-fold,.session-fold,.session-expand) { position:static; display:flex; flex:none; align-items:center; justify-content:center;
   width:var(--row-action-w); height:100%; padding:0; text-align:center; font-size:var(--row-action-fs); line-height:1; border-radius:4px; cursor:pointer; user-select:none; }
 .session-actions > :is(.session-rename,.session-copy) { color:var(--side-meta); }
 /* ✎ ⧉ 💬 ▤ ◉ ⊞ left to right, whatever order the row appended them in. */
@@ -303,10 +303,12 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-actions > .session-copy { order:1; }
 .session-actions > :is(.session-glance-chip,.oc-glance-chip) { order:2; }
 .session-actions > .session-conversation { order:3; color:var(--link); }
+/* A desktop Manager's children (sessions.js managerFoldChip): its row click opens the conversation instead. */
+.session-actions > .session-children-fold { order:4; color:var(--link); }
 .session-actions > .session-fold { order:4; color:var(--active-outline); }
 .session-actions > .session-expand { order:5; color:var(--link); }
-.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation,.session-fold,.session-expand):hover { color:var(--text); background:var(--surface-3); }
-.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation,.session-fold,.session-expand):focus-visible,
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation,.session-children-fold,.session-fold,.session-expand):hover { color:var(--text); background:var(--surface-3); }
+.session-actions > :is(.session-rename,.session-copy,.session-glance-chip,.oc-glance-chip,.session-conversation,.session-children-fold,.session-fold,.session-expand):focus-visible,
 .session-actions > :is(.session-glance-chip,.oc-glance-chip)[aria-expanded=true] { background:var(--surface-3); }
 /* 💬 and ▤ stay visible; ✎ and ⧉ retain their hover/focus behavior. */
 .session-actions > :is(.session-glance-chip,.oc-glance-chip) { opacity:.55; }
