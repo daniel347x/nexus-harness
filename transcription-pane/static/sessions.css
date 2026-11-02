@@ -475,15 +475,33 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .program-card-stamp,.program-card-source { margin:2px 0; font-size:10.5px; color:var(--side-meta); }
 .program-card-text { white-space:pre-wrap; overflow-wrap:anywhere; font-size:13px; line-height:1.4; }
 .program-card-actions { display:flex; justify-content:flex-end; gap:6px; margin-top:7px; }
-.program-card-actions button,.program-cards-top button,.program-card-undo button { min-height:28px; padding:3px 10px; color:var(--text); border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-3); cursor:pointer; font:inherit; font-size:12px; touch-action:manipulation; }
+.program-card-actions button,.program-cards-top button,.program-card-undo button,.program-seal-toast button,.program-seal-paused button { min-height:28px; padding:3px 10px; color:var(--text); border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-3); cursor:pointer; font:inherit; font-size:12px; touch-action:manipulation; }
 .program-card-keep[aria-pressed=true] { color:#ffe6b0; border-color:#e8bd58; }
-.program-card.collapsed { display:flex; align-items:center; gap:6px; padding-block:5px; }
+.program-card.collapsed { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding-block:5px; }
+.program-card.collapsed .program-seal-line { order:1; flex-basis:100%; margin:0; }
 .program-card.collapsed .program-card-head { flex:1; min-width:0; }
 .program-card.collapsed .program-card-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; }
 .program-card.collapsed :is(.program-card-content,.program-card-status) { display:none; }
 .program-card.collapsed .program-card-actions { flex:none; margin:0; }
 .program-card.collapsed .program-card-actions button { padding:2px 6px; min-height:24px; font-size:11px; }
-.program-card-undo { position:fixed; z-index:90; left:50%; bottom:16px; transform:translateX(-50%); display:flex; align-items:center; gap:14px; max-width:95vw; padding:8px 14px; border:1px solid var(--line-strong); border-radius:8px; background:var(--surface-2); color:var(--text); box-shadow:0 5px 24px #0009; font-size:14px; }
+/* One bottom-centre stack (sessions.js toastStack): the card Undo and the seal toasts, newest seal toasts on top. */
+.program-toasts { position:fixed; z-index:90; left:50%; bottom:16px; transform:translateX(-50%); display:flex; flex-direction:column; align-items:center; gap:6px; max-width:95vw; pointer-events:none; }
+.program-toasts:empty { display:none; }
+.program-card-undo,.program-seal-toast { pointer-events:auto; display:flex; align-items:center; gap:14px; max-width:95vw; padding:8px 14px; border:1px solid var(--line-strong); border-radius:8px; background:var(--surface-2); color:var(--text); box-shadow:0 5px 24px #0009; font-size:14px; }
+.program-seal-toast { flex-wrap:wrap; gap:6px 12px; }
+.program-seal-toast-name { color:var(--text-2); font-weight:600; overflow-wrap:anywhere; }
+.program-seal-toast-more { flex-basis:100%; color:var(--text-2); font-size:12px; }
+/* Sealing: the 🔒 marker, a press on its way and refusal rows, under a program head (outside its tap target) and on a card. */
+.program-seal-line { display:flex; flex-wrap:wrap; align-items:center; gap:2px 10px; margin:0 6px 3px var(--tree-gutter); color:var(--side-meta); font-size:var(--fs-micro); line-height:1.35; }
+.program-card .program-seal-line { margin:0 0 6px; font-size:11px; }
+.program-seal-marker { color:#c8d3e6; }
+.program-seal-progress,.program-seal-refusal { display:inline-flex; flex-wrap:wrap; align-items:center; gap:2px 8px; }
+.program-seal-progress { color:#e8bd58; }
+.program-seal-refusal { color:#ff8d8d; }
+.program-seal-message { overflow-wrap:anywhere; }
+.program-seal-line button { min-height:20px; padding:1px 8px; color:var(--text); border:1px solid var(--line-strong); border-radius:5px; background:var(--surface-3); cursor:pointer; font:inherit; font-size:11px; touch-action:manipulation; }
+.program-seal-paused { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; margin:0 2px 4px; padding:4px 8px; border:1px solid #e8bd58; border-radius:6px; color:#ffe6b0; font-size:12px; }
+.program-cards-top .program-seal-paused { flex-basis:100%; margin:0; }
 @media (max-width:1050px) { .program-cards-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 @media (max-width:600px) { .program-cards-grid { grid-template-columns:minmax(0,1fr); } }
 .session-rename-input { display:block; grid-column:1; grid-row:1; width:auto; margin:3px 4px 3px var(--row-gutter); font:inherit; font-weight:600; background:var(--surface-3); color:var(--text); border:1px solid var(--focus); border-radius:4px; padding:2px 6px; }

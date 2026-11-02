@@ -7,7 +7,10 @@
   const stop=name=>{if(shot!==name)return false;document.body.dataset.testPassed='true';output();return true;};
   try {
     const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
-    const fx=window.cardsFixture={calls:[],errors:[],pins:{},programs:[],rows:[],max:[],holdFresh:false,releaseFresh:null,holdList:false,releaseList:null,holdRestore:false,releaseRestore:null,failWrite:false,store:new Map()};
+    const fx=window.cardsFixture={calls:[],errors:[],pins:{},programs:[],rows:[],max:[],holdFresh:false,releaseFresh:null,holdList:false,releaseList:null,holdRestore:false,releaseRestore:null,failWrite:false,store:new Map(),
+      seals:{sealed:{},reopened:[],queue:{paused:null,entries:[]}},sealSeq:0};
+    // The seals block the ten-second cards answer and every seal POST carry (server _seal_block).
+    fx.sealBlock=()=>({sealed:fx.seals.sealed,reopened:fx.seals.reopened,queue:fx.seals.queue&&{...fx.seals.queue,as_of:Date.now()/1000},scan_as_of:null});
     window.opcProgramCards=on=>{fx.max.push(on);return on;};
     for(let i=1;i<=25;i++) {
       const core='CARD'+String(i).padStart(2,'0'),group=i<=3?'needs_you':i===4?'running':i<25?'forgettable':'unjudged';
@@ -24,7 +27,7 @@
         lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:true,managerSession:'232',title:'[ap:'+core+']-001 · ⚡ '+fx.programs.at(-1).title}});
     }
     const names=['needs_you','running','forgettable','unjudged'];
-    fx.snapshot=core=>({schemaVersion:1,as_of:Date.now()/1000,card_cores:fx.programs.filter(p=>p.card).map(p=>p.core),
+    fx.snapshot=core=>({schemaVersion:1,as_of:Date.now()/1000,card_cores:fx.programs.filter(p=>p.card).map(p=>p.core),seals:fx.sealBlock(),
       ...(core?{program:{...fx.programs.find(p=>p.core===core),starred:!!fx.pins['program:'+core]}}:{groups:names.map(key=>({key,programs:fx.programs.filter(p=>p.group===key&&fx.pins['program:'+p.core]).map(p=>({...p,starred:true}))}))})});
     const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
     const [html,css,js,order,phoneCss,glare]=await Promise.all([phone?'m-programs.html':'sessions.html','sessions.css','sessions.js','manager-order.js','m-programs.css','glare.css'].map(read));
@@ -50,6 +53,18 @@
         }else if(u.pathname==='/api/program-cards/restore'){
           if(fixture.holdRestore)await new Promise(resolve=>fixture.releaseRestore=resolve);
           for(const entry of args.cleared){const {core,...pin}=entry;fixture.pins['program:'+core]??=pin;}data={schemaVersion:1,restored:args.cleared,pins:fixture.pins};
+        }else if(u.pathname==='/api/program-seal'&&method==='POST'){
+          // A fake of the one server queue: a press only queues; the test moves entries on as the worker would.
+          const q=fixture.seals.queue,entry=(core,action,extra)=>({id:'seal'+(++fixture.sealSeq),core,action,via:args.via,outcome:null,clear_star:false,batch:null,
+            state:'queued',queued_at:Date.now()/1000,started_at:null,ended_at:null,message:null,reply:null,...extra});
+          let result;
+          if(args.action==='seal'){const batch=args.batch?'batch'+(++fixture.sealSeq):null;
+            result={queued:args.items.map(item=>entry(item.core,'seal',{outcome:item.outcome,clear_star:!!item.clear_star,batch}))};q.entries.push(...result.queued);}
+          else if(args.action==='unseal'){result={unseal:args.cores.map(core=>entry(core,'reopen'))};q.entries.push(...result.unseal);}
+          else if(args.action==='cancel'){result={cancelled:q.entries.filter(e=>e.state==='queued'&&args.ids.includes(e.id)).map(e=>{e.state='cancelled';return e.id;})};}
+          else if(args.action==='resume'){q.paused=null;result={resumed:true};}
+          else if(args.action==='dismiss'){q.entries=q.entries.filter(e=>!args.ids.includes(e.id));result={dismissed:true};}
+          data={schemaVersion:1,...result,...fixture.sealBlock()};
         }else if(u.pathname==='/api/pins'){
           if(args&&Object.hasOwn(args,'mark')){const p=fixture.programs.find(p=>'program:'+p.core===args.key);if(fixture.pins[args.key]){
             if(args.mark)fixture.pins[args.key].mark=args.mark;else delete fixture.pins[args.key].mark;
@@ -148,8 +163,118 @@
     api.openProgramCards('CARD01');await sleep(20);fx.failWrite=true;press(action('CARD01','keep'));await until(()=>!api.state.cards.pending.size,'failed Keep');
     check('failed action leaves the card visible and buttons available',!!card('CARD01')&&!action('CARD01','keep').disabled&&!action('CARD01','clear').disabled);fx.failWrite=false;
     if(!phone){overlay().click();check('a desktop click outside closes the pop-over',!overlay());}else{api.closeProgramCards();check('closing the phone sheet restores its parent hook',fx.max.at(-1)===false);}
+    // ---- Sealing from the app: every press is one POST /api/program-seal; the ten-second cards answer carries the rest.
+    const VIA=phone?'app:phone':'app:desktop',SEALED_AT=Date.UTC(2026,9,28,12),MARKER='🔒 sealed Oct 28 · ';
+    const lastSeal=()=>fx.calls.filter(([u,m])=>u==='/api/program-seal'&&m==='POST').at(-1)?.[2];
+    const entryOf=(core,action='seal')=>fx.seals.queue.entries.findLast(e=>e.core===core&&e.action===action);
+    const settled=name=>until(()=>!api.state.seals.pending.size&&!api.state.cards.pending.size,name);
+    // The phone sheet holds a repaint for ~220 ms after a touch lifts (finger-held refreshes), so wait that out there.
+    const refresh=async()=>{await api.loadProgramCards();api.inventory(true);await sleep(phone?300:20);};
+    const menuItem=(core,what)=>head(core)?.querySelector('[data-seal-action="'+what+'"]');
+    const rowLine=core=>head(core)?.parentElement.querySelector(':scope > .program-seal-line'),cardLine=core=>card(core)?.querySelector('.program-seal-line');
+    const toasts=()=>[...d.querySelectorAll('.program-seal-toast')],closeToasts=()=>{while(toasts().length)press(toasts()[0].querySelector('.program-seal-toast-close'));};
+    const reply=(outcome,extra={})=>({ok:true,result:'sealed',outcome,seal:'[ap:SEAL00]',placement:'root',root_archived:false,writes:3,warnings:[],refusal:null,star:null,message:'Sealed',...extra});
+    // As the worker would: an entry finishes; a done seal joins the index, a done reopen leaves it for Seal again.
+    const finish=(e,state,answer)=>{Object.assign(e,{state,started_at:Date.now()/1000-2,ended_at:Date.now()/1000,reply:answer,message:answer?.message??null});
+      if(state==='done'&&e.action==='seal'){fx.seals.sealed[e.core]={sealed_at:SEALED_AT,seal:'[ap:SEAL00]',via:e.via,outcome:answer.outcome};fx.seals.reopened=fx.seals.reopened.filter(c=>c!==e.core);}
+      if(state==='done'&&e.action==='reopen'){delete fx.seals.sealed[e.core];fx.seals.reopened.push(e.core);}};
+    await refresh();
+    check('⋯ offers Seal, plus Seal and accept only where the card says done with nothing owed',menuItem('CARD06','program-seal')?.dataset.menuLabel==='🔒 Seal'&&
+      menuItem('CARD06','program-seal-accept')?.dataset.menuLabel==='✓ Seal and accept'&&!!menuItem('CARD02','program-seal')&&!menuItem('CARD02','program-seal-accept')&&!menuItem('CARD06','program-unseal'));
+    check('a running program still offers Seal: the script refuses it plainly',!!menuItem('CARD04','program-seal'));
+    check('the seal items join the same program menu as ★ and 📇',menuItem('CARD06','program-seal').closest('.sidebar-menu-panel')===star('CARD06').closest('.sidebar-menu-panel'));
+    press(menuItem('CARD02','program-seal'));await settled('⋯ Seal');api.inventory(true);
+    check('⋯ Seal posts exactly one stopped seal from this device',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'seal',via:VIA,items:[{core:'CARD02',outcome:'stopped',clear_star:false}]}));
+    check('a queued press says Queued with Cancel on its row, and ⋯ offers no second Seal',rowLine('CARD02')?.textContent.includes('Queued')&&!!rowLine('CARD02').querySelector('.program-seal-cancel')&&!menuItem('CARD02','program-seal'));
+    const cancelled=entryOf('CARD02').id;press(rowLine('CARD02').querySelector('.program-seal-cancel'));await settled('Cancel');api.inventory(true);
+    check('Cancel posts that entry and the row clears',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'cancel',ids:[cancelled]})&&!rowLine('CARD02')&&!!menuItem('CARD02','program-seal'));
+    press(menuItem('CARD06','program-seal-accept'));await settled('Seal and accept');
+    check('⋯ Seal and accept posts outcome completed',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'seal',via:VIA,items:[{core:'CARD06',outcome:'completed',clear_star:false}]}));
+    Object.assign(entryOf('CARD06'),{state:'running',started_at:Date.now()/1000});await refresh();
+    check('a running press says Sealing…, with no Cancel',rowLine('CARD06')?.textContent.includes('Sealing…')&&!rowLine('CARD06').querySelector('.program-seal-cancel'));
+    finish(entryOf('CARD06'),'done',reply('completed'));await refresh();
+    check('a sealed row carries the marker, and ⋯ offers Unseal instead of Seal',rowLine('CARD06')?.querySelector('.program-seal-marker')?.textContent===MARKER+'completed · trims from Nov 4'&&
+      menuItem('CARD06','program-unseal')?.dataset.menuLabel==='🔓 Unseal'&&!menuItem('CARD06','program-seal')&&!menuItem('CARD06','program-seal-accept'));
+    check('a finished press toasts once, with Undo',toasts().length===1&&toasts()[0].textContent.includes('Sealed (completed) · trims in 7 days')&&!!toasts()[0].querySelector('.program-seal-undo'));
+    await refresh();check('the next ten-second answer never toasts it again',toasts().length===1);
+    closeToasts();await refresh();
+    check('a closed toast stays closed and its id is remembered for a reload',!toasts().length&&JSON.parse(fx.store.get('pane_seal_seen') || '[]').includes(entryOf('CARD06').id));
+    press(menuItem('CARD06','program-unseal'));await settled('⋯ Unseal');api.inventory(true);
+    check('⋯ Unseal posts the core from this device, and its row says Unseal queued',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'unseal',via:VIA,cores:['CARD06']})&&rowLine('CARD06')?.textContent.includes('Unseal queued'));
+    finish(entryOf('CARD06','reopen'),'done',{ok:true,result:'reopened',outcome:null,refusal:null,star:null,message:'Unsealed. It can be resumed again.'});await refresh();
+    check('a reopened program offers Seal again and no marker; its toast is the reply’s own words, with no Undo',menuItem('CARD06','program-seal')?.dataset.menuLabel==='🔒 Seal again'&&
+      !rowLine('CARD06')&&toasts().length===1&&toasts()[0].textContent.includes('Unsealed. It can be resumed again.')&&!toasts()[0].querySelector('.program-seal-undo'));
+    closeToasts();
+    press(menuItem('CARD06','program-seal'));await settled('Seal again');
+    check('Seal again is an ordinary stopped seal',JSON.stringify(lastSeal().items)===JSON.stringify([{core:'CARD06',outcome:'stopped',clear_star:false}]));
+    api.inventory(true);press(rowLine('CARD06').querySelector('.program-seal-cancel'));await settled('cancel Seal again');
+    // 📇 Cards: Seal & clear, Accept it / Just stop it, a refusal row, Undo with the star put back.
+    press(d.querySelector('.program-cards-open'));await until(()=>card('CARD07'),'Cards open');
+    check('a plain card offers Seal & clear beside Keep and Clear; an Owed card offers Accept it and Just stop it instead',
+      !!action('CARD07','seal')&&!!action('CARD07','keep')&&!!action('CARD07','clear')&&!action('CARD02','seal')&&!!action('CARD02','accept')&&!!action('CARD02','stop'));
+    if(phone)check('the card seal buttons are thumb-sized',action('CARD02','accept').getBoundingClientRect().height>=44&&action('CARD07','seal').getBoundingClientRect().height>=44);
+    const pin7=JSON.parse(JSON.stringify(fx.pins['program:CARD07']));
+    press(action('CARD07','seal'));await settled('Seal & clear');
+    check('Seal & clear posts outcome auto with clear_star',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'seal',via:VIA,items:[{core:'CARD07',outcome:'auto',clear_star:true}]}));
+    check('its card says Queued with Cancel and offers no second seal',cardLine('CARD07')?.textContent.includes('Queued')&&!!cardLine('CARD07').querySelector('.program-seal-cancel')&&!action('CARD07','seal'));
+    delete fx.pins['program:CARD07'];finish(entryOf('CARD07'),'done',reply('completed',{star:{key:'program:CARD07',entry:pin7}}));await refresh();
+    check('the finished Seal & clear toasts with Undo, and the card leaves Cards with its star',toasts().length===1&&toasts()[0].textContent.includes('Sealed (completed) · trims in 7 days')&&!card('CARD07'));
+    press(toasts()[0].querySelector('.program-seal-undo'));await until(()=>!!fx.pins['program:CARD07'],'seal Undo restores the star');await settled('seal Undo');
+    const restored=fx.calls.filter(([u,m])=>u==='/api/program-cards/restore'&&m==='POST').at(-1)[2];
+    check('Undo posts an Unseal, then puts back the star the seal cleared with its original fields',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'unseal',via:VIA,cores:['CARD07']})&&
+      restored.schemaVersion===1&&restored.cleared.length===1&&restored.cleared[0].core==='CARD07'&&restored.cleared[0].pinned_at===pin7.pinned_at&&JSON.stringify(fx.pins['program:CARD07'])===JSON.stringify(pin7)&&!toasts().length);
+    press(action('CARD04','seal'));await settled('Seal & clear on a running card');
+    const running='Running: Conductor -001 cc-'+U(4)+' (1 background task). Can’t seal while it runs. Ask a Manager to stop it.',refused=entryOf('CARD04').id;
+    finish(entryOf('CARD04'),'refused',{ok:false,result:'refused',outcome:null,refusal:{class:'running',message:running},star:null,message:running});await refresh();
+    check('a refusal is a small row on its card and its program row, with the plain message and ✕, and no toast',cardLine('CARD04')?.querySelector('.program-seal-refusal')?.textContent.includes(running)&&
+      !!cardLine('CARD04').querySelector('.program-seal-dismiss')&&rowLine('CARD04')?.querySelector('.program-seal-refusal')?.textContent.includes(running)&&!toasts().length&&!!fx.pins['program:CARD04']);
+    press(cardLine('CARD04').querySelector('.program-seal-dismiss'));await settled('dismiss');api.inventory(true);
+    check('✕ posts dismiss for that entry and the row leaves the card and the program row',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'dismiss',ids:[refused]})&&!cardLine('CARD04')&&!rowLine('CARD04'));
+    press(action('CARD02','accept'));await settled('Accept it');
+    check('Accept it posts completed with clear_star',JSON.stringify(lastSeal().items)===JSON.stringify([{core:'CARD02',outcome:'completed',clear_star:true}]));
+    press(cardLine('CARD02').querySelector('.program-seal-cancel'));await settled('cancel Accept it');
+    press(action('CARD03','stop'));await settled('Just stop it');
+    check('Just stop it posts stopped with clear_star',JSON.stringify(lastSeal().items)===JSON.stringify([{core:'CARD03',outcome:'stopped',clear_star:true}]));
+    finish(entryOf('CARD03'),'done',reply('stopped'));await refresh();
+    check('a stopped seal of a finished program toasts without the more-legs line; its card shows the marker and no seal buttons',
+      toasts().at(-1)?.textContent.includes('Sealed (stopped) · trims in 7 days')&&!toasts().at(-1).textContent.includes('more legs')&&
+      cardLine('CARD03')?.querySelector('.program-seal-marker')?.textContent===MARKER+'stopped · trims from Nov 4'&&!action('CARD03','stop')&&!action('CARD03','accept'));
+    closeToasts();api.closeProgramCards();
+    press(menuItem('CARD25','program-seal'));await settled('⋯ Seal of an unfinished program');
+    finish(entryOf('CARD25'),'done',reply('stopped'));await refresh();
+    check('a stopped seal of an unfinished program adds that its other legs wait for Unseal',toasts().at(-1)?.textContent.includes('If it has more legs, they won’t start until you Unseal.'));
+    closeToasts();
+    // Seal & clear all N: one batch of exactly the rendered forgettable cores, one toast when all of it has finished.
+    fx.seals.sealed={};fx.seals.reopened=[];fx.seals.queue.entries=[];await refresh();
+    press(d.querySelector('.program-cards-open'));await until(()=>d.querySelector('.program-cards-seal-all'),'Seal all button');
+    const rendered=[...d.querySelectorAll('.program-cards-group[data-group="forgettable"] .program-card')].map(n=>n.dataset.core);
+    check('Seal & clear all N sits beside Clear all N forgettable and counts the rendered cards',rendered.length>3&&d.querySelector('.program-cards-seal-all').textContent==='Seal & clear all '+rendered.length&&!!d.querySelector('.program-cards-clear-all'));
+    press(d.querySelector('.program-cards-seal-all'));await settled('Seal all');
+    const all=lastSeal(),batch=fx.seals.queue.entries.filter(e=>e.batch);
+    check('Seal & clear all N posts one batch of exactly the rendered cores, auto with clear_star',all.action==='seal'&&all.via===VIA&&all.batch===true&&
+      JSON.stringify(all.items)===JSON.stringify(rendered.map(core=>({core,outcome:'auto',clear_star:true})))&&batch.length===rendered.length&&new Set(batch.map(e=>e.batch)).size===1);
+    for(const e of batch.slice(0,-1))finish(e,'done',reply('completed'));await refresh();
+    check('a Seal all never toasts while any of it is still queued',!toasts().length&&cardLine(rendered.at(-1))?.textContent.includes('Queued')&&!d.querySelector('.program-cards-seal-all'));
+    finish(batch.at(-1),'done',reply('stopped'));await refresh();
+    check('a finished Seal all toasts once, with its count and Undo',toasts().length===1&&toasts()[0].textContent.includes('Sealed '+rendered.length+' ('+(rendered.length-1)+' completed, 1 stopped) · trims in 7 days')&&
+      !!toasts()[0].querySelector('.program-seal-undo'));
+    closeToasts();
+    // A paused queue: one bar at the top of Programs and in the Cards pop-up, with Resume.
+    fx.seals.queue.paused={class:'account',at:Date.now()/1000,message:'Seals are paused: Workflowy refused for the account (WFB(3)). Nothing is re-sent by itself; press Resume when it clears.'};await refresh();
+    check('a paused queue shows one bar at the top of Programs and one in the Cards pop-up, each with its words and Resume',d.querySelectorAll('.program-seal-paused').length===2&&
+      d.getElementById('sessions-seal-paused')?.textContent.includes('Workflowy refused for the account')&&!!d.querySelector('#sessions-seal-paused .program-seal-resume')&&!!d.querySelector('.program-cards-top .program-seal-paused .program-seal-resume'));
+    press(d.querySelector('.program-cards-top .program-seal-resume'));await until(()=>!d.querySelector('.program-seal-paused'),'Resume clears both bars');
+    check('Resume posts resume',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'resume'}));
+    api.closeProgramCards();
+    fx.failWrite=true;press(menuItem('CARD02','program-seal'));await settled('a failed seal request');fx.failWrite=false;api.inventory(true);
+    check('a failed seal request says so and leaves Seal available',d.getElementById('sessions-notice').textContent.startsWith('Seal request was not saved')&&!!menuItem('CARD02','program-seal'));
+    const queue=fx.seals.queue;fx.seals.queue=null;fx.seals.sealed={CARD02:{sealed_at:SEALED_AT,seal:'[ap:SEAL00]',via:VIA,outcome:'stopped'}};await refresh();
+    check('with the server’s queue not running, the marker stays and no seal press is offered',!!rowLine('CARD02')?.querySelector('.program-seal-marker')&&!d.querySelector('[data-seal-action]'));
+    fx.seals.queue=queue;fx.seals.sealed={};await refresh();
     check('no page errors',fx.errors.length===0);
-    check('no card-text write, seal, launch or View request',!fx.calls.some(([u,m])=>/seal|launch|view\/roots|glimpse/.test(u)||m==='POST'&&!['/api/pins','/api/program-cards/clear','/api/program-cards/restore'].includes(u)));
+    // Exactly POST /api/program-seal is allowed besides the star writes; every other seal, launch or View call stays forbidden.
+    const allowed=(u,m)=>m==='POST'&&['/api/pins','/api/program-cards/clear','/api/program-cards/restore','/api/program-seal'].includes(u);
+    check('no card-text write, launch or View request; no seal call but POST /api/program-seal',!fx.calls.some(([u,m])=>!allowed(u,m)&&(/seal|launch|view\/roots|glimpse/.test(u)||m==='POST')));
     document.body.dataset.testPassed='true';
   } catch(e) {checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}
   output();

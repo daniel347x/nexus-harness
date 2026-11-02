@@ -23,6 +23,10 @@
   // A 📦 History session key (history_archive.SESSION_KEY): a Claude session or subagent, or an OpenCode ses_ id.
   const HISTORY_KEY = /^(?:claude:cc-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?:\/agent-[A-Za-z0-9_-]{1,256})?|opencode:ses_[A-Za-z0-9]{8,64})$/;
   const SIDEBAR_SECTIONS = 'pane_sidebar_sections';
+  // Sealing from the app: the seal entries this browser has already toasted (never twice, across reloads), newest kept;
+  // a toast only for this device's own press finished within SEAL_TOAST_FRESH seconds; trims start 7 days after a seal.
+  const SEAL_SEEN = 'pane_seal_seen', SEAL_SEEN_MAX = 400, SEAL_TOAST_FRESH = 15 * 60, SEAL_TRIM_MS = 7 * 86400000;
+  const SEAL_UNDOABLE = new Set(['sealed', 'resealed', 'finished']);
   // Phone Programs only: the pinned Manager family shown in full ('true') instead of folded to one line (the default).
   const PINNED_OPEN = 'pane_sidebar_pinned_open';
   // Desktop Programs: reclaim header space without changing the list or the editor-owned forms.
@@ -86,6 +90,7 @@
       showcase:{}, showcaseBusy:false, showcaseRevision:0, showcaseVersions:new Map(), showcaseQueues:new Map(),
       bookmarks:{}, bookmarksBusy:false, bookmarkRevision:0, bookmarkVersions:new Map(), bookmarkQueues:new Map(), sessionNotes:{}, sessionNotesBusy:false, sessionNotesAvailable:null, sessionNoteRevision:0, sessionNoteVersions:new Map(), sessionNoteQueues:new Map(), marksNextPoll:Date.now()+10000,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
+      seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),toasts:[]},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
@@ -1104,7 +1109,7 @@
       try {
         const data=await json('/api/program-cards',{},Infinity);
         if(data?.schemaVersion!==1 || !Array.isArray(data.groups))throw Error('invalid cards schema');
-        cards.available=true;
+        cards.available=true;sealUpdate(data.seals); // the seal facts and queue ride this same answer; stars don't gate them
         if(revision!==state.starRevision || state.starQueues.size)return;
         cards.data=data;cards.cores=new Set(data.card_cores || []);
         for(const group of data.groups)for(const program of group.programs)cards.byCore.set(program.core,program);
@@ -1172,7 +1177,8 @@
         clearTimeout(popup.timer);popup.timer=setTimeout(()=>paintProgramCards(),250);return;
       }
       const readOnly=popup.readOnly || !!state.archive,groups=popup.core?[{key:'single',programs:[cards.byCore.get(popup.core)].filter(Boolean)}]:cards.data?.groups || [];
-      const shown=JSON.stringify([groups,[...popup.expanded],[...cards.pending],popup.error,readOnly]);
+      const seals=state.seals.data,shown=JSON.stringify([groups,[...popup.expanded],[...cards.pending],popup.error,readOnly,
+        seals?[seals.sealed,seals.reopened,seals.queue?.paused,seals.queue?.entries,[...state.seals.pending]]:null]); // not the queue's as_of
       const body=overlay.querySelector('.program-cards-body'),top=overlay.querySelector('.program-cards-top');
       if(shown===popup.shown){const stamp=top.querySelector('.program-cards-asof');if(stamp)stamp.textContent='as of '+(clock(cards.data?.as_of) || 'now');return;}popup.shown=shown;
       const oldTop=body.scrollTop,edge=body.getBoundingClientRect().top;
@@ -1189,7 +1195,14 @@
         const cores=(groups.find(g=>g.key==='forgettable')?.programs || []).map(p=>p.core);
         if(!readOnly && cores.length){const clear=cardButton('Clear all '+cores.length+' forgettable','program-cards-clear-all',()=>void changeProgramCards('clear',cores));
           clear.disabled=cores.some(core=>cards.pending.has(core));top.append(clear);}
+        // One Seal all batch of exactly the rendered forgettable cores not already sealed or on their way.
+        const sealable=cores.filter(core=>{const facts=sealFacts(core);return facts && !facts.sealed && !facts.active;});
+        if(!readOnly && sealable.length){const all=cardButton('Seal & clear all '+sealable.length,'program-cards-seal-all',
+          ()=>void sealPost({action:'seal',via:SEAL_VIA,batch:true,items:sealable.map(core=>({core,outcome:'auto',clear_star:true}))},sealable));
+          all.title='Seal each of these finished programs (completed when its card says done with nothing owed) and clear its star';
+          all.disabled=sealable.some(core=>cards.pending.has(core) || state.seals.pending.has(core));top.append(all);}
       }
+      const paused=readOnly?null:sealPausedBar();if(paused)top.append(paused);
       top.append(element('span','as of '+(clock(cards.data?.as_of) || 'now'),'program-cards-asof'));
       const fragment=doc.createDocumentFragment();
       for(const group of groups) {
@@ -1204,6 +1217,7 @@
           const name=cardButton((collapsed?'▸ ':'')+program.title,'program-card-name',()=>{if(popup.expanded.has(program.core))popup.expanded.delete(program.core);else popup.expanded.add(program.core);paintProgramCards(true);});
           name.setAttribute('aria-expanded',String(!collapsed));name.title=program.root;head.append(name);card.append(head);
           card.append(element('div',readOnly?'Current card · not an archived snapshot':CARD_GROUP_NAMES[program.group]+' · '+program.reason+(program.starred===false?' · Not starred':''),'program-card-status'));
+          const sealLine=sealControl(program.core,'line',program);if(sealLine)card.append(sealLine);
           const content=element('div',undefined,'program-card-content');
           const part=(label,value,caption)=>{const block=element('section',undefined,'program-card-part');block.append(element('h3',label));
             if(caption)block.append(element('div',caption,'program-card-stamp'));block.append(element('div',value,'program-card-text'));content.append(block);};
@@ -1220,6 +1234,7 @@
             button.dataset.cardAction=action;button.dataset.core=program.core;button.disabled=cards.pending.has(program.core);
             if(action==='keep')button.setAttribute('aria-pressed',String(program.mark==='keep'));actions.append(button);
           }
+          if(!readOnly)actions.append(...sealControl(program.core,'card',program));
           if(!readOnly)card.append(actions);grid.append(card);
         }
         section.append(grid);fragment.append(section);
@@ -1234,7 +1249,7 @@
     async function changeProgramCards(action,cores,cleared=null) {
       if(state.archive)return;
       const cards=state.cards,keys=cores.map(core=>'program:'+core),revision=++state.starRevision;
-      const previous=new Map(keys.map(key=>[key,state.stars[key]]));
+      const previous=new Map(keys.map(key=>[key,state.stars[key]])),cardUndo=action==='restore' && cards.undo.includes(cleared); // not a seal's Undo
       for(const key of keys)state.starVersions.set(key,revision);
       for(const core of cores)cards.pending.add(core);paintProgramCards(true);
       const keep=action==='keep' && state.stars[keys[0]]?.mark!=='keep';
@@ -1254,7 +1269,7 @@
       } finally {
         for(const key of keys)if(state.starQueues.get(key)===write)state.starQueues.delete(key);
         for(const core of cores)if(state.starVersions.get('program:'+core)===revision)cards.pending.delete(core);
-        if(action==='restore')cards.undoBusy=false;paintCardUndo();paintProgramCards(true);inventory();
+        if(cardUndo)cards.undoBusy=false;paintCardUndo();paintProgramCards(true);inventory();
         await loadProgramCards(true);void list();void ocList();
       }
     }
@@ -1262,7 +1277,164 @@
       $('program-card-undo')?.remove();const cards=state.cards,cleared=cards.undo.at(-1);if(state.archive || !cleared)return;
       const toast=element('div',undefined,'program-card-undo');toast.id='program-card-undo';toast.setAttribute('role','status');
       const undo=cardButton('Undo','program-card-undo-button',()=>{if(state.archive || cards.undoBusy)return;cards.undoBusy=true;undo.disabled=true;void changeProgramCards('restore',cleared.map(p=>p.core),cleared);});
-      undo.disabled=cards.undoBusy;toast.append(element('span','Cleared '+cleared.length+' star'+(cleared.length===1?'':'s')),undo);doc.body.append(toast);
+      undo.disabled=cards.undoBusy;toast.append(element('span','Cleared '+cleared.length+' star'+(cleared.length===1?'':'s')),undo);toastStack().append(toast);
+    }
+    // The one bottom-centre stack for the card Undo and the seal toasts, so they never cover each other.
+    function toastStack() {
+      let stack=$('program-toasts');
+      if(!stack){stack=element('div',undefined,'program-toasts');stack.id='program-toasts';doc.body.append(stack);}
+      return stack;
+    }
+    // ------------------------------------------------------------- sealing from the app
+    // The seal facts (the index's sealed and reopened programs) and the one server queue ride the ten-second cards answer
+    // as `seals`; a press posts /api/program-seal and the server's queue runs the seal script. No poll of its own.
+    const SEAL_VIA=sidebarOnly?'app:phone':'app:desktop';
+    const sealDay=ms=>new Date(ms).toLocaleDateString('en-US',{month:'short',day:'numeric'});
+    // A card that says finished with nothing owed (the one rule's `completed` half; the script checks it again at the press).
+    const cardDone=program=>program?.result?.state==='done' && !!program.owed && !program.owed.items?.length;
+    // One program's seal facts: sealed now (its index entry), reopened, its queued/running entry and its refusal rows.
+    function sealFacts(core) {
+      const seals=state.seals.data;if(!seals)return null;
+      const entries=(seals.queue?.entries || []).filter(e=>e.core===core);
+      return {sealed:seals.sealed[core] || null,reopened:seals.reopened.includes(core),
+        active:entries.findLast(e=>e.state==='queued' || e.state==='running') || null,
+        problems:entries.filter(e=>e.state==='refused' || e.state==='uncertain')};
+    }
+    // @beacon[
+    //   id=opc-pane@sealControl,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The one seal control of a program: its row's ⋯ items (Seal / Seal again / Seal and accept / Unseal), its 📇 card's buttons (Seal & clear, or Accept it / Just stop it with Owed lines) and its line (🔒 sealed marker, Queued + Cancel or Sealing…, refusal rows with ✕). Presses are live only (never in 📦 History) and need the server's running queue; nothing at all without its seals block.,
+    // ]
+    function sealControl(core,place,program=state.cards.byCore.get(core)) {
+      // Presses need the live list and a running server queue; the marker shows either way.
+      const facts=sealFacts(core),seals=state.seals,live=!state.archive && !!seals.data?.queue;if(!facts)return place==='line'?null:[];
+      const press=(label,cls,action,title)=>{
+        const button=cardButton(label,cls,action);button.dataset.sealAction=cls;button.dataset.core=core;button.disabled=seals.pending.has(core);
+        if(place==='menu')button.dataset.menuLabel=label;if(place==='card')button.dataset.cardAction=cls;if(title)button.title=title;return button;
+      };
+      const seal=(outcome,clear=false)=>()=>void sealPost({action:'seal',via:SEAL_VIA,items:[{core,outcome,clear_star:clear}]},[core]);
+      const unseal=()=>void sealPost({action:'unseal',via:SEAL_VIA,cores:[core]},[core]);
+      if(place==='menu') {
+        if(!live || facts.active)return [];
+        if(facts.sealed)return [press('🔓 Unseal','program-unseal',unseal,'Reopen this program: it can be resumed again, and its conversations no longer trim')];
+        return [press(facts.reopened?'🔒 Seal again':'🔒 Seal','program-seal',seal('stopped'),'Seal it as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on'),
+          cardDone(program)?press('✓ Seal and accept','program-seal-accept',seal('completed'),'Seal it as completed: its card says done with nothing owed'):null].filter(Boolean);
+      }
+      if(place==='card') {
+        if(!live || facts.active || facts.sealed)return [];
+        if(program?.owed?.items?.length)return [press('Accept it','program-card-accept',seal('completed',true),'Seal it as completed and clear its star'),
+          press('Just stop it','program-card-stop',seal('stopped',true),'Seal it as stopped and clear its star')];
+        return [press('Seal & clear','program-card-seal',seal('auto',true),'Seal it (completed when its card says done with nothing owed, else stopped) and clear its star')];
+      }
+      // The line, outside the row's tap target: the marker, then (live only) the press on its way and any refusal.
+      const line=element('div',undefined,'program-seal-line');line.dataset.core=core;
+      if(facts.sealed) {
+        const at=facts.sealed.sealed_at; // epoch milliseconds, from the seal index
+        // 🗄️ record archived joins here once piece 3's status scan reaches the browser (its row's archived: true).
+        line.append(element('span',['🔒 sealed'+(at?' '+sealDay(at):''),facts.sealed.outcome,at?'trims from '+sealDay(at+SEAL_TRIM_MS):null].filter(Boolean).join(' · '),'program-seal-marker'));
+      }
+      const active=live && facts.active;
+      if(active) {
+        const row=element('span',undefined,'program-seal-progress'),reopen=active.action==='reopen';
+        row.append(element('span',active.state==='running'?(reopen?'Unsealing…':'Sealing…'):(reopen?'Unseal queued':'Queued'),'program-seal-state'));
+        if(active.message)row.append(element('span',active.message,'program-seal-message'));
+        if(active.state==='queued')row.append(press('Cancel','program-seal-cancel',()=>void sealPost({action:'cancel',ids:[active.id]},[core]),'Take this press back before it starts'));
+        line.append(row);
+      }
+      for(const e of live?facts.problems:[]) {
+        const row=element('span',undefined,'program-seal-refusal');
+        row.append(element('span',e.message || (e.state==='uncertain'?'Couldn’t confirm the seal.':'The seal was refused.'),'program-seal-message'),
+          press('✕','program-seal-dismiss',()=>void sealPost({action:'dismiss',ids:[e.id]},[core]),'Dismiss this row'));
+        line.append(row);
+      }
+      return line.children.length?line:null;
+    }
+    // Every seal write: one same-origin POST to the queue, whose answer carries the same seals block as the cards answer.
+    async function sealPost(body,cores=[]) {
+      if(state.archive)return null;
+      const seals=state.seals;for(const core of cores)seals.pending.add(core);sealRepaint();
+      try {
+        const data=await json('/api/program-seal',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({schemaVersion:1,...body})},Infinity);
+        if(data?.schemaVersion!==1)throw Error('invalid seal schema');
+        sealUpdate(data);return data;
+      } catch(e) {notice('Seal request was not saved: '+e.message,true);return null;}
+      finally {for(const core of cores)seals.pending.delete(core);sealRepaint();}
+    }
+    function sealRepaint() {paintProgramCards(true);inventory();}
+    // The seals block (cards answer or a seal POST): keep it, toast this device's newly finished presses once (a Seal all
+    // once, when all of it has finished), re-read stars a seal cleared, and refresh the paused bar. A server without the
+    // block shows no seal control.
+    function sealUpdate(block) {
+      const seals=state.seals;
+      if(!block || !block.sealed || typeof block.sealed!=='object' || !Array.isArray(block.reopened)){seals.data=null;paintSealPaused();return;}
+      seals.data={sealed:block.sealed,reopened:block.reopened,queue:block.queue || null}; // null: the server's queue isn't running
+      const entries=seals.data.queue?.entries || [],open=e=>e.state==='queued' || e.state==='running',now=Date.now()/1000,fresh=new Map();let stars=false;
+      for(const e of entries) {
+        if(open(e) || seals.seen.has(e.id) || e.batch && entries.some(x=>x.batch===e.batch && open(x)))continue;
+        seals.seen.add(e.id);
+        if(e.state==='done' && e.reply?.star)stars=true;
+        if(e.state==='done' && e.via===SEAL_VIA && now-(e.ended_at || 0)<SEAL_TOAST_FRESH)fresh.set(e.batch || e.id,[...(fresh.get(e.batch || e.id) || []),e]);
+      }
+      if(seals.seen.size>SEAL_SEEN_MAX)seals.seen=new Set([...seals.seen].slice(-SEAL_SEEN_MAX));
+      if(fresh.size){storeList(SEAL_SEEN,[...seals.seen]);for(const [key,done] of fresh)seals.toasts.push(sealToast(key,done));}
+      if(stars)void loadStars();
+      paintSealPaused();paintSealToasts();
+    }
+    // One toast's words: Sealed (stopped) · trims in 7 days (with Undo), Unsealed (the reply's own words), or a Seal all's count.
+    function sealToast(key,done) {
+      const reply=e=>e.reply || {},first=done[0],undoable=done.filter(e=>e.action==='seal' && SEAL_UNDOABLE.has(reply(e).result));
+      const name=state.cards.byCore.get(first.core)?.title || state.tree?.programs?.find(p=>p.core===first.core)?.title || first.core;
+      if(first.action==='reopen')return {key,name:done.length===1?name:'',text:done.length===1?reply(first).message || 'Unsealed':'Unsealed '+done.length,undo:[]};
+      if(!undoable.length)return {key,name:done.length===1?name:'',text:done.length===1?first.message || reply(first).message || 'Already sealed':done.length+' already sealed',undo:[]};
+      const outcome=e=>reply(e).outcome || e.outcome,count=what=>undoable.filter(e=>outcome(e)===what).length;
+      const text=done.length===1?'Sealed ('+outcome(first)+') · trims in 7 days':
+        'Sealed '+undoable.length+' ('+[['completed',count('completed')],['stopped',count('stopped')]].filter(([,n])=>n).map(([w,n])=>n+' '+w).join(', ')+') · trims in 7 days';
+      // An unfinished program (no Result saying done) may have legs still to come: say what the seal does to them.
+      const more=done.length===1 && outcome(first)==='stopped' && state.cards.byCore.get(first.core)?.result?.state!=='done'?'If it has more legs, they won’t start until you Unseal.':'';
+      return {key,name:done.length===1?name:'',text,more,undo:undoable};
+    }
+    // Undo: Unseal what the toast sealed (behind a seal still running), then put back each star the seal cleared.
+    async function sealUndo(toast) {
+      if(state.archive || toast.busy)return;
+      toast.busy=true;paintSealToasts();
+      const cores=toast.undo.map(e=>e.core),answer=await sealPost({action:'unseal',via:SEAL_VIA,cores},cores);
+      if(answer) {
+        state.seals.toasts=state.seals.toasts.filter(t=>t!==toast);
+        const cleared=toast.undo.filter(e=>e.reply?.star?.entry).map(e=>({...e.reply.star.entry,core:e.core}));
+        if(cleared.length)await changeProgramCards('restore',cleared.map(p=>p.core),cleared);
+      } else toast.busy=false;
+      paintSealToasts();
+    }
+    // Rebuilt only when the toasts change, so the ten-second answer never replaces an Undo under a finger.
+    function paintSealToasts() {
+      const stack=toastStack(),toasts=state.archive?[]:state.seals.toasts,shown=JSON.stringify(toasts.map(t=>[t.key,!!t.busy]));
+      if(stack.dataset.seals===shown)return;stack.dataset.seals=shown;
+      for(const node of stack.querySelectorAll('.program-seal-toast'))node.remove();
+      for(const toast of toasts) {
+        const node=element('div',undefined,'program-seal-toast');node.setAttribute('role','status');node.dataset.toast=toast.key;
+        if(toast.name)node.append(element('span',toast.name,'program-seal-toast-name'));
+        node.append(element('span',toast.text,'program-seal-toast-text'));
+        if(toast.undo.length){const undo=cardButton('Undo','program-seal-undo',()=>void sealUndo(toast));undo.disabled=!!toast.busy;node.append(undo);}
+        const close=cardButton('✕','program-seal-toast-close',()=>{state.seals.toasts=state.seals.toasts.filter(t=>t!==toast);paintSealToasts();});
+        close.setAttribute('aria-label','Close');node.append(close);
+        if(toast.more)node.append(element('span',toast.more,'program-seal-toast-more'));
+        stack.insertBefore(node,$('program-card-undo'));
+      }
+    }
+    // The queue's pause (an account refusal, two deadlines, the seals Dock unwritable): its own words and Resume.
+    function sealPausedBar() {
+      const paused=!state.archive && state.seals.data?.queue?.paused;if(!paused)return null;
+      const bar=element('div',undefined,'program-seal-paused');bar.setAttribute('role','status');
+      bar.append(element('span','⏸ '+(paused.message || 'Seals are paused.')),cardButton('Resume','program-seal-resume',()=>void sealPost({action:'resume'})));
+      return bar;
+    }
+    // One bar at the top of Programs; rebuilt only when its words change, so a tap on Resume is never rebuilt away.
+    function paintSealPaused() {
+      const old=$('sessions-seal-paused'),bar=sealPausedBar(),anchor=$('sessions-notice');
+      if(old && bar && old.dataset.message===bar.textContent)return;
+      old?.remove();if(!bar || !anchor)return;
+      bar.id='sessions-seal-paused';bar.dataset.message=bar.textContent;anchor.after(bar);
     }
     // An OpenCode tree row (an /api/opencode/programs row, or its 📦 History copy) is outlined by its own ses_ id.
     function ocSelected(id) { return (isOpenCode(state.session) || state.session?.archivedBackend==='opencode') && state.session.id===id; }
@@ -3433,7 +3605,7 @@
       //   id=opc-pane@programBlock,
       //   slice_labels=opc-pane,opc-history,
       //   kind=ast,
-      //   comment=One desktop/phone program row: stored title meters shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources. History retains read-only cards and hides program stars/showcase; live placement and program lifecycle stay unchanged.,
+      //   comment=One desktop/phone program row: stored title meters shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, and its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head). History retains read-only cards and the 🔒 marker and hides program stars/showcase and seal presses; live placement is unchanged.,
       // ]
       function programBlock(p,groupKey) {
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
@@ -3473,6 +3645,7 @@
         const rare=[shut,expand,auto,programHeading(p,head,name),starButton('program:'+p.core,true),showcaseButton('program:'+p.core),bookmarkButton('program:'+p.core)];
         if(state.cards.cores.has(p.core)) {const card=cardButton('📇','program-card-open',()=>openProgramCards(p.core));
           card.setAttribute('aria-label','Open program card');card.title='Purpose, Result and Owed · quick glance';rare.push(card);}
+        rare.push(...sealControl(p.core,'menu'));
         const meters=element('span',undefined,'program-meters');
         const count=element('span',undefined,'program-meter-count'),blocks=element('span',undefined,'program-count-blocks');
         const countBucket=1+[4,8,16,32,64].filter(edge=>p.count>=edge).length;count.dataset.bucket=String(countBucket);
@@ -3499,6 +3672,7 @@
         head.title=hover+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
         head.setAttribute('aria-expanded',String(open));head.dataset.anchor=p.key;head.classList.toggle('reveal-flash',flashing(p.key));pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
         box.append(head);
+        const sealLine=sealControl(p.core,'line');if(sealLine)box.append(sealLine); // outside the head's tap target
         if(open){const kids=element('div',undefined,'tree-children');drawLevel(kids,p.top,entry,runs);box.append(kids);}
         return box;
       }
@@ -3893,7 +4067,7 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars, session notes and bookmarks but keeps program stars Undo Pinned-only and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
+    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars, session notes and bookmarks but keeps program stars Undo Pinned-only seal toasts/paused bar and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
     // ]
     function useSource(history) {
       closeActionMenu();closeProgramCards();
@@ -3910,7 +4084,7 @@
       state.archive=history?{units:[],seen:new Set(),liveUnits,next:null,more:false,busy:false,error:null,total:null,status:null,lastSweepAt:null,abort:new AbortController()}:null;
       const pinnedOnly=$('sessions-role').querySelector('option[value="showcase"]');if(pinnedOnly){pinnedOnly.hidden=!!history;pinnedOnly.disabled=!!history;}
       for(const button of doc.querySelectorAll('.program-cards-open'))button.hidden=!!history;
-      paintCardUndo();favoritesLabel();
+      paintCardUndo();paintSealToasts();paintSealPaused();favoritesLabel();
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
       inventory();sidebarFreshness();
