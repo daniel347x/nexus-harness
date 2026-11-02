@@ -1778,6 +1778,41 @@ version (its text before its last applied Refine, or a parked result). Checks: `
 desktop's actual `app.js` refining one draft in the background while another is sent, RA&S from the background, an edit
 during Refine). Activation: a page reload (desktop and `/m`).
 
+### The banner on an older Manager (desktop and phone)
+
+An older Manager conversation looks just like the current one, so Dan could dictate to it by mistake. When the Manager
+a Send would reach is older than the current one, an amber bar right above the text box says so, naming both: **Send goes
+to Manager-Session-246. The current Manager is Manager-Session-247.** It is a warning, never a refusal: Send to the older
+Manager works exactly as before, with no confirmation and no extra tap.
+
+- **Current** is the top of Programs: `newestManagerRow` on the desktop (through `opcCurrentManager.read`), the first of
+  `state.managers` on the phone, both by `opcManagerOrder` across both backends. **Older** is a lower Manager-Session number
+  (`opcOlderManager.judge`): the current Manager and its sub-sessions (`247-a`) get no bar, a sub-session of an older primary
+  (`246-a`) does, and a name with no number is never judged.
+- **It follows Send's target, never the screen.** The desktop reads the editor's validated target and the phone the selected
+  Manager, so a live or sleeping (reconnects on Send) older Manager on either backend gets it, even with a worker on screen. No
+  bar for an older Manager opened view-only (★ Show, the phone's Read ›), an ended Manager Send cannot reconnect, 📦 History,
+  Conductors, workers, seats and helpers, or the legacy CodeNomad surface. With Programs on 📦 History the desktop has no live
+  list: the warning stands on the last word, without the button.
+- **The one tap** (`moveToCurrentManager` in `app.js`, `phoneMoveToCurrent` in `m.js`) says what it will do, and adds no Send route,
+  journal or receipt. **Send to 247** with text in the box; **Send it to 247 too** with an empty box and a Send just delivered to
+  this Manager from this device (from the Send journals: its newest, under 30 minutes old, never carried across before, with
+  a line naming it); **Go to 247** with neither. It selects the current Manager by its row's own path (`openManagerRow`; the
+  phone's `selectManager`), then calls the ordinary Send. Just-sent text becomes a draft of its own first (`drafts.stage`, the
+  reply view's way), so a stopped Send keeps it on a chip; an unsent draft keeps its colour and clears on its own receipt.
+- **Nothing is offered while a Send, Refine, control or selection is on its way:** a Send's text stays in its draft until
+  its receipt, so moving it then would send it twice. A second tap is nothing (`state.managerMove`), and the desktop revokes
+  the older target at the tap, so a stray Send cannot land there during the selection's moment. Any stop keeps the words and says
+  so; text edited while moving is not sent.
+- **It undoes nothing:** the older Manager already has a just-sent message and may be acting on it; the line says it keeps it.
+- **Phone:** the bar sits in the composer, above the draft chips, so it shows under every view and above the maximized box.
+  Its button acts on the touch's lift (`LIFT_CONTROLS`, with the action row) and keeps the keyboard up. **Desktop:** in the
+  dictation column, above the draft chips; a column under 420 px uses the short numbers, and the button drops under the words.
+
+Code: `static/older-manager.js` (the decisions and the paint), `older-manager.css`, `olderManagerView`/`renderOlderManager`
+(`app.js`), `olderView`/`renderOlder` (`m.js`), `currentManager`/`openCurrentManager` (`sessions.js`). Activation: a page reload.
+Checks: `older-manager.test.cjs`, and the `older-manager` and `phone-older-manager` suites.
+
 ### Claude accounts: new-work default and separate full restart
 
 **Use ‹label› for new work** changes only the default for new native generations, immediately,

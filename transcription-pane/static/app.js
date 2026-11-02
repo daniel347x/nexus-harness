@@ -39,6 +39,8 @@ const K = {
   claudeLaunch: 'pane_claude_launch_v1',
   managerTarget: 'pane_manager_target_v1',
   managerDraft: 'pane_manager_draft_v1',
+  // The Sends the older-Manager banner already carried across (older-manager.js movedStore).
+  olderMoved: 'pane_older_moved_v1',
   // A bad journal's export-and-clear: the exported copy (when it fits) and the recorded disposition.
   claudeJournalQuarantine: 'pane_claude_journal_quarantine_v1',
   claudeJournalDisposition: 'pane_claude_journal_disposition_v1',
@@ -227,6 +229,7 @@ const state = {
   claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null,
   claudeLaunch: null, claudeReconnectRefusal: null,
   ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
+  managerMove: null,
 };
 // Several drafts (drafts.js, mounted by wire()): the box shows the active one; each Refine and Send keeps the draft it
 // started on. null without drafts.js (the offline fixtures, an older page): one box, exactly as before.
@@ -932,9 +935,101 @@ function paintSendCue() {
 }
 function sendCueDelivered() { sendCueFor()?.delivered(); }
 
+// ---------------------------------------------------------------- The banner on an older Manager (older-manager.js)
+// The sessions frame answers for the current Manager: Programs' own order, across both backends.
+function currentManagerFrame() {
+  try { return $('claude-sessions-frame')?.contentWindow?.opcCurrentManager || null; } catch (_) { return null; }
+}
+let lastCurrentManager = null, olderMovedSends = null;
+function olderMoved() {
+  return olderMovedSends ||= opcOlderManager.movedStore(() => ls.get(K.olderMoved), value => ls.set(K.olderMoved, value));
+}
+// This Manager's newest Send from this page, from the Send journals themselves: delivered, or not yet; {id, text, at, delivered}.
+function justSentTo(oc, t) {
+  if (oc) {
+    const api = openCodeManagerApi(), r = api.entries('send', oc).at(-1);
+    return r ? {id: r.operationId, text: r.intent.submitted, at: r.createdAt, delivered: !r.releasedAt && api.acknowledged(r)} : null;
+  }
+  rememberClaudeJournals();
+  const op = [...state.claudeSends.values()].filter(x => x?.target?.executionId === t.executionId).sort((a, b) => (b.at || 0) - (a.at || 0))[0];
+  return op ? {id: op.messageUuid, text: op.submitted, at: op.at, delivered: !op.refused && !op.released && !op.receipt?.cancelled && !!(op.acknowledged || op.receipt?.completed)} : null;
+}
+// @beacon[
+//   id=opc-pane@olderManagerView,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The older-Manager banner's facts, read only: it follows Send's own validated target (a live or reconnectable Claude Manager, or an OpenCode Manager), never the conversation on screen, so a ★ view-only open, a worker on screen, an ended Manager, 📦 History and the legacy CodeNomad surface get none. The current Manager comes from the sessions frame; Programs on 📦 History keeps the last word, without the move. Nothing is offered while a Send, Refine, control or selection is on its way; just-sent text comes from the Send journals and only with drafts, where a stopped Send keeps it.,
+// ]
+function olderManagerView() {
+  const lib = globalThis.opcOlderManager, oc = state.ocManagerTarget, t = state.claudeTarget;
+  if (!lib || state.backend !== 'claude' || (!oc && !isClaudeManager() && !reconnectableManager())) return null;
+  const read = currentManagerFrame()?.read(oc ? {sessionId: oc.sessionId} : {executionId: t.executionId}) || null;
+  if (read) lastCurrentManager = read;
+  const info = read || (lastCurrentManager && {...lastCurrentManager, sendable: false, targetNames: null});
+  const verdict = info && lib.judge(managerOrder(), info.targetNames || [oc ? state.ocManager?.title : t.title], info.names);
+  if (!verdict) return null;
+  const active = drafts ? drafts.activeId() : null, draft = $('transcript').value;
+  let unresolved = true, sent = null;
+  try {
+    unresolved = !!(oc ? openCodeManagerApi().pending(oc) : pendingConversationSend(t));
+    if (drafts && !draft.trim()) sent = justSentTo(oc, t);
+  } catch (_) { /* an unreadable journal offers nothing; its own warning stands */ }
+  const busy = unresolved || !!(state.sending || state.refineAbort || jobs.size || state.claudeControlSending || state.targetValidationAbort || state.claudePendingSelection || drafts?.live(active)?.mark === 'sending');
+  return {verdict, info, choice: lib.offer({draft, busy, sent, moved: olderMoved()})};
+}
+function renderOlderManager() {
+  const lib = globalThis.opcOlderManager, node = $('older-manager');
+  if (!lib || !node) return;
+  // Under this width the full names take more lines than the warning is worth; the numbers say it.
+  const compact = ($('dictation-area')?.clientWidth || 0) < 420;
+  if (state.managerMove) { lib.paint(node, lib.words(state.managerMove, null, {compact, moving: true})); return; }
+  const view = olderManagerView();
+  lib.paint(node, view && lib.words(view.verdict, view.info.sendable ? view.choice : null, {compact}));
+}
+const MANAGER_MOVE_MS = 20000;  // past the frame's own target action: its 1.5 s discovery and 13 s ACK wait
+async function currentManagerSelected(info) {
+  const end = Date.now() + MANAGER_MOVE_MS;
+  const there = () => !state.targetValidationAbort && !state.claudePendingSelection && (info.backend === 'opencode' ? state.ocManagerTarget?.sessionId === info.id :
+    !state.ocManagerTarget && state.claudeTarget?.executionId === info.id && (isClaudeManager() || reconnectableManager()));
+  while (!there()) {
+    if (Date.now() >= end) throw new Error('its selection did not finish');
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+// @beacon[
+//   id=opc-pane@moveToCurrentManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The older-Manager banner's one tap: selects the current Manager through its row's own path (the sessions frame's openCurrentManager), revoking the older target at once so no Send lands there meanwhile, waits for the editor's validated target, then the ordinary send() of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, and any stop keeps the words and says so. It undoes nothing the older Manager already received.,
+// ]
+async function moveToCurrentManager() {
+  const view = state.managerMove ? null : olderManagerView();
+  if (!view?.choice || !view.info.sendable) return;
+  const {choice, info, verdict} = view;
+  let id = drafts ? drafts.activeId() : null, staged = null;
+  state.managerMove = verdict; renderOlderManager();
+  try {
+    if (choice.kind === 'sent') { staged = drafts.stage(choice.text); id = staged.id; olderMoved().add(choice.id); }
+    const text = choice.kind === 'go' ? null : draftText(id);
+    if (!currentManagerFrame()?.open(info.id)) throw new Error('it could not be opened');
+    revokeManagerAuthority();
+    await currentManagerSelected(info);
+    if (choice.kind === 'go') return;
+    if (draftText(id) !== text) throw new Error('the text changed while moving');
+    await send(id);
+  } catch (e) {
+    if (staged) drafts.mark(staged.id, 'failed', 'Not sent: ' + e.message);
+    status('Not moved to Manager-Session-' + verdict.current + ': ' + e.message + ' · your words are kept', 'err');
+  } finally {
+    state.managerMove = null; renderOlderManager();
+    if (!globalThis.opcReply?.isOpen?.()) $('transcript').focus({preventScroll: true});
+  }
+}
+
 function renderTarget() {
   const native = state.backend === 'claude';
   paintSendCue();
+  if (globalThis.opcOlderManager) renderOlderManager();
   renderClaudeLayout(native);
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
@@ -3090,6 +3185,7 @@ function wire() {
       if (box.value !== d.text) { box.value = d.text; draftChanged(); saveDraft(); }
       opcDrafts.mount($('drafts'), drafts, {pick: switchDraft, add: () => switchDraft(null), act: (kind, id) => void draftAction(kind, id)});
       drafts.onChange(what => { if (what === 'sync' && drafts.activeId() !== shownDraft) showActiveDraft(); else paintDraftBox(); });
+      drafts.onChange(renderOlderManager);
       globalThis.addEventListener?.('storage', e => drafts?.sync(e));
       paintDraftBox();
     } catch (e) { drafts = null; $('drafts').hidden = true; status('drafts unavailable (' + e.message + '); the box keeps one draft as before', 'err'); }
@@ -3109,9 +3205,10 @@ function wire() {
     },
     focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));
-  box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
+  box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); renderOlderManager(); });
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;
+  if ($('older-manager-move')) $('older-manager-move').onclick = () => void moveToCurrentManager();
   if ($('refine-send-btn')) {
     $('refine-send-btn').onclick = () => state.refineAbort ? refineAndSend() : setRasMenu($('ras-menu').hidden);
     for (const [id, passage] of [['ras-refine', 'refine'], ['ras-break', 'break']])
@@ -3225,6 +3322,7 @@ recheckClaudeSettings = paneActivity('control', recheckClaudeSettings);
 launchNewManager = paneActivity('launch', launchNewManager);
 sendOpening = paneActivity('send', sendOpening);
 sendOpeningOpenCode = paneActivity('send', sendOpeningOpenCode);
+moveToCurrentManager = paneActivity('send', moveToCurrentManager);
 resolveClaudeIncident = paneActivity('resolve', resolveClaudeIncident);
 
 async function main() {

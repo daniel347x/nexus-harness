@@ -340,7 +340,7 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop conversation ribbon names the viewed session beside its context pie, with event/read age and context/as-of but no activity words or background count. With nothing selected it offers newestManagerRow (Programs' own order) through the deliberate Manager-row open path; its native button stays mounted through repaints. Selected status and warnings are unchanged; phone Chat stays separate.,
+    //   comment=Desktop conversation ribbon names the viewed session beside its context pie, with event/read age and context/as-of but no activity words or background count. With nothing selected it offers newestManagerRow (Programs' own order) through the deliberate Manager-row open path (openManagerRow); its native button stays mounted through repaints. Selected status and warnings are unchanged; phone Chat stays separate.,
     // ]
     function activity(now=Date.now()) {
       haltBanner(now);
@@ -354,7 +354,7 @@
         let button=$('history-manager-offer');
         if(!button){button=element('button');button.id='history-manager-offer';button.type='button';banner.replaceChildren(button);}
         text(button,'Click here to select '+(isOpenCode(offered)?offered.title:displayName(offered)));
-        button.onclick=()=>deliberateOpen(()=>{showPane('conversation');if(isOpenCode(offered))void openOpenCode(offered);else void browse(offered);});
+        button.onclick=()=>openManagerRow(offered);
         banner.dataset.state='unknown';banner.dataset.context='none';
         banner.title='No conversation selected. Open this Manager and select it as the validated Send / Refine target, just like its row in Programs.';
         contextGauge();return;
@@ -1519,6 +1519,27 @@
       const key=r=>({names:managerNames(r),created:r.createdAt,id:identityOf(r)}),compare=globalThis.opcManagerOrder?.compare;
       rows.sort((a,b)=>compare?compare(key(a),key(b)):(b.createdAt || 0)-(a.createdAt || 0));
       return state.fallbackManager=rows[0] || null;
+    }
+    // One Manager's conversation opened and selected, as a deliberate click on its row does: the validated Send / Refine path.
+    function openManagerRow(row) { deliberateOpen(()=>{showPane('conversation');if(isOpenCode(row))void openOpenCode(row);else void browse(row);}); }
+    // @beacon[
+    //   id=opc-pane@currentManager,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=The editor's question for its older-Manager banner: the current Manager by Programs' own order (newestManagerRow: both backends, never reconnect's writable-first newestManager), whether it can take a Send, and the names of the Manager the editor targets when it is listed. Read-only; null while the list knows no Manager, or on 📦 History, which has no live list.,
+    // ]
+    function currentManager(target) {
+      const row=newestManagerRow();if(!row)return null;
+      const same=r=>isOpenCode(r)?r.id===target?.sessionId:!!target?.executionId && r.executionId===target.executionId;
+      const listed=[...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])].find(same);
+      return {id:isOpenCode(row)?row.id:row.executionId,backend:isOpenCode(row)?'opencode':'claude',names:managerNames(row),
+        sendable:isOpenCode(row) || row.source==='host' && (!ended(row) || reconnectable(row)),targetNames:listed?managerNames(listed):null};
+    }
+    // The banner's tap: that same Manager, if it still is the current one, through its row's own path.
+    function openCurrentManager(id) {
+      const row=newestManagerRow();
+      if(!row || (isOpenCode(row)?row.id:row.executionId)!==id)return false;
+      openManagerRow(row);return true;
     }
     // The top group is a browsing preference, never the editor's Send target. Explicit Manager choices
     // stick until another Manager is chosen; with none, the newest Manager's family stands in.
@@ -6735,7 +6756,7 @@
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,
-      compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey};
+      compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
@@ -6747,13 +6768,15 @@
       selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,managerNames:()=>(history.state.managerNames || []).map(names=>[...names])});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
-    // session shown in the list (View stays on screen), a conversation turn shown again; the editor around this frame
+    // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the
+    // editor's older-Manager banner; the editor around this frame
     // opens handles in View here, tells it when its 📄 View or ★ Starred pane toggle changed (changed), and asks for the inspector's
     // held call's turn (turnOf) and ☆ star (starOf).
     if(document.body?.dataset?.view!=='programs') {
       globalThis.opcProgramPosition=(handle,active)=>history.positionWhenReady(handle,active);
       globalThis.opcRevealSession=key=>history.revealInList(key);
       globalThis.opcShowTurn=turn=>history.showTurn(turn);
+      globalThis.opcCurrentManager=Object.freeze({read:history.currentManager,open:history.openCurrentManager});
       globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
         changed:()=>{history.viewChanged();history.starsChanged();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef)});
     }

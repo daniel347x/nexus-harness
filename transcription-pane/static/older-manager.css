@@ -1,0 +1,19 @@
+/* The warning on an older Manager, right above the text box (older-manager.js), desktop and phone: the conversation bar's
+   rounded box in amber, so it reads apart from the blue offer and the draft colours. It takes its own line; nothing moves
+   into it, and a page without this file still honours [hidden]. */
+.older-manager { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 4px 5px 4px 10px; border: 1px solid #e8a93a; border-radius: 6px;
+  background: #3d2b08; color: #ffe2a6; font-size: 14px; line-height: 1.3; }
+.older-manager[hidden] { display: none; }
+/* Beside the button where they fit, else the button drops under them (a narrow dictation column). */
+.older-words { flex: 1 1 190px; min-width: 0; overflow-wrap: anywhere; }
+.older-line { font-weight: 600; }
+.older-line::before { content: '⚠ '; }
+.older-note { display: block; font-size: 12.5px; color: #f2d290; }
+.older-note[hidden] { display: none; }
+.older-move { flex: none; max-width: 100%; margin-left: auto; min-height: 34px; padding: 4px 12px; border: 0; border-radius: 5px; background: #e8a93a; color: #1d1404;
+  font: inherit; font-weight: 700; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.older-move[hidden] { display: none; }
+.older-move:hover:not(:disabled) { background: #f4bf5f; }
+.older-move:focus-visible { outline: 2px solid #fff; outline-offset: -3px; }
+/* A thumb's target on the phone. */
+#m-older .older-move { min-height: 40px; padding: 4px 10px; }
