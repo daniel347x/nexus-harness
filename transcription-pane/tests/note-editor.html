@@ -82,6 +82,12 @@
     E.open({title:'t',text:'',key:'session:test:keys',save:keySaver});type('not by these');const notSaved=keySaves.length;
     pressKey({key:'F4',ctrlKey:true});pressKey({key:'F4',altKey:true});pressKey({key:'F11'});await sleep(10);
     check('Ctrl+F4, Alt+F4 and plain F11 are not Save and reach the page as ever',keySaves.length===notSaved&&!!editor()&&pageSend===3);
+    let pageRefine=0;const onRefine=e=>{if(e.altKey&&/^r$/i.test(e.key))pageRefine++;};document.addEventListener('keydown',onRefine);
+    pressKey({key:'r',altKey:true});pressKey({key:'R',altKey:true,shiftKey:true});await sleep(10);
+    check('Alt+R and Alt+Shift+R are heard first: neither reaches the page\'s Refine, nothing saves, the window stays',pageRefine===0&&keySaves.length===notSaved&&!!editor());
+    pressKey({key:'r',altKey:true,ctrlKey:true});await sleep(10);
+    check('Ctrl+Alt+R is not the window\'s Refine and reaches the page as ever',pageRefine===1);
+    document.removeEventListener('keydown',onRefine);
     tap($('.opc-note-cancel'));
     let holdSave;keyAnswer=()=>new Promise(r=>{holdSave=r;});
     E.open({title:'t',text:'',key:'session:test:keys',save:keySaver});type('held');const heldBefore=keySaves.length;pressKey({key:'F4'});pressKey({key:'F4'});await sleep(5);

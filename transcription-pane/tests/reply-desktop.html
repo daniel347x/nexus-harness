@@ -86,6 +86,20 @@
     }
     e.key({key:'F4'});await e.settle();
     check('with the Edit Note window closed, F4 is the main box\'s Send again',e.probe.posts.at(-1)?.submitted==='HIDDEN MAIN DRAFT'&&e.main.value==='');
+    // ---- Alt+R in the Edit Note window on the page refines the note on screen, never the draft under it
+    e=await editor();e.draft('HIDDEN MAIN DRAFT');
+    for(const [name,init] of [['Alt+R',{key:'r',altKey:true}],['Alt+Shift+R',{key:'R',altKey:true,shiftKey:true}]]){
+      e.w.opcNoteEditor.open({title:'Note',text:'',key:'session:desktop:refine',save:async()=>true});
+      const noteBox=e.d.querySelector('.opc-note-editor textarea');noteBox.value='Note words.';noteBox.dispatchEvent(new e.w.Event('input',{bubbles:true}));
+      const noteAsks=e.probe.models.length;e.key(init);await sleep(60);
+      const noteBody=JSON.stringify(e.probe.models[noteAsks]?.body||'');
+      check(name+' in the Edit Note window refines the note; the hidden draft goes to no model',e.probe.models.length===noteAsks+1&&noteBody.includes('Note words.')&&!noteBody.includes('HIDDEN MAIN DRAFT'));
+      e.probe.models[noteAsks]?.resolve('Refined note.');await sleep(20);
+      check(name+'\'s result lands in the note, the main box untouched',noteBox.value==='Refined note.'&&e.main.value==='HIDDEN MAIN DRAFT');
+      e.d.querySelector('.opc-note-cancel').click();await sleep(5);
+    }
+    const pageKey=new e.w.KeyboardEvent('keydown',{key:'r',altKey:true,bubbles:true,cancelable:true,composed:true});e.main.dispatchEvent(pageKey);
+    check('with the Edit Note window closed, Alt+R reaches the main box\'s Refine again (this fixture stops it short of the provider)',pageKey.defaultPrevented);
     // ---- the focus: the box under the view never takes it, and has it back when the view closes
     e=await editor();e.draft('MAIN CARET HERE');e.main.setSelectionRange(5,10);e.w.openTurn();
     check('the view has the focus',e.d.activeElement===e.$('textarea'));
