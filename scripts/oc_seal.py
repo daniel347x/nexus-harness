@@ -26,11 +26,14 @@ THE CLI CONTRACT (locked; docs/session-history.md § *The seal script's interfac
   --reopen     Unseal: the seal note goes to `state: reopened` plus a transition, then a reopen index line.
   --root-missing  Manager only: the root is in neither Workflowy nor any archive; the seal note goes into the seals
                Dock, composed from History's facts. Refused with `--via app:*`.
-  --unsealed   list unsealed programs with their status; `--under` keeps those whose root sits beneath one of the
-               given handles (Manager Session Docks), and warns when the seals Dock sits beneath one. `--seal-notes`
+  --unsealed   list unsealed programs with their status; `--under` keeps those whose root sits beneath any one of the
+               given handles (a union, not a range: every session Dock of a block, or one container holding exactly
+               the block), and warns when the seals Dock sits beneath one. `--seal-notes`
                also checks every sealed program's seal note (the Manager App's hourly check: missing, lost, archived).
-  --json       one JSON object on stdout; the human transcript goes to stderr.
-  --dry-run    Manager only: print the seal, write nothing.
+  --json       exactly one JSON object on stdout, whatever happens (an unexpected error is a refusal, never a
+               traceback in its place); the human transcript goes to stderr.
+  --dry-run    Manager only: print what would be written (a new seal, Finish, Seal again, Unseal, a ★ to clear),
+               write nothing on any path.
 
 JSON reply (seal and reopen; schema 1):
     {"schema": 1, "action": "seal"|"reopen", "core": "CORE", "program": "[ap:CORE]", "via": "…", "ok": bool,
@@ -46,7 +49,7 @@ JSON reply (seal and reopen; schema 1):
           archive_child · board · star.
 JSON reply (--unsealed; schema 1): {"schema": 1, "action": "list", "ok": true, "as_of": epoch s, "programs": [status
     rows, see oc_seal_status.scan], "warnings": [...]}, plus "seal_notes": [rows, see oc_seal_status.seal_notes] with
-    --seal-notes.
+    --seal-notes. A listing that fails answers "ok": false, "programs": null and the reason in "warnings", exit 1.
 
 Refusal classes:
   running     something of the program is running or waiting (Seal only). Nothing written.
@@ -65,6 +68,8 @@ Refusal classes:
 
 Exit codes: 0 done (including already_sealed, already_open and the listing) · 1 refused, nothing written ·
 2 usage · 3 refused or failed after some writes landed (`writes` names them; pressing again finishes from there).
+A daemon that doesn't answer when the client opens: transient, "Workflowy didn't answer. Nothing written.", exit 1.
+An unexpected error: transient (exit 1) before any write, uncertain (exit 3) after one.
 
 Doctrine: Block · PROGRAM SEAL [ap:TE9FXV] (both routes: Manager-direct and the Manager App) · the Manager Sessions
 description § *Sealing a program*. It never invokes a conductor, edits `ConductorState`, fabricates a Conductor Report
@@ -82,6 +87,7 @@ import re
 import subprocess
 import sys
 import time
+import traceback
 from datetime import datetime
 from pathlib import Path
 
@@ -104,6 +110,7 @@ from oc_common import (
     today,
     verify_manager_session,
     normalize_session_id,
+    WorkflowyHTTP,
     CONFIG_SOURCE,
 )
 
@@ -306,12 +313,13 @@ class Refusal(Exception):
 class Reply:
     """The JSON reply of the locked contract, plus the human transcript (stderr with --json)."""
 
-    def __init__(self, action: str, core: str, via: str, as_json: bool):
+    def __init__(self, action: str, core: str, via: str, as_json: bool, out=None):
         self.data = {"schema": 1, "action": action, "core": core, "program": f"[ap:{core}]", "via": via,
                      "ok": False, "result": "refused", "outcome": None, "seal": None, "placement": None,
                      "root_archived": None, "writes": [], "warnings": [], "notes": [], "refusal": None,
                      "star": None, "message": ""}
         self.as_json = as_json
+        self.out = out or sys.stdout     # the real stdout: with --json, run() sends every other print to stderr
 
     def say(self, line: str) -> None:
         print(line, file=sys.stderr if self.as_json else sys.stdout, flush=True)
@@ -347,7 +355,7 @@ class Reply:
 
     def finish(self) -> int:
         if self.as_json:
-            print(json.dumps(self.data, ensure_ascii=False), flush=True)
+            print(json.dumps(self.data, ensure_ascii=False), file=self.out, flush=True)
         return self.code()
 
 
@@ -367,10 +375,45 @@ def write_class(text: str, lost: bool = False) -> str:
     return "uncertain" if lost else "transient"
 
 
+# @beacon[
+#   id=oc_seal@SealClient,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The seal scripts' Workflowy client: the stdlib Streamable-HTTP client on a fresh connection for every request, because the daemon closes an idle keep-alive connection after 5 s; nothing is ever re-sent.,
+# ]
+class SealClient(WorkflowyHTTP):
+    """WorkflowyHTTP on a fresh connection for every request. The daemon (uvicorn) closes a keep-alive connection
+    idle for 5 s, and a request sent on it fails at once ("Remote end closed connection without response"); a seal
+    idles that long during its quiescence checks. A fresh connection is not a resend: a request that may have
+    reached the daemon is never repeated (a lost reply stays `uncertain`)."""
+
+    def _post(self, body):
+        self._http.close()       # http.client opens a new connection for the next request
+        return super()._post(body)
+
+    async def __aexit__(self, *exc):
+        if self._pending:
+            await asyncio.gather(*self._pending, return_exceptions=True)
+        self._http.close()       # the session's DELETE goes out on a fresh connection too
+        await super().__aexit__(*exc)
+
+
 def client():
-    """The one Workflowy client of a run: the stdlib Streamable-HTTP client, never a retried tool call."""
-    from oc_common import WorkflowyHTTP
-    return WorkflowyHTTP()
+    """The one Workflowy client of a run: SealClient, never a retried tool call."""
+    return SealClient()
+
+
+@contextlib.asynccontextmanager
+async def connected():
+    """client(), opened. A daemon that doesn't answer the opening (refused, restarting) is Refusal('transient'):
+    nothing can have been written yet."""
+    async with contextlib.AsyncExitStack() as stack:
+        try:
+            wf = await stack.enter_async_context(client())
+        except Exception as error:  # noqa: BLE001
+            print(f"(Workflowy client: {type(error).__name__}: {str(error)[:200]})", file=sys.stderr)
+            raise Refusal("transient", "Workflowy didn't answer. Nothing written.") from error
+        yield wf
 
 
 @contextlib.asynccontextmanager
@@ -773,11 +816,11 @@ async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | N
 #   id=oc_seal@run_seal,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Seal under the per-program lock: read the root by handle (archived answered) and every existing seal; finish, seal again or refuse a conflict; check quiescence live; capture under the root and switch to the seals Dock on archived_node_read_only at the capture or the pointer; then pointer, index line, History child, Board row and star; re-check quiescence; the contract's JSON reply.,
+#   comment=Seal under the per-program lock: read the root by handle (archived answered) and every existing seal; finish, seal again or refuse a conflict (an archived root's archived reopened note never blocks: a new seal goes into the seals Dock); check quiescence live; capture under the root and switch to the seals Dock on archived_node_read_only at the capture or the pointer; then pointer, index line, History child, Board row and star; re-check quiescence; the contract's JSON reply. --dry-run prints and writes nothing on every path.,
 # ]
 async def run_seal(args, reply: Reply) -> int:
     core, program = args.core, f"[ap:{args.core}]"
-    async with client() as wf:
+    async with connected() as wf:
         root = await read_node(wf, program)
         reply.data["root_archived"] = root["archived"]
         if root["error"] == "transient":
@@ -826,8 +869,13 @@ async def run_seal(args, reply: Reply) -> int:
                 raise Refusal("conflict", f"🔒 seal record missing: the index names {lost}, which can't be read. "
                                           "Ask a Manager. Nothing written.")
         elif not seal and parsed["pointer"]:
-            raise Refusal("conflict", f"The root points at seal {parsed['pointer']}, which can't be read. Ask a "
-                                      "Manager. Nothing written.")
+            if not (root["archived"] and parsed["pointer"] in {
+                    s["handle"] for s in seals if s.get("state") == "reopened" and s.get("archived")}):
+                raise Refusal("conflict", f"The root points at seal {parsed['pointer']}, which can't be read. Ask a "
+                                          "Manager. Nothing written.")
+            # Unsealed, then archived with its program: that note reads fine and seals nothing; a new seal goes into
+            # the seals Dock, as for any archived root.
+            reply.note(f"the earlier seal {parsed['pointer']} was archived reopened with the program; it stays as it is")
 
         outcome, finished = resolve_outcome(args, parsed, card, reply)
         clear, notes, blockers = quiescence(parsed["rows"], program)
@@ -849,6 +897,11 @@ async def run_seal(args, reply: Reply) -> int:
             node = await read_node(wf, seal["handle"])
             old, new = transition_edit(node["note"], to="sealed", outcome=outcome, actor=actor, authority=authority,
                                        reason="Sealed again" + (" from the Manager App." if args.via.startswith("app:") else "."))
+            if args.dry_run:
+                reply.say("-" * 96 + "\n" + new + "\n" + "-" * 96)
+                reply.say(f"DRY RUN — would seal {seal['handle']} again (the block above), then append an index line; "
+                          "nothing written.")
+                return 0
             error = await edit_note(wf, seal["handle"], old, new)
             if error:
                 cls = write_class(error)
@@ -946,7 +999,9 @@ async def finish_existing(wf, args, reply, core, root, parsed, seal, line, in_fo
     outcome = outcome if outcome in ("completed", "stopped") else "completed"
     reply.data.update(seal=handle, placement=placement, outcome=outcome)
     if in_force and line.get("seal") in (None, handle) and (parsed["pointer"] or placement == "dock" or root["archived"]):
-        if args.clear_star:
+        if args.clear_star and args.dry_run:
+            reply.say("DRY RUN — would clear the program ★; nothing written.")
+        elif args.clear_star:
             clear_star(reply, core)
         return reply.done("already_sealed", f"Already sealed ({outcome}) · {handle}")
     if args.dry_run:
@@ -1050,12 +1105,12 @@ async def seal_root_missing(wf, args, reply: Reply) -> int:
 #   id=oc_seal@run_reopen,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Unseal under the per-program lock: read the seal note the index names (else the root pointer's); an archived or unreadable note refuses with nothing written; otherwise the note goes to state reopened plus a transition first, then the reopen index line keeping the original sealed_at.,
+#   comment=Unseal under the per-program lock: read the seal note the index names (else the root pointer's); an archived or unreadable note refuses with nothing written; otherwise the note goes to state reopened plus a transition first, then the reopen index line keeping the original sealed_at. --dry-run says what it would do and writes nothing.,
 # ]
 async def run_reopen(args, reply: Reply) -> int:
     core, program = args.core, f"[ap:{args.core}]"
     line = oc_seal_ledger.latest().get(core)
-    async with client() as wf:
+    async with connected() as wf:
         handle = (line or {}).get("seal")
         if not handle:
             root = await read_node(wf, program)
@@ -1079,6 +1134,13 @@ async def run_reopen(args, reply: Reply) -> int:
             raise Refusal("archived", "This seal was archived with the program and can't be changed. Star it to "
                                       "keep its conversations. Nothing written.")
         block = seal_block(node["note"]) or {}
+        if block.get("state") not in ("sealed", "reopened"):
+            raise Refusal("conflict", f"The seal note {handle} says state {block.get('state')!r}. Ask a Manager.")
+        if args.dry_run:
+            reply.say(f"DRY RUN — would unseal {handle}: "
+                      + ("its note to state reopened with a transition, then " if block.get("state") == "sealed" else "")
+                      + "a reopen index line; nothing written.")
+            return 0
         actor, _origin, authority = actor_of(args)
         if block.get("state") == "sealed":
             old, new = transition_edit(node["note"], to="reopened", outcome=None, actor=actor, authority=authority,
@@ -1089,8 +1151,6 @@ async def run_reopen(args, reply: Reply) -> int:
                 raise Refusal(cls, ("This seal was archived with the program and can't be changed. Nothing written."
                                     if cls == "archived" else f"The Unseal edit was refused ({error[:160]}). Nothing written."))
             reply.wrote("note_edit")
-        elif block.get("state") != "reopened":
-            raise Refusal("conflict", f"The seal note {handle} says state {block.get('state')!r}. Ask a Manager.")
         try:
             oc_seal_ledger.append(core, line["sealed_at"], handle, "oc_seal", via=args.via, state="reopened")
             reply.wrote("index")
@@ -1105,13 +1165,26 @@ async def run_reopen(args, reply: Reply) -> int:
 # ----------------------------------------------------------------------------- the listing
 
 
-async def run_unsealed(args) -> int:
-    async with client() as wf:
-        data = await oc_seal_status.unsealed(wf, args.under or (), seals_dock=oc_history_settings.load().seals_dock)
-        if args.seal_notes:
-            data["seal_notes"] = await oc_seal_status.seal_notes(oc_seal_ledger.read(), wf)
+async def run_unsealed(args, out=None) -> int:
+    """The listing. A failure answers ok: false, programs: null and the reason in warnings (exit 1), never a crash:
+    a consumer keeps its last answer rather than reading an empty list."""
+    try:
+        async with connected() as wf:
+            data = await oc_seal_status.unsealed(wf, args.under or (), seals_dock=oc_history_settings.load().seals_dock)
+            if args.seal_notes:
+                data["seal_notes"] = await oc_seal_status.seal_notes(oc_seal_ledger.read(), wf)
+    except Exception as error:  # noqa: BLE001
+        if not isinstance(error, Refusal):
+            traceback.print_exc(file=sys.stderr)
+        reason = (error.message if isinstance(error, Refusal) else
+                  f"The listing failed ({type(error).__name__}: {str(error)[:200]}). Nothing written.")
+        print(f"❌ {reason}", file=sys.stderr)
+        if args.json:
+            print(json.dumps({"schema": 1, "action": "list", "ok": False, "as_of": time.time(), "programs": None,
+                              "warnings": [reason]}, ensure_ascii=False), file=out or sys.stdout)
+        return 1
     if args.json:
-        print(json.dumps(data, ensure_ascii=False))
+        print(json.dumps(data, ensure_ascii=False), file=out or sys.stdout)
         return 0
     rows = data["programs"]
     print(f"Unsealed programs{' under ' + ', '.join(args.under) if args.under else ''}: {len(rows)}")
@@ -1154,25 +1227,44 @@ def check_args(args) -> None:
         raise Refusal("usage", "--reopen and --root-missing don't combine")
 
 
+def unexpected(error: Exception, reply: Reply) -> Refusal:
+    """An error no step expected: transient while nothing is written, uncertain (exit 3) once a write has landed."""
+    detail = f"{type(error).__name__}: {str(error)[:160]}"
+    if reply.data["writes"]:
+        return Refusal("uncertain", f"Stopped by an unexpected error after {', '.join(reply.data['writes'])} landed "
+                                    f"({detail}). Press again to finish: the next press looks first.")
+    return Refusal("transient", f"Stopped by an unexpected error before anything was written ({detail}). Nothing "
+                                "written; press again.")
+
+
 async def run(args: argparse.Namespace) -> int:
-    """One seal, unseal or listing; the contract's reply and exit code."""
-    if args.unsealed:
-        return await run_unsealed(args)
-    reply = Reply("reopen" if args.reopen else "seal", "", args.via, args.json)
-    try:
-        check_args(args)
-        reply.data.update(core=args.core, program=f"[ap:{args.core}]")
-        args.nnn = ""
-        if not args.via.startswith("app:"):
-            raw_session, session_source = ((args.session, "--session") if args.session is not None
-                                           else (load_config().get("manager_session"), CONFIG_SOURCE))
-            if raw_session is not None:   # the seal's actor is permanent: a stale config number is synced first
-                await verify_manager_session(str(raw_session), session_source)
-            args.nnn = session_number(args)
-        async with program_lock(args.core):
-            return await (run_reopen(args, reply) if args.reopen else run_seal(args, reply))
-    except Refusal as refusal:
-        return reply.refuse(refusal)
+    """One seal, unseal or listing; the contract's reply and exit code. With --json exactly one JSON object reaches
+    stdout, whatever happens: every other print goes to stderr, and an unexpected error is a refusal."""
+    out = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr) if args.json else contextlib.nullcontext():
+        if args.unsealed:
+            return await run_unsealed(args, out)
+        reply = Reply("reopen" if args.reopen else "seal", "", args.via, args.json, out)
+        try:
+            check_args(args)
+            reply.data.update(core=args.core, program=f"[ap:{args.core}]")
+            args.nnn = ""
+            if not args.via.startswith("app:"):
+                raw_session, session_source = ((args.session, "--session") if args.session is not None
+                                               else (load_config().get("manager_session"), CONFIG_SOURCE))
+                if raw_session is not None:   # the seal's actor is permanent: a stale config number is synced first
+                    try:
+                        await verify_manager_session(str(raw_session), session_source)
+                    except SystemExit as stop:  # the sub-session guard: re-run with --session
+                        raise Refusal("usage", str(stop.code)) from None
+                args.nnn = session_number(args)
+            async with program_lock(args.core):
+                return await (run_reopen(args, reply) if args.reopen else run_seal(args, reply))
+        except Refusal as refusal:
+            return reply.refuse(refusal)
+        except Exception as error:  # noqa: BLE001 — never a traceback in place of the reply
+            traceback.print_exc(file=sys.stderr)
+            return reply.refuse(unexpected(error, reply))
 
 
 def parser() -> argparse.ArgumentParser:

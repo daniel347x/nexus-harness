@@ -229,10 +229,15 @@ oc.sh seal --unsealed [--under ‹handle› …] [--seal-notes] [--json]        
   child. **`--reopen`** is Unseal. **`--root-missing`** (Manager only) seals a
   program whose root is in neither Workflowy nor any archive, into the seals
   Dock. **`--unsealed`** lists unsealed programs and their status; `--under`
-  keeps those beneath the given handles and warns when the seals Dock is
-  beneath one; `--seal-notes` also checks every sealed program's seal note (the
-  Manager App's hourly check). **`--json`** prints one JSON object on stdout and the human
-  transcript on stderr.
+  keeps those whose root lies beneath **any** of the given handles (a union,
+  not a range: before exporting a block of sessions, pass every session Dock of
+  the block, or one container holding exactly the block) and warns when the
+  seals Dock is beneath one; `--seal-notes` also checks every sealed program's
+  seal note (the Manager App's hourly check). **`--json`** prints exactly one
+  JSON object on stdout, whatever happens (an unexpected error is a refusal,
+  never a traceback in its place), and the human transcript on stderr.
+  **`--dry-run`** (Manager only) prints what would be written and writes
+  nothing on any path: a new seal, Finish, Seal again, Unseal, a ★ to clear.
 
 **JSON reply** (seal and reopen, schema 1): `action`, `core`, `program`,
 `via`, `ok`, `result` (`sealed` · `resealed` · `finished` · `already_sealed` ·
@@ -242,7 +247,8 @@ oc.sh seal --unsealed [--under ‹handle› …] [--seal-notes] [--json]        
 `star`), `warnings`, `notes`, `refusal` (`{class, message}` or null), `star`
 (`{key, entry}` for Undo, or null) and `message` (one plain line for a toast).
 `--unsealed --json` answers `{schema, action: "list", ok, as_of, programs,
-warnings}`, plus `seal_notes` with `--seal-notes`.
+warnings}`, plus `seal_notes` with `--seal-notes`; a listing that fails answers
+`ok: false`, `programs: null` and the reason in `warnings`, exit 1.
 
 **Refusal classes:** `running` (nothing written) · `unreadable` (root in no
 store, or the seal note the index names unreadable) · `transient` (Workflowy,
@@ -257,7 +263,12 @@ missing, archived or refusing) · `usage`.
 
 **Exit codes:** 0 done (including nothing-to-do and the listing) · 1 refused,
 nothing written · 2 usage · 3 refused or failed after some writes landed
-(`writes` names them; pressing again finishes from there).
+(`writes` names them; pressing again finishes from there). A daemon that
+doesn't answer when the client opens is `transient`, *Workflowy didn't answer.
+Nothing written.*, exit 1; an unexpected error is `transient` (exit 1) before
+any write and `uncertain` (exit 3) after one. The script's Workflowy client
+opens a fresh connection for every request, so the daemon closing an idle
+keep-alive connection (after 5 s) never fails a call.
 
 ## Background operation and activation
 

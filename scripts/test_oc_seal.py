@@ -9,6 +9,7 @@ import argparse
 import asyncio
 import json
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -142,16 +143,28 @@ def env(monkeypatch):
     monkeypatch.setattr(oc_seal, 'quiescence', lambda rows, program: state['quiet'])
     monkeypatch.setattr(oc_seal, 'start_archive_child', lambda core: state['archives'].append(core))
 
+    async def verify(*a, **k):
+        return 'ok', '244'
+    monkeypatch.setattr(oc_seal, 'verify_manager_session', verify)          # never the real Manager-session stamp
+    monkeypatch.setattr(oc_seal, 'load_config', lambda: {'manager_session': '244'})
+
     def args(*extra):
         parsed = oc_seal.parser().parse_args([CORE, '--via', 'app:phone', '--json', *extra])
         return parsed
 
-    def run(*extra):
+    def guarded(parsed):
         library = oc_history_settings.load().library_dir   # never the real Manager Library
         assert 'ManagerLibrary' not in library and library == oc_history_settings.DEFAULTS['library_dir']
-        return asyncio.run(oc_seal.run(args(*extra)))
+        return asyncio.run(oc_seal.run(parsed))
 
-    return SimpleNamespace(wf=wf, state=state, run=run, root=f'[ap:{CORE}]', args=args)
+    def run(*extra):
+        return guarded(args(*extra))
+
+    def manager(*extra):
+        return guarded(oc_seal.parser().parse_args([CORE, '--authority', "Dan: 'seal it'", *extra]))
+
+    return SimpleNamespace(wf=wf, state=state, run=run, manager=manager, guarded=guarded, root=f'[ap:{CORE}]',
+                           args=args)
 
 
 def reply(capsys):
@@ -416,18 +429,14 @@ def test_program_lock_times_out_with_locked(tmp_path):
     assert caught.value.cls == 'locked'
 
 
-def test_manager_route_keeps_its_authority_and_dry_run(env, capsys, monkeypatch):
-    async def verify(*a, **k):
-        return 'ok', '244'
-    monkeypatch.setattr(oc_seal, 'verify_manager_session', verify)
-    monkeypatch.setattr(oc_seal, 'load_config', lambda: {'manager_session': '244'})
+def test_manager_route_keeps_its_authority_and_dry_run(env, capsys):
     args = oc_seal.parser().parse_args([f'[ap:{CORE}]', '--authority', "Dan: 'seal it'", '--dry-run'])
-    assert asyncio.run(oc_seal.run(args)) == 0
+    assert env.guarded(args) == 0
     assert env.wf.writes == [] and index() is None
     args = oc_seal.parser().parse_args([CORE, '--json'])
-    assert asyncio.run(oc_seal.run(args)) == 2 and reply(capsys)['refusal']['class'] == 'usage'
+    assert env.guarded(args) == 2 and reply(capsys)['refusal']['class'] == 'usage'
     args = oc_seal.parser().parse_args([CORE, '--authority', "Dan: 'seal it'", '--json'])
-    assert asyncio.run(oc_seal.run(args)) == 0
+    assert env.guarded(args) == 0
     r = reply(capsys)
     assert r['outcome'] == 'completed' and 'program_manager (Manager-Session 244)' in env.wf.nodes[r['seal']]['note']
 
@@ -474,5 +483,180 @@ def test_unsealed_listing_with_seal_notes_is_read_only(env, capsys, monkeypatch)
     monkeypatch.setattr(oc_seal.oc_seal_status, 'seal_notes', notes)
     oc_seal_ledger.append(CORE, 1, '[ap:SEAL01]', 'oc_seal')
     args = oc_seal.parser().parse_args(['--unsealed', '--seal-notes', '--json'])
-    assert asyncio.run(oc_seal.run(args)) == 0
+    assert env.guarded(args) == 0
     assert reply(capsys)['seal_notes'] == [{'core': CORE, 'state': 'ok'}] and env.wf.writes == []
+
+
+# ----------------------------------------------------------------------------- Audit 1 remediation (W1–W5)
+
+
+def test_archived_program_unsealed_before_export_seals_again_into_the_dock(env, capsys):
+    """W1: the root is archived, its only seal note was archived reopened, the pointer names it, the index's latest
+    line is a reopen. A press seals it in the seals Dock; later presses behave as for any Dock-sealed program."""
+    env.wf.add('[ap:OLDSEA]', 'Program Seal', seal_note(state='reopened'), env.root, archived=True)
+    env.wf.nodes[env.root].update(note=root_note('[ap:OLDSEA]'), archived=True)
+    oc_seal_ledger.append(CORE, 5, '[ap:OLDSEA]', 'oc_seal')
+    oc_seal_ledger.append(CORE, 5, '[ap:OLDSEA]', 'oc_seal', state='reopened')
+    old_note = env.wf.nodes['[ap:OLDSEA]']['note']
+    assert env.run() == 0
+    r = reply(capsys)
+    assert (r['ok'], r['result'], r['placement'], r['refusal']) == (True, 'sealed', 'dock', None)
+    seal = r['seal']
+    assert seal != '[ap:OLDSEA]' and env.wf.nodes[seal]['parent'] == DOCK and index()['seal'] == seal
+    assert env.run() == 0
+    assert (lambda r: (r['result'], r['seal']))(reply(capsys)) == ('already_sealed', seal)
+    assert env.run('--reopen') == 0
+    assert (lambda r: (r['result'], r['seal']))(reply(capsys)) == ('reopened', seal)
+    assert 'state: reopened' in env.wf.nodes[seal]['note']
+    assert env.run() == 0
+    r = reply(capsys)
+    assert (r['result'], r['seal'], r['placement']) == ('resealed', seal, 'dock')
+    assert index()['seal'] == seal and 'state: sealed' in env.wf.nodes[seal]['note']
+    assert env.wf.nodes['[ap:OLDSEA]']['note'] == old_note
+    assert [w[0] for w in env.wf.writes] == ['capture', 'edit', 'edit']     # one Dock capture, Unseal, Seal again
+
+
+class Down:
+    """A daemon that refuses the connection when the client opens."""
+
+    async def __aenter__(self):
+        raise ConnectionRefusedError(111, 'Connection refused')
+
+    async def __aexit__(self, *exc):
+        pass
+
+
+def one_json(capsys) -> dict:
+    lines = capsys.readouterr().out.strip().splitlines()
+    assert len(lines) == 1, lines
+    return json.loads(lines[0])
+
+
+def test_unanswering_daemon_is_one_transient_json_reply(env, capsys, monkeypatch):
+    """W2: the client's entry raises a connection error: one JSON object, class transient, exit 1."""
+    monkeypatch.setattr(oc_seal, 'client', lambda: Down())
+    for extra in ((), ('--reopen',)):
+        assert env.run(*extra) == 1
+        r = one_json(capsys)
+        assert (r['ok'], r['result'], r['refusal']['class'], r['writes']) == (False, 'refused', 'transient', [])
+        assert r['message'] == "Workflowy didn't answer. Nothing written."
+    assert env.guarded(oc_seal.parser().parse_args(['--unsealed', '--json'])) == 1
+    r = one_json(capsys)
+    assert (r['action'], r['ok'], r['programs']) == ('list', False, None) and "didn't answer" in r['warnings'][0]
+    assert index() is None
+
+
+def test_unexpected_errors_are_refusals_exit_3_after_writes(env, capsys, monkeypatch):
+    """W2: an unexpected error is transient before any write, uncertain with exit 3 after; a press finishes."""
+    real_title = oc_seal.title_of
+    monkeypatch.setattr(oc_seal, 'title_of', lambda *a: {}['boom'])
+    assert env.run() == 1
+    r = one_json(capsys)
+    assert r['refusal']['class'] == 'transient' and 'Nothing written' in r['message'] and env.wf.writes == []
+    monkeypatch.setattr(oc_seal, 'title_of', real_title)
+    calls = []
+
+    def quiet_then_broken(rows, program):
+        calls.append(program)
+        if len(calls) > 1:
+            raise KeyError('the re-check broke')
+        return True, ['all quiet'], []
+    monkeypatch.setattr(oc_seal, 'quiescence', quiet_then_broken)
+    assert env.run() == 3
+    r = one_json(capsys)
+    assert r['refusal']['class'] == 'uncertain' and r['writes'] == ['capture', 'pointer', 'index', 'archive_child']
+    assert 'Press again to finish' in r['message']
+    assert env.run() == 0 and one_json(capsys)['result'] == 'already_sealed'
+
+
+def test_dry_run_writes_nothing_on_existing_records(env, capsys):
+    """W4 (F13): --dry-run with --reopen, on Seal again, and on an already-sealed program with --clear-star."""
+    from oc_pins import SessionPins
+
+    def snapshot():
+        return (list(env.wf.writes), Path(oc_history_settings.load().mark_path('seals')).read_bytes(),
+                SessionPins().all(), list(env.state['archives']), {h: n['note'] for h, n in env.wf.nodes.items()})
+    assert env.run() == 0
+    seal = reply(capsys)['seal']
+    SessionPins().set(f'program:{CORE}')
+    before = snapshot()
+    assert env.manager('--dry-run', '--clear-star') == 0
+    assert 'would clear the program ★' in capsys.readouterr().out
+    assert snapshot() == before and f'program:{CORE}' in SessionPins().all()
+    assert env.manager('--reopen', '--dry-run') == 0
+    assert 'DRY RUN — would unseal' in capsys.readouterr().out
+    assert snapshot() == before and 'state: sealed' in env.wf.nodes[seal]['note']
+    assert env.run('--reopen') == 0
+    capsys.readouterr()
+    before = snapshot()
+    assert env.manager('--dry-run') == 0
+    assert f'DRY RUN — would seal {seal} again' in capsys.readouterr().out
+    assert snapshot() == before and 'state: reopened' in env.wf.nodes[seal]['note']
+
+
+def test_dry_run_finish_and_root_missing_write_nothing(env, capsys):
+    env.wf.fail['capture'] = [('lost_after', None)]        # a typed seal under the root, no pointer, no line
+    assert env.run() == 1
+    capsys.readouterr()
+    writes = list(env.wf.writes)
+    assert env.manager('--dry-run') == 0
+    assert 'would finish' in capsys.readouterr().out and env.wf.writes == writes and index() is None
+    env.wf.nodes.pop(env.root)
+    assert env.manager('--root-missing', '--dry-run') == 0
+    assert 'DRY RUN' in capsys.readouterr().out and env.wf.writes == writes and index() is None
+
+
+def test_client_survives_the_daemons_idle_close(monkeypatch):
+    """W5: the daemon closes a keep-alive connection after every answer, as uvicorn does after 5 s idle; the client's
+    next call still succeeds, and nothing is sent twice."""
+    import http.server
+    import threading
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *a):
+            pass
+
+        def _answer(self, status, payload=None):
+            body = json.dumps(payload).encode() if payload is not None else b''
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Mcp-Session-Id', 'session-1')
+            self.end_headers()
+            self.wfile.write(body)
+            self.close_connection = True          # keep-alive promised, then closed
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            seen.append(body['method'])
+            if 'id' not in body:
+                return self._answer(202)
+            result = ({'protocolVersion': '2025-03-26', 'capabilities': {}, 'serverInfo': {'name': 'fake', 'version': '1'}}
+                      if body['method'] == 'initialize' else {'content': [{'type': 'text', 'text': f'answer {len(seen)}'}]})
+            self._answer(200, {'jsonrpc': '2.0', 'id': body['id'], 'result': result})
+
+        def do_DELETE(self):
+            self._answer(200)
+
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv('WORKFLOWY_MCP_URL', f'http://127.0.0.1:{server.server_address[1]}/mcp')
+    monkeypatch.setenv('WORKFLOWY_BROKER_TOKEN', 'test-token')
+
+    async def go():
+        async with oc_seal.client() as wf:
+            first = await wf.call('node', 'read', {'node_handle': '[ap:X]'})
+            await asyncio.sleep(0.2)                 # idle: the daemon has closed the connection
+            second = await wf.call('node', 'read', {'node_handle': '[ap:X]'})
+        return first, second
+    try:
+        answers = asyncio.run(go())
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert answers == ('answer 3', 'answer 4')
+    assert seen == ['initialize', 'notifications/initialized', 'tools/call', 'tools/call']
