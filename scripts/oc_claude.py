@@ -313,7 +313,7 @@ def _validate_launch(*, model: str, effort: str, role: str, cwd: str, prompt: st
 #   id=oc-claude@wait_ready,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Observes one launch until ready with initial settings read back (unverifiable warns; a positive mismatch is attention). Only fork_start also waits for native input readiness; a background Manager fork needs its startup result followed by an idle push, not an early initialize readback. Existing observation budget and progress cadence; never kills.,
+#   comment=Observes launch/settings and this generation's Workflowy catalog readiness before delivery; the host reconnects a failed first connection while the caller waits. Keeps fork startup/result/idle proofs and the existing observation budget; never kills or resends.,
 # ]
 def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, out: Callable = print,
                poll: float = 0.5, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -327,6 +327,7 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
         record = host.call("state", execution_id=eid)
         state = record.get("state")
         if (state == "ready" and not record.get("setting_control_pending") and not record.get("settings_mismatch")
+                and (not record.get("workflowy_readiness_required") or record.get("workflowy_ready") is True)
                 and (not fork_start or _fork_input_ready(record))):
             if record.get("settings_unverified"):
                 out(f"⚠️  {eid}: {record.get('settings_unverified_disclosure') or 'settings unverified'} — sending "
@@ -351,7 +352,10 @@ def wait_ready(host: HostConnection, eid: str, *, budget: float = READY_BUDGET, 
                             .format(HINT, eid), EXIT_UNKNOWN)
         if waited >= shown + 30:
             shown += 30
-            out(f"   … {eid} still {state} after {waited:.0f}s (no deadline is applied to the session itself)")
+            mcp = ((record.get('workflowy_status') or {}).get('status') or 'connecting'
+                   ) if record.get('workflowy_readiness_required') and not record.get('workflowy_ready') else 'ready'
+            out(f"   … {eid} still {state} · Workflowy {mcp} after {waited:.0f}s "
+                "(no deadline is applied to the session itself)")
         sleep(poll)
 
 
@@ -377,11 +381,15 @@ def _fork_input_failure(host: HostConnection, eid: str) -> Path:
 #   id=oc-claude@deliver,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One exact host Send with a caller UUID, then observes Claude's exact echo (acknowledged); a lost IPC reply reads that same receipt and never resends.,
+#   comment=Waits for Workflowy tools when required, then one exact host Send with a caller UUID and Claude's echo; a lost IPC reply reads that same receipt and never resends a possibly delivered prompt.,
 # ]
 def deliver(host: HostConnection, eid: str, generation: int, text: str, *, budget: float = 120.0,
             out: Callable = print, poll: float = 0.5, sleep: Callable = time.sleep,
-            clock: Callable = time.monotonic) -> dict:
+             clock: Callable = time.monotonic) -> dict:
+    # The host repeats the mandatory readiness wait at its own send boundary (pane callers too).
+    # Observe first here so callers retain the existing ready budget rather than an opaque IPC wait.
+    if (getattr(host, 'health', None) or {}).get('workflowy_readiness'):
+        wait_ready(host, eid, out=out, poll=poll, sleep=sleep, clock=clock)
     mid = str(uuid.uuid4())
     try:
         receipt = host.call("send", execution_id=eid, generation=generation, mid=mid, submitted=text, original=text)
