@@ -638,7 +638,9 @@
     // Show in conversation: an item that is gone says so, never a neighbour.
     await openItem(ghostKey);
     item(ghostKey).querySelector('.opc-stars-show').click();
-    await until(()=>/not in this conversation any more/.test(el('read-status').textContent),'gone item');await sleep(30);
+    await until(()=>/not in this conversation any more/.test(el('read-status').textContent),'gone item').catch(e=>{throw new Error(e.message+' '+JSON.stringify({
+      status:el('read-status').textContent,sheetHidden:sheet.hidden,viewing:api.state.viewing?.executionId,selected:api.state.selected,errors:phoneFixture.errors,
+      requests:phoneFixture.requests.filter(u=>/events|item-stars/.test(u)).slice(-8)}));});await sleep(30);
     check('phone: Show in conversation for an item that is no longer there says so, flashes nothing; Send target and draft unchanged',sheet.hidden&&
       !d.querySelector('.m-flash')&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
     await api.leaveViewer();await until(()=>settled()&&rowOf('The build is green.'),'back to A');
