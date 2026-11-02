@@ -355,6 +355,9 @@ def test_send_waits_behind_the_catch_up_gate_from_before_the_bind(tmp_path):
         scratch.start()
         row = scratch.launch()
         scratch.stop_host()
+        raw = line({'type': 'assistant', 'uuid': 'still-to-read', 'message': {'role': 'assistant', 'content': []}})
+        emit(row, raw)  # a suffix to read: the gate must already be held while step 1 waits, not only at the readback
+        scratch.wait(lambda: raw in Path(row['run_dir'], 'stdout.bin').read_bytes())
         async def scenario():
             host = Host(scratch.root, scratch.sock, builder, auth, stdio_proof={'ok': True})
             session = host.sessions[row['native_uuid']]
@@ -1169,6 +1172,23 @@ def test_an_intentional_close_owes_no_background_recovery(tmp_path):
                 assert not host.store.records('recoveries', sid) and not incidents(host, sid, 'background_lost')
                 assert incidents(host, sid, 'background_exit_unknown')
         asyncio.run(scenario())
+
+
+def test_a_second_classification_of_one_lost_generation_makes_no_second_recovery(tmp_path):
+    host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
+    sid = str(uuid.uuid4())
+    record = {'native_uuid': sid, 'execution_id': 'cc-' + sid, 'generation': 1, 'role': 'worker', 'initialized': True,
+              'process_witness': {'pid': 1}, 'owner': 'gone', 'state': 'exited'}
+    host.store.put('sessions', sid, record)
+    stale = {'background_unsettled': True, 'background_tasks': {'doorbell': {'run_id': 'run-1'}}}
+    try:
+        for cursor in (None, 'store:1'):  # reconstruction, then a later proof with its own cursor
+            host.supervisor.proved_loss(record, cursor, [], stale, 'fixture')
+        assert len(incidents(host, sid, 'background_lost')) == 1
+        assert len(host.store.records('recoveries', sid)) == 1
+    finally:
+        host.store.db.close()
+        os.close(host.host_lock)
 
 
 # ------------------------------------------------------------------------------------- Managers, §12
