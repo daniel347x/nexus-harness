@@ -272,6 +272,47 @@ The daemon owns durable receipts and single-flight execution; this host is not a
 ledger. These changes need the Manager's guarded host restart and affect new generations only;
 they do not reconfigure attended Claude Code or the already running live host.
 
+**CLI qualification and adoption.** The real manual/stdio lane was exercised credential-free on
+copies of **2.1.300** and **2.1.316** (Linux x64). The candidate's published-manifest SHA-256 is
+`fd13c70000fec3f2116dfbcbb6121210b4a29328bf0e46210a59dd594a67d824`.
+Both proved failed-first reconnect → actual tools → successful MCP call without a model turn.
+A local scripted Anthropic peer (dummy token, no provider inference) exercised permission-input
+carriage and MCP hooks. `PostToolUse` can replace successful output; `PostToolUseFailure` exposes
+only `additionalContext`, so it cannot replace a failed result. The implementation therefore uses
+the model-reissue recovery route above.
+For opaque failed results, completion metadata survives in the native diagnostic
+`tool_use_result._meta` even though the model-facing block has only error text; the host observes
+that diagnostic too, so a completed error receipt resolves K rather than becoming another invocation.
+
+The ≥2.1.307 duplicate-send guard is present in the 2.1.316 binary: it does not retry a
+`mayHaveRun` recovery error for an unannotated, non-concurrency-safe tool. The version-distinguishing
+fault was **not reproduced on the wire**. A 404 retry was seen on both binaries (refused before
+dispatch), while a dropped/truncated mid-call reply made one send and remained waiting for the MCP
+timeout. No shorter timeout was installed. This qualification does not claim that the native
+closed-stream wait is fixed, or substitute for the program's real daemon/client planned-drain run.
+Receipts and exact scope: [ap:USR4MZ], with the lead's source-verified upgrade correction.
+
+At the Manager's quiet adoption moment, after the program lands, use the existing version/restart
+tools; none of these live steps was run by the qualification:
+
+```sh
+C=/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion
+bash "$C/scripts/claude_version.sh" status
+# Preserve the currently working version if not already recorded; this only records an installed binary.
+bash "$C/scripts/claude_version.sh" mark-good 2.1.300 --note 'previous working version'
+"$HOME/.local/bin/claude" install 2.1.316   # THIS selects the live launcher; qualification did not run it there.
+"$HOME/.local/bin/claude" --version
+# Then the existing guarded Claude host restart, with the Manager's usual options.
+# After the real-work smoke:
+bash "$C/scripts/claude_version.sh" mark-good 2.1.316 --note 'C-H qualification plus real-work smoke'
+```
+
+`mark-good` refuses a version absent from disk; it does **not** install or select it. Running
+processes keep their original binary until the guarded restart. The existing rollback command
+(`claude_version.sh rollback 2.1.300`, then guarded restart) remains the route back; its existing
+update-freeze policy is unchanged. A CLI upgrade is useful for unkeyed/pre-P4 traffic too; keyed
+never-twice depends on the daemon's receipt protocol, not merely the version number.
+
 ### Native measured context (U07)
 
 The installed **2.1.299** supports the captured SDK's exact control request:

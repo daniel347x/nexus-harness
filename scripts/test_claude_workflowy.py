@@ -86,6 +86,11 @@ def test_completed_error_is_resolved_not_an_ambiguous_transport_error():
     result = {'is_error': True, 'content': json.dumps({'_meta': {workflowy.INVOCATION_META: {
         'protocol': 1, 'state': 'completed', 'replayed': True, 'retained': True}}})}
     assert workflowy.call_outcome(result) == ('resolved', None)
+    # Real 2.1.300/2.1.316 stdio shape: an opaque failed result's full receipt metadata
+    # survives in tool_use_result even when the model-facing block has only its error text.
+    assert workflowy.call_outcome({'is_error': True, 'content': 'OPAQUE TERMINAL FAILURE'}, {
+        'content': 'Error: OPAQUE TERMINAL FAILURE', '_meta': {workflowy.INVOCATION_META: {
+            'protocol': 1, 'state': 'completed', 'replayed': True, 'retained': True}}}) == ('resolved', None)
 
 
 def test_diagnostic_mcp_error_flag_keeps_the_original_key_unresolved():
