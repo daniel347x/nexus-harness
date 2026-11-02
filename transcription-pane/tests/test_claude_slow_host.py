@@ -167,7 +167,8 @@ class LivePollTests(unittest.TestCase):
                            (False, [{'summary': True, 'window_days': 7}, {'summary': True, 'window_days': 90}])):
             host.calls.clear()
             reader.sessions(live=flag)
-            self.assertEqual([p for m, p in host.calls if m == 'list'], sent)
+            self.assertEqual([p for m, p in host.calls if m == 'list'],
+                             [{**p, 'paged': True, 'cursor': None} for p in sent])
         # A host that ignores `live` (today's) answers its ended records too: the pane's rule still drops them.
         host.record.update(state='exited', owner='gone', exit_code=0)
         self.assertEqual(reader.sessions(live=True)['sessions'], [])

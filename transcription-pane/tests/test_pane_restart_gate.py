@@ -398,7 +398,9 @@ class PaneQuietToolTests(unittest.TestCase):
                    self.manager(owner='unknown', primary_turn_open=True),
                    'not a record', None]
         self.assertEqual(self.busy_for(records), ([], None))
-        self.assertEqual(self.busy_for({'not': 'a list'}), ([], None))
+        reasons, note = self.busy_for({'not': 'a list'})
+        self.assertEqual(reasons, [])
+        self.assertIn('host is not answering', note)
 
     def test_legacy_record_without_turn_witness_and_name_fallbacks(self):
         legacy = self.manager(label=None, labels={'title': 'Titled'}, native_session_state='requires_action')
@@ -424,7 +426,7 @@ class PaneQuietToolTests(unittest.TestCase):
         with patch.object(claude_live.PaneHostClient, 'call',
                           lambda self, method, **params: seen.append((method, params)) or []):
             pane_quiet.manager_busy()
-        self.assertEqual(seen, [('list', {'summary': True})])
+        self.assertEqual(seen, [('list', {'summary': True, 'paged': True, 'cursor': None})])
 
     def test_pane_busy_404_predates(self):
         error = urllib.error.HTTPError(pane_quiet.PANE + '/api/pane-quiet', 404, 'Not Found', {}, None)

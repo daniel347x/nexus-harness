@@ -387,6 +387,9 @@ their children: live/waiting, starred, active within the view window, or an unse
 not truly idle for `idle_unsealed_days` (90 by default). Managers never enter by that last rule.
 Busy/waiting sessions and their launch ancestors lead the host pages;
 the OpenCode inventory is read alongside it.
+Each host window or selector is read through every byte-bounded list page, with
+the same selection and a fresh per-call read deadline. An older host's array is
+the complete answer after one call; Everything live explicitly selects all ages.
 **Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
 On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before.
 Press **⤡** to restore the header with open forms and drafts untouched; the desktop choice is remembered in this browser across reloads.
