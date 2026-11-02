@@ -48,10 +48,15 @@ def arguments(verb, params, invocation_id=None, intent="invoke"):
     """Copy, never mutate a caller's semantic arguments; preserve string params."""
     copied = deepcopy(params) if params is not None else {}
     if invocation_id:
-        string_params = isinstance(copied, str)
-        obj = json.loads(copied) if string_params else copied
-        obj["_nexus"] = {"protocol": 1, "invocation_id": invocation_id, "intent": intent}
-        copied = json.dumps(obj) if string_params else obj
+        carrier = {"protocol": 1, "invocation_id": invocation_id, "intent": intent}
+        if isinstance(copied, str):
+            obj = json.loads(copied)
+            end = copied.rfind("}")
+            # Splice only the new member: do not round-trip the other values
+            # (notably high-precision numbers) through Python's JSON encoder.
+            copied = copied[:end] + ("," if obj else "") + '"_nexus":' + json.dumps(carrier) + copied[end:]
+        else:
+            copied["_nexus"] = carrier
     return {"verb": verb, "params": copied}
 
 
@@ -105,6 +110,8 @@ def _leaves(exc):
     nested = getattr(exc, "exceptions", None)
     if nested:
         return [leaf for item in nested for leaf in _leaves(item)]
+    if isinstance(exc, (TransportFailure, RPCFailure)):
+        return [exc]  # an adapter's classification outranks the parser/socket cause
     if exc.__cause__ is not None:
         return _leaves(exc.__cause__)
     return [exc]
@@ -140,7 +147,7 @@ def transport_loss(exc):
         text = str(item).lower()
         if any(s in text for s in ("session terminated", "session task", "connection closed",
                                    "closed resource", "sse stream ended", "failed to parse json response",
-                                   "timed out", "session is not running", "client is not connected")):
+                                   "server returned an error response", "timed out", "session is not running", "client is not connected")):
             return True
     return False
 

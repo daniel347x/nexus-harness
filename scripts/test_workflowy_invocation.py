@@ -72,11 +72,11 @@ class Peer:
             reply['_meta'] = {I.META_KEY: {'protocol': 1, 'invocation_id': key, 'state': 'completed',
                                           'replayed': False, 'retained': True}}
             self.receipts[key] = deepcopy(reply)
-        if fault in {'lost', 'unknown', 'recover-404', 'rollback', 'recover-forbidden', 'lost-sse'} and not self.tool_faults:
+        if fault in {'lost', 'unknown', 'recover-404', 'rollback', 'recover-forbidden', 'lost-sse', '500', 'malformed'} and not self.tool_faults:
             self.tool_faults += 1
             if fault == 'rollback':
                 self.advertised = False
-            return 'lost-sse' if fault == 'lost-sse' else 'lost'
+            return fault if fault in {'lost-sse', '500', 'malformed'} else 'lost'
         return reply
 
 
@@ -131,6 +131,12 @@ def serving(peer):
             if reply == '404':
                 self.answer(404, b'Session not found')
                 return
+            if reply == '500':
+                self.answer(500, b'Interrupted upstream reply')
+                return
+            if reply == 'malformed':
+                self.answer(200, b'{"jsonrpc":')
+                return
             if reply == 'lost':
                 self.close_connection = True
                 self.connection.shutdown(socket.SHUT_RDWR)
@@ -176,7 +182,7 @@ def carriers(peer):
     return [r['params']['arguments']['params'].get('_nexus') for r in peer.requests]
 
 
-@pytest.mark.parametrize('fault', ['lost', 'lost-sse', 'restarting', '404', 'recover-404'])
+@pytest.mark.parametrize('fault', ['lost', 'lost-sse', 'restarting', '404', 'recover-404', '500', 'malformed'])
 @pytest.mark.parametrize('sse', [False, True])
 def test_restart_recovery_one_effect_same_key_and_receipt(adapter, fault, sse):
     peer = Peer(fault, sse=sse)
@@ -297,6 +303,8 @@ def test_codec_canonical_keys_copy_and_string_params():
     assert encoded['params']['_nexus']['intent'] == 'recover'
     assert json.loads(I.arguments('edit', json.dumps(params), key)['params'])['nested'] == params['nested']
     assert I.arguments('ping', None) == {'verb': 'ping', 'params': {}}
+    precise = ' {"x":1.234567890123456789123456789, "keep": [1,2]} \n'
+    assert precise[:precise.rfind('}')] in I.arguments('edit', precise, key)['params']
     assert not I.capable({'capabilities': {}})
     assert I.capable({'_meta': {I.META_KEY: {'protocol': 1}}})
 
