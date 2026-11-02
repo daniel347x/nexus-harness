@@ -40,7 +40,7 @@ def _stamp(path):
 
 # @beacon[
 #   id=opc-pane@MarkDocument,
-#   slice_labels=opc-pane,opc-rounds,
+#   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
 #   comment=The marks layer's single-document store (the second shape beside the sharded RoundReads): one permanent Library document per kind, {schemaVersion, kind, entries: {entity key: value}}, its path and WSL lock from the settings loader. read(rev) answers the envelope or unchanged; write(changes, check) replaces or (null) removes whole entries in one mutation. U4 discipline: thread lock then flock, strict fresh read, unparseable or another kind's document copied aside then empty, publish only a change; a GET never copies aside and fails (502) on an unreadable or unparseable document.,
 # ]

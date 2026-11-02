@@ -1,12 +1,14 @@
 // A stand-in for the pane server's Recent roots (view_roots.py) in the Node and browser fixtures: the same changes
 // (visit, open, save, note, remove, limit), cards, order and replies, kept in memory (test_view_roots.py checks the real
 // store). handle(method, body[, key]) answers {status, body} as /api/view/roots would (a GET with a key: that root's whole
-// inner history as opened, changing nothing); log keeps every read and change.
+// inner history as opened, changing nothing), mark(method, params, body) as /api/marks/view-roots does; log keeps every
+// read and change.
 (function (global) {
   function viewRootsFake({clock = null, metadata = null} = {}) {
     let tick = 1000;
     const now = clock || (() => ++tick);
     const db = {limit: 30, roots: []}, log = [];
+    let revision = 0;
     const copy = v => JSON.parse(JSON.stringify(v));
     const used = r => Math.max(r.visited || 0, r.saved || 0);
     const brief = e => e ? {handle: e.handle, how: e.how, name: e.name} : null;
@@ -19,6 +21,7 @@
     const list = () => ({schemaVersion: 1, limit: db.limit, limits: [10, 20, 30, 50, 100], notedMax: 100, roots: [...db.roots].sort((a, b) => used(b) - used(a)).map(card)});
     function handle(method, body, key = null) {
       log.push(method === 'GET' ? (key ? {op: 'read', key} : {op: 'read'}) : copy(body));
+      if (method !== 'GET') revision++;
       if (method === 'GET' && key) {
         const r = db.roots.find(x => x.key === key);
         if (!r) return {status: 404, body: {...list(), status: 'missing', error: 'that root is no longer in the list'}};
@@ -62,7 +65,31 @@
       if (opened && db.roots.includes(opened)) out.opened = {key: opened.key, entries: copy(opened.entries), cursor: opened.cursor, note: opened.note};
       return {status: 200, body: out};
     }
-    return {db, log, handle, list};
+    // The same store as the marks layer's view-roots kind answers it (/api/marks/view-roots, marks.py ViewRootsKind): the
+    // list as the envelope (entries keyed view:<root key>, in its order, beside limit, limits and notedMax), a revision
+    // every change moves (rev answering unchanged), ?key= adding that root's opened inner history, POST {set} noting or
+    // removing roots, and every other change in the list's own op grammar. params: the request's URLSearchParams.
+    function envelope(reply) {
+      const out = {schemaVersion: 1, kind: 'view-roots', revision: String(revision), limit: reply.limit, limits: reply.limits, notedMax: reply.notedMax,
+        entries: Object.fromEntries(reply.roots.map(({key, ...card}) => ['view:' + key, card]))};
+      if (reply.opened) out.opened = reply.opened;
+      return out;
+    }
+    const refused = r => ({status: r.status, body: {schemaVersion: 1, status: r.body.status, error: r.body.error}});
+    function mark(method, params, body) {
+      const key = params?.get?.('key') || null, rev = params?.get?.('rev') || null;
+      if (method === 'GET' && !key && rev === String(revision)) return {status: 200, body: {schemaVersion: 1, kind: 'view-roots', revision: String(revision), unchanged: true}};
+      let r;
+      if (method === 'GET') r = handle('GET', null, key);
+      else if (body?.set) {
+        for (const [k, v] of Object.entries(body.set)) {
+          r = handle('POST', v === null ? {op: 'remove', key: k.slice(5)} : {op: 'note', key: k.slice(5), note: v.note});
+          if (r.status !== 200) break;
+        }
+      } else r = handle('POST', body);
+      return r.status === 200 ? {status: 200, body: envelope(r.body)} : refused(r);
+    }
+    return {db, log, handle, list, mark};
   }
   global.viewRootsFake = viewRootsFake;
   if (typeof module !== 'undefined' && module.exports) module.exports = viewRootsFake;

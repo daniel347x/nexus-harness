@@ -53,6 +53,7 @@
       if(u.pathname==='/api/glimpse/render'){fx.renders.push({embed,body});const markdown=fx.md(body);
         return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-11-01T22:00:00Z',request:body});}
       if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(method,body,u.searchParams.get('key'));return json(r.status,r.body);}
+      if(u.pathname==='/api/marks/view-roots'){const r=fx.roots.mark(method,u.searchParams,body);return json(r.status,r.body);}
       if(u.pathname==='/api/marks/view-saved'){const r=fx.savedHandle(method,body,u.searchParams);return json(r.status,r.body);}
       throw new Error('No real transport permitted: '+url);
     };`;

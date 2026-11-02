@@ -6,18 +6,26 @@ answering the reply, its GET fields and its body limit. The route (server.Handle
 guard, the method, the body bound and /api/pins' envelopes, so a later mark is a declaration in KINDS, not a hand-built
 route, loader and toggler. Two shapes: sharded per conversation (`round-reads`, round_reads.RoundReads: item-keyed
 booleans, high churn) and single-document (DocumentKind over mark_document.MarkDocument: one permanent document of
-valued entries, rarely written; `view-saved` is the first, and U2's 🔖, 📌, session notes and ★ answer the same way).
+valued entries, rarely written; `view-saved` is the first). The marks that predate the layer (U2: ★ `stars`, 📌
+`showcase`, 🔖 `bookmarks`, `session-notes` and Recent roots' `view-roots`) are LegacyKind adapters: the same
+single-document envelope over each one's existing store, file, format and lock, unchanged.
 Every mark is attached by an entity key of one grammar (ENTITY). Pages read every kind through static/marks.js.
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 import threading
 
+from bookmarks import Bookmarks
 import item_keys
 import mark_document
+import mark_files
+from oc_pins import SessionPins
 import round_reads
+from session_notes import NOTE_LIMIT, SessionNotes
+from showcase import Showcase
 import view_roots  # the View-root key (KEY) and inner-history checks Recent roots already use: one definition
 
 NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,63}\Z')
@@ -99,9 +107,9 @@ class RoundReadsKind:
 
 # @beacon[
 #   id=opc-pane@DocumentKind,
-#   slice_labels=opc-pane,opc-rounds,
+#   slice_labels=opc-pane,opc-marks,
 #   kind=ast,
-#   comment=The single-document kind interface (the marks layer's second shape, which U2 reuses): shard_of answers None, a GET takes only rev=, a POST is {schemaVersion: 1, set: {entity key of the kind's forms: value | null}} (1 to max_keys); read and write go to one mark_document.MarkDocument, whose entries the kind's check(key, value, old, now) validates and stamps on write and valid(key, value) keeps on read. A new single-document kind is a subclass naming its MARK_FILES entry, forms and check, and a KINDS entry.,
+#   comment=The single-document kind interface (the marks layer's second shape; LegacyKind answers the same envelope over the marks that predate the layer): shard_of answers None, a GET takes only rev=, a POST is {schemaVersion: 1, set: {entity key of the kind's forms: value | null}} (1 to max_keys); read and write go to one mark_document.MarkDocument, whose entries the kind's check(key, value, old, now) validates and stamps on write and valid(key, value) keeps on read. A new single-document kind is a subclass naming its MARK_FILES entry, forms and check, and a KINDS entry.,
 # ]
 class DocumentKind:
     """A single-document kind: one permanent Library document (mark_document.MarkDocument) of valued entries."""
@@ -211,9 +219,255 @@ class ViewSavedKind(DocumentKind):
         return _number(value.get('saved')) and ('noted' not in value or _number(value['noted']))
 
 
-KINDS = {RoundReadsKind.name: RoundReadsKind, ViewSavedKind.name: ViewSavedKind}
+# @beacon[
+#   id=opc-marks@LegacyKind,
+#   slice_labels=opc-pane,opc-marks,
+#   kind=ast,
+#   comment=The marks that predate the layer (U2), each a kind over its existing store with no change to its file, format or lock: GET [?rev=] answers the single-document envelope {schemaVersion, kind, revision, entries} from the store's own fresh read (revision = the legacy file's mtime_ns-size; an unreadable or unparseable file answers 502 and is never copied aside by a GET); POST {schemaVersion: 1, set: {key: value | null}} checks every key (the kind's forms and the store's own key check) and value first, then applies each through the store's own methods (its thread lock, WSL flock, strict read and verified publish), answering the GET reply. A subclass names its store, forms, current() and prepare(key, value).,
+# ]
+class LegacyKind:
+    """A mark with a legacy file: §16's single-document envelope over its existing store (U2), the file unchanged."""
+
+    name = None
+    forms = frozenset()  # the entity-key forms (their prefixes) it accepts; the store's own check has the last word
+    body_limit = 512 * 1024
+    max_keys = 100
+    query_fields = frozenset({'rev'})
+
+    def __init__(self, store=None):
+        self.store = store if store is not None else self.make()
+
+    def make(self):
+        """The store, when the server hands in none (the server always hands in its shared instance)."""
+        raise NotImplementedError
+
+    def current(self):
+        """The store's entries from a fresh read; mark_document.ReadFailure when its file cannot be read."""
+        raise NotImplementedError
+
+    def prepare(self, key, value):
+        """One checked change: a callable applying it through the store; ValueError refuses the whole set."""
+        raise NotImplementedError
+
+    def form(self, key):
+        """The key's form when the kind takes it (by prefix; the store checks the rest); ValueError otherwise."""
+        form = key.split(':', 1)[0] if isinstance(key, str) and ':' in key else None
+        if form not in self.forms:
+            raise ValueError(f'{self.name} keys are ' + ' or '.join(f + ':' for f in sorted(self.forms)))
+        return form
+
+    def shard_of(self, args):
+        """GET [?rev=]; POST {schemaVersion: 1, set: {key: value | null}}. One document: no shard."""
+        if isinstance(args, Query):
+            if set(args) - self.query_fields:
+                raise MarkError(400, 'schema', f'{self.name} takes only an optional rev=')
+            return None
+        if (not isinstance(args, dict) or set(args) != {'schemaVersion', 'set'}
+                or type(args['schemaVersion']) is not int or args['schemaVersion'] != 1
+                or not isinstance(args['set'], dict) or not 1 <= len(args['set']) <= self.max_keys):
+            raise MarkError(400, 'schema', f'{self.name} takes {{schemaVersion: 1, set: {{key: value | null}}}} '
+                                           f'with 1 to {self.max_keys} keys')
+        return None
+
+    def envelope(self, revision, entries):
+        return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'entries': json.loads(json.dumps(entries))}
+
+    def read(self, shard, rev):
+        revision = mark_document._stamp(self.store.path)
+        if rev is not None and rev == revision:
+            return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
+        try:
+            return self.envelope(revision, self.current())
+        except mark_document.ReadFailure as error:
+            raise MarkError(502, 'read-failure', str(error)) from None
+
+    def write(self, shard, body):
+        try:
+            changes = [self.prepare(key, value) for key, value in body['set'].items()]
+            for change in changes:
+                change()
+        except LookupError as error:
+            raise MarkError(404, 'missing', str(error)) from None
+        except ValueError as error:
+            raise MarkError(400, 'schema', str(error)) from None
+        return self.read(None, None)
 
 
+class PinsKind(LegacyKind):
+    """A SessionPins-shaped store, {schemaVersion: 1, <payload>: {key: entry}, …} in its own Library file: its entries
+    are what its pane route answered (active entries only), its keys pass the store's own check."""
+
+    store_class = SessionPins
+
+    def make(self):
+        return self.store_class()
+
+    def current(self):
+        standing = self.store.standing()  # a fresh read, and whether the file could be read at all
+        if standing['state'] == 'unreadable':
+            raise mark_document.ReadFailure(f'{self.name} cannot be read: {standing["detail"] or "not a JSON object"}')
+        return standing['pins']
+
+    def checked(self, key, value):
+        self.form(key)
+        self.store._check_key(key)
+        if value is not None and not isinstance(value, dict):
+            raise ValueError(f'a {self.name} value is an object, or null to remove it')
+
+
+# @beacon[
+#   id=opc-marks@StarsKind,
+#   slice_labels=opc-pane,opc-marks,opc-history,
+#   kind=ast,
+#   comment=★ on programs and sessions as the stars kind, over oc_pins.SessionPins and its unchanged app-marks/session-pins.json (pins, retained, lineage) and lock, which oc.sh starred, star_new_program, oc_seal --clear-star and trimming's R4 also use. {} stars (a program's retained entry back whole), {mark: 'keep' | null} sets or clears Keep on an active star only (Keep never invents a star), null unstars (a program's entry retained, a session's deleted); the server's own fields in a value (pinned_at, …) are ignored.,
+# ]
+class StarsKind(PinsKind):
+    """`stars`: ★ on programs (`program:<CORE>`, with Keep and retained-on-unstar) and on sessions (`session:<key>`)."""
+
+    name, forms, store_class = 'stars', frozenset({'program', 'session'}), SessionPins
+
+    def prepare(self, key, value):
+        self.checked(key, value)
+        if value is None:
+            return lambda: self.store.set(key, False)
+        if 'mark' in value:
+            if value['mark'] not in ('keep', None):
+                raise ValueError("a star's mark is 'keep' or null")
+            return lambda: self.store.mark(key, value['mark'])
+        return lambda: self.store.set(key, True)
+
+
+class ShowcaseKind(PinsKind):
+    """`showcase`: 📌 visual pins (showcase.Showcase, app-marks/sidebar-showcase.json): {} pins (a repeated pin keeps
+    its time), null unpins; never a ★."""
+
+    name, forms, store_class = 'showcase', frozenset({'program', 'session'}), Showcase
+
+    def prepare(self, key, value):
+        self.checked(key, value)
+        return lambda: self.store.set(key, value is not None)
+
+
+class BookmarksKind(PinsKind):
+    """`bookmarks`: 🔖 program find-again marks (bookmarks.Bookmarks, app-marks/program-bookmarks.json), program keys
+    only: {} bookmarks (a repeated one keeps its time), null removes it."""
+
+    name, forms, store_class = 'bookmarks', frozenset({'program'}), Bookmarks
+
+    def prepare(self, key, value):
+        self.checked(key, value)
+        return lambda: self.store.set(key, value is not None)
+
+
+class SessionNotesKind(PinsKind):
+    """`session-notes`: one note per session (session_notes.SessionNotes, app-marks/session-notes.json), session keys
+    only: {note: text} sets it (line breaks kept, outer whitespace trimmed, at most NOTE_LIMIT characters; the first
+    pinned_at kept across edits), {note: ''} or null removes it. Independent of the star."""
+
+    name, forms, store_class = 'session-notes', frozenset({'session'}), SessionNotes
+
+    def prepare(self, key, value):
+        self.checked(key, value)
+        if value is None:
+            return lambda: self.store.set_note(key, '')
+        note = value.get('note')
+        if not isinstance(note, str) or len(note.replace('\r\n', '\n').replace('\r', '\n').strip()) > NOTE_LIMIT:
+            raise ValueError(f'a session note is {{note: text of at most {NOTE_LIMIT} characters}}')
+        return lambda: self.store.set_note(key, note)
+
+
+# @beacon[
+#   id=opc-marks@ViewRootsKind,
+#   slice_labels=opc-pane,opc-marks,
+#   kind=ast,
+#   comment=View's Recent roots (the outer history) as the view-roots kind, over view_roots.ViewRoots and its unchanged view-roots.json: GET answers every listed root's card keyed view:<root key>, the most recently used first, beside the list's limit, limits and notedMax (?key=<root key> adds that root's whole inner history as opened, changing nothing); POST set {view:<root key>: {note} | null} notes or removes a root; the history's own changes keep the store's op grammar (visit, open, save, note, remove, limit, describe through ViewRoots.apply / describe, unchanged), answered with the same envelope.,
+# ]
+class ViewRootsKind(LegacyKind):
+    """`view-roots`: View's Recent roots, each root's card keyed `view:<root key>` (Recent roots' own root key), whose
+    root notes are its marks; the list's order, limit, inner histories and metadata are the store's own."""
+
+    name, forms = 'view-roots', frozenset({'view'})
+    body_limit = view_roots.BODY_LIMIT
+    query_fields = frozenset({'rev', 'key'})
+
+    def __init__(self, store=None, metadata=None):
+        super().__init__(store)
+        self.metadata = metadata  # () -> read_metadata(kind, handle): describe's request-local, cache-only reader
+
+    def make(self):
+        return view_roots.ViewRoots()
+
+    def shard_of(self, args):
+        """GET [?rev=][&key=<root key>] (the one root whose whole inner history comes back); POST set, or an op."""
+        if isinstance(args, Query):
+            if set(args) - self.query_fields:
+                raise MarkError(400, 'schema', 'view-roots takes an optional rev= and key=<root key>')
+            if 'key' in args and not view_roots.KEY.fullmatch(args['key']):
+                raise MarkError(400, 'schema', 'a root key is required')
+            return args.get('key')
+        if isinstance(args, dict) and 'op' in args:
+            return None  # the store's own op grammar, checked by ViewRoots.apply / describe
+        return super().shard_of(args)
+
+    def envelope(self, revision, listed):
+        out = {'schemaVersion': 1, 'kind': self.name, 'revision': revision,
+               'entries': {'view:' + card['key']: {k: v for k, v in card.items() if k != 'key'} for card in listed['roots']},
+               'limit': listed['limit'], 'limits': listed['limits'], 'notedMax': listed['notedMax']}
+        if 'opened' in listed:
+            out['opened'] = listed['opened']
+        return out
+
+    def read(self, shard, rev):
+        revision = mark_document._stamp(self.store.path)
+        if shard is None and rev is not None and rev == revision:
+            return {'schemaVersion': 1, 'kind': self.name, 'revision': revision, 'unchanged': True}
+        state, data, error = mark_files.read_document(self.store.path)
+        if state in ('unreadable', 'unparseable') or (state == 'ok' and not isinstance(data, dict)):
+            raise MarkError(502, 'read-failure', f'view-roots cannot be read ({state}): {error or "not a JSON object"}')
+        try:
+            return self.envelope(revision, self.store.read(shard))
+        except view_roots.Missing as error:
+            raise MarkError(404, 'missing', str(error)) from None
+
+    def prepare(self, key, value):
+        self.form(key)
+        root = key[len('view:'):]
+        if not view_roots.KEY.fullmatch(root):
+            raise ValueError('a view:<root key> is required')
+        if value is None:
+            return lambda: self.store.apply({'schemaVersion': 1, 'op': 'remove', 'key': root})
+        note = value.get('note') if isinstance(value, dict) else None
+        if not isinstance(note, str) or len(note.strip()) > view_roots.NOTE_MAX:
+            raise ValueError(f'a root note is {{note: text of at most {view_roots.NOTE_MAX} characters}}, or null to remove the root')
+        return lambda: self.store.apply({'schemaVersion': 1, 'op': 'note', 'key': root, 'note': note})
+
+    def write(self, shard, body):
+        if 'op' not in body:
+            return super().write(shard, body)
+        try:
+            if body.get('op') == 'describe':
+                if self.metadata is None:
+                    raise ValueError('describe needs the pane server’s metadata reader')
+                listed = self.store.describe(body, self.metadata())
+            else:
+                listed = self.store.apply(body)
+        except view_roots.Missing as error:
+            raise MarkError(404, 'missing', str(error)) from None
+        except ValueError as error:
+            raise MarkError(400, 'schema', str(error)) from None
+        return self.envelope(mark_document._stamp(self.store.path), listed)
+
+
+KINDS = {kind.name: kind for kind in (RoundReadsKind, ViewSavedKind, StarsKind, ShowcaseKind, BookmarksKind,
+                                      SessionNotesKind, ViewRootsKind)}
+
+
+# @beacon[
+#   id=opc-marks@Registry,
+#   slice_labels=opc-pane,opc-marks,
+#   kind=ast,
+#   comment=The marks layer's kind registry: one instance of each kind KINDS declares (round-reads, view-saved, and U2's stars, showcase, bookmarks, session-notes and view-roots over their legacy stores), made on its first request unless the server handed it in with its shared store, so every route and tab of one pane server writes through one store instance per file.,
+# ]
 class Registry:
     """One instance of each declared kind, made on its first request, so a kind's store (locks, caches) is shared."""
 

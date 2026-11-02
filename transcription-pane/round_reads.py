@@ -84,7 +84,7 @@ def _reads(session, data):
 
 # @beacon[
 #   id=opc-pane@RoundReads,
-#   slice_labels=opc-pane,opc-rounds,
+#   slice_labels=opc-pane,opc-rounds,opc-marks,
 #   kind=ast,
 #   comment=The round-reads store (the marks layer's first kind): one Library shard per conversation named by the SHA-256 of its session key, holding only Dan's explicit read/unread entries by reply item key, plus the once-written since baseline. U4 discipline: thread lock then WSL flock, strict fresh read, unparseable copied aside then empty, publish only a change; a GET never copies aside and fails (502) on an unreadable or unparseable shard.,
 # ]
