@@ -52,6 +52,7 @@ def test_distinct_calls_replay_and_ambiguous_reissue_adoption():
     calls.observe({'tool_use_id': 'a', 'is_error': True, 'content': 'Connection closed'})
     retry = prepare('c')
     assert retry['invocation_id'] == first['invocation_id'] and retry['intent'] == 'recover'
+    assert calls.input(retry, {}) is None  # Rollback never turns an unknown write into unkeyed execution.
     unknown = {'success': False, 'error': {'code': 'upstream_outcome_unknown', 'outcome': 'unknown',
                                         'retryable': False, 'invocation_id': first['invocation_id']}}
     calls.observe({'tool_use_id': 'c', 'is_error': True, 'content': json.dumps(unknown)})
@@ -86,8 +87,28 @@ def test_completed_error_is_resolved_not_an_ambiguous_transport_error():
     assert workflowy.call_outcome(result) == ('resolved', None)
 
 
+@pytest.mark.parametrize('code', ['restarting', 'forbidden_parameter'])
+def test_refusing_a_recovery_never_authorizes_fresh_execution(code):
+    calls = workflowy.WorkflowyInvocations()
+    request = {'tool_name': 'mcp__workflowy__anchor', 'tool_use_id': 'a'}
+    first = calls.prepare(request, '{"verb":"point.capture","params":{}}')
+    calls.observe({'tool_use_id': 'a', 'is_error': True, 'content': 'Connection closed'})
+    recovery = calls.prepare({**request, 'tool_use_id': 'b'}, first['input_raw'])
+    assert recovery['intent'] == 'recover'
+    calls.observe({'tool_use_id': 'b', 'is_error': True, 'content': json.dumps({'error': {
+        'code': code, 'outcome': 'not_sent', 'message': "forbidden parameter '_nexus'", 'retry_after': 1}})})
+    retry = calls.prepare({**request, 'tool_use_id': 'c'}, first['input_raw'])
+    assert retry['intent'] == 'recover' and retry['invocation_id'] == first['invocation_id']
+    assert calls.input(retry, {}) is None
+
+
 def test_permission_wire_stable_key_cached_with_decision_non_workflowy_unchanged(tmp_path, monkeypatch):
     monkeypatch.setattr('claude_headless.host.probe_workflowy_invocation', lambda *args: CAPABLE, raising=False)
+    readiness = []
+    async def ready(session):
+        readiness.append(session.sid)
+        session.update(workflowy_ready=True)
+    monkeypatch.setattr(controls, 'ensure_workflowy_ready', ready, raising=False)
     async def run():
         host, serving, client, row, session = await setup(tmp_path)
         try:
@@ -125,6 +146,18 @@ def test_permission_wire_stable_key_cached_with_decision_non_workflowy_unchanged
             recovery = host.store.permission(session.sid, 1, 'call-retry')
             carrier = json.loads(recovery['updated_input_raw'])['params']['_nexus']
             assert carrier['invocation_id'] == key and carrier['intent'] == 'recover'
+            assert readiness  # Transport/catalog is checked before the recovery permission is released.
+            failed['message']['content'][0]['tool_use_id'] = 'tool-retry'
+            session.project(failed, json.dumps(failed), 'test:lost-recovery')
+            monkeypatch.setattr('claude_headless.host.probe_workflowy_invocation', lambda *args: {})
+            rollback = text.replace('call-a', 'call-rollback').replace('tool-a', 'tool-rollback')
+            session.permission(json.loads(rollback), rollback, 'test:rollback')
+            await until(lambda: host.store.permission(session.sid, 1, 'call-rollback'))
+            stopped = host.store.permission(session.sid, 1, 'call-rollback')
+            answer = json.loads(stopped['response_raw'])['response']['response']
+            assert answer['behavior'] == 'deny' and 'updatedInput' not in answer
+            error = json.loads(answer['message'])['error']
+            assert error['code'] == 'upstream_outcome_unknown' and error['invocation_id'] == key
             # Only root-search PreToolUse remains: one injector, never a second PreToolUse injector.
             assert INITIALIZE_HOOKS['PreToolUse'][0]['hookCallbackIds'] == [ROOT_SEARCH_HOOK]
             assert not any('workflowy' in hook.get('matcher', '') for hook in INITIALIZE_HOOKS['PreToolUse'])

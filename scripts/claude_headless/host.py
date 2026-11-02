@@ -936,6 +936,11 @@ class NativeSession:
                     if row:
                         self.event('workflowy_invocation_outcome', {'tool_use_id': row['tool_use_id'],
                             'invocation_id': row['invocation_id'], 'state': row['state'], 'frame_cursor': cursor})
+                        if row['state'] in ('ambiguous', 'not_sent') and self.record.get('workflowy_ready'):
+                            self.update(workflowy_ready=False)
+                            task = asyncio.create_task(self.wait_workflowy_tools())
+                            self.control_tasks.add(task)
+                            task.add_done_callback(self.control_tasks.discard)
         # Native Agent emits child frames on the PRIMARY stdout too. Retain them in
         # the lossless feed, but never let child usage/model/results/echoes mutate the
         # Manager's own context, receipt, history leaf or applied-model witness.
@@ -1433,14 +1438,27 @@ class NativeSession:
         input_present = 'input' in request
         input_raw = member_raw(text, 'request', 'input') if input_present else None
         invocation = None
+        recovery_error = None
         updated_input_raw = input_raw
         if workflowy_tool(request.get('tool_name')) and input_present and not refusal:
             invocation = self.workflowy_invocations.prepare({**request, 'request_id': rid}, input_raw)
             invocation['permission_request_id'] = rid
             updated_input_raw = self.workflowy_invocations.input(invocation, workflowy_capability or {})
+            if updated_input_raw is None:
+                # An older daemon cannot recover K. Sending the original unkeyed input would repeat an
+                # uncertain write. Answer the contract's unknown result, never turn recovery into invoke.
+                recovery_error = {'success': False, 'error': {'code': 'upstream_outcome_unknown',
+                    'message': 'Workflowy invocation recovery is unavailable on this daemon; read back before retry.',
+                    'retryable': False, 'outcome': 'unknown', 'invocation_id': invocation['invocation_id'],
+                    'recovery': 'read_back_before_retry'}}
+                invocation['state'] = 'resolved'
+                behavior = 'deny'
         if refusal:
             response_raw = ('{"type":"control_response","response":{"subtype":"success","request_id":' +
                 json.dumps(rid) + ',"response":{"behavior":"deny","message":' + json.dumps(refusal.message) + '}}}')
+        elif recovery_error:
+            response_raw = json.dumps({'type': 'control_response', 'response': {'subtype': 'success',
+                'request_id': rid, 'response': {'behavior': 'deny', 'message': json.dumps(recovery_error)}}})
         else:
             response_raw = ('{"type":"control_response","response":{"subtype":"success",'
                 '"request_id":' + json.dumps(rid) + ',"response":{"behavior":"allow",'
@@ -1458,6 +1476,7 @@ class NativeSession:
                                              for key in request) else 'native fields retained',
                 'behavior': behavior, 'response_raw': response_raw,
                 **({'workflowy_invocation': invocation, 'updated_input_raw': updated_input_raw} if invocation else {}),
+                **({'workflowy_recovery_error': recovery_error} if recovery_error else {}),
                 **({'root_search': refusal.record()} if refusal else {})}
         self.store.permission(self.sid, self.generation, rid, body)
         if not input_present:
@@ -1478,6 +1497,9 @@ class NativeSession:
             row = self.workflowy_invocations.prepare({**request, 'request_id': event['request_id']}, input_raw)
             if row.get('retry_after'):
                 await asyncio.sleep(row['retry_after'])
+            if row['intent'] == 'recover' or row.get('retry_after'):
+                from .controls import ensure_workflowy_ready
+                await ensure_workflowy_ready(self)  # Transport/catalog only, never repeat the semantic write here.
             while self.process.returncode is None:
                 try:
                     capability = await asyncio.to_thread(probe_workflowy_invocation,

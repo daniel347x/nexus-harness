@@ -251,13 +251,17 @@ The original input, rewritten input, key and exact permission response live toge
 permission receipt; a replay of the same request ID returns that exact response and key.
 The root-search PreToolUse hook stays registered; no second invocation injector is registered.
 
-The host observes native tool results without changing them. After an ambiguous loss, a
+The host observes native tool results without changing them and rechecks/reconnects the native
+transport/catalog after an ambiguous loss or a typed restart refusal. After an ambiguous loss, a
 byte-identical reissue in the same generation adopts the unresolved key with `intent:"recover"`;
 recovery never starts a missing write. A conclusive answer (including outcome-unknown or conflict)
 resolves it, so the next intentional identical call gets a new key. A typed `restarting/not_sent`
 reissue keeps K with `invoke` and waits `retry_after`. A pre-P4 `forbidden_parameter` naming
 `_nexus` proves that request did not run; its reissue is unkeyed. Concurrent identical calls that
 have not lost their answer get distinct keys. Do not relaunch map.refresh to recover a reply.
+If a recovery meets an older, incapable daemon (for example after rollback), the host answers
+`upstream_outcome_unknown` through the existing permission response instead of dispatching an
+unkeyed write. It never converts an uncertain recovery into fresh execution.
 
 This is the model-reissue recovery route, not a claim that a native failed tool result was
 transparently replaced. `PostToolUseFailure`'s documented output adds context, not a replacement

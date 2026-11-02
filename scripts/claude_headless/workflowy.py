@@ -140,7 +140,7 @@ def call_outcome(block, diagnostic=None):
 #   id=opc@WorkflowyInvocations,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Binds native tool-use IDs to fresh keys and cached permission decisions; only an unresolved byte-identical reissue adopts a key for recover and a conclusive result ends that adoption.,
+#   comment=Binds tool-use IDs to fresh keys and cached decisions; unresolved identical reissues recover the same key and conclusive answers end adoption; a refused or unavailable recovery never becomes fresh unkeyed execution.,
 # ]
 class WorkflowyInvocations:
     """One generation's calls. Durable permission rows retain keys beside their exact answers."""
@@ -172,13 +172,14 @@ class WorkflowyInvocations:
         return row
 
     def input(self, row, capability):
+        """None means recovery cannot be sent here; it must become the typed unknown outcome."""
         row['keyed'] = capability.get('protocol') == 1 and not row.get('unkeyed_fallback')
         if row['keyed']:
             try:
                 return splice_workflowy_invocation(row['input_raw'], row['invocation_id'], row['intent'])
             except (ValueError, TypeError):
                 row['keyed'] = False  # Invalid original input still gets the daemon's existing validation.
-        return row['input_raw']
+        return None if row['intent'] == 'recover' else row['input_raw']
 
     def observe(self, block, diagnostic=None):
         tool_id = block.get('tool_use_id')
@@ -186,7 +187,9 @@ class WorkflowyInvocations:
             if row['tool_use_id'] != tool_id or row['state'] not in ('pending', 'ambiguous', 'not_sent'):
                 continue
             state, error = call_outcome(block, diagnostic)
-            row['state'] = state
+            # Refusing a lookup says nothing about the ORIGINAL possibly executed invocation.
+            # A recover request can never become invoke, including after rollback/session refusal.
+            row['state'] = ('ambiguous' if row['intent'] == 'recover' and state in ('not_sent', 'legacy') else state)
             if state == 'not_sent':
                 delay = (error or {}).get('retry_after', 0)
                 row['retry_after'] = delay if type(delay) in (int, float) and delay > 0 else 0
