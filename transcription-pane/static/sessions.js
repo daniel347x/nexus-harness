@@ -27,6 +27,8 @@
   // a toast only for this device's own press finished within SEAL_TOAST_FRESH seconds; trims start 7 days after a seal.
   const SEAL_SEEN = 'pane_seal_seen', SEAL_SEEN_MAX = 400, SEAL_TOAST_FRESH = 15 * 60, SEAL_TRIM_MS = 7 * 86400000;
   const SEAL_UNDOABLE = new Set(['sealed', 'resealed', 'finished']);
+  // The Show menu's sealing entries (live list; 📦 History keeps only its read-only 🔒 Sealed).
+  const SEAL_FILTERS = Object.freeze({'seal:unfinished': '⏳ Not finished', 'seal:finished': '🔓 Finished, not sealed', 'seal:sealed': '🔒 Sealed'});
   // Phone Programs only: the pinned Manager family shown in full ('true') instead of folded to one line (the default).
   const PINNED_OPEN = 'pane_sidebar_pinned_open';
   // Desktop Programs: reclaim header space without changing the list or the editor-owned forms.
@@ -90,7 +92,8 @@
       showcase:{}, showcaseBusy:false, showcaseRevision:0, showcaseVersions:new Map(), showcaseQueues:new Map(),
       bookmarks:{}, bookmarksBusy:false, bookmarkRevision:0, bookmarkVersions:new Map(), bookmarkQueues:new Map(), sessionNotes:{}, sessionNotesBusy:false, sessionNotesAvailable:null, sessionNoteRevision:0, sessionNoteVersions:new Map(), sessionNoteQueues:new Map(), marksNextPoll:Date.now()+10000,
       cards:{data:null,byCore:new Map(),cores:new Set(),busy:false,again:false,nextPoll:Date.now()+10000,available:null,popup:null,pending:new Set(),undo:[],undoBusy:false},
-      seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),toasts:[]},
+      seals:{data:null,seen:new Set(storedList(SEAL_SEEN)),pending:new Set(),toasts:[],
+        scan:null,scanRows:new Map(),notes:new Map(),scanTried:undefined,scanBusy:false,scanAgain:false,scanError:null,showStarred:false,preview:null},
       contextReadout:null, sourceProgress:null, warnings:new Set(), childParent:null, children:[], childNext:null,
       childBusy:false, childGeneration:0, childNextPoll:0, childPaged:false, inventoryBusy:false, inventoryNextPoll:Date.now()+10000,
       hostActivity:new Map(), hostStoreRef:null, hostActivityBusy:false, hostActivityNextPoll:0, hostActivityFailure:null,
@@ -1290,6 +1293,8 @@
     // as `seals`; a press posts /api/program-seal and the server's queue runs the seal script. No poll of its own.
     const SEAL_VIA=sidebarOnly?'app:phone':'app:desktop';
     const sealDay=ms=>new Date(ms).toLocaleDateString('en-US',{month:'short',day:'numeric'});
+    // A status's "as of": 14:20 today, else Oct 14 14:20 (clock without the seconds).
+    const asOf=seconds=>{const at=clock(seconds);return at.length===8?at.slice(0,5):at;};
     // A card that says finished with nothing owed (the one rule's `completed` half; the script checks it again at the press).
     const cardDone=program=>program?.result?.state==='done' && !!program.owed && !program.owed.items?.length;
     // One program's seal facts: sealed now (its index entry), reopened, its queued/running entry and its refusal rows.
@@ -1304,11 +1309,15 @@
     //   id=opc-pane@sealControl,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one seal control of a program: its row's ⋯ items (Seal / Seal again / Seal and accept / Unseal), its 📇 card's buttons (Seal & clear, or Accept it / Just stop it with Owed lines) and its line (🔒 sealed marker, Queued + Cancel or Sealing…, refusal rows with ✕). Presses are live only (never in 📦 History) and need the server's running queue; nothing at all without its seals block.,
+    //   comment=The one seal control of a program: its row's ⋯ items (Seal / Seal again / Finish / Seal and accept when its card or scan row says finished / Unseal, withheld when the seal note is missing or archived), its 📇 card's buttons (Seal & clear, or Accept it / Just stop it with Owed lines) and its line (🔒 marker without trims while ★, the A8/C8 seal-record rows, 🗄️ record archived, in a seal filter the status word · as of and Owed, Queued + Cancel or Sealing…, refusal rows with ✕). Presses are live only (never in 📦 History) and need the server's running queue.,
     // ]
-    function sealControl(core,place,program=state.cards.byCore.get(core)) {
+    function sealControl(core,place,program=state.cards.byCore.get(core),inList=false) {
       // Presses need the live list and a running server queue; the marker shows either way.
-      const facts=sealFacts(core),seals=state.seals,live=!state.archive && !!seals.data?.queue;if(!facts)return place==='line'?null:[];
+      const facts=sealFacts(core),seals=state.seals,live=!state.archive && !!seals.data?.queue;
+      const archivedAt=state.archive?.units.find(u=>u.program===core)?.sealedAt; // 📦 History's own record of the seal (seconds)
+      if(!facts && !(place==='line' && archivedAt))return place==='line'?null:[];
+      // The status scan's row (an unsealed program) or its hourly seal-note row (a sealed one).
+      const row=seals.scanRows.get(core),note=facts?.sealed?seals.notes.get(core):null;
       const press=(label,cls,action,title)=>{
         const button=cardButton(label,cls,action);button.dataset.sealAction=cls;button.dataset.core=core;button.disabled=seals.pending.has(core);
         if(place==='menu')button.dataset.menuLabel=label;if(place==='card')button.dataset.cardAction=cls;if(title)button.title=title;return button;
@@ -1317,9 +1326,14 @@
       const unseal=()=>void sealPost({action:'unseal',via:SEAL_VIA,cores:[core]},[core]);
       if(place==='menu') {
         if(!live || facts.active)return [];
-        if(facts.sealed)return [press('🔓 Unseal','program-unseal',unseal,'Reopen this program: it can be resumed again, and its conversations no longer trim')];
+        if(facts.sealed) {
+          if(note?.state==='lost')return [press('🔒 Seal again','program-seal',seal('stopped'),'Its seal record was lost with the archived program: seal it again, with a new record')];
+          if(note?.state==='missing' || note?.note_archived)return []; // Ask a Manager, or it can't be unsealed: its line says which
+          return [press('🔓 Unseal','program-unseal',unseal,'Reopen this program: it can be resumed again, and its conversations no longer trim')];
+        }
+        if(row?.finish)return [press('Finish','program-seal',seal('auto'),'Sealed in Workflowy, but the seal index has no line for it: finish that seal')];
         return [press(facts.reopened?'🔒 Seal again':'🔒 Seal','program-seal',seal('stopped'),'Seal it as stopped (no verdict): its legs stop, and its live conversations trim from 7 days on'),
-          cardDone(program)?press('✓ Seal and accept','program-seal-accept',seal('completed'),'Seal it as completed: its card says done with nothing owed'):null].filter(Boolean);
+          cardDone(program) || row?.finished?press('✓ Seal and accept','program-seal-accept',seal('completed'),'Seal it as completed: its record says finished'):null].filter(Boolean);
       }
       if(place==='card') {
         if(!live || facts.active || facts.sealed)return [];
@@ -1327,13 +1341,22 @@
           press('Just stop it','program-card-stop',seal('stopped',true),'Seal it as stopped and clear its star')];
         return [press('Seal & clear','program-card-seal',seal('auto',true),'Seal it (completed when its card says done with nothing owed, else stopped) and clear its star')];
       }
-      // The line, outside the row's tap target: the marker, then (live only) the press on its way and any refusal.
+      // The line, outside the row's tap target: the marker, the record's state, in a seal filter the status, then (live only)
+      // the press on its way and any refusal.
       const line=element('div',undefined,'program-seal-line');line.dataset.core=core;
-      if(facts.sealed) {
-        const at=facts.sealed.sealed_at; // epoch milliseconds, from the seal index
-        // 🗄️ record archived joins here once piece 3's status scan reaches the browser (its row's archived: true).
-        line.append(element('span',['🔒 sealed'+(at?' '+sealDay(at):''),facts.sealed.outcome,at?'trims from '+sealDay(at+SEAL_TRIM_MS):null].filter(Boolean).join(' · '),'program-seal-marker'));
+      if(facts?.sealed || archivedAt) {
+        const at=facts?.sealed?facts.sealed.sealed_at:archivedAt*1000,starred=Object.hasOwn(state.stars,'program:'+core); // the index's ms; a ★ holds trimming
+        line.append(element('span',note?.state==='lost'?'🔒 seal record lost · Seal again':note?.state==='missing'?'🔒 seal record missing · Ask a Manager':
+          ['🔒 sealed'+(at?' '+sealDay(at):''),facts?.sealed?.outcome,at && !starred?'trims from '+sealDay(at+SEAL_TRIM_MS):null].filter(Boolean).join(' · '),'program-seal-marker'));
+        if(note?.note_archived && note.state!=='lost')line.append(element('span','Archived with the program: can’t be unsealed. ★ keeps its conversations.','program-seal-note'));
       }
+      if(facts?.sealed?note?.root_archived:row?.archived)line.append(element('span','🗄️ record archived','program-seal-archived'));
+      const status=inList && state.sealStatus?.get(core);
+      if(status) {
+        line.append(element('span',status.status+(status.asOf?' · as of '+asOf(status.asOf):''),'program-seal-status'));
+        for(const owed of status.owed)line.append(element('span','Owed: '+owed,'program-seal-owed'));
+      }
+      if(!facts)return line; // 📦 History's own marker only
       const active=live && facts.active;
       if(active) {
         const row=element('span',undefined,'program-seal-progress'),reopen=active.action==='reopen';
@@ -1379,7 +1402,108 @@
       if(seals.seen.size>SEAL_SEEN_MAX)seals.seen=new Set([...seals.seen].slice(-SEAL_SEEN_MAX));
       if(fresh.size){storeList(SEAL_SEEN,[...seals.seen]);for(const [key,done] of fresh)seals.toasts.push(sealToast(key,done));}
       if(stars)void loadStars();
+      // A newer status scan finished on the server: read it once (a failed read waits for the next newer scan).
+      if(block.scan_as_of && block.scan_as_of!==seals.scanTried && !seals.scanBusy){seals.scanTried=block.scan_as_of;void loadSealScan();}
       paintSealPaused();paintSealToasts();
+    }
+    // @beacon[
+    //   id=opc-pane@loadSealScan,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Reads GET /api/program-seal (the seals block plus the server's ten-minute status scan: one row per unsealed program, hourly seal-note rows) only when the cards answer's scan_as_of moves or a seal filter is chosen; never asks for a rescan and has no poll of its own. A failed read keeps the last scan.,
+    // ]
+    async function loadSealScan() {
+      const seals=state.seals;if(seals.scanBusy){seals.scanAgain=true;return;}
+      seals.scanBusy=true;
+      try {
+        const data=await json('/api/program-seal',{},Infinity);
+        if(data?.schemaVersion!==1)throw Error('invalid seal schema');
+        seals.scanTried=data.scan_as_of;seals.scanError=null;
+        if(data.scan && Array.isArray(data.scan.programs)) {
+          seals.scan=data.scan;seals.scanRows=new Map(data.scan.programs.map(row=>[row.core,row]));
+          seals.notes=new Map((Array.isArray(data.scan.seal_notes)?data.scan.seal_notes:[]).map(note=>[note.core,note]));
+        }
+        sealUpdate(data);
+      } catch(e) {seals.scanError=e.message;}
+      finally {seals.scanBusy=false;if(seals.scanAgain){seals.scanAgain=false;void loadSealScan();}else sealRepaint();}
+    }
+    // @beacon[
+    //   id=opc-pane@sealGroup,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=One seal filter's membership: ⏳ Not finished and 🔓 Finished, not sealed take every unsealed program the app knows (live program rows plus scan rows, whatever the time window; a live or busy member makes it Running), 🔓 hiding ★ programs unless shown; 🔒 Sealed takes the index's sealed programs in the live list (in 📦 History, the loaded units with sealedAt). Scan-only programs draw as scanProgramRow; each row's status word, as of and Owed go to state.sealStatus.,
+    // ]
+    function sealGroup(filter,tree) {
+      const seals=state.seals,sealed=seals.data?.sealed || {},live=new Map(tree.programs.map(p=>[p.core,p])),status=new Map();state.sealStatus=status;
+      const group={key:'programs:seal',label:SEAL_FILTERS[filter],seal:filter,programs:[],scanOnly:[],entries:[],shown:[],hidden:0,elsewhere:0,
+        title:filter==='seal:sealed'?(state.archive?'📦 History units whose program was sealed; read-only.':'Sealed programs in the live list, with 🔓 Unseal in ⋯.'):
+          'Every unsealed program the app knows, whatever the time window: its live rows, or the status scan’s row. Status words come from the scan; anything live or busy is Running.'};
+      if(filter==='seal:sealed') {
+        const cores=new Set(state.archive?state.archive.units.filter(u=>u.sealedAt && u.program).map(u=>u.program):Object.keys(sealed));
+        group.programs=tree.programs.filter(p=>cores.has(p.core));
+        if(!state.archive)group.elsewhere=[...cores].filter(core=>!live.has(core)).length;
+      } else for(const core of new Set([...live.keys(),...seals.scanRows.keys()])) {
+        if(Object.hasOwn(sealed,core))continue;
+        const p=live.get(core),row=seals.scanRows.get(core),running=!!p && (p.live || p.active);
+        const word=running?'Running':row?.word || 'Status unknown';
+        if((word==='Finished')!==(filter==='seal:finished'))continue;
+        if(filter==='seal:finished' && !seals.showStarred && Object.hasOwn(state.stars,'program:'+core)){group.hidden++;continue;}
+        status.set(core,{status:running?word:row?.status || word,asOf:running?null:row?.as_of || null,owed:Array.isArray(row?.owed)?row.owed:[]});
+        if(p)group.programs.push(p);else group.scanOnly.push(row);
+      }
+      group.programs.sort((a,b)=>Number(b.live)-Number(a.live) || b.newest-a.newest);
+      group.shown=[...group.programs.map(p=>p.core),...group.scanOnly.map(row=>row.core)];
+      return group;
+    }
+    // @beacon[
+    //   id=opc-pane@sealHead,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=A seal filter's header: the scan's as of (or "status from …; the last scan failed", never a blank list), N shown · M starred hidden with the ★ toggle, and in 🔓 Seal all shown: one preview line (Seal N: a accepted, b stopped · s carry session stars) whose Seal N posts one auto batch of exactly the rows shown, then Sealing X of N with Cancel for the not-started rest. Live only.,
+    // ]
+    function sealHead(group) {
+      const seals=state.seals,filter=group.seal,scan=seals.scan,head=element('div',undefined,'seal-filter-head'),n=group.shown.length;
+      const line=(text,cls)=>{const node=element('div',undefined,'seal-filter-line'+(cls?' '+cls:''));node.append(element('span',text));head.append(node);return node;};
+      if(filter!=='seal:sealed')line(scan?.as_of?(scan.error?'status from '+asOf(scan.as_of)+'; the last scan failed':'status as of '+asOf(scan.as_of)):
+        scan?.error?'No status yet: the last scan failed':seals.scanError?'Status unavailable: '+seals.scanError:scan?'The first status scan hasn’t finished yet':'Reading status…','seal-filter-scan');
+      if(filter==='seal:sealed') {
+        line(state.archive?n+' sealed among the loaded History units':n+' sealed'+(group.elsewhere?' · '+group.elsewhere+' more not in this list (outside the time window, or only in 📦 History; to unseal one, Ask a Manager)':''),'seal-filter-count');
+        return head;
+      }
+      const count=line(n+' shown'+(group.hidden?' · '+group.hidden+' starred hidden':''),'seal-filter-count');
+      if(filter==='seal:finished')count.append(cardButton(seals.showStarred?'Hide starred':'Show starred','seal-filter-starred',()=>{seals.showStarred=!seals.showStarred;seals.preview=null;inventory(true);}));
+      if(filter!=='seal:finished' || state.archive || !seals.data?.queue)return head;
+      // Seal all shown: a running batch's progress, else the one preview line, else the button.
+      const entries=seals.data.queue.entries || [],open=e=>e.state==='queued' || e.state==='running';
+      const batch=[...new Set(entries.filter(e=>e.batch && open(e)).map(e=>e.batch))].at(-1);
+      if(batch) {
+        const all=entries.filter(e=>e.batch===batch && e.state!=='cancelled'),started=all.filter(e=>e.state!=='queued').length;
+        line(started?'Sealing '+started+' of '+all.length:'Queued '+all.length,'seal-filter-progress').append(
+          cardButton('Cancel','seal-filter-cancel',()=>void sealPost({action:'cancel',batch})));
+      } else if(seals.preview?.filter===filter) {
+        const {cores,accepted,stars}=seals.preview;
+        line('Seal '+cores.length+': '+accepted+' accepted, '+(cores.length-accepted)+' stopped'+(stars?' · '+stars+(stars===1?' carries':' carry')+' session stars':'')+'.','seal-filter-preview').append(
+          cardButton('Seal '+cores.length,'seal-filter-go',()=>{seals.preview=null;void sealPost({action:'seal',via:SEAL_VIA,batch:true,items:cores.map(core=>({core,outcome:'auto'}))},cores);}),
+          cardButton('Cancel','seal-filter-back',()=>{seals.preview=null;inventory(true);}));
+      } else {
+        const cores=group.shown.filter(core=>!sealFacts(core)?.active);
+        if(cores.length)head.append(cardButton('Seal all shown','seal-filter-all',()=>{const rows=cores.map(core=>seals.scanRows.get(core));
+          seals.preview={filter,cores,accepted:rows.filter(row=>row?.accepts).length,stars:rows.filter(row=>row?.session_stars>0).length};inventory(true);}));
+      }
+      return head;
+    }
+    // A program the status scan knows but the live list doesn't (outside the time window): its title, status and ⋯.
+    function scanProgramRow(row) {
+      const box=element('div',undefined,'program scan-only'),head=element('div',undefined,'program-head'),title=element('span',undefined,'program-title');
+      head.dataset.anchor='scan:'+row.core;title.append(element('span',row.title || row.core,'name-text'));
+      const rare=[];
+      if(state.cards.cores.has(row.core)){const card=cardButton('📇','program-card-open',()=>openProgramCards(row.core));card.setAttribute('aria-label','Open program card');rare.push(card);}
+      rare.push(...sealControl(row.core,'menu'));
+      if(rare.length)title.append(overflowMenu(rare,'Program actions','program-menu'));
+      head.append(title,element('span',['[ap:'+row.core+']',row.kind==='full'?'full program':row.kind==='quick'?'quick program':'program','no sessions in the live list'].join(' · '),'program-meta'));
+      head.title=(row.title || row.core)+'\n[ap:'+row.core+'] · known to the status scan; none of its sessions is in the live list (outside the time window, or only in 📦 History)';
+      box.append(head);const line=sealControl(row.core,'line',undefined,true);if(line)box.append(line);
+      return box;
     }
     // One toast's words: Sealed (stopped) · trims in 7 days (with Undo), Unsealed (the reply's own words), or a Seal all's count.
     function sealToast(key,done) {
@@ -1388,10 +1512,14 @@
       if(first.action==='reopen')return {key,name:done.length===1?name:'',text:done.length===1?reply(first).message || 'Unsealed':'Unsealed '+done.length,undo:[]};
       if(!undoable.length)return {key,name:done.length===1?name:'',text:done.length===1?first.message || reply(first).message || 'Already sealed':done.length+' already sealed',undo:[]};
       const outcome=e=>reply(e).outcome || e.outcome,count=what=>undoable.filter(e=>outcome(e)===what).length;
-      const text=done.length===1?'Sealed ('+outcome(first)+') · trims in 7 days':
-        'Sealed '+undoable.length+' ('+[['completed',count('completed')],['stopped',count('stopped')]].filter(([,n])=>n).map(([w,n])=>n+' '+w).join(', ')+') · trims in 7 days';
-      // An unfinished program (no Result saying done) may have legs still to come: say what the seal does to them.
-      const more=done.length===1 && outcome(first)==='stopped' && state.cards.byCore.get(first.core)?.result?.state!=='done'?'If it has more legs, they won’t start until you Unseal.':'';
+      // A program ★ the seal left in place holds trimming: kept while ★, not "trims in 7 days".
+      const kept=undoable.filter(e=>!reply(e).star && Object.hasOwn(state.stars,'program:'+e.core)).length;
+      const trims=kept===undoable.length?'kept while ★':'trims in 7 days'+(kept?' · '+kept+' kept while ★':'');
+      const text=done.length===1?'Sealed ('+outcome(first)+') · '+trims:
+        'Sealed '+undoable.length+' ('+[['completed',count('completed')],['stopped',count('stopped')]].filter(([,n])=>n).map(([w,n])=>n+' '+w).join(', ')+') · '+trims;
+      // An unfinished program (no Result or scan saying done) may have legs still to come: say what the seal does to them.
+      const more=done.length===1 && outcome(first)==='stopped' && state.cards.byCore.get(first.core)?.result?.state!=='done' &&
+        !state.seals.scanRows.get(first.core)?.finished?'If it has more legs, they won’t start until you Unseal.':'';
       return {key,name:done.length===1?name:'',text,more,undo:undoable};
     }
     // Undo: Unseal what the toast sealed (behind a seal still running), then put back each star the seal cleared.
@@ -3295,22 +3423,22 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees; History omits live actions/pin placement resets Pinned-only and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available. Live menus margin stars session notes home stubs and independent detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees; History omits live actions/pin placement resets Pinned-only and the live seal filters and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available; a seal filter (sealGroup) draws one flat unpaged list of program rows under its sealHead. Live menus margin stars session notes home stubs and independent detail lanes stay intact.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
-      if(state.archive && $('sessions-role').value==='showcase')$('sessions-role').value='all';
+      if(state.archive && ['showcase','seal:unfinished','seal:finished'].includes($('sessions-role').value))$('sessions-role').value='all';
       const reading=state.listHint?.row?[state.listHint.row,...(listAnchor() || [])]:listAnchor();
       for(const row of state.inventory){const facts=state.claudeTurns.get(row.uuid);if(facts?.data && facts.generation===row.generation)row.turnFacts=facts.data;}
       const fragment=doc.createDocumentFragment(),pinned=doc.createDocumentFragment(),groups=new Map(),placements=new Map(),unfolded=new Set(),filter=$('sessions-role').value || 'all';let shown=0,matching=0;
-      const whole=wholeFilter(filter),section=sectionKey(filter),narrowed=whole && filter!=='all';
+      const whole=wholeFilter(filter),section=sectionKey(filter),narrowed=whole && filter!=='all',sealView=Object.hasOwn(SEAL_FILTERS,filter)?filter:null;
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
       const created=row=>typeof row.createdAt==='number' && Number.isFinite(row.createdAt) ? row.createdAt : 0;
       const extra=state.archive?[]:familyRows(state.managerFamilyRows?.claude),known=new Set(state.inventory.map(identityOf));
       const rows=[...state.inventory,...extra.filter(row=>!known.has(identityOf(row)))].sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a)),primaries=rows.filter(r=>role(r)!=='subagent');
       const parentOf=child=>primaries.find(p=>p.uuid===child.parentUuid),nested=new Map();
-      if(whole)for(const row of rows)if(role(row)==='subagent'){const p=parentOf(row);if(p){if(!nested.has(p.sessionRef))nested.set(p.sessionRef,[]);nested.get(p.sessionRef).push(row);}}
+      if(whole || sealView)for(const row of rows)if(role(row)==='subagent'){const p=parentOf(row);if(p){if(!nested.has(p.sessionRef))nested.set(p.sessionRef,[]);nested.get(p.sessionRef).push(row);}}
       // A host session's own native transcript ("Native history boundary") is the same
       // conversation: it is offered under its host row, never listed as a second session.
       const hostUuids=new Set(primaries.filter(r=>r.source==='host' && r.uuid).map(r=>r.uuid)),twins=new Map();
@@ -3394,6 +3522,10 @@
           if(group.programs)group.programs=group.programs.filter(p=>visibleEntries.has(p.key));
         }
       }
+      // A seal filter is one flat list of program rows (sealGroup), with no other section; flat role matching found nothing.
+      state.sealStatus=null;
+      if(sealView){groups.clear();const group=sealGroup(sealView,tree);groups.set(group.key,group);
+        visibleEntries=new Set(group.programs.map(p=>p.key));matching=group.programs.reduce((sum,p)=>sum+p.count,0);}
       state.visibleEntries=visibleEntries;
       // Program groups newest first; home sections keep open (writable: the green dot) sessions first, then newest
       // first, freestanding trees by their root's creation among the flat rows. Manager Sessions orders by number
@@ -3605,7 +3737,7 @@
       //   id=opc-pane@programBlock,
       //   slice_labels=opc-pane,opc-history,
       //   kind=ast,
-      //   comment=One desktop/phone program row: stored title meters shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, and its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head). History retains read-only cards and the 🔒 marker and hides program stars/showcase and seal presses; live placement is unchanged.,
+      //   comment=One desktop/phone program row: stored title meters shared folds and show-starred plus a small independent bookmark mark and menu toggle in both sources, and its seal control (⋯ Seal/Unseal live only; the 🔒 line below the head, with the status word in a seal filter). History retains read-only cards and the 🔒 marker and hides program stars/showcase and seal presses; live placement is unchanged.,
       // ]
       function programBlock(p,groupKey) {
         const entry={...p,groupKey},runs=folds.get(p.key),keys=programKeys(p,runs);
@@ -3672,7 +3804,7 @@
         head.title=hover+'\n'+p.title+'\n[ap:'+p.core+'] · '+(p.kind==='quick'?'quick program':'full program')+(p.active?' · active now (a session in it has its turn open or is waiting)':p.live?' · running':' · ended')+(p.managerSession?' · launched from Manager-Session-'+p.managerSession:'')+'\nClick to '+(open?'close':'open')+' it';
         head.setAttribute('aria-expanded',String(open));head.dataset.anchor=p.key;head.classList.toggle('reveal-flash',flashing(p.key));pressable(head,()=>{setViewOpen(p.key,!open,entry);inventory();});
         box.append(head);
-        const sealLine=sealControl(p.core,'line');if(sealLine)box.append(sealLine); // outside the head's tap target
+        const sealLine=sealControl(p.core,'line',undefined,true);if(sealLine)box.append(sealLine); // outside the head's tap target
         if(open){const kids=element('div',undefined,'tree-children');drawLevel(kids,p.top,entry,runs);box.append(kids);}
         return box;
       }
@@ -3707,19 +3839,29 @@
         const sessions=sessionsIn(group.entries);
         const count=running || showcase?[group.programs.length?group.programs.length+' program'+(group.programs.length===1?'':'s'):null,
           sessions?sessions+' session'+(sessions===1?'':'s'):null].filter(Boolean).join(' · '):
+          group.seal ? group.shown.length+' program'+(group.shown.length===1?'':'s') :
           group.programs?.length ? group.programs.length+' program'+(group.programs.length===1?'':'s') : group.programs ? String(group.entries.length) : String(sessions);
         const collapsed=state.sections.collapsed.has(group.key),sectionToggle=element('span',collapsed?'▸':'▾','section-toggle');
         sectionToggle.title=collapsed?'Show this section':'Collapse this section';sectionToggle.setAttribute('aria-expanded',String(!collapsed));
         const toggleSection=()=>{if(collapsed)state.sections.collapsed.delete(group.key);else state.sections.collapsed.add(group.key);storeSections();inventory();};
         pressable(sectionToggle,toggleSection);heading.onclick=toggleSection;heading.append(sectionToggle);
         heading.append(element('span',group.label));if(count)heading.append(element('span',' · '+count,'group-count'));heading.title=group.title;
-        if(group.key!=='programs:running' && !showcase){
+        if(group.key!=='programs:running' && !showcase && !group.seal){
           const on=state.sections.activeOnly.has(group.key),active=element('span','active only','section-active');active.setAttribute('aria-pressed',String(on));
           active.title='Show only entries with something busy or waiting; once shown, an entry stays until you turn this off';
           pressable(active,()=>{if(on){state.sections.activeOnly.delete(group.key);state.activeOnly.delete(group.key);}else{state.sections.activeOnly.add(group.key);state.activeOnly.set(group.key,{shown:new Set(),open:new Map()});}storeSections();inventory();});heading.append(active);
         }
         box.append(heading);
         if(collapsed){fragment.append(box);continue;}
+        if(group.seal) {
+          // A seal filter: its header, then every member unpaged (Seal all shown means exactly these rows); 📦 History pages on.
+          box.append(sealHead(group));
+          for(const p of group.programs)box.append(programBlock(p,group.key));
+          for(const row of group.scanOnly)box.append(scanProgramRow(row));
+          if(!group.shown.length)box.append(element('div',state.archive?'No sealed program among the loaded History units.':'Nothing here.','showcase-empty'));
+          if(state.archive){const more=foot(group,group.programs.length,group.programs.length,Infinity,'programs');if(more)box.append(more);}
+          fragment.append(box);continue;
+        }
         const includeEntry=entry=>{
           const overlay=activeOverlay({...entry,groupKey:group.key});if(!overlay)return true;
           if(!overlay.shown.has(entry.key) && !activityOf(entry.key).any)return false;
@@ -4067,7 +4209,7 @@
     //   id=opc-pane@useSource,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars, session notes and bookmarks but keeps program stars Undo Pinned-only seal toasts/paused bar and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
+    //   comment=The ONE live/History source switch freezes also-live identities supersedes reads and clears row/detail caches and open menus/cards. History shares session stars, session notes and bookmarks but keeps program stars Undo Pinned-only seal toasts/paused bar the ⏳/🔓 seal filters (History keeps its read-only 🔒 Sealed) and cards live-only/read-only; marks and local cards refresh without live reads. Conversation/Send unchanged.,
     // ]
     function useSource(history) {
       closeActionMenu();closeProgramCards();
@@ -4084,6 +4226,9 @@
       state.archive=history?{units:[],seen:new Set(),liveUnits,next:null,more:false,busy:false,error:null,total:null,status:null,lastSweepAt:null,abort:new AbortController()}:null;
       const pinnedOnly=$('sessions-role').querySelector('option[value="showcase"]');if(pinnedOnly){pinnedOnly.hidden=!!history;pinnedOnly.disabled=!!history;}
       for(const button of doc.querySelectorAll('.program-cards-open'))button.hidden=!!history;
+      // 📦 History keeps only its read-only 🔒 Sealed of the seal filters.
+      for(const value of ['seal:unfinished','seal:finished']){const option=$('sessions-role').querySelector('option[value="'+value+'"]');if(option){option.hidden=!!history;option.disabled=!!history;}}
+      state.seals.preview=null;
       paintCardUndo();paintSealToasts();paintSealPaused();favoritesLabel();
       paintHostLoad(null);
       const native=$('sessions-native-history');if(native)native.hidden=!!history; // unmanaged transcripts of the live stores only
@@ -6179,7 +6324,8 @@
       if($('sessions-favorites')){$('sessions-favorites').onclick=()=>foldFavorites();favoritesLabel();}
       if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
       sideDivider();sideDivider(COLUMNS.view);
-      $('sessions-role').onchange=inventory;
+      // Choosing a live seal filter reads the latest status scan once (loadSealScan); a change drops an open Seal all preview.
+      $('sessions-role').onchange=()=>{state.seals.preview=null;if(!state.archive && ['seal:unfinished','seal:finished','seal:sealed'].includes($('sessions-role').value))void loadSealScan();inventory();};
       if($('sessions-view')){$('sessions-view').value=setView();$('sessions-view').onchange=()=>void setView($('sessions-view').value);}
       // The phone's outdoor glare mode (glare.js) resizes the rows' text: redraw at once, so their telemetry is fitted again.
       if(sidebarOnly)view?.addEventListener?.('opc-glare',()=>inventory(true));

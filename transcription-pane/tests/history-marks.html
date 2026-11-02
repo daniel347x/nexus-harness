@@ -45,7 +45,7 @@
         if(u.pathname==='/api/claude/sessions')return response({schemaVersion:1,backend:'claude',status:'complete',sessions:[main],hasMore:false});
         if(u.pathname==='/api/claude/subagents')return response({schemaVersion:1,backend:'claude',status:'complete',sessions:[sub],hasMore:false});
         if(u.pathname==='/api/opencode/programs')return response({schemaVersion:1,backend:'opencode',status:'complete',sessions:[lead,child],observedAt:now});
-        if(u.pathname==='/api/history/programs')return response({schemaVersion:1,backend:'history',status:'complete',units:[{unit:'program:MARK01',kind:'program',program:'MARK01',sessions:4}],
+        if(u.pathname==='/api/history/programs')return response({schemaVersion:1,backend:'history',status:'complete',units:[{unit:'program:MARK01',kind:'program',program:'MARK01',sessions:4,...(fx.historySealedAt?{sealedAt:fx.historySealedAt}:{})}],
           claude:rows.slice(0,2).map(archive),opencode:rows.slice(2).map(archive),hasMore:false,nextBefore:null,total:{units:1,sessions:4},archive:{lastSweepAt:now}});
         return response({schemaVersion:1,status:'unavailable'},503);
       };`;
@@ -153,7 +153,7 @@
       });
       await test(prefix+': no Seal or Unseal in 📦 History; the 🔒 marker stays there, read-only',async()=>{
         const ld=live.document,head=doc=>doc.querySelector('.program-head[data-anchor="p:MARK01"]'),line=doc=>head(doc)?.parentElement.querySelector(':scope > .program-seal-line');
-        const marker='🔒 sealed Oct 28 · stopped · trims from Nov 4',posts=fx.posts.length,reload=async()=>{
+        const marker='🔒 sealed Oct 28 · stopped',posts=fx.posts.length,reload=async()=>{
           await live.api.loadProgramCards();await api.loadProgramCards();live.api.inventory(true);api.inventory(true);await sleep(30);};
         try {
           fx.seals={sealed:{MARK01:{sealed_at:Date.UTC(2026,9,28,12),seal:'[ap:SEALMK]',via:'app:desktop',outcome:'stopped'}},reopened:[],scan_as_of:null,
@@ -168,6 +168,23 @@
         } finally {fx.seals=null;}
         await reload();
         assert(!ld.querySelector('.program-seal-line,[data-seal-action]')&&!ld.getElementById('sessions-seal-paused'),'a server without seals shows no seal control');
+      });
+      await test(prefix+': 📦 History keeps only its read-only 🔒 Sealed filter: units with sealedAt, the marker, no Seal or Unseal',async()=>{
+        const role=d.getElementById('sessions-role'),option=value=>role.querySelector('option[value="'+value+'"]');
+        const heads=()=>[...d.querySelectorAll('.session-group[data-group="programs:seal"] .program-head')];
+        const choose=async value=>{role.value=value;role.dispatchEvent(new history.Event('change'));api.inventory(true);await sleep(30);};
+        assert(['seal:unfinished','seal:finished'].every(v=>option(v).hidden&&option(v).disabled)&&!option('seal:sealed').disabled,'only 🔒 Sealed is offered in History');
+        assert(!live.document.querySelector('#sessions-role option[value="seal:finished"]').disabled,'the live list keeps all three');
+        try {
+          await choose('seal:sealed');
+          assert(!heads().length&&d.querySelector('.session-group[data-group="programs:seal"]')?.textContent.includes('No sealed program among the loaded History units'),'a unit without sealedAt is not listed');
+          fx.historySealedAt=Date.UTC(2026,9,28,12)/1000;await api.setView('week');await api.setView('history');await until(()=>api.state.inventory.length===2);
+          await choose('seal:sealed');
+          const line=heads()[0]?.parentElement.querySelector(':scope > .program-seal-line');
+          assert(heads().length===1&&heads()[0].dataset.anchor==='p:MARK01'&&line?.querySelector('.program-seal-marker')?.textContent.startsWith('🔒 sealed Oct 28'),'the sealed unit, with its marker');
+          assert(!d.querySelector('[data-seal-action]')&&!fx.calls.some(c=>c.side==='archive'&&c.url==='/api/program-seal'),'no Seal or Unseal, and no scan read, in History');
+          role.value='seal:finished';api.inventory(true);assert(role.value==='all','a live seal filter falls back to every session in History');
+        } finally {fx.historySealedAt=null;role.value='all';api.inventory(true);}
       });
     }
     assert(!marksFixture.errors.length,marksFixture.errors.join(' | '));

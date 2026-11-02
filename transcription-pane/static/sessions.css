@@ -500,6 +500,15 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .program-seal-refusal { color:#ff8d8d; }
 .program-seal-message { overflow-wrap:anywhere; }
 .program-seal-line button { min-height:20px; padding:1px 8px; color:var(--text); border:1px solid var(--line-strong); border-radius:5px; background:var(--surface-3); cursor:pointer; font:inherit; font-size:11px; touch-action:manipulation; }
+.program-seal-status,.program-seal-archived,.program-seal-note { color:var(--text-2); }
+.program-seal-owed { flex-basis:100%; color:#ffb4b4; overflow-wrap:anywhere; }
+/* The Show menu's seal filters (sessions.js sealHead): the scan's as of, the counts and ★ toggle, Seal all shown, its preview and progress. */
+.seal-filter-head { display:flex; flex-direction:column; align-items:flex-start; gap:3px; margin:2px 6px 6px; color:var(--side-meta); font-size:var(--fs-micro); }
+.seal-filter-line { display:flex; flex-wrap:wrap; align-items:center; gap:3px 10px; }
+.seal-filter-progress { color:#e8bd58; }
+.seal-filter-preview { color:#ffe6b0; }
+.seal-filter-head button { min-height:22px; padding:1px 9px; color:var(--text); border:1px solid var(--line-strong); border-radius:5px; background:var(--surface-3); cursor:pointer; font:inherit; font-size:11px; touch-action:manipulation; }
+.program.scan-only > .program-head { cursor:default; }
 .program-seal-paused { display:flex; flex-wrap:wrap; align-items:center; gap:4px 10px; margin:0 2px 4px; padding:4px 8px; border:1px solid #e8bd58; border-radius:6px; color:#ffe6b0; font-size:12px; }
 .program-cards-top .program-seal-paused { flex-basis:100%; margin:0; }
 @media (max-width:1050px) { .program-cards-grid { grid-template-columns:repeat(2,minmax(0,1fr)); } }

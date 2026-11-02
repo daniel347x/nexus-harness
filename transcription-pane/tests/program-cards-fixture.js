@@ -10,7 +10,8 @@
     const fx=window.cardsFixture={calls:[],errors:[],pins:{},programs:[],rows:[],max:[],holdFresh:false,releaseFresh:null,holdList:false,releaseList:null,holdRestore:false,releaseRestore:null,failWrite:false,store:new Map(),
       seals:{sealed:{},reopened:[],queue:{paused:null,entries:[]}},sealSeq:0};
     // The seals block the ten-second cards answer and every seal POST carry (server _seal_block).
-    fx.sealBlock=()=>({sealed:fx.seals.sealed,reopened:fx.seals.reopened,queue:fx.seals.queue&&{...fx.seals.queue,as_of:Date.now()/1000},scan_as_of:null});
+    fx.sealBlock=()=>({sealed:fx.seals.sealed,reopened:fx.seals.reopened,queue:fx.seals.queue&&{...fx.seals.queue,as_of:Date.now()/1000},scan_as_of:fx.scan?.as_of ?? null});
+    fx.scan=null; // the server's status scan (GET /api/program-seal), set by the seal-filter checks
     window.opcProgramCards=on=>{fx.max.push(on);return on;};
     for(let i=1;i<=25;i++) {
       const core='CARD'+String(i).padStart(2,'0'),group=i<=3?'needs_you':i===4?'running':i<25?'forgettable':'unjudged';
@@ -53,6 +54,7 @@
         }else if(u.pathname==='/api/program-cards/restore'){
           if(fixture.holdRestore)await new Promise(resolve=>fixture.releaseRestore=resolve);
           for(const entry of args.cleared){const {core,...pin}=entry;fixture.pins['program:'+core]??=pin;}data={schemaVersion:1,restored:args.cleared,pins:fixture.pins};
+        }else if(u.pathname==='/api/program-seal'&&method==='GET'){data={schemaVersion:1,...fixture.sealBlock(),scan:fixture.scan};
         }else if(u.pathname==='/api/program-seal'&&method==='POST'){
           // A fake of the one server queue: a press only queues; the test moves entries on as the worker would.
           const q=fixture.seals.queue,entry=(core,action,extra)=>({id:'seal'+(++fixture.sealSeq),core,action,via:args.via,outcome:null,clear_star:false,batch:null,
@@ -61,7 +63,7 @@
           if(args.action==='seal'){const batch=args.batch?'batch'+(++fixture.sealSeq):null;
             result={queued:args.items.map(item=>entry(item.core,'seal',{outcome:item.outcome,clear_star:!!item.clear_star,batch}))};q.entries.push(...result.queued);}
           else if(args.action==='unseal'){result={unseal:args.cores.map(core=>entry(core,'reopen'))};q.entries.push(...result.unseal);}
-          else if(args.action==='cancel'){result={cancelled:q.entries.filter(e=>e.state==='queued'&&args.ids.includes(e.id)).map(e=>{e.state='cancelled';return e.id;})};}
+          else if(args.action==='cancel'){result={cancelled:q.entries.filter(e=>e.state==='queued'&&((args.ids||[]).includes(e.id)||args.batch&&e.batch===args.batch)).map(e=>{e.state='cancelled';return e.id;})};}
           else if(args.action==='resume'){q.paused=null;result={resumed:true};}
           else if(args.action==='dismiss'){q.entries=q.entries.filter(e=>!args.ids.includes(e.id));result={dismissed:true};}
           data={schemaVersion:1,...result,...fixture.sealBlock()};
@@ -193,9 +195,9 @@
     Object.assign(entryOf('CARD06'),{state:'running',started_at:Date.now()/1000});await refresh();
     check('a running press says Sealing…, with no Cancel',rowLine('CARD06')?.textContent.includes('Sealing…')&&!rowLine('CARD06').querySelector('.program-seal-cancel'));
     finish(entryOf('CARD06'),'done',reply('completed'));await refresh();
-    check('a sealed row carries the marker, and ⋯ offers Unseal instead of Seal',rowLine('CARD06')?.querySelector('.program-seal-marker')?.textContent===MARKER+'completed · trims from Nov 4'&&
+    check('a sealed row carries the marker (no trim date while its ★ holds it), and ⋯ offers Unseal instead of Seal',rowLine('CARD06')?.querySelector('.program-seal-marker')?.textContent===MARKER+'completed'&&
       menuItem('CARD06','program-unseal')?.dataset.menuLabel==='🔓 Unseal'&&!menuItem('CARD06','program-seal')&&!menuItem('CARD06','program-seal-accept'));
-    check('a finished press toasts once, with Undo',toasts().length===1&&toasts()[0].textContent.includes('Sealed (completed) · trims in 7 days')&&!!toasts()[0].querySelector('.program-seal-undo'));
+    check('a finished press toasts once, with Undo; a seal that left its ★ says kept while ★',toasts().length===1&&toasts()[0].textContent.includes('Sealed (completed) · kept while ★')&&!!toasts()[0].querySelector('.program-seal-undo'));
     await refresh();check('the next ten-second answer never toasts it again',toasts().length===1);
     closeToasts();await refresh();
     check('a closed toast stays closed and its id is remembered for a reload',!toasts().length&&JSON.parse(fx.store.get('pane_seal_seen') || '[]').includes(entryOf('CARD06').id));
@@ -235,10 +237,10 @@
     press(cardLine('CARD02').querySelector('.program-seal-cancel'));await settled('cancel Accept it');
     press(action('CARD03','stop'));await settled('Just stop it');
     check('Just stop it posts stopped with clear_star',JSON.stringify(lastSeal().items)===JSON.stringify([{core:'CARD03',outcome:'stopped',clear_star:true}]));
-    finish(entryOf('CARD03'),'done',reply('stopped'));await refresh();
-    check('a stopped seal of a finished program toasts without the more-legs line; its card shows the marker and no seal buttons',
-      toasts().at(-1)?.textContent.includes('Sealed (stopped) · trims in 7 days')&&!toasts().at(-1).textContent.includes('more legs')&&
-      cardLine('CARD03')?.querySelector('.program-seal-marker')?.textContent===MARKER+'stopped · trims from Nov 4'&&!action('CARD03','stop')&&!action('CARD03','accept'));
+    const pin3=JSON.parse(JSON.stringify(fx.pins['program:CARD03']));delete fx.pins['program:CARD03'];
+    finish(entryOf('CARD03'),'done',reply('stopped',{star:{key:'program:CARD03',entry:pin3}}));await refresh();
+    check('a stopped seal of a finished program that cleared its star toasts trims in 7 days, without the more-legs line',
+      toasts().at(-1)?.textContent.includes('Sealed (stopped) · trims in 7 days')&&!toasts().at(-1).textContent.includes('more legs')&&!card('CARD03'));
     closeToasts();api.closeProgramCards();
     press(menuItem('CARD25','program-seal'));await settled('⋯ Seal of an unfinished program');
     finish(entryOf('CARD25'),'done',reply('stopped'));await refresh();
@@ -253,9 +255,11 @@
     const all=lastSeal(),batch=fx.seals.queue.entries.filter(e=>e.batch);
     check('Seal & clear all N posts one batch of exactly the rendered cores, auto with clear_star',all.action==='seal'&&all.via===VIA&&all.batch===true&&
       JSON.stringify(all.items)===JSON.stringify(rendered.map(core=>({core,outcome:'auto',clear_star:true})))&&batch.length===rendered.length&&new Set(batch.map(e=>e.batch)).size===1);
-    for(const e of batch.slice(0,-1))finish(e,'done',reply('completed'));await refresh();
+    // As the script does with clear_star: each finished seal takes its star off and returns it for Undo.
+    const cleared=(e,outcome)=>{const pin=fx.pins['program:'+e.core];delete fx.pins['program:'+e.core];finish(e,'done',reply(outcome,{star:{key:'program:'+e.core,entry:pin}}));};
+    for(const e of batch.slice(0,-1))cleared(e,'completed');await refresh();
     check('a Seal all never toasts while any of it is still queued',!toasts().length&&cardLine(rendered.at(-1))?.textContent.includes('Queued')&&!d.querySelector('.program-cards-seal-all'));
-    finish(batch.at(-1),'done',reply('stopped'));await refresh();
+    cleared(batch.at(-1),'stopped');await refresh();
     check('a finished Seal all toasts once, with its count and Undo',toasts().length===1&&toasts()[0].textContent.includes('Sealed '+rendered.length+' ('+(rendered.length-1)+' completed, 1 stopped) · trims in 7 days')&&
       !!toasts()[0].querySelector('.program-seal-undo'));
     closeToasts();
@@ -271,10 +275,103 @@
     const queue=fx.seals.queue;fx.seals.queue=null;fx.seals.sealed={CARD02:{sealed_at:SEALED_AT,seal:'[ap:SEAL00]',via:VIA,outcome:'stopped'}};await refresh();
     check('with the server’s queue not running, the marker stays and no seal press is offered',!!rowLine('CARD02')?.querySelector('.program-seal-marker')&&!d.querySelector('[data-seal-action]'));
     fx.seals.queue=queue;fx.seals.sealed={};await refresh();
+    // ---- The Show menu's seal filters over the status scan, Seal all shown, and the seal-record rows.
+    const T=Math.floor(Date.now()/1000)-60,sealedAs={sealed_at:SEALED_AT,seal:'[ap:SEAL00]',via:'app:desktop',outcome:'stopped'};
+    const hm=s=>{const at=new Date(s*1000),t=at.toTimeString().slice(0,5);return at.toDateString()===new Date().toDateString()?t:at.toLocaleDateString('en-US',{month:'short',day:'numeric'})+' '+t;};
+    for(const p of fx.programs)fx.pins['program:'+p.core]??={pinned_at:now-500};
+    for(const core of ['CARD05','CARD06','CARD24'])delete fx.pins['program:'+core];await api.loadStars();
+    fx.seals={sealed:{CARD16:sealedAs,CARD17:sealedAs,CARD18:sealedAs,CARD20:sealedAs,GONE01:sealedAs},reopened:[],queue:{paused:null,entries:[]}};
+    const scanRow=(core,word,extra={})=>({core,root:'[ap:'+core+']',title:fx.programs.find(p=>p.core===core)?.title || core,kind:'quick',status:word,word,finished:word==='Finished',finish:false,
+      accepts:false,reopened:false,archived:false,pointer:null,owed:[],session_stars:0,error:null,as_of:T,...extra});
+    fx.scan={as_of:T,running:false,error:null,notes_as_of:T,programs:[scanRow('CARD01','Finished',{owed:['Dan: try the result and choose the next step.']}),
+      scanRow('CARD02','Halted'),scanRow('CARD03','Stopped midway'),scanRow('CARD04','Finished'),scanRow('CARD05','Finished',{accepts:true}),scanRow('CARD06','Finished'),
+      ...['CARD07','CARD08','CARD09','CARD10','CARD11','CARD12','CARD13','CARD14','CARD15','CARD19'].map(core=>scanRow(core,'Finished',{accepts:true,archived:core==='CARD12'})),
+      scanRow('CARD21','No result recorded'),scanRow('CARD22','Status unknown',{finish:true,status:'sealed in Workflowy · index line missing'}),scanRow('CARD23','Root unreadable'),
+      scanRow('CARD24','Finished',{archived:true,session_stars:2}),scanRow('SCAN01','Finished',{accepts:true,archived:true,session_stars:1,title:'A finished program outside the window'}),
+      scanRow('SCAN02','Halted',{owed:['Dan: answer — which rollout first?'],title:'A halted program outside the window'})],
+      seal_notes:[{core:'CARD20',seal:'[ap:SEAL20]',state:'ok',note_archived:false,root_archived:true},{core:'CARD18',seal:'[ap:SEAL18]',state:'missing',note_archived:false,root_archived:false},
+        {core:'CARD17',seal:'[ap:SEAL17]',state:'lost',note_archived:null,root_archived:true},{core:'CARD16',seal:'[ap:SEAL16]',state:'ok',note_archived:true,root_archived:true}]};
+    const role=d.getElementById('sessions-role'),scanned=async()=>{await until(()=>!api.state.seals.scanBusy,'scan read');api.inventory(true);await sleep(phone?300:20);};
+    const choose=async value=>{role.value=value;role.dispatchEvent(new w.Event('change'));await scanned();};
+    const rescan=async()=>{await api.loadProgramCards();await scanned();};
+    const group=()=>d.querySelector('.session-group[data-group="programs:seal"]'),sealHeadText=()=>group()?.querySelector('.seal-filter-head')?.textContent || '';
+    const members=()=>[...(group()?.querySelectorAll('.program-head') || [])].map(n=>n.dataset.anchor.replace(/^(p|scan):/,''));
+    const scanHead=core=>d.querySelector('.program-head[data-anchor="scan:'+core+'"]'),lineOf=core=>(head(core) || scanHead(core))?.parentElement.querySelector(':scope > .program-seal-line');
+    const statusOf=core=>lineOf(core)?.querySelector('.program-seal-status')?.textContent,itemOf=(core,what)=>(head(core) || scanHead(core))?.querySelector('[data-seal-action="'+what+'"]');
+    await rescan();
+    check('a newer status scan is read once, by GET /api/program-seal, when the cards answer says it finished',fx.calls.filter(([u,m])=>u==='/api/program-seal'&&m==='GET').length===1&&api.state.seals.scanRows.size===fx.scan.programs.length);
+    check('the Show menu offers the three seal filters',['seal:unfinished','seal:finished','seal:sealed'].every(v=>!!role.querySelector('option[value="'+v+'"]'))&&
+      role.querySelector('option[value="seal:finished"]').textContent==='🔓 Finished, not sealed');
+    check('🗄️ record archived shows on a program row wherever the scan says its root is archived (no status word outside a seal filter)',lineOf('CARD12')?.textContent.includes('🗄️ record archived')&&
+      !lineOf('CARD12').querySelector('.program-seal-status'));
+    check('⋯ Seal and accept also shows when only the scan row says finished; Finish replaces Seal for a seal missing its index line',
+      !!itemOf('CARD01','program-seal-accept')&&itemOf('CARD22','program-seal')?.dataset.menuLabel==='Finish'&&!itemOf('CARD22','program-seal-accept')&&!itemOf('CARD02','program-seal-accept'));
+    const calls=fx.calls.length;await choose('seal:unfinished');
+    check('choosing a seal filter reads the scan once more',fx.calls.slice(calls).filter(([u,m])=>u==='/api/program-seal'&&m==='GET').length===1);
+    check('⏳ Not finished: every unsealed program not Finished, ★ shown, a live one Running, a scan-only one drawn too',
+      JSON.stringify(members().sort())===JSON.stringify(['CARD02','CARD03','CARD04','CARD21','CARD22','CARD23','CARD25','SCAN02'])&&!!scanHead('SCAN02'));
+    check('each row shows its status word and as of; Running and an unscanned program carry no as of',statusOf('CARD02')==='Halted · as of '+hm(T)&&statusOf('CARD04')==='Running'&&
+      statusOf('CARD25')==='Status unknown'&&statusOf('CARD22')==='sealed in Workflowy · index line missing · as of '+hm(T));
+    check('Owed lines show on the row, and a scan-only row has ⋯ with Seal',lineOf('SCAN02')?.querySelector('.program-seal-owed')?.textContent==='Owed: Dan: answer — which rollout first?'&&
+      itemOf('SCAN02','program-seal')?.dataset.menuLabel==='🔒 Seal');
+    check('⏳ has no Seal all, and its header says what it shows and when the status is from',!group().querySelector('.seal-filter-all')&&sealHeadText().includes('status as of '+hm(T))&&
+      sealHeadText().includes('8 shown')&&!sealHeadText().includes('starred hidden'));
+    await choose('seal:finished');
+    const shown=members();
+    check('🔓 Finished, not sealed: Finished programs not sealed, ★ hidden by default and counted in the header',
+      JSON.stringify([...shown].sort())===JSON.stringify(['CARD05','CARD06','CARD24','SCAN01'])&&sealHeadText().includes('4 shown · 11 starred hidden'));
+    check('🗄️ and the scan-only row’s ⋯ Seal and accept show in 🔓',lineOf('SCAN01')?.textContent.includes('🗄️ record archived')&&lineOf('CARD24')?.textContent.includes('🗄️ record archived')&&
+      !!itemOf('SCAN01','program-seal-accept'));
+    press(group().querySelector('.seal-filter-starred'));api.inventory(true);
+    check('the ★ toggle shows the starred ones too',members().length===15&&sealHeadText().includes('15 shown')&&group().querySelector('.seal-filter-starred').textContent==='Hide starred');
+    press(group().querySelector('.seal-filter-starred'));api.inventory(true);
+    press(group().querySelector('.seal-filter-all'));
+    check('Seal all shown opens one preview line, nothing sent: accepted, stopped and the session-star clause',sealHeadText().includes('Seal 4: 2 accepted, 2 stopped · 2 carry session stars.')&&
+      group().querySelector('.seal-filter-go')?.textContent==='Seal 4'&&!!group().querySelector('.seal-filter-back')&&!fx.seals.queue.entries.length);
+    press(group().querySelector('.seal-filter-back'));
+    check('Cancel closes the preview without sending',!!group().querySelector('.seal-filter-all')&&!group().querySelector('.seal-filter-preview')&&!fx.seals.queue.entries.length);
+    for(const row of fx.scan.programs)row.session_stars=0;fx.scan.as_of=T+30;await rescan();
+    press(group().querySelector('.seal-filter-all'));
+    check('with no session stars the preview drops that clause',sealHeadText().includes('Seal 4: 2 accepted, 2 stopped.')&&!sealHeadText().includes('session stars'));
+    press(group().querySelector('.seal-filter-go'));await settled('Seal all shown');api.inventory(true);
+    check('Seal N posts one auto batch of exactly the rows shown, no clear_star',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'seal',via:VIA,batch:true,items:shown.map(core=>({core,outcome:'auto'}))}));
+    const sealAll=fx.seals.queue.entries.filter(e=>e.batch);
+    check('the header shows the batch queued, with Cancel',group().querySelector('.seal-filter-progress')?.textContent.startsWith('Queued 4')&&!!group().querySelector('.seal-filter-cancel'));
+    Object.assign(sealAll[0],{state:'running',started_at:Date.now()/1000});await refresh();
+    check('progress shows in the header as Sealing X of N',group().querySelector('.seal-filter-progress')?.textContent.startsWith('Sealing 1 of 4'));
+    // A press with no core has nothing pending to wait on: wait for its answer to reach the header.
+    press(group().querySelector('.seal-filter-cancel'));await until(()=>{api.inventory(true);return sealAll.slice(1).every(e=>e.state==='cancelled')&&
+      group().querySelector('.seal-filter-progress')?.textContent.startsWith('Sealing 1 of 1');},'the cancel answer');
+    check('Cancel mid-run cancels the not-started rest of that batch',JSON.stringify(lastSeal())===JSON.stringify({schemaVersion:1,action:'cancel',batch:sealAll[0].batch})&&
+      sealAll.slice(1).every(e=>e.state==='cancelled')&&sealAll[0].state==='running'&&group().querySelector('.seal-filter-progress')?.textContent.startsWith('Sealing 1 of 1'));
+    finish(sealAll[0],'done',reply('completed'));await refresh();
+    check('when the batch finishes the header returns to Seal all shown and its toast appears once',!group().querySelector('.seal-filter-progress')&&!members().includes(sealAll[0].core)&&toasts().length===1);
+    closeToasts();
+    fx.scan.error='the status scan passed its deadline';await choose('seal:finished');
+    check('a failed scan says so once in the header and the list stays',sealHeadText().includes('status from '+hm(T+30)+'; the last scan failed')&&members().length===3);
+    fx.scan.error=null;
+    await choose('seal:sealed');
+    check('🔒 Sealed: the sealed programs in the live list, and one line for the rest',JSON.stringify(members().sort())===JSON.stringify(['CARD16','CARD17','CARD18','CARD20',sealAll[0].core].sort())&&
+      sealHeadText().includes('1 more not in this list'));
+    check('a sealed ★ program: marker without a trim date, 🗄️ for its archived root, and 🔓 Unseal',lineOf('CARD20')?.querySelector('.program-seal-marker')?.textContent===MARKER+'stopped'&&
+      lineOf('CARD20').textContent.includes('🗄️ record archived')&&!!itemOf('CARD20','program-unseal'));
+    check('A8: a missing seal record says Ask a Manager and offers no Unseal',lineOf('CARD18')?.querySelector('.program-seal-marker')?.textContent==='🔒 seal record missing · Ask a Manager'&&
+      !itemOf('CARD18','program-unseal')&&!itemOf('CARD18','program-seal'));
+    check('C8: a lost seal record offers Seal again in place of Unseal',lineOf('CARD17')?.querySelector('.program-seal-marker')?.textContent==='🔒 seal record lost · Seal again'&&
+      itemOf('CARD17','program-seal')?.dataset.menuLabel==='🔒 Seal again'&&!itemOf('CARD17','program-unseal'));
+    check('a seal note archived with its program says it can’t be unsealed, and offers no Unseal',lineOf('CARD16')?.textContent.includes('Archived with the program: can’t be unsealed. ★ keeps its conversations.')&&
+      !itemOf('CARD16','program-unseal'));
+    press(itemOf('CARD17','program-seal'));await settled('C8 Seal again');
+    check('C8’s Seal again is a stopped seal press',JSON.stringify(lastSeal().items)===JSON.stringify([{core:'CARD17',outcome:'stopped',clear_star:false}]));
+    role.value='all';role.dispatchEvent(new w.Event('change'));await scanned();
+    press(d.querySelector('.program-cards-open'));await until(()=>card('CARD12'),'Cards with the scan');
+    check('🗄️ also shows on the card, and a sealed ★ card has the marker without a trim date and no seal buttons',cardLine('CARD12')?.textContent.includes('🗄️ record archived')&&
+      cardLine('CARD20')?.querySelector('.program-seal-marker')?.textContent===MARKER+'stopped'&&!action('CARD20','seal')&&!action('CARD20','accept'));
+    api.closeProgramCards();
     check('no page errors',fx.errors.length===0);
-    // Exactly POST /api/program-seal is allowed besides the star writes; every other seal, launch or View call stays forbidden.
-    const allowed=(u,m)=>m==='POST'&&['/api/pins','/api/program-cards/clear','/api/program-cards/restore','/api/program-seal'].includes(u);
-    check('no card-text write, launch or View request; no seal call but POST /api/program-seal',!fx.calls.some(([u,m])=>!allowed(u,m)&&(/seal|launch|view\/roots|glimpse/.test(u)||m==='POST')));
+    // Exactly GET and POST /api/program-seal are allowed besides the star writes; every other seal, launch or View call stays forbidden.
+    const allowed=(u,m)=>u==='/api/program-seal'&&m==='GET' || m==='POST'&&['/api/pins','/api/program-cards/clear','/api/program-cards/restore','/api/program-seal'].includes(u);
+    check('no card-text write, launch or View request; no seal call but GET and POST /api/program-seal',!fx.calls.some(([u,m])=>!allowed(u,m)&&(/seal|launch|view\/roots|glimpse/.test(u)||m==='POST')));
     document.body.dataset.testPassed='true';
   } catch(e) {checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}
   output();
