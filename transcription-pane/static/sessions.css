@@ -1039,7 +1039,8 @@ body.embedded > header { display: none; }
 #item-stars .opc-stars-scopes button { border:0; background:transparent; color:var(--text-2); }
 #item-stars .opc-stars-scopes button[aria-checked=true] { background:var(--surface-hi,#2d3a4f); color:var(--text); font-weight:600; }
 #item-stars .opc-stars-filter { flex:1 1 200px; min-width:0; cursor:text; background:var(--surface-2); }
-#item-stars .opc-stars-items { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:6px; overflow-y:auto; overscroll-behavior:contain; }
+/* paintList owns the reading anchor, including while cached readers move through its fragment. */
+#item-stars .opc-stars-items { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:6px; overflow-y:auto; overscroll-behavior:contain; overflow-anchor:none; }
 #item-stars .opc-stars-item { flex:none; padding:6px 10px 8px; border:1px solid var(--line); border-left:4px solid #ffd75e; border-radius:0 8px 8px 0; background:var(--surface-2); }
 #item-stars .opc-stars-item[data-unstarred=true] { border-left-color:var(--line); opacity:.7; }
 #item-stars .opc-stars-head { display:flex; flex-direction:column; gap:2px; width:100%; padding:0; text-align:left; border:0; background:transparent; }

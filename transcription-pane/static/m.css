@@ -745,7 +745,7 @@ body.m-stars-open { overflow: hidden; }
 #m-stars .opc-stars-scopes button { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 5px 4px; font-size: 14.5px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
 #m-stars .opc-stars-scopes button[aria-checked="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
 #m-stars .opc-stars-items { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0 0 40px; list-style: none; display: flex; flex-direction: column; gap: 8px;
-  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+  overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; overflow-anchor: none; } /* paintList owns the reading anchor. */
 #m-stars .opc-stars-item { flex: none; padding: 8px 10px 10px; border: 1px solid var(--line); border-left: 4px solid #ffd75e; border-radius: 0 10px 10px 0; background: #1b212c; }
 #m-stars .opc-stars-item[data-unstarred="true"] { border-left-color: var(--line); opacity: .72; }
 #m-stars .opc-stars-head { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 0; text-align: left; border: 0; background: transparent; }

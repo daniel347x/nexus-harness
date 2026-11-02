@@ -735,6 +735,15 @@
     // in the Edit Note window on the page's body, outside the list, so no repaint can touch it.
     if (!force && (list.pressed || selecting(list.items))) { list.dirty = true; return; }
     list.dirty = false;
+    // Capture BEFORE listItem moves cached readers out of the mounted rows. That temporarily shortens the live list:
+    // native anchoring can move it, and even without anchoring a scrollTop read can clamp to that shorter height.
+    const top = list.items.scrollTop, edge = list.items.getBoundingClientRect().top;
+    const rowsBefore = [...list.items.children], tapped = rowsBefore.find(row => row.dataset.key === list.anchor);
+    const visible = row => { const r = row.getBoundingClientRect(); return r.bottom > edge && r.top < edge + list.items.clientHeight; };
+    // The tapped entry wins through every repaint, including loadBody's. Measure its CURRENT place each time, not the
+    // old tap's offset: Dan may have scrolled while the copy loaded. Off screen, keep the row he is reading instead.
+    const at = list.anchor && (tapped && visible(tapped) ? tapped : rowsBefore.find(row => row.dataset.key && visible(row)));
+    const anchor = at && {key: at.dataset.key, y: at.querySelector('.opc-stars-head').getBoundingClientRect().top - edge};
     const here = list.here?.() || {}, el = maker(doc);
     for (const button of list.scopes.children) {
       const scope = button.dataset.scope;
@@ -755,7 +764,7 @@
       fragment.append(head);
       for (const [key, entry] of noted) fragment.append(listItem(key, entry, el, doc, true));
     }
-    const top = list.items.scrollTop; list.items.replaceChildren(fragment); list.items.scrollTop = top;
+    list.items.replaceChildren(fragment); list.items.scrollTop = top;
     const readers = new Map([...list.items.querySelectorAll('.opc-stars-reader')].map(reader => [spot(reader), reader]));
     for (const [at, y, x] of places) { const reader = readers.get(at); if (reader) { reader.scrollTop = y; reader.scrollLeft = x; } }
     const rows = starred.length + noted.length;
@@ -764,6 +773,13 @@
     list.empty.textContent = list.filter.trim() ? 'Nothing here matches the filter.' : list.scope === 'conversation' ?
       'Nothing starred in this conversation yet. Tap ☆ on a message or tool bar to star it.' : list.scope === 'program' ?
       'Nothing starred in this program yet.' : 'Nothing starred yet. Tap ☆ on a message or tool bar to star it.';
+    if (anchor) {
+      const row = [...list.items.children].find(row => row.dataset.key === anchor.key), head = row?.querySelector('.opc-stars-head');
+      if (head) {
+        const move = Math.round(head.getBoundingClientRect().top - list.items.getBoundingClientRect().top - anchor.y);
+        if (move) list.items.scrollTop += move;  // whole pixels, as keepReading; never a delayed scroll over Dan's own
+      }
+    }
   }
   // noted: an entry of the 📝 group (unstarred, its note kept): offered ☆ Star, never Unstar. Every noted entry's opened
   // actions include Delete note beside Note: the editor's same confirm, then the existing saveNote(key, '') and repaint.
@@ -777,6 +793,7 @@
     const line = el('span', undefined, 'opc-stars-line'); line.append(el('span', what(entry), 'opc-stars-what'), el('span', clock(entry.time), 'opc-stars-when'));
     head.append(line, el('span', entry.excerpt || '(no text)', 'opc-stars-excerpt'), el('span', place(entry) + (off ? ' · unstarred' : ''), 'opc-stars-where'));
     const toggle = () => {
+      list.anchor = key;  // the entry's top stays put, opening or closing from its head or its note
       if (list.open.has(key)) list.open.delete(key); else { list.open.add(key); loadBody(key); }
       paintList(true);
     };
@@ -837,24 +854,24 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=The one ★ Starred list for the desktop pop-over and phone sheet: This conversation / This program / All, a text filter, newest stars first, then 📝 Noted, not starred (scoped: retainedNoted entries still carrying a note, newest note first). A head or plain note tap opens its savedReader (the inspector's reader, toggles, Copy and Expand) and actions: Show read-only, ⧉ Manager, Note (editNote; successful Save folds only that entry, RA&S at once; Cancel/Escape/failure leave it open), Delete note beside Note wherever a note exists (the editor's same browser confirm, then saveNote with empty text; a star stays starred, a 📝 entry leaves its group), and Unstar (kept listed until close) or Star restoring the exact retained copy. Notes show whole as Markdown outside the head button, links open and text selects. RA&S's pending/done outline follows the editor's status. Repaints on index changes, never under a press or text selection; each opened reader is built once and moved through repaints, its choices and scroll kept.,
+   //   comment=The one ★ Starred list for the desktop pop-over and phone sheet: This conversation / This program / All, a text filter, newest stars first, then 📝 Noted, not starred (scoped: retainedNoted entries still carrying a note, newest note first). A head or plain note tap opens or closes in place: paintList captures the tapped head before moving cached readers and restores its current screen offset on every repaint, the saved-copy load included; an intervening scroll is respected, and scope/filter release the tap anchor. Its savedReader (the inspector's reader, toggles, Copy and Expand) and actions: Show read-only, ⧉ Manager, Note (editNote; successful Save folds only that entry, RA&S at once; Cancel/Escape/failure leave it open), Delete note beside Note wherever a note exists (the editor's same browser confirm, then saveNote with empty text; a star stays starred, a 📝 entry leaves its group), and Unstar (kept listed until close) or Star restoring the exact retained copy. Notes show whole as Markdown outside the head button, links open and text selects. RA&S's pending/done outline follows the editor's status. Repaints on index changes, never under a press or text selection; each opened reader is built once and moved through repaints, its choices and scroll kept.,
   // ]
   function openList({host, scope = 'all', here = null, show = null, onClose = null} = {}) {
     if (!host) return false;
     closeList(false);
     const doc = host.ownerDocument, el = maker(doc);
     list = {host, scope, filter: '', here, show, onClose, open: new Set(), bodies: new Map(), reading: new Map(), boxes: new Map(),
-      gone: new Map(), dirty: false, pressed: false};
+      gone: new Map(), dirty: false, pressed: false, anchor: null};
     const panel = el('div', undefined, 'opc-stars-panel'), top = el('div', undefined, 'opc-stars-top'), close = el('button', 'Close', 'opc-stars-close');
     close.type = 'button'; close.title = 'Close the ★ list'; close.addEventListener('click', () => closeList());
     const scopes = el('div', undefined, 'opc-stars-scopes'), filter = el('input', undefined, 'opc-stars-filter');
     scopes.setAttribute('role', 'radiogroup'); scopes.setAttribute('aria-label', 'Which stars');
     for (const [value, label] of SCOPES) {
       const b = el('button', label); b.type = 'button'; b.dataset.scope = value; b.setAttribute('role', 'radio');
-      b.addEventListener('click', () => { list.scope = value; paintList(true); }); scopes.append(b);
+      b.addEventListener('click', () => { list.scope = value; list.anchor = null; paintList(true); }); scopes.append(b);
     }
     filter.type = 'search'; filter.placeholder = 'Filter'; filter.autocomplete = 'off'; filter.spellcheck = false; filter.setAttribute('aria-label', 'Filter the starred items');
-    filter.addEventListener('input', () => { list.filter = filter.value; paintList(); });
+    filter.addEventListener('input', () => { list.filter = filter.value; list.anchor = null; paintList(); });
     const items = el('ol', undefined, 'opc-stars-items'), empty = el('p', '', 'opc-stars-empty');
     top.append(el('strong', '★ Starred', 'opc-stars-title'), el('span', '', 'opc-stars-count'), close, scopes, filter);
     panel.append(top, items, empty);
