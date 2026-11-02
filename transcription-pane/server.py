@@ -58,6 +58,10 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   failing soft to the local copy; same origin policy as /m on every card route
   POST /api/program-cards/clear    {schemaVersion 1, group forgettable | cores [...]}: unstar, never seal
   POST /api/program-cards/restore  {schemaVersion 1, cleared [...]}: Undo with original pin timestamps/fields
+  GET  /api/program-seal           the seal queue: paused and every queued, running and recent entry
+  POST /api/program-seal           {schemaVersion 1, action seal | unseal | cancel | resume | dismiss, …}: queue a
+                                   Seal (items [{core, outcome, clear_star}], via, batch), an Unseal/Undo (cores,
+                                   via), cancel not-started entries, Resume after a pause, forget shown rows
   GET  /api/view/roots            View's recent roots (the outer history), shared by the phone and the desktop:
                                   each root's card, most recently used first; same origin policy as /m
   POST /api/view/roots            {schemaVersion 1, op visit|open|save|note|remove|limit, …}: one change, answered
@@ -144,6 +148,8 @@ from history_sweep import HistorySweep  # noqa: E402  (the pane's daily history 
 from universe import UniverseEvidence  # noqa: E402  (the one live-universe evidence and its SessionPins)
 from program_cards import ProgramCards, core_of as program_card_core  # noqa: E402
 import pane_program_cards  # noqa: E402
+import oc_seal_ledger  # noqa: E402  (the Library seal index: sealed now, and reopen lines for Seal again)
+from seal_queue import SealQueue, QueueError  # noqa: E402  (started in main only)
 from view_roots import BODY_LIMIT as VIEW_ROOTS_BODY_LIMIT, Missing as ViewRootMissing, ViewRoots, _description as view_root_description  # noqa: E402
 from showcase import Showcase  # noqa: E402  (the visual-only 📌 store beside the one ★ store)
 from bookmarks import Bookmarks  # noqa: E402  (🔖 find-again programs, independent of live membership)
@@ -157,6 +163,7 @@ import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for ev
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
 _session_universe = UniverseEvidence()
 _program_cards = ProgramCards()
+_seal_queue = None  # the one SealQueue; main() creates and starts it, tests attach their own to the server
 # The visual-only 📌 showcase keeps its own file beside the ★ store; it is never fed
 # into favorites, cards or program records, and a ★ pin never reaches it.
 _showcase = Showcase()  # its own Library file and WSL lock from the one settings loader
@@ -2803,6 +2810,78 @@ class Handler(BaseHTTPRequestHandler):
             pass
         return answer
 
+    def _seal_block(self):
+        """The ten-second answer's seal facts: every sealed program (the index), the reopened ones (Seal again),
+        and the queue. Never a Workflowy read."""
+        latest = oc_seal_ledger.latest()
+        queue = getattr(self.server, 'seal_queue', None) or _seal_queue
+        sealed = {core: {key: entry.get(key) for key in ('sealed_at', 'seal', 'via')}
+                  | {'outcome': oc_seal_ledger.outcome(entry)}
+                  for core, entry in latest.items() if entry.get('state') != 'reopened'}
+        return {'sealed': sealed, 'reopened': sorted(core for core, entry in latest.items()
+                                                      if entry.get('state') == 'reopened'),
+                'queue': queue.status() if queue else None}
+
+    # @beacon[
+    #   id=opc-pane@Handler._program_seal_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=The /m-guarded seal route: GET the queue; POST queues a Seal (or a Seal all batch), an Unseal/Undo (a still-queued seal of the core cancels out), cancels not-started entries, resumes after a pause or forgets shown rows. It never runs the script itself: the one SealQueue worker does.,
+    # ]
+    def _program_seal_route(self, query):
+        """Seal, Unseal, Cancel, Resume and Dismiss through the one queue; same-origin JSON only."""
+        try:
+            self._claude_origin()
+            queue = getattr(self.server, 'seal_queue', None) or _seal_queue
+            if queue is None:
+                raise ReaderError(503, 'unavailable', 'the seal queue is not running')
+            if self.command == 'GET':
+                if query:
+                    raise ReaderError(400, 'schema', 'the seal queue takes no query')
+                return self._json(200, {'schemaVersion': 1, **self._seal_block()})
+            if self.command != 'POST':
+                raise ReaderError(405, 'method', 'program seal is GET or POST')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON seal request only')
+            args = self._bounded_json(TOOL_UPSTREAM_LIMIT)
+            if not isinstance(args, dict) or type(args.get('schemaVersion')) is not int or args['schemaVersion'] != 1:
+                raise ReaderError(400, 'schema', 'a seal request needs schemaVersion 1')
+            action = args.get('action')
+            try:
+                if action == 'seal':
+                    items = args.get('items')
+                    if not isinstance(items, list) or not items or len(items) > 1000:
+                        raise ValueError('seal needs 1-1000 items')
+                    result = {'queued': queue.submit(items, via=args.get('via'), batch=bool(args.get('batch')))}
+                elif action == 'unseal':
+                    cores = args.get('cores')
+                    if not isinstance(cores, list) or not cores or len(cores) > 1000:
+                        raise ValueError('unseal needs 1-1000 cores')
+                    result = {'unseal': queue.unseal([program_card_core(core) for core in cores], via=args.get('via'))}
+                elif action == 'cancel':
+                    ids, batch = args.get('ids') or [], args.get('batch')
+                    if not isinstance(ids, list) or (batch is not None and not isinstance(batch, str)):
+                        raise ValueError('cancel needs ids or a batch')
+                    result = {'cancelled': queue.cancel(set(map(str, ids)), batch)}
+                elif action == 'resume':
+                    result = {'resumed': queue.resume()}
+                elif action == 'dismiss':
+                    ids = args.get('ids')
+                    if not isinstance(ids, list):
+                        raise ValueError('dismiss needs ids')
+                    result = {'dismissed': queue.dismiss(set(map(str, ids)))}
+                else:
+                    raise ValueError('action must be seal, unseal, cancel, resume or dismiss')
+            except (ValueError, TypeError, QueueError) as error:
+                raise ReaderError(400, 'schema', str(error)) from error
+            return self._json(200, {'schemaVersion': 1, **result, **self._seal_block()})
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': 'request', 'error': str(error)})
+        except OSError:
+            return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': 'seal queue unavailable'})
+
     # @beacon[
     #   id=opc-pane@Handler._program_cards_route,
     #   slice_labels=opc-pane,
@@ -2835,6 +2914,7 @@ class Handler(BaseHTTPRequestHandler):
                 answer = pane_program_cards.snapshot(cards, pins, evidence, core)
                 if checked is not None:
                     answer['fresh_status'] = checked
+                answer['seals'] = self._seal_block()
                 return self._json(200, answer)
             if path not in ('/api/program-cards/clear', '/api/program-cards/restore'):
                 raise ReaderError(404, 'missing', 'unknown card route')
@@ -3859,6 +3939,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._marks_route(parsed.path[len("/api/marks/"):], parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
+        if parsed.path == '/api/program-seal':
+            return self._program_seal_route(parsed.query)
         if parsed.path == "/api/view/roots":
             return self._view_roots_route(parsed.query)
         if parsed.path.startswith("/api/claude/"):
@@ -3991,6 +4073,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})
+        if path == '/api/program-seal':
+            return self._json(403, {'schemaVersion': 1, 'status': 'origin',
+                                    'error': 'the seal queue grants no cross-origin preflight'})
         if path == "/api/view/roots":
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "recent roots grant no cross-origin preflight"})
@@ -4024,6 +4109,8 @@ def main() -> int:
     httpd.nexus_checkout = nexus_checkout
     httpd.nexus_checkout_error = nexus_checkout_error
     HistorySweep().start()  # the daily history sweep: waits sweep_start_delay_minutes, then checks every sweep_check_minutes
+    global _seal_queue
+    _seal_queue = SealQueue().start()  # the one seal worker: a part-run queue is picked up again after a restart
     print(f"transcription pane on http://{HOST}:{PORT}  (OpenCode: {OPENCODE_BASE})", flush=True)
     try:
         httpd.serve_forever()

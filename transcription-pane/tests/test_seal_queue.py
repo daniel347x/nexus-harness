@@ -1,0 +1,246 @@
+"""The seal queue and its route: a fake seal child, isolated Library stores, never the live pane or Workflowy."""
+import scratch_settings  # noqa: F401  (a scratch Library before any project import)
+from dataclasses import replace
+import http.client
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import sys
+import tempfile
+import threading
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import server
+import oc_seal_ledger
+from oc_history_settings import load
+from oc_pins import SessionPins
+from program_cards import ProgramCards
+from seal_queue import SealQueue, RETRY_AFTER
+from universe import UniverseEvidence
+
+
+def reply(core, ok=True, cls=None, placement='root', message=None):
+    return {'schema': 1, 'action': 'seal', 'core': core, 'ok': ok, 'result': 'sealed' if ok else 'refused',
+            'placement': placement if ok else None, 'refusal': None if ok else {'class': cls, 'message': message},
+            'message': message or ('Sealed' if ok else cls), 'writes': ['capture_dock' if placement == 'dock' else
+                                                                         'capture', 'index'] if ok else []}
+
+
+class FakeChild:
+    """Answers per core: a reply dict, 'deadline', or raw text."""
+
+    def __init__(self, answers=None):
+        self.answers, self.calls = answers or {}, []
+
+    def __call__(self, argv, deadline):
+        self.calls.append(argv)
+        core = argv[3]
+        answer = self.answers.get(core, reply(core))
+        if callable(answer):
+            answer = answer(argv)
+        if answer == 'deadline':
+            return 'deadline', '', 'killed'
+        if isinstance(answer, str):
+            return 1, answer, ''
+        return (0 if answer['ok'] else 1), 'transcript on stderr\n' + json.dumps(answer) + '\n', ''
+
+
+class Queue(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(dir='/tmp/opencode'))
+        self.now = [1000.0]
+        self.child = FakeChild()
+        self.q = self.make()
+        library = load().library_dir   # never the real Manager Library
+        assert 'ManagerLibrary' not in library and 'ManagerLibrary' not in str(self.q.path)
+
+    def make(self):
+        return SealQueue(self.root / 'seal-queue.json', self.root / 'seal-queue.lock', runner=self.child,
+                         clock=lambda: self.now[0], gap=0)
+
+    def drain(self, limit=50):
+        done = []
+        for _ in range(limit):
+            entry = self.q.run_one()
+            if entry is None:
+                return done
+            done.append(entry)
+        raise AssertionError('queue never drained')
+
+    def states(self):
+        return [(e['core'], e['action'], e['state']) for e in self.q.status()['entries']]
+
+    def test_seal_all_over_live_and_archived_rows_together(self):
+        self.child.answers = {'ARCH01': reply('ARCH01', placement='dock'), 'ARCH02': reply('ARCH02', placement='dock')}
+        queued = self.q.submit([{'core': c, 'outcome': 'auto'} for c in ('LIVE01', 'ARCH01', 'LIVE02', 'ARCH02')],
+                               via='app:desktop', batch=True)
+        assert len({e['batch'] for e in queued}) == 1 and queued[0]['batch']
+        done = self.drain()
+        assert [e['state'] for e in done] == ['done'] * 4
+        assert [e['reply']['placement'] for e in done] == ['root', 'dock', 'root', 'dock']
+        assert [argv[3] for argv in self.child.calls] == ['LIVE01', 'ARCH01', 'LIVE02', 'ARCH02']   # press order
+        for argv in self.child.calls:
+            assert argv[1].endswith('scripts/oc.sh') and argv[2] == 'seal'
+            assert argv[4:] == ['--via', 'app:desktop', '--json', '--outcome', 'auto', '--no-archive']
+
+    def test_restart_with_a_part_run_queue(self):
+        self.q.submit([{'core': c} for c in ('FIRST1', 'SECND2', 'THIRD3')], via='app:phone')
+        assert self.q._next()['core'] == 'FIRST1'          # the pane stops while FIRST1's child runs
+        self.q = self.make()                                # a pane restart: a new queue over the same file
+        self.q.recover()
+        assert self.states() == [('FIRST1', 'seal', 'queued'), ('SECND2', 'seal', 'queued'),
+                                 ('THIRD3', 'seal', 'queued')]
+        first = self.q.status()['entries'][0]
+        assert first['not_before'] == self.now[0] + RETRY_AFTER and 'look first' in first['message']
+        done = self.drain()
+        assert [e['core'] for e in done] == ['SECND2', 'THIRD3']   # the rest goes on; the interrupted one waits
+        self.now[0] += RETRY_AFTER
+        assert [e['core'] for e in self.drain()] == ['FIRST1'] and self.states()[0][2] == 'done'
+
+    def test_account_pauses_everything_until_resume_and_nothing_is_resent(self):
+        self.child.answers = {'ACCT01': reply('ACCT01', False, 'account', message='WFB(3) blocked')}
+        self.q.submit([{'core': c} for c in ('ACCT01', 'NEXT01')], via='app:phone', batch=True)
+        assert [e['state'] for e in self.drain()] == ['refused']
+        assert self.q.status()['paused']['class'] == 'account' and self.states()[1][2] == 'queued'
+        assert self.q.run_one() is None and len(self.child.calls) == 1
+        self.q.resume()
+        assert [e['core'] for e in self.drain()] == ['NEXT01'] and len(self.child.calls) == 2
+
+    def test_two_deadlines_in_a_row_pause_and_an_uncertain_entry_looks_again_later(self):
+        self.child.answers = {'SLOW01': 'deadline', 'SLOW02': 'deadline'}
+        self.q.submit([{'core': c} for c in ('SLOW01', 'SLOW02', 'FINE01')], via='app:phone')
+        first = self.q.run_one()
+        assert first['state'] == 'queued' and first['not_before'] == self.now[0] + RETRY_AFTER
+        assert self.q.status()['paused'] is None
+        assert self.q.run_one()['core'] == 'SLOW02'
+        assert self.q.status()['paused']['class'] == 'deadline' and self.q.run_one() is None
+        self.q.resume()
+        assert [e['core'] for e in self.drain()] == ['FINE01']
+        self.child.answers = {}
+        self.now[0] += RETRY_AFTER
+        assert [e['core'] for e in self.drain()] == ['SLOW01', 'SLOW02']
+
+    def test_transient_refuses_with_no_retry_and_no_pause_and_two_dock_refusals_pause(self):
+        self.child.answers = {'TRAN01': reply('TRAN01', False, 'transient', message="Workflowy didn't answer"),
+                              'DOCK01': reply('DOCK01', False, 'dock'), 'DOCK02': reply('DOCK02', False, 'dock')}
+        self.q.submit([{'core': c} for c in ('TRAN01', 'DOCK01', 'DOCK02', 'LAST01')], via='app:phone')
+        done = self.drain()
+        assert [(e['core'], e['state']) for e in done] == [('TRAN01', 'refused'), ('DOCK01', 'refused'),
+                                                           ('DOCK02', 'refused')]
+        assert done[0]['message'] == "Workflowy didn't answer"
+        assert self.q.status()['paused']['class'] == 'dock' and self.states()[-1][2] == 'queued'
+
+    def test_locked_goes_to_the_back_and_a_missing_reply_is_uncertain(self):
+        calls = {'n': 0}
+
+        def locked(argv):
+            calls['n'] += 1
+            return reply('LOCK01', False, 'locked') if calls['n'] == 1 else reply('LOCK01')
+        self.child.answers = {'LOCK01': locked, 'GARB01': 'Traceback: no JSON'}
+        self.q.submit([{'core': c} for c in ('LOCK01', 'OTHR01', 'GARB01')], via='app:phone')
+        first = self.drain()
+        assert [e['core'] for e in first] == ['LOCK01', 'OTHR01', 'GARB01']
+        assert [e['core'] for e in self.q.status()['entries']][-1] == 'LOCK01'
+        assert next(e for e in first if e['core'] == 'GARB01')['state'] == 'queued'
+        self.now[0] += RETRY_AFTER
+        self.drain()
+        assert dict((c, s) for c, _a, s in self.states())['LOCK01'] == 'done'
+
+    def test_unseal_cancels_a_queued_seal_and_queues_behind_a_running_one(self):
+        self.q.submit([{'core': 'QUED01'}, {'core': 'RUNG01', 'clear_star': True}], via='app:phone')
+        assert self.q.unseal(['QUED01'], via='app:phone')[0]['cancelled']
+        running = self.q._next()
+        assert running['core'] == 'RUNG01'
+        behind = self.q.unseal(['RUNG01'], via='app:phone')[0]
+        assert behind['action'] == 'reopen' and behind['message'] == 'Already sealing. Will unseal right after.'
+        assert self.q.argv(behind)[-1] == '--reopen'
+        assert '--clear-star' in self.q.argv(running)
+
+    def test_cancel_removes_only_not_started_entries_of_a_batch(self):
+        queued = self.q.submit([{'core': c} for c in ('BAT001', 'BAT002', 'BAT003')], via='app:phone', batch=True)
+        self.q._next()
+        assert self.q.cancel(batch=queued[0]['batch']) == [queued[1]['id'], queued[2]['id']]
+        assert [s for _c, _a, s in self.states()] == ['running', 'cancelled', 'cancelled']
+
+    def test_bad_requests_are_refused(self):
+        for items, via in (([{'core': 'bad'}], 'app:phone'), ([{'core': 'ABC123', 'outcome': 'maybe'}], 'app:phone'),
+                           ([{'core': 'ABC123'}], 'manager')):
+            with self.assertRaises(Exception):
+                self.q.submit(items, via=via)
+        assert self.q.status()['entries'] == []
+
+
+class Route(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        settings = replace(load(), library_dir=str(Path(self.temp.name) / 'library'),
+                           lock_dir=str(Path(self.temp.name) / 'locks'))
+        self.pins = SessionPins(settings.mark_path('stars'), settings.mark_lock('stars'), clock=lambda: 1234.5)
+        self.cards = ProgramCards(settings.mark_path('cards'), settings.mark_lock('cards'))
+        self.ledger = {}
+        self.child = FakeChild()
+        self.queue = SealQueue(Path(self.temp.name) / 'q.json', Path(self.temp.name) / 'q.lock', runner=self.child,
+                               gap=0)
+        self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        self.httpd.session_pins = self.pins
+        self.httpd.program_cards = self.cards
+        self.httpd.session_universe = UniverseEvidence(settings=settings, pins=self.pins, ledger=lambda: self.ledger)
+        self.httpd.seal_queue = self.queue
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        assert 'ManagerLibrary' not in load().library_dir
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.temp.cleanup()
+
+    def request(self, route, method='GET', data=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.httpd.server_address[1], timeout=5)
+        body = None if data is None else json.dumps(data)
+        conn.request(method, route, body, {'Content-Type': 'application/json', **(headers or {})})
+        response = conn.getresponse()
+        return response.status, json.loads(response.read() or b'{}')
+
+    def test_seal_unseal_and_the_ten_second_answer(self):
+        status, answer = self.request('/api/program-seal', 'POST', {
+            'schemaVersion': 1, 'action': 'seal', 'via': 'app:phone', 'batch': True,
+            'items': [{'core': 'LIVE01', 'outcome': 'auto'}, {'core': 'ARCH01', 'outcome': 'stopped'}]})
+        assert status == 200 and [e['core'] for e in answer['queued']] == ['LIVE01', 'ARCH01']
+        assert [e['state'] for e in answer['queue']['entries']] == ['queued', 'queued']
+        assert self.queue.run_one()['state'] == 'done' and self.child.calls[0][3] == 'LIVE01'
+        status, cards = self.request('/api/program-cards')
+        assert status == 200 and [e['state'] for e in cards['seals']['queue']['entries']] == ['done', 'queued']
+        assert 'LIVE01' not in cards['seals']['sealed']   # the fake child writes no index line
+        status, answer = self.request('/api/program-seal', 'POST',
+                                      {'schemaVersion': 1, 'action': 'unseal', 'via': 'app:phone', 'cores': ['ARCH01']})
+        assert status == 200 and answer['unseal'][0]['cancelled']
+        status, answer = self.request('/api/program-seal', 'POST', {'schemaVersion': 1, 'action': 'resume'})
+        assert status == 200 and answer['queue']['paused'] is None
+        status, answer = self.request('/api/program-seal', 'POST', {'schemaVersion': 1, 'action': 'launch'})
+        assert status == 400
+        status, answer = self.request('/api/program-seal', 'POST', {'schemaVersion': 1, 'action': 'seal',
+                                                                    'via': 'manager', 'items': [{'core': 'LIVE02'}]})
+        assert status == 400
+        status, _ = self.request('/api/program-seal', 'POST', {'schemaVersion': 1, 'action': 'resume'},
+                                 {'Origin': 'https://evil.example'})
+        assert status == 403
+
+    def test_cards_answer_names_sealed_and_reopened_and_projects_the_outcome(self):
+        oc_seal_ledger.append('STOP01', 5, '[ap:SEAL01]', 'oc_seal', via='app:phone', outcome='stopped')
+        oc_seal_ledger.append('REOP01', 5, '[ap:SEAL02]', 'oc_seal')
+        oc_seal_ledger.append('REOP01', 5, '[ap:SEAL02]', 'oc_seal', state='reopened')
+        self.ledger.update(oc_seal_ledger.read())
+        self.pins.set('program:STOP01')
+        status, cards = self.request('/api/program-cards')
+        assert status == 200
+        assert cards['seals']['sealed']['STOP01'] == {'sealed_at': 5, 'seal': '[ap:SEAL01]', 'via': 'app:phone',
+                                                     'outcome': 'stopped'}
+        assert cards['seals']['reopened'] == ['REOP01'] and 'REOP01' not in cards['seals']['sealed']
+        program = next(p for g in cards['groups'] for p in g['programs'] if p['core'] == 'STOP01')
+        assert (program['group'], program['reason'], program['sealed'], program['seal_outcome'],
+                program['sealed_at']) == ('forgettable', 'sealed · stopped', True, 'stopped', 5)
+
+
+if __name__ == '__main__':
+    unittest.main()

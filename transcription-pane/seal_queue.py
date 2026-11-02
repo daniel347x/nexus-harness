@@ -1,0 +1,338 @@
+"""The Manager App's seal queue: one persisted queue in the Library, one worker thread, one child at a time.
+
+    server.main()  →  SealQueue().start()      (never at import: the pane's tests import server.py)
+
+Every press is an entry, a single Seal and every row of a Seal all alike. The worker runs the locked seal contract
+(`scripts/oc_seal.py`, `oc.sh seal ‹core› --via app:… --json …`) as a child in its own process group, reads its JSON
+reply and exit code, and waits two seconds before the next. The queue file (`app-marks/seal-queue.json`, written
+atomically under a bounded WSL lock) survives a pane restart: an entry that was running when the pane stopped is
+looked at again ten minutes later (the script looks before it writes, so a retry never doubles a seal).
+
+Classes, as the queue sees them (the script's refusal classes):
+- account (WFB, blocked writes, a rate limit, an unexpected 403): everything pauses until Dan presses Resume;
+  nothing is re-sent by itself.
+- a child past its 10-minute deadline (process group killed), or an `uncertain` reply: the entry waits 10 minutes
+  and runs again (the script looks first); two deadlines in a row pause the queue.
+- dock (the seals Dock not writable): its row says so; two in a row pause the queue.
+- locked ("Still sealing elsewhere"): back of the queue, a minute later.
+- anything else (running, unreadable, transient, conflict, archived, usage): its row says so, with no retry; a
+  single press is pressed again, and Seal all only ever touches what is still unsealed.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import threading
+import time
+import uuid
+
+import mark_files
+import oc_history_settings
+
+REPO = Path(__file__).resolve().parents[1]
+OC_SH = REPO / 'scripts' / 'oc.sh'
+GAP = 2.0                     # seconds between children
+DEADLINE = 600.0              # a child's wall-clock deadline
+RETRY_AFTER = 600.0           # an uncertain entry runs again no sooner than this
+LOCKED_AFTER = 60.0           # "Still sealing elsewhere": back of the queue, this much later
+KEEP_FINISHED = 400           # finished entries kept for their rows and toasts
+VIAS = ('app:phone', 'app:desktop')
+OUTCOMES = ('auto', 'completed', 'stopped')
+
+
+class QueueError(Exception):
+    """A refused queue change (bad request, or the queue file's lock not free in time)."""
+
+
+def _child(argv, deadline):
+    """Run one seal child in its own process group → (returncode | 'deadline', stdout, stderr)."""
+    child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, encoding='utf-8', errors='replace', start_new_session=True)
+    try:
+        out, err = child.communicate(timeout=deadline)
+        return child.returncode, out, err
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        out, err = child.communicate()
+        return 'deadline', out, err
+
+
+# @beacon[
+#   id=opc-pane@SealQueue,
+#   slice_labels=opc-pane,
+#   kind=ast,
+#   comment=The Manager App's one persisted seal queue (Library app-marks/seal-queue.json under a bounded WSL lock) and its one worker thread: runs oc.sh seal --via app:… --json one child at a time with a 2 s gap and a 10-minute process-group deadline; account pauses until Resume, two deadlines or two dock refusals pause, uncertain/deadline entries look again after 10 minutes, and an entry running at a restart is looked at again.,
+# ]
+class SealQueue:
+    def __init__(self, path=None, lock=None, *, runner=None, clock=time.time, gap=GAP, deadline=DEADLINE,
+                 lock_seconds=5.0):
+        settings = oc_history_settings.load() if path is None or lock is None else None
+        self.path = Path(path or os.path.join(settings.app_marks_dir, 'seal-queue.json'))
+        self.lock_path = Path(lock or os.path.join(settings.lock_dir, 'seal-queue.json.lock'))
+        self.runner = runner or _child
+        self.clock, self.gap, self.deadline, self.lock_seconds = clock, gap, deadline, lock_seconds
+        self._mutex = threading.Lock()
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._thread = None
+
+    # ------------------------------------------------------------------ the file
+
+    def _empty(self):
+        return {'schemaVersion': 1, 'entries': [], 'paused': None, 'deadlines': 0, 'docks': 0}
+
+    def _load(self):
+        state, data, _error = mark_files.read_document(self.path)
+        if state != 'ok' or not isinstance(data, dict) or not isinstance(data.get('entries'), list):
+            return self._empty()
+        return {**self._empty(), **data}
+
+    def _save(self, data):
+        finished = [e for e in data['entries'] if e['state'] not in ('queued', 'running')]
+        if len(finished) > KEEP_FINISHED:
+            drop = {e['id'] for e in sorted(finished, key=lambda e: e.get('ended_at') or 0)[:-KEEP_FINISHED]}
+            data['entries'] = [e for e in data['entries'] if e['id'] not in drop]
+        mark_files.publish(self.path, (json.dumps(data, ensure_ascii=False, indent=1) + '\n').encode('utf-8'))
+
+    def _change(self, change):
+        """Load, change and save under the in-process mutex and the bounded WSL file lock."""
+        with self._mutex:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                deadline = time.monotonic() + self.lock_seconds
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise QueueError('the seal queue is busy; try again')
+                        time.sleep(0.05)
+                data = self._load()
+                result = change(data)
+                self._save(data)
+                return result
+            finally:
+                os.close(fd)
+
+    # ------------------------------------------------------------------ requests
+
+    def submit(self, items, *, via, batch=False):
+        """Queue seals; → the new entries. items: [{core, outcome?, clear_star?}]."""
+        if via not in VIAS:
+            raise QueueError(f'via must be one of {VIAS}')
+        batch_id = uuid.uuid4().hex[:10] if batch else None
+        new = []
+        for item in items:
+            core = str((item or {}).get('core') or '')
+            outcome = (item or {}).get('outcome') or 'auto'
+            if not re.fullmatch(r'[A-Z0-9]{6}', core) or outcome not in OUTCOMES:
+                raise QueueError(f'bad seal item {item!r}')
+            new.append(self._entry(core, 'seal', via, outcome=outcome, clear_star=bool(item.get('clear_star')),
+                                   batch=batch_id))
+
+        def change(data):
+            data['entries'].extend(new)
+            return deepcopy(new)
+        result = self._change(change)
+        self._wake.set()
+        return result
+
+    def unseal(self, cores, *, via):
+        """Unseal (Undo). A seal of the same core still queued is simply removed (the two cancel out); otherwise an
+        Unseal is queued, behind a seal that is running now ("Already sealing. Will unseal right after.")."""
+        if via not in VIAS:
+            raise QueueError(f'via must be one of {VIAS}')
+
+        def change(data):
+            out = []
+            for core in cores:
+                queued = [e for e in data['entries'] if e['core'] == core and e['action'] == 'seal'
+                          and e['state'] == 'queued']
+                if queued:
+                    for e in queued:
+                        e.update(state='cancelled', ended_at=self.clock(), message='Cancelled before it started')
+                    out.append({'core': core, 'cancelled': [e['id'] for e in queued]})
+                    continue
+                entry = self._entry(core, 'reopen', via)
+                if any(e['core'] == core and e['state'] == 'running' for e in data['entries']):
+                    entry['message'] = 'Already sealing. Will unseal right after.'
+                data['entries'].append(entry)
+                out.append(deepcopy(entry))
+            return out
+        result = self._change(change)
+        self._wake.set()
+        return result
+
+    def cancel(self, ids=(), batch=None):
+        """Remove entries not yet started (by id, or a whole Seal all by its batch id)."""
+        def change(data):
+            gone = []
+            for e in data['entries']:
+                if e['state'] == 'queued' and (e['id'] in ids or (batch and e.get('batch') == batch)):
+                    e.update(state='cancelled', ended_at=self.clock(), message='Cancelled before it started')
+                    gone.append(e['id'])
+            return gone
+        return self._change(change)
+
+    def dismiss(self, ids):
+        """Forget finished rows the browser has shown."""
+        def change(data):
+            data['entries'] = [e for e in data['entries'] if not (e['id'] in ids and e['state'] not in
+                                                                  ('queued', 'running'))]
+            return True
+        return self._change(change)
+
+    def resume(self):
+        def change(data):
+            data.update(paused=None, deadlines=0, docks=0)
+            return True
+        result = self._change(change)
+        self._wake.set()
+        return result
+
+    def status(self):
+        """The ten-second answer's block: paused, and every entry (queued, running and recent finished)."""
+        with self._mutex:
+            data = self._load()
+        return {'paused': data['paused'], 'entries': data['entries'], 'as_of': self.clock()}
+
+    def _entry(self, core, action, via, *, outcome=None, clear_star=False, batch=None):
+        return {'id': uuid.uuid4().hex[:12], 'core': core, 'action': action, 'via': via, 'outcome': outcome,
+                'clear_star': clear_star, 'batch': batch, 'state': 'queued', 'queued_at': self.clock(),
+                'not_before': 0, 'attempts': 0, 'started_at': None, 'ended_at': None, 'reply': None,
+                'message': None}
+
+    # ------------------------------------------------------------------ the worker
+
+    def recover(self):
+        """At start: an entry the pane left running is looked at again, no sooner than RETRY_AFTER."""
+        def change(data):
+            for e in data['entries']:
+                if e['state'] == 'running':
+                    e.update(state='queued', not_before=self.clock() + RETRY_AFTER,
+                             message="Interrupted by a pane restart. Couldn't confirm; will look first and retry.")
+            return True
+        return self._change(change)
+
+    def argv(self, entry):
+        args = ['bash', str(OC_SH), 'seal', entry['core'], '--via', entry['via'], '--json']
+        if entry['action'] == 'reopen':
+            return args + ['--reopen']
+        args += ['--outcome', entry.get('outcome') or 'auto']
+        if entry.get('clear_star'):
+            args.append('--clear-star')
+        if entry.get('batch'):
+            args.append('--no-archive')   # a Seal all leaves the History copy to the daily sweep
+        return args
+
+    def _next(self):
+        def change(data):
+            if data['paused']:
+                return None
+            now = self.clock()
+            for e in data['entries']:
+                if e['state'] == 'queued' and (e.get('not_before') or 0) <= now:
+                    e.update(state='running', started_at=now, attempts=(e.get('attempts') or 0) + 1)
+                    return deepcopy(e)
+            return None
+        return self._change(change)
+
+    def run_one(self):
+        """Run the next due entry, if any → its finished copy, or None."""
+        entry = self._next()
+        if entry is None:
+            return None
+        code, out, err = self.runner(self.argv(entry), self.deadline)
+        reply = None
+        for line in reversed((out or '').strip().splitlines()):
+            try:
+                reply = json.loads(line)
+                break
+            except ValueError:
+                continue
+        return self._change(lambda data: self._finish(data, entry['id'], code, reply, err))
+
+    def _finish(self, data, entry_id, code, reply, err):
+        e = next(x for x in data['entries'] if x['id'] == entry_id)
+        now = self.clock()
+        e.update(ended_at=now, reply=reply)
+        if code == 'deadline':
+            data['deadlines'] = data.get('deadlines', 0) + 1
+            e.update(state='queued', not_before=now + RETRY_AFTER,
+                     message="Workflowy isn't responding to the seal. Couldn't confirm; will look first and retry.")
+            if data['deadlines'] >= 2:
+                data['paused'] = {'class': 'deadline', 'at': now, 'message':
+                                  'Seals are paused: two in a row passed their 10-minute deadline. Resume when '
+                                  'Workflowy answers again.'}
+            return deepcopy(e)
+        data['deadlines'] = 0
+        if not isinstance(reply, dict) or 'ok' not in reply:
+            e.update(state='queued' if e['attempts'] < 3 else 'uncertain', not_before=now + RETRY_AFTER,
+                     message=f"No reply from the seal script (exit {code}). Couldn't confirm; will look first and "
+                             f"retry. {(err or '').strip()[-160:]}")
+            return deepcopy(e)
+        if reply.get('ok'):
+            data['docks'] = 0
+            e.update(state='done', message=reply.get('message'))
+            return deepcopy(e)
+        cls = (reply.get('refusal') or {}).get('class')
+        e['message'] = reply.get('message')
+        if cls == 'account':
+            e['state'] = 'refused'
+            data['paused'] = {'class': 'account', 'at': now, 'message':
+                              f"Seals are paused: Workflowy refused for the account ({reply.get('message')}). Nothing "
+                              "is re-sent by itself; press Resume when it clears."}
+        elif cls == 'uncertain' and e['attempts'] < 3:
+            e.update(state='queued', not_before=now + RETRY_AFTER,
+                     message="Couldn't confirm the write. Will look first and retry.")
+        elif cls == 'locked' and e['attempts'] < 4:
+            data['entries'].remove(e)
+            data['entries'].append(e)
+            e.update(state='queued', not_before=now + LOCKED_AFTER, message='Still sealing elsewhere. Will try again.')
+        else:
+            e['state'] = 'refused'
+            if cls == 'dock':
+                data['docks'] = data.get('docks', 0) + 1
+                if data['docks'] >= 2:
+                    data['paused'] = {'class': 'dock', 'at': now, 'message':
+                                      "Seals are paused: the 🔒 Seals of archived programs Dock isn't writable. Ask a "
+                                      'Manager, then Resume.'}
+        return deepcopy(e)
+
+    def start(self):
+        """Recover, then the one worker thread (daemon)."""
+        try:
+            self.recover()
+        except Exception:  # noqa: BLE001 — an unreadable queue file starts empty at the next change
+            pass
+        self._thread = threading.Thread(target=self._loop, name='seal-queue', daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        self._wake.set()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            try:
+                done = self.run_one()
+            except Exception:  # noqa: BLE001 — a broken entry never kills the worker; the next tick tries again
+                done = None
+                self._stop.wait(5)
+            if done is None:
+                self._wake.wait(timeout=5)
+                self._wake.clear()
+            else:
+                self._stop.wait(self.gap)

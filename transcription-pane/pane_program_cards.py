@@ -3,11 +3,13 @@ import asyncio
 import threading
 import time
 
+import oc_seal_ledger
 from program_cards import GROUPS, core_of, group
 
 
 def snapshot(cards, pins, evidence, core=None):
-    """Join active stars in timestamp/key order with local cards/evidence, never Workflowy."""
+    """Join active stars in timestamp/key order with local cards/evidence, never Workflowy; each program carries
+    its seal facts (sealed, seal_outcome, sealed_at) and groups by the seal's outcome."""
     stored = cards.all()
     stars = pins.all()
     rows = [row for side in evidence.snapshot() for row in side if type(row.get('live')) is bool]
@@ -20,12 +22,15 @@ def snapshot(cards, pins, evidence, core=None):
         live = any(row['live'] for row in members) if members else None
         clocks = [row['last_at'] / 1000 for row in members if row.get('last_at')]
         quiet_since = max(clocks) if clocks and live is False else None
-        sealed = identity in ledger
+        seal = ledger.get(identity)
+        outcome = oc_seal_ledger.outcome(seal)   # completed | stopped | None: the one outcome rule
         mark = (entry or {}).get('mark')
-        key, reason = group(card or None, live=live, quiet_since=quiet_since, sealed=sealed, mark=mark)
+        key, reason = group(card or None, live=live, quiet_since=quiet_since, sealed=outcome, mark=mark)
         return {'core': identity, 'title': card.get('title') or identity,
                 'kind': card.get('kind'), 'group': key, 'reason': reason, 'live': live,
-                'sealed': sealed, 'mark': mark, 'starred': entry is not None,
+                'sealed': outcome is not None, 'seal_outcome': outcome,
+                'sealed_at': (seal or {}).get('sealed_at') if outcome else None,
+                'mark': mark, 'starred': entry is not None,
                 **{part: card.get(part) for part in ('purpose', 'result', 'owed', 'card')},
                 'root': card.get('root') or f'[ap:{identity}]',
                 'from_workflowy_at': card.get('workflowy_modified')}
