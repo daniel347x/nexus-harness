@@ -15,6 +15,7 @@ import oc_claude
 from claude_headless import launch
 from claude_headless.client import Client, HostError
 from claude_headless.host import Host, fork_blockers
+from oc_backend import HostConnection
 from test_claude_headless_host import auth, send, teardown, until
 
 FIXTURE = Path(__file__).parent / 'fixtures/claude_lifecycle_cli.py'
@@ -126,6 +127,42 @@ def test_a_fork_starts_from_the_base_snapshot_and_leaves_the_base_untouched(tmp_
             assert after['generation'] == base_record['generation'] and files(base['run_dir']) == before
             assert [r['message_uuid'] for r in host.store.receipts(base_sid)] != [first]
             assert len(host.store.receipts(base_sid)) == 1                 # nothing reached the base
+        finally:
+            await teardown(host, serving)
+    asyncio.run(scenario())
+
+
+def test_background_fork_passes_real_host_ready_gate_and_delivers_first_input(tmp_path, real_builder):
+    """A fixed background fork has no startup turn: exercise the real Host and real client gate, not a state mock."""
+    async def proof(cli):
+        return {'ok': True, 'reason': None}
+
+    async def scenario():
+        host = Host(tmp_path / 'state', tmp_path / 'h.sock', auth_check=auth, fork_probe=proof)
+        serving = asyncio.create_task(host.serve())
+        await until(lambda: host.socket_path.exists())
+        client = Client(host.socket_path)
+        try:
+            base = await launch_base(client, host, tmp_path)
+            await turn(client, host, base, 'base reading')
+            sid = str(uuid.uuid4())
+            row = await client.acall('launch', native_uuid=sid, cwd=str(tmp_path), model='haiku', effort='low',
+                role='worker', fork_from=base['execution_id'], socket_handle='[ap:FORK]',
+                labels={'kind': 'fork', 'seat_base': base['execution_id'], 'fork_mode': 'background'})
+            assert row['fork_notice']['state'] == 'on' and row['workflowy_readiness_required']
+            connection = HostConnection(host.socket_path)
+            await asyncio.to_thread(connection.call, 'health')
+            record = await asyncio.to_thread(oc_claude.wait_ready, connection, row['execution_id'], budget=8,
+                                            poll=.05, fork_start=True)
+            assert record['state'] == 'ready' and record['workflowy_ready'] is True
+            assert not record.get('last_result_cursor') and record.get('primary_turn_open') is not True
+            receipt = await asyncio.to_thread(oc_claude.deliver, connection, row['execution_id'], record['generation'],
+                                             'the fork job', budget=10, poll=.05)
+            await until(lambda: (host.store.get('receipts', sid, receipt['message_uuid']) or {}).get('completed'))
+            assert receipt['acknowledged'] or receipt['completed']
+            inputs = [json.loads(raw) for raw in host.store.path(sid, 1, 'stdin').read_bytes().splitlines()]
+            users = [frame for frame in inputs if frame.get('type') == 'user']
+            assert len(users) == 1 and users[0]['message']['content'] == 'the fork job'
         finally:
             await teardown(host, serving)
     asyncio.run(scenario())

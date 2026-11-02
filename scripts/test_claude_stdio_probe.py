@@ -423,3 +423,37 @@ def test_a_long_wait_prints_the_pipe_warning_once_not_each_lap(tmp_path):
     assert oc_claude.wait(record['execution_id'], host=host, max_s=5, poll=.1,
                          clock=Clock(), sleep=nosleep, out=output.append) == oc_claude.EXIT_RUNNING
     assert sum('warm reboot unavailable for this generation' in text for text in output) == 1
+
+
+def test_two_real_hosts_adopt_old_channels_despite_a_failed_new_binary_and_launch_fresh_pipes(tmp_path):
+    """A successor's bad binary proof never changes the older process's channels: 1 adoption contract."""
+    from test_claude_adoption import Scratch
+    cli, probe_receipts = fake_cli(tmp_path, 'initialize_error')
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        first_host = scratch.host.pid
+        old = scratch.launch()
+        assert old['channels'] == 1
+        scratch.stop_host(signal.SIGKILL)
+        assert witness(old['pid']) == old['process_witness']
+
+        client = scratch.start(probe_binary=cli)
+        assert scratch.host.pid != first_host and client.call('health')['host_pid'] == scratch.host.pid
+        fresh = scratch.launch()  # the successor automatically runs the new binary's sealed check here
+        health = client.call('health')
+        assert health['stdio_proof']['ok'] is False
+        assert health['stdio_proof']['identity'][0] == cli and given(probe_receipts)
+        assert fresh.get('channels') is None and fresh['channels_off_reason']
+        assert oc_claude.channels_warning_line(fresh).startswith('⚠️')
+
+        now = scratch.state(old)
+        assert (now['pid'], now['native_uuid'], now['generation']) == (old['pid'], old['native_uuid'], old['generation'])
+        assert now['channels'] == 1 and now['owner'] == 'host' and not now.get('channels_off_reason')
+        assert now['process_witness'] == old['process_witness'] and now['account'] == old['account']
+        assert now['context_binding_sha256'] == old['context_binding_sha256']
+        assert health['warm'] == {'adopted': [old['execution_id']], 'ended': [], 'pipe': [], 'uncertain': []}
+        scratch.wait(lambda: scratch.ready(old))
+        mid = scratch.send(old, 'work continues on the adopted generation')
+        scratch.wait(lambda: client.call('receipt', execution_id=old['execution_id'], message_uuid=mid).get('completed'))
+        assert witness(old['pid']) == old['process_witness']
+        assert not client.call('recoveries', execution_id=old['execution_id'])

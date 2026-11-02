@@ -40,6 +40,8 @@ for line in sys.stdin:
             body = {'pid': os.getpid(), 'session_state': state, 'account': {'subscriptionType': 'max'}}
             if VERSION:
                 body['claude_code_version'] = VERSION
+        elif subtype == 'mcp_status':
+            body = {'mcpServers': [{'name': 'workflowy', 'status': 'connected', 'tools': [{'name': 'node'}]}]}
         elif subtype == 'get_settings':
             # The effective env block as real 2.1.300 reports it for our launch profile.
             body = {'applied': {'model': 'haiku', 'effort': 'low'}, 'effective': {

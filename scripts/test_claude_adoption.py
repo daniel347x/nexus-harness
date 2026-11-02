@@ -74,12 +74,13 @@ class Scratch:
                 os.kill(pid, signal.SIGCONT)
                 os.kill(pid, signal.SIGKILL)
 
-    def start(self):
+    def start(self, *, probe_binary=None):
         if self.sock.exists():
             self.sock.unlink()
         env = {**os.environ, **({'FIXTURE_PIPES': '1'} if self.pipes else {}),
                **({'FIXTURE_KILL_ON': self.kill_on} if self.kill_on else {}),
-               **({'FIXTURE_STUBBORN': '1'} if self.stubborn else {})}
+               **({'FIXTURE_STUBBORN': '1'} if self.stubborn else {}),
+               **({'FIXTURE_STDIO_BINARY': probe_binary} if probe_binary else {})}
         with (self.tmp / 'host.log').open('ab') as log:
             self.host = subprocess.Popen([sys.executable, str(HERE), '--host', str(self.root), str(self.sock)],
                                          stdout=log, stderr=log, env=env)
@@ -1333,7 +1334,17 @@ def host_main(root, sock):
                 os.kill(os.getpid(), signal.SIGKILL)  # decision committed, frame never reached the FIFO
             write(self, data)
         channels.Input.write = killed_before_write
-    host = Host(root, sock, builder, auth, stdio_proof=None if os.environ.get('FIXTURE_PIPES') else {'ok': True})
+    if binary := os.environ.get('FIXTURE_STDIO_BINARY'):
+        # A new binary's real sealed probe can fail while this scratch host adopts its older CLI child.
+        from claude_headless import launch, stdio_probe
+        launch.CLI = binary
+        stdio_probe.tempfile.tempdir = str(root.parent)
+        async def check(cli):
+            return await stdio_probe.probe(cli, budget=1)
+        proof = {'stdio_probe': check}
+    else:
+        proof = {'stdio_proof': None if os.environ.get('FIXTURE_PIPES') else {'ok': True}}
+    host = Host(root, sock, builder, auth, **proof)
     asyncio.run(host.serve())
 
 
