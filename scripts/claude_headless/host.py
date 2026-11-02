@@ -13,10 +13,12 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import socket
 import sqlite3
 import struct
 import time
+import threading
 import uuid
 
 from .store import FORGET_TABLES, JUNK_TABLES, Store, private_dir, private_file
@@ -28,6 +30,7 @@ from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfil
 from .root_search import judge as judge_root_search
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
 from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
+from . import channels
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -39,18 +42,20 @@ ROW_COMMIT_HEADROOM_MS = 10  # FULL-sync commits/checkpoints are part of the mea
 ROW_YIELD_TURNS = 8  # Let socket accept/read/dispatch/write finish before another projection slice.
 LOOP_LAG_TICK_SECONDS = 1
 LOOP_LAG_WINDOW_SECONDS = 60
+HOST_DRAIN_SECONDS = 30
 KNOWN_TYPES = {'user', 'assistant', 'result', 'system', 'stream_event', 'control_request',
                'control_response', 'control_cancel_request', 'command_lifecycle',
                'rate_limit_event', 'tool_progress', 'tool_use_summary', 'auth_status'}
 ROOT_SEARCH_HOOK = 'root-search-guard'
 INITIALIZE_HOOKS = {'PreToolUse': [{'matcher': 'Bash|Grep|Glob', 'hookCallbackIds': [ROOT_SEARCH_HOOK],
-                                    'timeout': 30}]}
+                                    'timeout': 3600}]}
 """The host's own SDK hook, registered by every launch's initialize: Claude Code then sends every Bash, Grep
 and Glob call (auto-approved ones included) as a hook_callback with the folder its shell stands in, before
 any permission check (NativeSession.hook_callback, docs/root-search-guard.md). A later initialize without
 `hooks` (the collector's readback) keeps it; one with `hooks` replaces it. Callback hooks are not settings:
-the effective-settings readback carries none. The host answers at once, so nothing waits on it; a host that
-stopped answering for `timeout` (30 s) would make each such call fail with Claude Code's "PreToolUse hook did
+the effective-settings readback carries none. The host answers at once while present; the one-hour callback
+budget lets the generation wait through a host gap. A host that stopped answering for `timeout` (3600 s)
+would make each such call fail with Claude Code's "PreToolUse hook did
 not respond before its timeout" error (the call does not run; the turn goes on). Nothing hangs either way.
 NativeSession.root_search_witness checks on every generation that the hook is really called."""
 WITNESSED_TOOLS = ('Bash', 'Grep', 'Glob')
@@ -496,15 +501,21 @@ def program_activity(records, params=None, now=None):
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Owns one journaled CLI writer with native state/task projection, Workflowy readiness and lexical invocation decisions, exact task receipts, account-labelled quota frames and proof-gated EOF; forwarded child records never overwrite primary context or input receipts.,
+#   comment=Owns one journaled CLI writer on the pipe or kernel-channel seam with native projection and lexical Workflowy decisions; channels checkpoint complete frames without appending output and close through end_session, while child records stay separate.,
 # ]
 class NativeSession:
     def __init__(self, host, record, process, lock_fd):
         self.host, self.store = host, host.store
         self.record, self.process, self.lock_fd = record, process, lock_fd
         self.sid, self.generation = record['native_uuid'], record['generation']
+        self.on_channels = isinstance(process, channels.Process)
+        if self.on_channels:
+            self.process.on_end_input = lambda: self.control('end_session')
+        else:
+            self.process.end_input = self.process.stdin.close
         self.rows = SqliteRows(self.store, self.sid)
         self.writes = asyncio.Queue()  # intents are also durable; no subscriber queue
+        self.writer_busy = False
         self.command_lock = asyncio.Lock()
         self.control_start_lock = asyncio.Lock()
         self.workflowy_ready_lock = asyncio.Lock()
@@ -522,6 +533,7 @@ class NativeSession:
         self.root_search_hooked = {}
         self.root_search_calls = {}
         self.infrastructure_error = None
+        self.channel_space_loss = False  # statvfs observed zero; lost native output length is unknowable
         # While storage fails: bytes read and not retained, inputs never written, and whether the stdout parser
         # lost its place (clear_infrastructure_error journals all three and resyncs the parser).
         self.lost_bytes = {'stdout': 0, 'stderr': 0}
@@ -604,6 +616,8 @@ class NativeSession:
             self.pending = set(stored.get('pending_message_uuids') or [])
 
     def failed_storage(self, error):
+        if self.on_channels:
+            self.process.pause()  # retain every unread byte; release rewinds to committed stream ends
         if not self.infrastructure_error:
             self.record['state_before_infrastructure_error'] = self.record.get('state')
             self.record['infrastructure_error_at'] = time.time()
@@ -622,7 +636,7 @@ class NativeSession:
     #   id=opc@NativeSession.clear_infrastructure_error,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The release of a durability failure once storage works again: the clearing is journaled first (the probe), lost bytes and never-written inputs are counted, retained-but-unindexed bytes become a raw_reconciliation_gap, the stdout parser resyncs at the next frame and a live process gets one native readback. No automatic continue after a gap.,
+    #   comment=Journal storage release before opening input: channels rewind readers to committed frame/byte checkpoints without output gaps or resync; pipes retain their counted-loss reconciliation. Disk-full channel loss stays unknown and visible, with one native readback and no continue.,
     # ]
     def clear_infrastructure_error(self, disposition):
         """Resume durable retention after a storage failure, with the gap journaled, never hidden.
@@ -632,13 +646,22 @@ class NativeSession:
         prior = {'infrastructure_error': self.infrastructure_error or self.record.get('infrastructure_error'),
                  'since': self.record.get('infrastructure_error_at'),
                  'incident_unpersisted': bool(self.record.get('incident_unpersisted')),
-                 'lost_bytes': dict(self.lost_bytes), 'withheld_message_uuids': sorted(self.withheld)}
+                  'lost_bytes': dict(self.lost_bytes), 'withheld_message_uuids': sorted(self.withheld)}
+        if self.on_channels and self.channel_space_loss:
+            prior['lost_bytes'] = {'stdout': None, 'stderr': None}
+        if self.on_channels:
+            # Validate before committing a release; a short file cannot become a new parse origin.
+            ends = [channels.stream_end(self.store, self.sid, self.generation, stream)
+                    for stream in ('stdout', 'stderr')]
+            if self.process.stdout.size() < ends[0] or self.process.stderr.size() < ends[1]:
+                self.record['protocol_attention'] = True
+                raise channels.ShortFile('channel shorter than committed stream end')
         # The probe: storage must commit this record before anything is cleared.
         cursor = self.store.event(self.sid, self.generation, 'infrastructure_error_cleared',
                                   {**prior, 'disposition': disposition})
         gaps = self.host.index_raw_gaps(self.record)
         alive = self.process.returncode is None
-        resync = ((('boundary' if self.stdout_at_boundary else 'fragment')
+        resync = (not self.on_channels and (('boundary' if self.stdout_at_boundary else 'fragment')
                    if self.stdout_broken or self.lost_bytes['stdout'] > 0 else False) if alive else False)
         for mid in sorted(self.withheld):
             receipt = self.store.get('receipts', self.sid, mid)
@@ -648,7 +671,7 @@ class NativeSession:
         gap = {**prior, 'cursor': cursor, 'raw_gaps': gaps, 'disposition': disposition}
         values = {'infrastructure_error': None, 'incident_unpersisted': None, 'infrastructure_error_at': None,
                   'state_before_infrastructure_error': None, 'retention_gap': gap}
-        if gaps or resync or any(prior['lost_bytes'].values()):
+        if gaps or resync or any(prior['lost_bytes'].values()) or self.channel_space_loss:
             values['protocol_attention'] = True
         exit_finished = len(self.tasks) > 3 and self.tasks[3].done()  # exited() ran, skipping its completion
         if alive:
@@ -659,15 +682,20 @@ class NativeSession:
         self.stdout_broken, self.stdout_resync = False, resync
         self.lost_bytes, self.withheld = {'stdout': 0, 'stderr': 0}, set()
         self.update(**values)
+        if self.on_channels:
+            self.process.resume(*ends)
+            self.channel_space_loss = False
         if not alive and exit_finished:
             for mid in self.pending:
                 receipt = self.store.get('receipts', self.sid, mid)
                 if receipt and not receipt.get('completed'):
                     receipt['status'] = 'uncertain'
                     self.store.put('receipts', self.sid, receipt, mid)
-            self.update(state='exited', owner='gone', exit_code=self.process.returncode,
+            exit_values = ({'exit_code': None, 'exit_code_unknown': True}
+                if self.on_channels and self.process.exit_code_unknown else {'exit_code': self.process.returncode})
+            self.update(state='exited', owner='gone', **exit_values,
                         pending_message_uuids=sorted(self.pending))
-            self.event('process_drains_settled', {'exit_code': self.process.returncode})
+            self.event('process_drains_settled', exit_values)
             self.host.supervisor.exited(self, cursor)
         self.host.supervisor.incident(self.record, 'infrastructure_error_cleared', 'retain', cursor,
             sorted(self.pending), {**gap, 'message_replayed': False, 'automatic_recovery':
@@ -708,10 +736,16 @@ class NativeSession:
                 self.update()
 
     def start(self):
+        if self.on_channels:
+            self.process.start()
         self.tasks = [asyncio.create_task(self.writer()), asyncio.create_task(self.stdout()),
                       asyncio.create_task(self.stderr()), asyncio.create_task(self.exited())]
 
     def enqueue(self, data, kind, detail=None):
+        draining_close = (kind == 'control' and self.record.get('state') == 'input_closing'
+            and self.tasks and asyncio.current_task() is self.tasks[0])
+        if self.host.stopping and not draining_close:
+            raise RuntimeError('host stopping; input not admitted')
         if self.infrastructure_error:
             raise RuntimeError('durability unavailable: input withheld')
         offset = self.store.append_bytes(self.sid, self.generation, 'stdin', data)
@@ -721,10 +755,17 @@ class NativeSession:
         return cursor
 
     async def writer(self):
+        if self.on_channels:
+            try:
+                await self.process.connect()
+            except OSError as error:
+                self.failed_storage(error)
         while True:
+            self.writer_busy = False
             item = await self.writes.get()
             if item is None:
                 return
+            self.writer_busy = True
             if item == 'close_input':
                 from .settlement import settlement_blockers
                 blockers = settlement_blockers({**self.record, 'state': 'ready'},
@@ -735,7 +776,7 @@ class NativeSession:
                     self.update(state='ready', close_reason=None, collected_settled_age_seconds=None,
                                 collection_proof=None)
                     continue
-                self.process.stdin.close()
+                self.process.end_input()
                 self.event('stdin_closed')
                 if self.record.get('close_reason') == 'collected':
                     age = (max(0, self.host.monotonic() - self.close_settled_since)
@@ -794,30 +835,45 @@ class NativeSession:
     #   id=opc@NativeSession.stdout,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=The stdout drain: each read is appended and fsynced first, then every frame it completes is indexed and projected in ONE store transaction (Store.batch); a failure rolls that read's index back and its retained bytes become a gap once storage works again.,
+    #   comment=One normal stdout parser on both lanes: sync native channel bytes or append pipe bytes before one frame/projection transaction; partial frames stay unindexed, channel failures pause and rewind to the committed boundary, and pipe failures retain their explicit gap path.,
     # ]
     async def stdout(self):
         # Bytes are disk-spooled before parsing. No readline/StreamReader limit, no UTF-8
         # decoding until a complete frame. Even >64 MiB frames are retained in full.
         # Everything one read produces (its frames' events, receipts, projections, the session record once) is
         # one transaction, committed after the raw append's fsync and before the next read.
-        frame_start = 0
+        frame_start = self.process.stdout.offset if self.on_channels else 0
+        read_revision = self.process.stdout.revision if self.on_channels else 0
         tail = bytearray()
         frame_size = 0
         oversize = False
         skipping = False  # after a durability gap: the bytes up to the next newline belong to a broken frame
         while True:
-            chunk = await self.process.stdout.read(65536)
+            try:
+                chunk = await self.process.stdout.read(65536)
+            except OSError as error:
+                if not self.on_channels:
+                    raise
+                if isinstance(error, channels.ShortFile):
+                    self.record['protocol_attention'] = True
+                self.failed_storage(error)
+                continue
             arrival = time.time()
             if not chunk:
                 break
-            self.stdout_at_boundary = chunk.endswith(b'\n')
+            if self.on_channels and self.process.stdout.revision != read_revision:
+                frame_start = self.process.stdout.last_offset
+                frame_size, oversize, skipping = 0, False, False
+                tail.clear()
+                read_revision = self.process.stdout.revision
+            self.stdout_at_boundary = True if self.on_channels else chunk.endswith(b'\n')
             if self.infrastructure_error:
                 self.lost_bytes['stdout'] += len(chunk)
                 continue  # drain even after logging failure; visible data-loss state
             try:
                 with self.store.batch():
-                    offset = self.store.append_bytes(self.sid, self.generation, 'stdout', chunk)
+                    offset = (self.process.stdout.retained() if self.on_channels else
+                              self.store.append_bytes(self.sid, self.generation, 'stdout', chunk))
                     if self.stdout_resync:
                         # Storage works again (clear_infrastructure_error): parse from the file's true end; when the
                         # gap ended mid-frame, the rest of that frame is retained as one unparsed fragment.
@@ -850,8 +906,11 @@ class NativeSession:
                             tail.clear()
                             frame_size = 0
                             oversize = False
+                if self.on_channels:
+                    self.process.stdout.checkpoint = frame_start
             except Exception as error:
-                self.stdout_broken = True
+                if not self.on_channels:
+                    self.stdout_broken = True
                 self.restore_committed()
                 self.failed_storage(error)
         if not self.infrastructure_error:
@@ -1644,7 +1703,15 @@ class NativeSession:
 
     async def stderr(self):
         while True:
-            data = await self.process.stderr.read(65536)
+            try:
+                data = await self.process.stderr.read(65536)
+            except OSError as error:
+                if not self.on_channels:
+                    raise
+                if isinstance(error, channels.ShortFile):
+                    self.record['protocol_attention'] = True
+                self.failed_storage(error)
+                continue
             if not data:
                 break
             if self.infrastructure_error:
@@ -1652,10 +1719,13 @@ class NativeSession:
                 continue
             try:
                 with self.store.batch():  # one transaction per read, after the raw append's fsync
-                    offset = self.store.append_bytes(self.sid, self.generation, 'stderr', data)
+                    offset = (self.process.stderr.retained() if self.on_channels else
+                              self.store.append_bytes(self.sid, self.generation, 'stderr', data))
                     self.host.supervisor.activity(self)
                     stderr_cursor = self.event('stderr_bytes', stream='stderr', offset=offset, length=len(data))
                     self.update(last_stderr_cursor=stderr_cursor)
+                if self.on_channels:
+                    self.process.stderr.checkpoint = offset + len(data)
             except Exception as error:
                 self.restore_committed()
                 self.failed_storage(error)
@@ -1669,7 +1739,7 @@ class NativeSession:
     #   id=opc@NativeSession.exited,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Journal PID exit before waiting for drain EOF, then release the settled owner even if Supervisor exit bookkeeping raises; a durability failure keeps its owner resident for reconciliation, never a timer-driven kill.,
+    #   comment=Journal proved PID exit before drain EOF on either seam, keeping an adopted unknown code explicitly null; close only the local writer and an owned UUID fd, then release the settled owner, never a timeout-driven native kill.,
     # ]
     async def exited(self):
         # asyncio Process.wait can wait for pipe EOF as well as PID exit. A tool
@@ -1678,6 +1748,9 @@ class NativeSession:
         while self.process.returncode is None:
             await asyncio.sleep(.05)
         code = self.process.returncode
+        exit_values = {'exit_code': code}
+        if self.on_channels and self.process.exit_code_unknown:
+            exit_values = {'exit_code': None, 'exit_code_unknown': True}
         # Release the already-dead native process's stdin descriptor; NEVER silence-driven.
         self.process.stdin.close()
         try:
@@ -1686,9 +1759,9 @@ class NativeSession:
             pass
         exit_cursor = None
         try:
-            exit_cursor = self.event('process_exit', {'exit_code': code, 'pending_message_uuids': sorted(self.pending)})
+            exit_cursor = self.event('process_exit', {**exit_values, 'pending_message_uuids': sorted(self.pending)})
             before = self.record['state']
-            self.update(state='exited_draining', exit_code=code, owner='draining',
+            self.update(state='exited_draining', **exit_values, owner='draining',
                         pending_message_uuids=sorted(self.pending), state_before_exit=before)
             for mid in self.pending:
                 receipt = self.store.get('receipts', self.sid, mid)
@@ -1702,10 +1775,11 @@ class NativeSession:
             if not self.infrastructure_error:
                 try:
                     self.update(state='exited', owner='gone')
-                    self.event('process_drains_settled', {'exit_code': code})
+                    self.event('process_drains_settled', exit_values)
                 except Exception as error:
                     self.failed_storage(error)
-            os.close(self.lock_fd)
+            if self.lock_fd is not None:
+                os.close(self.lock_fd)
             self.writes.put_nowait(None)
             if not self.infrastructure_error:
                 try:
@@ -1843,11 +1917,14 @@ class NativeSession:
                 self.host.supervisor.resolve_incident(self.sid, iid, f'usage-limit halt answered by the next input {mid}')
 
     def control(self, subtype, request=None, request_id=None, *, settlement_readback=False):
-        if self.collection_in_progress and not settlement_readback:
+        # The one authorized EOF point becomes this control on channels. Keep ordinary controls
+        # barred during close/collection, but let its writer journal the already admitted close.
+        ending = subtype == 'end_session' and self.record.get('state') == 'input_closing'
+        if self.collection_in_progress and not settlement_readback and not ending:
             raise RuntimeError('process settlement check in progress; wait or reconnect')
-        if self.record.get('state') in ('input_closing', 'exited', 'exited_draining'):
+        if self.record.get('state') in ('input_closing', 'exited', 'exited_draining') and not ending:
             raise RuntimeError('native input is closing or closed; reconnect first')
-        if not settlement_readback:
+        if not settlement_readback and not ending:
             self.reset_settlement()
         if subtype in ('set_model', 'apply_flag_settings'):
             self.context_revision += 1
@@ -1905,12 +1982,12 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open/reconstruct the one Store and its committed row seeds, retain account-bound admission snapshots independently of launch serialization, then recover frozen retirements and initialize cheap health without binding early.,
+    #   comment=Open/reconstruct the exclusive Store and committed row seeds, keep proof-injected channels inert by default and retain tail/shutdown and account-admission state; recover frozen retirements without binding early.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
                  collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
-                 operation_id=None, start_token=None, ready_probe=None, fork_probe=None):
+                 operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None):
         import math
         if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
                 not math.isfinite(collection_cadence) or collection_cadence <= 0):
@@ -1939,6 +2016,10 @@ class Host:
         self.startup.update(self.store.startup_timings)
         self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
+        self.stdio_proof = stdio_proof  # C4-P supplies the automatic proof; absent means today's pipes
+        self.stopping, self.shutdown_task = False, None
+        self.channel_tail_task = None
+        self.disk_full_sessions = set()  # only sessions this host's zero-space tick flipped
         self.list_cursor_scope = secrets.token_hex(16)  # An old host's cursor cannot resume on its replacement.
         self.rows_backfill_wake = asyncio.Event()
         self.rows_backfill_wake.set()  # Startup's queued sets join the long-lived worker after bind.
@@ -2616,7 +2697,7 @@ class Host:
     #   id=opc@Host.index_raw_gaps,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=One primary-key stream-end lookup per stdout/stderr/stdin; only a missing end seeds from that sid's events, then retained unindexed bytes become visible non-replayed gap events in the same batch.,
+    #   comment=Reconcile pipe extents or channel stdin intent only; channel stdout/stderr suffixes belong to normal parsing and can never receive a gap row. Missing cached ends seed from this sid's events once.,
     # ]
     def index_raw_gaps(self, record, reason='retained bytes the index never recorded'):
         """Index retained bytes the event log never recorded (a stop or a storage failure between the raw fsync
@@ -2627,7 +2708,7 @@ class Host:
         gaps = []
         sid, generation = record['native_uuid'], record['generation']
         with self.store.batch():
-            for stream in ('stdout', 'stderr', 'stdin'):
+            for stream in (('stdin',) if record.get('channels') else ('stdout', 'stderr', 'stdin')):
                 path = self.store.path(sid, generation, stream)
                 cached = self.store.db.execute('SELECT end FROM stream_ends WHERE sid=? AND generation=? AND stream=?',
                                                (sid, generation, stream)).fetchone()
@@ -2753,7 +2834,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture one account through auth/spawn and retain launch/fork/resume proofs and witnesses; every production generation waits for its native Workflowy catalog before delivery and keeps the bearer only in private memory. A qualified fork keeps its frozen source-alive boundary; otherwise it warns.,
+    #   comment=Capture one account through unchanged launch/fork/resume and Workflowy proofs; an injected stdio proof selects plain-Popen kernel channels, with pre-spawn setup fallback to pipes. Persist lane before spawn and witness before input; production stays pipes until its automatic proof is installed.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -2779,6 +2860,8 @@ class Host:
         from .launch import build_launch
         from .context import validate_target
         from .accounts import launch_gate, capture_selection
+        if self.stopping:
+            raise RuntimeError('host stopping; launch not admitted')
         validate_target(context_target)
         labels = validate_labels(labels)
         sid = native_id(native_uuid)
@@ -2860,6 +2943,8 @@ class Host:
                     labels = old.get('labels')
                 auth = await self.auth_check() if self.auth_check else await subscription_preflight(account)
                 fork_proof = await self.prove_fork_notice() if base is not None or (old or {}).get('forked_from') else None
+                if self.stopping:
+                    raise RuntimeError('host stopping; launch not admitted')
                 if old:
                     refuse_archived(self.store.get('sessions', sid))
                 if base:
@@ -2968,13 +3053,25 @@ class Host:
                     # keeps its stored profile, which may predate it). The root-search guard reads it.
                     'glob_honours_gitignore': ((spec.get('profile') or {}).get('env') or {}).get(
                         GLOB_IGNORE_ENV) == 'false', **fork_fields}
+                if (self.stdio_proof or {}).get('ok'):
+                    record['channels'] = 1
+                elif self.stdio_proof is not None:
+                    record['channels_off_reason'] = self.stdio_proof.get('reason') or 'stdio proof unavailable'
                 self.store.put('sessions', sid, record)
                 with self.store.batch():
                     self.store.mark_task_inputs_complete(sid, generation)
                     self.store.event(sid, generation, 'launch_intent', {'execution_id': 'cc-' + sid})
-                process = await asyncio.create_subprocess_exec(*spec['argv'], cwd=cwd, env=spec['env'],
-                    stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE, pass_fds=(lock_fd,), start_new_session=True)
+                if record.get('channels') == 1:
+                    try:
+                        process = channels.spawn(spec['argv'], run_dir=run_dir, cwd=cwd, env=spec['env'], lock_fd=lock_fd)
+                    except channels.SetupError as error:
+                        record.pop('channels')
+                        record['channels_off_reason'] = f'channel setup failed: {type(error.__cause__).__name__}'
+                        self.store.put('sessions', sid, record)  # lane correction still BEFORE spawn
+                if process is None:
+                    process = await asyncio.create_subprocess_exec(*spec['argv'], cwd=cwd, env=spec['env'],
+                        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE, pass_fds=(lock_fd,), start_new_session=True)
                 record.update(pid=process.pid, process_witness=witness(process.pid), state='initializing')
                 session = NativeSession(self, record, process, lock_fd)
                 from .launch import BEARER_ENV
@@ -3201,9 +3298,12 @@ class Host:
     #   id=opc@Host.lifecycle_tick,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Schedules independent durable observer-report publication plus every-live-process collection passes and the 60 s witness/lock orphan recheck; network publication and collection never block the Supervisor or account switching.,
+    #   comment=One-second channel free-space observation plus independent observer publication, every-live-process collection and the 60 s orphan recheck; zero space flips channel durability only and its return automatically journals release without a threshold or launch gate.,
     # ]
     async def lifecycle_tick(self):
+        if self.stopping:
+            return
+        self.channel_storage_tick()
         now = self.monotonic()
         self.publish_observer_reports()
         if now >= self.next_orphan_check:
@@ -3223,6 +3323,32 @@ class Host:
             task = asyncio.create_task(collect_session(self, session))
             self.collection_tasks[session.sid] = task
             task.add_done_callback(lambda done, session=session: self.collection_finished(session, done))
+
+    # @beacon[
+    #   id=opc@Host.channel_storage_tick,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=One statvfs per one-second lifecycle tick: exactly zero available bytes pauses live channel readers through failed_storage, with unknown native loss; positive space releases only sessions this tick flipped and retries a failed release on the next tick.,
+    # ]
+    def channel_storage_tick(self):
+        volume = os.statvfs(self.root)
+        empty = volume.f_bavail * volume.f_frsize == 0
+        for sid, session in list(self.sessions.items()):
+            if not isinstance(session.process, channels.Process):
+                continue
+            if empty:
+                if session.process.returncode is None and not session.infrastructure_error:
+                    self.disk_full_sessions.add(sid)
+                    session.channel_space_loss = True
+                    session.failed_storage(OSError(28, 'state filesystem has zero available bytes'))
+            elif sid in self.disk_full_sessions:
+                try:
+                    session.clear_infrastructure_error('state filesystem has available bytes again')
+                except Exception as error:
+                    session.failed_storage(error)
+                else:
+                    self.disk_full_sessions.discard(sid)
+        self.disk_full_sessions.intersection_update(self.sessions)
 
     def publish_observer_reports(self):
         """Publication is background bookkeeping, never native work or a switch dependency."""
@@ -3610,12 +3736,18 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability: native MCP status/reconnect and Workflowy readiness beside existing launch/control/recovery, accounts, restore, paging and row observations; health never dispatches semantic work.,
+#   comment=One local verb per capability with existing native controls, launch, accounts and durable observations; after the SIGTERM cut only read-only verbs are admitted, never fresh native work while queued writers drain.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
         if not isinstance(params, dict):
             raise ValueError('params must be object')
+        if self.stopping and method not in {
+                'health', 'account_status', 'quota_checks', 'observer_recoveries', 'observer_retirement',
+                'state', 'list', 'program_activity', 'receipt', 'control_receipt', 'permission_receipt',
+                'replay', 'subscribe', 'raw', 'raw_frames', 'rows', 'rows_changed', 'row_witnesses',
+                'row_diagnostics', 'tool_snapshot', 'incidents', 'incident', 'recoveries'}:
+            raise RuntimeError('host stopping; mutating work not admitted')
         if method == 'health':
             from .collection import NATIVE_PROOF
             return {'protocol_version': 1, 'host_pid': os.getpid(), 'process_witness': witness(os.getpid()),
@@ -3908,10 +4040,61 @@ class Host:
                 pass
 
     # @beacon[
+    #   id=opc@Host.begin_shutdown,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=SIGTERM's single host-only cut: stop listening and admitting mutations, pause channel readers and scheduling, then drain already queued writer frames. Never close native input, retire, interrupt or signal a session.,
+    # ]
+    def begin_shutdown(self):
+        if self.stopping:
+            return
+        self.stopping = True
+        # No asyncio.run teardown: it would SIGKILL the legacy pipe children.
+        self.shutdown_task = asyncio.create_task(self.drain_and_exit())
+        if self.server:
+            self.server.close()
+        if self.supervisor_task:
+            self.supervisor_task.cancel()
+        for task in self.collection_tasks.values():
+            task.cancel()
+        for session in self.sessions.values():
+            if session.on_channels:
+                session.process.pause()
+
+    # @beacon[
+    #   id=opc@Host.drain_and_exit,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Finish the single writers' admitted queues and asyncio pipe buffers for at most 30 seconds, journal exact stuck session IDs on a cut, then os._exit without subprocess-transport cleanup or any native action.,
+    # ]
+    async def drain_and_exit(self):
+        async def drain():
+            while any(session.writer_busy or not session.writes.empty() for session in self.sessions.values()):
+                await asyncio.sleep(.01)  # host-exit observation only; never a native deadline
+            for session in list(self.sessions.values()):
+                try:
+                    await session.process.stdin.drain()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # dead peers have no buffered frame to finish
+        try:
+            await asyncio.wait_for(drain(), HOST_DRAIN_SECONDS)
+        except asyncio.TimeoutError:
+            for session in list(self.sessions.values()):
+                if session.writer_busy or not session.writes.empty():
+                    try:
+                        session.event('host_write_drain_cut', {'seconds': HOST_DRAIN_SECONDS,
+                            'queued': session.writes.qsize(), 'writer_busy': session.writer_busy,
+                            'effects': 'stdin intent retained; possible torn frame, never replayed'})
+                    except Exception:
+                        pass  # full storage cannot keep the host alive or provoke a native action
+        finally:
+            os._exit(0)
+
+    # @beacon[
     #   id=opc@Host.serve,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=After reconstruction bind the private socket, resume forget and publish the one bound receipt, then own readiness, supervision, backfill and the one-second lag ticker; shutdown cancels and gathers each without waiting for deletion or using load as a gate.,
+    #   comment=Bind only after reconstruction, own one shared 50 ms channel tick beside readiness/supervision/backfill/lag tasks, and install SIGTERM's drain-to-os._exit handler; ordinary test cancellation gathers host tasks without touching native work.,
     # ]
     async def serve(self):
         private_dir(self.socket_path.parent)
@@ -3936,10 +4119,26 @@ class Host:
         self.supervisor_task = asyncio.create_task(self.supervisor.run())
         self.rows_backfill_task = asyncio.create_task(self.backfill_rows())
         self.loop_lag_task = asyncio.create_task(self.measure_loop_lag())
+        self.channel_tail_task = asyncio.create_task(channels.tail_tick(self))
+        loop = asyncio.get_running_loop()
+        handles_term = threading.current_thread() is threading.main_thread()
+        prior_term = signal.getsignal(signal.SIGTERM) if handles_term else None
+        if handles_term:
+            loop.add_signal_handler(signal.SIGTERM, self.begin_shutdown)
         try:
             async with self.server:
                 await self.server.serve_forever()
+        except asyncio.CancelledError:
+            if self.stopping:
+                await asyncio.shield(self.shutdown_task)  # closing the listener must not cancel the drain
+            else:
+                raise
         finally:
+            if handles_term:
+                loop.remove_signal_handler(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, prior_term)
+            self.channel_tail_task.cancel()
+            await asyncio.gather(self.channel_tail_task, return_exceptions=True)
             if self.forget_task:
                 self.forget_task.cancel()
                 await asyncio.gather(self.forget_task, return_exceptions=True)

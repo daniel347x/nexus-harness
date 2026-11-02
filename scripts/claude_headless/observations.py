@@ -930,13 +930,6 @@ def _process_state(pid, proof):
 
 
 def _stdout_drained(session):
-    """Frozen writer: both kernel pipe and asyncio reader must have reached the parser."""
-    import array
-    import fcntl
-    import termios
-    pipe = session.process._transport.get_pipe_transport(1)
-    if pipe is None:
-        return session.record.get('stdout_eof') is True
-    remaining = array.array('i', [0])
-    fcntl.ioctl(pipe.get_extra_info('pipe').fileno(), termios.FIONREAD, remaining, True)
-    return remaining[0] == 0 and not session.process.stdout._buffer
+    """Frozen writer: the I/O seam proves all available output reached the parser."""
+    from .channels import stdout_drained
+    return stdout_drained(session.process)
