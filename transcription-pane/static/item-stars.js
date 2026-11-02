@@ -500,7 +500,10 @@
     node.title = what(entry);
     if (!index) { node.textContent = node.title; return node; }
     const prefix = entry.kind === 'call' ? '🔧 ' + (entry.tool || 'Tool call') + (entry.status ? ' · ' + entry.status : '') + ' ·' : entry.role === 'user' ? '💬 You ·' : '💬';
-    node.append(el('span', prefix, 'opc-stars-speaker'), el('span', 'Manager-Session-' + index, 'opc-stars-conversation'),
+    if (entry.role === 'user') node.dataset.you = 'true';
+    const conversation = el('span', undefined, 'opc-stars-conversation');
+    conversation.append(el('span', 'Manager-Session-', 'opc-stars-conversation-prefix'), el('span', index, 'opc-stars-index'));
+    node.append(el('span', prefix, 'opc-stars-speaker'), conversation,
       el('span', (entry.role === 'user' ? '' : 'Session ') + index, 'opc-stars-conversation-short'));
     return node;
   }

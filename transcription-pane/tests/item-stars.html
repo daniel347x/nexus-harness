@@ -353,7 +353,7 @@
             record(prefix+' top row: '+(px||'desktop')+' px / '+glare+' / '+key.split('@')[1]+' is ONE contained line: what · date/time · (basis) · Show ↗ '+
               JSON.stringify({widths:r.map(p=>Math.round(p.width)),show:Math.round(b.width),available:Math.round(h.width)}),
               fits&&show.textContent==='Show ↗'&&show.parentNode===head.parentNode&&!head.contains(show)&&!row.querySelector('button button')&&(!resize||b.height>=44));
-            const index=row.querySelector(resize?'.opc-stars-conversation-short':'.opc-stars-conversation');
+            const index=row.querySelector(resize?'.opc-stars-conversation-short':'.opc-stars-index');
             if(index){const i=index.getBoundingClientRect();record(prefix+' label: '+(px||'desktop')+' px / '+glare+' / '+key.split('@')[1]+' keeps its session number readable ['+index.textContent+']',
               i.width>0&&index.scrollWidth<=index.clientWidth+1&&i.left>=r[0].left-1&&i.right<=r[0].right+1&&
               (key.endsWith('@you')?row.querySelector('.opc-stars-speaker').scrollWidth<=row.querySelector('.opc-stars-speaker').clientWidth+1:true));}

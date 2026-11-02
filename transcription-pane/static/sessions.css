@@ -1092,6 +1092,9 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-when { flex:none; white-space:nowrap; }
 :is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-what { display:flex; align-items:baseline; gap:4px; }
 :is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-speaker,.opc-stars-conversation) { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-conversation { display:flex; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-conversation-prefix { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+:is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-index,.opc-stars-what[data-you] .opc-stars-speaker) { flex:none; }
 :is(#item-stars,#stars-pane) :is(.opc-stars-conversation-short,.opc-stars-date-short) { display:none; }
 :is(#item-stars,#stars-pane) .opc-stars-line { display:flex; align-items:baseline; gap:8px; min-width:0; }
 :is(#item-stars,#stars-pane) .opc-stars-what { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

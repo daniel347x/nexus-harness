@@ -2419,7 +2419,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   entry, loading its saved copy or moving the list. On the phone **Session 237**, **You · 238**, and a numeric date with
   24-hour time keep the row on one line at 375 and 390 px, in normal and glare mode; a Manager's number never elides,
   a call's tool/status give way first, other long titles elide with the full name on hover. The desktop keeps the full
-  Manager-Session wording. The excerpt and place still use the full width below, then its note (whole,
+  Manager-Session wording (a narrow column elides its prefix, never the number). The excerpt and place still use the full width below, then its note (whole,
   yellow, rendered as Markdown, just under the head and outside its button: its links open, its text
   selects, a plain tap opens or closes the entry). A head or plain note tap keeps that
   entry's top at the same place on screen, opening downward or closing in place, through the saved copy's later load too
