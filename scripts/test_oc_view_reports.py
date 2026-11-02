@@ -289,7 +289,7 @@ class WorkflowyTransport(unittest.TestCase):
             async def initialize(self): events.append("initialize")
             async def call_tool(self, family, arguments):
                 self.arguments = arguments
-                return SimpleNamespace(content=[SimpleNamespace(text="tool text")])
+                return {"content": [{"type": "text", "text": "tool text"}]}
         modules = {"mcp": SimpleNamespace(ClientSession=ClientSession),
                    "mcp.client.streamable_http": SimpleNamespace(streamable_http_client=lambda *a, **k: Context("transport", ("read", "write", None))),
                    "mcp.shared._httpx_utils": SimpleNamespace(create_mcp_http_client=lambda **k: Context("http", "http"))}
@@ -304,7 +304,7 @@ class WorkflowyTransport(unittest.TestCase):
                                   "exit session", "exit transport", "exit http"])
 
     def test_older_sdk_falls_back_to_established_fastmcp_adapter(self):
-        client = SimpleNamespace(__aenter__=AsyncMock(), __aexit__=AsyncMock())
+        client = SimpleNamespace(__aenter__=AsyncMock(), __aexit__=AsyncMock(), initialize_result=None)
         factory = lambda *a, **k: client
         async def read():
             async with V.Workflowy(lightweight=True) as wf:
