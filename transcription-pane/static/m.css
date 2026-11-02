@@ -224,17 +224,19 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 .m-read[hidden] { display: none; }
 .m-read[data-read="false"] { color: var(--final-accent); }
 .m-head .m-read { margin: -5px -8px -5px 0; }
-/* Its twin at the reply's bottom right (m.js placeReadEnd). Its room, an empty inline box as wide as the dot's target,
-   ends the reply's last line of text, so the dot takes that line's free space and the reply grows by one line only when
-   the line has none (the room then wraps to a line of its own); after a closing code block, table, board or rule the
-   room is a line of its own (that block keeps its last-child margin). The dot sits out of the flow at the right edge of
-   the room's line: a 40 × 34 px target lent by the row's padding, never moving a line. */
-.m-read-room { display: inline-block; width: 30px; height: 0; -webkit-user-select: none; user-select: none; }
+/* Its twin at the reply's bottom right (m.js placeReadEnd), larger than the text so it is easy to see and tap. Its room,
+   an empty inline box as wide as the dot's target, ends the reply's last line of text, so the dot takes that line's free
+   space and the reply grows by one line only when the line has none (the room then wraps to a line of its own); after a
+   closing code block, table, board or rule the room is a line of its own (that block keeps its last-child margin). The
+   dot sits out of the flow at the right edge of the room's line, centred on it (its line-height 1lh is its host's line,
+   so a heading's too): its glyph box is taller than the line, but the visible ● stays inside the line, so no line moves
+   and the reply is no taller. A 48 px wide target, a line and 12 px tall, its lower 12 px lent by the row's padding. */
+.m-read-room { display: inline-block; width: 38px; height: 0; -webkit-user-select: none; user-select: none; }
 .m-read-room.m-read-block { display: block; width: auto; height: 1.45em; }
 .m-prose > :has(+ .m-read-room:last-child) { margin-bottom: 0; }
 :is(.m-prose, .m-prose *):has(> .m-read-room) { position: relative; }
 .m-prose .m-read-end { position: absolute; right: -10px; bottom: -12px; display: flex; align-items: flex-end; justify-content: flex-end;
-  width: 40px; height: 34px; margin: 0; padding: 0 10px 12px 0; border: 0; border-radius: 0; font-size: 15px; line-height: 22px; }
+  width: 48px; height: 34px; height: calc(1lh + 12px); margin: 0; padding: 0 10px 12px 0; border: 0; border-radius: 0; font-size: 23px; line-height: 22px; line-height: 1lh; }
 .m-prose .m-read-end[hidden] { display: none; }
 .m-tool-sizes .m-note-add { align-self: center; margin: -7px -6px -7px 0; padding: 3px 7px; font-size: 15px; }
 /* A message's or call's note (item-stars.js noteLine): yellow, whole, its line breaks kept, under the head or last in the

@@ -384,7 +384,12 @@
     const textRects=(w,prose)=>{const out=[],walk=w.document.createTreeWalker(prose,w.NodeFilter.SHOW_TEXT);
       for(let n=walk.nextNode();n;n=walk.nextNode()){if(n.parentElement.closest('button'))continue;const r=w.document.createRange();r.selectNodeContents(n);
         out.push(...[...r.getClientRects()].filter(x=>x.width>0&&x.height>0));}return out;};
-    const glyph=(w,dot)=>{const r=w.document.createRange();r.selectNodeContents(dot);return r.getBoundingClientRect();};
+    // A dot's visible ●: its ink, from the glyph's own font metrics (canvas measureText) on the glyph's baseline. The ● is
+    // larger than the text, so its glyph box (a Range rect) is taller than the line; only its ink has to stay on the line.
+    const glyph=(w,dot)=>{const r=w.document.createRange();r.selectNodeContents(dot);const box=r.getBoundingClientRect(),cs=w.getComputedStyle(dot);
+      const ctx=w.document.createElement('canvas').getContext('2d');ctx.font=cs.fontStyle+' '+cs.fontWeight+' '+cs.fontSize+' '+cs.fontFamily;
+      const m=ctx.measureText(dot.textContent),base=box.top+(box.height-m.fontBoundingBoxAscent-m.fontBoundingBoxDescent)/2+m.fontBoundingBoxAscent;
+      return {left:box.left-m.actualBoundingBoxLeft,right:box.left+m.actualBoundingBoxRight,top:base-m.actualBoundingBoxAscent,bottom:base+m.actualBoundingBoxDescent};};
     const overlap=(a,b)=>a.left<b.right-.5&&b.left<a.right-.5&&a.top<b.bottom-.5&&b.top<a.bottom-.5,mid=r=>(r.top+r.bottom)/2;
     const without=(w,row,room,prose)=>{const at=room.parentNode,next=room.nextSibling;room.remove();
       const h=row.getBoundingClientRect().height,last=textRects(w,prose).at(-1);at.insertBefore(room,next);return {h,last};};
@@ -412,6 +417,10 @@
           const h=row.getBoundingClientRect().height,rects=textRects(d.w,prose),last=rects.at(-1),g=glyph(d.w,dot),base=without(d.w,row,room,prose);
           return {word,host:host.tagName,grew:+(h-base.h).toFixed(2),rewrapped:!base.last||Math.abs(base.last.right-last.right)>.5||Math.abs(base.last.top-last.top)>.5,
             line:Math.abs(mid(g)-mid(last))<=4,edge:+(host.getBoundingClientRect().right-g.right).toFixed(1),clear:rects.every(r=>!overlap(r,g))};};
+        const para=d.rowOf('Para'),end=of(para,d.end),ink=n=>{const g=glyph(d.w,n);return +(g.bottom-g.top).toFixed(1);};
+        const size=n=>parseFloat(d.w.getComputedStyle(n).fontSize),big={end:size(end),text:size(of(para,d.prose)),inkEnd:ink(end),inkTop:ink(of(para,d.top))};
+        check(name+': the bottom ● is larger than the reply\'s text and than the ● at the top '+JSON.stringify(big),
+          big.end>=1.3*big.text&&big.inkEnd>=1.3*big.inkTop);
         const kinds=['Para','List','Head','Quote'].map(fits);
         check(name+': after a paragraph, a list item, a heading and a quote the ● sits on the last line at its right edge over no text; the reply no taller, no line rewrapped '+JSON.stringify(kinds),
           kinds.map(k=>k.host).join()==='P,LI,H2,P'&&kinds.every(k=>Math.abs(k.grew)<.5&&!k.rewrapped&&k.line&&Math.abs(k.edge)<=3&&k.clear));

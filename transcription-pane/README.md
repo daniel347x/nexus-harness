@@ -3490,9 +3490,12 @@ right), **Mark all read**, or Undo; another tap makes it unread again. **The twi
 where a long reply is finished reading: the same round, state and toggle (both repaint together), in the free space at
 the end of the reply's last line (`m.js` / `sessions.js` `placeReadEnd`: an empty room as wide as its target ends the
 last line of text, in a paragraph, heading, list item or quote, and the dot sits out of the flow over it at the right
-edge). The reply is no taller and no line rewraps; only when that last line already runs to the right edge does the
-dot take a line of its own (one line taller), as it does below a closing code block, table, board or rule (never inside
-its scroll area). On the phone its target is 40 × 34 px, lent by the row's padding; activation is a page reload. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
+edge). It is drawn larger than the text, so it is easy to see and hit (20 px on the desktop, 23 px on the phone), and
+centred on that last line (its line-height is the line's own, `1lh`, so a closing heading's too): its glyph box is taller
+than the line, but the visible ● stays inside it. The reply is no taller and no line rewraps; only when that last line
+already runs to the right edge does the dot take a line of its own (one line taller), as it does below a closing code
+block, table, board or rule (never inside its scroll area). On the phone its target is 48 px wide and a line and 12 px
+tall, the lower 12 px lent by the row's padding; activation is a page reload. Scrolling, a jump, ↓ Latest, Following at the bottom, sending, a reload, a resync and
 switching devices never change it; it is the same in 📦 History (the same reply item keys), survives a reload, and the
 other device reads it within about 10 s. Rounds whose reply is older than the store's baseline (`since`, written the
 first time the pane served it) count as read. **Only Manager conversations have read state** (`managerChat` on the
@@ -4405,12 +4408,14 @@ read; opened, the row's count equals the pill's total; marking rounds read drops
 writes nothing. A fails on the code before it (no count).
 B (the ●'s twin at the reply's bottom right, each device, over seven unread replies each ending in another block): the
 twin on exactly the replies with the top ●, the same glyph, inside the reply; a tap on it writes that round read once
-(both ○, no other gesture, nothing moved) and a tap on the top ○ unread again (both ●); after a paragraph, a list item, a
+(both ○, no other gesture, nothing moved) and a tap on the top ○ unread again (both ●); the twin larger than the reply's
+text (font size at least 1.3 times) and than the top ● (ink at least 1.3 times as tall); after a paragraph, a list item, a
 heading and a quote on the last line at its right edge over no text, the reply no taller and no line rewrapped (its room
 taken out and put back in one task); after a closing code block or table a line of its own below it, outside its scroll
 area, at most one line taller; and a reply narrowed a pixel at a time until its last line runs to the right edge, the ●
-a line lower at the right over no text, exactly one line taller, no line above rewrapped. Every part of B fails on the
-code before it (a654dca).
+a line lower at the right over no text, exactly one line taller, no line above rewrapped. Where B places the ● it
+measures its ink (canvas `measureText` on the glyph's baseline), not its glyph box, which is taller than the line. Every
+part of B fails on the code before it (a654dca); its size check fails on the smaller dot before it (fc7bed1).
 `read-aloud-next` loads the same actual pages with the actual `read-aloud.js` (every message a saved reading, one fixture
 audio element) over twenty rounds, four unread, the first above both loaded windows: in the player of a Manager's reply
 both buttons at the top, side by side, at least 44 px; Next unread playing the next unread reply and leaving the round as
