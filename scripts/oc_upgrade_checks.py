@@ -5,7 +5,7 @@
 
     python3 scripts/oc_upgrade_checks.py --packages <clone>/packages [--repo <companion repo>]
 
-It prints one ✅/❌ row per contract group (UP-03…UP-13) plus the group's evidence limit, and a final
+It prints one ✅/❌ row per contract group (UP-03…UP-14) plus the group's evidence limit, and a final
 `__oc_upgrade_fails__=<n>` line the caller adds to its own failure count. Exit 0 means the checks ran; failures are
 reported by that count and the caller owns the existing exit 4 / `--force` policy. Exit 2 is a usage error.
 
@@ -44,6 +44,11 @@ REQUIRED_SOURCE_FILES = (
     "ai/src/effort-updates.ts",
     "ai/src/protocols/openai-responses.ts",
     "ai/src/protocols/open-responses.ts",
+    "plugin/src/promise/tool.ts",
+    "core/src/tool.ts",
+    "core/src/mcp/client.ts",
+    "core/src/mcp/index.ts",
+    "core/src/mcp/oauth.ts",
 )
 
 
@@ -1094,6 +1099,62 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
                "the fork session's own time must be the fork time, not a copied message row time")
 
 
+# @beacon[
+#   id=oc-upgrade@check_up14,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Checks Workflowy invocation identity's mutable before-hook input through core execution and after-hook identity; guards the lazy global-fetch seam and unchanged MCP arguments used by session replay.,
+# ]
+def check_up14(rep: Report, src: SourceTree) -> None:
+    c = rep.check(
+        "UP-14", "SOURCE", "Workflowy invocation identity, hook input consumption and MCP fetch seam",
+        "mcp-fetch-timeout's Workflowy keys and same-key recovery",
+        "plugin/src/promise/tool.ts; core/src/tool.ts; core/src/mcp/{client,index,oauth}.ts",
+        "Workflowy keys may be dropped, rebound or unavailable on reconnect; review the plugin before upgrading",
+        "SOURCE is not candidate-runtime qualification: the isolated node and matching-binary fixtures prove key carriage/replay.",
+    )
+    before = src.need_window(c, "plugin/src/promise/tool.ts", 'readonly "execute.before": {',
+                             'readonly "execute.after": {', (
+        "readonly sessionID: Session.ID", "readonly messageID: SessionMessage.ID", "readonly id: Tool.CallID",
+    ))
+    if before is not None:
+        c.need(re.search(r"(?m)^\s+input: unknown\s*$", before) is not None,
+               "execute.before.input must remain mutable (not readonly or renamed)")
+    src.need_window(c, "plugin/src/promise/tool.ts", 'readonly "execute.after": {',
+                    "export interface ToolDomain", (
+        "readonly sessionID: Session.ID", "readonly messageID: SessionMessage.ID", "readonly id: Tool.CallID",
+        'readonly status: "completed"', 'readonly status: "error"', "error: Tool.Error",
+    ))
+    src.need_window(c, "core/src/tool.ts", "const beforeExecute =", "const executeTool =", (
+        'hooks.trigger("tool", "execute.before", {', "messageID: context.messageID", "id: context.id", "input,",
+    ))
+    src.need_window(c, "core/src/tool.ts", "const event = yield* beforeExecute(input.call.name", "const tool = direct.get(name)", (
+        "input.call.input, context)", "event.tool", "executeTool(codeModeTool, name, event.input, context)",
+    ))
+    src.need_window(c, "core/src/tool.ts", "const tool = direct.get(name)", 'message: `No tool named', (
+        "executeTool(tool, name, event.input, context)",
+    ))
+    src.need_window(c, "core/src/tool.ts", 'if ("failure" in execution)', "const afterContent =", (
+        'status: "error"', 'hooks.trigger("tool", "execute.after", afterEvent)', "return yield* afterEvent.error",
+        'status: "completed"',
+    ))
+    src.need_window(c, "core/src/mcp/client.ts", 'const { McpOAuth } =', "const url = new URL(config.url)", (
+        'Effect.promise(() => import("./oauth.js"))', "McpOAuth.loggedFetch({ server, directory })",
+    ))
+    src.need_window(c, "core/src/mcp/client.ts", "callTool: (input) =>", "onClose: (callback)", (
+        "client.callTool(", "name: input.name", "arguments: input.args ?? {}", '"ai.opencode/sessionID": input.sessionID',
+        "signal, timeout: execution",
+    ))
+    src.need_in(c, "core/src/mcp/oauth.ts", ("const base: FetchLike = fetch", "return base(url, init)"))
+    src.need_window(c, "core/src/mcp/index.ts", "const recovering =", "const loadCatalog =", (
+        "run(connection).pipe(", 'error._tag === "MCP.SessionExpiredError"',
+        "entry.client ? run(entry.client) : Effect.fail(error)",
+    ))
+    src.need_window(c, "core/src/mcp/index.ts", 'callTool: Effect.fn("MCP.callTool")', "instructions: Effect.fn", (
+        "connection.callTool({ name: input.name, args: input.args, sessionID: input.sessionID })",
+    ))
+
+
 # ───────────────────────────── orchestration ─────────────────────────────
 
 def run(packages: Path, repo: Path) -> Report:
@@ -1116,6 +1177,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_up11(rep, src)
     check_up12(rep, src)
     check_up13(rep, spec, src)
+    check_up14(rep, src)
     return rep
 
 
@@ -1124,7 +1186,7 @@ def run(packages: Path, repo: Path) -> Report:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=§9 dependency contract for oc_upgrade.sh --check: reference-resolved OpenAPI shape checks plus named SOURCE assertions for fork boundary/identity/instructions/affinity/plugin hooks/ChatGPT route and the model-effort chain; each row names its dependency, candidate locus, failure meaning and live limit, and the final count feeds oc_upgrade.sh's existing exit-4/--force policy.,
+#   comment=§9 dependency contract for oc_upgrade.sh --check: reference-resolved OpenAPI shapes and named SOURCE guards for sessions, model effort, plugin hooks and Workflowy invocation carriage; each row names its locus and live limit, and the final count feeds the existing exit-4/--force policy.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="§9 dependency contract checks for oc_upgrade.sh --check")

@@ -65,7 +65,8 @@ __all__ = [
     'SEAT_SWITCH_AUTHORITY', 'SEAT_SWITCH_ROLES', 'setting_allowed',
 ]
 
-CONTROL_METHODS = ('interrupt', 'set_model', 'apply_flag_settings', 'apply_effort', 'get_settings', 'stop_task')
+CONTROL_METHODS = ('interrupt', 'set_model', 'apply_flag_settings', 'apply_effort', 'get_settings', 'stop_task',
+                   'mcp_status', 'mcp_reconnect')
 """The method names ``Host.dispatch`` routes here; anything else stays a loud error."""
 
 SETTING_METHODS = ('set_model', 'apply_flag_settings', 'apply_effort')
@@ -1048,7 +1049,7 @@ def _finalize_interrupt(session, request_id, state, *, payload=None, disclosure=
 #   id=opc@dispatch_control,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Correlates interrupt/model/effort/readback controls and qualified exact-observation task stops with durable receipts and explicit authority; a native stop reply alone never proves cancellation or settlement.,
+#   comment=Correlates interrupt/model/effort/readback controls and exact-observation task stops plus native MCP status/reconnect through durable UUID receipts; an acknowledgement alone never proves tools or settlement.,
 # ]
 async def dispatch_control(session, method, params):
     """Dispatch one correlated native control and return its durable receipt.
@@ -1066,6 +1067,11 @@ async def dispatch_control(session, method, params):
     generation = params.pop('generation', None)
     authority = params.pop('authority', None)
     caller_request = params.pop('_caller_request', None)
+    if method in ('mcp_status', 'mcp_reconnect'):
+        _check_generation(session, generation)
+        server = params.pop('serverName', 'workflowy') if method == 'mcp_reconnect' else None
+        _reject_leftovers(params)
+        return await mcp_control(session, method, server=server, authority=authority)
     if method == 'stop_task':
         observation_id = params.pop('observation_id', None)
         _reject_leftovers(params)
@@ -1096,6 +1102,67 @@ async def dispatch_control(session, method, params):
                                         authority=authority, caller_request=caller_request)
     _reject_leftovers(params)
     return await read_settings(session, generation=generation, authority=authority)
+
+
+# @beacon[
+#   id=opc@mcp_control,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Issues native mcp_status or mcp_reconnect on the owned stdio control channel and awaits its exact UUID receipt without a model turn or a new deadline.,
+# ]
+async def mcp_control(session, method, *, server=None, authority=None):
+    _require_alive(session)
+    request = {'serverName': server or 'workflowy'} if method == 'mcp_reconnect' else {}
+    rid = _issue_control(session, operation=method, operation_class='mcp', native_subtype=method,
+                         native_request=request, authority=authority or 'Workflowy readiness')
+    record = await await_control(session, rid)
+    _record_update(session, rid, state='replied' if record else 'uncertain', blocks_send=False)
+    return receipt(session, rid)
+
+
+def workflowy_status(record):
+    """A connected status alone is not a catalog; require this native process's actual tools."""
+    body = ((record or {}).get('response') or {}).get('response') or {}
+    servers = body.get('mcpServers')
+    server = next((row for row in servers if isinstance(row, dict) and row.get('name') == 'workflowy'), None
+                  ) if isinstance(servers, list) else None
+    tools = server.get('tools') if server else None
+    actual_tools = (isinstance(tools, list) and any(isinstance(tool, dict) and isinstance(tool.get('name'), str)
+                                                 and tool['name'] for tool in tools))
+    return server, bool(server and server.get('status') == 'connected' and actual_tools)
+
+
+# @beacon[
+#   id=opc@ensure_workflowy_ready,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Keeps a fresh generation initializing until its actual Workflowy catalog returns: native status then reconnect failed connections then re-observe tools; input waits on that same process without a health-probe model turn.,
+# ]
+async def ensure_workflowy_ready(session):
+    """Same process, no deadline/refusal/reseat; callers may stop observing without stopping it."""
+    if not session.record.get('workflowy_readiness_required'):
+        return  # Synthetic non-MCP launch builders only; every production launch sets this.
+    async with session.workflowy_ready_lock:
+        if session.record.get('workflowy_ready'):
+            return
+        while session.process.returncode is None:
+            status = await mcp_control(session, 'mcp_status')
+            server, ready = workflowy_status(status)
+            session.update(workflowy_ready=ready, workflowy_status=server,
+                           workflowy_status_request_id=status['request_id'])
+            if ready:
+                if (session.record.get('state') == 'initializing' and session.record.get('initialized')
+                        and session.record.get('initialize_max_confirmed')):
+                    session.update(state='ready')
+                session.event('workflowy_tools_ready', {'request_id': status['request_id'],
+                                                       'tools': len(server['tools'])})
+                return
+            if server is None or server.get('status') in ('failed', 'disconnected', 'needs-auth', 'disabled'):
+                reconnect = await mcp_control(session, 'mcp_reconnect', server='workflowy')
+                session.update(workflowy_reconnect_request_id=reconnect['request_id'],
+                               workflowy_reconnect_status=reconnect.get('status'))
+                # Its success is only an acknowledgement. The next status supplies the tools.
+            await asyncio.sleep(1)
 
 
 async def read_settings(session, *, generation=None, authority=None):
