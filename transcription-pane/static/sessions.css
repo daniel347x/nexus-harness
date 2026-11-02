@@ -1104,4 +1104,6 @@ body.embedded > header { display: none; }
 #item-stars .opc-stars-expanded .opc-whole-star.opc-starred { color:#ffd75e; }
 #item-stars .opc-stars-expanded .opc-whole-note { flex:none; max-height:30vh; overflow-y:auto; }
 #item-stars .opc-stars-empty { margin:2px; color:var(--text-dim); }
+/* ★ Starred's 📝 group (item-stars.js paintList): unstarred items whose note lives on, under their own heading. */
+#item-stars .opc-stars-group { list-style:none; margin:8px 2px 2px; padding-top:6px; border-top:1px solid var(--line); color:var(--text-2); font-size:var(--fs-small,12px); font-weight:650; }
 #history-ribbon #ribbon-stars { color:#ffd75e; }

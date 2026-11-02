@@ -9,10 +9,10 @@ NOTE_LIMIT = 16000
 #   id=opc-pane@SessionNotes,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=Independent session notes in the Library session-notes file with its own WSL lock: permanent session: keys only, whole multi-line text, first-note pinned_at kept across edits, and an empty note deletes the entry. Never read by the star store, Cards, universe or trimming.,
+#   comment=Independent session notes in the Library session-notes file with its own WSL lock: permanent session: keys only, whole multi-line text, first-note pinned_at kept across edits, noted stamped whenever the text changes, and an empty note deletes the entry. Never read by the star store, Cards, universe or trimming.,
 # ]
 class SessionNotes(SessionPins):
-    """{schemaVersion: 1, notes: {session:KEY: {pinned_at, note}}}; no note, no entry."""
+    """{schemaVersion: 1, notes: {session:KEY: {pinned_at, note, noted}}}; no note, no entry."""
 
     # Keeps each entry's note on read. retained holds only program: keys, which _check_key refuses here.
     _retain_programs = True
@@ -40,7 +40,8 @@ class SessionNotes(SessionPins):
                 return None, notes.pop(key, None) is not None
             if entry is not None and entry.get('note') == text:
                 return dict(entry), False
-            notes[key] = {**(entry or {'pinned_at': self.clock()}), 'note': text}
+            # noted: when the text last changed (additive; the first note's pinned_at stays as it was).
+            notes[key] = {**(entry or {'pinned_at': self.clock()}), 'note': text, 'noted': self.clock()}
             return dict(notes[key]), True
 
         return self._change(change)

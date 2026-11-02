@@ -265,9 +265,20 @@ class Store(unittest.TestCase):
         self.assertEqual((how, restored['note']), ('restored', 'why it mattered\n\nlater thoughts'))
         self.assertEqual(self.captures, 1)
         self.store.unstar(self.key)
+        # The retained entry that carries a note, whole (the ★ list's 📝 group), and noted: when its text last changed.
+        entry = self.store.get(self.key)[0]
+        self.assertEqual(self.store.retained_noted(), {self.key: entry})
+        self.assertGreater(entry['noted'], entry['pinned_at'])
+        before = entry['noted']
+        self.assertTrue(self.store.note(self.key, 'why it mattered\n\nlater thoughts'))  # unchanged text: nothing written
+        self.assertEqual(self.store.get(self.key)[0]['noted'], before)
+        self.assertTrue(self.store.note(self.key, 'a newer thought'))
+        self.assertGreater(self.store.get(self.key)[0]['noted'], before)
         self.assertTrue(self.store.note(self.key, '   '))  # clearing a retained note
         self.assertNotIn('note', self.store.get(self.key)[0])
+        self.assertNotIn('noted', self.store.get(self.key)[0])
         self.assertEqual(self.store.retained_notes(), {})
+        self.assertEqual(self.store.retained_noted(), {})
         self.assertTrue(self.store.note(self.key, 'x' * 16000))
         with self.assertRaises(ValueError):
             self.store.note(self.key, 'x' * 16001)
@@ -518,7 +529,8 @@ class Routes(unittest.TestCase):
         self.assertEqual((code, where['available'], where['seq'], where['status']), (200, False, None, 'missing'))
 
     def test_star_unstar_note_and_reads(self):
-        self.assertEqual(self.request('/api/item-stars'), (200, {'schemaVersion': 1, 'revision': '0', 'stars': {}, 'retainedNotes': {}}))
+        self.assertEqual(self.request('/api/item-stars'), (200, {'schemaVersion': 1, 'revision': '0', 'stars': {}, 'retainedNotes': {},
+                                                                 'retainedNoted': {}}))
         star = self.star_of('Please check the build')
         code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True,
                                                                'label': {'title': 'Worker', 'role': 'Quick worker'}})
@@ -544,6 +556,13 @@ class Routes(unittest.TestCase):
         self.assertEqual((code, reply['stars'], reply['retainedNotes'], reply['entry']['note']),
                          (200, {}, {star['key']: 'line one\nline two'}, 'line one\nline two'))
         self.assertEqual(self.request('/api/item-stars')[1]['retainedNotes'], {star['key']: 'line one\nline two'})
+        # Additively, the noted retained entry whole (the ★ list's 📝 group): who, excerpt, where and when, never its body.
+        noted = self.request('/api/item-stars')[1]['retainedNoted']
+        self.assertEqual(list(noted), [star['key']])
+        self.assertEqual((noted[star['key']]['note'], noted[star['key']]['excerpt'], noted[star['key']]['label']),
+                         ('line one\nline two', 'Please check the build', {'title': 'Worker', 'role': 'Quick worker'}))
+        self.assertEqual(reply['retainedNoted'], noted)
+        self.assertNotIn('text', noted[star['key']])
         long_note = 'é' * 16000  # the whole limit in a two-byte script fits the body bound
         self.assertEqual(self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'note': long_note})[0], 200)
         code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': 'item:' + OC + '@msg_never', 'note': 'x'})

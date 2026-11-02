@@ -3,7 +3,8 @@
 // refresh(). Pages pass a row's or call's server-stamped star {key, ref} and never build or parse a key. The module owns
 // its refresh cadence (every 10 s while the page is visible, and on becoming visible) and its own short note; a 404
 // (an older pane server) hides every ☆ for good. One tap, no confirmation; a failed save rolls the ★ back and says why.
-// It also draws the ★ Starred list (openList) for both pages; each page supplies its own read-only reveal. A note
+// It also draws the ★ Starred list (openList) for both pages, an unstarred item that still carries a note included (its
+// 📝 group); each page supplies its own read-only reveal. A note
 // (noteOf) belongs to a starred or an unstarred (retained) item alike, and is edited in the Edit Note window (editNote);
 // noteLine shows it on the item's own row or tool bar in the conversation, and noteButton's 📝 beside a starred item's ★
 // opens the window while it has none yet, both under the page's reading guard (holdReading). Every note shown whole renders
@@ -12,6 +13,7 @@
   'use strict';
   const ROUTE = '/api/item-stars', CADENCE_MS = 10000, NOTE_LINE = 'opc-item-note';
   const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), lines = new Set(), queues = new Map();
+  const retainedNoted = new Map();  // unstarred entries that carry a note, whole (the reply's retainedNoted): the ★ list's 📝 group
   const lineOf = new WeakMap(), noteRenders = new Map();  // noteRenders: a note's text → its rendered nodes (renderNote)
   let revision = null, loaded = false, gone = false, timer = null, contextOf = null, noteNode = null, noteTimer = null, ready = null, guard = null;
   // Reply ordering (settle): a logical clock of sends and arrivals, the last whole adoption's arrival, writes in flight,
@@ -34,16 +36,24 @@
     if (!response.ok) { const e = new Error(data.error || 'HTTP ' + response.status); e.status = response.status; e.code = data.status; throw e; }
     return data;
   }
-  // Adopt the server's active index and its retained entries' notes (data.stars, data.retainedNotes), or (only) one key's
-  // starred entry and retained note from them; answers the keys whose starred state, entry or note changed.
+  // Adopt the server's active index, its retained entries' notes and (a newer server) those noted retained entries whole
+  // (data.stars, data.retainedNotes, data.retainedNoted), or (only) one key's from them; answers the keys whose starred
+  // state, entry or note changed.
   function adopt(data, only = null) {
     const next = data?.stars && typeof data.stars === 'object' ? data.stars : {}, changed = new Set();
     const notes = data?.retainedNotes && typeof data.retainedNotes === 'object' ? data.retainedNotes : null;
+    const noted = data?.retainedNoted && typeof data.retainedNoted === 'object' ? data.retainedNoted : null;
     if (notes) retainedKnown = true;
-    const keys = only !== null ? [only] : new Set([...stars.keys(), ...Object.keys(next), ...(notes ? [...retainedNotes.keys(), ...Object.keys(notes)] : [])]);
+    const keys = only !== null ? [only] : new Set([...stars.keys(), ...Object.keys(next), ...(notes ? [...retainedNotes.keys(), ...Object.keys(notes)] : []),
+      ...(noted ? [...retainedNoted.keys(), ...Object.keys(noted)] : [])]);
     for (const key of keys) {
       if (!Object.hasOwn(next, key)) { if (stars.delete(key)) changed.add(key); }
       else if (JSON.stringify(stars.get(key)) !== JSON.stringify(next[key])) { stars.set(key, next[key]); changed.add(key); }
+      if (noted) {
+        const entry = noted[key] && typeof noted[key] === 'object' ? noted[key] : null;
+        if (!entry) { if (retainedNoted.delete(key)) changed.add(key); }
+        else if (JSON.stringify(retainedNoted.get(key)) !== JSON.stringify(entry)) { retainedNoted.set(key, entry); changed.add(key); }
+      }
       if (!notes) continue;
       const note = typeof notes[key] === 'string' ? notes[key] : null;
       if (note === null) { if (retainedNotes.delete(key)) changed.add(key); }
@@ -102,7 +112,7 @@
       emit(changed); ready(true); catchUp();
     } catch (e) {
       // An older pane server: no ☆ anywhere, for good (available stays false; nothing was ever shown).
-      if (e.status === 404) { gone = true; api.available = false; stars.clear(); stopCadence(); paintAll(); ready(false); }
+      if (e.status === 404) { gone = true; api.available = false; stars.clear(); retainedNoted.clear(); stopCadence(); paintAll(); ready(false); }
     }
   }
   function isStarred(key) { return typeof key === 'string' && stars.has(key); }
@@ -117,9 +127,10 @@
     const key = star.key, before = queues.get(key) || Promise.resolve();
     const run = before.then(async () => {
       if (isStarred(key) === on) return true;
-      const previous = stars.get(key), keptNote = retainedNotes.get(key);
-      if (on) stars.set(key, {pending: true, kind: key.includes('/', key.indexOf('@')) ? 'call' : 'message'});
-      else { stars.delete(key); if (previous?.note) retainedNotes.set(key, previous.note); }  // its note stays on screen
+      const previous = stars.get(key), keptNote = retainedNotes.get(key), keptEntry = retainedNoted.get(key);
+      if (on) { stars.set(key, {pending: true, kind: key.includes('/', key.indexOf('@')) ? 'call' : 'message'}); retainedNoted.delete(key); }
+      // An unstarred item's note stays on screen, and a noted one stays in the ★ list (its 📝 group).
+      else { stars.delete(key); if (previous?.note) { retainedNotes.set(key, previous.note); if (!previous.pending) retainedNoted.set(key, previous); } }
       emit(new Set([key]));
       try {
         // A row's star carries its ref (read again and saved); the ★ list's Star again has none (a retained star restored).
@@ -133,6 +144,7 @@
       } catch (e) {
         if (previous) stars.set(key, previous); else stars.delete(key);
         if (keptNote === undefined) retainedNotes.delete(key); else retainedNotes.set(key, keptNote);
+        if (keptEntry === undefined) retainedNoted.delete(key); else retainedNoted.set(key, keptEntry);
         emit(new Set([key]));
         showNote((on ? 'Star not saved: ' : 'Unstar not saved: ') + (e.message || 'unknown error'), true);
         return false;
@@ -696,11 +708,18 @@
     if (typeof text !== 'string') Promise.resolve(text).then(value => fillBig(key, e, got(value)), error => fillBig(key, e, null, error?.message || 'unknown error'));
     return true;
   }
+  // The list's rows under its scope and filter: the starred entries (with any unstarred in this opening, kept in place),
+  // newest star first; and the 📝 group, the unstarred entries that still carry a note, newest note first (noted, else
+  // their star's time).
   function scoped(here) {
     const filter = list.filter.trim().toLowerCase(), rows = new Map([...list.gone, ...entries()]);
-    return [...rows].filter(([key, e]) => (list.scope === 'all' || (list.scope === 'conversation' ? e.session === here.session :
+    const fits = ([key, e]) => (list.scope === 'all' || (list.scope === 'conversation' ? e.session === here.session :
       !!here.program && e.label?.program === here.program)) && (!filter || [what(e), e.excerpt, noteOf(key, e.note), e.label?.title, e.label?.role,
-      e.label?.program, e.session].filter(Boolean).join(' ').toLowerCase().includes(filter))).sort((a, b) => (b[1].pinned_at || 0) - (a[1].pinned_at || 0));
+      e.label?.program, e.session].filter(Boolean).join(' ').toLowerCase().includes(filter));
+    const starred = [...rows].filter(fits).sort((a, b) => (b[1].pinned_at || 0) - (a[1].pinned_at || 0));
+    const noted = [...retainedNoted].filter(([key]) => !rows.has(key) && !isStarred(key) && !!noteOf(key)).filter(fits)
+      .sort((a, b) => (b[1].noted || b[1].pinned_at || 0) - (a[1].noted || a[1].pinned_at || 0));
+    return {starred, noted};
   }
   function loadBody(key) {
     if (list.bodies.has(key) && !list.bodies.get(key).error) return;
@@ -727,20 +746,30 @@
     // list.reading).
     const spot = reader => reader.closest('.opc-stars-reading')?.dataset.key + '\n' + reader.dataset.region;
     const places = [...list.items.querySelectorAll('.opc-stars-reader')].map(reader => [spot(reader), reader.scrollTop, reader.scrollLeft]);
-    const rows = scoped(here), fragment = doc.createDocumentFragment();
-    for (const [key, entry] of rows) fragment.append(listItem(key, entry, el, doc));
+    const {starred, noted} = scoped(here), fragment = doc.createDocumentFragment();
+    for (const [key, entry] of starred) fragment.append(listItem(key, entry, el, doc));
+    // 📝 Noted, not starred: unstarred items whose note lives on, under their own heading after the stars.
+    if (noted.length) {
+      const head = el('li', '📝 Noted, not starred · ' + noted.length, 'opc-stars-group');
+      head.title = 'Items you unstarred that still carry a note: open one for its saved copy, Show, Note, or ☆ Star to restore it exactly';
+      fragment.append(head);
+      for (const [key, entry] of noted) fragment.append(listItem(key, entry, el, doc, true));
+    }
     const top = list.items.scrollTop; list.items.replaceChildren(fragment); list.items.scrollTop = top;
     const readers = new Map([...list.items.querySelectorAll('.opc-stars-reader')].map(reader => [spot(reader), reader]));
     for (const [at, y, x] of places) { const reader = readers.get(at); if (reader) { reader.scrollTop = y; reader.scrollLeft = x; } }
-    list.count.textContent = rows.length + (list.filter.trim() ? ' shown' : ' starred');
-    list.empty.hidden = rows.length > 0;
+    const rows = starred.length + noted.length;
+    list.count.textContent = list.filter.trim() ? rows + ' shown' : starred.length + ' starred' + (noted.length ? ' · ' + noted.length + ' noted' : '');
+    list.empty.hidden = rows > 0;
     list.empty.textContent = list.filter.trim() ? 'Nothing here matches the filter.' : list.scope === 'conversation' ?
       'Nothing starred in this conversation yet. Tap ☆ on a message or tool bar to star it.' : list.scope === 'program' ?
       'Nothing starred in this program yet.' : 'Nothing starred yet. Tap ☆ on a message or tool bar to star it.';
   }
-  function listItem(key, entry, el, doc) {
-    const li = el('li', undefined, 'opc-stars-item'), off = list.gone.has(key) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
+  // noted: an entry of the 📝 group (unstarred, its note kept): offered ☆ Star, never Unstar.
+  function listItem(key, entry, el, doc, noted = false) {
+    const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
     li.dataset.key = key; li.dataset.kind = entry.kind || 'message'; if (off) li.dataset.unstarred = 'true'; if (open) li.dataset.open = 'true';
+    if (noted) li.dataset.noted = 'true';
     if (pending) li.dataset.notePending = pending;  // its note on its way (RA&S in the background), then just saved
     const head = el('button', undefined, 'opc-stars-head'); head.type = 'button'; head.setAttribute('aria-expanded', String(open));
     head.title = open ? 'Close this entry' : 'Open it: the saved copy, kept whole when you starred it, and its buttons';
@@ -800,7 +829,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first; each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and rendered as Markdown (renderNote; under the head, outside its button: links open, text selects, a plain tap toggles the entry). A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; successful Save folds just that entry with its note showing, Cancel/Escape/failure leave it open; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). An entry whose note an RA&S is refining and saving in the background is outlined (data-note-pending from the Edit Note window's status; done briefly once saved). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
+  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first, then a 📝 Noted, not starred group under the same scope and filter (scoped: the unstarred entries that still carry a note, from the reply's retainedNoted, newest note first; each opens its saved copy as any entry, with Show, ⧉ Manager, Note and ☆ Star restoring it exactly, never Unstar; clearing its note drops it); each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and rendered as Markdown (renderNote; under the head, outside its button: links open, text selects, a plain tap toggles the entry). A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; successful Save folds just that entry with its note showing, Cancel/Escape/failure leave it open; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). An entry whose note an RA&S is refining and saving in the background is outlined (data-note-pending from the Edit Note window's status; done briefly once saved). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
   // ]
   function openList({host, scope = 'all', here = null, show = null, onClose = null} = {}) {
     if (!host) return false;

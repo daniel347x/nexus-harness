@@ -792,6 +792,8 @@ body.m-stars-open { overflow: hidden; }
 #m-stars .opc-whole-note-add { font-size: 18px; }
 #m-stars .opc-whole-note { flex: none; max-height: 30vh; overflow-y: auto; }
 #m-stars .opc-stars-empty { margin: 4px 2px; font-size: 14.5px; color: var(--dim); }
+/* ★ Starred's 📝 group (item-stars.js paintList): unstarred items whose note lives on, under their own heading. */
+#m-stars .opc-stars-group { list-style: none; margin: 10px 2px 2px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 14.5px; font-weight: 650; color: var(--dim); }
 
 /* Claude viewing and switching: the green active ring is independent of the blue viewed selection. */
 .m-account { display: flex; flex-direction: column; gap: 9px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: #12161e; }

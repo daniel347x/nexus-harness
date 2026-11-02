@@ -40,12 +40,12 @@ class SessionNotesStore(unittest.TestCase):
         assert store.path.parent == Path(self.settings.app_marks_dir)  # A machine move brings app-marks/ whole.
         assert store.lock_path == Path(self.settings.mark_lock('session_notes'))
         assert store.all() == {} and not store.path.exists()
-        assert store.set_note(KEY, 'why this matters') == {'pinned_at': 12.5, 'note': 'why this matters'}
+        assert store.set_note(KEY, 'why this matters') == {'pinned_at': 12.5, 'note': 'why this matters', 'noted': 12.5}
         store.clock = lambda: 99
         before = store.path.read_bytes(), store.path.stat().st_mtime_ns
         store.set_note(KEY, 'why this matters')
         assert (store.path.read_bytes(), store.path.stat().st_mtime_ns) == before
-        assert json.loads(before[0]) == {'schemaVersion': 1, 'notes': {KEY: {'pinned_at': 12.5, 'note': 'why this matters'}}}
+        assert json.loads(before[0]) == {'schemaVersion': 1, 'notes': {KEY: {'pinned_at': 12.5, 'note': 'why this matters', 'noted': 12.5}}}
         assert not list(Path(self.settings.library_dir).rglob('*.lock'))
 
 
@@ -54,7 +54,7 @@ class SessionNotesStore(unittest.TestCase):
         text = 'first line\n\n  indented, with a blank above\nlast line 📝'
         store = SessionNotes(clock=lambda: 1)
         store.set_note(KEY, text)
-        assert SessionNotes().all() == {KEY: {'pinned_at': 1, 'note': text}}
+        assert SessionNotes().all() == {KEY: {'pinned_at': 1, 'note': text, 'noted': 1}}
         assert SessionNotes().get(KEY)['note'] == text
         assert store.all()[KEY]['note'] == text
 
@@ -78,7 +78,7 @@ class SessionNotesStore(unittest.TestCase):
         assert json.loads(store.path.read_text()) == {'schemaVersion': 1, 'notes': {}}
         assert store._retained == {} and store.all() == {}
         store.clock = lambda: 2
-        assert store.set_note(KEY, 'again') == {'pinned_at': 2, 'note': 'again'}  # A cleared note leaves nothing behind.
+        assert store.set_note(KEY, 'again') == {'pinned_at': 2, 'note': 'again', 'noted': 2}  # A cleared note leaves nothing behind.
         assert set(json.loads(store.path.read_text())) == {'schemaVersion', 'notes'}
 
 
@@ -95,7 +95,8 @@ class SessionNotesStore(unittest.TestCase):
         store = SessionNotes(clock=lambda: 1)
         store.set_note(KEY, 'one')
         store.clock = lambda: 2
-        assert store.set_note(KEY, '  two\r\nthree\rfour\n') == {'pinned_at': 1, 'note': 'two\nthree\nfour'}
+        # noted: when the text last changed (an unchanged save above keeps it: idempotence).
+        assert store.set_note(KEY, '  two\r\nthree\rfour\n') == {'pinned_at': 1, 'note': 'two\nthree\nfour', 'noted': 2}
 
 
     def test_the_limit_and_the_type(self):

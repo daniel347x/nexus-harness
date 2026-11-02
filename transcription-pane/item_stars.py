@@ -184,11 +184,11 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The ☆ Library item store with the loader's WSL lock: strict index reads fail I/O mutations and preserve unparseable bytes before starting empty. Star keeps first evidence or restores retained entries exactly; verified bodies precede index publication. Unstar retains entry/body; a note (multi-line, up to 16,000 characters) is edited on an active or a retained entry, so it outlives the star; no cap/expiry/confirmation.,
+#   comment=The ☆ Library item store with the loader's WSL lock: strict index reads fail I/O mutations and preserve unparseable bytes before starting empty. Star keeps first evidence or restores retained entries exactly; verified bodies precede index publication. Unstar retains entry/body; a note (multi-line, up to 16,000 characters) is edited on an active or a retained entry, so it outlives the star, and stamps noted when its text changes; retained_noted answers the retained entries that carry a note (the ★ list's 📝 group); no cap/expiry/confirmation.,
 # ]
 class ItemStars:
     """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
-    body: {file, sha256, bytes}[, note]}; shared by every pane tab and device through the one server."""
+    body: {file, sha256, bytes}[, note, noted]}; shared by every pane tab and device through the one server."""
 
     def __init__(self, folder=None, lock_path=None, clock=time.time):
         settings = oc_history_settings.load() if folder is None or lock_path is None else None
@@ -237,6 +237,13 @@ class ItemStars:
         """{key: note} for the unstarred (retained) entries that carry a note, so a note outlives its star in the page."""
         with self.lock:
             return {key: entry['note'] for key, entry in self._read()['retained'].items()
+                    if isinstance(entry.get('note'), str) and entry['note']}
+
+    def retained_noted(self):
+        """{key: entry} for the unstarred (retained) entries that carry a note, whole index entries as `all()` answers
+        active ones (the saved copy stays behind its own read), so the ★ list can keep listing a noted item."""
+        with self.lock:
+            return {key: dict(entry) for key, entry in self._read()['retained'].items()
                     if isinstance(entry.get('note'), str) and entry['note']}
 
     def get(self, key):
@@ -361,7 +368,8 @@ class ItemStars:
 
     def note(self, key, note):
         """Set ('' clears) the note of an active or a retained (unstarred) entry, line breaks kept as \\n; False for a
-        key never saved. A retained entry's note comes back with it on re-star."""
+        key never saved. A retained entry's note comes back with it on re-star. `noted` (epoch seconds) is stamped
+        whenever the note's text changes and goes with it when cleared: an additive field, read by the ★ list only."""
         item_keys.parse(key)
         if not isinstance(note, str):
             raise ValueError('a note is text')
@@ -378,9 +386,10 @@ class ItemStars:
                 return True, False
             updated = dict(entry)
             if note:
-                updated['note'] = note
+                updated['note'], updated['noted'] = note, self.clock()
             else:
                 updated.pop('note', None)
+                updated.pop('noted', None)
             index[name][key] = updated
             return True, True
 

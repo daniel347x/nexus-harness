@@ -1105,8 +1105,10 @@ handling; no cross-origin OPTIONS grant; no-store):
   `{schemaVersion:1,key,starred:true}` with no `ref` (the ★ list's Star again) only restores a retained star (404
   `missing` for a key never saved; nothing is read). `{schemaVersion:1,key,starred:false}` moves the entry and body to
   `retained`; `{schemaVersion:1,key,note}` sets the note of an active or a retained entry (multi-line, CRLF stored as LF,
-  outer whitespace trimmed, at most 16,000 characters; `""` clears; 404 `missing` for a key never starred). Every POST
-  reply carries `stars` and `retainedNotes`. `GET /api/item-stars/note-context?key=K[&historyMode=whole|budgeted]
+  outer whitespace trimmed, at most 16,000 characters; `""` clears; 404 `missing` for a key never starred; the entry's
+  `noted` is stamped whenever the note's text changes and goes with it). Every index reply (GET and POST) carries `stars`,
+  `retainedNotes` and, additively, `retainedNoted`: the retained entries that carry a note, whole index entries as
+  `stars` holds them (the ★ list's 📝 group). `GET /api/item-stars/note-context?key=K[&historyMode=whole|budgeted]
   [&budgetBytes=5120–409600]` (default whole, 50 KiB) is the Edit Note window's Refine context, read-only (`note_context.py`):
   the item from its saved copy (`item`, cut head and tail), its OWN conversation before it (`history`,
   `historyBoundaries`: Refine's `[USER]`/`[ASSISTANT]` prose, whole or 80% of the budget) and a little after it (`after`:
@@ -1150,7 +1152,8 @@ handling; no cross-origin OPTIONS grant; no-store):
   unreadable or unparseable file answers a GET 502 instead of reading as empty): **`stars`** (★, `SessionPins`,
   `session-pins.json`: `{}` stars and a program's retained entry comes back whole, `{mark:"keep"|null}` sets or clears Keep
   on an active star only, `null` unstars), **`showcase`** (📌, `{}` / `null`), **`bookmarks`** (🔖, `program:` keys only),
-  **`session-notes`** (`session:` keys, `{note}`; `{note:""}` or `null` removes it) and **`view-roots`** (Recent roots:
+  **`session-notes`** (`session:` keys, `{note}`, the store stamping `noted` when the text changes; `{note:""}` or `null`
+  removes it) and **`view-roots`** (Recent roots:
   every listed root's card keyed `view:<root key>`, most recently used first, beside `limit`, `limits` and `notedMax`;
   `?key=<root key>` adds that root's `opened` inner history; `set` notes (`{note}`) or removes (`null`) a root, and the
   list's own changes keep its op grammar, `{schemaVersion:1,op:visit|open|save|note|remove|limit|describe,…}`). Keys are
@@ -2375,7 +2378,11 @@ program ★ and trimming: a starred item never keeps its program or conversation
   open; other entries, their readers, the list's scroll, filter and scope stay as they were. Notes edited from elsewhere
   do not open or close a list entry. **★ Unstar** keeps the entry listed, dimmed, until the
   list closes, its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
-  edited). A never-starred call still needs its ☆ first; re-starring brings its note back.
+  edited). A never-starred call still needs its ☆ first; re-starring brings its note back. **An unstarred item that
+  still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
+  `retainedNoted`, newest note first by its `noted` time, else its star's), in the same scope and text filter; it opens
+  its saved copy as any entry, with Show, ⧉ Manager, Note (edit or clear: a cleared note leaves the group) and ☆ Star
+  (restoring it exactly), never Unstar. The count line says "N starred · M noted".
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   without ever changing the Send target or the draft: on `/m` another Manager opens as a viewed session (✕ returns; its
   own chip selects it), the selected one comes back as it was left (`phoneShowItem`, `phoneShowTurn`); on the desktop
@@ -4393,7 +4400,10 @@ saved copy), an opened one's short buttons in one row, its reader (a call's Inpu
 the exact saved copy, a message's Markdown rendered and Source exact, a JSON call prettified with its multi-line
 string a document block, Pretty and Raw, Wrap, the choice and a reader's scroll kept through a repaint, a text
 selection holding the repaint) and ⤢ Expand (full screen, the same choices, Escape and Close closing only it),
-⧉ Manager, a note, Unstar kept listed and ☆ Star without a ref; Show in conversation for a missing item says so and flashes nothing, for
+⧉ Manager, a note, Unstar kept listed and ☆ Star without a ref; the list reopened keeps an unstarred noted item under
+📝 Noted, not starred after the stars (its saved copy, Show · ⧉ Manager · Note · ☆ Star and no Unstar, the filter
+reaching its note, "N starred · 1 noted"), and ☆ Star from there restores it (B: fails on the code before it, which
+drops it); Show in conversation for a missing item says so and flashes nothing, for
 another Manager opens it as a viewed session at exactly the starred row with the selection, saved target and draft
 unchanged; a History-set position opened live, an already-on-screen Claude trim tombstone opening History before
 `prunedAt` is filled, live row 443 opened at History row 230 from the ★ list, and an OpenCode History tool's own bar;

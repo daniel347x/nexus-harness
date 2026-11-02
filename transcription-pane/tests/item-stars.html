@@ -39,7 +39,9 @@
     const u=new URL(url,location.href),q=Object.fromEntries(u.searchParams),of=key=>key.slice(5,key.indexOf('@'));
     const ok=data=>({status:200,data}),err=(status,code,error)=>({status,data:{schemaVersion:1,status:code,error:error || code}});
     const retainedNotes=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
-    const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || S.retained[key] || null,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});
+    // The noted retained entries whole, as the server adds them (retainedNoted: the ★ list's 📝 group).
+    const retainedNoted=()=>Object.fromEntries(Object.entries(S.retained).filter(([,e])=>e.note).map(([k,e])=>[k,JSON.parse(JSON.stringify(e))]));
+    const reply=key=>({schemaVersion:1,key,entry:S.stars[key] || S.retained[key] || null,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes(),retainedNoted:retainedNoted()});
     if(u.pathname==='/api/item-stars/resolve'){const session=of(q.key),uuid=session.slice('claude:cc-'.length),a=S.archives[session];
       if(q.reader){const reader=JSON.parse(q.reader);S.readerCalls.push(reader);
         const E=reader.backend==='history'?S.archives[reader.address[0]]?.events:S.trimmed[session]?null:S.readers[JSON.stringify(reader)];
@@ -51,7 +53,7 @@
         history:a?{key:session,sessionRef:a.sessionRef,scopeRef:a.scopeRef,title:a.title}:null});}
     if(!init?.method || init.method==='GET'){
       if(q.key){const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
-      return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes()});
+      return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes(),retainedNoted:retainedNoted()});
     }
     const body=JSON.parse(init.body);S.posts.push(body);
     if(S.fail){S.fail--;return err(409,'changed','that message is no longer where it was');}
@@ -425,7 +427,23 @@
     check('phone: an unstarred entry\'s note is saved (the retained entry\'s) and shown on it',PS.posts.at(-1).note==='ask about flaky tests\nand the retry count\n\nstill open'&&
       PS.retained[userKey]?.note==='ask about flaky tests\nand the retry count\n\nstill open'&&item(userKey)?.dataset.unstarred==='true'&&
       starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&w.opcItemStars.noteOf(userKey)===PS.retained[userKey].note);
+    // B: the list closed and opened again keeps the unstarred noted item, under 📝 Noted, not starred (after the stars), with
+    // Show, ⧉ Manager, Note and ☆ Star (never Unstar), in the same scope and filter; ☆ Star restores it exactly.
+    w.opcItemStars.closeList();api.starred('all');await sleep(30);
+    const group=()=>sheet.querySelector('.opc-stars-group'),groupKeys=()=>{const g=group();return g?[...sheet.querySelectorAll('.opc-stars-item')].filter(n=>n.compareDocumentPosition(g)&2).map(n=>n.dataset.key):[];};
+    check('phone B: reopened, the unstarred noted item is still listed, under "📝 Noted, not starred" after every star ['+group()?.textContent+'] ['+groupKeys().join()+'] '+
+      sheet.querySelector('.opc-stars-count')?.textContent,!!group()&&/^📝 Noted, not starred · 1$/.test(group().textContent)&&groupKeys().join()===userKey&&
+      item(userKey)?.dataset.noted==='true'&&item(userKey)?.dataset.unstarred==='true'&&starsNote(item(userKey))==='ask about flaky tests\nand the retry count\n\nstill open'&&
+      /\d+ starred · 1 noted$/.test(sheet.querySelector('.opc-stars-count')?.textContent || ''));
+    await openItem(userKey);
+    check('phone B: it opens its saved copy and offers Show, ⧉ Manager, Note and ☆ Star, never Unstar ['+texts(item(userKey),'.opc-stars-actions button').join('|')+']',
+      texts(item(userKey),'.opc-stars-actions button').join('|')==='Show|⧉ Manager|Note|☆ Star'&&!!item(userKey).querySelector('.opc-stars-reading .opc-stars-reader'));
+    const groupFilter=sheet.querySelector('.opc-stars-filter');groupFilter.value='retry count';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
+    const filtered=keys().join();groupFilter.value='five';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
+    const other=keys().join()+'|'+(group()?'group':'');groupFilter.value='';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
+    check('phone B: the text filter reaches the 📝 group too (its note) ['+filtered+'] and leaves it out when nothing matches ['+other+']',filtered===userKey&&other===bKey+'|');
     await openItem(userKey);item(userKey).querySelector('.opc-stars-toggle').click();await until(()=>w.opcItemStars.isStarred(userKey),'star again');await sleep(20);
+    check('phone B: ☆ Star from the 📝 group restores it among the stars; the group goes ['+(group()?.textContent || 'no group')+']',!group()&&item(userKey)?.dataset.noted!=='true');
     check('phone: Star again restores it exactly (no ref sent), with the note as last edited',PS.posts.at(-1).starred===true&&!('ref' in PS.posts.at(-1))&&
       item(userKey)?.dataset.unstarred!=='true'&&PS.stars[userKey].note==='ask about flaky tests\nand the retry count\n\nstill open'&&starOf('Please check the build').textContent==='★');
 

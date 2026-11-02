@@ -213,7 +213,8 @@ class PinKinds(Twins):
     def test_a_note_set_to_empty_removes_it_and_an_edit_keeps_the_first_time(self):
         self.seed('session-notes', {'schemaVersion': 1, 'notes': {SESSION: {'pinned_at': 1600000000, 'note': 'a'}}})
         reply = self.new.request('/api/marks/session-notes', 'POST', kind_set({SESSION: {'note': 'b'}}))[1]
-        assert reply['entries'][SESSION] == {'pinned_at': 1600000000, 'note': 'b'}
+        noted = reply['entries'][SESSION].pop('noted')  # when the text last changed: stamped by the store, additive
+        assert reply['entries'][SESSION] == {'pinned_at': 1600000000, 'note': 'b'} and noted > 1600000000
         reply = self.new.request('/api/marks/session-notes', 'POST', kind_set({SESSION: {'note': '   '}}))[1]
         assert reply['entries'] == {}
 

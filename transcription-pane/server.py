@@ -46,7 +46,8 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
   POST /api/item-stars            {schemaVersion 1, key, ref, starred true[, label]} reads the item again and saves it
                                   whole (body read back first); {…, key, starred false} unstars (kept, restorable);
                                   {…, key, note} sets the note (multi-line; also an unstarred, retained entry's).
-                                  The index replies carry retainedNotes too. No cap, expiry or confirmation
+                                  The index replies carry retainedNotes too, and retainedNoted (the retained entries
+                                  that carry a note, whole, for the ★ list's 📝 group). No cap, expiry or confirmation
   GET  /api/item-stars/resolve?key=K  where a starred item's conversation is now: live, 📦 History, or neither
   GET  /api/item-stars/note-context?key=K[&historyMode=whole|budgeted][&budgetBytes=N]  the noted item from its saved
                                   copy (cut head and tail) and its own conversation before and after it (live, else
@@ -2560,7 +2561,7 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_stars_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/item-stars, GET /api/item-stars/resolve and GET /api/item-stars/note-context behind the /m origin guard, with /api/pins' envelopes: the active index plus the retained entries' notes (retainedNotes), one saved copy, capture by stamped ref, lossless restore/unstar and a multi-line note on an active or retained entry; resolve discovers the conversation or locates the exact key in an explicitly addressed destination reader; note-context (_item_note_context) reads the noted item and its own conversation for the Edit Note window's Refine. No cap, expiry, rate limit or confirmation.,
+    #   comment=GET/POST /api/item-stars, GET /api/item-stars/resolve and GET /api/item-stars/note-context behind the /m origin guard, with /api/pins' envelopes: the active index plus the retained entries' notes (retainedNotes) and, additively, those noted retained entries whole (retainedNoted: the ★ list's 📝 group), one saved copy, capture by stamped ref, lossless restore/unstar and a multi-line note on an active or retained entry; resolve discovers the conversation or locates the exact key in an explicitly addressed destination reader; note-context (_item_note_context) reads the noted item and its own conversation for the Edit Note window's Refine. No cap, expiry, rate limit or confirmation.,
     # ]
     def _item_stars_route(self, path, query):
         """☆ items: active index, one saved copy, star/unstar/note, and the read-only Show-in-conversation lookup."""
@@ -2601,7 +2602,7 @@ class Handler(BaseHTTPRequestHandler):
                 if q.get('rev') == [revision]:
                     return self._json(200, {'schemaVersion': 1, 'revision': revision, 'unchanged': True})
                 return self._json(200, {'schemaVersion': 1, 'revision': revision, 'stars': store.all(),
-                                        'retainedNotes': store.retained_notes()})
+                                        'retainedNotes': store.retained_notes(), 'retainedNoted': store.retained_noted()})
             if self.command != 'POST' or path.endswith(('/resolve', '/note-context')):
                 raise ReaderError(405, 'method', 'item stars is GET or POST only; resolve and note-context are GET only')
             if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
@@ -2636,7 +2637,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ReaderError(400, 'schema', str(error)) from error
             return self._json(200, {'schemaVersion': 1, 'key': args['key'], **reply,
                                     'revision': store.revision(), 'stars': store.all(),
-                                    'retainedNotes': store.retained_notes()})
+                                    'retainedNotes': store.retained_notes(), 'retainedNoted': store.retained_noted()})
         except CaptureError as error:
             return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
         except ReaderError as error:
