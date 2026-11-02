@@ -8,6 +8,8 @@ until no session is running, runs restart_oc_server.sh once, and tells Dan with 
   its output) · ⏱️ timed out, nothing restarted (which sessions were busy).
 
   oc.sh restart [--timeout 3600]    # seconds to wait for every session to go idle (default an hour: waiting is harmless)
+  oc.sh restart --warm             # detached SIGTERM-only replacement; workers keep running until it starts,
+                                  # then interrupted turns resume. Only a running OpenCode Manager refuses.
 
 Run it as the LAST action of the turn. A detached job survives the restart (verified 161-a). Log: /tmp/opencode/oc_restart.log
 """
@@ -17,7 +19,7 @@ import argparse, os, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from oc_common import oc_status  # noqa: E402
+from oc_client import oc_status  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 LOG = Path("/tmp/opencode/oc_restart.log")
@@ -32,10 +34,16 @@ def popup(title: str, text: str) -> None:
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
-def worker(timeout: int) -> None:
+# @beacon[
+#   id=oc-restart@worker,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Detached restart caller: default retains the fleet-idle wait; warm calls the SIGTERM-only restart once after the caller can end its turn with no quiet poll or timeout and reports its outcome in the existing popup.,
+# ]
+def worker(timeout: int, warm: bool = False) -> None:
     t0 = time.time()
     time.sleep(3)
-    while True:
+    while not warm:
         ok, active = oc_status()
         if ok and not active:
             break
@@ -46,8 +54,10 @@ def worker(timeout: int) -> None:
                   f"Not restarted: sessions were still running after {timeout}s.\n\n{busy}")
             return
         time.sleep(2)
-    time.sleep(2)
-    r = subprocess.run(["bash", str(HERE / "restart_oc_server.sh")], capture_output=True, text=True)
+    if not warm:
+        time.sleep(2)
+    r = subprocess.run(["bash", str(HERE / "restart_oc_server.sh"), *(['--warm'] if warm else [])],
+                       capture_output=True, text=True)
     out = (r.stdout + r.stderr).strip()
     print(out, flush=True)
     tail = "\n".join(out.splitlines()[-8:])
@@ -64,19 +74,25 @@ def worker(timeout: int) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--timeout", type=int, default=3600,
-                    help="seconds to wait for every session to go idle (default 3600: waiting harms nothing)")
+                     help="seconds to wait for every session to go idle (default 3600: waiting harms nothing)")
+    ap.add_argument("--warm", action="store_true", help="SIGTERM-only restart without waiting for workers; end this Manager turn first")
     ap.add_argument("--_worker", action="store_true", help=argparse.SUPPRESS)
     a = ap.parse_args()
     if a._worker:
-        worker(a.timeout)
+        worker(a.timeout, a.warm)
         return 0
     LOG.parent.mkdir(parents=True, exist_ok=True)
     with open(LOG, "w") as log:
-        subprocess.Popen([sys.executable, "-X", "utf8", __file__, "--_worker", "--timeout", str(a.timeout)],
+        subprocess.Popen([sys.executable, "-X", "utf8", __file__, "--_worker", "--timeout", str(a.timeout),
+                          *(['--warm'] if a.warm else [])],
                          stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
                          start_new_session=True, env=os.environ.copy())
-    print(f"🔁 restart queued: it runs as soon as no OpenCode session is running (this turn included), within "
-          f"{a.timeout}s, then a topmost Windows pop-up reports the outcome. END YOUR TURN NOW. Log: {LOG}")
+    if a.warm:
+        print(f"🔁 warm restart queued: it runs once after this turn can end; only a running OpenCode Manager refuses. "
+              f"Workers need not be idle; --timeout does not apply. END YOUR TURN NOW. Log: {LOG}")
+    else:
+        print(f"🔁 restart queued: it runs as soon as no OpenCode session is running (this turn included), within "
+              f"{a.timeout}s, then a topmost Windows pop-up reports the outcome. END YOUR TURN NOW. Log: {LOG}")
     return 0
 
 

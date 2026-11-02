@@ -5,7 +5,7 @@
 
     python3 scripts/oc_upgrade_checks.py --packages <clone>/packages [--repo <companion repo>]
 
-It prints one ✅/❌ row per contract group (UP-03…UP-13) plus the group's evidence limit, and a final
+It prints one ✅/❌ row per contract group (UP-03…UP-13 and WR-01) plus the group's evidence limit, and a final
 `__oc_upgrade_fails__=<n>` line the caller adds to its own failure count. Exit 0 means the checks ran; failures are
 reported by that count and the caller owns the existing exit 4 / `--force` policy. Exit 2 is a usage error.
 
@@ -1096,6 +1096,43 @@ def check_up13(rep: Report, spec: Spec, src: SourceTree) -> None:
 
 # ───────────────────────────── orchestration ─────────────────────────────
 
+# @beacon[
+#   id=opc@upgrade-restart-continuity,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=WR-01 SOURCE guard checks managed boot's resume call and restart.ts's durable per-turn count with the ten-attempt limit and inspect-before-repeat notice; a changed consumer or witness asks for review through the existing upgrade exit-4 policy.,
+# ]
+def check_restart_continuity(rep: Report, src: SourceTree) -> None:
+    """Qualify the native boot-resume contract used by --warm; static evidence, not a binary proof."""
+    c = rep.check('WR-01', 'SOURCE', 'managed boot resumes interrupted turns with a durable attempt limit and notice',
+                  'OpenCode --warm relies on native resume, never a companion resend',
+                  'core/src/session/execution/restart.ts; server/src/process.ts',
+                  'warm boot continuity changed; review the new resume/attempt/notice behavior before upgrading',
+                  'source checks are not execution; prove SIGTERM and resume on an isolated managed server')
+    src.need_in(c, 'core/src/session/execution/restart.ts', (
+        'const DEFAULT_MAX_ATTEMPTS = 10',
+        'const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS',
+        'The server restarted while you were working. Continue from where you left off without repeating completed work.',
+    ))
+    src.need_block(c, 'core/src/session/execution/restart.ts',
+                   'const prepareResume = Effect.fnUntraced(function*', (
+        'const attempts = yield* store.countResume(sessionID)',
+        'if (attempts > maxAttempts)',
+        'SessionEvent.Execution.Failed', 'store.release(sessionID)',
+        'text: CONTINUE_AFTER_SERVER_RESTART', 'metadata: { notice: "restart" }',
+    ))
+    resume, locus = src.window('core/src/session/execution/restart.ts',
+                               'resumeSuspendedSessions: Effect.gen(function*', 'suspended.clear()')
+    need_match(c, resume, locus or 'core/src/session/execution/restart.ts',
+               r'store\.listSuspended\(\).*?execution\s*\.resume\(sessionID\).*?Effect\.when\(prepareResume\(sessionID\)\)',
+               'suspended turns must reach execution.resume through the counted prepareResume consumer')
+    src.need_block(c, 'server/src/process.ts', 'const installRestartContinuity = Effect.fnUntraced(function*', (
+        'Effect.forkScoped(restart.resumeSuspendedSessions)',
+    ))
+    src.need_block(c, 'server/src/process.ts', 'const boot = Effect.gen(function*', (
+        'if (lifecycle)', 'installRestartContinuity(Context.get(context, SessionRestart.Service))',
+    ))
+
 def run(packages: Path, repo: Path) -> Report:
     src = SourceTree(packages, repo)
     rep = Report()
@@ -1116,15 +1153,15 @@ def run(packages: Path, repo: Path) -> Report:
     check_up11(rep, src)
     check_up12(rep, src)
     check_up13(rep, spec, src)
+    check_restart_continuity(rep, src)
     return rep
 
 
 # @beacon[
 #   id=auto-beacon@oc_upgrade_checks-main,
-#   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=§9 dependency contract for oc_upgrade.sh --check: reference-resolved OpenAPI shape checks plus named SOURCE assertions for fork boundary/identity/instructions/affinity/plugin hooks/ChatGPT route and the model-effort chain; each row names its dependency, candidate locus, failure meaning and live limit, and the final count feeds oc_upgrade.sh's existing exit-4/--force policy.,
+#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE assertions including managed boot restart continuity; each row names dependency and locus and live limit and feeds oc_upgrade.sh's existing exit-4/--force policy.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="§9 dependency contract checks for oc_upgrade.sh --check")

@@ -32,7 +32,43 @@ malformed config and can then bypass the payload proxy, so the throwaway-server 
 **A real OpenCode restart is still needed for** the OpenCode binary, service environment changes, and the
 `mcp-fetch-timeout` fetch wrapper, which is installed once per process. Proxy code needs **only a proxy restart**,
 not an OpenCode restart; `--activate` does not activate proxy code. Keep using the guarded restart below for these
-OpenCode process changes.
+OpenCode process changes, or use `--warm` below to replace OpenCode while workers run.
+
+## Warm restart and binary upgrades
+
+```powershell
+wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh --warm"
+```
+
+`--warm` runs the same throwaway-server probe and installer, then sends **SIGTERM** to the exact old service and
+waits for its exit, without a drain deadline or escalation. Only after it exits are service settings applied and
+`opencode service start` called. Native `opencode service restart` can escalate to SIGKILL after about five seconds;
+the warm route deliberately does not call it. SIGKILL can leave an old shell alive while the resumed turn repeats
+it. The default guarded restart below is unchanged.
+
+OpenCode 2 resumes interrupted turns itself at managed-server boot, usually within seconds, with a restart notice
+and up to ten durable attempts per turn. **Shells in flight are cancelled** (`Command cancelled`): a long test run
+may need to be redone. Resume is not an exactly-once guarantee for outside effects; agents inspect what happened
+before repeating work. A resumed step can lack MCP tools until they reconnect. The installed agent instructions
+tell it not to stop: make one short shell wait and look again on the next step.
+
+The only session refusal is a **running OpenCode Manager conversation**, named with its session ID and how to go
+on: end that Manager turn and rerun. `manager` and `manager-gpt` are the Manager agents; `manager-quick` is a worker
+subagent, not a Manager conversation. Idle Managers, workers and Claude Code Managers do not hold the restart.
+From inside an OpenCode Manager, queue `oc.sh restart --warm` as the last action and end the turn. The detached
+worker invokes the warm script once after a short launch delay; it does not wait for the fleet to go quiet or apply
+`--timeout`. If that Manager turn is still running, the script refuses and the existing popup reports it.
+
+`bash scripts/oc_upgrade.sh [VERSION]` (and `--rollback`) uses this warm route automatically. Its pre-upgrade check
+refuses only running OpenCode Managers; `--check` also verifies the native boot-resume path, ten-attempt limit and
+restart notice in the candidate source. No binary upgrade or restart is done by `--check`.
+
+**The proxy is left running by `--warm`.** Binary changes do not need a proxy change, and restarting it would
+needlessly interrupt streams and 429 backoffs. To activate **proxy code alone** with OpenCode sessions running:
+
+```bash
+bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_proxy.sh restart
+```
 
 ## Guarded restart
 
@@ -79,3 +115,4 @@ Scratch activation checks can set `HOME` to an isolated home (including its own 
 `.opencode/bin/opencode` symlink to the binary), `OPENCODE_BASE` and `OPENCODE_PASSWORD` to their scratch server,
 and `OPENCODE_PROBE_PORT` to a separate unused probe port. Give that server its own config, data and state homes;
 these overrides do not change the default live paths or ports. Use neither 4096, 4097 nor 4098 for scratch servers.
+Scratch managed-service checks also set `OPENCODE_SERVICE_PORT` to their own port; its default remains 4096.

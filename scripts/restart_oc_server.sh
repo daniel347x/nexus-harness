@@ -7,6 +7,7 @@
 # "READY WITHOUT WORKFLOWY MCP".
 #   --check   check the candidate config only; install and restart nothing.
 #   --activate   probe, install, reload only changed opencode.json; no session check or service/proxy restart.
+#   --warm   probe/install, refuse only a running OpenCode Manager, SIGTERM/wait/start; proxy untouched.
 set -euo pipefail
 HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 exec python3 "$HERE/opencode_server.py" "$@"

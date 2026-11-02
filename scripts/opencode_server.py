@@ -25,12 +25,15 @@ Nothing is installed, and the running service is not touched, unless:
     agent. (OpenCode does not reject a bad config: it logs a diagnostic and DROPS the bad value, or the whole file if
     the JSON is malformed or fails final validation; an agent file it cannot use is left out without a word; an
     unknown top-level key is ignored silently, which no check here can see.) And
-  · no session is running on the live service (the restart path only).
+  · no session is running on the live service (the default guarded restart path only).
 Then: the service settings (port, hostname, UV_PROJECT_ENVIRONMENT) are checked, the payload proxy is restarted when a
 provider routes through it, `opencode service restart` runs, and the script waits for a new server process and a
 connected Workflowy MCP.
 
   --check      the config check alone: installs nothing, restarts nothing.
+  --warm       probe/install, SIGTERM the service and wait for exit without escalation, then start it. Running
+               turns resume at boot; only a running OpenCode Manager refuses. The proxy is left alone.
+  --check-managers  read-only Manager-turn check used before upgrading the binary.
   --activate   probe, then install the same files; reload only if opencode.json changed. No session check,
                service changes or proxy restart. Plugins and agents hot-load; existing sessions retain instructions
                they already read. Binary, service environment and the process-wide MCP fetch wrapper need a restart.
@@ -43,6 +46,7 @@ import json
 import os
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -59,7 +63,7 @@ HOME = Path.home()
 REPO = Path(__file__).resolve().parents[1]
 BINARY = HOME / '.opencode/bin/opencode'
 CONFIG_HOME = HOME / '.config/opencode'
-HOSTNAME, PORT = '127.0.0.1', 4096
+HOSTNAME, PORT = '127.0.0.1', int(os.environ.get('OPENCODE_SERVICE_PORT', '4096'))  # scratch service override
 SERVICE_ENV = {'UV_PROJECT_ENVIRONMENT': '.venv-wsl'}   # keeps WSL uv out of Windows-built .venv dirs ([ap:RQZ6AT])
 PROBE_PORT = int(os.environ.get('OPENCODE_PROBE_PORT', '4098'))  # override for isolated scratch checks
 # What the throwaway server logs about a config it could not fully use (anything else it logs, e.g. an MCP server
@@ -285,12 +289,62 @@ def inotify_instances() -> tuple[int, int]:
     return used, limit
 
 
-def service_pid() -> int | None:
-    """The live service's server pid, or None when it does not answer."""
+def service_pid(*, registered: bool = False) -> int | None:
+    """The API's service PID; warm restarts also read its registration when HTTP cannot answer."""
     try:
         return int(oc_info().get('pid') or 0) or None
     except Exception:  # noqa: BLE001
+        if registered:
+            registration = Path(os.environ.get('XDG_STATE_HOME', HOME / '.local/state')) / 'opencode/service.json'
+            try:
+                pid = int(json.loads(registration.read_text())['pid'])
+                os.kill(pid, 0)
+                return pid
+            except (FileNotFoundError, ProcessLookupError):
+                pass
         return None
+
+
+# @beacon[
+#   id=oc-server@check_running_managers,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Read active OpenCode sessions through the shared client and classify genuine Manager conversations with oc_running's owner; refuse named running Managers before a warm restart or upgrade. Manager-quick is a worker subagent and Claude Managers are outside this API.,
+# ]
+def check_running_managers() -> None:
+    """Only a genuine running OpenCode Manager holds a warm restart; no fleet-wide quiet check."""
+    from oc_running import is_manager_session
+    managers = []
+    for sid in oc_get('/api/session/active') or {}:
+        session = oc_get(f'/api/session/{sid}')
+        if is_manager_session(session):
+            managers.append(f'{sid} ({session.get("agent")}: {session.get("title") or "untitled"})')
+    if managers:
+        raise RuntimeError('OpenCode Manager turn running: ' + ', '.join(managers) + '. End that Manager turn, then '
+                           'rerun --warm (or queue `oc.sh restart --warm` as its last action). Other sessions may keep running.')
+
+
+# @beacon[
+#   id=oc-server@stop_service_warm,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Signal the exact service incarnation with SIGTERM through its pidfd and wait for exit without a deadline or SIGKILL; native service restart escalates after about five seconds so warm replacement never calls it.,
+# ]
+def stop_service_warm(pid: int) -> None:
+    """SIGTERM only, with an unbounded exit wait; a pidfd remains exact if the numeric PID is reused."""
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    try:
+        print(f'Warm stop: SIGTERM to OpenCode pid {pid}; waiting for exit (no timeout or SIGKILL).', flush=True)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        select.select([fd], [], [])
+    finally:
+        os.close(fd)
 
 
 def copy_if_changed(src: Path, dst: Path) -> bool:
@@ -391,11 +445,15 @@ def restart_proxy(cfg: dict) -> None:
 #   id=auto-beacon@main-o7pk,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Probe the candidate once before any install; --activate installs through the shared owner and reloads only changed config without session checks or service or proxy changes; the default guarded restart and --check retain their lifecycle.,
+#   comment=Shared probe and installer: activate reloads only changed config; warm refuses only running OpenCode Managers then SIGTERMs and awaits exact exit before service start with proxy untouched; default guarded restart and check-only retain their lifecycle.,
 # ]
 def main() -> int:
     check_only = '--check' in sys.argv[1:]
     activate = '--activate' in sys.argv[1:]
+    warm = '--warm' in sys.argv[1:]
+    if '--check-managers' in sys.argv[1:]:
+        check_running_managers()
+        return 0
     lock = open(f'/tmp/opencode-restart-{os.getuid()}.lock', 'a')
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     if not BINARY.is_file():
@@ -440,18 +498,28 @@ def main() -> int:
               'proxy restart.', flush=True)
         return 0
 
-    old_pid = service_pid()
+    old_pid = service_pid(registered=True) if warm else service_pid()
     if old_pid:
-        ok, active = oc_status()
-        if not ok:
-            raise RuntimeError('Cannot establish whether a session is running (/api/session/active); refusing restart')
-        if active:
-            raise RuntimeError(f'{len(active)} session(s) running: {", ".join(sorted(active))}; finish or interrupt '
-                               'them before restarting. Nothing was installed or restarted.')
+        if warm:
+            check_running_managers()
+        else:
+            ok, active = oc_status()
+            if not ok:
+                raise RuntimeError('Cannot establish whether a session is running (/api/session/active); refusing restart')
+            if active:
+                raise RuntimeError(f'{len(active)} session(s) running: {", ".join(sorted(active))}; finish or interrupt '
+                                   'them before restarting. Nothing was installed or restarted.')
     install_files()
+    if warm and old_pid:
+        # service set can stop the service too: only run it AFTER our SIGTERM-only stop.
+        stop_service_warm(old_pid)
     ensure_service_settings()
-    restart_proxy(cfg)
-    verb = 'restart' if old_pid else 'start'
+    if not warm:
+        restart_proxy(cfg)
+    else:
+        print('Warm restart: proxy untouched; interrupted turns resume automatically at boot. '
+              'In-flight shells are cancelled and may need to be redone.', flush=True)
+    verb = 'restart' if old_pid and not warm else 'start'
     r = subprocess.run([str(BINARY), 'service', verb], capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
         raise RuntimeError(f'opencode service {verb} failed: {(r.stderr or r.stdout).strip()[:500]}')

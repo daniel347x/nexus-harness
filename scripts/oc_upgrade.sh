@@ -42,7 +42,7 @@
 #      proof stays the smoke test, scripts/oc_cache_check.py and scripts/oc_mcp_silence_test.py. Missing or changed
 #      shapes/blocks are review alarms with the existing exit-4/--force policy, never an exact-version gate.
 #   3. shows how much the key files changed since the version we run (when that clone exists);
-# then (not --check) refuses if any session is running, upgrades (`opencode upgrade VERSION --method curl`), restarts
+# then (not --check) refuses only a running OpenCode Manager, upgrades (`opencode upgrade VERSION --method curl`), restarts
 # through restart_oc_server.sh (whose config check runs on the NEW binary, so a plugin that no longer loads refuses
 # the restart and the service keeps running), and smoke-tests the version the binary and the server report.
 # Every upgrade is appended to ~/.local/state/opencode-upgrade/history.tsv (for --rollback).
@@ -59,7 +59,7 @@ UPSTREAM="https://github.com/anomalyco/opencode.git"
 SPARSE="packages/ai/src packages/core/src packages/plugin/src packages/server/src packages/cli/src packages/protocol packages/tui/src"
 # What the §9 checks need on disk before they can say anything honest. An existing core/src alone is NOT enough:
 # packages/ai/src carries the effort pipeline, and protocol/openapi.json is the schema the contract is checked against.
-REQUIRED_SOURCES="packages/ai/src packages/core/src packages/protocol/openapi.json"
+REQUIRED_SOURCES="packages/ai/src packages/core/src packages/protocol/openapi.json packages/server/src/process.ts"
 
 CHECK_ONLY=0; ROLLBACK=0; FORCE=0; TARGET=""
 for a in "$@"; do
@@ -84,23 +84,13 @@ current="$("$BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:sp
 major="${current%%.*}"
 
 busy_check() {
-  local st
-  st="$("$BIN" api get /api/session/active 2>/dev/null | tr -d '[:space:]' || true)"
-  if [ -z "$st" ]; then
-    say "⛔ cannot read /api/session/active from the service; not upgrading blind (is it running? opencode service status)"
-    exit 3
-  fi
-  if [ "$st" != '{"data":{}}' ]; then
-    say "⛔ sessions are running: $st"
-    say "   Upgrade only when nothing is running (the boom, or /api/session/active returning no sessions)."
-    exit 3
-  fi
+  python3 "$REPO/scripts/opencode_server.py" --check-managers || exit 3
 }
 
 restart_and_smoke() {
   local want="$1" v info
   say ""; say "── restart (restart_oc_server.sh: config check on the new binary, install, service restart, MCP) ──"
-  bash "$REPO/scripts/restart_oc_server.sh" || { bad "restart script refused or failed (output above); the service was not replaced"; return 1; }
+  bash "$REPO/scripts/restart_oc_server.sh" --warm || { bad "warm restart refused or failed (output above); inspect its reported effects"; return 1; }
   say ""; say "── smoke test ──"
   v="$("$BIN" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[^[:space:]]*' | head -1)"
   [ "$v" = "$want" ] && ok "binary is $v" || bad "binary is '$v', wanted $want"
@@ -262,7 +252,8 @@ if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then
            core/src/mcp/oauth.ts core/src/plugin/provider/openai.ts core/src/plugin/provider/chatgpt.ts \
            plugin/src/promise/tool.ts plugin/src/promise/session.ts plugin/src/promise/mcp.ts \
            protocol/openapi.json protocol/src/groups/session.ts core/src/session.ts core/src/session/projector.ts \
-           core/src/session/instruction-state.ts core/src/session/model-request.ts \
+            core/src/session/instruction-state.ts core/src/session/model-request.ts \
+            core/src/session/execution/restart.ts server/src/process.ts \
            core/src/session/runner/to-llm-message.ts ai/src/route/client.ts ai/src/effort-updates.ts \
            ai/src/protocols/openai-responses.ts ai/src/protocols/open-responses.ts; do
     if [ -f "$OLD/packages/$f" ] && [ -f "$P/$f" ]; then

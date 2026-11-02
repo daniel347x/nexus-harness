@@ -15,6 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import opencode_server as s  # noqa: E402
 import build_manager_gpt_agent  # noqa: E402
 import build_manager_quick_agent  # noqa: E402
+import oc_restart  # noqa: E402
 
 
 class InstallTests(unittest.TestCase):
@@ -230,6 +231,79 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(order, ['daemon', 'probe', 'install', 'ensure_service_settings', 'restart_proxy', 'service'])
         self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'restart'])
         self.reload.assert_not_called()
+
+    def warm_setup(self, sessions):
+        self.restart_only['workflowy_gate'].side_effect = lambda cfg: None
+        self.restart_only['service_pid'].side_effect = [123, 456]
+        self.restart_only['ensure_service_settings'].side_effect = lambda: None
+        self.run.side_effect = lambda *args, **kwargs: Mock(returncode=0, stdout='ok', stderr='')
+        def get(path, **kwargs):
+            if path == '/api/session/active':
+                return {sid: {'type': 'running'} for sid in sessions}
+            if path.startswith('/api/session/'):
+                return sessions[path.rsplit('/', 1)[-1]]
+            return [{'name': 'workflowy', 'status': {'status': 'connected'}}]
+        self.stack.enter_context(patch.object(s, 'oc_get', side_effect=get))
+        self.stack.enter_context(patch.object(s, 'oc_info', return_value={'pid': 456, 'version': 'scratch'}))
+        return self.stack.enter_context(patch.object(s, 'stop_service_warm', create=True))
+
+    def test_warm_refuses_named_running_managers_before_install_or_stop(self):
+        for agent in ('manager', 'manager-gpt'):
+            with self.subTest(agent=agent):
+                stop = self.warm_setup({'ses_manager': {'agent': agent, 'title': 'Manager-Session-999'}})
+                with self.assertRaisesRegex(RuntimeError, 'Manager turn running: ses_manager.*End that Manager turn'):
+                    self.invoke('--warm')
+                stop.assert_not_called()
+                self.assertFalse((self.config / 'plugins').exists())
+
+    def test_warm_proceeds_with_workers_and_idle_manager_and_keeps_proxy_untouched(self):
+        sessions = {'ses_worker': {'agent': 'quick-sol61-fast-xhigh'},
+                    'ses_subagent': {'agent': 'manager-quick', 'parentID': 'ses_idle_manager'},
+                    'ses_seat': {'agent': 'manager', 'metadata': {'kind': 'seat'}}}
+        stop = self.warm_setup(sessions)  # idle Manager absent from /active; Claude Managers never appear here
+        self.assertEqual(self.invoke('--warm'), 0)
+        stop.assert_called_once_with(123)
+        self.assertEqual(self.run.call_args.args[0], [str(s.BINARY), 'service', 'start'])
+        self.restart_only['oc_status'].assert_not_called()
+        self.restart_only['restart_proxy'].assert_not_called()
+        self.reload.assert_not_called()
+
+    def test_manager_check_only_never_probes_or_installs(self):
+        self.warm_setup({})
+        self.assertEqual(self.invoke('--check-managers'), 0)
+        self.probe.assert_not_called()
+        self.assertFalse((self.config / 'plugins').exists())
+
+
+class WarmStopTests(unittest.TestCase):
+    def test_sigterm_only_waits_for_exact_exit_without_a_timeout(self):
+        with patch.object(s.os, 'pidfd_open', return_value=42) as opened, \
+                patch.object(s.signal, 'pidfd_send_signal') as signal, \
+                patch.object(s.select, 'select') as wait, patch.object(s.os, 'close') as close:
+            s.stop_service_warm(123)
+        opened.assert_called_once_with(123)
+        signal.assert_called_once_with(42, s.signal.SIGTERM)
+        wait.assert_called_once_with([42], [], [])
+        close.assert_called_once_with(42)
+
+
+class RestartQueueTests(unittest.TestCase):
+    def test_warm_worker_calls_once_without_polling_for_quiet_or_timeout(self):
+        result = Mock(returncode=0, stdout='READY', stderr='')
+        with patch.object(oc_restart, 'oc_status', side_effect=AssertionError('quiet check')), \
+                patch.object(oc_restart.time, 'sleep') as sleep, patch.object(oc_restart, 'popup'), \
+                patch.object(oc_restart.subprocess, 'run', return_value=result) as run:
+            oc_restart.worker(0, warm=True)
+        self.assertEqual(run.call_args.args[0][-1], '--warm')
+        self.assertEqual(sleep.call_args_list, [unittest.mock.call(3)])
+
+    def test_default_queue_retains_idle_wait_and_plain_restart(self):
+        result = Mock(returncode=0, stdout='READY', stderr='')
+        with patch.object(oc_restart, 'oc_status', side_effect=[(True, {'ses_busy': 'busy'}), (True, {})]), \
+                patch.object(oc_restart.time, 'sleep'), patch.object(oc_restart, 'popup'), \
+                patch.object(oc_restart.subprocess, 'run', return_value=result) as run:
+            oc_restart.worker(3600)
+        self.assertEqual(run.call_args.args[0][-1], str(oc_restart.HERE / 'restart_oc_server.sh'))
 
 
 if __name__ == '__main__':

@@ -40,12 +40,12 @@ REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.0.24
 LOCAL_FILES = ("plugins/chatgpt-cache-affinity.ts", "proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13")
+              "UP-13", "WR-01")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
               "ai/src/route/client.ts", "ai/src/effort-updates.ts", "ai/src/protocols/openai-responses.ts",
-              "ai/src/protocols/open-responses.ts")
+               "ai/src/protocols/open-responses.ts", "core/src/session/execution/restart.ts", "server/src/process.ts")
 
 # Minimal witnesses for the pre-existing (pre-§9) checks, so a bash-level green run exercises the real script.
 PREEXISTING_WITNESSES = {
@@ -97,7 +97,7 @@ def failure_count(output: str) -> int:
 def row_marks(output: str) -> dict:
     marks = {}
     for line in output.splitlines():
-        match = re.match(r"^  ([✅❌]) (UP-\d\d) ", line)
+        match = re.match(r"^  ([✅❌]) (UP-\d\d|WR-01) ", line)
         if match:
             marks[match.group(2)] = match.group(1)
     return marks
@@ -447,6 +447,24 @@ def test_up11_inert_url_cases_cover_direct_and_proxy_routes():
 
 # ───────────────────────────── the real script, inertly ─────────────────────────────
 
+@pytest.mark.parametrize('rel,old,new', [
+    ('core/src/session/execution/restart.ts', 'const DEFAULT_MAX_ATTEMPTS = 10', 'const DEFAULT_MAX_ATTEMPTS = 0'),
+    ('core/src/session/execution/restart.ts', 'store.countResume(sessionID)', 'Promise.resolve(1)'),
+    ('core/src/session/execution/restart.ts', 'if (attempts > maxAttempts)', 'if (false)'),
+    ('core/src/session/execution/restart.ts', 'without repeating completed work.', 'start over.'),
+    ('core/src/session/execution/restart.ts', 'Effect.when(prepareResume(sessionID))', 'Effect.when(true)'),
+    ('core/src/session/execution/restart.ts', '.resume(sessionID)', '.ignore(sessionID)'),
+    ('server/src/process.ts', 'Effect.forkScoped(restart.resumeSuspendedSessions)', 'Effect.void'),
+    ('server/src/process.ts', 'installRestartContinuity(Context.get(context, SessionRestart.Service))', 'Effect.void'),
+])
+def test_restart_contract_change_fails_check_at_bash_exit4(tmp_path, rel, old, new):
+    packages = install_preexisting_witnesses(mutated_source(tmp_path, rel, old, new))
+    home = fake_home(tmp_path, packages=packages)
+    result = run_upgrade(home, '--check', '2.0.24')
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert row_marks(result.stdout)['WR-01'] == '❌', result.stdout
+    assert rel in result.stdout
+
 def test_bash_check_is_green_on_a_complete_candidate(tmp_path):
     home = fake_home(tmp_path)
     result = run_upgrade(home, "--check", "2.0.24")
@@ -455,6 +473,44 @@ def test_bash_check_is_green_on_a_complete_candidate(tmp_path):
     assert "UP-12 SOURCE" in result.stdout
     assert not (home / "git.log").exists(), "a complete clone must not trigger acquisition"
     assert "__oc_upgrade_fails__" not in result.stdout
+
+
+@pytest.mark.parametrize('rollback', [False, True])
+def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_path, rollback):
+    """Exercise the shell route on a copied repo and fake binary, never a service or installed binary."""
+    home = fake_home(tmp_path, current='2.0.24', target='2.0.25')
+    repo = tmp_path / 'repo'
+    (repo / 'scripts').mkdir(parents=True)
+    shutil.copy2(UPGRADE, repo / 'scripts/oc_upgrade.sh')
+    log = tmp_path / 'commands.log'
+    for name, body in {
+        'oc_upgrade_checks.py': 'print("__oc_upgrade_fails__=0")\n',
+        'opencode_server.py': f'import sys\nopen({str(log)!r}, "a").write("manager-check " + " ".join(sys.argv[1:]) + "\\n")\n',
+        'restart_oc_server.sh': f'#!/usr/bin/env bash\nprintf "restart %s\\n" "$*" >> "{log}"\necho READY\n',
+    }.items():
+        (repo / 'scripts' / name).write_text(body)
+    version = home / 'version'
+    version.write_text('2.0.24')
+    binary = home / '.opencode/bin/opencode'
+    binary.write_text(f'''#!/usr/bin/env bash
+case "$1" in
+--version) cat "{version}" ;;
+upgrade) printf 'upgrade %s\\n' "$2" >> "{log}"; printf %s "$2" > "{version}" ;;
+api) printf '{{"data":{{"version":"%s"}}}}\\n' "$(cat '{version}')" ;;
+esac
+''')
+    args = ['2.0.25']
+    if rollback:
+        state = home / '.local/state/opencode-upgrade'
+        state.mkdir(parents=True)
+        (state / 'history.tsv').write_text('now\t2.0.23\t2.0.24\tupgrade\n')
+        args = ['--rollback']
+    result = subprocess.run(['bash', str(repo / 'scripts/oc_upgrade.sh'), *args],
+                            env=dict(os.environ, HOME=str(home), PATH=f'{home}/bin:' + os.environ['PATH']),
+                            cwd=repo, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert log.read_text().splitlines() == [
+        'manager-check --check-managers', 'upgrade ' + ('2.0.23' if rollback else '2.0.25'), 'restart --warm']
 
 
 def test_bash_check_keeps_the_existing_checks(tmp_path):
@@ -543,7 +599,7 @@ def test_bash_reused_clone_adds_the_ai_sparse_set(tmp_path):
         "exit 0\n"))
     clone = home / "diagnostics/opencode-src/opencode-v2.0.24"
     (clone / "packages").mkdir(parents=True)
-    for part in ("core", "protocol", "plugin"):
+    for part in ("core", "protocol", "plugin", "server"):
         shutil.copytree(source / part, clone / "packages" / part)
     (clone / ".git").mkdir()
     result = run_upgrade(home, "--check", "2.0.24")
