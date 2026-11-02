@@ -15,3 +15,6 @@
 *.gz     binary
 *.db     binary
 *.sqlite binary
+
+# The frozen live-record fixture: exact bytes, one of them mid-character. Never regenerated.
+scripts/fixtures/claude_live_v1/** -text
