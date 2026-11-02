@@ -52,6 +52,7 @@
       return ok({schemaVersion:1,key:q.key,session,seq:(S.stars[q.key] || S.retained[q.key])?.seq ?? null,live,trimmed:!!S.trimmed[session],
         history:a?{key:session,sessionRef:a.sessionRef,scopeRef:a.scopeRef,title:a.title}:null});}
     if(!init?.method || init.method==='GET'){
+      if(q.key&&S.heldBodies?.has(q.key))return S.heldBodies.get(q.key).then(()=>answer(S,url,init));
       if(q.key){const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
       return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes(),retainedNoted:retainedNoted()});
     }
@@ -238,6 +239,85 @@
      }finally{w.confirm=realConfirm;EW.confirm=realEditorConfirm;if(editor())EW.opcNoteEditor.close();}
      for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();
+  };
+  // The actual list renderer on both pages, scrolled well into tall entries. Keep several saved readers open above the
+  // tap: paintList moves those mounted boxes into its fragment before replacing the rows. That layout change is part of
+  // the repaint too. A held body read separates the forced toggle paint from its later saved-copy paint.
+  const scrollEntries=async(w,host,S,prefix)=>{
+    const api=w.opcItemStars,d=w.document,keys=[],session='opencode:ses_scroll_entries';
+    const long=Array.from({length:100},(_,n)=>'Saved line '+n+' — the complete text, read by scrolling onward.').join('\n');
+    for(let n=0;n<44;n++){
+      const key='item:'+session+'@scroll'+n;keys.push(key);
+      const entry={kind:n%2?'call':'message',role:'assistant',tool:'Read',status:'stored',session,availability:'full',
+        excerpt:('Scroll entry '+n+' — a long excerpt to read. ').repeat(8),note:'A **saved note**\nSecond line to read\nThird line',
+        time:1760000000+n,pinned_at:1760010000-n,noted:1760010000-n,label:{title:'Scroll entries',role:'Manager'}};
+      S.items[key]={entry,body:n%2?{kind:'call',name:'Read',status:'stored',input:long,output:long}:{kind:'message',text:long}};
+      S.bodies[key]=S.items[key].body;(n<28?S.stars:S.retained)[key]=entry;
+    }
+    S.rev++;await api.refresh();
+    const item=key=>[...host.querySelectorAll('.opc-stars-item')].find(n=>n.dataset.key===key);
+    const open=key=>item(key)?.dataset.open==='true',head=key=>item(key)?.querySelector('.opc-stars-head');
+    let scroller;
+    const position=key=>head(key).getBoundingClientRect().top-scroller.getBoundingClientRect().top;
+    const place=async key=>{scroller.scrollTop+=Math.round(position(key)-80);await sleep(25);};
+    const sample=key=>({y:position(key),scroll:scroller.scrollTop,height:scroller.scrollHeight});
+    const stays=(name,before,after)=>record(prefix+' scroll: '+name+' '+JSON.stringify({before,after}),Math.abs(after.y-before.y)<=1);
+    const tap=(key,note=false)=>{const node=note?item(key).querySelector('.opc-stars-note-text strong'):head(key);
+      node.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
+      node.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));node.click();};
+    try{
+      for(const native of [true,false]){
+        api.closeList();api.openList({host,scope:'all'});
+        const filter=host.querySelector('.opc-stars-filter');filter.value='Scroll entries';filter.dispatchEvent(new w.Event('input'));
+        scroller=host.querySelector('.opc-stars-items');if(!native)scroller.style.overflowAnchor='none';
+        const mode=native?'page CSS':'native anchoring disabled';
+        // Open tall peers above every target. They must keep their own reader nodes, choices and scroll too.
+        for(const n of [0,3,6,9,12,29,31]){head(keys[n]).click();await until(()=>item(keys[n])?.querySelector('.opc-stars-reader'),'scroll peer');}
+        const peer=item(keys[3]).querySelector('.opc-stars-reader');peer.scrollTop=110;const peerTop=peer.scrollTop;
+        record(prefix+' scroll: tall, genuinely scrolling fixture '+mode,scroller.scrollHeight>scroller.clientHeight*6&&peerTop>0);
+        for(const [n,note] of [[14,false],[17,true],[34,false],[37,true]]){
+          const key=keys[n],label=mode+' / '+(n<28?'starred':'📝 noted')+' / '+(note?'note':'head');
+          await place(key);const before=sample(key);let release;
+          S.heldBodies=new Map([[key,new Promise(r=>release=r)]]);
+          tap(key,note);const forced=sample(key);await sleep(25);
+          stays(label+' opening, forced repaint (including the next frame)',before,sample(key));
+          record(prefix+' scroll: '+label+' first repaint is the loading state',open(key)&&/Reading the saved copy/.test(item(key).textContent));
+          S.heldBodies.delete(key);release();await until(()=>item(key)?.querySelector('.opc-stars-reader'),'scroll body');await sleep(25);
+          stays(label+' opening, body-load repaint',before,sample(key));
+          // Put it in view again on a red run, so closing is tested independently of opening's failure.
+          await place(key);const closing=sample(key);tap(key,note);await sleep(25);
+          stays(label+' closing a loaded entry',closing,sample(key));
+          record(prefix+' scroll: '+label+' closes only its entry',!open(key)&&open(keys[3])&&item(keys[3]).querySelector('.opc-stars-reader')===peer&&peer.scrollTop===peerTop);
+          await place(key);const cached=sample(key);tap(key,note);await sleep(25);
+          stays(label+' reopening a cached reader',cached,sample(key));
+          tap(key,note);await sleep(5);
+        }
+        // A close while the body is still loading: its later repaint cannot reopen or move the closed row.
+        const pending=keys[21];await place(pending);let release;S.heldBodies=new Map([[pending,new Promise(r=>release=r)]]);
+        tap(pending);await sleep(10);await place(pending);const closing=sample(pending);tap(pending);await sleep(25);
+        stays(mode+' closing before the body arrives',closing,sample(pending));
+        S.heldBodies.delete(pending);release();await sleep(25);
+        stays(mode+' closed entry after its body arrives',closing,sample(pending));
+        record(prefix+' scroll: '+mode+' late body leaves the entry closed',!open(pending));
+        // No stale tap-position pin: a reader's deliberate scroll while waiting is the new position to keep.
+        const moving=keys[24];await place(moving);S.heldBodies=new Map([[moving,new Promise(r=>release=r)]]);tap(moving);await sleep(10);
+        scroller.scrollTop+=140;await sleep(25);const moved=sample(moving);
+        S.heldBodies.delete(moving);release();await until(()=>item(moving)?.querySelector('.opc-stars-reader'),'scrolled body');await sleep(25);
+        stays(mode+' body arrival respects the reader’s own intervening scroll',moved,sample(moving));
+        // The pre-existing press and text-selection holds still own asynchronous paints.
+        const held=head(keys[24]);held.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
+        S.stars[keys[0]].note+='\nChanged while pressed';S.rev++;await api.refresh();
+        const pressed=head(keys[24])===held;d.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));
+        record(prefix+' scroll: '+mode+' never rebuilt under a finger; release catches up',pressed&&head(keys[24])!==held);
+        const selected=head(keys[24]);d.getSelection().selectAllChildren(item(keys[24]).querySelector('.opc-stars-note-text'));await sleep(5);
+        S.stars[keys[0]].note+='\nChanged while selected';S.rev++;await api.refresh();
+        const selecting=head(keys[24])===selected;d.getSelection().removeAllRanges();await until(()=>head(keys[24])!==selected,'selection release');
+        record(prefix+' scroll: '+mode+' never rebuilt under a text selection; its end catches up',selecting);
+      }
+    }finally{
+      S.heldBodies=null;api.closeList();
+      for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
+    }
   };
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
@@ -600,7 +680,7 @@
       api.state.viewing?.key===ocSession&&d.querySelector('.m-flash')?.matches('details.m-tool')&&d.querySelector('.m-flash summary')?.textContent.includes('Bash')&&
       PS.posts.length===beforeJumpPosts&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched');
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
-    api.starred('all');await reviewNotes(w,sheet,PS,'phone');w.opcItemStars.closeList();
+    api.starred('all');await reviewNotes(w,sheet,PS,'phone');await scrollEntries(w,sheet,PS,'phone');w.opcItemStars.closeList();
 
     // The Programs-frame fallback: no editor in the frame; item-stars.js calls the actual /m parent's window.
     const [programsHTML,programsCSS,sidebarCSS]=await Promise.all(['m-programs.html','m-programs.css','sessions.css'].map(read));
@@ -693,6 +773,7 @@
       record('desktop: a press outside the Expand panel closes it alone',!pop.querySelector('.opc-stars-expanded')&&!pop.hidden);
     }else record('desktop: Escape and a press outside (no Expand view to close)',false);
     await reviewNotes(dw,pop,DS,'desktop');
+    await scrollEntries(dw,pop,DS,'desktop');
     dd.querySelector('.global-menu .item-stars-open').click();await sleep(20);
     ditem(d2Key).querySelector('.opc-stars-head').click();await until(()=>ditem(d2Key)?.querySelector('.opc-stars-reader'),'desktop reader restored');
     hellos.length=0;
