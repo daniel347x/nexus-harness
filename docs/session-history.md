@@ -166,7 +166,11 @@ files the run would write.
 
 Trimming has been on in the repository config (`trim_enabled: true`) since
 2026-10-31. An explicit `history prune` uses the same rules. There is no
-confirmation, force flag, batch cap or cooling-off delay.
+confirmation, force flag, batch cap or cooling-off delay. Automatic sweeps keep
+conversations restored by hand (and any ancestors whose deletion would remove
+them), on both backends. Explicit `history prune` may still trim them. The
+durable `restored_at` fact survives recapture, backup and archive rebuild;
+repeating a completed restore does not change it.
 
 The one executor deletes children first through OpenCode's existing API
 deleter (404 means already gone), or uses the host's `forget` verb when health
