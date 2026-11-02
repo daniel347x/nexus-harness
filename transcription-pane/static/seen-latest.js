@@ -73,7 +73,9 @@
   // Dan's messages in it (each its own row in the list, with its star and its start and end), the reply's start and end
   // (the final, else the last assistant prose) with its place and star (where its whole text is read from), what woke
   // it, its tool calls and its times. The same judgement by position whether or not a row is on the page.
-  function summarize(rows, end, whole, tasks, history = false) {
+  // A round's reply, the one judgement the pill, the list and the Programs rows' counts share: its content rows, its final
+  // reply and the reply its read state is keyed by (the final, else the last assistant prose) with that key and time.
+  function judge(rows, end) {
     const content = rows.filter(row => row.node || row.shown);
     let final = null;
     for (let i = content.length - 1; i >= 0; i--) {
@@ -81,17 +83,52 @@
       if (row.calls || row.kind === 'user') break;
       if (row.kind === 'assistant' && said(row.text) && !(row.partial && !end)) { final = row; break; }
     }
-    const times = rows.map(row => row.time).filter(Number.isFinite), spoke = final || [...content].reverse().find(row => row.kind === 'assistant' && said(row.text));
-    // Its read state's key: the reply's own item key (the final, else the last assistant prose), and its time.
+    const spoke = final || [...content].reverse().find(row => row.kind === 'assistant' && said(row.text));
     const readKey = typeof spoke?.star?.key === 'string' ? spoke.star.key : null;
+    return {content, final, spoke, readKey, readTime: readKey && Number.isFinite(spoke.time) ? spoke.time : null};
+  }
+  function summarize(rows, end, whole, tasks, history = false) {
+    const {content, final, spoke, readKey, readTime} = judge(rows, end), times = rows.map(row => row.time).filter(Number.isFinite);
     return {final, target: final || (end ? content.at(-1) : content.find(row => row.kind !== 'user') || content[0]) || null, whole,
-      readKey, readTime: readKey && Number.isFinite(spoke.time) ? spoke.time : null,
+      readKey, readTime,
       you: content.filter(row => row.kind === 'user' && said(row.text)).map(row => ({seq: row.seq, uuid: row.uuid || null, time: row.time, star: row.star || null, ...clip(row)})),
       reply: spoke ? {...clip(spoke), seq: spoke.seq, uuid: spoke.uuid || null, time: spoke.time ?? null, star: spoke.star || null} : null,
       wake: wakeOf(whole ? rows[0] : null, rows, end, tasks, history),
       tools: rows.reduce((n, row) => n + (row.calls || 0), 0), start: times.length ? Math.min(...times) : null,
       end: Number.isFinite(end?.time) ? end.time : times.length ? Math.max(...times) : null,
       outcome: !end ? 'streaming' : final ? 'done' : end.turnEnd || end.receipt?.subtype || (end.receipt?.is_error ? 'error' : 'ended')};
+  }
+  // The round boundaries, one implementation for every caller (rounds, unread): live rows close a round only at a result
+  // receipt; History at OpenCode's stored turnEnd when the body has one (exact), otherwise at a settled reply without
+  // calls, and Claude History also at the next user or task turn. Answers the closed groups ({rows, end, whole}) and the
+  // rows after the last close (the round under way, live only) with whether they start the conversation.
+  function split(all, history, exact) {
+    const groups = [];
+    let rows = [], whole = all[0]?.seq === 0;
+    const close = endRow => { groups.push({rows, end: endRow, whole}); rows = []; whole = true; };
+    for (const item of all) {
+      if (history && history !== 'opencode' && rows.length && (item.kind === 'task' || item.kind === 'user' && said(item.text))) close(rows.at(-1));
+      if (item.kind === 'result') { close(item); continue; }
+      rows.push(item);
+      if (history && (exact ? typeof item.turnEnd === 'string' : item.kind === 'assistant' && said(item.text) && !item.calls && !item.partial)) close(item);
+    }
+    return {groups, rows, whole};
+  }
+  // @beacon[
+  //   id=opc-pane@unreadRounds,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=How many finished rounds of one whole conversation are unread, with no page or viewport (the Programs rows' counts, sessions.js unreadCount): the pill's own engine over node-less outline items from the conversation's first row (split for the boundaries, judge for each round's reply key and time), each judged by reads.isRead(key, time) (a marks.js round-reads peek: Dan's explicit marks, else unread from since on); the round under way never counts and a round without a reply key never does. Equals the ↓ Latest pill's total for the same rows and marks. No ledger, no request of its own.,
+  // ]
+  function unread(items, {history = null, reads = null} = {}) {
+    if (typeof reads?.isRead !== 'function' || !Array.isArray(items)) return 0;
+    const exact = history === 'opencode' && items.some(item => typeof item.turnEnd === 'string');
+    let total = 0;
+    for (const group of split(items, history, exact).groups) {
+      const {readKey, readTime} = judge(group.rows, group.end);
+      if (readKey && reads.isRead(readKey, readTime) === false) total++;
+    }
+    return total;
   }
   // One conversation's rounds, kept by the closing row's uuid (never result_index, which restarts with each generation),
   // in this page's memory only: a handful of conversations, the least recent forgotten first.
@@ -197,7 +234,7 @@
     //   id=opc-pane@seenRounds,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The shared round ledger for both devices: live rows split only at result receipts; History splits at OpenCode turnEnd markers when present, otherwise settled replies without calls (Claude also closes an unfinished run at the next user/task), never under way. Every completed round's read state is reads.isRead(readKey, readTime) on each recount (readKey: its reply's item key, the final else the last assistant prose; null with no store, no key or outside a Manager conversation: then it is never unread), live and History alike by the same keys; first, above, below and total count unread rounds by position. The node-less outline joins the resident window through the same summarize; History keeps using its whole outline so an earlier stored marker rules out provisional heuristic cuts. Each round carries its final reply's existing item star and every user message's own star plus their positions and start/end previews. History Claude task summaries and OpenCode notices label wakes. No separate History painter or favorite store.,
+    //   comment=The shared round ledger for both devices: live rows split only at result receipts; History splits at OpenCode turnEnd markers when present, otherwise settled replies without calls (Claude also closes an unfinished run at the next user/task), never under way. Every completed round's read state is reads.isRead(readKey, readTime) on each recount (readKey: its reply's item key, the final else the last assistant prose; null with no store, no key or outside a Manager conversation: then it is never unread), live and History alike by the same keys; first, above, below and total count unread rounds by position. The node-less outline joins the resident window through the same summarize; History keeps using its whole outline so an earlier stored marker rules out provisional heuristic cuts. Each round carries its final reply's existing item star and every user message's own star plus their positions and start/end previews. History Claude task summaries and OpenCode notices label wakes. The boundaries are split's and each round's reply judge's, the same two the Programs rows' counts use (unread), so a row's number and this pill's total cannot drift. No separate History painter or favorite store.,
     // ]
     // end: the items reach the conversation's newest row; a window that stops short (⤒ First, a turn or round read around
     // its position) has no round under way, its last rows' receipt being beyond it. outline: {epoch, end, items}, the
@@ -209,7 +246,7 @@
     // reads: the round-reads client (marks.js) for a Manager conversation, else null (nothing is unread).
     function rounds(key, items, {epoch = null, tasks = [], end = true, outline = null, history = null, reads = null} = {}) {
       tally();  // the round under way: whatever of it is on screen now is no longer new
-      const ledger = ledgerOf(key), on = shown(), groups = [], store = reads?.available ? reads : null;
+      const ledger = ledgerOf(key), on = shown(), store = reads?.available ? reads : null;
       if (history && ledger.historyEpoch !== epoch) {
         ledger.entries.clear(); ledger.historyEpoch = epoch; ledger.historyExact = false;
       }
@@ -228,14 +265,7 @@
       // A stored marker first found in the earlier outline replaces provisional cuts, not any item favorite. Retain
       // that fact for a resident window with no marker of its own; an archive epoch change starts its map afresh.
       if (exact && !ledger.historyExact) { ledger.entries.clear(); ledger.historyExact = true; }
-      let rows = [], whole = all[0]?.seq === 0;
-      const close = endRow => { groups.push({rows, end: endRow, whole}); rows = []; whole = true; };
-      for (const item of all) {
-        if (history && history !== 'opencode' && rows.length && (item.kind === 'task' || item.kind === 'user' && said(item.text))) close(rows.at(-1));
-        if (item.kind === 'result') { close(item); continue; }
-        rows.push(item);
-        if (history && (exact ? typeof item.turnEnd === 'string' : item.kind === 'assistant' && said(item.text) && !item.calls && !item.partial)) close(item);
-      }
+      const {groups, rows, whole} = split(all, history, exact);
       const loaded = new Set();
       for (const group of groups) {
         const id = group.end.uuid || 'seq:' + epoch + ':' + group.end.seq, facts = summarize(group.rows, group.end, group.whole, ledger.tasks, history);
@@ -609,6 +639,6 @@
     if (Math.abs(list.scrollTop - to) >= 1) list.scrollTop = to;
     return row;
   }
-  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, paintBadge, pulseBadge, paintRounds, placeRounds, summary, listSummary, markAllRead, undoToast, firstLine,
+  globalThis.opcSeenLatest = Object.freeze({create: createSeenTracker, unread, paintBadge, pulseBadge, paintRounds, placeRounds, summary, listSummary, markAllRead, undoToast, firstLine,
     roundOf, nextUnread, PULSE_MS, UNDO_MS});
 })();

@@ -1,7 +1,8 @@
 // The marks layer in the browser: the one client of /api/marks/<kind> (server.py _marks_route, marks.py KINDS), shared by
 // the phone (/m) and the desktop viewer. Kind-agnostic: the route comes from the kind's name and a key is checked by its
 // prefix only. Two shapes, declared in SHAPES: a sharded kind (round-reads) addresses one conversation's document by any
-// stamped item key in it (`of=`), so pages never build or parse a key; a single-document kind (view-saved, and the marks
+// stamped item key in it (`of=`), so pages never build or parse a key (a read without watching, peek, names the
+// conversation by the session key the page already holds: `session=`); a single-document kind (view-saved, and the marks
 // that predate the layer: stars, showcase, bookmarks, session-notes, view-roots) is one permanent document of valued
 // entries, read whole. One refresh cadence for every kind it serves (every 10 s while the page, and any frame it sits
 // in, is shown, with `rev`; on becoming visible; and each own write's reply); writes are optimistic and serialized; a
@@ -41,12 +42,19 @@
     clearTimeout(noteTimer); noteTimer = setTimeout(() => { noteNode.hidden = true; }, 6000);
   }
   const valid = value => value && typeof value === 'object' && typeof value.read === 'boolean' && Number.isFinite(value.at);
+  // The read rule of one conversation's round-reads, watched or peeked alike: an explicit entry wins, else unread from
+  // since on, read before it or when since or the time is unknown.
+  function readRule(entries, since, key, time) {
+    const entry = entries.get(key);
+    if (entry) return entry.read;
+    return !(Number.isFinite(since) && Number.isFinite(time) && time >= since);
+  }
 
   // @beacon[
   //   id=opc-pane@opcMarks.kind,
   //   slice_labels=opc-pane,opc-rounds,opc-marks,
   //   kind=ast,
-  //   comment=One mark kind's client: opcMarks.kind(name) answers a single-document kind's client (documentKind: view-saved, stars, showcase, bookmarks, session-notes, view-roots) or, for round-reads (sharded per conversation), this: watch(ofKey) addresses the conversation in view by any stamped item key in it (another conversation drops the previous one's data; null watches none); since(), explicit(key) and isRead(key, time) answer from memory (an explicit entry wins, else unread from since on, read before it or when since or the time is unknown); set(key, read) and setMany({key: true|false|null}) write optimistically, serialized, the reply adopted (pending writes stay on top), a failure restored with one short note; setMany answers the previous explicit values for Undo. subscribe(fn) hears every change. available only once the server answered; a 404 makes it false for good.,
+  //   comment=One mark kind's client: opcMarks.kind(name) answers a single-document kind's client (documentKind: view-saved, stars, showcase, bookmarks, session-notes, view-roots) or, for round-reads (sharded per conversation), this: watch(ofKey) addresses the conversation in view by any stamped item key in it (another conversation drops the previous one's data; null watches none); since(), explicit(key) and isRead(key, time) answer from memory (an explicit entry wins, else unread from since on, read before it or when since or the time is unknown); set(key, read) and setMany({key: true|false|null}) write optimistically, serialized, the reply adopted (pending writes stay on top), a failure restored with one short note; setMany answers the previous explicit values for Undo. subscribe(fn) hears every change. peek(sessionKey, rev) reads any conversation's shard by its session key without watching it (roundReadsPeek: the Programs rows' counts). available only once the server answered; a 404 makes it false for good.,
   // ]
   function kind(name) {
     if (kinds.has(name)) return kinds.get(name);
@@ -92,10 +100,28 @@
       if (next) { startCadence(); void refresh(); }
     }
     function explicit(key) { const entry = entries.get(key); return entry ? {read: entry.read, at: entry.at} : null; }
-    function isRead(key, time) {
-      const entry = entries.get(key);
-      if (entry) return entry.read;
-      return !(Number.isFinite(since) && Number.isFinite(time) && time >= since);
+    function isRead(key, time) { return readRule(entries, since, key, time); }
+    // @beacon[
+    //   id=opc-marks@roundReadsPeek,
+    //   slice_labels=opc-pane,opc-rounds,opc-marks,
+    //   kind=ast,
+    //   comment=A non-watching read of ANY conversation's round-reads shard, for the Programs rows' unread counts: GET ?session=<session key>[&rev=R] through the same route, answering {session, since, revision, marked (explicit read:false entries), isRead(key, time)} by the watched client's own rule (readRule), {unchanged, revision} while R matches, {unsupported} from a server without session= (400), or null on any other failure; a 404 makes the kind unavailable for good. Never touches the watched conversation, its cadence or its subscribers.,
+    // ]
+    async function peek(sessionKey, rev = null) {
+      if (gone || typeof sessionKey !== 'string' || !/^(?:claude|opencode):/.test(sessionKey)) return null;
+      try {
+        const data = await call(route + '?' + new URLSearchParams({session: sessionKey, ...(rev ? {rev} : {})}));
+        const revision = typeof data.revision === 'string' ? data.revision : null;
+        if (data.unchanged) return {unchanged: true, revision};
+        if (data.session !== sessionKey) return null;
+        const held = new Map(), at = Number.isFinite(data.since) ? data.since : null;
+        for (const [key, value] of Object.entries(data.reads || {})) if (sessionOf(key) === sessionKey && valid(value)) held.set(key, {read: value.read, at: value.at});
+        return {session: sessionKey, since: at, revision, marked: [...held.values()].filter(entry => !entry.read).length,
+          isRead: (key, time) => readRule(held, at, key, time)};
+      } catch (e) {
+        if (e.status === 404) { gone = true; api.available = false; entries.clear(); pending.clear(); emit(); }
+        return e.status === 400 ? {unsupported: true} : null;
+      }
     }
     // One POST per batch of at most BATCH keys, in order, after every earlier write; answers true when all landed.
     function post(changes) {
@@ -150,7 +176,7 @@
       listeners.add(fn);
       return () => { listeners.delete(fn); };
     }
-    const api = {available: false, watch, since: () => since, explicit, isRead, set, setMany, subscribe, refresh,
+    const api = {available: false, watch, since: () => since, explicit, isRead, set, setMany, subscribe, refresh, peek,
       session: () => session, name};
     kinds.set(name, api);
     return api;

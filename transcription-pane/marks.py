@@ -71,16 +71,21 @@ class RoundReadsKind:
 
     name = round_reads.KIND
     body_limit = 512 * 1024
-    query_fields = frozenset({'of', 'rev'})
+    query_fields = frozenset({'of', 'session', 'rev'})
 
     def __init__(self, store=None):
         self.store = store if store is not None else round_reads.RoundReads()
 
     def shard_of(self, args):
-        """GET ?of=<any stamped item key of the conversation>[&rev=]; POST {schemaVersion: 1, session, set}."""
+        """GET ?of=<any stamped item key of the conversation>[&rev=], or ?session=<session key>[&rev=] (a read of a
+        conversation not on screen: the Programs rows' unread counts); POST {schemaVersion: 1, session, set}."""
         if isinstance(args, Query):
-            if 'of' not in args or set(args) - self.query_fields:
-                raise MarkError(400, 'schema', 'round reads take of=<item key> and an optional rev=')
+            if len({'of', 'session'} & set(args)) != 1 or set(args) - self.query_fields:
+                raise MarkError(400, 'schema', 'round reads take of=<item key> or session=<session key>, and an optional rev=')
+            if 'session' in args:
+                if not item_keys.SESSION.fullmatch(args['session']):
+                    raise MarkError(400, 'schema', 'session= takes a canonical session key (claude:cc-… or opencode:ses_…)')
+                return args['session']
             try:
                 return item_keys.parse(args['of'])[0]
             except ValueError as error:

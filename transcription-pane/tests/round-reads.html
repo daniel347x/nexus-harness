@@ -16,8 +16,8 @@
   // ---- the store, as /api/marks/round-reads answers (round_reads.py): one document per conversation (the session part
   // of any stamped item key), since = the baseline (a reply older than it counts read unless marked), a revision per write.
   const T0=1760000000,SINCE=1760500000;
-  const RR={docs:{},revs:{},gets:[],posts:[],gone:false};
-  const reset=()=>{RR.docs={};RR.revs={};RR.gets=[];RR.posts=[];RR.gone=false;};
+  const RR={docs:{},revs:{},gets:[],peeks:[],posts:[],gone:false};
+  const reset=()=>{RR.docs={};RR.revs={};RR.gets=[];RR.peeks=[];RR.posts=[];RR.gone=false;};
   const sessionOf=key=>typeof key==='string'&&key.startsWith('item:')&&key.lastIndexOf('@')>5?key.slice(5,key.lastIndexOf('@')):null;
   window.roundReads=(url,init)=>{
     const err=(status,code)=>({status,data:{schemaVersion:1,status:code,error:code}});
@@ -25,7 +25,8 @@
     const u=new URL(url,location.href),doc=s=>RR.docs[s]||(RR.docs[s]={}),rev=s=>String(RR.revs[s]||0);
     const reply=s=>({schemaVersion:1,kind:'round-reads',session:s,since:SINCE,revision:rev(s),reads:JSON.parse(JSON.stringify(doc(s)))});
     if(!init?.method||init.method==='GET'){
-      const s=sessionOf(u.searchParams.get('of'));RR.gets.push(s);if(!s)return err(400,'bad-request');
+      // of=<any stamped item key>, or session=<session key> (a Programs row's count: a read without watching)
+      const peek=u.searchParams.get('session'),s=peek||sessionOf(u.searchParams.get('of'));RR.gets.push(s);if(peek)RR.peeks.push(peek);if(!s)return err(400,'bad-request');
       return u.searchParams.get('rev')===rev(s)?{status:200,data:{schemaVersion:1,kind:'round-reads',session:s,revision:rev(s),unchanged:true}}:{status:200,data:reply(s)};
     }
     const body=JSON.parse(init.body),s=body.session;RR.posts.push(body);
@@ -335,6 +336,35 @@
         q.dreplies().every(n=>n.dataset.state==='read')&&q.de('history-rounds-summary').textContent==='Nothing unread'&&q.de('history-rounds-seen').hidden);
       q.de('history-rounds-close').click();await sleep(40);
       check('desktop D1: the store was never asked about the Conductor ['+RR.gets.join()+']',!RR.gets.includes('claude:cc-'+W.uuid)&&F.errors.length===0);
+    });
+
+    // ================================================================ A · a Manager row's unread count is its pill's total
+    await scenario('desktop A',async()=>{
+      const C=fresh();C.round('Fourth');C.round('Fifth');await blank();const q=await desktop();
+      const rowOf=title=>[...q.dd.querySelectorAll('#sessions-pinned .session-item, #sessions-list .session-item')].find(n=>n.querySelector('.name-text')?.textContent.includes(title));
+      const countOf=title=>rowOf(title)?.querySelector('.unread-count')?.textContent ?? '';
+      await until(()=>q.dapi.state.inventory?.length===2,'desktop inventory');
+      await until(()=>countOf('Manager-Session-1')==='2','the Manager row counted').catch(()=>{});
+      check('desktop A: unopened, the Manager row counts its two unread rounds (Fourth, Fifth; the three from before since read) ['+countOf('Manager-Session-1')+'] by a peek of its shard ['+RR.peeks.join()+'] and its lean outline',
+        countOf('Manager-Session-1')==='2'&&RR.peeks.includes(C.session)&&F.requests.some(u=>u.startsWith('/api/claude/events')&&/[?&]lean=1/.test(u)&&/[?&]sessionRef=s1/.test(u)));
+      check('desktop A: the Conductor row shows no count, and its shard is never read ['+RR.gets.join()+']',!!rowOf('Conductor-1')&&!rowOf('Conductor-1').querySelector('.unread-count')&&
+        !RR.gets.includes('claude:cc-'+W.uuid));
+      const badge=rowOf('Manager-Session-1')?.querySelector('.unread-count'),name=rowOf('Manager-Session-1')?.querySelector('.name-text');
+      check('desktop A: the count sits right after the name, in the pill\'s red',!!badge&&name?.nextElementSibling===badge&&q.dw.getComputedStyle(badge).backgroundColor==='rgb(154, 42, 34)');
+      await q.open('s1','Fifth answer');await sleep(200);
+      await until(()=>countOf('Manager-Session-1')===String(q.drounds().total)&&q.dapi.state.pillUnread,'the row takes the pill').catch(()=>{});
+      check('desktop A: opened, the row\'s count equals the conversation\'s pill total ['+countOf('Manager-Session-1')+'] '+q.dsay(),
+        q.drounds().total===2&&countOf('Manager-Session-1')==='2'&&q.dapi.state.pillUnread?.key===C.session);
+      q.drow('Fifth answer').querySelector('.event-read').click();
+      await until(()=>countOf('Manager-Session-1')==='1','the row drops').catch(()=>{});
+      check('desktop A: marking a round read drops the row\'s count with the pill ['+countOf('Manager-Session-1')+'] '+q.dsay(),
+        q.drounds().total===1&&countOf('Manager-Session-1')==='1'&&RR.posts.length===1);
+      q.drow('Fourth answer').querySelector('.event-read').click();
+      await until(()=>!countOf('Manager-Session-1'),'the count goes').catch(()=>{});
+      check('desktop A: nothing unread, no count on the row (hidden at 0) '+q.dsay(),q.drounds().total===0&&!rowOf('Manager-Session-1')?.querySelector('.unread-count'));
+      await until(()=>RR.posts.length===2,'two writes',200).catch(()=>{});await sleep(60);
+      check('desktop A: counting wrote nothing; only the two marks were written; no error ['+F.errors.join('; ')+'] '+JSON.stringify(RR.posts.map(b=>b.set)),
+        RR.posts.length===2&&F.errors.length===0);
     });
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

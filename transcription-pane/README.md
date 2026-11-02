@@ -1130,7 +1130,8 @@ handling; no cross-origin OPTIONS grant; no-store):
   404 `missing`, 405 `method`, 413 `body-limit`, 502 `read-failure`). U1 serves **`round-reads`**, Dan's explicit
   read/unread per round (`round_reads.py`): `GET ?of=<any stamped item key of the conversation>[&rev=R]` answers
   `{schemaVersion:1,kind,session,since,revision,reads:{"<reply item key>":{read,at}}}` (`{…,revision,unchanged:true}`
-  while R matches); `POST {schemaVersion:1,session,set:{"<item key>":true|false|null}}` (1–2000 keys of that session,
+  while R matches); `GET ?session=<session key>[&rev=R]` answers the same for a conversation not on screen (the Programs
+  rows' unread counts, `marks.js` `peek`; exactly one of `of` and `session`); `POST {schemaVersion:1,session,set:{"<item key>":true|false|null}}` (1–2000 keys of that session,
   `null` removes the entry: Undo; body ≤ 512 KiB) answers the same reply. One Library file per conversation,
   `app-marks/round-reads/<sha256 of session key>.json`, plus `since.json`, the baseline written once by the first
   request (a round whose reply is older counts as read); locks in WSL `lock_dir/round-reads/`. An unreadable or
@@ -3451,7 +3452,18 @@ phone, `managerConversation` on the desktop: the selected Manager, a viewed sess
 History copy): a Conductor's, worker's, seat's, helper's, fork's or subagent's conversation shows no dots, counts
 nothing unread and keeps the pill grey (its amber and pulse unchanged), and so does any conversation whose role cannot
 be told; ☆ stars, notes and 📝/✎ are unchanged everywhere. A pane server from before the marks layer answers 404:
-then nothing is unread and no dot shows until its restart. Separately, rows that arrive from the live tail while
+then nothing is unread and no dot shows until its restart.
+**Each Manager conversation's row in Programs shows its unread rounds** (desktop sidebar and phone Programs, the same
+`sessions.js`; live Manager rows only, `isManagerRow`, never a worker's, Conductor's, seat's, helper's or subagent's): a
+small red count right after its name, hidden at 0, the same number its ↓ Latest pill counts. The conversation on screen
+gives its row its pill's own total once its outline has settled (desktop `state.pillUnread`; the phone's Chat through
+`opcPillUnread`); any other visible Manager row is counted by the pill's own engine (`seen-latest.js` `unread`, over the
+conversation's lean outline read from its first row, projected as `historyOutline` projects it) and that conversation's
+round-reads shard (`marks.js` `peek`, `GET ?session=`), through the sidebar's two detail slots (visible rows only). A
+conversation with no activity stamp after `since` and no explicit unread mark counts 0 without any outline; otherwise
+the outline is kept per conversation and read on from its last finished round when its activity moves, and the shard is
+peeked again on the marks cadence (10 s, with `rev`). The phone's pinned Manager family fold shows the family's total.
+Display only: counting never changes a read state. A pane server without `session=` shows no counts until its restart. Separately, rows that arrive from the live tail while
 their end is off screen are **new** (a zero-height `.seen-end` marker at each row's end, watched by one
 IntersectionObserver): that lights the pill amber **⋯ ↓** while the round under way has new rows below, and pulses it;
 it never decides a round's read state. The pill counts unread finished rounds above (**↑2**) and below (**↓1**), with
@@ -4336,6 +4348,10 @@ the bottom while three rounds arrive leaves all three unread (the pill red "↑2
 unread); R2 a jump to an unread round, reading to its end and scrolling past it leave it unread; R3 the marks made by the
 dots survive a reload and show on a second page (the other device); D1 a Conductor's conversation shows no dot, nothing
 unread, a grey pill and its ☆, and the store is never asked about it. R1–R3 fail on the code before U1 (9939759).
+A (the Programs rows' counts) on the desktop: unopened, the Manager row counts its two unread rounds by a `session=` peek
+and its lean outline, right after its name in the pill's red, while the Conductor row shows none and its shard is never
+read; opened, the row's count equals the pill's total; marking rounds read drops it with the pill, hidden at 0; counting
+writes nothing. A fails on the code before it (no count).
 `read-aloud-next` loads the same actual pages with the actual `read-aloud.js` (every message a saved reading, one fixture
 audio element) over twenty rounds, four unread, the first above both loaded windows: in the player of a Manager's reply
 both buttons at the top, side by side, at least 44 px; Next unread playing the next unread reply and leaving the round as
@@ -4359,7 +4375,9 @@ and then 📝 from the reader, its note shown in the reader and the list; Dan's 
 Close, Escape or a press outside return to the list as it was (the host hidden and empty again, the list's scroll
 unchanged; the desktop row focused). Every piece fails on the code before it (A: the lists without
 `data-opc-no-handles`; B and C: A's code).
-`marks.test.cjs` (node, offline) checks the marks client and the rounds engine's read state.
+`marks.test.cjs` (node, offline) checks the marks client and the rounds engine's read state, `peek` by session key (the
+watched rule, `rev`, a server without `session=`), and that `unread` counts exactly the pill's total for the same rows and
+marks, live and History.
 `history-rounds.test.cjs` checks the shared rules, marker-less older bodies,
 an earlier outline marker replacing provisional cuts, re-archiving, unchanged live receipts and exact item-star payloads.
 `test_lean_rows.py` checks the projection

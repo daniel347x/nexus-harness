@@ -109,6 +109,20 @@ class MarksRoute(RouteCase):
         assert RoundReads().read(SESSION)['reads'] == undone['reads']  # What a restarted server would read.
         assert self.store.path(SESSION).parent == Path(self.settings.app_marks_dir) / 'round-reads'
 
+    def test_a_conversation_not_on_screen_is_read_by_its_session_key(self):
+        # The Programs rows' unread counts (marks.js peek): the same shard and reply as of=, addressed by the session key.
+        written = self.request(method='POST', data=body({key('msg_a'): False}))[1]
+        by_session = ROUTE + '?session=' + quote(SESSION, safe='')
+        assert self.request(by_session) == (200, written)
+        assert self.request(by_session + '&rev=' + quote(written['revision'], safe=''))[1]['unchanged'] is True
+        status, other = self.request(ROUTE + '?session=' + quote(OTHER, safe=''))
+        assert status == 200 and other['session'] == OTHER and other['reads'] == {}
+        assert not self.store.path(OTHER).exists()  # a read writes nothing
+        for route in (ROUTE + '?session=', ROUTE + '?session=claude:cc-nope', ROUTE + '?session=' + quote(key('msg_a'), safe=''),
+                      by_session + '&of=' + quote(key('msg_a'), safe=''), by_session + '&session=' + quote(OTHER, safe='')):
+            status, reply = self.request(route)
+            assert (status, reply['status']) == (400, 'schema'), route
+
     def test_rev_answers_unchanged(self):
         first = self.request(of(key('msg_a')))[1]
         assert self.request(of(key('msg_a'), first['revision'])) == (200, {

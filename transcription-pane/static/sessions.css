@@ -308,6 +308,11 @@ body:not(.phone-programs) #sessions-list > .session-group > h3 { cursor:pointer;
 .session-name > .session-kids { flex:none; margin-left:.35em; font-size:var(--kids-fs); font-weight:500; line-height:1;
   color:var(--kids-text); font-variant-numeric:tabular-nums; white-space:nowrap; pointer-events:none; }
 .session-kids > .kids-arrow { margin-right:3px; color:var(--kids-arrow); font-size:11px; }
+/* A Manager conversation's unread rounds (sessions.js unreadBadge), tight after its name and on the phone's pinned
+   family fold: the ↓ Latest pill's red, never pushed to the right rail, never squeezed by the name's ellipsis. */
+.unread-count { display:inline-block; flex:none; align-self:center; min-width:1.5em; margin-left:.3em; padding:0 .4em;
+  border:1px solid var(--final-accent); border-radius:999px; background:#9a2a22; color:#fff; font-size:var(--kids-fs);
+  font-weight:700; line-height:1.4; text-align:center; font-variant-numeric:tabular-nums; white-space:nowrap; pointer-events:none; }
 .role-word { flex:none; font-weight:650; color:var(--badge-other); }
 .role-word[data-role=manager] { color:var(--badge-manager); } .role-word[data-role=conductor] { color:var(--badge-conductor); }
 .role-word[data-role=quick-worker] { color:var(--badge-quick); } .role-word[data-role=helper] { color:var(--badge-helper); }

@@ -20,7 +20,7 @@ body.phone-programs main { grid-template-columns: minmax(0, 1fr); height: calc(1
     -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
   .phone-programs #sessions-pinned-fold > .pinned-fold-toggle { flex: none; width: 12px; font-size: 11px; color: var(--side-group); }
   .phone-programs #sessions-pinned-fold > .pinned-fold-names { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-  .phone-programs #sessions-pinned-fold > :is(.rollup-badge, .halt-flag) { margin-left: 0; }
+  .phone-programs #sessions-pinned-fold > :is(.rollup-badge, .halt-flag, .unread-count) { margin-left: 0; }
   .phone-programs #sessions-pinned[data-folded="true"] { display: none; }
 }
 /* A tap anywhere on a row with sessions under it opens or closes them. Rows, program names and

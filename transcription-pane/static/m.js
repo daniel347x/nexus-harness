@@ -2015,9 +2015,10 @@ const phoneManager = (() => {
   // wake-up names its task by run id even from a server that sends task rows without one. History uses the same engine
   // with its archived backend's stored/inferred ends; all its rounds are seen, none under way.
   function chatRounds(chat) {
-    if (!chat?.roundItems) return NO_ROUNDS;
+    if (!chat?.roundItems) { state.pillReads=false; return NO_ROUNDS; }
     const live=chat.reader.backend === 'claude' ? (chat.viewer ? state.viewing?.liveState : state.target?.liveState) : null, tasks=live?.background_tasks;
     const key=thinkingMemory(chat).conversation, reads=roundReads(chat);
+    state.pillReads=!!reads;  // the pill counts this conversation's unread rounds (pillUnread: its Programs row takes the total)
     // A live Manager conversation reads its outline in the background as it opens, so unread rounds older than the
     // resident window count on the pill too (History reads its outline when the sheet opens).
     if (reads && chat.reader.backend !== 'history') void phoneOutline(chat,true);
@@ -2063,6 +2064,17 @@ const phoneManager = (() => {
   function outlineSettled(chat) {
     const o=chat && state.outlines?.get(thinkingMemory(chat).conversation);
     return !!o && (o.ready || o.tried && !o.reading);
+  }
+  // @beacon[
+  //   id=opc-pane@phonePillUnread,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=The Programs frame's way to the Chat pill (opcPillUnread): {key, total} for the live Manager conversation Chat shows, its pill's unread rounds once its outline has settled, so that conversation's Programs row shows exactly the pill's number (sessions.js unreadOf); null for History, a non-Manager conversation, no read state or an outline still loading. Read only.,
+  // ]
+  function pillUnread() {
+    const chat=shown();
+    if (!chat || !state.pillReads || chat.reader.backend === 'history' || !outlineSettled(chat)) return null;
+    const key=conversationKey(); return key ? {key,total:state.rounds?.total || 0} : null;
   }
   // @beacon[
   //   id=opc-pane@phoneRounds,
@@ -5231,7 +5243,7 @@ const phoneManager = (() => {
     readContexts:phoneReadContexts,readUsage:phoneReadUsage,quotaShade,openNewManager:phoneOpenNewManager,launchManager:paneActivity('launch',phoneLaunchManager),openNewSub:phoneOpenNewSub,launchNewSub:paneActivity('launch',phoneLaunchNewSub),first:phoneFirst,latest:phoneLatest,
     openSession:phoneOpenSession,openInView:phoneOpenInView,programPosition:phoneProgramPosition,revealSession:phoneRevealSession,turnAt,showTurn:phoneShowTurn,rounds:setRounds,
     openCodeActivity:phoneOpenCodeActivity,leaveViewer,openTune:phoneOpenTune,closeTune,applyTune:paneActivity('control',phoneApplyTune),readTune,pollControls,maximize:setMaximized,viewImmersive:phoneViewImmersive,viewMaximized:phoneViewMaximized,programCards:phoneProgramCards,state,
-    starred:phoneStarred,showItem:phoneShowItem,conversationKey,drafts:()=>drafts,switchDraft,
+    starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
     rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};
 })();
@@ -5250,5 +5262,7 @@ globalThis.opcProgramsMaximized=on=>phoneManager.maximize(on?'programs':null);
 globalThis.opcProgramCards=on=>phoneManager.programCards(!!on);
 // Programs' global ⋯ → ★ Starred (its frame): the ★ sheet here, over every view, at All.
 globalThis.opcStarredList=scope=>phoneManager.starred(scope || 'all');
+// Programs' Manager rows (its frame): the Chat pill's unread rounds for the conversation Chat shows.
+globalThis.opcPillUnread=()=>phoneManager.pillUnread();
 
 phoneManager.start();

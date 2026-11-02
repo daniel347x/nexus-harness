@@ -12,7 +12,7 @@ const tick=()=>new Promise(resolve=>setImmediate(resolve));
 async function settle(n=6){for(let i=0;i<n;i++)await tick();}
 
 // A fake server: one shard per session, since fixed; fail/hold switches; every request recorded.
-function server({since=100,status=200}={}) {
+function server({since=100,status=200,sessions=true}={}) {
   const shards=new Map(),requests=[];let revision=0,fail=null,hold=null;
   const doc=session=>({schemaVersion:1,kind:'round-reads',session,since,revision:String(revision),reads:{...(shards.get(session) || {})}});
   async function fetch(url,init={}) {
@@ -22,7 +22,9 @@ function server({since=100,status=200}={}) {
     if(status!==200)return reply(status,{schemaVersion:1,status:'missing',error:'no such route'});
     if(fail)return reply(fail,{schemaVersion:1,status:'read-failure',error:'store write failed'});
     if((init.method || 'GET')==='GET') {
-      const of=u.searchParams.get('of'),session=of.slice(5,of.lastIndexOf('@'));
+      // of=<item key>, or session=<session key> (a server from before session= answers that 400, as round reads do)
+      if(u.searchParams.has('session') && !sessions)return reply(400,{schemaVersion:1,status:'schema',error:'round reads take of=<item key> and an optional rev='});
+      const of=u.searchParams.get('of'),session=of?of.slice(5,of.lastIndexOf('@')):u.searchParams.get('session');
       if(u.searchParams.get('rev')===String(revision))return reply(200,{schemaVersion:1,kind:'round-reads',session,revision:String(revision),unchanged:true});
       return reply(200,doc(session));
     }
@@ -142,6 +144,61 @@ test('the rounds engine: unread only through reads, never by being on screen; no
   assert.equal(ctx.opcSeenLatest.summary(count({reads})),'1 unread below');
   const previous=await reads.setMany({[key('r2')]:true});
   assert.equal(count({reads}).total,0);assert.deepEqual(plain(previous),{[key('r2')]:null});
+});
+
+test('peek reads any conversation by its session key without watching it: the watched rule, rev, and an older server',async()=>{
+  const fake=server({since:1000}),{marks}=load(fake),reads=marks.kind('round-reads');let notices=0;reads.subscribe(()=>notices++);
+  fake.shards.set(OTHER,{[key('old',OTHER)]:{read:false,at:5},[key('new',OTHER)]:{read:true,at:6}});
+  reads.watch(key('msg_a'));await settle();const watched=notices;
+  const peek=await reads.peek(OTHER);
+  assert.equal(fake.requests.at(-1).url,'/api/marks/round-reads?session='+encodeURIComponent(OTHER));
+  assert.equal(peek.session,OTHER);assert.equal(peek.since,1000);assert.equal(peek.marked,1,'one explicit read:false');
+  assert.equal(peek.isRead(key('old',OTHER),50),false,'an explicit unread mark beats an old time');
+  assert.equal(peek.isRead(key('new',OTHER),1500),true,'an explicit read mark beats a new time');
+  assert.equal(peek.isRead(key('fresh',OTHER),1500),false,'unmarked from since on: unread');
+  assert.equal(peek.isRead(key('older',OTHER),500),true,'unmarked before since: read');
+  assert.equal(reads.session(),SESSION,'the watched conversation is untouched');assert.equal(notices,watched,'no subscriber told');
+  assert.equal(reads.explicit(key('old',OTHER)),null,'nothing of the peeked shard joins the watched one');
+  const same=await reads.peek(OTHER,peek.revision);
+  assert.deepEqual(plain(same),{unchanged:true,revision:peek.revision});assert.match(fake.requests.at(-1).url,/&rev=/);
+  assert.equal(await reads.peek('not-a-session'),null,'only a session key');
+  const old=server({sessions:false}),second=load(old).marks.kind('round-reads');
+  assert.deepEqual(plain(await second.peek(OTHER)),{unsupported:true},'a server without session= says so, nothing more');
+});
+
+test('unread counts exactly what the pill counts: the same rounds, reply keys and marks, live and History',async()=>{
+  const fake=server({since:1000}),{marks}=load(fake),reads=marks.kind('round-reads');
+  const win={IntersectionObserver:class {observe() {}},frameElement:null};
+  const doc={hidden:false,defaultView:win},viewport={ownerDocument:doc,getClientRects:()=>[{}]};
+  const ctx={setTimeout,clearTimeout};vm.runInNewContext(seenSource,ctx);
+  const tracker=ctx.opcSeenLatest.create(viewport),unread=ctx.opcSeenLatest.unread;
+  assert.equal(typeof unread,'function');
+  // Six live rounds (two before since), tool calls, an interrupted round with no reply, an empty reply row, and a round under way.
+  const items=[];let seq=0;
+  const push=(kind,extra={})=>items.push({seq:seq++,kind,text:'',calls:0,shown:true,...extra});
+  for(const [i,time,tools] of [[0,900,1],[1,950,0],[2,1001,2],[3,1002,0],[4,1003,1],[5,1004,0]]) {
+    push('user',{text:'ask '+i,time});
+    for(let t=0;t<tools;t++)push('assistant',{calls:1,time,star:{key:key('tool'+i+'_'+t)}});
+    push('assistant',{text:'reply '+i,time,star:{key:key('r'+i)}});push('result',{time,receipt:{}});
+  }
+  push('user',{text:'interrupted',time:1005});push('assistant',{calls:1,time:1005});push('result',{time:1005,receipt:{is_error:true}});
+  push('user',{text:'still going',time:1006});push('assistant',{text:'thinking aloud',time:1006,star:{key:key('live')}});
+  reads.watch(key('r0'));await settle();
+  await reads.setMany({[key('r1')]:false,[key('r3')]:true});  // an old round marked unread, a new one marked read
+  const peek=await reads.peek(SESSION);
+  const pill=tracker.rounds('live',items,{epoch:'e',end:true,reads}).total;
+  assert.equal(pill,4,'r1 (marked), r2, r4, r5 unread; r3 marked read; the round under way and the interrupted one never count');
+  assert.equal(unread(items,{reads:peek}),pill,'the row count from a peek is the pill total');
+  assert.equal(unread(items,{reads}),pill,'and from the watched client too');
+  assert.equal(unread(items,{reads:null}),0,'no store: nothing unread');
+  // History Claude (rounds close at a settled reply without calls): the same equality on the same rows, receipts left out.
+  const archived=items.filter(item=>item.kind!=='result').map((item,n)=>({...item,seq:n}));
+  const history=tracker.rounds('history',archived,{epoch:'h',end:false,history:'claude',reads}).total;
+  assert.equal(unread(archived,{history:'claude',reads:peek}),history);
+  await reads.setMany({[key('r2')]:true,[key('r4')]:true,[key('r5')]:true});
+  const after=await reads.peek(SESSION);
+  assert.equal(unread(items,{reads:after}),tracker.rounds('live',items,{epoch:'e',end:true,reads}).total);
+  assert.equal(unread(items,{reads:after}),1,'only the old round marked unread is left');
 });
 
 // ---- the single-document shape (view-saved, the first; U2's marks next): one document of valued entries, read whole.
