@@ -16,8 +16,8 @@ beyond the pre-stop queue budget. Popups use its service/Manager/notice facts, n
   oc.sh claude_restart --close-idle --resume ‹uuid›                    # and resume this same conversation
   oc.sh claude_restart --close-idle --launch-manager --model claude-opus-5-5 --effort high
 
-Every argument except --timeout and --interval is passed to claude_restart.sh unchanged. Run it as the LAST action of
-the turn. Log: /tmp/opencode/oc_claude_restart.log
+Every argument except --timeout and --interval is passed to claude_restart.sh unchanged. In guarded mode, run it as
+the LAST action of the turn; warm mode has no end-turn wait. Log: /tmp/opencode/oc_claude_restart.log
 """
 from __future__ import annotations
 

@@ -4,7 +4,7 @@
 the exact old host, observes its exit, and uses the same replacement/status/recover engine.
 Never combine it with guarded process-moving options. Warm authorizes no Manager follow-up.
 
-The one-command form of the guarded restart recipe in ``docs/claude-headless-manager.md``. It closes
+Without --warm, the guarded recipe in ``docs/claude-headless-manager.md`` applies. It closes
 nothing on a guess and signals nothing on a guess:
 
 1. read the live session list; refuse if **any** session with a live or unproved owner is unsettled
