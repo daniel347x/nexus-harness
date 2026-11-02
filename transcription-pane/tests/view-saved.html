@@ -3,6 +3,8 @@
 <style>body{margin:0;display:flex;flex-wrap:wrap;gap:8px;align-items:flex-start}iframe{border:0;display:block}#m-glimpse-frame{width:390px;height:844px}#desktop-view-frame{width:900px;height:700px}pre{white-space:pre-wrap;width:100%}</style>
 <iframe id="m-glimpse-frame" title="Actual View page, framed as /m frames it"></iframe><iframe id="desktop-view-frame" title="Actual View page, framed as the desktop View pane frames it"></iframe><pre id="results">running…</pre>
 <script src="view-roots-fake.js"></script>
+<script src="../static/refine-defaults.js"></script>
+<script src="../static/refine-core.js"></script>
 <script src="../static/note-editor.js"></script>
 <script>
 // The actual static/glimpse.html (glimpse.js, view-history.js, marks.js), twice: in a frame whose id is /m's (the phone)
@@ -188,6 +190,30 @@
     g('roots-undo').querySelector('button').click();
     await until(()=>fx.saved.entries[VA]&&cardOf(P,A),'undone');
     check('Undo writes it back whole: its trail, cursor, note and times; the Undo line goes',same(fx.saved.entries[VA],before)&&g('roots-undo').hidden);
+    // --- RA&S on a saved view's note (the background run; its Refine held): the saved card is outlined from the close
+    // until the save lands, through a repaint of the list; then the brief done cue, then nothing. The note is put back after.
+    {
+      const realCore=window.opcRefineCore,held=[];localStorage.setItem('refine_anthropic_api_key','sk-test');
+      window.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>held.push({options,resolve,reject}))};
+      try{
+        act(cardOf(P,A),'note').click();await until(()=>document.querySelector('.opc-note-editor'),'Edit Note window for RA&S');
+        const box=document.querySelector('.opc-note-text');box.value='um a refined saved note';box.dispatchEvent(new Event('input',{bubbles:true}));
+        document.querySelector('.opc-note-ras').click();document.querySelector('.opc-note-ras-refine').click();
+        await until(()=>held.length,'the saved view\'s Refine');
+        const mark=()=>cardOf(P,A)?.dataset.notePending || '',style=()=>cardOf(P,A)?P.w.getComputedStyle(cardOf(P,A)).outlineStyle:'';
+        const pending=!document.querySelector('.opc-note-editor')&&mark()==='pending'&&style()==='dashed'&&rcards(P).filter(c=>c.dataset.notePending).length===1;
+        const was=cardOf(P,A);hist.saved.show('saved');await sleep(20);
+        const repainted=cardOf(P,A)!==was&&mark()==='pending'&&style()==='dashed';
+        held[0].resolve({text:'A refined saved note.'});
+        await until(()=>fx.saved.entries[VA]?.note==='A refined saved note.'&&cardOf(P,A)?.querySelector('.g-rcard-note')?.textContent.includes('A refined saved note.'),'the refined note saved');
+        const done=mark()==='done'&&style()==='solid';
+        await sleep(1700);
+        const cleared=mark()===''&&style()==='none';
+        check('RA&S on a saved view\'s note outlines its card from the close until the save lands, through a repaint of the list; then the brief done cue, then nothing '+
+          JSON.stringify({pending,repainted,done,cleared}),pending&&repainted&&done&&cleared);
+      }finally{window.opcRefineCore=realCore;localStorage.removeItem('refine_anthropic_api_key');}
+      await P.saved.set(VA,{...P.saved.get(VA),note:before.note});await until(()=>fx.saved.entries[VA].note===before.note,'the note put back');
+    }
     hist.closeRoots();
     // --- the desktop reads the same saved views; a change there reaches the phone
     const D=await load('desktop');

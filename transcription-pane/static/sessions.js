@@ -950,16 +950,16 @@
     //   id=opc-pane@loadSessionNotes,
     //   slice_labels=opc-pane,opc-history,
     //   kind=ast,
-    //   comment=Read session notes on the existing sidebar cadence in live and History, from their own store by permanent session: key. A revision and the per-key write queues (saveSessionNote) keep a read that started before a save from bringing the old note back. Failures keep the last display; an older server's 404 hides the note controls; no stars cards or live membership reads.,
+    //   comment=Read session notes on the existing sidebar cadence in live and History, from their own store by permanent session: key. A revision and the per-key write queues (saveSessionNote) keep a read from bringing an old note back: it is adopted only when no save was in flight as it was sent, none started while it travelled and none is in flight as it lands (a save landing on the server after the read would be missing from it). Failures keep the last display; an older server's 404 hides the note controls; no stars cards or live membership reads.,
     // ]
     async function loadSessionNotes() {
       if(state.sessionNotesBusy)return;
-      state.sessionNotesBusy=true;const revision=state.sessionNoteRevision;
+      state.sessionNotesBusy=true;const revision=state.sessionNoteRevision,quiet=!state.sessionNoteQueues.size;
       try {
         const data=await json('/api/session-notes',{},Infinity);
         if(data?.schemaVersion!==1 || !data.notes || typeof data.notes!=='object' || Array.isArray(data.notes))throw Error('invalid session notes schema');
         state.sessionNotesAvailable=true;
-        if(revision===state.sessionNoteRevision && !state.sessionNoteQueues.size)state.sessionNotes=data.notes;
+        if(quiet && revision===state.sessionNoteRevision && !state.sessionNoteQueues.size)state.sessionNotes=data.notes;
       } catch(e) {if(e.code===404)state.sessionNotesAvailable=false;/* Otherwise keep the last notes while the server is unavailable. */}
       finally {state.sessionNotesBusy=false;inventory();}
     }
@@ -999,6 +999,18 @@
       if(!sidebarOnly && globalThis.opcNoteEditor?.open)return globalThis.opcNoteEditor;
       try{return view?.parent && view.parent!==view && view.parent.opcNoteEditor?.open?view.parent.opcNoteEditor:globalThis.opcNoteEditor || null;}catch(_){return globalThis.opcNoteEditor || null;}
     }
+    // A session note on its way: the window's status for its key ('pending' while an RA&S refines and saves it in the
+    // background, then 'done' briefly), painted on the row's note block by noteBlock at every draw. A change redraws the
+    // tree (one subscription to the window, which may be /m's around this frame; dropped as this page goes).
+    function noteStatus(key) {
+      const editor=noteEditor();
+      if(editor?.subscribe && editor!==state.noteWatched){
+        try{state.noteUnwatch?.();}catch(_){/* the previous window's page is gone */}
+        state.noteWatched=editor;state.noteUnwatch=editor.subscribe(changed=>{if(typeof changed==='string' && changed.startsWith('session:'))inventory();});
+      }
+      try{return key && editor?.status?String(editor.status(key) || ''):'';}catch(_){return '';}
+    }
+    view?.addEventListener?.('pagehide',()=>{try{state.noteUnwatch?.();}catch(_){/* gone */}state.noteWatched=state.noteUnwatch=null;});
     // @beacon[
     //   id=opc-pane@openSessionNote,
     //   slice_labels=opc-pane,
@@ -1023,12 +1035,14 @@
     //   id=opc-pane@noteBlock,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The one drawing of a session's note, for all three row builders on desktop and phone, live and History: yellow, whole, rendered as Markdown with its line breaks kept (opcItemStars.renderNote; the exact text without the renderer), selectable, its links opening in a new tab, a sibling of the row's tap target so a tap on it opens nothing; its ✎ opens the Edit Note window (openSessionNote). Null when the session has no note.,
+    //   comment=The one drawing of a session's note, for all three row builders on desktop and phone, live and History: yellow, whole, rendered as Markdown with its line breaks kept (opcItemStars.renderNote; the exact text without the renderer), selectable, its links opening in a new tab, a sibling of the row's tap target so a tap on it opens nothing; its ✎ opens the Edit Note window (openSessionNote). While an RA&S refines and saves the note in the background the block carries the window's status (data-note-pending: outlined, then done briefly; noteStatus), and a session with no note yet shows a dim line saying its note is on its way. Null when the session has no note and none is on its way.,
     // ]
     function noteBlock(key,anchor,title) {
-      const note=sessionNote(key);if(!note)return null;
+      const note=sessionNote(key),pending=noteStatus(key);if(!note && pending!=='pending')return null;
       const block=element('div',undefined,'session-note-block');block.dataset.noteKey=key;block.dataset.anchor=anchor+':note';
+      if(pending)block.dataset.notePending=pending;
       const text=element('div',undefined,'session-note-text');
+      if(!note){text.classList.add('opc-note-coming');text.textContent='Note on its way: refining and saving…';block.append(text);return block;}
       if(globalThis.opcItemStars?.renderNote)globalThis.opcItemStars.renderNote(text,note);else text.textContent=note;
       block.append(text);
       if(state.sessionNotesAvailable===true && noteEditor()){

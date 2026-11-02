@@ -370,6 +370,41 @@
       }finally{Storage.prototype.setItem=realSet;}
       check('…and saves as Save does',!editor()&&JSON.stringify(landed.at(-1))==='{"key":"item:ras-full","text":"Storage full."}');
     });
+    // ---- the note's row status (status/subscribe), which every row painter paints as its outline: pending from the close
+    // until the save lands, done briefly, then nothing; a failure clears it at once; notes independent; none in the window.
+    await workflow('RA&S: the note\'s row status, pending → done → cleared, heard by subscribers',async()=>{
+      landed.length=0;clearToasts();
+      const heard=[],seen=[];let afterSaveSaw=null;
+      const off=E.subscribe((key,status)=>heard.push(key+'='+status));
+      const broken=E.subscribe(()=>{throw new Error('a frame gone with its page');});
+      let n=calls.length;
+      openNote('item:st-a','old A',{afterSave:()=>{afterSaveSaw=E.status('item:st-a');}});type('um note A');ras('refine');await callsReach(n+1);
+      const a=calls.at(-1);
+      openNote('item:st-b','');type('um note B');ras('refine');await callsReach(n+2);
+      const b=calls.at(-1);
+      check('as RA&S closes the window its note\'s status is pending (already when its afterSave runs), each note on its own; subscribers hear it',
+        afterSaveSaw==='pending'&&E.status('item:st-a')==='pending'&&E.status('item:st-b')==='pending'&&E.status('item:other')===''&&
+        heard.join('|')==='item:st-a=pending|item:st-b=pending');
+      check('a listener that throws (a frame gone with its page) is dropped; the others still hear',heard.length===2);
+      saveAnswer=key=>{seen.push(key+':'+E.status(key));return true;};
+      b.resolve({text:'Note B.'});await sleep(10);
+      check('B\'s save lands: B is done (the brief done cue), A still pending; it was pending while saving '+JSON.stringify([E.status('item:st-b'),E.status('item:st-a'),seen]),
+        E.status('item:st-b')==='done'&&E.status('item:st-a')==='pending'&&JSON.stringify(seen)==='["item:st-b:pending"]'&&heard.at(-1)==='item:st-b=done');
+      await sleep(1700);
+      check('…then B clears on its own',E.status('item:st-b')===''&&heard.at(-1)==='item:st-b=');
+      a.reject(Object.assign(new Error('HTTP 529'),{status:529}));await sleep(10);
+      check('a failed Refine clears A at once and keeps its red notice',E.status('item:st-a')===''&&heard.at(-1)==='item:st-a='&&toasts().length===1&&toasts()[0].dataset.error==='true');
+      clearToasts();saveAnswer=()=>false;n=calls.length;
+      openNote('item:st-c','');type('um note C');ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Note C.'});await sleep(10);
+      check('a failed save clears its status too, its red notice kept',E.status('item:st-c')===''&&heard.slice(-2).join('|')==='item:st-c=pending|item:st-c='&&toasts().length===1);
+      clearToasts();saveAnswer=()=>true;const before=heard.length;
+      E.open({title:'no key',text:'',save:keyedSaver(null)});type('um keyless status');ras('refine');await sleep(5);calls.at(-1).resolve({text:'Keyless status.'});await sleep(10);
+      check('the in-window run (no key) has no row status: the window is its own cue',!editor()&&heard.length===before);
+      off();broken();
+      n=calls.length;openNote('item:st-d','');type('um note D');ras('refine');await callsReach(n+1);calls.at(-1).resolve({text:'Note D.'});await sleep(10);
+      check('an unsubscribed listener hears nothing more',heard.length===before&&E.status('item:st-d')==='done');
+      await sleep(1700);
+    });
     globalThis.fetch=realFetch;clearToasts();
     localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));

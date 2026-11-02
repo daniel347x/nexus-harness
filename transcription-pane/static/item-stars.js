@@ -14,6 +14,9 @@
   const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), lines = new Set(), queues = new Map();
   const lineOf = new WeakMap(), noteRenders = new Map();  // noteRenders: a note's text → its rendered nodes (renderNote)
   let revision = null, loaded = false, gone = false, timer = null, contextOf = null, noteNode = null, noteTimer = null, ready = null, guard = null;
+  // Reply ordering (settle): a logical clock of sends and arrivals, the last whole adoption's arrival, writes in flight,
+  // writes sent so far, and whether a reply was held back since the last whole adoption.
+  let ticks = 0, adoptedAt = 0, writing = 0, writeEpoch = 0, behind = false;
   let retainedKnown = false;  // an older pane server sends no retainedNotes: an unstarred entry then keeps the note it had
   const readyOnce = new Promise(resolve => { ready = resolve; });
 
@@ -31,25 +34,53 @@
     if (!response.ok) { const e = new Error(data.error || 'HTTP ' + response.status); e.status = response.status; e.code = data.status; throw e; }
     return data;
   }
-  // Adopt the server's active index and its retained entries' notes (data.stars, data.retainedNotes); answers the keys
-  // whose starred state, entry or note changed.
-  function adopt(data) {
+  // Adopt the server's active index and its retained entries' notes (data.stars, data.retainedNotes), or (only) one key's
+  // starred entry and retained note from them; answers the keys whose starred state, entry or note changed.
+  function adopt(data, only = null) {
     const next = data?.stars && typeof data.stars === 'object' ? data.stars : {}, changed = new Set();
-    for (const key of stars.keys()) if (!(key in next)) changed.add(key);
-    for (const [key, entry] of Object.entries(next)) {
-      if (JSON.stringify(stars.get(key)) !== JSON.stringify(entry)) changed.add(key);
-    }
-    stars.clear();
-    for (const [key, entry] of Object.entries(next)) stars.set(key, entry);
     const notes = data?.retainedNotes && typeof data.retainedNotes === 'object' ? data.retainedNotes : null;
-    if (notes) {
-      retainedKnown = true;
-      for (const key of retainedNotes.keys()) if (!(key in notes)) changed.add(key);
-      for (const [key, note] of Object.entries(notes)) if (typeof note === 'string' && retainedNotes.get(key) !== note) changed.add(key);
-      retainedNotes.clear();
-      for (const [key, note] of Object.entries(notes)) if (typeof note === 'string') retainedNotes.set(key, note);
+    if (notes) retainedKnown = true;
+    const keys = only !== null ? [only] : new Set([...stars.keys(), ...Object.keys(next), ...(notes ? [...retainedNotes.keys(), ...Object.keys(notes)] : [])]);
+    for (const key of keys) {
+      if (!Object.hasOwn(next, key)) { if (stars.delete(key)) changed.add(key); }
+      else if (JSON.stringify(stars.get(key)) !== JSON.stringify(next[key])) { stars.set(key, next[key]); changed.add(key); }
+      if (!notes) continue;
+      const note = typeof notes[key] === 'string' ? notes[key] : null;
+      if (note === null) { if (retainedNotes.delete(key)) changed.add(key); }
+      else if (retainedNotes.get(key) !== note) { retainedNotes.set(key, note); changed.add(key); }
     }
     return changed;
+  }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.settle,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Newest write wins on screen: every /api/item-stars reply carries the whole store as the server read it after that request, but replies can arrive out of order (two saves at once: two notes, a note and a star, two RA&S runs), and the server's revision only names a state (index mtime-size), it does not order two. A reply is adopted whole only when it is known to be newer than everything shown: sent after the last whole adoption arrived, with no other write of this page in flight at any moment while it travelled (asking stamps each request). Otherwise a write's reply gives only its own key (this page's writes of one key go one after another through queues, so its reply holds that key's newest), a read's reply is dropped, and once no write is in flight one fresh read (catchUp) takes the whole store again. revision follows whole adoptions only. On disk nothing can clobber: every write is a fresh read-modify-write of the one index under the store's two locks (item_stars.py _change).,
+  // ]
+  function settle(ask, data, key = null) {
+    const arrived = ++ticks;
+    if (ask.alone && ask.epoch === writeEpoch && ask.sent > adoptedAt) {
+      adoptedAt = arrived; revision = typeof data.revision === 'string' ? data.revision : null;
+      return adopt(data);
+    }
+    behind = true;
+    return key !== null ? adopt(data, key) : new Set();
+  }
+  // A request's stamp: when it was sent, the writes sent so far, and whether no other write was in flight then.
+  function asking(write) {
+    if (write) { writing++; writeEpoch++; }
+    return {sent: ++ticks, epoch: writeEpoch, alone: writing === (write ? 1 : 0)};
+  }
+  // A held-back reply is made good by one fresh read once no write is in flight (sent after every arrival, so whole).
+  function catchUp() { if (behind && !writing) { behind = false; void refresh(); } }
+  // One POST of a star, an unstar or a note; resolves the keys its reply changed (settle), rejects with why.
+  async function write(key, body) {
+    const ask = asking(true);
+    try {
+      const data = await call(ROUTE, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      return settle(ask, data, key);
+    } catch (e) { behind = true; throw e; }  // it may have landed all the same
+    finally { writing--; catchUp(); }
   }
   // An item's note, starred or not ('' for none); fallback is what an unstarred entry had when an older server sends no
   // retained notes.
@@ -61,14 +92,14 @@
   }
   async function refresh() {
     if (gone) return;
+    const ask = asking(false);
     try {
       const data = await call(ROUTE + (revision ? '?' + new URLSearchParams({rev: revision}) : ''));
       const first = !loaded; loaded = true; api.available = true;
-      if (data.unchanged) { if (first) paintAll(); ready(true); return; }
-      revision = typeof data.revision === 'string' ? data.revision : null;
-      const changed = adopt(data);
+      if (data.unchanged) { ++ticks; if (first) paintAll(); ready(true); return; }
+      const changed = settle(ask, data);  // a read overtaken by a write or a newer reply changes nothing
       if (first) paintAll();
-      emit(changed); ready(true);
+      emit(changed); ready(true); catchUp();
     } catch (e) {
       // An older pane server: no ☆ anywhere, for good (available stays false; nothing was ever shown).
       if (e.status === 404) { gone = true; api.available = false; stars.clear(); stopCadence(); paintAll(); ready(false); }
@@ -79,7 +110,7 @@
   //   id=opc-pane@opcItemStars.set,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one ☆ setter every page and the rounds pop-up call with a stamped star {key, ref}: optimistic (subscribers and painted ☆ change at once), idempotent, serialized per key; starring sends the conversation's display hints (setContext); a star with no ref (the ★ list's Star again) only restores a retained one; a server failure reverts, notifies again, shows its own short note and resolves false. No confirmation.,
+  //   comment=The one ☆ setter every page and the rounds pop-up call with a stamped star {key, ref}: optimistic (subscribers and painted ☆ change at once), idempotent, serialized per key with that key's note saves (queues); its reply is settled (settle: newest write wins on screen); starring sends the conversation's display hints (setContext); a star with no ref (the ★ list's Star again) only restores a retained one; a server failure reverts, notifies again, shows its own short note and resolves false. No confirmation.,
   // ]
   function set(star, on) {
     if (!validStar(star) || typeof on !== 'boolean' || !api.available) return Promise.resolve(false);
@@ -96,9 +127,7 @@
         const body = on ? {schemaVersion: 1, key, ...(fresh ? {ref: star.ref} : {}), starred: true} : {schemaVersion: 1, key, starred: false};
         const label = fresh && contextOf ? safeLabel(contextOf()) : null;
         if (label) body.label = label;
-        const data = await call(ROUTE, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-        revision = typeof data.revision === 'string' ? data.revision : null;
-        emit(adopt(data));
+        emit(await write(key, body));
         showNote(on ? 'Starred · saved' : 'Unstarred · kept in the ★ list’s history', false);
         return true;
       } catch (e) {
@@ -194,10 +223,32 @@
     if (entry.text && note) renderNote(entry.text, note);  // whole, as Markdown, its line breaks kept
     entry.node.hidden = !note;
   }
-  // 📝 is offered on a starred item (a star still being saved included) with no note yet, where the page has the window.
+  // 📝 is offered on a starred item (a star still being saved included) with no note yet, where the page has the window;
+  // also on an item whose first note is on its way (an RA&S in the background), so its row has a place to be outlined.
   function addWanted(entry) {
     const star = entry.star();
-    return api.available && validStar(star) && isStarred(star.key) && !noteOf(star.key) && !!noteEditor();
+    return api.available && validStar(star) && !noteOf(star.key) && !!noteEditor() && (isStarred(star.key) || !!noteStatus(star.key));
+  }
+  // ---- a note on its way: while an RA&S refines and saves an item's note in the background, the Edit Note window's status
+  // for its key ('pending', then 'done' briefly) is painted as data-note-pending on that item's note line or 📝 (markOf,
+  // paintMark: every registry paint) and its ★ list entry (listItem), styled by note-editor.css. The window may be the
+  // page around this frame's (noteEditor); its changes repaint here through one subscription, dropped as this page goes.
+  let watched = null, unwatch = null;
+  function watchEditor(editor) {
+    if (!editor?.subscribe || editor === watched) return;
+    try { unwatch?.(); } catch (_) { /* the previous window's page is gone */ }
+    watched = editor; unwatch = editor.subscribe(() => { paintLines(); if (list) paintList(); });
+  }
+  if (typeof addEventListener === 'function') addEventListener('pagehide', () => { try { unwatch?.(); } catch (_) { /* gone */ } watched = unwatch = null; });
+  function noteStatus(key) {
+    const editor = noteEditor();
+    watchEditor(editor);
+    try { return typeof key === 'string' && editor?.status ? String(editor.status(key) || '') : ''; } catch (_) { return ''; }
+  }
+  function markOf(entry) { const star = entry.star(); return api.available && validStar(star) ? noteStatus(star.key) : ''; }
+  function paintMark(entry, mark = markOf(entry)) {
+    entry.mark = mark;
+    if (mark) entry.node.dataset.notePending = mark; else delete entry.node.dataset.notePending;
   }
   function paintAdd(entry, on = addWanted(entry)) {
     if (entry.value === on) return;
@@ -222,12 +273,12 @@
     for (const entry of [...lines]) {
       if (!entry.node.isConnected && entry.seen) { lines.delete(entry); continue; }
       if (entry.node.isConnected) entry.seen = true;
-      const value = entry.want();
-      if (value !== entry.value) changes.push([entry, value]);
+      const value = entry.want(), mark = markOf(entry);
+      if (value !== entry.value || mark !== entry.mark) changes.push([entry, value, mark]);
     }
     if (!changes.length) return;
     let done = false;
-    const apply = () => { if (done) return; done = true; for (const [entry, value] of changes) entry.show(value); };
+    const apply = () => { if (done) return; done = true; for (const [entry, value, mark] of changes) { entry.show(value); paintMark(entry, mark); } };
     try { if (changes.some(([entry]) => entry.node.isConnected)) keepReading(apply); } catch (e) { console.error('item note lines', e); }
     apply();
   }
@@ -257,7 +308,7 @@
   //   id=opc-pane@opcItemStars.noteLine,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A conversation row's or tool bar's note line beside button(star), in one registry with noteButton's 📝: yellow, whole, rendered as Markdown (renderNote: its line breaks kept), shown only while noteOf(key) is non-empty (a starred or retained item; never a call never starred), with a ✎ that opens the Edit Note window (editNote; for a retained call the row's hint {kind, tool, status | role} titles it). Optional afterSave belongs to this line alone (readWhole closes its own reader after a successful Save); ordinary conversation and rounds-row lines have none. Each store change repaints every line by its key; a row that left the page drops out. A row with no note costs one lookup: no request, no scan of the conversation, and one hidden element. A click, a tap or a selection on it never reaches what it sits in (a phone tool bar's summary never opens or closes); a link in it opens in a new tab (openNoteLink). Changes apply under the page's holdReading guard, so Following stays pinned and the line being read stays put; paintNote repaints one line when its row repaints.,
+  //   comment=A conversation row's or tool bar's note line beside button(star), in one registry with noteButton's 📝: yellow, whole, rendered as Markdown (renderNote: its line breaks kept), shown only while noteOf(key) is non-empty (a starred or retained item; never a call never starred), with a ✎ that opens the Edit Note window (editNote; for a retained call the row's hint {kind, tool, status | role} titles it). Optional afterSave belongs to this line alone (readWhole closes its own reader after a successful Save); ordinary conversation and rounds-row lines have none. Each store change repaints every line by its key; a row that left the page drops out. A row with no note costs one lookup: no request, no scan of the conversation, and one hidden element. A click, a tap or a selection on it never reaches what it sits in (a phone tool bar's summary never opens or closes); a link in it opens in a new tab (openNoteLink). Changes apply under the page's holdReading guard, so Following stays pinned and the line being read stays put; paintNote repaints one line when its row repaints. While an RA&S refines and saves its note in the background the line carries the Edit Note window's status (data-note-pending: pending, then done briefly; paintMark on every paint, so a repainted row keeps its outline).,
   // ]
   function noteLine(star, hint = null, className = '', afterSave = null) {
     const node = document.createElement('div'), entry = {node, star, hint, afterSave, seen: false, value: null, text: null};
@@ -270,7 +321,7 @@
   //   id=opc-pane@opcItemStars.noteButton,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The conversation's way to start a note: a 📝 the page places just before a row's or tool bar's ★ (so the ★ never moves), shown only while that item is starred (a star still being saved included) and has no note yet, and where the page has the Edit Note window. One tap opens it (editNote, titled as the ★ list's Note titles it; for a star still being saved, from the row's hint {kind, tool, status | role}); Save waits for that star to land, then the note line appears and the 📝 leaves. Optional afterSave belongs to this button alone (readWhole closes its own reader after a successful Save); ordinary conversation and rounds-row buttons have none. Shares noteLine's registry, so a ☆ tap shows it at once, every store change repaints it by its key, and every change applies under holdReading; paintNote repaints it with its row. Its tap never reaches what it sits in (a phone tool bar never opens or closes). A ☆ tap still only toggles the star.,
+  //   comment=The conversation's way to start a note: a 📝 the page places just before a row's or tool bar's ★ (so the ★ never moves), shown only while that item is starred (a star still being saved included) and has no note yet, and where the page has the Edit Note window. One tap opens it (editNote, titled as the ★ list's Note titles it; for a star still being saved, from the row's hint {kind, tool, status | role}); Save waits for that star to land, then the note line appears and the 📝 leaves. Optional afterSave belongs to this button alone (readWhole closes its own reader after a successful Save); ordinary conversation and rounds-row buttons have none. Shares noteLine's registry, so a ☆ tap shows it at once, every store change repaints it by its key, and every change applies under holdReading; paintNote repaints it with its row. Its tap never reaches what it sits in (a phone tool bar never opens or closes). A ☆ tap still only toggles the star. While an item's first note is on its way (an RA&S in the background) it shows outlined (data-note-pending, as noteLine), also on an unstarred item, until the note line takes its place.,
   // ]
   function noteButton(star, hint = null, className = 'opc-item-note-add', afterSave = null) {
     const node = document.createElement('button'), entry = {node, star, hint, afterSave, seen: false, value: null, add: true};
@@ -284,7 +335,7 @@
   // row in the same task that builds it: once on the page, a row that leaves it before the next store change still drops
   // out then.
   function register(entry) {
-    lines.add(entry); lineOf.set(entry.node, entry); entry.show(entry.want());
+    lines.add(entry); lineOf.set(entry.node, entry); entry.show(entry.want()); paintMark(entry);
     queueMicrotask(() => { if (entry.node.isConnected) entry.seen = true; });
     return entry.node;
   }
@@ -295,7 +346,7 @@
     if (!entry) return;
     if (!lines.has(entry)) { entry.seen = false; lines.add(entry); }
     if (node.isConnected) entry.seen = true;
-    entry.show(entry.want());
+    entry.show(entry.want()); paintMark(entry);
   }
   // The page's reading guard for its note lines: scroller() is the conversation's scrolling box, following() says it is
   // pinned to its newest message, pin() pins it there again. One per page (one conversation on screen).
@@ -322,13 +373,16 @@
     noteNode.textContent = text; noteNode.dataset.error = String(!!error); noteNode.hidden = false;
     clearTimeout(noteTimer); noteTimer = setTimeout(() => { noteNode.hidden = true; }, error ? 6000 : 2200);
   }
-  // Saves a starred or an unstarred (retained) item's note, multi-line ('' clears it); rejects with the server's reason.
-  async function saveNote(key, text) {
-    const data = await call(ROUTE, {method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({schemaVersion: 1, key, note: String(text || '')})});
-    revision = typeof data.revision === 'string' ? data.revision : null;
-    emit(adopt(data));
-    return true;
+  // Saves a starred or an unstarred (retained) item's note, multi-line ('' clears it), after every earlier write of that
+  // key from this page (a star still being saved, an earlier note: queues, as set), so the newest lands last on disk and
+  // its reply is that key's newest on screen (settle); rejects with the server's reason.
+  function saveNote(key, text) {
+    const run = (queues.get(key) || Promise.resolve()).then(async () => {
+      emit(await write(key, {schemaVersion: 1, key, note: String(text || '')}));
+      return true;
+    });
+    queues.set(key, run.catch(() => false));
+    return run;
   }
   async function note(key, text) {
     try { return await saveNote(key, text); } catch (e) { showNote('Note not saved: ' + e.message, true); return false; }
@@ -342,14 +396,15 @@
   //   id=opc-pane@opcItemStars.editNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for a star of that key still being saved (a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply. Only then does the optional afterSave run, the window's own afterSave (the inline list's Note folds just its entry; readWhole's own 📝/✎ close just that full view); a Refine & Save that closes the window at once to refine and save in the background runs it at that close, as though saved. Other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. False where the page has no editor or no item store.,
+  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for every earlier write of that key from this page (a star still being saved: a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply (settle: an older reply arriving last never repaints over it). It subscribes to the window's row status (watchEditor), so a background RA&S outlines this item's rows. Only then does the optional afterSave run, the window's own afterSave (the inline list's Note folds just its entry; readWhole's own 📝/✎ close just that full view); a Refine & Save that closes the window at once to refine and save in the background runs it at that close, as though saved. Other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. False where the page has no editor or no item store.,
   // ]
   function editNote(key, entry = null, afterSave = null) {
     const editor = noteEditor();
     if (!editor || !api.available || typeof key !== 'string' || !key.startsWith('item:')) return false;
     const e = entry || stars.get(key) || {};
+    watchEditor(editor);
     return editor.open({title: '📝 Note · ' + what(e), subtitle: place(e), text: noteOf(key, e.note), key, context: {item: key},
-      save: text => (queues.get(key) || Promise.resolve()).then(() => saveNote(key, text)), afterSave});
+      save: text => saveNote(key, text), afterSave});
   }
   function body(key) { return call(ROUTE + '?' + new URLSearchParams({key})); }
   function resolve(key, reader = null) {
@@ -684,8 +739,9 @@
       'Nothing starred in this program yet.' : 'Nothing starred yet. Tap ☆ on a message or tool bar to star it.';
   }
   function listItem(key, entry, el, doc) {
-    const li = el('li', undefined, 'opc-stars-item'), off = list.gone.has(key) && !isStarred(key), open = list.open.has(key);
+    const li = el('li', undefined, 'opc-stars-item'), off = list.gone.has(key) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
     li.dataset.key = key; li.dataset.kind = entry.kind || 'message'; if (off) li.dataset.unstarred = 'true'; if (open) li.dataset.open = 'true';
+    if (pending) li.dataset.notePending = pending;  // its note on its way (RA&S in the background), then just saved
     const head = el('button', undefined, 'opc-stars-head'); head.type = 'button'; head.setAttribute('aria-expanded', String(open));
     head.title = open ? 'Close this entry' : 'Open it: the saved copy, kept whole when you starred it, and its buttons';
     const line = el('span', undefined, 'opc-stars-line'); line.append(el('span', what(entry), 'opc-stars-what'), el('span', clock(entry.time), 'opc-stars-when'));
@@ -744,7 +800,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first; each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and rendered as Markdown (renderNote; under the head, outside its button: links open, text selects, a plain tap toggles the entry). A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; successful Save folds just that entry with its note showing, Cancel/Escape/failure leave it open; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
+  //   comment=The ★ Starred list in a page's host element (the desktop pop-over, the phone full-screen sheet): This conversation / This program / All (a scope the page cannot place is hidden), a text filter, newest star first; each entry 🔧 tool · status or 💬 who, its excerpt, where and when, its note whole and rendered as Markdown (renderNote; under the head, outside its button: links open, text selects, a plain tap toggles the entry). A collapsed entry is its head alone; a tap opens it onto its saved copy (savedReader: the tool inspector's reader and toggles, ⤢ Expand for a large view) and its buttons: Show (the page's read-only reveal), ⧉ Manager (copies a Markdown block), Note (the Edit Note window, editNote; successful Save folds just that entry with its note showing, Cancel/Escape/failure leave it open; an unstarred entry keeps it), ★ Unstar (kept listed until close; ☆ Star restores it exactly). An entry whose note an RA&S is refining and saving in the background is outlined (data-note-pending from the Edit Note window's status; done briefly once saved). Reads the index only; repaints on index changes, never under a press or a text selection in the list; an opened entry's reader is built once and moved through repaints, keeping its choices and scroll.,
   // ]
   function openList({host, scope = 'all', here = null, show = null, onClose = null} = {}) {
     if (!host) return false;

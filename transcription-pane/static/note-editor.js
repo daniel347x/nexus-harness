@@ -14,7 +14,9 @@
  * context.item) the item and its own conversation, for a session's note (context.session) that session's whole
  * conversation, with Cancel while it runs and one Undo. RA&S (Refine or After ---, then Save) does both in one tap: the
  * window closes at once and the note is refined and saved in the background, its text on this device until it has
- * saved; a failure says so in a note over the page, naming the note, with Open to bring its text back.
+ * saved; a failure says so in a note over the page, naming the note, with Open to bring its text back. Meanwhile the
+ * note's row is outlined wherever it is shown (status/subscribe: the row painters paint data-note-pending), then a brief
+ * done cue once it has saved.
  */
 (() => {
   'use strict';
@@ -27,6 +29,10 @@
   // RA&S's background runs by note key: one per note (its window cannot open again until it has landed), any number of
   // notes at once. Each lives in this page; a reload or a closed page ends it, its text kept on this device.
   const runs = new Map();
+  // What a note's row shows meanwhile (status): 'pending' from the window's close until the save lands, then 'done' for
+  // DONE_MS, then nothing; a failure clears it at once (its error note stays). Row painters read it as they paint and
+  // hear every change through subscribe, so the outline survives any repaint of the row.
+  const DONE_MS = 1600, statuses = new Map(), watchers = new Set();
 
   function el(tag, cls, content) { const n = document.createElement(tag); if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; }
   function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
@@ -69,6 +75,12 @@
     host.append(toast);
     if (!error) setTimeout(gone, 5000);
     return toast;
+  }
+  // One note's row status changes ('' clears it) and every row painter hears it, in this page or a frame painting through
+  // this window. A listener that throws (a frame gone with its page) is dropped.
+  function mark(key, status, run) {
+    if (status) statuses.set(key, {status, run}); else statuses.delete(key);
+    for (const fn of [...watchers]) { try { fn(key, status || ''); } catch (_) { watchers.delete(fn); } }
   }
   // The page's screen hold for a Refine & Save (configure awake); its release, or nothing to release.
   function holdAwake() {
@@ -261,12 +273,12 @@
   //   id=opc-pane@noteEditorInBackground,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A Refine & Save away from its window, one per note key (runs; open refuses that note meanwhile, saying so over the page): the note's key, the caller's save, the saved note it began over and the begun passage are captured at the tap; the caller's afterSave runs and the window closes at once, its text already kept on this device (keepText); cleanPassage refines with the window's own pipeline and context, the refined note replaces this device's copy, then the captured save; the copy goes only once that save succeeded. A failed Refine or save toasts (notify: an error naming the note, kept until ×, with Open to reopen it with its text offered back); a reload or a closed page simply ends it, the text kept. Holds the page's screen hold (configure awake) until it lands.,
+  //   comment=A Refine & Save away from its window, one per note key (runs; open refuses that note meanwhile, saying so over the page): the note's key, the caller's save, the saved note it began over and the begun passage are captured at the tap; the note's row status turns pending (mark: every row painter outlines that note's row, in this page or a frame, from status/subscribe), the caller's afterSave runs and the window closes at once, its text already kept on this device (keepText); cleanPassage refines with the window's own pipeline and context, the refined note replaces this device's copy, then the captured save; the copy goes only once that save succeeded, and the status turns done for DONE_MS (the brief done cue), then clears. A failed Refine or save clears the status and toasts (notify: an error naming the note, kept until ×, with Open to reopen it with its text offered back); a reload or a closed page simply ends it, the text kept. Holds the page's screen hold (configure awake) until it lands.,
   // ]
   function inBackground(open, job) {
     const { key, saver, saved: base, name } = open, controller = new AbortController(), release = holdAwake(), run = { controller, name };
     const reopen = () => globalThis.opcNoteEditor.open({ ...open.args, afterSave: null });
-    runs.set(key, run);
+    runs.set(key, run); mark(key, 'pending', run);
     // As though Save was tapped: the caller's own after-save first, then the window goes, its text kept on this device.
     try { open.afterSave?.(); } catch (e) { console.error('note after-save', e); }
     close();
@@ -279,18 +291,26 @@
         let ok, why = 'not saved';
         try { ok = await saver(next); } catch (e) { ok = false; why = e?.message || why; }
         if (ok === false) {
+          mark(key, '', run);
           notify('Refine & Save · ' + name + ': refined, but not saved: ' + why + '. ' + (kept ? 'The refined text is kept on this device.' : 'Your text from before Refine is kept on this device.'),
             { error: true, reopen });
           return 'not saved';
         }
         clearDraft(key);
+        // The note has landed (the caller's store repainted it): a brief done cue on its row, then nothing.
+        mark(key, 'done', run);
+        setTimeout(() => { if (statuses.get(key)?.run === run) mark(key, '', run); }, DONE_MS);
         return 'saved';
       } catch (e) {
-        if (!refined) notify('Refine & Save stopped · ' + name + ': Refine failed: ' + (e?.message || 'unknown error') + '. Nothing was saved; your text is kept on this device.',
-          { error: true, reopen });
+        if (!refined) {
+          mark(key, '', run);
+          notify('Refine & Save stopped · ' + name + ': Refine failed: ' + (e?.message || 'unknown error') + '. Nothing was saved; your text is kept on this device.',
+            { error: true, reopen });
+        }
         return 'stopped';
       } finally {
         if (runs.get(key) === run) runs.delete(key);
+        if (statuses.get(key)?.run === run && statuses.get(key).status === 'pending') mark(key, '', run);
         release();
       }
     })();
@@ -439,6 +459,15 @@
     },
     // The notes a Refine & Save is still refining and saving in the background (their keys).
     pending: () => [...runs.keys()],
+    // A note's row status: 'pending' (refining and saving in the background), 'done' (just saved: the brief done cue)
+    // or ''. Row painters paint it as they paint the row (attribute data-note-pending, styled by note-editor.css).
+    status: key => statuses.get(key)?.status || '',
+    // fn(key, status) hears every change of a row status; answers its unsubscribe (a frame calls it as its page goes).
+    subscribe(fn) {
+      if (typeof fn !== 'function') return () => {};
+      watchers.add(fn);
+      return () => { watchers.delete(fn); };
+    },
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,
     request: () => current?.lastRequest ?? null,
