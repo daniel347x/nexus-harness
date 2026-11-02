@@ -36,6 +36,9 @@ def logins(tmp_path, monkeypatch):
 
 async def start_host(tmp_path, auth_check=auth):
     host = Host(tmp_path / 'state', tmp_path / 'h.sock', auth_check=auth_check)
+    # The slow-auth case deliberately leaves auth_check unset. It still uses the pipe-only
+    # fixture CLI, not the installed binary whose real stdio probe would select channels.
+    host.stdio_probe = None
     serving = asyncio.create_task(host.serve())
     await until(lambda: host.socket_path.exists())
     return host, serving, Client(host.socket_path)
