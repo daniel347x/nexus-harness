@@ -56,6 +56,14 @@
     check('a reply to a busy Manager: one journalled POST, a steer, the reply\'s whole message',e.probe.posts.length===1&&post.steer===true&&post.submitted.includes('**User says:**\n\nReply words.')&&post.submitted.startsWith('**↩ REPLY TO AN EARLIER MESSAGE.**')&&!!e.w.localStorage.getItem('pane_claude_send_v1'));
     check('the main draft, its selection and its active chip stay as they were',e.main.value==='MAIN DRAFT MUST STAY'&&e.main.selectionStart===5&&e.main.selectionEnd===10&&e.w.page.drafts().active().text==='MAIN DRAFT MUST STAY');
     check('the sent pill vanished, the other stays, the view with it, and nothing went wrong',e.$$('.opc-reply-pill').length===1&&e.probe.errors.length===0);
+    // ---- a draft of his words on the real page: one journalled POST with the draft under the quote, and only what he has seen
+    e=await editor();e.draft('MAIN DRAFT STAYS');e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\nFirst drafted words.\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\nSecond drafted words.`;
+    await pills(e);
+    check('two drafted pills: Send counts the one in the box, the other waits under ✎',e.$('.opc-note-save').textContent==='Send · 1'&&e.$$('.opc-reply-pill')[1].querySelector('.dr-mark').textContent==='✎');
+    e.key({key:'F4'});await e.settle();
+    post=e.probe.posts[0];
+    check('F4 sends the draft he has seen, journalled, and the unread one stays',e.probe.posts.length===1&&post.submitted.includes('> ### First\n> First summary.\n\n**User says:**\n\nFirst drafted words.')&&!post.submitted.includes('Second')&&!post.submitted.includes('REPLY-DRAFT')&&e.$$('.opc-reply-pill').length===1&&e.main.value==='MAIN DRAFT STAYS');
+    check('the next draft is in the box now',e.w.opcReply.text()==='Second drafted words.'&&e.$('.opc-note-save').textContent==='Send · 1'&&e.probe.errors.length===0);
     // ---- every Send shortcut is the view's go action, none reaches the hidden draft
     e=await editor();e.draft('UNSENT MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction, not ready.');
     e.key({key:'F4'});await sleep(20);

@@ -4,6 +4,8 @@
 .opc-reply-close, .opc-reply-help { flex: none; min-width: 40px; padding: 2px 8px; }
 /* A block's heading is what he chooses by: on the sheet and the card it stands clear of the text under it. */
 .opc-reply :is(.opc-note-block-text, .opc-reply-summary) > :is(h1, h2, h3, h4, h5, h6):first-child { margin: 0 0 .25em; color: #fff6e0; font-size: 1.13em; }
+.opc-reply-block { flex: 1; min-width: 0; }
+.opc-reply-block-draft { margin: 6px 0 0; padding-left: 8px; border-left: 2px solid #8a6fd1; color: var(--text-dim, #b8c2d4); font-size: 13.5px; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
 .opc-reply-turn { flex: none; margin: 0; max-height: 4.4em; overflow: hidden; font-size: 13px; line-height: 1.45; color: var(--text-dim, #b8c2d4); overflow-wrap: anywhere; }
 .opc-reply-turn[hidden], .opc-reply-card[hidden] { display: none; }
 .opc-reply-pills { flex: none; }

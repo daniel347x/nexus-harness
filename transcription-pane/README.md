@@ -2589,20 +2589,36 @@ desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Al
 (`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
 focus in the view. Closing it leaves the main draft and caret as they were and, on the desktop, gives the main box the focus back.
 
-1. **His instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
+1. **Phase 1, his instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
    `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
-   (an instruction to the block writer). **RA&B** is Refine, then Blocks. Blank is allowed.
-2. **The blocks:** **✍️ Blocks** is the note writer's sealed call (`POST /api/note-writer`), built by `writerRequest` with `REPLY_WRITER_*`; his
+   (an instruction to the block writer, which may also say what he wants to ask; Refine keeps those words). **RA&B** is Refine, then Blocks.
+   Blank is allowed.
+2. **Phase 2, the blocks:** **✍️ Blocks** is the note writer's sealed call (`POST /api/note-writer`), built by `writerRequest` with `REPLY_WRITER_*`; his
    instruction goes as the existing text. Every block opens with a short `###` heading line, so he can choose by the headings without reading each
    block through (the reply's prompt only; `NOTE_WRITER_*` is unchanged). It is simply the block's first line: the sheet and the card render it, a
    pill's chip is named by it (`headingOf`), and a block without one (an old stored pill, or Claude left it out) works as ever. The box stays editable meanwhile: words said while Claude writes stay, on the instruction, and the
    pills wait above them. Several blocks come on a checkbox sheet, whose controls leave the box its focus while the phone's keyboard is up and
    whose OK or Cancel hand it back inside the tap; one block goes straight to its pill.
-3. **One pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
+   **His instruction does double duty.** Block by block, where it makes clear what he wants to ask or say about that topic, the writer also writes
+   a draft of his words after a line that is exactly `REPLY_DRAFT_MARK` (`<<<REPLY-DRAFT>>>`) inside the block; where it isn't clear the block has no
+   such line and that box stays empty, which is a correct answer. `REPLY_WRITER_SYSTEM_ADDITION` carries the rules: best effort; his own wording
+   verbatim where it is good, filled in a little where it reads thin and a little more for a tiny stub; never an invented question or opinion; first
+   person to the Manager; never repeating the summary or answering the question. Words that only steer the summary stay blank; a wish for more than
+   the turn says (*I'd like more detail*) is something to say, so it is drafted. `splitDraft` runs after `parseBlocks`, which notes share and which is
+   unchanged: the text before the first bare marker is the summary and the text after it the draft, so nothing after a marker can reach the quote,
+   wherever on a line the marker sits. A marker merely mentioned in backticks or quotes is text; no marker, or nothing after it, is a blank box; a
+   block left with no summary drops out. The sheet shows each draft quietly under its block, after a ✎.
+3. **Phase 3, one pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
    on its own (`jobs`, as the drafts'), so he can move on while one pulses; a result lands only if that text is unchanged, else the edits stay
    and it waits as **Use result**. As in the main box, a result in the middle of the text stays selected and one at the end leaves the caret
    there; each pill keeps its own selection and scroll while the box shows another. REPLY MODE then carries the summary, read-only. Words tick
-   a pill; its tick holds it back; **Drop** removes it; **＋** goes back to the instruction for more blocks.
+   a pill; its tick holds it back; **Drop** removes it; **＋** goes back to the instruction for more blocks. A draft is simply the pill's text, which
+   he can edit, Refine or clear; it opens at its head with the caret at its end. **A draft counts only once the box has shown it,** because he may
+   send from a phone without reading: it stays `unread`, with ✎ on its chip and outside `goes`, until `paint` puts it in the box, and then it ticks like his
+   own words. A lone block is shown at once, so Send stays one tap; with several he opens each, one tap each, and **Send · N** counts what he has
+   seen. `unread` is stored, so a close or a reload keeps a draft waiting, and opening it in another tab counts here too. A draft arrives already
+   clean (`refined` is its text), so RA&S sends it without a pointless Refine; any edit of his brings Refine back, and after a Refine, Undo returns to the
+   draft.
 
 **Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them; each section says it replies to an earlier
 message and not the latest one, names the turn (whose, when, this conversation or which other one, how it began, its item key), quotes the
