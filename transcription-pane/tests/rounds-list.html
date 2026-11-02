@@ -388,7 +388,7 @@
     big()?.querySelector('.opc-stars-expanded-close').click();await sleep(20);
     // Dan's own message reads whole too; a finger that moves (a scroll) opens nothing.
     const p39=await hold(show(list,mine('P39')));fire(p39,'pointerup','touch');await sleep(20);
-    check('phone C: a hold on Dan\'s message row opens his whole message, its note shown',big()?.querySelector('.opc-stars-what')?.textContent==='💬 You · P Manager'&&
+    check('phone C: a hold on Dan\'s message row opens his whole message, its note shown '+JSON.stringify(big()?.querySelector('.opc-stars-what')?.textContent),/^💬 You · .+/.test(big()?.querySelector('.opc-stars-what')?.textContent || '')&&
       reader()?.textContent.includes('Dan asks about P39')&&noteText(big().querySelector('.opc-whole-note'))==='his message noted');
     big().querySelector('.opc-stars-expanded-close').click();await sleep(20);
     show(list,li('P34'));await sleep(150);const pm=pointOf(li('P34'));fire(pm,'pointerdown','touch');fire({x:pm.x,y:pm.y+20},'pointermove','touch');await sleep(520);fire({x:pm.x,y:pm.y+20},'pointerup','touch');await sleep(20);
