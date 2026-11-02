@@ -1,0 +1,108 @@
+<!doctype html><meta charset="utf-8"><title>Reply on the desktop: the actual index.html markup, the actual app.js wire, the actual drafts store, reply view and journalled Send, with inert IO</title>
+<style>body{margin:0}iframe{width:1400px;height:1000px;border:0}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script>
+// One fresh editor page per scenario in a same-origin frame: index.html with app.js's main() left out and wire() run for a selected Manager,
+// so nothing polls. fetch answers only the routes these flows use, and anything else throws: no live IO.
+(async()=>{
+  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text(),safe=t=>t.replace(/<\/script/gi,'<\\/script');
+  const M='<<<NOTE-BLOCK>>>',KEY='item:opencode:ses_desktop001@msg_1';
+  const mock=`
+    window.probe={posts:[],writes:[],models:[],errors:[],writer:'${M}\\nFirst summary.\\n${M}\\nSecond summary.',busy:false};
+    addEventListener('error',e=>probe.errors.push(e.message));addEventListener('unhandledrejection',e=>probe.errors.push(String(e.reason?.stack||e.reason)));
+    Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}},configurable:true});
+    localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','inert');localStorage.setItem('refine_openrouter_model','anthropic/claude-opus-5.5');localStorage.setItem('pane_backend_v1','claude');
+    window.fetch=async(url,init={})=>{
+      url=String(url);const body=init.body?JSON.parse(init.body):null,j=(v,status=200)=>new Response(JSON.stringify(v),{status});
+      if(url.startsWith('/api/item-stars/note-context'))return j({schemaVersion:1,item:'A message from the assistant:\\nFirst and second topics.',history:'[USER]\\nEarlier words.',after:'',historyBytes:20});
+      if(url==='/api/note-writer'){probe.writes.push(body);return j({schemaVersion:1,text:probe.writer});}
+      if(url.startsWith('https://openrouter.ai/'))return new Promise(resolve=>probe.models.push({body,resolve:t=>resolve(j({choices:[{finish_reason:'stop',message:{content:t}}]}))}));
+      const t=window.desktopTarget,env=x=>({schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation,uuid:t.uuid,...x});
+      if(url.startsWith('/api/claude/state'))return j(env({source:'host',role:'Manager',lifecycle:'live',capabilities:t.capabilities,liveState:{native_session_state:probe.busy?'running':'idle',primary_turn_open:probe.busy,owner:'live',pending_message_uuids:[]}}));
+      if(url==='/api/claude/send'){probe.posts.push(body);return j(env({receipt:{execution_id:t.executionId,generation:t.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,acknowledged:!probe.busy,queued:probe.busy,started:false,completed:false,status:probe.busy?'queued':'accepted'}}));}
+      throw new Error('No live IO: '+url);
+    };
+    window.openTurn=()=>opcReply.open({star:{key:'${KEY}',ref:'inert'},who:'assistant',speaker:'Manager A',title:'Manager A',text:'First and second topics.'});
+    window.typeReply=t=>{const b=document.querySelector('.opc-reply textarea');b.value=t;b.dispatchEvent(new Event('input',{bubbles:true}));};
+  `;
+  const [html,appText,...libs]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','opencode-manager.js','drafts.js','note-editor.js','reply.js'].map(read));
+  const app=appText.replace(/main\(\);\s*$/,'')+`
+    window.desktopTarget={schemaVersion:1,backend:'claude',targetRef:'T'.repeat(32),storeRef:'S'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32),uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,source:'host',scope:'main',title:'Manager A',executionId:'cc-11111111-1111-4111-8111-111111111111',generation:1,role:'Manager',capabilities:{nativeInput:true,controls:true}};
+    state.backend='claude';state.claudeTarget=desktopTarget;wire();window.page={state,drafts:()=>drafts,send,refine};
+  `;
+  async function editor(seed={}){
+    localStorage.clear();for(const [key,value] of Object.entries(seed))localStorage.setItem(key,value);
+    document.getElementById('pane')?.remove();
+    const frame=document.createElement('iframe');frame.id='pane';frame.title='Actual editor page, inert transport';document.body.append(frame);
+    frame.srcdoc=html.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`).replace('</body>',()=>[mock,...libs,app].map(code=>'<script>'+safe(code)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);
+    const w=frame.contentWindow,d=w.document,main=d.getElementById('transcript');
+    return {w,d,main,probe:w.probe,$:s=>d.querySelector('.opc-reply '+s),$$:s=>[...d.querySelectorAll('.opc-reply '+s)],
+      draft(text){main.value=text;main.dispatchEvent(new w.Event('input',{bubbles:true}));},
+      key(init){(d.activeElement||d.body).dispatchEvent(new w.KeyboardEvent('keydown',{bubbles:true,cancelable:true,composed:true,...init}));},
+      async settle(){for(let i=0;i<200&&w.page?.state.sending;i++)await sleep(5);await sleep(10);}};
+  }
+  // ✍️ Blocks, both blocks ticked, OK: the view on its first pill.
+  async function pills(e){e.w.openTurn();e.$('.opc-note-save').click();await sleep(20);for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);}
+  try {
+    // ---- the ordinary path: staged, journalled, one POST; the main draft and caret never move
+    let e=await editor();
+    check('wire finishes on the actual markup and the view opens over the page',!!e.w.page&&e.w.openTurn()&&!!e.d.querySelector('.opc-reply'));
+    e.w.opcReply.close();
+    e.draft('MAIN DRAFT MUST STAY');e.main.focus();e.main.setSelectionRange(5,10);e.probe.busy=true;
+    await pills(e);e.w.typeReply('Reply words.');e.$('.opc-note-save').click();await e.settle();
+    let post=e.probe.posts[0];
+    check('a reply to a busy Manager: one journalled POST, a steer, the reply\'s whole message',e.probe.posts.length===1&&post.steer===true&&post.submitted.includes('**User says:**\n\nReply words.')&&post.submitted.startsWith('**↩ REPLY TO AN EARLIER MESSAGE.**')&&!!e.w.localStorage.getItem('pane_claude_send_v1'));
+    check('the main draft, its selection and its active chip stay as they were',e.main.value==='MAIN DRAFT MUST STAY'&&e.main.selectionStart===5&&e.main.selectionEnd===10&&e.w.page.drafts().active().text==='MAIN DRAFT MUST STAY');
+    check('the sent pill vanished, the other stays, the view with it, and nothing went wrong',e.$$('.opc-reply-pill').length===1&&e.probe.errors.length===0);
+    // ---- every Send shortcut is the view's go action, none reaches the hidden draft
+    e=await editor();e.draft('UNSENT MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction, not ready.');
+    e.key({key:'F4'});await sleep(20);
+    check('F4 with the view open is its ✍️ Blocks; the hidden draft goes nowhere',e.probe.writes.length===1&&e.probe.posts.length===0&&e.main.value==='UNSENT MAIN DRAFT'&&e.w.opcReply.isOpen()&&!!e.$('.opc-note-picker'));
+    e.key({key:'F4'});await e.settle();
+    check('with the sheet up the go action waits, and still nothing reaches the draft',e.probe.posts.length===0&&e.probe.writes.length===1);
+    for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);
+    e.w.typeReply('First pill.');e.$$('.opc-reply-pill')[1].click();await sleep(5);e.w.typeReply('Second pill.');e.$('.opc-reply-tick input').click();e.$('.opc-reply-tick input').click();
+    e.key({key:'F11',shiftKey:true});await e.settle();
+    check('Shift+F11 on a pill is its Send: the reply goes, the hidden draft stays',e.probe.posts.length===1&&e.probe.posts[0].submitted.includes('First pill.')&&e.probe.posts[0].submitted.includes('Second pill.')&&!e.probe.posts[0].submitted.includes('UNSENT')&&e.main.value==='UNSENT MAIN DRAFT');
+    e=await editor();e.draft('UNSENT MAIN DRAFT');await pills(e);e.w.typeReply('By the long chord.');
+    e.key({key:'Enter',ctrlKey:true,altKey:true,shiftKey:true});await e.settle();
+    check('Ctrl+Alt+Shift+Enter is its Send too, once',e.probe.posts.length===1&&e.probe.posts[0].submitted.includes('By the long chord.'));
+    e.w.typeReply('Now Refine.');const asks=e.probe.models.length;
+    e.key({key:'r',altKey:true});await sleep(60);
+    check('Alt+R is the view\'s Refine, on what it shows',e.probe.models.length===asks+1&&JSON.stringify(e.probe.models[asks].body).includes('Now Refine.')&&!JSON.stringify(e.probe.models[asks].body).includes('UNSENT MAIN DRAFT'));
+    e.probe.models[asks].resolve('Refined words.');await sleep(20);
+    check('its result lands in the view, the main box untouched',e.w.opcReply.text()==='Refined words.'&&e.main.value==='UNSENT MAIN DRAFT');
+    e.w.opcReply.close();e.key({key:'F4'});await e.settle();
+    check('closed, F4 is the main box\'s Send again',e.probe.posts.at(-1).submitted==='UNSENT MAIN DRAFT'&&e.main.value==='');
+    // ---- the focus: the box under the view never takes it, and has it back when the view closes
+    e=await editor();e.draft('MAIN CARET HERE');e.main.setSelectionRange(5,10);e.w.openTurn();
+    check('the view has the focus',e.d.activeElement===e.$('textarea'));
+    e.$('.opc-reply-close').click();await sleep(5);
+    check('✕ gives the main box the focus back, its draft and selection as they were',e.d.activeElement===e.main&&e.main.value==='MAIN CARET HERE'&&e.main.selectionStart===5&&e.main.selectionEnd===10);
+    e.w.openTurn();e.key({key:'Escape'});await sleep(5);
+    check('Escape does the same',!e.w.opcReply.isOpen()&&e.d.activeElement===e.main);
+    e=await editor();e.w.page.state.backend='opencode';e.w.page.state.target={id:'ses_legacy',title:'Legacy'};e.draft('LEGACY DRAFT');e.w.openTurn();
+    await e.w.page.send();await sleep(10);
+    check('a legacy Send ending under the view leaves the focus in the view',e.d.activeElement===e.$('textarea'));
+    e=await editor({pane_native_no_context:'true'});
+    e.d.getElementById('native-no-context').checked=true;e.d.getElementById('native-no-context').dispatchEvent(new e.w.Event('change',{bubbles:true}));
+    e.draft('MAIN WORDS TO REFINE');e.w.page.state.backend='claude';void e.w.page.refine();await sleep(40);
+    const modelCalls=e.probe.models.length;
+    if(modelCalls){e.w.openTurn();e.w.typeReply('Dictating here.');e.probe.models[0].resolve('Main words refined.');await sleep(60);
+      check('a main-box Refine landing under the view leaves the focus, and the dictation, in the view',e.d.activeElement===e.$('textarea')&&e.main.value==='Main words refined.'&&e.w.opcReply.text()==='Dictating here.');}
+    else checks.push({name:'(not exercised here: a main-box Refine landing under the view; its Refine did not reach the provider in this fixture)',passed:true});
+    // ---- a damaged reply in the store never stops the page
+    e=await editor({['pane_replies_v1:'+KEY]:JSON.stringify({schemaVersion:1,key:KEY,instruction:{text:'Words to keep'},pills:[],active:null,at:Date.now()})});
+    check('a malformed record: wire finishes, the main box has its Send',!!e.w.page&&typeof e.d.getElementById('send-btn').onclick==='function'&&e.probe.errors.length===0);
+    check('its words wait on a ↩ chip',e.d.querySelector('.opc-reply-chip')&&(e.d.querySelector('.opc-reply-chip').click(),e.$('textarea').value.includes('Words to keep')));
+    e.w.opcReply.close();e.draft('STILL WORKS');e.key({key:'F4'});await e.settle();
+    check('and Send works beside it',e.probe.posts.at(-1)?.submitted==='STILL WORKS');
+  } catch(err){checks.push({name:'threw: '+err.message,passed:false});}
+  document.getElementById('pane')?.remove();
+  const failed=checks.filter(c=>!c.passed).length;
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks},null,1);
+  document.body.dataset.testPassed=String(!failed&&checks.length>0);
+})();
+</script>

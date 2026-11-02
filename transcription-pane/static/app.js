@@ -1419,7 +1419,7 @@ async function refine(mode, passage) {
       let draftSaved = true;
       if (here()) {
         box.value = next; draftChanged();
-        box.focus({ preventScroll: true });
+        if (!globalThis.opcReply?.isOpen?.()) box.focus({ preventScroll: true });  // a reply view over the box keeps its own focus, and the dictation
         box.setSelectionRange(a, a + cleaned.length);
         draftSaved = saveDraft();
       } else try { drafts.setText(id, next); } catch (_) { draftSaved = false; }
@@ -2821,7 +2821,7 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Target-discriminated Send of one draft (the box's, or RA&S's own by id): integrated OpenCode Managers journal one native steer and exact receipts; native Claude and legacy OpenCode follow/manual/queue keep their existing adapters and draft guards.,
+//   comment=Target-discriminated Send of one draft (the box's, or RA&S's own or the reply view's by id): integrated OpenCode Managers journal one native steer and exact receipts; native Claude and legacy OpenCode follow/manual/queue keep their existing adapters and draft guards. The box takes the focus back after a legacy Send unless a reply view covers it.,
 // ]
 async function send(which) {
   // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
@@ -2878,7 +2878,7 @@ async function send(which) {
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
-  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; box.focus(); }
+  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!globalThis.opcReply?.isOpen?.()) box.focus(); }
 }
 
 // @beacon[
@@ -3077,7 +3077,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing editor's dictation (with drafts.js: the chip row, the old draft migrated into the first draft, another tab's drafts), the reply view's host and ↩ chips (reply.js), backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts; the outer divider reaches CSS pixel floors and the tool divider allows 85 percent; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
+//   comment=The existing editor's dictation (with drafts.js: the chip row, the old draft migrated into the first draft, another tab's drafts), the reply view's host and ↩ chips (reply.js), backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts, every one of which belongs to the reply view while it covers the page (Send's are its go action, Refine's its Refine; nothing reaches the main box); the outer divider reaches CSS pixel floors and the tool divider allows 85 percent; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -3106,7 +3106,8 @@ function wire() {
     send(text) {
       if (!drafts) throw new Error('drafts are unavailable on this page');
       const d = drafts.stage(text); void send(d.id); return d.id;
-    } } });
+    },
+    focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));
   box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
   $('refine-btn').onclick = refine;
@@ -3175,18 +3176,23 @@ function wire() {
   $('ctx-close').onclick = () => $('ctx-dialog').close();
   if ($('view-sheet-close')) $('view-sheet-close').onclick = closeViewSheet;
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && $('view-sheet')?.hidden === false) { e.preventDefault(); closeViewSheet(); return; }
-    if (e.key === 'Escape' && $('ras-menu')?.hidden === false) { e.preventDefault(); setRasMenu(false); return; }
     const sendKey = (e.key === 'Enter' && e.ctrlKey && !e.shiftKey && !e.altKey)          // Ctrl+Enter
       || (e.key === 'Enter' && e.ctrlKey && e.altKey && e.shiftKey)                       // Ctrl+Alt+Shift+Enter (ULTIMATE ULTIMATE)
       || (e.key === 'F11' && e.shiftKey) || (e.key === 'F4' && !e.ctrlKey && !e.altKey);  // Shift+F11 (AHK) / F4
+    const refineKey = e.altKey && !e.ctrlKey && /^(r|R)$/.test(e.key);
+    // The reply view owns the screen: this page's shortcuts are its, and nothing below this line, now or later, reaches the box it covers.
+    if (globalThis.opcReply?.isOpen?.()) {
+      if (sendKey || refineKey) { e.preventDefault(); globalThis.opcReply.shortcut(refineKey ? 'refine' : 'go'); }
+      return;
+    }
+    if (e.key === 'Escape' && $('view-sheet')?.hidden === false) { e.preventDefault(); closeViewSheet(); return; }
+    if (e.key === 'Escape' && $('ras-menu')?.hidden === false) { e.preventDefault(); setRasMenu(false); return; }
     // Reading/copying/resizing a tool must never submit or refine dictation.
-    if ((sendKey || (e.altKey && !e.ctrlKey && /^(r|R)$/.test(e.key))) &&
-        e.target?.closest?.('#tool-inspector, #inspector-outer-divider')) {
+    if ((sendKey || refineKey) && e.target?.closest?.('#tool-inspector, #inspector-outer-divider')) {
       e.preventDefault(); return;
     }
     if (sendKey) { e.preventDefault(); send(); return; }
-    if (e.altKey && !e.ctrlKey && (e.key === 'r' || e.key === 'R')) { e.preventDefault(); refine(); }
+    if (refineKey) { e.preventDefault(); refine(); }
   });
   wireSettings();
 }

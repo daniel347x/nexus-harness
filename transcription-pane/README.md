@@ -2544,38 +2544,65 @@ restart (the route is new), then reload the desktop pane and `/m`.
 
 ### ↩ Reply to an earlier turn (`static/reply.js`, `reply.css`)
 
-A **↩** on every settled message head (`m.js` `makeRow`, `sessions.js` `makeRow`; desktop on hover; shown where the row has a stamped
-star, starred or not; never on a tool bar) opens one dedicated view in the page that holds the text box (`opcReply.open`; the sessions
-frame reaches it through `parent.opcReply`), so it covers that box and there are never two. It uses the Edit Note window's layer: the
-whole visible screen above the keyboard on the phone, a large panel on the desktop, and one textarea throughout, so the keyboard never
-drops between phases.
+A **↩** on the head of every settled message that has an identity (`m.js` `makeRow`, `sessions.js` `makeRow`; desktop on hover; shown where
+the row has a stamped star, starred or not; never on a tool bar) opens one dedicated view in the page that holds the text box
+(`opcReply.open`; the sessions frame reaches it through `parent.opcReply`), so it covers that box and there are never two. A row with no
+identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. It uses the Edit Note window's layer:
+the whole visible screen above the keyboard on the phone, a large panel on the desktop, and one textarea throughout, which stays editable
+and keeps the focus through all three phases, so nothing asks the keyboard to drop. While the view is open it owns the screen: on the
+desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Alt+Shift+Enter) is its go action and Alt+R its Refine
+(`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
+focus in the view. Closing it leaves the main draft and caret as they were and, on the desktop, gives the main box the focus back.
 
 1. **His instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
    `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
    (an instruction to the block writer). **RA&B** is Refine, then Blocks. Blank is allowed.
 2. **The blocks:** **✍️ Blocks** is the note writer's sealed call (`POST /api/note-writer`), built by `writerRequest` with `REPLY_WRITER_*`; his
-   instruction goes as the existing text. Several blocks come on a checkbox sheet; one goes straight to its pill.
+   instruction goes as the existing text. The box stays editable meanwhile: words said while Claude writes stay, on the instruction, and the
+   pills wait above them. Several blocks come on a checkbox sheet, whose controls leave the box its focus while the phone's keyboard is up and
+   whose OK or Cancel hand it back inside the tap; one block goes straight to its pill.
 3. **One pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
    on its own (`jobs`, as the drafts'), so he can move on while one pulses; a result lands only if that text is unchanged, else the edits stay
-   and it waits as **Use result**. REPLY MODE then carries the summary, read-only. Words tick a pill; its tick holds it back; **Drop** removes it;
-   **＋** goes back to the instruction for more blocks.
+   and it waits as **Use result**. As in the main box, a result in the middle of the text stays selected and one at the end leaves the caret
+   there; each pill keeps its own selection and scroll while the box shows another. REPLY MODE then carries the summary, read-only. Words tick
+   a pill; its tick holds it back; **Drop** removes it; **＋** goes back to the instruction for more blocks.
 
 **Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them; each section says it replies to an earlier
 message and not the latest one, names the turn (whose, when, this conversation or which other one, how it began, its item key), quotes the
 block and heads his words *User says:*. It goes as **one ordinary draft through the page's ordinary Send** (`host.send`: `drafts.stage`, then
 `phoneSend(true, id)` or `send(id)`), so the journal, receipt, reconnect and steer are unchanged and there is no second route. The sent pills vanish
-at once; a refused Send leaves the message on a chip with `!`; if nothing could be staged every pill stays and it says why. **RA&S** refines the
-ticked pills not refined as they stand, in parallel, and sends only if every one applied. A background result or failure with the view closed
-lands in its pill or says so over the page, with Open.
+at once; a refused Send leaves the whole message on its own draft chip with the reason in the page's status, the chip carrying its `!` where
+the page's Send marks one (not every early return does: no selected or ready Manager, an earlier Send still unresolved and the like leave a
+plain chip); if nothing could be staged every pill stays and it says why. **RA&S** refines the ticked pills not refined as they stand, in
+parallel, then sends exactly the pills its tap chose, by identity and only if each still reads as the chain left it; words typed into another
+pill meanwhile stay for a later Send, and switching and background work stay free. A background result or failure with the view closed lands
+in its pill or says so over the page, with Open.
 
 **The store** is per device: one verified `localStorage` entry per turn (`pane_replies_v1:<key>`, phone `pane_m_v1:replies:<key>`), so an iOS tab
 reload loses nothing, with no server store. `collect` runs on every load and save: an entry untouched for 36 hours goes, and only the 12 newest
 stay. A turn with a reply shows its ↩ gold, and a dashed ↩ chip at the end of the draft row brings it back (`shelf`). One reply per turn: ↩ on a turn
 with pills reopens them, otherwise it starts empty. An emptied reply leaves nothing.
 
+**Tabs share the store** with no lock and no prompt. Each page remembers the exact entry it last read or wrote (`seen`); anything else there means
+another tab wrote, and `sync`/`reconcile` take that in, at once on a `storage` event, on returning to a page that slept, and before every write
+and Send, so a stale tab never publishes over newer words. `merge` works target by target against that remembered entry: what changed on one side
+stands; a text changed on both keeps both, theirs, a `---` line, then these, and the status line says so. So a clean copy follows the store (the
+gold ↩, the chip and GC stay true across tabs, an open box included), a pill sent in another tab is not sent again, and words edited here on a
+pill sent elsewhere stay here. A vanished entry means what GC's rule says: one GC could not have taken ended elsewhere; one it could have taken
+goes back into the store if this tab has it open or refining, because GC cannot see another tab. (Open in two tabs, untouched for 36 hours, sent
+from one: the other puts it back. It is words he can see and clear; it never sends by itself.)
+
+**A damaged record** (any entry that fails `isReply`, which checks every field a painter, a merge or a Send reads) stops nothing: `mended` makes it
+a reply of its own with the raw stored text in its box, on a ↩ chip, written back as a sound record; GC takes it like any other.
+
 **A turn needs no star:** `GET /api/item-stars/note-context` takes the row's `ref`, reading a turn never starred fresh through `_item_capture`,
-stored nowhere. Without it (a server not yet restarted) the context read fails and the row's own text stands in, without its conversation.
-Activation: the guarded pane restart, then reload the desktop pane and `/m`.
+stored nowhere. **The turn goes whole:** `subject=whole` (the view's `context.whole`) lifts the note's 20 KiB head + 8 KiB tail crop, for a message
+only; the note flow is unchanged. Refine's history budget, in either mode, shapes the conversation around the turn and never the turn, and neither
+Refine nor the block writer cuts it. What remains is said where he reads it, never cropped silently: a message over the readers' 8 MiB goes as far as
+it can with *only part of this turn could be read*; a conversation over the route's 16 MiB gives *conversation unavailable* with its reason and
+the row's own text; a request over the 8 MiB one writer call can take is refused before it goes, with its size and *choose Budgeted history*; the
+model's own limit comes back as its error, his words kept. Without the route's new parameters (a server not yet restarted) the context read fails
+and the row's own text stands in, without its conversation. Activation: the guarded pane restart, then reload the desktop pane and `/m`.
 
 ## Read Aloud (🔊 on a conversation turn)
 

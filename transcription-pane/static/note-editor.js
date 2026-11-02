@@ -115,12 +115,12 @@
   // A starred item's note: the item and its own conversation (never the current Manager's); a session's note: that
   // session's whole conversation. Read once per window through GET /api/item-stars/note-context (key item:… or
   // session:…) with this browser's Refine context choice (whole or budgeted, the one budget); the server cuts a long item
-  // head and tail. Rejects with why; Refine then goes on without it and says so.
+  // head and tail, unless context.whole asks for it whole (a reply). Rejects with why; Refine then goes on without it and says so.
   async function noteConversation(open, settings, signal) {
     const mode = settings.historyMode === 'budgeted' ? 'budgeted' : 'whole';
     const budget = Math.max(5, Math.min(400, Number(settings.budgetKb) || 50)) * 1024, ask = mode + ':' + budget;
     if (open.conversation?.ask === ask) return open.conversation.data;
-    const query = new URLSearchParams({ key: open.context.item || open.context.session, ...(open.context.ref ? { ref: open.context.ref } : {}), historyMode: mode, budgetBytes: String(budget) });
+    const query = new URLSearchParams({ key: open.context.item || open.context.session, ...(open.context.ref ? { ref: open.context.ref } : {}), ...(open.context.whole ? { subject: 'whole' } : {}), historyMode: mode, budgetBytes: String(budget) });
     const response = await fetch('/api/item-stars/note-context?' + query, { cache: 'no-store', credentials: 'same-origin', signal });
     let data = null;
     try { data = await response.json(); } catch (_) { data = null; }
@@ -241,7 +241,8 @@
   }
   // The call's two texts from the note's context (noteConversation's data) and the text already in the box: the system
   // prompt, then the conversation before the subject · THE SUBJECT (the item, or the session's whole conversation) · what
-  // followed it · the existing note text (only when there is some) · the task; empty parts are left out.
+  // followed it · the existing note text (only when there is some) · the task; empty parts are left out. words: the reply's
+  // own system addition, subject preamble, task and rules.
   function writerRequest(open, data, existing, words = {}) {
     const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim();
     if (open.context?.session) {
@@ -249,7 +250,7 @@
       parts.push(fill(NOTE_WRITER_SESSION_PREAMBLE, values({ session_name: title ? ' “' + title + '”' : '', subject: data.history })));
     } else {
       if (data.history?.trim()) parts.push(fill(NOTE_WRITER_CONVERSATION_PREAMBLE, values({ context: data.history })));
-      parts.push(fill(NOTE_WRITER_ITEM_PREAMBLE, values({ subject: data.item })));
+      parts.push(fill(words.item || NOTE_WRITER_ITEM_PREAMBLE, values({ subject: data.item })));
       if (data.after?.trim()) parts.push(fill(NOTE_WRITER_AFTER_PREAMBLE, values({ after: data.after })));
     }
     if (own) parts.push(fill(NOTE_WRITER_EXISTING_PREAMBLE, values({ existing: own })));

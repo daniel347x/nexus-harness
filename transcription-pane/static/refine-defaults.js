@@ -495,9 +495,8 @@ const NOTE_WRITER_EXISTING_RULES = Object.freeze({
 const REPLY_TURN_PREAMBLE = [
   '===== THE TURN BEING REPLIED TO (READ-ONLY) =====',
   'The text between the <replied-turn> tags below is the ONE earlier turn of the conversation above that the user is',
-  'replying to, possibly many turns back: a message (who wrote it, then its text). A very long text keeps its start and',
-  'its end, with one marked line where the middle was left out. It is BACKGROUND ONLY: use it to understand what the user',
-  'means and to get its technical terms right; NEVER clean, echo, summarize, or answer it.',
+  'replying to, possibly many turns back: a message, whole (who wrote it, then its text). It is BACKGROUND ONLY: use it to',
+  'understand what the user means and to get its technical terms right; NEVER clean, echo, summarize, or answer it.',
   '<replied-turn>',
   '{{turn}}',
   '</replied-turn>',
@@ -548,6 +547,15 @@ const REPLY_WRITER_SYSTEM_ADDITION = [
   '  how he wants it summarized. Follow it. It names what to keep: leave the other topics out. It is never a block of its own.',
   '  With no such text, write one block per topic of the whole subject.',
   '- A block never answers the subject and never says what Dan thinks: he says that himself, under it.',
+].join('\n');
+
+// In the note's place: a reply's subject is the whole turn, never the note's head and tail.
+const REPLY_WRITER_ITEM_PREAMBLE = [
+  '===== THE SUBJECT: the turn Dan is replying to =====',
+  'The text between the <subject> tags is the ONE earlier turn Dan is replying to, whole: who wrote it, then its text.',
+  '<subject>',
+  '{{subject}}',
+  '</subject>',
 ].join('\n');
 
 const REPLY_WRITER_TASK = [

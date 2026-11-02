@@ -104,6 +104,7 @@
       Object.defineProperty(window,'visualViewport',{configurable:true,value:viewport});
       Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
       const store=new Map();
+      store.set('pane_m_v1:replies:item:opencode:ses_phonedamage@msg_1',JSON.stringify({schemaVersion:1,key:'item:opencode:ses_phonedamage@msg_1',instruction:{text:'Phone words to keep'},pills:[],active:null,at:Date.now()}));  // a damaged reply, as the page starts
       Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,getItem:k=>store.get(k)??null,
         setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       const env=x=>({schemaVersion:1,backend:'claude',...x});
@@ -356,6 +357,9 @@
       !d.querySelector('.opc-reply')&&shownLine(replyOf(rowOf('noted row')))&&w.opcItemStars.isStarred(PK.noted)===wasStarred&&PS.posts.length===beforeReply&&rowOf('noted row').outerHTML===rowHtml);
     // ✍️ Blocks answers with one block (the page's own writer call), the pill takes words, and Send hands the one message to
     // the page's ordinary Send: a durable journal, then exactly one POST to /api/claude/send.
+    const damagedChip=d.querySelector('.opc-reply-chip');
+    check('phone: a damaged reply in the store stopped nothing: the page started, and its words wait on a ↩ chip',!!damagedChip&&(damagedChip.click(),d.querySelector('.opc-reply textarea')?.value.includes('Phone words to keep')));
+    d.querySelector('.opc-reply textarea').value='';d.querySelector('.opc-reply textarea').dispatchEvent(new w.Event('input',{bubbles:true}));d.querySelector('.opc-reply-close').click();await sleep(10);
     const keys=()=>[...Array(w.localStorage.length)].map((_,i)=>w.localStorage.key(i)),sends=[],realFetch=w.fetch;
     w.fetch=(url,init)=>{ if(String(url).startsWith('/api/claude/send')) sends.push(String(init?.body || '')); return realFetch(url,init); };
     phoneFixture.writerText='**What this answers:** the retry fix.';
