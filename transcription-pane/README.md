@@ -1126,6 +1126,22 @@ handling; no cross-origin OPTIONS grant; no-store):
   `{schemaVersion:1,cleared:[…]}` and returns `restored` plus `pins`, restoring original fields
   only where no star is currently active (never clobbering newer active edits), and removing
   the restored retained copies. Both use the same-origin JSON policy.
+- `GET /api/program-cards` also carries `seals`: `{sealed: {CORE: {sealed_at, seal, via, outcome}}, reopened: [CORE…],
+  queue, scan_as_of}`, from the Library seal index and the seal queue, never Workflowy. `GET /api/program-seal` answers
+  the same block plus `scan` (the last status scan: every unsealed program's status word, 🗄️ `archived`, `accepts`,
+  `session_stars`, and the hourly `seal_notes` check). `POST /api/program-seal` (same-origin JSON, schema 1) takes
+  `{action:"seal", via:"app:phone"|"app:desktop", items:[{core, outcome:"auto"|"completed"|"stopped", clear_star}],
+  batch?}`, `{action:"unseal", via, cores}` (a seal of that core still queued is cancelled instead),
+  `{action:"cancel", ids | batch}` (entries not yet started), `{action:"resume"}` and `{action:"dismiss", ids}`, and
+  answers the `seals` block. The route never runs the seal script itself: one `SealQueue` worker (`seal_queue.py`)
+  does, one `oc.sh seal … --via app:… --json` child at a time, two seconds apart, each with a 10-minute
+  process-group deadline. The queue lives in the Library (`app-marks/seal-queue.json`, lock
+  `seal-queue.json.lock` under `lock_dir`) and survives a restart: an entry that was running is looked at again ten
+  minutes later (the script looks before it writes). An `account` refusal pauses everything until Resume and nothing
+  is re-sent; two deadlines, or two unwritable-seals-Dock refusals, in a row pause too; an `uncertain` reply runs
+  again after ten minutes; every other refusal stays on its row. A Seal all leaves the History copy to the daily
+  sweep (`--no-archive`). `SealScan` runs `oc.sh seal --unsealed --json` (nice 19) a minute after start and every
+  `universe_idle_scan_minutes`, with `--seal-notes` hourly, keeping the last answer when one fails.
 - `GET /api/pane-quiet` (loopback, no query) — `{quiet, busy}`: mutation requests in flight here (Send,
   control, reconnect, launch, resolve, OpenCode prompt) and the page's leases. `POST /api/pane-activity` —
   same-origin JSON `{schemaVersion:1, id, kind, active}`: the editor holds a lease (180 s, renewed) while a
