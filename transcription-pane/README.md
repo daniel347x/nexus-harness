@@ -2406,14 +2406,20 @@ program ★ and trimming: a starred item never keeps its program or conversation
   another scope or conversation starts at the list's top) and **★ Starred · 📝 Noted**, two switches: both lit is the stars
   then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list, newest note first;
   tapping the one lit switch hands over to the other. The scope and switches are remembered per device
-  (`pane_stars_list_v1`). A text filter, newest star first. Each entry's top row, desktop and phone: 🔧 tool ·
-  status or 💬 who, **date and time** (today included), **(sent)** for a message or **(called)** for a tool call, then
+  (`pane_stars_list_v1`). A text filter, newest star first. Each entry's top row, desktop and phone: **its conversation**,
+  **date and time** (today included), **(sent)** for a message or **(called)** for a tool call, then
   **Show ↗** at the far right. This is the item's time in its conversation, in every list mode, not when it was starred
   or its note changed; if that time was not recorded, the star's date/time says **(starred)** instead (neither known:
   **— (time unknown)**). A past year is included; hover gives the full conversation, star and note-last-changed stamps.
+  A Manager's label is **💬 Manager-Session-237** (a sub-session its own **219-a**), from the star's saved `managerSession`,
+  even after a rename; Dan's message keeps **💬 You · Manager-Session-238**. Another conversation uses its saved title,
+  then role, then the old **Answer** / **You** wording; a call keeps **🔧 tool · status · conversation**. A worker's
+  launching Manager number is never mistaken for its conversation. No lookup, back-fill or store change.
   Show is a sibling of the head button, never nested inside it: one tap shows the item without opening or closing the
-  entry, loading its saved copy or moving the list. The type elides first so date, meaning and Show stay on one line at
-  375 and 390 px, in normal and glare mode. The excerpt and place still use the full width below, then its note (whole,
+  entry, loading its saved copy or moving the list. On the phone **Session 237**, **You · 238**, and a numeric date with
+  24-hour time keep the row on one line at 375 and 390 px, in normal and glare mode; a Manager's number never elides,
+  a call's tool/status give way first, other long titles elide with the full name on hover. The desktop keeps the full
+  Manager-Session wording. The excerpt and place still use the full width below, then its note (whole,
   yellow, rendered as Markdown, just under the head and outside its button: its links open, its text
   selects, a plain tap opens or closes the entry). A head or plain note tap keeps that
   entry's top at the same place on screen, opening downward or closing in place, through the saved copy's later load too

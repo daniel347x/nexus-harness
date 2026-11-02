@@ -771,6 +771,10 @@ body.m-tune-open { overflow: hidden; }
 :is(#m-stars, #m-starred) .opc-stars-heading :is(.opc-stars-excerpt, .opc-stars-where) { grid-column: 1 / -1; }
 :is(#m-stars, #m-starred) .opc-stars-heading > .opc-stars-show { grid-area: 1 / 2; align-self: center; z-index: 1; min-height: 44px; padding-inline: 6px; white-space: nowrap; }
 :is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-when { white-space: nowrap; }
+:is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-what { display: flex; align-items: baseline; gap: 3px; font-size: 13px; }
+:is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-speaker { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+:is(#m-stars, #m-starred) .opc-stars-conversation-short { flex: none; }
+:is(#m-stars, #m-starred) :is(.opc-stars-conversation,.opc-stars-date) { display: none; }
 :is(#m-stars, #m-starred) .opc-stars-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 :is(#m-stars, #m-starred) .opc-stars-what { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 :is(#m-stars, #m-starred) :is(.opc-stars-when, .opc-stars-where) { font-size: 13px; color: var(--dim); overflow-wrap: anywhere; }

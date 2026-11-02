@@ -468,15 +468,41 @@
   function entryWhen(entry, el) {
     const conversation = clock(entry.time, true), starred = clock(entry.pinned_at, true);
     const when = el('span', undefined, 'opc-stars-when'), basis = conversation ? (entry.kind === 'call' ? 'called' : 'sent') : starred ? 'starred' : 'time unknown';
-    when.append(el('span', conversation || starred || '—', 'opc-stars-date'), el('span', ' (' + basis + ')', 'opc-stars-basis'));
+    // The phone needs the conversation's identity as well: numeric date + 24-hour time keeps every part on one line.
+    const seconds = conversation ? entry.time : entry.pinned_at, date = new Date(seconds * 1000);
+    const compact = conversation || starred ? date.toLocaleDateString([], {month: 'numeric', day: 'numeric',
+      ...(date.getFullYear() !== new Date().getFullYear() ? {year: '2-digit'} : {})}) + ' ' + date.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'}) : '—';
+    when.append(el('span', conversation || starred || '—', 'opc-stars-date'), el('span', compact, 'opc-stars-date-short'), el('span', ' (' + basis + ')', 'opc-stars-basis'));
     const full = seconds => Number.isFinite(seconds) && Number.isFinite(new Date(seconds * 1000).getTime()) ? new Date(seconds * 1000).toLocaleString() : 'not recorded';
     when.title = 'In conversation: ' + full(entry.time) + '\nStarred: ' + full(entry.pinned_at) +
       (entry.note ? '\nNote last changed: ' + full(entry.noted) : '');
     return when;
   }
+  // managerSession on a worker is its launcher's Manager, NOT this conversation. Only a saved Manager label uses it.
+  // An older Manager without that field can still carry the ordinary full session name as its title.
+  function managerIndex(entry) {
+    const label = entry.label || {};
+    if (String(label.role || '').toLowerCase() !== 'manager') return '';
+    const index = /^(?:Manager-Session-)?(\d+(?:-[a-z]+)?)$/i.exec(String(label.managerSession || '').trim()) ||
+      /^Manager-Session-(\d+(?:-[a-z]+)?)$/i.exec(String(label.title || '').trim());
+    return index ? index[1] : '';
+  }
   function what(entry) {
-    if (entry.kind === 'call') return '🔧 ' + (entry.tool || 'Tool call') + (entry.status ? ' · ' + entry.status : '');
-    return '💬 ' + (entry.role === 'user' ? 'You' : entry.label?.role || 'Answer');
+    const label = entry.label || {}, index = managerIndex(entry), origin = index ? 'Manager-Session-' + index : label.title || label.role || '';
+    if (entry.kind === 'call') return '🔧 ' + (entry.tool || 'Tool call') + (entry.status ? ' · ' + entry.status : '') + (origin ? ' · ' + origin : '');
+    const who = entry.role === 'user' ? 'You' : origin ? '' : 'Answer';
+    return '💬 ' + [who, origin].filter((text, n, all) => text && all.indexOf(text) === n).join(' · ');
+  }
+  // Same label as what(), with a compact phone spelling of Manager-Session-N. The number never elides; a call's tool
+  // and status give way first. The full wording is still on hover, and non-Manager titles use the ordinary ellipsis.
+  function entryWhat(entry, el) {
+    const node = el('span', undefined, 'opc-stars-what'), index = managerIndex(entry);
+    node.title = what(entry);
+    if (!index) { node.textContent = node.title; return node; }
+    const prefix = entry.kind === 'call' ? '🔧 ' + (entry.tool || 'Tool call') + (entry.status ? ' · ' + entry.status : '') + ' ·' : entry.role === 'user' ? '💬 You ·' : '💬';
+    node.append(el('span', prefix, 'opc-stars-speaker'), el('span', 'Manager-Session-' + index, 'opc-stars-conversation'),
+      el('span', (entry.role === 'user' ? '' : 'Session ') + index, 'opc-stars-conversation-short'));
+    return node;
   }
   function place(entry) {
     const l = entry.label || {};
@@ -874,7 +900,7 @@
   //   id=opc-pane@opcItemStars.listItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One starred or 📝 retained entry: its top row keeps what, the conversation date/time (sent or called; missing there, starred), then Show ↗ as a sibling of the head button, never nested or toggling the entry. Head/plain-note taps and the cached saved reader are unchanged. The bottom row retains its own identical Show, Note, ★ Unstar or ☆ Star, ⋯ (Copy and confirmed Delete note) and ▴ (collapse from the bottom with its head near the list's top). No order, mounting or repaint policy change.,
+  //   comment=One starred or 📝 retained entry: its top row names its saved conversation (Manager-Session-N; phone Session N with the number never elided, You kept on Dan's messages), the conversation date/time (sent or called; missing there, starred), then Show ↗ as a sibling of the head button, never nested or toggling the entry. Head/plain-note taps and the cached saved reader are unchanged. The bottom row retains its own identical Show, Note, ★ Unstar or ☆ Star, ⋯ (Copy and confirmed Delete note) and ▴ (collapse from the bottom with its head near the list's top). No lookup, store, order, mounting or repaint policy change.,
   // ]
   function listItem(key, entry, el, doc, noted = false) {
     const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
@@ -883,7 +909,7 @@
     if (pending) li.dataset.notePending = pending;  // its note on its way (RA&S in the background), then just saved
     const head = el('button', undefined, 'opc-stars-head'); head.type = 'button'; head.setAttribute('aria-expanded', String(open));
     head.title = open ? 'Close this entry' : 'Open it: the saved copy, kept whole when you starred it, and its buttons';
-    const line = el('span', undefined, 'opc-stars-line'); line.append(el('span', what(entry), 'opc-stars-what'), entryWhen(entry, el));
+    const line = el('span', undefined, 'opc-stars-line'); line.append(entryWhat(entry, el), entryWhen(entry, el));
     head.append(line, el('span', entry.excerpt || '(no text)', 'opc-stars-excerpt'), el('span', place(entry) + (off ? ' · unstarred' : ''), 'opc-stars-where'));
     const toggle = () => {
       list.anchor = key;  // the entry's top stays put, opening or closing from its head or its note

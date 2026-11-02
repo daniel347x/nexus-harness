@@ -1090,6 +1090,9 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-excerpt, .opc-stars-where) { grid-column:1 / -1; }
 :is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-show { grid-area:1 / 2; align-self:center; z-index:1; white-space:nowrap; padding-inline:8px; }
 :is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-when { flex:none; white-space:nowrap; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-what { display:flex; align-items:baseline; gap:4px; }
+:is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-speaker,.opc-stars-conversation) { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+:is(#item-stars,#stars-pane) :is(.opc-stars-conversation-short,.opc-stars-date-short) { display:none; }
 :is(#item-stars,#stars-pane) .opc-stars-line { display:flex; align-items:baseline; gap:8px; min-width:0; }
 :is(#item-stars,#stars-pane) .opc-stars-what { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 :is(#item-stars,#stars-pane) :is(.opc-stars-when, .opc-stars-where) { font-size:var(--fs-small,12px); color:var(--text-dim); overflow-wrap:anywhere; }

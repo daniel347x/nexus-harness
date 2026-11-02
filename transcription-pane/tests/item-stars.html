@@ -300,11 +300,16 @@
     const now=today.getTime()/1000,old=new w.Date(today.getFullYear()-1,8,30,12,59).getTime()/1000;
     const cases=[['you','message','user',now,'sent'],['answer','message','assistant',now,'sent'],['call','call','assistant',now,'called'],
       ['noted','message','assistant',now,'sent'],['retained','call','assistant',now,'called'],['missing-time','message','assistant',null,'starred'],
-      ['old','call','assistant',old,'called'],['unknown','message','assistant',null,'time unknown']];
+      ['old','call','assistant',old,'called'],['unknown','message','assistant',null,'time unknown'],['sub','message','assistant',now,'sent'],
+      ['worker','message','assistant',now,'sent'],['no-session','message','assistant',now,'sent'],['role-only','message','assistant',now,'sent'],['unlabelled','message','assistant',now,'sent']];
     for(const [id,kind,role,time] of cases){
       const key='item:opencode:ses_top_rows@'+id;keys.push(key);
       const entry={kind,role,tool:'workflowy_anchor',status:'stored',session:'opencode:ses_top_rows',time,pinned_at:id==='unknown'?null:now-86400,
-        label:{title:'Top row fixtures',role:'Manager'},excerpt:'Top row fixtures '+id,availability:'full'};
+        label:{title:'Renamed release discussion',role:'Manager',managerSession:id==='you'?'238':id==='sub'?'219-a':'237'},excerpt:'Top row fixtures '+id,availability:'full'};
+      if(id==='worker')entry.label={title:'[ap:PFBT0X] · IMPLEMENTER · R36 · wild · a frontier text module',role:'Quick worker',managerSession:'240'};
+      if(id==='no-session')entry.label={title:'Older release discussion',role:'Manager'};
+      if(id==='role-only')entry.label={role:'Quick worker'};
+      if(id==='unlabelled')entry.label={};
       if(['noted','retained'].includes(id)){entry.note='A note written later';entry.noted=now+3600;}
       S.items[key]={entry,body:kind==='call'?{kind,name:'workflowy_anchor',input:'{}',output:'Saved call'}:{kind,text:'Saved message'}};
       (id==='retained'?S.retained:S.stars)[key]=entry;S.bodies[key]=S.items[key].body;
@@ -326,6 +331,14 @@
           (id!=='missing-time'||stamp.title.startsWith('In conversation: not recorded'))&&
           (id!=='old'||date.includes(String(today.getFullYear()-1))));
       }
+      const label=id=>item(keys[cases.findIndex(c=>c[0]===id)]).querySelector('.opc-stars-what').title;
+      record(prefix+' label: saved Manager index wins over a renamed title; sub-session keeps its own index',label('answer')==='💬 Manager-Session-237'&&label('sub')==='💬 Manager-Session-219-a');
+      record(prefix+' label: Dan stays You, with the conversation named too; a call keeps its tool and status as well as its conversation',
+        label('you')==='💬 You · Manager-Session-238'&&label('call')==='🔧 workflowy_anchor · stored · Manager-Session-237');
+      record(prefix+' label: a non-Manager names its saved title, never its launching Manager (no lookup)',
+        label('worker')==='💬 [ap:PFBT0X] · IMPLEMENTER · R36 · wild · a frontier text module'&&!label('worker').includes('240'));
+      record(prefix+' label: no session falls back to title, then role, then the old Answer wording, never a blank',
+        label('no-session')==='💬 Older release discussion'&&label('role-only')==='💬 Quick worker'&&label('unlabelled')==='💬 Answer');
       const savedGlare=d.documentElement.dataset.glare;
       for(const px of resize?[375,390]:[null]){
         if(resize)await resize(px);
@@ -333,13 +346,17 @@
           d.documentElement.dataset.glare=glare;await sleep(20);
           for(const key of keys){
             const row=item(key),head=row.querySelector('.opc-stars-head'),show=row.querySelector('.opc-stars-heading > .opc-stars-show');
-            const nodes=['.opc-stars-what','.opc-stars-date','.opc-stars-basis'].map(s=>row.querySelector(s)),r=nodes.map(n=>n.getBoundingClientRect()),b=show.getBoundingClientRect(),h=row.querySelector('.opc-stars-heading').getBoundingClientRect();
+            const nodes=['.opc-stars-what',resize?'.opc-stars-date-short':'.opc-stars-date','.opc-stars-basis'].map(s=>row.querySelector(s)),r=nodes.map(n=>n.getBoundingClientRect()),b=show.getBoundingClientRect(),h=row.querySelector('.opc-stars-heading').getBoundingClientRect();
             const fits=r[0].width>=24&&r.every(p=>Math.abs((p.top+p.bottom)/2-(r[0].top+r[0].bottom)/2)<=2)&&
               r.every((p,n)=>!n||p.left>=r[n-1].right-1)&&r.at(-1).right<=b.left+1&&b.right<=h.right+1&&b.left>=h.left&&
               nodes.slice(1).every(n=>n.scrollWidth<=n.clientWidth+1)&&Math.abs((b.top+b.bottom)/2-(r[0].top+r[0].bottom)/2)<=3;
             record(prefix+' top row: '+(px||'desktop')+' px / '+glare+' / '+key.split('@')[1]+' is ONE contained line: what · date/time · (basis) · Show ↗ '+
               JSON.stringify({widths:r.map(p=>Math.round(p.width)),show:Math.round(b.width),available:Math.round(h.width)}),
               fits&&show.textContent==='Show ↗'&&show.parentNode===head.parentNode&&!head.contains(show)&&!row.querySelector('button button')&&(!resize||b.height>=44));
+            const index=row.querySelector(resize?'.opc-stars-conversation-short':'.opc-stars-conversation');
+            if(index){const i=index.getBoundingClientRect();record(prefix+' label: '+(px||'desktop')+' px / '+glare+' / '+key.split('@')[1]+' keeps its session number readable ['+index.textContent+']',
+              i.width>0&&index.scrollWidth<=index.clientWidth+1&&i.left>=r[0].left-1&&i.right<=r[0].right+1&&
+              (key.endsWith('@you')?row.querySelector('.opc-stars-speaker').scrollWidth<=row.querySelector('.opc-stars-speaker').clientWidth+1:true));}
           }
         }
       }
@@ -607,7 +624,7 @@
     maxButton.click();await sleep(30);
     check('phone: restored, the composer is back under the list',maxButton.getAttribute('aria-pressed')==='false'&&sheet.getBoundingClientRect().bottom<=el('composer').getBoundingClientRect().top+1);
     check('phone: each entry says what it is, the excerpt, where and when ['+items().map(n=>n.querySelector('.opc-stars-what').textContent).join(' | ')+']',
-      items()[0].querySelector('.opc-stars-what').textContent==='🔧 Bash · stored'&&items()[1].querySelector('.opc-stars-what').textContent==='💬 You'&&
+      items()[0].querySelector('.opc-stars-what').textContent==='🔧 Bash · stored · Manager A'&&items()[1].querySelector('.opc-stars-what').textContent==='💬 You · Manager A'&&
       items()[1].querySelector('.opc-stars-excerpt').textContent==='Please check the build'&&/Manager A/.test(items()[1].querySelector('.opc-stars-where').textContent));
     scope('all').click();await sleep(20);
     check('phone: All lists every star, other conversations included ['+keys().length+']',keys().length===4&&keys().includes(bKey));
@@ -811,7 +828,7 @@
       tools:[...layer?.querySelectorAll('.opc-stars-tools button') || []].map(b=>b.textContent).join('|'),pretty:layer?.querySelector('[data-mode="pretty"]')?.getAttribute('aria-pressed'),
       maxHeight:out&&w.getComputedStyle(out).maxHeight,inner:out&&[out.scrollHeight,out.clientHeight]};
     record('phone: ⤢ Expand lays the saved copy over the whole screen (the large reader\'s own sheet): its toggles on top (no Expand), Pretty kept, readers at full height '+JSON.stringify(expandedView),
-      !!layer&&lb.top<=1&&lb.height>=w.innerHeight-2&&expandedView.what==='🔧 Write · stored'&&expandedView.tools==='Readable|Pretty|Raw|Wrap|Copy'&&
+      !!layer&&lb.top<=1&&lb.height>=w.innerHeight-2&&expandedView.what==='🔧 Write · stored · Manager A'&&expandedView.tools==='Readable|Pretty|Raw|Wrap|Copy'&&
       expandedView.pretty==='true'&&expandedView.maxHeight==='none'&&Math.abs(out.scrollHeight-out.clientHeight)<=1);
     layer?.querySelector('[data-mode="readable"]')?.click();await sleep(10);
     record('phone: a choice in the Expand view is the entry\'s choice too',layer?.querySelector('.opc-stars-reader .inspector-document')?.textContent==='line one\nline two\n\tindented'&&

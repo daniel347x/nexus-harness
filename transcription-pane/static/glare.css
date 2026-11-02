@@ -77,6 +77,7 @@
 :root[data-glare="on"] .m-viewer-role { font-size: 13px; }
 :root[data-glare="on"] .m-star:not(.opc-starred) { color: #e3e8ef; }
 :root[data-glare="on"] :is(#m-stars, #m-starred) :is(.opc-stars-count, .opc-stars-when, .opc-stars-where, .opc-stars-saved-note) { font-size: 14.5px; color: #e3e8ef; }
+:root[data-glare="on"] :is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-what { font-size: 14.5px; }
 :root[data-glare="on"] :is(#m-stars, #m-starred) :is(.opc-stars-reader, .opc-stars-region-head) { font-size: 13.5px; }
 :root[data-glare="on"] :is(#m-stars, #m-starred) .opc-stars-caption { font-size: 13px; color: #d3dae5; }
 :root[data-glare="on"] :is(#m-stars, #m-starred) .opc-stars-reader[data-prose="whole"] .inspector-md-rendered { font-size: 16.5px; }
