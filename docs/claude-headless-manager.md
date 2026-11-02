@@ -8,6 +8,38 @@ pane now provides live viewing and registered Manager Send/controls. The host pr
 `apply_flag_settings`/`apply_effort` and `get_settings` with native applied readback; see
 [host contracts](claude-headless-host.md). Launch alone never starts a model turn.
 
+## Restart the host, not the conversation
+
+**After the installation restart**, `bash scripts/oc.sh claude_restart --warm` replaces host
+code while this Manager and its tools, subagents and doorbells keep running. It queues the
+operation and returns its ID; there is no Manager end-turn or fleet-quiet requirement. Adoption
+runs at every host start, including after a crash: FIFO input and append-file output belong to
+the operating system, so the replacement resumes reading the same process at committed offsets.
+The Manager keeps its UUID, generation, account and context binding and receives **no automatic
+continue, resume or notice turn** because the host changed.
+
+Required launch/Send/steer calls wait through a host connection gap. Pane polls and an old
+context child can briefly report unavailable/UNKNOWN; a lost Send reply is reconciled from its
+original receipt, never sent again. The [host-gap contract](#host-gaps-commands-wait-observers-stay-bounded)
+describes the separate observation budgets.
+
+| Change | Operation |
+|---|---|
+| Host Python | `oc.sh claude_restart --warm` after installation. |
+| Claude Code binary | No host restart: future native processes use it; existing processes retain theirs. The automatic per-binary stdio probe warns and uses pipes if it fails, never refuses launch. |
+| Prompt, settings, role or MCP snapshot | New process; a fresh Manager takes today's persona. Same-UUID resume preserves its stored primary snapshot, and warm adoption changes none of it. |
+| Move every process to one account/snapshot; install the reader; roll back to a host without it | Default guarded `claude_restart`, while the working host can close its processes. |
+
+Detected disk-full channel failures release automatically when space returns; freeing space is
+the human step, not a restart. A live FIFO session a host cannot read waits for a compatible host,
+or can be ended with `kill <exact pid>` so the orphan recheck can take the ended path. No session
+is retired automatically for failed adoption. Before the installation restart, processes use
+the old pipe path and can be interrupted by host replacement.
+
+OpenCode is separate: [`restart_oc_server.sh --activate`, OpenCode `--warm`, the default guarded
+restart and proxy-only restart](server-lifecycle.md) do not replace this host. Its binary,
+service environment and process-wide MCP fetch wrapper still need a real OpenCode restart.
+
 ## The composed prompt
 
 Source: `agents/agent/manager.md` — the body below its YAML frontmatter is the whole Manager system
@@ -51,7 +83,7 @@ them plainly. The intentional closing native runtime is excluded, so today's com
 `claude_restart.sh --strict` turns residual warnings into a refusal. This is a review watchlist,
 not proof that arbitrary future OpenCode-only prose can always be recognized.
 
-## Repository-owned Claude Code customizations (U06c)
+## Repository-owned Claude Code customizations
 
 **This repository is the whole launch configuration.** `--setting-sources ""` excludes user,
 project and local settings; strict MCP loads only our generated configuration. No script edits
@@ -59,14 +91,14 @@ project and local settings; strict MCP loads only our generated configuration. N
 there, and administrative/account policy remains Claude's. Never use `--bare` or an API-key fallback.
 
 Fresh launches read the settings and role policy below and compose today's prompt/MCP snapshots.
-The host imports Python when it starts: changing host-side modules requires an **idle,
-guarded host restart**. Repository JSON changes need only a fresh launch. Seat prompts
+The host imports Python when it starts: changing host-side modules uses **`--warm` after the
+installation restart**, retaining existing native processes. Repository JSON changes need only a fresh launch. Seat prompts
 (`seat_prompt.py`) are composed by each short-lived CLI invocation, so their tool sentences also
 apply to fresh seats without a host restart. Resume deliberately keeps
 the stored prompt/settings/MCP **and original role policy**, with only the Workflowy URL token re-resolved
 at resume time and its change journaled; old generations without a role policy
-keep append/default tools. Native system-prompt snapshots also persist on resume: **Session 181
-must be fresh**, not a resume of the old Manager. No manual setup or home-directory copy is needed.
+keep append/default tools. Native system-prompt snapshots persist on resume: to adopt a new
+primary persona, open a fresh Manager. No manual setup or home-directory copy is needed.
 
 | Customization | Why / repository authority | Switch back for a future fresh launch |
 |---|---|---|
@@ -94,24 +126,16 @@ must be fresh**, not a resume of the old Manager. No manual setup or home-direct
 | `CLAUDE_CODE_RETRY_WATCHDOG:"1"`, `CLAUDE_CODE_MAX_RETRIES:"15"`; positive `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` absent/stripped | Profile + validation/sanitization; unbounded native capacity waiting, not infinite retry of auth/malformed/unknown errors. A usage-limit lockout (a rejected five-hour/weekly window) is never waited out: the host ends that turn and halts the session (host doc, *Usage-limit lockout*); a five-hour halt also arms the one Manager recovery check (*Five-hour recovery check*), while weekly windows arm nothing. | Positive wait cap or watchdog off requires explicit ruling and validation/sanitization change, not an inherited variable. |
 | Native context qualification guard, shared role targets; silence threshold600s; one incident feed and one terminal recovery lineage | `context.py` + bound `claude_context_mcp.py`, `supervision.py`, `controls.py`; targets from `plugins/context-status.ts`. Exact tool-time occupancy UNKNOWN on2.1.299; every role reads the previous completed call (Dan's ruling D2, OpenCode parity), so seats are enabled. Silence is observation-only. | Silence threshold is operator configurable; changing context/financial/recovery/permission doctrine is a separate decision, not a cosmetic toggle. |
 
-**Restart / Session 181:** save dictation and inspect all current receipts, controls, background
-tasks, recoveries and escalations. Stop submitting Send/controls/launches during this operator
-deployment; it is not a concurrent-use maintenance lock. Then, at Dan's explicit settled boundary:
+**Applying launch changes:** a fresh Manager uses today's prompt and role policy:
 
 ```sh
 C=/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion
-# Refuses unsettled sessions. --close-idle explicitly authorizes EOF for idle owners only (a
-# finished session held only by an unknown task level is settled by the host first; see below).
-bash "$C/scripts/claude_restart.sh" --close-idle --launch-manager \
-  --model claude-opus-5-5 --effort high
-# Or restart without launching, then choose the model/effort explicitly:
-# bash "$C/scripts/claude_restart.sh" --close-idle
-# bash "$C/scripts/claude_manager_headless.sh" launch --model claude-sonnet-5-5 --effort low
-# Conversation preservation ONLY (keeps old prompt/config, not Session 181 parity):
-# bash "$C/scripts/claude_restart.sh" --close-idle --resume EXACT-STOPPED-UUID
+bash "$C/scripts/claude_manager_headless.sh" launch --model claude-opus-5-5 --effort high
 ```
 
-**From inside a Manager's own turn** (the guarded restart refuses while that turn runs): queue it as the turn's
+To replace every existing process with a deliberate account/snapshot maintenance operation, use
+`bash "$C/scripts/claude_restart.sh" --close-idle` with the intended Manager options.
+**From inside a Manager's own turn** (guarded mode refuses while that turn runs): queue it as the turn's
 last action with `bash "$C/scripts/oc.sh" claude_restart --close-idle [--resume UUID | --launch-manager …]`.
 A detached job prints **QUEUED** with its operation ID before returning. It retries every 15 s
 only for typed pre-stop own-turn/settlement/transition-lock holds, within its pre-stop queue
@@ -121,36 +145,11 @@ beyond that budget. The topmost Windows popup reports actual service, Manager an
 not an assumption from `--resume`. Log: `/tmp/opencode/oc_claude_restart.log`; the per-ID durable
 receipt survives log replacement/lost popups.
 
-Choose the returned fresh live Manager row (it targets Send/Refine automatically), verify ready/applied model+effort,
-then send the normal Session181 ignition. The Manager scripts' `.oc_config.json` stamp is an
-OpenCode job-label setting, not a native session identity: explicitly set it to181 through the
-normal Manager Session workflow when starting that numbered session (the file currently contains
-`{"manager_session":"180"}`; after the181 Dock exists, set `{"manager_session":"181"}` explicitly,
-or the next un-stamped steer/seal auto-syncs to the newest Dock). `oc.sh session list` manages
-OpenCode Manager sub-session pages; it does not number or own native Claude sessions. Never pass the
-Claude UUID to `oc.sh` session resolvers. Pane activation is independent (Dan restarts it at idle);
-no OpenCode/Workflowy/production restart was performed by this unit.
-
-After the Manager-Session-181 Dock exists, this explicit operator command preserves other config
-keys and stamps future OpenCode jobs (the unit itself leaves the current180 file unchanged):
-
-```sh
-python3 - "$C/scripts/.oc_config.json" <<'PY'
-import json, pathlib, sys
-p = pathlib.Path(sys.argv[1])
-config = json.loads(p.read_text(encoding="utf-8"))
-config["manager_session"] = "181"
-p.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
-PY
-```
-
-Verification2.1.299: isolated dummy-key loopback request (never bare/subscription capture) has
-billing74B + SDK identity62B + exact composed Manager75271B, **18 tools** (nine built-ins + context
-+ eight Workflowy), full descriptions, no deferred placeholder, no Skill/catalog, no attribution
-or git-status reminders. Before:180943B/35 tools; after:137366B/18 tools. Real owned full-prompt
-Sonnet5.5/low Max smoke performed Workflowy ping + Grep + background Bash, then received and
-answered its completion notification. Fresh launches pick up this configuration; resumes do not
-retrofit it. Private evidence: `__repos/oc-scratch/opencode-companion/legacy/headless-prompt-capture/u06c-parity/`, `__repos/oc-scratch/opencode-companion/legacy/hc-u06c/`.
+Choose the returned live Manager row, verify ready/applied model and effort, then Send its
+normal ignition. An explicit resume preserves the old conversation and primary snapshot, not a
+new persona. `oc.sh session list` manages OpenCode sub-session pages; never pass a Claude UUID to
+its OpenCode resolvers. Pane activation is independent: its server/static files do not require a
+Claude host or OpenCode restart.
 
 Scratch goes in `__repos/oc-scratch/opencode-companion/`, never inside a repository. Delete your own scratch when the job is done,
 keeping only receipts a record cites; browser runners delete their own Chrome profiles.
@@ -214,7 +213,7 @@ bash scripts/claude_restart.sh --account work --close-idle --resume EXACT-MANAGE
 bash scripts/oc.sh claude_restart --account personal --close-idle --resume EXACT-MANAGER-UUID
 ```
 
-The separate restart maintenance operation runs without a confirmation
+The separate guarded restart maintenance operation runs without a confirmation
 dialog. It shows exact blocking owners/tasks/reasons, switching, starting/recovering, then active
 only for the requested destination with verified ready service. Restored means the switch failed
 but old service is ready; recovery-required carries the same-ID command. Selection's ring is
@@ -241,7 +240,7 @@ committed target continues there, even if the write reply was lost; it is never 
 back. Same-UUID Manager resume preserves stored choices and sends no original turn. Other
 conversations reconnect lazily.
 
-Every restart (ordinary or account switch) prints an operation ID and one `claude-restart/1`
+Every restart (warm, guarded or account switch) prints an operation ID and one `claude-restart/1`
 receipt. After an interrupted/stopped transition, use that ID, not a new switch request:
 
 ```sh
@@ -686,10 +685,10 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
   so the installer's pruning cannot take a known-good version away. `unmark VERSION` removes one.
 * **`rollback [VERSION]`:** freezes first, then points the launcher at VERSION (default: the newest
   known-good version older than the current one; else the newest older version on disk), restoring
-  it from the kept copy or with `claude install VERSION` if it is gone; it checks
-  `claude --version` and prints the next step: restart the host at a settled moment
-  (`claude_restart.sh --close-idle --launch-manager …`), since running processes keep the binary
-  they started with, then reload the pane. `--no-freeze` switches without freezing.
+   it from the kept copy or with `claude install VERSION` if it is gone. New processes take that
+   binary and trigger its automatic stdio check; **no host restart is required**. Running processes
+   keep the binary they started with. To move them all now, use the guarded restart, not `--warm`.
+   `--no-freeze` switches without freezing.
 * **`freeze` / `unfreeze`:** set / remove `env.DISABLE_AUTOUPDATER = "1"` in
   `~/.claude/settings.json`, nothing else (the file is backed up to
   `settings.json.bak-claude-version-<time>` first; an `env` left empty is removed). After
@@ -714,8 +713,9 @@ wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scr
 * **Nothing global:** the host writes only its private per-run state; the Max login, global Claude
   settings and OpenCode stay untouched. `map.refresh`, restarts and global settings are never this
   tool's job.
-* **A live host is required** for `launch`/`resume`; an unreachable socket fails with a transport
-  message and exit 1. `prepare` needs no host at all.
+* **A live host is required** for `launch`/`resume`; after installation, required callers wait
+  through a connection gap and disclose how to start/recover it. A lost reply remains query-only.
+  `prepare` needs no host at all.
 
 ## Conversation and process lifecycle contract
 
@@ -888,17 +888,19 @@ arbitrary detached/external work. Do not widen it without qualification.
 | Pane server restart | Reader refs/indexes/mailbox are rebuilt, host untouched. | Same conversation/process; exact scoped receipts survive opaque-handle reconstruction. Inspector needs another deliberate selection. |
 | Fresh Manager launch | New native UUID/g1, today's prompt/profile/role/MCP snapshots, no user turn. | Select ready row; fresh instructions, separate conversation. |
 | Same-UUID resume / Send reconnect | Old owner gone/free lock; new generation, same prompt/settings/role/history, URL-only endpoint migration, rotated context binding and regenerated child doctrine. | Reconnecting then normal; previous completed-call context starts unknown until a new call. No original Send replay. |
-| Settled automatic collection | Fresh native idle/empty tasks + envelope + all holds clear, three-hour monotonic span; EOF and normal drain, durable collected reason. | Sleeping, reconnects on next Send; transcripts/raw receipts are not deleted. |
-| Explicit `close_input` | Shared settlement predicate under the Send gate; journaled manual EOF/drains. | Ended, reconnects on Send; input_close_queued alone is not exit proof. |
+| Settled automatic collection | Fresh native idle/empty tasks + envelope + all holds clear, three-hour monotonic span; `end_session` on channels or EOF on pipes, then normal drain. | Sleeping, reconnects on next Send; transcripts/raw receipts are not deleted. |
+| Explicit `close_input` | Shared settlement predicate under the Send gate; journaled `end_session` on channels or EOF on pipes. | Ended, reconnects on Send; input_close_queued alone is not exit proof. |
 | Guarded host restart | Explicit operator quiescence; shared predicate, optionally authorized idle EOFs, all owner/witness checks, one witness-checked host SIGTERM/start. | Stopped conversations reconnect lazily on Send. Script is not a global concurrent-use maintenance lock. |
+| Warm host restart, after installation | Host-only SIGTERM, writer drain, replacement and adoption from committed offsets. Same native PID/UUID/generation/account/binding. | Running work carries on; required callers wait. No Manager end-turn requirement, continue or notice turn. |
 | Usage-limit lockout (five-hour or weekly window rejected, overage refused) | The host ends the turn sleeping in its 429 retry with its own authorized interrupt (`cancel_queued`: queued messages are cancelled, their texts stay in the receipts), records `quota_halt` and one `quota_halt` incident for Dan, schedules no blind session continuation, and closes the process (old login) once it is provably idle. A five-hour halt also arms one independent host-level Manager recovery check at the structured reset + 5 min (host doc, *Five-hour recovery check*); weekly windows arm nothing. | Manual Send/account switching and `oc_seat resume` remain available. For a five-hour window the current Manager receives one labelled automated notice due at reset + 5 min, carrying [ap:T1TNT3] and Dan's standing quota-only recovery authorization [ap:TEUN9Y]. The host reconnects that Manager if needed; the Manager coordinates Conductors and workers, never the timer independently. Generic Manager crash, interrupt and restart continuation stays banned. |
-| Host loss while native owner lives | Pipes cannot be reattached; inherited UUID lock/PID witness may survive. Raw gaps and incomplete receipts remain uncertain. | Ownership unknown; no duplicate process. Periodic 60 s orphan recheck marks exited only when witness is absent AND lock free; semantic-effect incidents still require review. |
+| Host loss while a channel owner lives | Every new host attempts adoption, whether departure was planned or a crash. | Same process and turn if readable; otherwise ownership unknown, no second writer. A compatible host can adopt later, or `kill <exact pid>` lets the orphan recheck take the ended path. |
+| Host loss while a pipe owner lives | Pipes cannot be reattached; inherited UUID lock/PID witness may survive. Raw gaps and incomplete receipts remain uncertain. | Ownership unknown until proved exit and free lock; eligible workers then recover, but a Manager waits for deliberate Send. |
 | Host loss with owners gone | Reconstruct exited records; retain raw reconciliation gaps and recovery lineage. | Idle conversations reconnect on Send. Eligible unfinished-input crash recovery is separate, uses one new generic continue, never the original text. |
 | Native crash/OOM or descendant-held pipes | PID exit may precede stdout/stderr EOF; retain exited_draining/lock until drains settle. Unfinished effects/receipts uncertain. | Inspect incident/recovery. Once exit is proved, Send reconnects; uncertain inputs stay uncertain and are never replayed. |
 | WSL shutdown / Windows reboot | Old boot witnesses vanish; durable host/native files remain, interrupted effects are not rolled back. | Start the independent host if absent; it never resumes every conversation at boot. First Send reconnects the selected settled conversation and re-resolves a dynamic gateway URL. |
 | Sleep / suspend | No silence action; retained processes resume if WSL survived, otherwise shutdown path. | Observe native/network retry/error evidence. Monotonic settled age never replaces fresh boundary proof. |
 | Workflowy daemon restart | Native MCP can disconnect/retry; active remote mutations can have unknown effects. | Reconnection/tool availability is not proof a prior write did not happen; inspect before repeating. |
-| Native version/feature change | Running binary unchanged; next launch reads installed version and explicit envelope. | Any version collects only on its own processes' capability proof; a missing/malformed signal or unrecognised system subtype refuses that process (`collection_refused`/`collection_skipped` with the reason), never a whole version; unsupported initialization remains visible, no guessed protocol promotion. |
+| Native binary change | Existing processes keep their binary; the next generation triggers a credential-free identity-based stdio check, with no version pin or human step. | Pass selects channels; failure warns and uses pipes, never refuses launch. Existing channel generations remain adoptable. Collection still uses each process's separate capability proof. |
 | Two programs / alternate state roots | Canonical host root + inherited UUID flock protect supported entry points. | Manual native resume/another state root is outside that namespace: never use it to bypass ownership guards. |
 
 **The five-hour recovery check is addressed to the current Manager, not Dan.** It arrives after the
@@ -933,28 +935,22 @@ The sweep deletes by mtime across the whole native tree, so the protection that 
 interactive `claude`: `cleanupPeriodDays` in `~/.claude/settings.json`. Host evidence is not an installed native
 transcript backup/importer. No evidence pruning or backup/restore policy is introduced here.
 
-## Production activation and daily use (U06 prepared, not activated tonight)
+## Installation and daily use
 
-Do this at Dan's **idle boundary**, saving unsaved dictation externally first. No worker restarted
-the production pane, host, Workflowy daemon or OpenCode. The live whole-Workflowy-result check and
-Dan's physical forty-input scanning/dictation review are still open; offline/browser fixtures do
-not close them. The supervised Manager does not depend on native seats or a fabricated context tool.
+The channel reader and hour-long hook wait need one **guarded installation restart** at a settled
+point. After it, routine host-code changes use `--warm`; they do not require parking programs,
+ending this Manager's turn or restarting OpenCode. A fresh Manager is needed only when the intended
+change is its primary prompt/launch snapshot, not merely host code.
 
-1. **Activate U02 first, when all agents/Cartographer work is idle.** Follow [ap:51LMDW] U02 /
-   deployment reference `3a35e51b`: stop Windows connector/shim FIRST, then daemon8766, broker8765.
-   PowerShell: `& "E:\__daniel347x\__Dan_Root\__repos\workflowy-nexus-mcp-tools\scripts\Clear-WorkflowyNexusCache.ps1"`.
-   Restart using Dan's existing private `npx @typingmind/mcp <existing-token>` command (never publish
-   the token). Confirm port8766 and installed NEXUS commit `1d30db667eee47cc9c7a09c06a77cfd34d767774`.
-   This tools/list change requires an idle OpenCode catalog refresh, **not during any worker run**:
-   `wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/restart_oc_server.sh"`.
-   Reattach with `opencode attach http://127.0.0.1:4096`. This is the separate metadata activation,
-   not a normal pane/Manager restart requirement.
+1. **Workflowy is an independent service.** Its restart/update procedure is [ap:60JURN]. A
+   planned daemon restart does not call for an OpenCode or Claude host restart. A changed catalog
+   needs the affected client to refresh its connection/catalog; OpenCode can reload configuration
+   without replacing its process. Do not add a cache clear or fleet restart to a pane deployment.
 2. **Pane only**, WSL:
 
    ```sh
    C=/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion
-   bash "$C/transcription-pane/start.sh" stop
-   bash "$C/transcription-pane/start.sh"
+    bash "$C/transcription-pane/start.sh" restart
    ```
 
    Reload the SAME `http://127.0.0.1:9911` profile/origin; `localhost` is separate storage. Never clear
@@ -977,7 +973,7 @@ not close them. The supervised Manager does not depend on native seats or a fabr
    partial effects and needs result/task settlement evidence. Reload/restart the pane at idle:
    CLI stdin/lifetime belongs to the independent host, not the browser.
 
-### Activate live thinking and activity (U06b)
+### Live thinking and activity
 
 At an idle pane Send/Refine boundary, save dictation externally, stop/start the pane using step 2
 above, and reload the **same** `http://127.0.0.1:9911`. The selected host session now shows streamed
@@ -988,45 +984,13 @@ Signatures, omitted and redacted bodies never become readable thinking. Result r
 end-of-turn receipts, not another copy of the assistant reply. The left model/thinking badge says
 **applied** only from native verified readback; otherwise **pending**. No OpenCode restart is needed.
 
-Viewer changes work with the existing host feed, but an already running native process cannot gain
-the new launch flag. If the production host predates U06b, it must load the changed launcher before
-it can launch/resume with summaries. **Do not restart an occupied host.** At Dan's deliberate idle
-boundary, inspect `list`, settle all sends/controls/background tasks/recoveries, and explicitly
-`close_input` each owned session with its exact execution ID/current generation (recipe below).
-Wait for each state to show native exit and `owner:"gone"`; compare every recorded PID/start witness
-against `/proc`. Retain exact UUIDs and receipts. Only once **all** native owners are proved gone,
-read `health` and compare the host PID/start witness before an explicit operator SIGTERM. Start the
-host using step 3; confirm its new health. Never close/kill/restart because of silence or a pane outage.
+Viewer changes use the existing host feed, but an already-running native process cannot gain a
+new launch flag. Load changed host-side launch code with `--warm` after installation; then use a
+new native process for the changed flag. Close only a settled conversation if preserving its UUID,
+or open a fresh Manager. Use the guarded maintenance path above only when replacing every process.
+Neither a slow turn nor a pane outage is evidence that a native owner has ended.
 
-After the explicit session-close review, the repository restart script refuses unsettled work on
-live or unproved owners, and reports markers on proved-dead historical records without blocking
-(`exited`/`launch_failed`; the PID/start witness is still checked). It checks the host PID/start witness,
-waits for its exit, starts a new host and
-health-confirms that exact new process. Without `--close-idle` it closes no native session.
-
-**Finished work never blocks it.** With `--close-idle`, a live session whose **only** hold is
-"native background task level is unknown" (it once ran a background command or subagent and Claude
-Code never re-reported the empty level) is first handed to the host's `settle_for_restart`, under
-the Send gate: the collector's own native readback (a journaled `initialize`, this PID's idle answer,
-then a fresh `background_tasks_changed` snapshot). Idle with an empty level settles it, and the
-normal `--close-idle` pass closes it through `close_input`. Only if that readback cannot settle it
-(no answer, or no snapshot, within 30 s; or a malformed answer) does the host check the process-tree
-proof: native state idle, no recorded background task, no other hold, no native work since the
-readback, the exact PID witness alive, and no descendant except `python … claude_context_mcp.py`.
-If it holds, the host sends that one process one SIGTERM (`close_reason: restart_process_stop`,
-event `restart_process_stop_authorized` with the proof), the script awaits its proved exit and
-names it under `stopped_on_process_tree_proof`; every attempt is in `settled_unknown_level`. A
-readback that shows a task, a running state or new work, any other hold, or a failed proof still
-refuses, naming the reason. Never a blind kill. A host older than `settle_for_restart` refuses as
-before (the restart that installs it settles nothing).
-
-```sh
-bash "$C/scripts/claude_restart.sh"
-# Or explicitly authorize idle session EOF as part of the restart:
-# bash "$C/scripts/claude_restart.sh" --close-idle
-```
-
-Then preserve this Manager's conversation with an explicit resume:
+To preserve a settled, ended Manager's conversation, resume it explicitly:
 
 ```sh
 bash "$C/scripts/claude_manager_headless.sh" resume --uuid "$UUID"
@@ -1094,9 +1058,9 @@ There is no silence-based kill/interrupt or automatic recovery purchase/auth cha
 `bash "$C/scripts/claude_host.sh" call close_input --file /absolute/private/close.json`.
 Read state until explicit exit/owner gone; `input_close_queued` is not proof. Resume later with the
 same UUID/stored prompt/config. There is no stop-all command; normally leave the host running.
-If the host itself must be stopped, first prove *all* its native owners gone and compare the
-health PID/start witness before an explicit operator SIGTERM. Never stop/restart it to repair a
-slow turn or a pane outage; disappearing IPC does not prove its inherited native owner locks gone.
+For host-code replacement after installation, use `oc.sh claude_restart --warm`; it keeps native
+owners alive and verifies the host witness. To end all native processes, use the guarded path.
+Disappearing IPC never proves the inherited native owner locks gone.
 
 ### Remaining live acceptance (after Dan's restart)
 

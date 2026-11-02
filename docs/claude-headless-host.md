@@ -3,12 +3,37 @@
 This is a private local owner of the **official Linux Claude Code CLI**, not an inference proxy,
 terminal driver, pane server or replacement OpenCode client. Claude handles subscription login,
 inference, native tools/retries and transcripts. The host adds **no execution/control/initialize
-deadline**. It neither purchases usage nor logs in/upgrades. U04 adds one journaled recovery
+deadline**. It neither purchases usage nor logs in/upgrades. It adds one journaled recovery
 `continue` only after an explicit terminal capacity error or proved missing-result process
 exit, never during native retries or because of silence, and never after a usage-limit lockout
-([halt](#usage-limit-lockout-halted-never-resumed-automatically)). The U05/U06 viewer/guarded Manager Send
-are implemented separately; operator activation/whole-result/ergonomics remain gates. Seats are started
-by the oc_* scripts through `scripts/oc_claude.py` ([Seats](#seats-through-the-oc_-scripts-u1a)).
+([halt](#usage-limit-lockout-halted-never-resumed-automatically)). The pane provides viewing and Manager Send
+independently of the host's lifetime. Seats are started
+by the oc_* scripts through `scripts/oc_claude.py` ([Seats](#seats-through-the-oc_-scripts)).
+
+## Choose the operation
+
+**The channel transport and warm continuity described below apply after the installation restart.**
+That one guarded restart ends pre-channel processes at a settled point and installs the reader and
+hour-long hook wait. Until then, native sessions use the old pipe path; a restart can interrupt them.
+
+| What changed | What to do |
+|---|---|
+| Host Python code | After installation, `bash scripts/oc.sh claude_restart --warm`; no quiet window or Manager end-turn wait. |
+| Claude Code binary | No host restart. Future processes use the selected binary; the automatic stdio probe selects channels or pipe fallback. Running processes keep theirs. |
+| Prompt, settings, role or MCP launch snapshot | Use a new process. Warm adoption preserves existing snapshots; same-UUID resume also preserves its stored snapshot. A fresh conversation takes today's prompt/profile. |
+| Move every process to one account or launch snapshot | The default guarded restart, usually with `--close-idle` and the intended `--account`/Manager options. |
+| Install the channel reader, or roll back to code without it | Guarded restart while the working host can still close its native processes. |
+
+Every host start, including after a crash, attempts adoption automatically. A passing credential-free
+per-binary probe enables future channel launches; a failed check warns and launches on pipes, never
+refuses work. Detected disk-full channel failures release automatically when space returns. A live
+session the host cannot read waits for a compatible host, or can be ended with `kill <exact pid>`;
+see [Adoption](#adoption-at-every-host-start). Required client calls wait for the host gap; read-only
+observers report UNKNOWN. A warm restart sends a Manager no turn and retains its process and account.
+
+OpenCode is separate: [`--activate`, OpenCode `--warm`, the guarded restart and proxy-only restart](server-lifecycle.md)
+have different effects. An OpenCode binary/service-environment/fetch-wrapper change still needs an
+OpenCode process restart; none of those commands replaces the Claude host.
 
 ## Start explicitly, independently of the pane
 
@@ -110,7 +135,7 @@ sends **one journaled `end_session` control**, with one request ID, instead of c
 FIFO writer. Success is not exit. pidfd proves process exit; a child is reaped with waitpid, while
 an attached non-child records `exit_code: null, exit_code_unknown: true`. That is neither success
 nor failure. After exit, readers drain to file end. No output flock or descendant-lifetime process
-is needed. A hypothetical descendant's later bytes stay in that generation's file.
+is needed. A descendant's later bytes stay in that generation's file.
 
 On a storage failure channel readers pause. `clear_infrastructure_error` rewinds them to the
 committed checkpoints, so an uncommitted suffix is parsed normally, without skipping bytes or
@@ -271,7 +296,9 @@ page retains its own existing observer deadline. Only service-readiness probes d
 Each call opens one private Unix connection, sends an 8-byte unsigned big-endian byte length plus
 UTF-8 JSON `{"method":...,"params":{...}}`, and receives the same framing with
 `{"ok":true,"result":...}` or `{"ok":false,"error":...,"message":...}`. Explicit IPC limit: 64 MiB;
-oversize is an error, never a cropped success. No client retries or timeouts. A lost Send response
+oversize is an error, never a cropped success. Required calls wait through a failed connect before
+any request byte is written; observers retain their own budgets and report UNKNOWN during a gap.
+There is no replay after a write may have happened. A lost Send response
 means **query the same message receipt**, not allocate/repeat another semantic Send. CLI `call METHOD
 --file /absolute/private/params.json` reads params from a UTF-8 file (stdin is also supported); avoid
 placing private prompt/tool payloads on the shell command line. CLI output is private data too.
@@ -367,7 +394,8 @@ Health advertises `forget` in `implemented` and reports exactly
 Further calls join the worker, never wait for it. Reconstruction skips tombstones
 without probes, incidents or record writes; after the socket binds it resumes
 any `forget_pending` work. Shutdown cancels the worker, never waits for deletion
-or refuses a restart. Activation is the Manager's guarded host restart.
+or refuses a restart. Host-code activation uses `--warm` after the installation restart; guarded
+mode is needed when the native processes themselves must be replaced.
 
 ### U04 controls (exact `execution_id` + current integer `generation` required)
 
@@ -437,8 +465,9 @@ This is the model-reissue recovery route, not a claim that a native failed tool 
 transparently replaced. `PostToolUseFailure`'s documented output adds context, not a replacement
 result; unknown/conflict and other typed daemon fields are passed to the model unchanged.
 The daemon owns durable receipts and single-flight execution; this host is not a second effect
-ledger. These changes need the Manager's guarded host restart and affect new generations only;
-they do not reconfigure attended Claude Code or the already running live host.
+ledger. Installing this readiness/permission code takes a host restart; after the installation
+restart, later host-code changes use `--warm`. Launch snapshot and native hook changes require
+new native processes; warm adoption does not retrofit them or reconfigure attended Claude Code.
 
 **CLI qualification and adoption.** The real manual/stdio lane was exercised credential-free on
 copies of **2.1.300** and **2.1.316** (Linux x64). The candidate's published-manifest SHA-256 is
@@ -460,26 +489,12 @@ timeout. No shorter timeout was installed. This qualification does not claim tha
 closed-stream wait is fixed, or substitute for the program's real daemon/client planned-drain run.
 Receipts and exact scope: [ap:USR4MZ], with the lead's source-verified upgrade correction.
 
-At the Manager's quiet adoption moment, after the program lands, use the existing version/restart
-tools; none of these live steps was run by the qualification:
-
-```sh
-C=/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion
-bash "$C/scripts/claude_version.sh" status
-# Preserve the currently working version if not already recorded; this only records an installed binary.
-bash "$C/scripts/claude_version.sh" mark-good 2.1.300 --note 'previous working version'
-"$HOME/.local/bin/claude" install 2.1.316   # THIS selects the live launcher; qualification did not run it there.
-"$HOME/.local/bin/claude" --version
-# Then the existing guarded Claude host restart, with the Manager's usual options.
-# After the real-work smoke:
-bash "$C/scripts/claude_version.sh" mark-good 2.1.316 --note 'C-H qualification plus real-work smoke'
-```
-
-`mark-good` refuses a version absent from disk; it does **not** install or select it. Running
-processes keep their original binary until the guarded restart. The existing rollback command
-(`claude_version.sh rollback 2.1.300`, then guarded restart) remains the route back; its existing
-update-freeze policy is unchanged. A CLI upgrade is useful for unkeyed/pre-P4 traffic too; keyed
-never-twice depends on the daemon's receipt protocol, not merely the version number.
+Use `bash scripts/claude_version.sh status`, `mark-good [VERSION]` and `rollback [VERSION]` for
+binary selection. `mark-good` records an installed binary; it does not install or select one.
+A CLI upgrade or rollback alone needs no host restart: new processes take the selected binary,
+and the automatic stdio probe checks its identity. Existing processes keep their original binary.
+To replace all of them now, use the guarded restart; `--warm` intentionally keeps them.
+Keyed never-twice behavior depends on the daemon's receipt protocol, not merely a version number.
 
 ### Native measured context (U07)
 
@@ -951,7 +966,7 @@ Launch/control models are `haiku`, `sonnet`, `opus`, `fable` or explicit
 separately qualified; this is no automatic billing/fallback promise. Context uses the live native window.
 
 Crash = accepted unfinished input + proved PID exit, **even exit0**. Drain buffered results before
-judging; keep lock until both pipes EOF, reacquire and resume **same UUID** with stored snapshots and
+judging; keep ownership until the output drains, reacquire and resume **same UUID** with stored snapshots and
 current verified choices. EOF while possibly live, unknown owner, unindexed raw gaps, deterministic
 startup failure or unresolved setting/interrupt effects never authorize replacement. Intentional
 idle exit is not task failure.
@@ -985,7 +1000,7 @@ are collectable, and every seat role carries the same nine built-ins (Dan's all-
 availability, not authority: a Conductor still never writes code. `config/claude-headless-settings.json` carries
 the description cap16384, eager tool setting and empty attribution/no-git-instructions policy.
 The single inventory, rationale and rollback switches are in
-[Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations-u06c).
+[Repository-owned Claude Code customizations](claude-headless-manager.md#repository-owned-claude-code-customizations).
 Resume retains the original role policy from `launch.json` (pre-policy runs use append/default),
 as well as immutable prompt/settings/MCP except the audited Workflowy URL token migration. After the installation restart,
 Python host-code changes normally use `oc.sh claude_restart --warm`, keeping existing processes and snapshots;
@@ -1580,7 +1595,8 @@ read (or an OpenCode server that cannot be, while an OpenCode child is possible)
 `start`/`follow-up` (ready 3600 s, echo 120 s) bound only how long the script watches; nothing is
 killed or resent. **Activation:** the host fields above (`labels`, `last_input_uuid`,
 `seat_interface`, D2 health, `seat_fork`, `manager_fork`, `MANAGER_REQUEST_ENV` and the fork fields) need Dan's
-guarded host restart; the role-policy JSON applies to the next fresh launch of each seat role.
+installation restart. Later host-code changes use `--warm`; role-policy JSON applies to the next
+fresh launch of each seat role, never to an adopted process.
 
 ## Verification and activation
 

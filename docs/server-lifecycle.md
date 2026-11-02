@@ -5,6 +5,11 @@ restarted by OpenCode itself): 127.0.0.1:4096, Basic auth with user `opencode` a
 `~/.config/opencode/service.json`. Plain `opencode` (and the web app, OpenChamber, CodeNomad) attaches to it.
 `opencode service status | start | stop | restart | get | set` manage it.
 
+The command paths below are separate: **`--activate` installs without replacing OpenCode**;
+**`--warm` replaces OpenCode while worker turns run**; the default restart requires a quiet
+OpenCode service and also restarts its proxy. Warm commands apply once the updated scripts are
+installed; they do not require a preliminary cold OpenCode restart.
+
 ## Activate changes without a restart
 
 Install this repo's files while sessions keep running, from PowerShell:
@@ -31,8 +36,8 @@ malformed config and can then bypass the payload proxy, so the throwaway-server 
 
 **A real OpenCode restart is still needed for** the OpenCode binary, service environment changes, and the
 `mcp-fetch-timeout` fetch wrapper, which is installed once per process. Proxy code needs **only a proxy restart**,
-not an OpenCode restart; `--activate` does not activate proxy code. Keep using the guarded restart below for these
-OpenCode process changes, or use `--warm` below to replace OpenCode while workers run.
+not an OpenCode restart; `--activate` does not activate proxy code. Use `--warm` below for these
+OpenCode process changes while workers run, or the default guarded restart when a quiet restart is intended.
 
 ## Warm restart and binary upgrades
 
@@ -111,7 +116,27 @@ Candidate acceptance is not no-click execution certification: see
 MCP connected is not tab-registry proof: use Workflowy's `system.broker.status` for that.
 
 A Workflowy cache reset is separate and lives in `workflowy-nexus-mcp-tools/scripts/`: restart the Windows MCP
-daemon first, then run this script.
+daemon through its own deployment procedure. A planned daemon restart does not itself require replacing
+OpenCode; a changed tool catalog needs the affected client connection/catalog refreshed.
+
+## Claude host: a different warm boundary
+
+The [Claude host](claude-headless-host.md#choose-the-operation) needs one guarded installation restart
+to install its channel reader and hour-long hook wait. **After that installation restart**, host-code
+changes use `bash scripts/oc.sh claude_restart --warm`, including during a Claude Manager turn. Kernel-held
+FIFO input and append-file output let every host start adopt readable live generations automatically,
+with the same native PID, UUID, generation, account and binding; no Manager continuation or notice is sent.
+Required callers wait through the gap; observers or an old context helper can briefly show UNKNOWN.
+
+The host automatically probes each newly observed CLI binary identity without login, tools or a model call.
+Failure warns and launches future processes on pipes, never refuses work or disqualifies existing channel
+generations. Detected disk-full channel failures release when space returns. A live FIFO session the host
+cannot read waits for a compatible host or the by-hand `kill <exact pid>` exit, not a second writer.
+
+A Claude Code binary update alone needs **no host restart**: only future processes use it. Prompt, settings,
+role and MCP launch-snapshot changes also need a new native process; warm adoption preserves old snapshots.
+The default **guarded Claude restart** remains for Move everything now, the installation restart and rollback
+to code without the channel reader. Neither OpenCode activation nor its warm restart replaces that host.
 
 Tests (WSL): `python3 -m pytest scripts/test_opencode_server.py -q`.
 
