@@ -62,6 +62,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   each root's card, most recently used first; same origin policy as /m
   POST /api/view/roots            {schemaVersion 1, op visit|open|save|note|remove|limit, …}: one change, answered
                                   with the list (visit and open also with that root's whole inner history)
+  GET|POST /api/marks/<kind>      the marks layer's one route (marks.py KINDS): round-reads, view-saved, and the marks
+                                  above as kinds over their unchanged stores (stars, showcase, bookmarks, session-notes,
+                                  view-roots), whose own routes above remain as aliases; same origin policy as /m
   GET  /api/opencode/activity      the sidebar's fast busy map (OpenCode's /api/session/active) and every busy
                                   session's still-open tool calls; same origin policy as /m, read-only, cached ~1 s
   GET|HEAD /files/<absolute path> one local file for View's images (/files/mnt/e/…; E:/… is /mnt/e/…), streamed with
@@ -164,9 +167,6 @@ _bookmarks = Bookmarks()  # program-bookmarks.json only; never fed into Cards, u
 _session_notes = SessionNotes()  # session-notes.json only; never fed into stars, Cards, universe or trimming
 # ☆ single messages and tool calls: index + saved bodies in the Manager Library (E:), the lock in WSL state.
 _item_stars = ItemStars()
-# The marks layer's kinds, each made on its first request (round-reads/ and view-saved.json in the Library, their locks
-# in WSL lock_dir).
-_marks = marks.Registry()
 
 HOST, PORT = "127.0.0.1", 9911
 _active: dict = {"sessionId": None, "title": None, "thinking": None, "ts": 0.0, "revision": 0, "watcherId": None}
@@ -188,6 +188,45 @@ _history_archive = HistoryArchive()  # 📦 History: opens the archive read-only
 _read_aloud = ReadAloudStore()  # saved read-aloud results and their ElevenLabs audio; touches disk only when used
 _read_aloud_settings = ReadAloudSettings(config=_read_aloud.config)  # the 🔊 Read Aloud settings section, server side
 _view_roots = ViewRoots()  # View's recent roots (the outer history), one list for the phone and the desktop
+
+
+def _view_root_metadata(factory):
+    """Recent roots' describe reader for one batch: (kind, handle) -> (name, note), cache-only (the root node's scry or
+    the slice group's configuration), over one MCP connection made on first use, within a five-second read-start budget."""
+    client = None
+    deadline = time.monotonic() + 5
+
+    def metadata(kind, handle):
+        nonlocal client
+        if time.monotonic() >= deadline:
+            raise GlimpseError('metadata batch time budget')
+        if client is None:
+            client = factory()
+        client.timeout = max(.1, min(2, deadline - time.monotonic()))
+        if kind == 'node':
+            reply = client.call('node', 'scry', {'root_handle': handle, 'depth': 0, 'size_limit': 1, 'allow_anchor_dock': True})
+        else:
+            reply = client.call('slice_group', 'get', {'group_handle': handle})
+        data = strict_json(reply) if isinstance(reply, str) else reply
+        if not isinstance(data, dict) or data.get('error') or data.get('success') is False:
+            raise GlimpseError('root metadata unavailable')
+        node = data.get('root' if kind == 'node' else 'slice_group')
+        if not isinstance(node, dict) or not isinstance(node.get('name'), str) or (kind == 'node' and not node.get('id')):
+            raise GlimpseError('root metadata missing')
+        return node['name'], node.get('note' if kind == 'node' else 'description') or ''
+    return metadata
+
+
+# The marks layer's kinds (marks.KINDS), each made on its first request (round-reads/ and view-saved.json in the Library,
+# their locks in WSL lock_dir), except the marks that predate it: their kinds wrap the very store instances their own
+# routes above use, so both routes write through one store (one thread lock) per file.
+_marks = marks.Registry({
+    'stars': marks.StarsKind(_session_universe.pins),
+    'showcase': marks.ShowcaseKind(_showcase),
+    'bookmarks': marks.BookmarksKind(_bookmarks),
+    'session-notes': marks.SessionNotesKind(_session_notes),
+    'view-roots': marks.ViewRootsKind(_view_roots, metadata=lambda: _view_root_metadata(GlimpseClient)),
+})
 FOCUS_BODY_LIMIT = 8 * 1024
 FOCUS_PATHS = ("/api/focus-request", "/api/focus-request/claim", "/api/focus-request/report")
 # Requests a pane-server restart would cut off mid-way (start.sh restart waits until none runs).
@@ -2597,9 +2636,9 @@ class Handler(BaseHTTPRequestHandler):
 
     # @beacon[
     #   id=opc-pane@Handler._marks_route,
-    #   slice_labels=opc-pane,opc-rounds,
+    #   slice_labels=opc-pane,opc-marks,
     #   kind=ast,
-    #   comment=The marks layer's one route, GET/POST /api/marks/<kind> for every kind marks.KINDS declares (round-reads, sharded per conversation; view-saved, the first single-document kind, whose shard_of answers None), behind the /m origin guard with /api/pins' envelopes: unknown kind 404 missing, a GET's single-valued query or a same-origin JSON POST within the kind's body limit, addressed by the kind's shard_of; 405 method, 413 body-limit, 502 read-failure. No bespoke route per mark.,
+    #   comment=The marks layer's one route, GET/POST /api/marks/<kind> for every kind marks.KINDS declares (round-reads, sharded per conversation; view-saved, the first single-document kind; stars, showcase, bookmarks, session-notes and view-roots, the legacy marks over their unchanged stores), behind the /m origin guard with /api/pins' envelopes: unknown kind 404 missing, a GET's single-valued query or a same-origin JSON POST within the kind's body limit, addressed by the kind's shard_of; 405 method, 413 body-limit, 502 read-failure. No bespoke route per mark.,
     # ]
     def _marks_route(self, kind, query):
         """One route for every mark kind; the kind (marks.py) addresses, reads, validates and writes its documents."""
@@ -2913,28 +2952,7 @@ class Handler(BaseHTTPRequestHandler):
             args = self._bounded_json(VIEW_ROOTS_BODY_LIMIT)
             try:
                 if isinstance(args, dict) and args.get('op') == 'describe':
-                    client = None
-                    deadline = time.monotonic() + 5
-
-                    def metadata(kind, handle):
-                        nonlocal client
-                        if time.monotonic() >= deadline:
-                            raise GlimpseError('metadata batch time budget')
-                        if client is None:
-                            client = getattr(self.server, 'glimpse_client_factory', GlimpseClient)()
-                        client.timeout = max(.1, min(2, deadline - time.monotonic()))
-                        if kind == 'node':
-                            reply = client.call('node', 'scry', {'root_handle': handle, 'depth': 0, 'size_limit': 1, 'allow_anchor_dock': True})
-                        else:
-                            reply = client.call('slice_group', 'get', {'group_handle': handle})
-                        data = strict_json(reply) if isinstance(reply, str) else reply
-                        if not isinstance(data, dict) or data.get('error') or data.get('success') is False:
-                            raise GlimpseError('root metadata unavailable')
-                        node = data.get('root' if kind == 'node' else 'slice_group')
-                        if not isinstance(node, dict) or not isinstance(node.get('name'), str) or (kind == 'node' and not node.get('id')):
-                            raise GlimpseError('root metadata missing')
-                        return node['name'], node.get('note' if kind == 'node' else 'description') or ''
-
+                    metadata = _view_root_metadata(getattr(self.server, 'glimpse_client_factory', GlimpseClient))
                     return self._json(200, store.describe(args, metadata))
                 return self._json(200, store.apply(args))
             except ViewRootMissing as error:

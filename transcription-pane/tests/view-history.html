@@ -11,7 +11,7 @@
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
   const KEY='pane_view_history_v1:phone';
-  const fx=window.historyFixture={renders:[],store:new Map(),sets:[],errors:[],positions:[],reveals:[],position:null,glare:false};
+  const fx=window.historyFixture={urls:[],renders:[],store:new Map(),sets:[],errors:[],positions:[],reveals:[],position:null,glare:false};
   window.opcGlare=Object.freeze({on:()=>fx.glare});
   // The page around: the sidebar's answer for a handle (scripted per test), and the reveal it would do.
   // As the sidebar does: the session asked for is the active card, first.
@@ -41,12 +41,15 @@
       getItem:k=>fx.store.has(k)?fx.store.get(k):null,setItem:(k,v)=>{fx.sets.push(k);fx.store.set(k,String(v));},removeItem:k=>fx.store.delete(k)}});
     const realFetch=window.fetch.bind(window),json=(status,body)=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json'}});
     window.fetch=async(url,options={})=>{
-      const u=new URL(String(url),parent.location.href);
+      const u=new URL(String(url),parent.location.href);fx.urls.push(u.pathname);
       if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
        if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'🎙️ TRANSCRIPTION PANE #wfy-ns--fav',description:'Dictation and Manager conversations'}],groups:[{handle:'grp-1a2b3c4d',name:'opc · pane slice group',description:'The View source code'}],errors:[]});
       if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown=parent.historyFixture.md(body);
         return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-22T15:00:00Z',request:body});}
       if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(options.method||'GET',options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
+      // The page's Recent roots go through the marks layer (marks.js, the view-roots kind); saved views stay off here (an older server's 404).
+      if(u.pathname==='/api/marks/view-roots'){const r=fx.roots.mark(options.method||'GET',u.searchParams,options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
+      if(u.pathname==='/api/marks/view-saved')return json(404,{schemaVersion:1,status:'missing',error:'no mark kind view-saved'});
       throw new Error('No real transport permitted: '+url);
     };`;
   fx.md=mdFor;
@@ -59,7 +62,7 @@
     const page=(search='')=>{let out=html.replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>');
       if(search){const js=glimpseJs.replace("globalThis.location?.search || ''",()=>JSON.stringify('?'+search));if(js===glimpseJs)throw new Error('glimpse.js no longer reads location.search');
         out=out.replace(/<script src="\/glimpse\.js"[^>]*><\/script>/,()=>'<script>'+safe(js)+'<\/script>');}
-      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');};
+      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');};
     const frame=document.getElementById('m-glimpse-frame');
     const g=id=>d.getElementById('g-'+id),cs=(n,p)=>w.getComputedStyle(typeof n==='string'?d.querySelector(n):n)[p];
     // Check every rendered descendant, not just scrollWidth: a shrunken grid row can overlap the next card vertically.
@@ -447,6 +450,16 @@
     check('desktop: inner-history cards contain every child too',scrolls('hist-list')&&!containment(cards()).length&&caps(cards())&&oneLine(cards()));
     g('hist-close').click();frame.style.width='390px';d.documentElement.dataset.viewEmbed='phone';await sleep(20);
     check('the header row stays its one-row thumb height after long names, descriptions, sources and many entries',g('hist-nav').getBoundingClientRect().height===stripHeight&&stripHeight===44);
+    // Recent roots on the marks layer (U2): every read and change of this page went to /api/marks/view-roots (marks.js's
+    // view-roots kind), never Recent roots' own route; a root opened on the other device shows in the open list at the
+    // shared cadence's next tick, without reopening the list.
+    hist.openRoots();await sleep(20);
+    fx.roots.handle('POST',{op:'visit',key:'node:ap:OTHER9',root:{id:1,root:true,kind:'node',handle:'[ap:OTHER9]',how:'node',name:'Opened on the other device'},device:'desktop'});
+    await w.opcMarks.kind('view-roots').refresh();await sleep(20);
+    check('Recent roots go through the marks layer only (/api/marks/view-roots), and the other device\'s new root shows in the open list at the next cadence tick',
+      fx.urls.includes('/api/marks/view-roots')&&!fx.urls.includes('/api/view/roots')&&!g('roots-panel').hidden&&
+      [...g('roots-list').querySelectorAll('.g-rcard')].some(c=>c.textContent.includes('Opened on the other device')));
+    hist.closeRoots();
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

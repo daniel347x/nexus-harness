@@ -69,10 +69,14 @@ const glimpseView = (() => {
     const count = line ? Number(ARCHIVES_LINE.exec(line)[1]) : 0;
     return count > 0 ? count : 0;
   }
-  // ---- Recent roots' store: the pane server's one list for the phone and the desktop (/api/view/roots, view_roots.py),
-  // handed to the history. Every answer is {ok, status, data}: data only when it is the store's own (schemaVersion 1),
-  // so a pane server from before the list (its static 404, a 405 for a POST) reads as missing, never as an error.
-  // get(key) reads one listed root's whole inner history without a visit (a saved view's ★ copies it).
+  // ---- Recent roots' store: the pane server's one list for the phone and the desktop (view_roots.py), handed to the
+  // history: the marks layer's view-roots kind (marks.js over /api/marks/view-roots, on its shared cadence, so a root the
+  // other device opens shows up in an open list), or, on a page without marks.js, Recent roots' own route
+  // (/api/view/roots). Every answer is {ok, status, data} with data in the list's shape ({schemaVersion 1, limit, limits,
+  // notedMax, roots: [card], opened?}): data only when it is the store's own, so a pane server from before the list (its
+  // static 404, a 405 for a POST) reads as missing, never as an error. get(key) reads one listed root's whole inner
+  // history without a visit (a saved view's ★ copies it); subscribe(fn) hears the list whenever the kind's cadence or
+  // any of its answers changes it.
   async function rootsCall(method, body = null, {keepalive = false, key = null} = {}) {
     try {
       const response = await fetch('/api/view/roots' + (key ? '?' + new URLSearchParams({key}) : ''), method === 'GET' ? {} :
@@ -81,8 +85,31 @@ const glimpseView = (() => {
       return {ok: response.ok, status: response.status, data: data?.schemaVersion === 1 ? data : null, error: data?.error || ''};
     } catch (e) { return {ok: false, status: 0, data: null, error: e.message}; }
   }
-  const rootsStore = {read: () => rootsCall('GET'), write: (body, options) => rootsCall('POST', body, options),
+  const legacyRoots = {read: () => rootsCall('GET'), write: (body, options) => rootsCall('POST', body, options),
     describe: keys => rootsCall('POST', {schemaVersion: 1, op: 'describe', keys}), get: key => rootsCall('GET', null, {key})};
+  function markRoots(kind) {
+    // The kind's envelope ({entries: {'view:<root key>': card}, limit, limits, notedMax}) in the list's shape.
+    const listOf = (envelope, meta) => ({schemaVersion: 1, ...meta,
+      roots: Object.entries(envelope).filter(([k]) => k.startsWith('view:')).map(([k, card]) => ({...card, key: k.slice(5)}))});
+    const current = () => listOf(kind.entries(), kind.meta());
+    // A refused change on a store that answered before (a root no longer listed: 404 missing) carries the list as Recent
+    // roots' own route did, so the history says why; a kind the server does not know (its restart pending) carries none.
+    const answer = reply => {
+      if (reply.ok) {
+        const data = reply.data, out = listOf(data.entries || {}, {limit: data.limit, limits: data.limits, notedMax: data.notedMax});
+        if (data.opened) out.opened = data.opened;
+        return {ok: true, status: 200, data: out, error: ''};
+      }
+      const known = kind.available && !kind.gone() && reply.status > 0;
+      return {ok: false, status: reply.status, error: reply.error,
+        data: known && reply.data?.status ? {...current(), status: reply.data.status, error: reply.error} : null};
+    };
+    return {read: () => kind.lookup().then(answer), write: (body, options) => kind.send(body, options).then(answer),
+      describe: keys => kind.send({schemaVersion: 1, op: 'describe', keys}).then(answer), get: key => kind.lookup({key}).then(answer),
+      subscribe: fn => kind.subscribe(() => fn(kind.available ? {ok: true, status: 200, data: current(), error: ''} : {ok: false, status: 404, data: null, error: ''}))};
+  }
+  const rootsKind = globalThis.opcMarks?.kind?.('view-roots') || null;
+  const rootsStore = rootsKind ? markRoots(rootsKind) : legacyRoots;
   // Saved views: the marks layer's view-saved kind (marks.js), and the Edit Note window for their notes: this page's, or
   // the page around's (/m and the desktop sidebar page load note-editor.js; the window then covers the whole screen).
   const savedViews = () => globalThis.opcMarks?.kind?.('view-saved') || null;
@@ -1159,7 +1186,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, /api/view/roots, read once at the start and flushed on leaving the page, plus the saved views (marks.js kind view-saved) and the Edit Note window for their notes; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. A ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling, no other automatic render and no cache refresh.,
+  //   comment=Starts the View page: names any shared renderer file that failed to load, reads the Dock/slice-group catalog once (a failure leaves the pasted-handle and spec inputs working), creates its history (view-history.js, keyed by the page around: phone, desktop or the page itself, with the page around's position and reveal answers and Recent roots' store, the marks layer's view-roots kind (/api/marks/view-roots; /api/view/roots on a page without marks.js), read at the start, on marks.js's shared cadence and flushed on leaving the page, plus the saved views (marks.js kind view-saved) and the Edit Note window for their notes; it paints the one header row ‹ name › 🕘 ⋯ ⛶) and the maximize button at its right (toggleMaximized), and wires ⋯ and what it opens (toggleMenu: the pickers' sheets with the Dock switches and a filter, the Paste and Options panels, where it lives, the Find bar, Source, Copy MD, Refresh), the empty View's own buttons, the outline (folded on a phone, open wider) and its draggable divider (remembered per device), options (Include archives too, and the one tap beside the archives footer), Full, the document's Show all and the outline's Show all, the images (a tap on one opens the lightbox there, the 🖼️ chip at the first, ⧉ Side by side on a wide page) and the named-estate line's one tap (the node itself, or back to the estate); Escape closes the topmost of them. A ?handle=…[&how=node|subtree|dock][&from=…&active=…&where=…] in the URL (a handle tapped before the View page loaded) is rendered at once as a fresh root, as Node by default; otherwise the stored history's current entry is shown again (one render). No polling of its own (only marks.js's shared cadence for Recent roots and saved views), no other automatic render and no cache refresh.,
   // ]
   function glimpseStart() {
     checkAssets();
