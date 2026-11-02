@@ -183,7 +183,7 @@ def test_successor_stale_list_cursor_discards_prefix_and_reenumerates_same_selec
             successor[0] = True
             raise HostError('ValueError: invalid or stale list cursor')
         return list_view(new if successor[0] else old, params,
-                         cursor_scope='successor' if successor[0] else 'old')
+                         now=100, cursor_scope='successor' if successor[0] else 'old')
     selection = {'socket': '[ap:SOCKET]', 'summary': True, 'limit': 1}
     # list_view filters the socket, so name it on both incarnations' records.
     for row in old + new:
@@ -198,6 +198,7 @@ def test_successor_stale_list_cursor_discards_prefix_and_reenumerates_same_selec
     assert [row['native_uuid'] for row in result] == [record(n)['native_uuid'] for n in (1, 2, 3)]
     starts = [params for method, params in calls if params['cursor'] is None]
     assert len(starts) == 2 and starts[0] == starts[1]
+    assert starts[0] == {**selection, 'paged': True, 'cursor': None}  # no implicit all-time widening
     assert all(method == 'list' for method, params in calls)  # no healthy capability probes
 
 
