@@ -2543,6 +2543,18 @@ and read by ElevenLabs in a pop-over player.
   countdown, a skip or seek past the end, closing, ↻ Regenerate and a failed or cancelled rewrite never mark or advance;
   Cancel, either button or switching it off stops the countdown. It acts only where the two buttons show, in the same
   unlocked audio element (no new tap needed).
+- **Pre-fetching, one reply ahead** (so ✓ Read & next, Next unread and Auto-play start at once): once a reading is under
+  way, the player makes ready the reply Next unread would play (`spec.next.state().upcoming`, built by the page's
+  `prepare`: nothing marked, no ↩, no jump) with the player's own calls unchanged (`read-aloud.js` `prepare`): a saved,
+  complete reading has its first part synthesized on the pane server now (the server keeps the MP3, so the player's own
+  request answers from its cache); without one, the rewrite starts now as an ordinary job, which the player then opens
+  attaches to, and its first saved pass's first part is synthesized the same way. Exactly one reply: dropped when the
+  upcoming reply changes (marked read on either device, a round finishing when nothing was ahead), when the buttons go or
+  when the player closes; a rewrite it started is cancelled then (its saved passes kept, rewritten again if opened),
+  never one a player has taken over. **Cost per reply ahead:** without a saved reading, its rewrite (Refine's provider call
+  per pass) and its first part's ElevenLabs characters; with one, at most that first part. It is spent for nothing when
+  Dan stops listening, though a finished rewrite stays saved and replays at once later. Nothing on the page shows that a
+  reading was prepared.
 - **Tap a block to start there:** playback of the old block stops immediately. Ready audio plays at once; an
   unsynthesized block is requested directly, ahead of the intervening parts, even while an earlier prefetch is still
   in flight. The most recent tap wins late replies and errors. Each block is one synthesis part, so its start is exact,

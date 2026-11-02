@@ -321,6 +321,38 @@
     return job;
   }
 
+  // @beacon[
+  //   id=opc-pane@readAloudPrepare,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Pre-fetching, one reply ahead: the reading a player will open next made ready before it is asked for, with the player's own calls unchanged. A saved, complete reading: its first part is synthesized on the pane server now (POST /api/read-aloud/audio chunk 0; the server keeps the MP3, so the player's own request answers from its cache). Without one: the rewrite starts now as an ordinary job (rewrite; the player opened on it later attaches, playing what is already rewritten), and its first saved pass's first part is synthesized the same way. Marks nothing, opens nothing. cancel() drops it, aborting a rewrite only if this preparation started it and no player has taken it over (handOver).,
+  // ]
+  function prepare(spec) {
+    const key = keyString(spec), controller = new AbortController(), state = { job: null, handed: false };
+    const warm = (reply) => {
+      const item = reply && reply.item;
+      if (controller.signal.aborted || !item || !item.id || !(item.chunks || []).length || (reply.config && reply.config.configured === false)) return null;
+      return fetch('/api/read-aloud/audio', { method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' }, signal: controller.signal,
+        body: JSON.stringify({ schemaVersion: 1, id: item.id, chunk: 0 }) }).then(r => r.blob(), () => null);
+    };
+    // A rewrite's first saved pass (already in, or the first to land); null when it ends with none.
+    const firstPass = job => job.reply ? Promise.resolve(job.reply) : new Promise(resolve => {
+      const land = reply => { job.replies.delete(land); resolve(reply); };
+      job.replies.add(land); job.promise.then(() => { job.replies.delete(land); resolve(job.reply); }, () => { job.replies.delete(land); resolve(null); });
+    });
+    const done = (async () => {
+      if (jobs.has(key)) return warm(await firstPass(jobs.get(key)));  // already rewriting (a player opened on it): its own
+      const got = await api('GET', '/api/read-aloud/item?' + new URLSearchParams(itemKey(spec)), null, controller.signal);
+      if (controller.signal.aborted) return null;
+      if (got.found && got.item.complete !== false) return warm(got);
+      if (jobs.has(key)) return warm(await firstPass(jobs.get(key)));
+      state.job = rewrite(spec);
+      return warm(await firstPass(state.job));
+    })().catch(() => null);
+    return { key, done, handOver() { state.handed = true; },
+      cancel() { controller.abort(); if (state.job && !state.handed) state.job.controller.abort(); } };
+  }
+
   function metadata(audio) {
     return new Promise((resolve, reject) => {
       if (audio.readyState >= 1) return resolve();
@@ -896,10 +928,30 @@
       // The unread replies left besides this one (the page's ledger: its pill's count, less this round while it is unread).
       const label = typeof now?.more !== 'number' ? 'Next unread' : now.more > 0 ? 'Next unread · ' + now.more + ' more' : 'No more unread';
       if (skipNext.textContent !== label) skipNext.textContent = label;
+      prepareAhead(now);
       const on = autoOn(), says = 'Auto-play next: ' + (on ? 'On' : 'Off');
       if (autoToggle.textContent !== says) { autoToggle.textContent = says; autoToggle.setAttribute('aria-pressed', String(on)); }
     }
-    const openNext = (next, notice) => { if (view.closed) return false; open({ ...next, audio, notice }); return true; };
+    // Pre-fetching: one reply ahead, the reading Next unread would open (state().upcoming names its reply), started once this
+    // reading is under way and dropped when the upcoming reply changes (marked read here or on the other device, a round
+    // finishing), when the buttons go (another conversation) or when this player closes; the one opened is handed over.
+    let ahead = null;
+    function prepareAhead(now) {
+      const want = !view.closed && view.player && view.readyAt !== null && spec.next?.prepare ? now?.upcoming || null : null;
+      if (ahead && ahead.id === want) return;
+      if (ahead) { ahead.dropped = true; ahead.handle?.cancel(); ahead = null; }
+      if (!want) return;
+      const mine = ahead = { id: want, handle: null, dropped: false };
+      Promise.resolve().then(() => spec.next.prepare()).then(next => {
+        if (mine.dropped || !next || next.message !== want) return;
+        mine.handle = prepare(next);
+      }, () => {});
+    }
+    const openNext = (next, notice) => {
+      if (view.closed) return false;
+      if (ahead?.handle && ahead.handle.key === keyString(next)) { ahead.handle.handOver(); ahead = null; }  // its rewrite goes on for the new player
+      open({ ...next, audio, notice }); return true;
+    };
     function goNext(markCurrent) {
       if (nextBusy || !spec.next || nextRow.hidden) return;
       stopCountdown(); nextBusy = true; paintNext(); nextLine(markCurrent ? 'Marking this round read · finding the next unread…' : 'Finding the next unread…');
@@ -959,7 +1011,8 @@
     doc.addEventListener('keydown', onKey, true);
     view.dispose = () => {
       view.closed = true; view.generation++;
-      clearInterval(tick); stopCountdown(); doc.removeEventListener('keydown', onKey, true);
+      clearInterval(tick); stopCountdown();
+      if (ahead) { ahead.dropped = true; ahead.handle?.cancel(); ahead = null; } doc.removeEventListener('keydown', onKey, true);
       view.detach?.();
       if (view.player) view.player.destroy(); else { try { audio.pause(); } catch (_) {} }
       overlay.remove();
@@ -997,7 +1050,7 @@
 
   function close() { const view = current; current = null; if (view) view.dispose(); }
 
-  globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, ownSettings, itemKey, sha256, createPlayer,
+  globalThis.opcReadAloud = Object.freeze({ open, close, request, parts, rewrite, prepare, ownSettings, itemKey, sha256, createPlayer,
     settingsPanel, mountSettings, refineModels, withChoice, splitPasses, continueHeadings, PASSES,
     get current() { return current; }, get jobs() { return jobs; } });
 })();

@@ -35,13 +35,18 @@
   };
   // No item star is saved here: the ☆ shows, nothing more.
   // /api/read-aloud/*: every message has a saved, complete one-part reading; GETs and audio elements are counted.
-  window.RA={gets:[],audios:[]};
-  window.readAloud=url=>{
+  // audioPosts: every part requested (the item id); synth: the parts synthesized; slow: a first synthesis takes SYNTH_MS.
+  const SYNTH_MS=4000;
+  window.RA={gets:[],audios:[],audioPosts:[],synth:new Set(),slow:false,itemPosts:0};
+  window.readAloud=(url,init)=>{
     const u=new URL(url,location.href),config={configured:true,voiceId:'v',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000};
     if(u.pathname==='/api/read-aloud/item'){const message=u.searchParams.get('message'),text='Spoken '+message+'.';RA.gets.push(message);
       return {data:{schemaVersion:1,backend:'read-aloud',found:true,id:'item-'+message,config,item:{id:'item-'+message,key:Object.fromEntries(u.searchParams),sourceHash:'0'.repeat(64),
         text,chunks:[{index:0,text,chars:text.length,seconds:3}],meta:{model:'fixture/model',thinking:'medium',passes:1,contextTurns:0,contextBytes:0,cost:0},createdAt:1,complete:true,voice:null}}};}
-    if(u.pathname==='/api/read-aloud/audio')return {audio:3};
+    if(u.pathname==='/api/read-aloud/audio'){const b=JSON.parse(init?.body||'{}'),part=b.id+':'+b.chunk;RA.audioPosts.push(b.id);
+      const synth=RA.synth;  // this scenario's: a late synthesis never lands in the next one's
+      if(RA.slow&&!synth.has(part))return new Promise(r=>setTimeout(()=>{synth.add(part);r({audio:3});},SYNTH_MS));RA.synth.add(part);return {audio:3};}
+    if(u.pathname==='/api/read-aloud/item'&&init?.method==='POST')RA.itemPosts++;
     if(u.pathname==='/api/read-aloud/settings')return {data:{schemaVersion:1,backend:'read-aloud',configured:true,key:{set:true,masked:'••••'},voiceId:'v',voiceName:'Fixture voice',
       modelId:'eleven_multilingual_v2',defaultModelId:'eleven_multilingual_v2',voices:[],models:[],rewrite:{provider:null,model:null,thinking:null}}};
     return {data:{schemaVersion:1,backend:'read-aloud',source:'claude',status:'stored',text:'',historyBoundaries:[],turns:0,users:[],bytes:0,historyMode:'whole',excluded:0}};
@@ -60,7 +65,7 @@
         removeAttribute(){this._src='';} load(){}
       }
       window.Audio=FixtureAudio;
-      const readAloudReply=(url,init)=>{const r=parent.readAloud(url,init);return r.audio?new Response(new Blob(['RA']),{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}}):
+      const readAloudReply=async(url,init)=>{const r=await parent.readAloud(url,init);return r.audio?new Response(new Blob(['RA']),{headers:{'Content-Type':'audio/mpeg','X-Read-Aloud-Seconds':String(r.audio)}}):
         new Response(JSON.stringify(r.data),{headers:{'Content-Type':'application/json'}});};
   `;
   window.itemStars=()=>({schemaVersion:1,revision:'1',stars:{},retainedNotes:{}});
@@ -211,7 +216,7 @@
     const build=()=>{reset();const C=conversation(M.uuid,'m');C.later();for(const word of WORDS)C.round(word);
       const doc=RR.docs[C.session]={};for(const word of [...FILL,'Charlie'])doc[C.keyOf(word)]={read:true,at:1};
       const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);
-      F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];
+      F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];RA.gets=[];RA.audios=[];RA.audioPosts=[];RA.synth=new Set();RA.slow=false;RA.itemPosts=0;
       F.phoneStore=new Map();try{localStorage.removeItem('pane_read_aloud_autoplay_v1');}catch(_){}  // auto-play off on both devices
       return C;};
     const reply=(C,word)=>C.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith(word+' answer'));
@@ -296,9 +301,9 @@
     const playOut=async(w,what)=>{await until(()=>playingNow(w),what+' playing',600);audioOf(w).onended();await sleep(60);};
     const countdown=w=>{const r=w.document.querySelector('.ra-countdown');return r&&!r.hidden?r.querySelector('.ra-countdown-text').textContent:'';};
     const phoneP=p=>({w:p.w,speak:word=>p.rowOf(word+' answer').querySelector('.m-speak').click(),state:p.state,has:p.has,total:()=>p.rounds().total,
-      mark:word=>p.rowOf(word+' answer').querySelector('.m-read').click(),poll:text=>until(()=>p.has(text)&&p.settled(),'phone '+text)});
+      mark:word=>p.rowOf(word+' answer').querySelector('.m-read').click(),opened:()=>p.api.state.roundsOpened||null,poll:text=>until(()=>p.has(text)&&p.settled(),'phone '+text)});
     const deskP=q=>({w:q.dw,speak:word=>q.drow(word+' answer').querySelector('.event-speak').click(),state:q.dstate,has:text=>!!q.drow(text),total:()=>q.drounds().total,
-      mark:word=>q.drow(word+' answer').querySelector('.event-read').click(),poll:text=>q.dpoll(text)});
+      mark:word=>q.drow(word+' answer').querySelector('.event-read').click(),opened:()=>q.dapi.state.roundsOpened||null,poll:text=>q.dpoll(text)});
     const phoneOpen=async()=>{await blank();const p=await phone();await p.ready();await until(()=>p.rounds().rounds?.length===20,'phone outline').catch(()=>{});await sleep(60);return phoneP(p);};
     const deskOpen=async()=>{await blank();const q=await desktop();await q.open('s1','Delta answer');await until(()=>q.drounds().rounds?.length===20,'desktop outline').catch(()=>{});await sleep(80);return deskP(q);};
     const autoplay=async(dev,open,C)=>{
@@ -366,6 +371,57 @@
     await scenario('desktop auto-play',async()=>{const C=build();await autoplay('desktop',deskOpen,C);});
     await scenario('phone count',async()=>{const C=build();await counting('phone',phoneOpen,C);});
     await scenario('desktop count',async()=>{const C=build();await counting('desktop',deskOpen,C);});
+
+    // ================================================================ pre-fetching, one reply ahead
+    // Every saved reading's parts start unsynthesized and take SYNTH_MS on the "server" the first time (an ElevenLabs
+    // synthesis), then answer at once (its MP3 kept). Start times are measured in the page's (virtual) clock.
+    // Sounding: the reading's own audio is playing (the element unpaused on a part's MP3, not the silent unlock).
+    const sounding=w=>{const a=audioOf(w);return !!a&&!a.paused&&String(a.src).startsWith('blob:');};
+    const ahead=async(dev,open,C)=>{
+      RA.slow=true;
+      const P=await open(),pl=player(P.w),item=word=>'item-'+reply(C,word).uuid,playing=word=>pl.spec()?.message===reply(C,word).uuid&&sounding(P.w);
+      const others=(...words)=>RA.audioPosts.filter(id=>!words.map(item).includes(id));
+      const startTime=async(act,word,what)=>{const t=P.w.Date.now();await act();await until(()=>playing(word),dev+' '+what,1600);return P.w.Date.now()-t;};
+      const cold=await startTime(()=>P.speak('Alpha'),'Alpha','Alpha plays (cold)');
+      await until(()=>RA.synth.has(item('Bravo')+':0'),dev+' Bravo prepared',1200).catch(()=>{});
+      record(dev+': while Alpha plays, exactly one reply ahead is made ready, the next unread (Bravo): its saved reading reused, not rewritten, its first part synthesized ['+RA.audioPosts.map(id=>id.slice(-4)).join()+']',
+        RA.synth.has(item('Bravo')+':0')&&others('Alpha','Bravo').length===0&&RA.itemPosts===0);
+      record(dev+': preparing writes no read state, no ↩ last-opened mark and no saved reading',RR.posts.length===0&&!P.opened()&&RA.itemPosts===0&&P.state('Bravo')===false);
+      const next=await startTime(()=>tap(pl,'skip'),'Bravo','Next unread opens Bravo');
+      check(dev+': Next unread starts the prepared reply at once: '+next+' ms from the tap to its audio (an unprepared first part took '+cold+' ms)',next<1000&&cold>=SYNTH_MS);
+      // The upcoming reply changes: Delta is marked read on the other device while it is being prepared; Early (the wrap) is prepared instead.
+      await until(()=>RA.audioPosts.includes(item('Delta')),dev+' Delta preparing',600);
+      RR.docs[C.session][C.keyOf('Delta')]={read:true,at:3};RR.revs[C.session]=(RR.revs[C.session]||0)+1;await P.w.opcMarks.kind('round-reads').refresh();
+      await until(()=>RA.synth.has(item('Early')+':0'),dev+' Early prepared',1200);
+      const wrap=await startTime(()=>tap(pl,'read'),'Early','✓ Read & next opens Early');
+      check(dev+': when the upcoming reply changes (marked read on the other device) the new one is prepared, and ✓ Read & next starts it at once, never the stale one: '+wrap+' ms ['+pl.note()+']',
+        wrap<1000&&pl.spec()?.message===reply(C,'Early').uuid&&P.state('Bravo')===true&&RR.posts.length===1);
+      // Auto-play: Alpha (synthesized from the start) is the upcoming one; the countdown's end starts it at once.
+      const toggle=P.w.document.querySelector('.ra-auto');if(toggle.getAttribute('aria-pressed')!=='true')toggle.click();
+      await sleep(300);await playOut(P.w,dev+' Early');await until(()=>!!countdown(P.w),dev+' countdown',200);
+      await until(()=>!countdown(P.w),dev+' countdown ends',1200);const t=P.w.Date.now();await until(()=>playing('Alpha'),dev+' auto-play opens Alpha',1600);
+      const auto=P.w.Date.now()-t;
+      check(dev+': auto-play starts the prepared reply at once when its countdown ends: '+auto+' ms',auto<1000&&P.state('Early')===true);
+      RA.slow=false;
+    };
+    await scenario('phone ahead',async()=>{const C=build();await ahead('phone',phoneOpen,C);});
+    await scenario('desktop ahead',async()=>{const C=build();await ahead('desktop',deskOpen,C);});
+    // Nothing unread ahead (every other round marked read): nothing prepared; a round that finishes becomes the upcoming
+    // one and is prepared; once the player is closed, a round that finishes is not touched.
+    const aheadNew=async(dev,open,C)=>{
+      RA.slow=true;for(const word of ['Early','Alpha','Bravo'])RR.docs[C.session][C.keyOf(word)]={read:true,at:4};
+      const P=await open(),pl=player(P.w),item=word=>'item-'+reply(C,word).uuid;
+      P.speak('Delta');await until(()=>pl.spec()?.message===reply(C,'Delta').uuid&&sounding(P.w),dev+' Delta plays',1600);await sleep(600);
+      check(dev+': with no other unread reply nothing is prepared ['+RA.audioPosts.map(id=>id.slice(-4)).join()+']',RA.audioPosts.every(id=>id===item('Delta'))&&pl.skip().textContent==='No more unread');
+      C.round('Foxtrot');await P.poll('Foxtrot answer');await until(()=>RA.synth.has(item('Foxtrot')+':0'),dev+' Foxtrot prepared',1200).catch(()=>{});
+      check(dev+': a round that finishes meanwhile becomes the one prepared',RA.synth.has(item('Foxtrot')+':0')&&RR.posts.length===0);
+      P.w.document.querySelector('.ra-close').click();await sleep(200);const posts=RA.audioPosts.length;
+      C.round('Golf');await P.poll('Golf answer');await sleep(1500);
+      check(dev+': a closed player prepares nothing ['+RA.audioPosts.slice(posts).join()+'] · no page error ['+F.errors.join(' | ')+']',RA.audioPosts.length===posts&&F.errors.length===0);
+      RA.slow=false;
+    };
+    await scenario('phone ahead, new round',async()=>{const C=build();await aheadNew('phone',phoneOpen,C);});
+    await scenario('desktop ahead, new round',async()=>{const C=build();await aheadNew('desktop',deskOpen,C);});
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
