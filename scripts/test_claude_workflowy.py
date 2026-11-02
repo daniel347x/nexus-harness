@@ -3,6 +3,7 @@ import asyncio
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import io
 import os
 from pathlib import Path
 import sys
@@ -85,6 +86,11 @@ def test_completed_error_is_resolved_not_an_ambiguous_transport_error():
     result = {'is_error': True, 'content': json.dumps({'_meta': {workflowy.INVOCATION_META: {
         'protocol': 1, 'state': 'completed', 'replayed': True, 'retained': True}}})}
     assert workflowy.call_outcome(result) == ('resolved', None)
+
+
+def test_diagnostic_mcp_error_flag_keeps_the_original_key_unresolved():
+    block = {'type': 'tool_result', 'tool_use_id': 'a', 'content': 'Connection closed'}
+    assert workflowy.call_outcome(block, {'isError': True, 'content': 'Connection closed'}) == ('ambiguous', None)
 
 
 @pytest.mark.parametrize('code', ['restarting', 'forbidden_parameter'])
@@ -181,6 +187,23 @@ def test_native_mcp_controls_have_correlated_receipts_and_reconnect_is_not_readi
         with pytest.raises(ValueError, match='wrong generation'):
             await controls.dispatch_control(session, 'mcp_status', {'generation': 2})
     asyncio.run(run())
+
+
+@pytest.mark.parametrize('tools', [None, [], [{}], [{'name': ''}]])
+def test_connected_without_actual_named_tools_is_not_ready(tools):
+    server, ready = controls.workflowy_status({'response': {'response': {'mcpServers': [
+        {'name': 'workflowy', 'status': 'connected', 'tools': tools}]}}})
+    assert server['status'] == 'connected' and ready is False
+
+
+@pytest.mark.parametrize('newline', ['\n', '\r\n'])
+def test_initialize_sse_with_notifications_and_protocol_line_endings(newline):
+    response = io.BytesIO(newline.join([
+        'event: message', 'data: {"jsonrpc":"2.0","method":"notifications/message","params":{}}', '',
+        'event: message', 'data: {"jsonrpc":"2.0","id":1,"result":{"_meta":{"workflowy-nexus/invocation":{"protocol":1}}}}',
+        '', '']).encode())
+    response.headers = {'Content-Type': 'text/event-stream'}
+    assert workflowy._response_json(response)['result']['_meta'][workflowy.INVOCATION_META]['protocol'] == 1
 
 
 @contextmanager

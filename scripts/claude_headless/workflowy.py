@@ -52,7 +52,7 @@ def splice_workflowy_invocation(input_raw, invocation_id, intent):
 def _response_json(response):
     text = response.read().decode('utf-8')
     if 'text/event-stream' in response.headers.get('Content-Type', ''):
-        for event in text.split('\n\n'):
+        for event in text.replace('\r\n', '\n').replace('\r', '\n').split('\n\n'):
             data = '\n'.join(line[5:].lstrip() for line in event.splitlines() if line.startswith('data:'))
             if data:
                 value = json.loads(data)
@@ -66,7 +66,7 @@ def _response_json(response):
 #   id=opc@probe_workflowy_invocation,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Probes initialize only on the generation's exact Workflowy endpoint for invocation capability; closes its own probe session and never dispatches a tool or borrows a native session.,
+#   comment=Probes initialize over JSON or SSE on the generation's exact endpoint for invocation capability; closes its own probe session and never dispatches a tool or borrows a native session.,
 # ]
 def probe_workflowy_invocation(url, bearer=None):
     """Run off-loop. The maintained one-hour transport budget is unchanged; no model turn."""
@@ -114,9 +114,17 @@ def _json_bodies(value):
             yield from _json_bodies(parsed)
 
 
+# @beacon[
+#   id=opc@call_outcome,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=Classifies typed daemon outcomes before native error flags; opaque failed results remain ambiguous while completed receipts and typed unknown/conflict answers resolve the key without altering model-facing content.,
+# ]
 def call_outcome(block, diagnostic=None):
     """The daemon's typed outcomes take precedence over native generic transport errors."""
+    failed = bool(block.get('is_error'))
     for body in _json_bodies([block, diagnostic]):
+        failed = failed or bool(body.get('isError') or body.get('is_error'))
         receipt = (body.get('_meta') or {}).get(INVOCATION_META) or {}
         if receipt.get('state') == 'completed':
             return 'resolved', None
@@ -133,7 +141,7 @@ def call_outcome(block, diagnostic=None):
         # A typed product validation/operation error IS a conclusive reply, not a lost stream.
         if code:
             return 'resolved', error
-    return ('ambiguous', None) if block.get('is_error') else ('resolved', None)
+    return ('ambiguous', None) if failed else ('resolved', None)
 
 
 # @beacon[

@@ -1489,6 +1489,12 @@ class NativeSession:
                     **({'root_search': refusal.record()} if refusal else {})})
         self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
 
+    # @beacon[
+    #   id=opc@NativeSession.workflowy_permission,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Waits for Workflowy capability on the generation's endpoint while stdout keeps draining; an unresolved reissue first restores its native transport/catalog and keeps the same key without repeating semantic work.,
+    # ]
     async def workflowy_permission(self, event, text, cursor):
         """Capability belongs to this endpoint/instance, not the model or a tool-family guess."""
         request = event['request']
@@ -1892,7 +1898,7 @@ class NativeSession:
 #   id=opc@ClaudeHost,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent native owner service: adopts existing host.lock before Store/reconstruction and publishes launch/bound receipts; after bind an ordinary-endpoint probe finalizes lifecycle readiness beside resumable background forget, without early readiness, deletion waits, semantic replay or independent process recovery.,
+#   comment=Independent native owner service with per-generation Workflowy readiness; adopts host.lock before reconstruction and publishes launch/bound receipts, then ordinary-endpoint factual readiness beside resumable forget, without semantic replay or independent process recovery.,
 # ]
 class Host:
     # @beacon[

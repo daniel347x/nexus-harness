@@ -1127,7 +1127,9 @@ def workflowy_status(record):
     server = next((row for row in servers if isinstance(row, dict) and row.get('name') == 'workflowy'), None
                   ) if isinstance(servers, list) else None
     tools = server.get('tools') if server else None
-    return server, bool(server and server.get('status') == 'connected' and isinstance(tools, list) and tools)
+    actual_tools = (isinstance(tools, list) and any(isinstance(tool, dict) and isinstance(tool.get('name'), str)
+                                                 and tool['name'] for tool in tools))
+    return server, bool(server and server.get('status') == 'connected' and actual_tools)
 
 
 # @beacon[

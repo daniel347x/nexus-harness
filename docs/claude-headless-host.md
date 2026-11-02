@@ -748,7 +748,7 @@ for its initialize-only capability probe, described above):
 {"type":"control_response","response":{"subtype":"success","request_id":"<same-id>","response":{"behavior":"allow","updatedInput":"<original input JSON value, not this placeholder>"}}}
 ```
 
-The one exception is a **root search**: a Bash, Grep or Glob call that walks a whole tree from a
+The existing **root-search refusal** remains: a Bash, Grep or Glob call that walks a whole tree from a
 repository root or above, or searches across the repositories under a folder above them, is answered
 `{"behavior":"deny","message":"…"}` instead, its permission record carrying `behavior: "deny"` and a
 `root_search` record ([root-search guard](root-search-guard.md); any doubt allows). A permission
