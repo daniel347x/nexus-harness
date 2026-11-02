@@ -348,7 +348,10 @@ def test_typed_retry_advice_waits_as_given_and_retains_one_identity(monkeypatch)
     waits, sent = [], []
     class Client:
         _invocation_capable = True
-        async def _reopen(self):
+        _session_generation = 0
+        async def _wait_connected(self):
+            pass
+        async def _reopen(self, generation=None):
             pass
         async def _send_tool(self, family, args):
             sent.append(args)
@@ -360,3 +363,24 @@ def test_typed_retry_advice_waits_as_given_and_retains_one_identity(monkeypatch)
     monkeypatch.setattr(I.asyncio, 'sleep', sleep)
     asyncio.run(I.call_with_recovery(Client(), 'node', 'append_note', {'text': 'once'}))
     assert waits == [30] and sent[0] == sent[1]
+
+
+@pytest.mark.parametrize('lightweight', [False, True])
+def test_sdk_keeps_parallel_calls_parallel(monkeypatch, lightweight):
+    monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only')
+    async def run():
+        wf = oc_view.Workflowy(lightweight=lightweight)
+        wf._invocation_capable = True
+        both_started = asyncio.Event()
+        sent = []
+        async def send(family, args):
+            sent.append(args)
+            if len(sent) == 2:
+                both_started.set()
+            await both_started.wait()
+            return result({'success': True})
+        wf._send_tool = send
+        await asyncio.wait_for(asyncio.gather(wf.call('node', 'read', {'node_handle': 'a'}),
+                                              wf.call('node', 'read', {'node_handle': 'b'})), 1)
+        assert len({args['params']['_nexus']['invocation_id'] for args in sent}) == 2
+    asyncio.run(run())

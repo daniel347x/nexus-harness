@@ -713,6 +713,7 @@ class WorkflowyHTTP(Workflowy):
             from workflowy_invocation import capable
             self._invocation_capable = capable(result)
             await self._rpc("notifications/initialized", {}, notification=True)
+            self._session_generation += 1
         except BaseException:
             self._http.close()
             raise
@@ -781,6 +782,12 @@ class WorkflowyHTTP(Workflowy):
 
     async def _send_tool(self, family, arguments):
         return await self._rpc("tools/call", {"name": family, "arguments": arguments})
+
+    async def call(self, family, verb, params=None, *, invocation_id=None):
+        # This adapter has one HTTP framing stream. Its recovery must finish
+        # before a queued call can borrow a replacement connection/session.
+        async with self._call_lock:
+            return await super().call(family, verb, params, invocation_id=invocation_id)
 
     async def __aexit__(self, *exc):
         if self._pending:

@@ -181,6 +181,8 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
     intent, delay = "invoke", 1
     read_safe = verb in READ_SAFE.get(family, set())
     while True:
+        await client._wait_connected()
+        generation = client._session_generation
         keyed = client._invocation_capable
         if intent == "recover" and not keyed and not read_safe:
             raise OutcomeUnknown(key, "The reply was lost and this daemon cannot recover invocation receipts; read back before retry.")
@@ -200,7 +202,7 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
                         raise OutcomeUnknown(key, f"Workflowy reply lost ({exc}); read back before retry, not blindly resend.") from exc
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30)
-                await client._reopen()
+                await client._reopen(generation)
                 continue
             else:
                 raise
@@ -216,7 +218,7 @@ async def call_with_recovery(client, family, verb, params=None, *, invocation_id
             continue
         if error.get("outcome") == "not_sent" and error.get("retryable") is True:
             await asyncio.sleep(float(error.get("retry_after") or delay))
-            await client._reopen()
+            await client._reopen(generation)
             continue
         client.last_result = result
         return result

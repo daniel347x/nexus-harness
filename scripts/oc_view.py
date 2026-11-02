@@ -303,6 +303,8 @@ class Workflowy:
         self._session_task = None
         self._invocation_capable = False
         self._call_lock = asyncio.Lock()
+        self._reconnect_lock = asyncio.Lock()
+        self._session_generation = 0
         self.calls = 0
 
     async def __aenter__(self) -> "Workflowy":
@@ -323,6 +325,7 @@ class Workflowy:
             try:
                 await self._client.__aenter__()
                 self._invocation_capable = capable(self._client.initialize_result)
+                self._session_generation += 1
             except BaseException:
                 await self._close_session()
                 raise
@@ -361,6 +364,7 @@ class Workflowy:
         self._session_task = asyncio.create_task(runner())
         try:
             await ready
+            self._session_generation += 1
         except BaseException:
             await self._close_session()
             raise
@@ -378,9 +382,16 @@ class Workflowy:
             self._client, self._session_task = None, None
             self._invocation_capable = False
 
-    async def _reopen(self) -> None:
-        await self._close_session()
-        await connect_with_retry(self._open_once)
+    async def _wait_connected(self):
+        async with self._reconnect_lock:
+            pass
+
+    async def _reopen(self, generation=None) -> None:
+        async with self._reconnect_lock:
+            if generation is not None and generation != self._session_generation:
+                return  # another failed call already reopened this generation
+            await self._close_session()
+            await connect_with_retry(self._open_once)
 
     async def __aexit__(self, *exc: Any) -> None:
         await self._close_session()
@@ -388,14 +399,15 @@ class Workflowy:
     async def _send_tool(self, family, arguments):
         # FastMCP's convenience call_tool raises on isError and loses the typed
         # restarting envelope; the raw method keeps it and the receipt metadata.
+        client, session_task = self._client, self._session_task
         if not self._lightweight:
-            return await self._client.call_tool_mcp(family, arguments)
-        call = asyncio.create_task(self._client.call_tool(family, arguments))
+            return await client.call_tool_mcp(family, arguments)
+        call = asyncio.create_task(client.call_tool(family, arguments))
         try:
-            done, _ = await asyncio.wait({call, self._session_task}, return_when=asyncio.FIRST_COMPLETED)
+            done, _ = await asyncio.wait({call, session_task}, return_when=asyncio.FIRST_COMPLETED)
             if call in done:
                 return call.result()
-            error = self._session_task.exception()
+            error = session_task.exception()
             if error:
                 raise error
             raise TransportFailure("Workflowy SDK session closed before its reply")
@@ -405,9 +417,8 @@ class Workflowy:
             await asyncio.gather(call, return_exceptions=True)
 
     async def call(self, family: str, verb: str, params: dict | None = None, *, invocation_id=None) -> str:
-        async with self._call_lock:
-            self.calls += 1
-            return result_text(await call_with_recovery(self, family, verb, params, invocation_id=invocation_id))
+        self.calls += 1
+        return result_text(await call_with_recovery(self, family, verb, params, invocation_id=invocation_id))
 
     async def read_note_text(self, handle: str) -> str:
         """One exact whole-note node.read.
