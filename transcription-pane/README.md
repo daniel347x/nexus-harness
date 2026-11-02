@@ -491,7 +491,24 @@ on its heading and card. A refusal stays on its program's row in plain words (*R
 Ask a Manager to stop it.*; *This seal was archived with the program and can't be changed. Star it to keep its
 conversations.*) until its ✕. A Workflowy account refusal, two seals in a row past their 10-minute deadline, or two
 refusals from an unwritable seals Dock pause every seal, with one bar and **Resume**. 📦 History shows the 🔒 marker
-but never Seal or Unseal; to unseal a trimmed program, ask a Manager.
+but never Seal or Unseal; to unseal a trimmed program, ask a Manager. While a program keeps its ★ the marker and toast
+say *kept while ★* instead of a trim date, since a program ★ holds trimming.
+**Show's three seal filters** (live list) cover every program the app knows, whatever the time window: the live
+program rows plus the server's status scan (every unsealed program's root, read by handle every ten minutes,
+archived roots included), minus the sealed ones. **⏳ Not finished** lists *Running* (from live evidence), *Halted*,
+*Stopped midway*, *No result recorded*, *Status unknown* and *Root unreadable*, ★ programs included, sealed one at a
+time (`stopped`). **🔓 Finished, not sealed** hides ★ programs (*N shown · M starred hidden*, with a toggle) and offers
+**Seal all shown**: one preview line, *Seal 114: 3 accepted, 111 stopped · 6 carry session stars*, then **Seal 114**
+or Cancel; the header follows the run (*Sealing 12 of 114*, Cancel for the rest) and refusals land on their own rows.
+A session ★ does not hold trimming, which is why the preview counts them. **🔒 Sealed** lists the sealed programs in
+the live list (the rest are counted: outside the window or only in 📦 History). Each row says its status word and
+*as of*, its Owed lines, and **🗄️ record archived** when its root is Workflowy-archived (such a program can still be
+sealed, never resumed). A root that still points at a seal with no index line says *sealed in Workflowy · index line
+missing* and offers **Finish**; the hourly seal-note check adds *🔒 seal record missing · Ask a Manager*, *🔒 seal
+record lost · Seal again*, and *Archived with the program: can't be unsealed. ★ keeps its conversations.* 📦 History
+offers only **🔒 Sealed**, read-only. Claude conversations trimmed after a seal can be restored (`oc.sh history
+restore`) only once the Claude host has had its owed guarded restart (History done right); OpenCode ones restore
+today.
 **Clear all N forgettable** clears exactly the cores shown in that rendered group, even if a
 recommendation changes before the press arrives. Clear → ordinary ★ on restores the
 same whole star entry as ★ off/on. **Undo** also restores their original fields without
@@ -4087,7 +4104,13 @@ checks independent-file persistence and `/m` guards; the focused visual-pin test
 card/pin APIs: the four star colours, card-only 📇, instant single paint then fresh heal, no
 View/conversation/history side effect, all 25 favorites, compact expansion, Keep/unkeep,
 exact-rendered-list Clear all, original-timestamp Undo (also after closing), failed writes,
-touch-lift targets, finger-held refreshes, reading anchors and glare. Run those two suites through
+touch-lift targets, finger-held refreshes, reading anchors and glare. Their inert server also fakes
+`/api/program-seal`: every seal press's exact body (⋯ Seal, Seal and accept, Seal again, Finish, Unseal; Seal &
+clear, Accept it, Just stop it, Seal & clear all N; Seal all shown and its batch Cancel), the marker and *kept while
+★*, Queued/Sealing rows, one toast with Undo, refusal rows, the paused bar and Resume, the three seal filters'
+membership, status words, 🗄️, the preview line and the A8/C8 rows. `history-marks` checks that 📦 History offers
+only the read-only 🔒 Sealed filter and never a seal press. `tests/test_seal_queue.py` holds the queue (a part-run
+queue after a restart, every pause class, Seal all over live and archived rows) and the route. Run those two suites through
 the same runner; also check `phone-program-cards.html` in Playwright WebKit at 390×844 with touch,
 since Chrome for iOS uses WebKit. `?shot=sidebar|single|cards` stops either fixture at that view for
 headless screenshots. `phone-programs-max` also checks that the card hook lends the whole visual
