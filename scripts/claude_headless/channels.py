@@ -365,6 +365,15 @@ def stdout_drained(process):
     return remaining[0] == 0 and not process.stdout._buffer
 
 
+def pending_write_bytes(process):
+    """drain() means below the low watermark, not empty; host departure needs the latter."""
+    if process.returncode is not None:
+        return 0
+    writer = process.stdin.writer if isinstance(process, Process) else process.stdin
+    transport = getattr(writer, 'transport', None)
+    return transport.get_write_buffer_size() if transport is not None else 0
+
+
 # @beacon[
 #   id=opc@channels.tail_tick,
 #   slice_labels=opc-basic,opc-claude-restart,

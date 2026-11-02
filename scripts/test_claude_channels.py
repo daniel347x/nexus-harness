@@ -101,7 +101,7 @@ async def emit(session, data, *, reply=True, stderr=False):
     rid = session.control('fixture_emit', {'data': base64.b64encode(data).decode(),
                                          'reply': reply, 'stderr': stderr})['request_id']
     if reply:
-        await until(lambda: (session.store.get('controls', session.sid, rid) or {}).get('status') == 'replied')
+        await until(lambda: (session.store.get('controls', session.sid, rid) or {}).get('status') == 'success')
     else:
         await until(lambda: any(frame.get('request_id') == rid for frame in seen(session)))
     return rid
@@ -173,12 +173,12 @@ def test_partial_utf8_checkpoint_fsync_and_stderr_extents(tmp_path, monkeypatch)
             assert channels.stream_end(host.store, session.sid, 1, 'stdout') == start
             assert not session.record.get('protocol_attention')
             trace, order = [], []
-            real_retained = stream.retained
-            def retained():
-                offset = real_retained()
-                order.append(len(trace))
-                return offset
-            monkeypatch.setattr(stream, 'retained', retained)
+            real_fsync = os.fsync
+            def fsync(fd):
+                if fd == stream.fd:
+                    order.append(len(trace))
+                return real_fsync(fd)
+            monkeypatch.setattr(channels.os, 'fsync', fsync)
             host.store.db.set_trace_callback(trace.append)
             await emit(session, raw[cut:], reply=False)
             await until(lambda: channels.stream_end(host.store, session.sid, 1, 'stdout') == start + len(raw))
@@ -206,13 +206,7 @@ def test_over_64_mib_frame_is_retained_not_parsed_or_duplicated(tmp_path):
         async with running(tmp_path) as (host, session):
             start = channels.stream_end(host.store, session.sid, 1, 'stdout')
             rid = session.control('fixture_oversize')['request_id']
-            try:
-                await until(lambda: (host.store.get('controls', session.sid, rid) or {}).get('status') == 'replied')
-            except TimeoutError:
-                print('OVERSIZE_DIAGNOSTIC', session.record, 'offset', session.process.stdout.offset,
-                      'size', session.process.stdout.size(), 'events', events(session)[-5:],
-                      'tasks', [(task.done(), repr(task.exception()) if task.done() else None) for task in session.tasks])
-                raise
+            await until(lambda: (host.store.get('controls', session.sid, rid) or {}).get('status') == 'success')
             row, = events(session, 'unsupported_frame')
             size = len(b'{"type":"future","value":"') + 65 * 1024 * 1024 + len(b'"}\n')
             assert (row['offset'], row['length']) == (start, size)
@@ -249,6 +243,7 @@ def test_failed_read_rolls_back_decisions_stops_and_replays_from_checkpoint(tmp_
             assert not [frame for frame in seen(session) if frame.get('type') == 'control_response']
             monkeypatch.setattr(session, 'frame', original)
             gap = session.clear_infrastructure_error('fixture store works again')
+            assert session.process.stdout.offset == before
             await until(lambda: any(frame.get('type') == 'control_response' for frame in seen(session)))
             responses = [frame for frame in seen(session) if frame.get('type') == 'control_response']
             assert len(responses) == 1 and responses[0]['response']['request_id'] == 'permission-cut'
@@ -319,7 +314,8 @@ def test_full_fifo_and_over_capacity_frame_do_not_block_another_session(tmp_path
                 data = line({'type': 'control_request', 'request_id': rid, 'request': {
                     'subtype': 'fixture_echo', 'padding': 'x' * (capacity * 3)}})
                 blocked.enqueue(data, 'fixture')
-                await until(lambda: blocked.writer_busy and blocked.process.stdin.writer.transport.get_write_buffer_size() > 0)
+                await until(lambda: blocked.process.stdin.writer.transport.get_write_buffer_size() > 0)
+                assert blocked.writer_busy  # drain must remain pending, not just queue the bytes
                 mid = str(uuid.uuid4())
                 await other.send(mid, 'permissions', 'permissions')
                 await until(lambda: host.store.get('receipts', other.sid, mid).get('completed'))
@@ -363,7 +359,8 @@ def test_statvfs_zero_flip_and_automatic_release_only_its_sessions(tmp_path, mon
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('sig,queued', [(signal.SIGTERM, False), (signal.SIGKILL, False), (signal.SIGTERM, True)])
+@pytest.mark.parametrize('sig,queued', [(signal.SIGTERM, False), (signal.SIGKILL, False), (signal.SIGTERM, True)],
+                         ids=['term', 'kill', 'term-queued'])
 def test_real_host_departure_leaves_child_alive(tmp_path, sig, queued):
     root, sock = tmp_path / 'state', tmp_path / 'host.sock'
     # These are real separate interpreters using Host.launch and Host.serve, not in-process host recreation.
@@ -471,6 +468,33 @@ def test_unknown_exit_is_null_in_records_and_drains_with_no_owned_lock(tmp_path)
     asyncio.run(scenario())
 
 
+def test_reader_waits_for_bytes_and_true_exit_without_idle_wakes(tmp_path):
+    async def scenario():
+        path = tmp_path / 'raw.bin'
+        path.write_bytes(b'')
+        process = SimpleNamespace(paused=False, returncode=None)
+        reader = channels.Reader(process, path, 0)
+        try:
+            reading = asyncio.create_task(reader.read(65536))
+            await asyncio.sleep(0)
+            reader.tick()
+            await asyncio.sleep(0)
+            assert not reading.done() and not reader.wake.is_set()
+            path.write_bytes(b'partial')
+            reader.tick()
+            assert await asyncio.wait_for(reading, 1) == b'partial'
+            reading = asyncio.create_task(reader.read(65536))
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not reading.done()
+            process.returncode = 0
+            reader.tick()
+            assert await asyncio.wait_for(reading, 1) == b''
+        finally:
+            os.close(reader.fd)
+    asyncio.run(scenario())
+
+
 def test_shutdown_bounds_and_names_a_stuck_writer_without_native_action(tmp_path, monkeypatch):
     import claude_headless.host as module
     class Exited(BaseException):
@@ -482,7 +506,7 @@ def test_shutdown_bounds_and_names_a_stuck_writer_without_native_action(tmp_path
         host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
         notes = []
         host.sessions['stuck'] = SimpleNamespace(writer_busy=True, writes=asyncio.Queue(),
-                                                 event=lambda *args: notes.append(args))
+            process=SimpleNamespace(returncode=None, stdin=None), event=lambda *args: notes.append(args))
         monkeypatch.setattr(module, 'HOST_DRAIN_SECONDS', .01)
         monkeypatch.setattr(module.os, '_exit', exit_)
         try:
@@ -492,6 +516,36 @@ def test_shutdown_bounds_and_names_a_stuck_writer_without_native_action(tmp_path
             host.stopping = True
             with pytest.raises(RuntimeError, match='stopping'):
                 await host.dispatch({'method': 'launch', 'params': {}})
+        finally:
+            host.store.db.close()
+            os.close(host.host_lock)
+    asyncio.run(scenario())
+
+
+def test_shutdown_waits_for_transport_empty_not_only_drain_low_watermark(tmp_path, monkeypatch):
+    import claude_headless.host as module
+    class Exited(BaseException):
+        pass
+    async def scenario():
+        host = Host(tmp_path / 'state', tmp_path / 'host.sock', builder, auth)
+        sizes = iter([10, 5, 0])
+        checked = []
+        def buffered():
+            size = next(sizes)
+            checked.append(size)
+            return size
+        async def below_low_water():
+            pass  # exactly what StreamWriter.drain can do with bytes still buffered
+        def exit_(code):
+            assert checked == [10, 5, 0] and code == 0
+            raise Exited()
+        host.sessions['buffered'] = SimpleNamespace(writer_busy=False, writes=asyncio.Queue(),
+            process=SimpleNamespace(returncode=None, stdin=SimpleNamespace(
+                transport=SimpleNamespace(get_write_buffer_size=buffered), drain=below_low_water)))
+        monkeypatch.setattr(module.os, '_exit', exit_)
+        try:
+            with pytest.raises(Exited):
+                await host.drain_and_exit()
         finally:
             host.store.db.close()
             os.close(host.host_lock)

@@ -3401,7 +3401,7 @@ class Host:
     #   id=opc@Host.release_ended,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Drops an ended session's in-memory owner once its exit is fully journaled; from then on state, list, replay, raw, resolve, release, resume, reconnect and follow-up read its stored record, exactly as after a host restart.,
+    #   comment=After journaled exit and settled drains, close channel reader descriptors and drop the in-memory owner; state/list/replay/receipts/release/resume then read its stored record, exactly as after a host restart.,
     # ]
     def release_ended(self, session):
         """Host.sessions holds live owners only. A session whose process exited, whose drains settled and whose exit
@@ -4081,7 +4081,8 @@ class Host:
     # ]
     async def drain_and_exit(self):
         async def drain():
-            while any(session.writer_busy or not session.writes.empty() for session in self.sessions.values()):
+            while any(session.writer_busy or not session.writes.empty() or channels.pending_write_bytes(session.process)
+                      for session in self.sessions.values()):
                 await asyncio.sleep(.01)  # host-exit observation only; never a native deadline
             for session in list(self.sessions.values()):
                 try:
@@ -4092,10 +4093,11 @@ class Host:
             await asyncio.wait_for(drain(), HOST_DRAIN_SECONDS)
         except asyncio.TimeoutError:
             for session in list(self.sessions.values()):
-                if session.writer_busy or not session.writes.empty():
+                if session.writer_busy or not session.writes.empty() or channels.pending_write_bytes(session.process):
                     try:
                         session.event('host_write_drain_cut', {'seconds': HOST_DRAIN_SECONDS,
                             'queued': session.writes.qsize(), 'writer_busy': session.writer_busy,
+                            'buffered_bytes': channels.pending_write_bytes(session.process),
                             'effects': 'stdin intent retained; possible torn frame, never replayed'})
                     except Exception:
                         pass  # full storage cannot keep the host alive or provoke a native action
