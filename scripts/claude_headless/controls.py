@@ -824,7 +824,7 @@ def resolve_readback(session, readback, *, request_id=None, source='readback'):
                     'effective': effective}
         return {**open_unverified(session, pending_id, readback, unknown, source=f'readback:{source}'),
                 'requested': requested, 'effective': effective}
-    if session.record.get('setting_control_state') == 'pending':
+    if session.record.get('setting_control_state') == 'pending' or record.get('status') == 'pending':
         _block_setting(session, pending_id, 'uncertain', disclosure=(
             f'native readback {_readback_values(readback)} differs from requested {requested} and no '
             'native setter reply was observed; the setter may still be in flight'),
