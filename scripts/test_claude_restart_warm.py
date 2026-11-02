@@ -304,4 +304,15 @@ def test_cancelled_warm_gate_has_no_effects(warm):
         invoke(h, control=control)
     assert error.value.report['requested_transition'] == 'cancelled'
     assert h.starts == 0 and h.kills == []
+    text = queue.outcome_text(error.value.report, h.operation_id)
+    assert 'before any host signal' in text and 'sessions wait at their next tool call' not in text
 
+
+def test_missing_health_continuity_is_unknown_not_a_gate_or_zero(warm):
+    h = warm
+    h.warm = {'malformed': []}
+    result = invoke(h)
+    assert result['service']['state'] == 'ready' and result['warm'] is None
+    assert 'warm_counts' not in result
+    text = queue.outcome_text(result, h.operation_id)
+    assert 'WARNING: session continuity not reported' in text and '0 adopted' not in text

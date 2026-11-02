@@ -769,7 +769,6 @@ class RestartLifecycle:
         """Only the host leaves; shared continuation owns starts, readiness and recovery."""
         if self.record is None:
             self.admit(initial, [])
-        print(f'Operation {self.operation_id}; mode warm.', file=sys.stderr, flush=True)
         final = self.client.call('health')
         if (final.get('host_pid') != initial.get('host_pid') or
                 final.get('process_witness') != initial.get('process_witness')):
@@ -1631,12 +1630,16 @@ def main(argv=None) -> int:
                 raise ValueError('unknown/legacy operation: durable before-stop recipe unavailable')
             namespace = record['transition']['request']['namespace']
             warm = record['transition']['request'].get('mode') == 'warm'
+            args.warm = warm
             if args.socket_path and str(args.socket_path) != namespace['socket_path']:
                 raise ValueError('socket override differs from recorded recovery namespace')
             args.socket_path = Path(namespace['socket_path'])
         except Exception as error:
             print(json.dumps(unadmitted_receipt(operation_id, args, policy, error)))
             return ERROR_EXIT
+
+    if warm:
+        print(f'Operation {operation_id}; mode warm.', file=sys.stderr, flush=True)
 
     # Refuse bad follow-up choices BEFORE closing any idle session or signalling the host.
     if args.resume:
@@ -1659,7 +1662,8 @@ def main(argv=None) -> int:
     # stored snapshot) composes nothing: its preflight only warns.
     prepared = None
     try:
-        import claude_manager_headless as launcher
+        if not warm:
+            import claude_manager_headless as launcher
         if not args.recover and not warm:
             prepared = launcher.run_prepare(argparse.Namespace(out=None, strict=args.strict))
     except Exception as error:

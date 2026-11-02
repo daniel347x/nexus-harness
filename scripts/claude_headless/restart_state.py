@@ -165,14 +165,26 @@ def envelope(record, *, admitted=True, episode=None, public=False):
     return public_value(result) if public else result
 
 
+# @beacon[
+#   id=opc@claude_restart_warm_outcome,
+#   slice_labels=opc-basic,opc-claude-restart,
+#   kind=ast,
+#   comment=One warm operator report for command and popup: retained health ID counts and exception paths with prominent partial continuity or host-not-ready/log/same-ID recover instructions; never a Manager follow-up claim.,
+# ]
 def warm_outcome_text(result):
     """Operator words from retained health facts, never guessed continuity or a Manager turn."""
     operation_id = result['operation_id']
     service = result.get('service') or {}
     warm = result.get('warm', service.get('warm'))
+    if not isinstance(warm, dict) or not all(isinstance(warm.get(key), list) and
+            all(isinstance(sid, str) for sid in warm[key]) for key in ('adopted', 'ended', 'pipe', 'uncertain')):
+        warm = None
     commands_ = result.get('commands') or {}
     lines = []
-    if service.get('state') != 'ready':
+    if result.get('requested_transition') in ('refused', 'cancelled') and not any(
+            effect.get('kind') == 'host_signal' for effect in result.get('effects') or []):
+        lines.append('Warm restart stopped before any host signal; original host was not replaced.')
+    elif service.get('state') != 'ready':
         root = ((result.get('request') or {}).get('namespace') or {}).get('state_root')
         log = str(Path(root).expanduser() / 'service.log') if root else (
             '~/.local/state/opencode-companion/claude-headless/service.log')
@@ -189,10 +201,10 @@ def warm_outcome_text(result):
         if any(warm[key] for key in ('ended', 'pipe', 'uncertain')):
             lines.append('WARNING: partial continuity; inspect the sessions below.')
         for key, path in (
-            ('adopted', 'adopted: same process and generation; work carries on'),
-            ('ended', 'ended: normal proved-exit recovery; Managers wait for deliberate Send'),
-            ('pipe', 'pipe, interrupted: crash recovery after proved exit; Managers wait for deliberate Send'),
-            ('uncertain', 'uncertain: left untouched; inspect exact session/PID; a compatible host can adopt it')):
+            ('uncertain', 'uncertain: left untouched; inspect exact session/PID; a compatible host can adopt it'),
+            ('pipe', 'pipe, interrupted: eligible work recovers after proved exit; Managers wait for deliberate Send'),
+            ('ended', 'ended: normal proved-exit path; eligible work recovers; Managers wait for deliberate Send'),
+            ('adopted', 'adopted: same process and generation; work carries on')):
             if warm[key]:
                 lines.append(', '.join(warm[key]) + ' — ' + path)
     if result.get('finalization_pending'):
