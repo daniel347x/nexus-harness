@@ -1108,9 +1108,11 @@ async def dispatch_control(session, method, params):
 #   id=opc@mcp_control,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Issues native mcp_status or mcp_reconnect on the owned stdio control channel and awaits its exact UUID receipt without a model turn or a new deadline.,
+#   comment=Issues native mcp_status or mcp_reconnect on the owned stdio control channel, after any readback holding the control gate, and awaits its exact UUID receipt without a model turn or a new deadline.,
 # ]
 async def mcp_control(session, method, *, server=None, authority=None):
+    while getattr(session, 'collection_in_progress', False):
+        await asyncio.sleep(POLL_SECONDS)  # one readback holds the control gate; its answer ends it, not a deadline
     _require_alive(session)
     request = {'serverName': server or 'workflowy'} if method == 'mcp_reconnect' else {}
     rid = _issue_control(session, operation=method, operation_class='mcp', native_subtype=method,

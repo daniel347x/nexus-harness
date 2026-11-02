@@ -15,6 +15,9 @@ RECOVERY_TEXT = ('continue\nThe previous native turn ended or its process exited
     'effects: inspect native interrupted-tool/history receipts and actual postconditions before '
     'relying on or repeating any action. Do not replay the original input or assume rollback. '
     'Continue the authorized task only after reconciling that evidence.')
+LOSS_RECOVERY_TEXT = (RECOVERY_TEXT + ' Any background job or doorbell of this session was lost with its process: '
+    'reconcile current worker Results and PARTIALs before repeating work, and re-arm only the waits still wanted. '
+    'A "user declined" or refused tool call caused by the lost transport is not Dan\'s instruction.')
 
 
 def user_origin(origin):
@@ -503,7 +506,8 @@ class Supervisor:
         recovery = {'recovery_id': rid, 'execution_id': 'cc-' + sid, 'generation': record['generation'],
             'reason': reason, 'incident_cursor': incident['cursor'], 'source_message_uuids': mids,
             'due_at': due, 'delay_basis': basis, 'action_uuid': str(uuid.uuid4()),
-            'submitted': RECOVERY_TEXT, 'status': 'scheduled', 'original_replay': False,
+            'submitted': LOSS_RECOVERY_TEXT if reason == 'crash' else RECOVERY_TEXT,
+            'status': 'scheduled', 'original_replay': False,
             'effects': 'uncertain; inspect receipts/postconditions; never assume rollback'}
         self.store.put('recoveries', sid, recovery, rid)
         record['pending_recovery'] = rid
@@ -522,47 +526,77 @@ class Supervisor:
                 detail={'reason': 'proved process exit; the retry/background clearing events can no '
                                  'longer arrive, so the stale markers are dropped, not blocking',
                         'cleared': stale})
-        if session.pending and session.record.get('retention_gap'):
+        self.proved_loss(session.record, cursor, sorted(session.pending), stale, 'proved_exit', session.update)
+
+    # @beacon[
+    #   id=opc@Supervisor.proved_loss,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=The one classifier of a proved process loss, for a live or adopted exit, a reconstruction that found it dead and a late orphan: retention gap, quota halt, interrupt, crash recovery of pending input and startup failure, plus one recovery with no inputs for a non-Manager's lost background job or wake. Exit details stay recorded null when unknown and decide nothing.,
+    # ]
+    def proved_loss(self, record, cursor, pending, stale, basis, save=None):
+        """What a proved loss of this generation's process owes. ``pending`` is its unanswered input, ``stale`` the
+        markers clear_stale_native_markers returned, taken before they were cleared, and ``basis`` the delay basis of
+        any recovery. ``save`` writes record fields (a live session's update); ``cursor`` is None when a reconstruction
+        found the process gone, so there is no exit of its own to judge. Repeated reconstruction cannot make a second
+        recovery: the background incident's key is stable per lost generation and a recovery is keyed by its incident."""
+        def recorded(**values):
+            record.update(values)
+            self.store.put('sessions', record['native_uuid'], record)
+        save = save or recorded
+        exit_detail = {'exit_code': record.get('exit_code'),
+                       **({'exit_code_unknown': True} if record.get('exit_code_unknown') else {})}
+        if pending and record.get('retention_gap'):
             # Output was lost while storage failed: a result may have answered these inputs unseen, so a
             # generic `continue` is not judged here. Inspect, then release or follow up.
-            self.incident(session.record, 'reconciliation_uncertain', 'escalate', cursor, sorted(session.pending),
+            self.incident(record, 'reconciliation_uncertain', 'escalate', cursor, pending,
                 {'reason': 'proved exit after a durability gap; a result may have been lost, no automatic continue',
-                 'retention_gap': session.record['retention_gap']}, True)
+                 'retention_gap': record['retention_gap']}, True)
             return
-        halt = quota_halt_active(session.record)
+        halt = quota_halt_active(record)
         if halt and halt.get('status') != 'closed':
-            session.update(quota_halt={**halt, 'status': 'closed', 'closed_at': self.clock(),
-                                       'exit_code': session.process.returncode})
-        if session.pending and halt:
+            save(quota_halt={**halt, 'status': 'closed', 'closed_at': self.clock(), **exit_detail})
+        if pending and halt:
             # Halted for a usage limit: its unanswered inputs wait for the operator, never for a crash recovery.
-            self.incident(session.record, 'quota_halt_missing_result', 'escalate', cursor, sorted(session.pending),
+            self.incident(record, 'quota_halt_missing_result', 'escalate', cursor, pending,
                 {'effects': 'uncertain; usage-limit halt: no automatic continue', 'authority': halt.get('authority')},
                 True)
             return
-        if session.pending:
-            if session.record.get('interrupt_authorized'):
-                self.incident(session.record, 'interrupted_missing_result', 'escalate', cursor,
-                    sorted(session.pending), {'effects': 'uncertain; explicit interrupt never auto-continues'}, True)
+        lost = bool(stale.get('background_unsettled') or stale.get('background_tasks'))
+        wake = bool(stale.get('native_wake_pending') or record.get('primary_turn_open') is True)
+        if pending:
+            if record.get('interrupt_authorized'):
+                self.incident(record, 'interrupted_missing_result', 'escalate', cursor, pending,
+                              {'effects': 'uncertain; explicit interrupt never auto-continues'}, True)
                 return
-            incident = self.incident(session.record, 'crash_missing_result', 'resume_same_uuid', cursor,
-                sorted(session.pending), {'exit_code': session.process.returncode, 'effects': 'uncertain'})
-            if not session.record.get('initialized') or session.record.get('state_before_exit') == 'launch_blocked':
-                self.incident(session.record, 'startup_failure', 'alert_no_retry', cursor,
-                              sorted(session.pending), attention=True)
+            incident = self.incident(record, 'crash_missing_result', 'resume_same_uuid', cursor, pending,
+                                     {**exit_detail, 'effects': 'uncertain', 'basis': basis})
+            if (not record.get('initialized') or not record.get('process_witness')
+                    or record.get('state_before_exit') == 'launch_blocked'):
+                self.incident(record, 'startup_failure', 'alert_no_retry', cursor, pending, attention=True)
                 return
-            self.schedule(session.record, incident, 'crash', sorted(session.pending), self.clock(), 'proved_exit')
-        elif stale.get('background_unsettled') or stale.get('background_tasks'):
+            self.schedule(record, incident, 'crash', pending, self.clock(), basis)
+        elif ((lost or wake) and record.get('role') != 'Manager' and not record.get('close_reason')
+                and not record.get('interrupt_authorized') and record.get('initialized')
+                and record.get('process_witness')):
+            # Every Conductor on a doorbell: its turn closed, so nothing was pending when its process was lost.
+            incident = self.incident(record, 'background_lost', 'resume_same_uuid', cursor, detail={
+                'background_tasks': stale.get('background_tasks'), 'native_wake_pending': bool(stale.get('native_wake_pending')),
+                'wake_turn_open': record.get('primary_turn_open') is True, **exit_detail, 'effects': 'uncertain',
+                'basis': basis}, key=f"background-lost-{record['generation']}")
+            self.schedule(record, incident, 'crash', [], self.clock(), basis)
+        elif cursor and lost:
             # A child task may outlive the CLI; that observation stays visible evidence, never a
             # lockout: the stale markers are already cleared above.
-            self.incident(session.record, 'background_exit_unknown', 'retain', cursor,
+            self.incident(record, 'background_exit_unknown', 'retain', cursor,
                 detail={'background_tasks': stale.get('background_tasks'),
                         'reason': 'proved process exit with background tasks unsettled; stale markers '
                                   'cleared, child exit/effects require review'})
-        elif (session.process.returncode and not session.record.get('last_result_cursor')
-                and session.record.get('close_reason') != 'restart_process_stop'):
+        elif (cursor and record.get('exit_code') and not record.get('last_result_cursor')
+                and record.get('close_reason') != 'restart_process_stop'):
             # A guarded restart's proved stop (collection.settle_for_restart) is no startup failure.
-            self.incident(session.record, 'startup_failure', 'alert_no_retry', session.record.get('last_stderr_cursor') or cursor,
-                          detail={'exit_code': session.process.returncode}, attention=True)
+            self.incident(record, 'startup_failure', 'alert_no_retry', record.get('last_stderr_cursor') or cursor,
+                          detail=exit_detail, attention=True)
 
     # @beacon[
     #   id=opc@Supervisor.run,

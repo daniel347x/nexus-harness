@@ -157,6 +157,34 @@ class WorkflowyInvocations:
         self.calls = {}
         self.capability = {}
 
+    # @beacon[
+    #   id=opc@WorkflowyInvocations.restore,
+    #   slice_labels=opc-claude-seats,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Rebuilds an adopted generation's calls from immutable permission rows and committed outcome events, signature back to a tuple and adoption derived from a repeated key, so an unresolved identical reissue recovers the same key and never becomes a fresh or unkeyed write.,
+    # ]
+    def restore(self, rows, outcomes):
+        """An adopted generation's calls, from what was committed. ``rows`` are its permission bodies in request
+        order, ``outcomes`` its workflowy_invocation_outcome details in event order. JSON gives ``signature`` back as
+        a list and prepare() compares tuples: left a list, an unresolved reissue would silently mint a fresh key."""
+        for body in rows:
+            row = body.get('workflowy_invocation')
+            if row:
+                row = {**row, 'signature': tuple(row['signature'])}
+                self.calls[(row['signature'][0], row['tool_use_id'])] = row
+        for outcome in outcomes:
+            for row in self.calls.values():
+                if (row['tool_use_id'], row['invocation_id']) == (outcome.get('tool_use_id'), outcome.get('invocation_id')):
+                    row['state'] = outcome['state']
+                    if outcome.get('retry_after'):
+                        row['retry_after'] = outcome['retry_after']
+        # prepare() marks the older row when a reissue takes its key; the row itself was immutable by then.
+        newest = {}
+        for row in self.calls.values():
+            if row['invocation_id'] in newest:
+                newest[row['invocation_id']]['state'] = 'adopted'
+            newest[row['invocation_id']] = row
+
     def prepare(self, request, input_raw):
         tool_id = request.get('tool_use_id')
         if not isinstance(tool_id, str):
