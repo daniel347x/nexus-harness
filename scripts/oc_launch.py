@@ -41,6 +41,10 @@ the catalog): its agent does not supply one. So --model is required, always, and
 The session runs as the `conductor` agent (agents/agent/conductor.md, Manager-Session-149): its body replaces
 OpenCode's built-in coding prompt, and ~/AGENTS.md follows it as for every worker.
 An uncertain create or send is inspected and reported, never blindly retried ([ap:O2QNOF] §6).
+The session that reads and reserves is closed before the Conductor is created; the bind (bind_row) writes on a fresh
+Workflowy session and reads it back, and a dropped connection or a lost reply gets ONE more fresh session that reads
+first (a bound row is success, an edit that landed is never made twice). A bind that still fails prints the one way
+to finish: a Claude Conductor's re-run of the same command binds it; an OpenCode one is bound by hand.
 
 CLAUDE CONDUCTOR (overnight build U2a, plan [ap:0OP1FK]). An `anthropic/*` --model (decision D1; the switch
 OC_CLAUDE_BACKEND=opencode sends it back to OpenCode) seats the Conductor on CLAUDE CODE, Dan's Max subscription, through
@@ -58,17 +62,23 @@ Conductor as Claude, under a new number and a new id. A crash of a Claude Conduc
 same id resumes, and the row stays bound to it. Every registry read goes through oc_binding.row_binding: a reservation
 is a row with no binding of either kind; a busy or recovering Claude Conductor (or one whose host does not answer)
 refuses a second launch exactly as a busy OpenCode one does (--force overrides); title clashes are checked against
-the host's labels too.
+the host's labels too. A reservation whose Conductor an earlier attempt created and ignited on the host (labels: this
+program, this registry number; the same model and level; its ignition accepted) is ADOPTED by a re-run: nothing is
+created, sent or quota-checked, only the binding is written (earlier_conductor). Any other labelled session for the
+row stays OUT OF SYNC. A re-run never starts a second Conductor.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import re
+import shlex
 import sys
 from pathlib import Path
+from typing import Callable
 
 from oc_common import (
     IGNITION_ROOT,
@@ -267,6 +277,125 @@ def claude_busy_rows(rows: list[dict], records: dict | None, me_id: str | None) 
     return busy, unknown
 
 
+# @beacon[
+#   id=oc-launch@earlier_conductor,
+#   slice_labels=opc-claude-seats,
+#   kind=ast,
+#   comment=The Claude Conductor an earlier attempt started for this reservation (host labels: program core and registry number; conductor kind), and why a re-run must not bind it: role, program, model, level, an accepted ignition. No problems = run() adopts it (binds, never a second Conductor); otherwise OUT OF SYNC.,
+# ]
+def earlier_conductor(records: dict | None, *, program: str, n: int, model_id: str,
+                      variant: str) -> tuple[dict | None, list[str]]:
+    """(record, problems): the one host session labelled as this program's Conductor for row n, and why a re-run may not
+    bind it (none = it may). An attempt that created and ignited it but could not write the binding left exactly this.
+    Matched by label, case-insensitively, so a lowercase handle cannot miss it as the title glance would."""
+    core = (ap_core(program) or "").upper()
+    mine = [r for r in (records or {}).values()
+            if str((r.get("labels") or {}).get("program_core") or "").upper() == core
+            and (r.get("labels") or {}).get("registry_n") == int(n)
+            and conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
+    if len(mine) != 1:
+        return None, ([f"{len(mine)} Claude sessions are labelled as row -{int(n):03d}'s Conductor"] if mine else [])
+    rec = mine[0]
+    problems = [what for what, ok in (
+        (f"its role is {rec.get('role')!r}", rec.get("role") == "conductor"),
+        (f"it was launched for {rec.get('program')!r}", (ap_core(str(rec.get("program") or "")) or "").upper() == core),
+        (f"its model is {rec.get('requested_model')!r}, not {model_id!r}", rec.get("requested_model") == model_id),
+        (f"its level is {rec.get('requested_effort')!r}, not {variant!r}", rec.get("requested_effort") == variant),
+        ("no ignition was ever accepted", bool(rec.get("last_input_uuid") or rec.get("last_input_at")))) if not ok]
+    return rec, problems
+
+
+def row_bind_state(note: str, n: int, sid: str) -> tuple[str, object]:
+    """Row n in a live root note: ("bound", None) to sid · ("other", why) bound elsewhere · ("reserved", (its exact
+    null sid line, the row indent)) · ("missing", why) when the row or a unique null sid line is not there."""
+    _, rows = registry_from_note(note)
+    row = next((r for r in rows if int(r.get("number") or 0) == int(n)), None)
+    if row is None:
+        return "missing", f"row -{int(n):03d} is not in the registry"
+    if row_binding(row):
+        if row_session_id(row) == sid:
+            return "bound", None
+        return "other", f"row -{int(n):03d} is already bound to {row_session_id(row)} — someone else wrote it"
+    # the sid line may carry a trailing comment (a hand-reserved row does); match the whole line
+    hits = list(re.finditer(rf"- number: {int(n)}\n([ \t]*)opencode_session_id:[ \t]*null[^\n]*", note))
+    if len(hits) != 1:
+        return "missing", f"row -{int(n):03d}'s null sid line was found {len(hits)} times"
+    indent = hits[0].group(1)
+    return "reserved", (hits[0].group(0), indent[:-2] if len(indent) >= 2 else indent)
+
+
+def transport_problem(error: BaseException) -> str:
+    """One line naming a failed Workflowy session's innermost exception (task groups wrap it)."""
+    while isinstance(error, BaseExceptionGroup) and error.exceptions:
+        error = error.exceptions[0]
+    detail = " ".join(str(error).split())[:200]
+    return f"{type(error).__name__}: {detail}" if detail else type(error).__name__
+
+
+BIND_ATTEMPTS = 2
+
+
+# @beacon[
+#   id=oc-launch@bind_row,
+#   slice_labels=opc-basic,opc-claude-seats,
+#   kind=ast,
+#   comment=The registry bind, idempotent: each attempt opens a FRESH Workflowy session, reads the root, binds only a still-null sid line and reads it back; a dropped connection or lost reply gets one more attempt that reads first, so a landed edit is never repeated and another binding is never overwritten.,
+# ]
+async def bind_row(program: str, n: int, sid: str, compose: Callable[[str], str], *,
+                   attempts: int = BIND_ATTEMPTS) -> tuple[bool, str, str]:
+    """Bind sid into row n (compose(row_indent) is the replacement for the null sid line) → (bound, the last root
+    note read, why not). No Workflowy session is held across the launch: the daemon may have dropped any connection
+    kept open over the create-and-ignite wait (the 2026-11-01 seal build's bind died on httpx2.ReadError)."""
+    why = ""
+    for attempt in range(1, attempts + 1):
+        try:
+            async with Workflowy() as wf:
+                _, note = await wf.read_note(program)
+                state, found = row_bind_state(note, n, sid)
+                if state == "bound":
+                    return True, note, ""
+                if state != "reserved":
+                    return False, note, str(found)
+                search, row_indent = found
+                reply = await wf.call("node", "edit", {"node_handle": program, "note_search": search,
+                                                       "note_replace": compose(row_indent)})
+                j = note_json(reply)
+                if j and j.get("success") is False:
+                    why = f"the edit was refused: {json.dumps(j.get('error'))[:300]}"
+                else:
+                    _, note = await wf.read_note(program)
+                    if row_bind_state(note, n, sid)[0] == "bound":
+                        return True, note, ""
+                    why = "the readback does not show the binding"
+        except Exception as error:  # noqa: BLE001 — a dropped connection or a lost reply: read again, never resend blind
+            why = f"Workflowy transport error ({transport_problem(error)})"
+        if attempt < attempts:
+            print(f"⚠️  binding row -{int(n):03d} failed: {why} — once more on a fresh Workflowy session (it reads "
+                  "first, so an edit that landed is never made twice)", flush=True)
+    return False, "", why
+
+
+def rerun_command(args: argparse.Namespace) -> str:
+    """The exact command that finishes a launch whose Claude Conductor exists unbound: run() adopts and binds it."""
+    parts = ["bash", str(Path(__file__).resolve().parent / "oc.sh"), "launch", args.program]
+    if args.self_resume:
+        parts.append("--self-resume")
+    else:
+        parts += ["--resume" if args.resume else "--seeded", "--authority", args.authority, "--model", args.model]
+    if args.variant:
+        parts += ["--variant", args.variant]
+    for brief in args.brief or []:
+        parts += ["--brief", brief]
+    for flag, value in (("--name", args.name), ("--target", args.target), ("--purpose", getattr(args, "purpose", None))):
+        if value not in (None, ""):
+            parts += [flag, str(value)]
+    for owed in getattr(args, "owed", None) or []:
+        parts += ["--owed", owed]
+    parts += [flag for flag, on in (("--quick", args.quick), ("--human-present", args.human_present),
+                                    ("--force", args.force)) if on]
+    return shlex.join(parts)
+
+
 _CC_ID = re.compile(r"cc-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
@@ -339,11 +468,12 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend; before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints; registry/title/one-active/ignition rules stay unchanged.,
+#   comment=Seat either Conductor backend; before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints. The reading session closes before the create-and-ignite wait; the bind runs on fresh sessions (bind_row) and a failed one prints the one way to finish; a reservation whose Claude Conductor an earlier attempt created and ignited is adopted (bound, never a second). Registry/title/one-active/ignition rules stay unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind; validate/card only the unclaimed first full seeded birth,
-    and stamp the local resume only after a successful resume/self-resume bind."""
+    and stamp the local resume only after a successful resume/self-resume bind. A reservation whose Claude Conductor
+    an earlier attempt created and ignited is adopted: bound, nothing created or sent."""
     program = args.program
     core = ap_core(program)
     if not core:
@@ -371,7 +501,10 @@ async def run(args: argparse.Namespace) -> int:
     status_ok, status = oc_status() if oc_down is None else (False, {})
 
     # ---- 1. read the root LIVE; NNN = max+1
-    async with Workflowy() as wf:
+    async with contextlib.AsyncExitStack() as reading:
+        # The reading session: closed before the Conductor is created, so no Workflowy connection is held across the
+        # create-and-ignite wait; the bind opens its own (bind_row).
+        wf = await reading.enter_async_context(Workflowy())
         root_name, root_note = await wf.read_note(program)
         iface, rows = registry_from_note(root_note)
         if iface is None:
@@ -470,6 +603,7 @@ async def run(args: argparse.Namespace) -> int:
             raise SystemExit(oc_backend.report(e, sys.stdout)) from None
         choice = composed = host = None
         records: dict | None = None
+        earlier, earlier_problems = None, []   # this reservation's Conductor, started by an earlier attempt (adopted)
         if backend == "claude":
             # Everything a Claude launch needs is checked BEFORE a row is reserved: the level, the composed prompt
             # (doctrine drift warns loudly and goes ahead), a usable host and the Max quota guard (a dry run reports
@@ -482,9 +616,13 @@ async def run(args: argparse.Namespace) -> int:
                 except ValueError as e:
                     raise oc_backend.SeatError(f"❌ {e}") from None
                 host, records, _ = claude_records(None, required=True)
+                if reservations:
+                    earlier, earlier_problems = earlier_conductor(records, program=program, n=candidate_n,
+                                                                  model_id=choice["model"], variant=choice["effort"])
                 try:
-                    oc_backend.quota_guard(host, role="conductor", records=list(records.values()),
-                                           actual_launch=None if args.dry_run else {"program": program})
+                    if earlier is None or earlier_problems:   # binding an earlier attempt's Conductor launches nothing
+                        oc_backend.quota_guard(host, role="conductor", records=list(records.values()),
+                                               actual_launch=None if args.dry_run else {"program": program})
                 except oc_backend.SeatError as e:
                     if not args.dry_run:
                         raise
@@ -560,6 +698,17 @@ async def run(args: argparse.Namespace) -> int:
         cc_clash = [r for r in (records or {}).values()
                     if str((r.get("labels") or {}).get("title") or "").startswith(title_prefix)
                     and conductor_like((r.get("labels") or {}).get("kind"), r.get("role"))]
+        # An earlier attempt created and ignited this reservation's Conductor but never bound it: bind it (ADOPT),
+        # never a second one. One the re-run cannot bind (another model or level, never ignited …) is OUT OF SYNC.
+        adopting: dict | None = None
+        if adopt is not None and n == candidate_n and (earlier is not None or earlier_problems):
+            if earlier is None or earlier_problems:
+                print(f"❌ {(earlier or {}).get('execution_id') or 'the Claude host'}: labelled as row -{n:03d}'s "
+                      f"Conductor, and a re-run cannot bind it: {'; '.join(earlier_problems)}")
+                raise SystemExit("registry and the Claude host are OUT OF SYNC — settle it with Dan before launching; "
+                                 "nothing written")
+            adopting = earlier
+            cc_clash = [r for r in cc_clash if r.get("execution_id") != earlier.get("execution_id")]
         if cc_clash:
             for r in cc_clash:
                 print(f"❌ a Claude Code session already carries {title_prefix}: {r.get('execution_id')}  "
@@ -632,6 +781,10 @@ async def run(args: argparse.Namespace) -> int:
                   f"{composed['prompt_sha256'][:16]} · sources " + ", ".join(Path(s['path']).name for s in composed['sources']))
         if me is not None:
             print(f"  SELF-RESUME: predecessor row -{int(me.get('number') or 0):03d} ({me_id}) is the caller; it will be marked stopped · handed off after the bind")
+        if adopting is not None:
+            print(f"  ADOPTING {adopting['execution_id']}: an earlier attempt created and ignited row -{n:03d}'s Conductor "
+                  f"(host labels: this program, row {n}; model {model_id}, level {args.variant}) and never bound it — "
+                  "nothing is created or sent; this run only binds it")
         if qp:
             print(f"  authority: {args.authority}   QUICK PROGRAM: the Conductor follows {QUICK_PAGE}; job {quick_job or '(not named in policy.job)'}")
         else:
@@ -703,7 +856,25 @@ async def run(args: argparse.Namespace) -> int:
             await write_birth(wf, f'[ap:{core.upper()}]', purpose=args.purpose, owed=getattr(args, 'owed', None),
                               by=launched_by() or 'Manager launch', kind='full')
 
-        if backend == "claude":
+        # The reading session closes here: nothing below holds a Workflowy connection across the create-and-ignite
+        # wait, and the bind opens a fresh one (bind_row).
+        try:
+            await reading.aclose()
+        except Exception:  # noqa: BLE001 — closing the read-only session never decides a launch
+            pass
+
+        if backend == "claude" and adopting is not None:
+            # ---- 3–4 already done by an earlier attempt (earlier_conductor checked the labels, model, level and the
+            # accepted ignition); only the binding is owed.
+            sid = adopting["execution_id"]
+            mid = f"message {adopting.get('last_input_uuid') or '(sent by the earlier attempt)'}"
+            delivery, landed = "accepted by an earlier attempt", True
+            try:
+                st = oc_claude.status(sid, host=host)["phase"]
+            except oc_backend.SeatError:
+                st = "unknown"
+            print(f"ADOPTED {sid}: created and ignited by an earlier attempt · status: {st}")
+        elif backend == "claude":
             # ---- 3–4 (Claude Code). The id is preallocated; the host launches role `conductor` with immutable labels;
             # the launch record is verified (title, role, model, level, program) BEFORE the ignition is sent, as the
             # OpenCode path verifies by GET before it prompts; the host reads the model and level back before its send;
@@ -800,32 +971,39 @@ async def run(args: argparse.Namespace) -> int:
             st = st_now.get(sid, "idle")
             print(f"ignition {delivery}: {detail} · status: {st}")
 
-        # the sid line may carry a trailing comment (a hand-reserved row does); match the whole line
-        bind_re = re.compile(rf"- number: {n}\n([ \t]*)opencode_session_id:[ \t]*null[^\n]*")
-        bind_hits = list(bind_re.finditer(note_after))
-        if len(bind_hits) != 1:
-            print(f"❌ could not locate row -{n:03d}'s sid line uniquely for binding ({len(bind_hits)} hits) — bind {sid} by hand")
-            return 1
-        bind_search = bind_hits[0].group(0)
-        row_indent = bind_hits[0].group(1)[:-2] if len(bind_hits[0].group(1)) >= 2 else bind_hits[0].group(1)
+        # ---- the bind: a fresh Workflowy session, read first, one more fresh attempt on a dropped connection (bind_row)
         if backend == "claude":
-            bind_replace = claude_binding(n, row_indent, sid, delivery, f"{provider}/{model_id}", args.variant)
+            def compose(row_indent: str) -> str:
+                return claude_binding(n, row_indent, sid, delivery, f"{provider}/{model_id}", args.variant)
         else:
-            bind_replace = (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
-                            f"# bound by oc_launch.py {today()} · title and model verified by GET · ignition {delivery}"
-                            f" · model {provider}/{model_id}"
-                            f"{(' variant ' + args.variant) if args.variant else ''}")
-        reply = await wf.call("node", "edit", {"node_handle": program, "note_search": bind_search, "note_replace": bind_replace})
-        j = note_json(reply)
-        if j and j.get("success") is False:
-            print(f"❌ binding the sid failed: {json.dumps(j.get('error'))[:400]} — bind {sid} into row -{n:03d} by hand")
-            return 1
-        _, note_final = await wf.read_note(program)
-        _, rows_final = registry_from_note(note_final)
-        bound = next((r for r in rows_final if int(r.get("number") or 0) == n and row_session_id(r) == sid), None)
+            def compose(row_indent: str) -> str:
+                return (f"- number: {n}\n{row_indent}  opencode_session_id: {json.dumps(sid)}   "
+                        f"# bound by oc_launch.py {today()} · title and model verified by GET · ignition {delivery}"
+                        f" · model {provider}/{model_id}"
+                        f"{(' variant ' + args.variant) if args.variant else ''}")
+        bound, note_final, why = await bind_row(program, n, sid, compose)
         bind_field = "execution {backend: claude}" if backend == "claude" else "opencode_session_id"
-        print(("✅ bound" if bound else "❌ bind readback FAILED") + f": row -{n:03d}.{bind_field} = {sid}")
-        if bound and args.resume:
+        if not bound:
+            state = row_bind_state(note_final, n, sid)[0] if note_final else "unknown"
+            print(f"❌ bind FAILED: row -{n:03d}.{bind_field} is not {sid}: {why}")
+            if state == "other":
+                print("   inspect the root note: nothing more is written")
+            elif state == "missing":
+                print(f"   bind {sid} into row -{n:03d} by hand")
+            elif backend == "claude":
+                print(f"   {sid} is created and ignited. The one way to finish, once Workflowy answers: run this same "
+                      "command again; it binds this Conductor (checked on the host) and never starts a second one:\n"
+                      f"   {rerun_command(args)}")
+            else:
+                reserved = row_bind_state(note_after, n, sid)
+                line = reserved[1][0].split("\n", 1)[-1].strip() if reserved[0] == "reserved" else "opencode_session_id: null"
+                print(f"   {sid} is created and ignited. The one way to finish: bind it by hand, one node.edit of "
+                      f"{program}'s root note, row -{n:03d}: replace\n     {line}\n   with\n"
+                      f"     {compose('').split(chr(10), 1)[-1].strip()}\n"
+                      "   (a re-run refuses as OUT OF SYNC: this session already carries the row's title)")
+            return 1
+        print(f"✅ bound: row -{n:03d}.{bind_field} = {sid}")
+        if args.resume:
             resume_card(f'[ap:{core.upper()}]')
 
         # ---- 5. self-resume: mark the predecessor row handed off (the caller owns its own row — [ap:O2QNOF] §3)
@@ -836,8 +1014,13 @@ async def run(args: argparse.Namespace) -> int:
             if mrow and f"- number: {me_n}\n" in mrow.group(0):
                 old = mrow.group(0)
                 new = mrow.group(1) + mrow.group(2) + f"state: stopped     # handed off to -{n:03d} by self-resume {today()} (context threshold)"
-                reply = await wf.call("node", "edit", {"node_handle": program, "note_search": old, "note_replace": new})
-                j = note_json(reply)
+                try:
+                    async with Workflowy() as wf_mark:   # fresh, like the bind's
+                        reply = await wf_mark.call("node", "edit", {"node_handle": program, "note_search": old,
+                                                                    "note_replace": new})
+                    j = note_json(reply)
+                except Exception as error:  # noqa: BLE001 — the successor is bound; this mark only warns
+                    j = {"success": False, "error": f"Workflowy transport error ({transport_problem(error)})"}
                 if j and j.get("success") is False:
                     print(f"⚠️ could not mark predecessor row -{me_n:03d} stopped: {json.dumps(j.get('error'))[:200]} — note it in ConductorState")
                 else:
@@ -853,9 +1036,9 @@ async def run(args: argparse.Namespace) -> int:
     print(f"  ignition {mid}: {delivery}" + ("" if landed else " ⚠️ NOT confirmed") + f" · status: {st}")
     if backend == "claude":
         print(f"  backend: Claude Code on Max · id {sid} · watch: oc.sh seat wait {sid} --max 540 · oc.sh seat info {sid}")
-    print(f"  bound: {bind_field} written {today()}" + ("" if bound else "  ⚠️ readback failed — check the root note"))
+    print(f"  bound: {bind_field} written {today()}")
     print(RULE)
-    return 0 if bound else 1
+    return 0
 
 
 def main() -> None:
