@@ -203,7 +203,8 @@ def recovery_escalations(store, record, recovery):
 
 
 def escalation(record, category):
-    target = ('Dan' if record.get('role') == 'Manager' or category in ('auth', 'financial_entitlement', 'quota_halt')
+    """Human-owned auth/quota/transport qualification alerts go to Dan; task-specific alerts keep their owner."""
+    target = ('Dan' if record.get('role') == 'Manager' or category in ('auth', 'financial_entitlement', 'quota_halt', 'stdio_probe_failed')
               else 'owning_conductor')
     return {'status': 'pending', 'target': target,
             'owning_conductor': record.get('owning_conductor'), 'parent': record.get('parent'),

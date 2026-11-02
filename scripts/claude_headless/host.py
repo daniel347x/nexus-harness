@@ -31,6 +31,7 @@ from .root_search import judge as judge_root_search
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
 from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
 from . import adoption, channels
+from .stdio_probe import probe as stdio_probe_check, PROBE_BUDGET_SECONDS as STDIO_PROBE_BUDGET_SECONDS
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -1997,12 +1998,12 @@ class Host:
     #   id=opc@Host.__init__,
     #   slice_labels=opc-basic,opc-rows,
     #   kind=ast,
-    #   comment=Open/reconstruct the exclusive Store and committed row seeds, keep proof-injected channels inert by default and retain tail/shutdown and account-admission state; recover frozen retirements without binding early.,
+    #   comment=Open/reconstruct the exclusive Store and row seeds, retain an in-memory automatic binary stdio proof (test builders/auth checks stay on pipes unless injected) and tail/shutdown/account state; recover frozen retirements without binding early.,
     # ]
     def __init__(self, root=STATE_ROOT, socket_path=SOCKET_PATH, launch_builder=None, auth_check=None,
                  clock=time.time, silence_threshold=600, monotonic=time.monotonic,
                  collection_threshold=10800, collection_cadence=180, host_lock_fd=None,
-                 operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None):
+                 operation_id=None, start_token=None, ready_probe=None, fork_probe=None, stdio_proof=None, stdio_probe=None):
         import math
         if (not math.isfinite(collection_threshold) or collection_threshold < 0 or
                 not math.isfinite(collection_cadence) or collection_cadence <= 0):
@@ -2031,7 +2032,10 @@ class Host:
         self.startup.update(self.store.startup_timings)
         self.store.cached_sessions()  # the record cache list/orphan recheck/quota wake read: filled once, at open
         self.sessions = {}
-        self.stdio_proof = stdio_proof  # C4-P supplies the automatic proof; absent means today's pipes
+        self.stdio_proof = stdio_proof
+        self.stdio_probe = stdio_probe or (None if auth_check or launch_builder or stdio_proof is not None
+                                          else stdio_probe_check)
+        self.stdio_warned = set()  # warning dedupe only; launch verdicts are never read from Store
         self.stopping, self.shutdown_task = False, None
         self.channel_tail_task = None
         self.disk_full_sessions = set()  # only sessions this host's zero-space tick flipped
@@ -2878,7 +2882,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture one account through unchanged launch/fork/resume and Workflowy proofs; an injected stdio proof selects plain-Popen kernel channels, with pre-spawn setup fallback to pipes. Persist lane before spawn and witness before input; production stays pipes until its automatic proof is installed.,
+    #   comment=Capture one account through unchanged launch/fork/resume and Workflowy proofs; automatically prove changed binary identity before choosing kernel channels, with warning-only pipe fallback. Persist this generation's fixed lane before spawn and witness before input; tests retain their injected proof or pipes.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -2986,6 +2990,7 @@ class Host:
                         raise ValueError('resume cannot change execution labels')
                     labels = old.get('labels')
                 auth = await self.auth_check() if self.auth_check else await subscription_preflight(account)
+                stdio = await self.prove_stdio()
                 fork_proof = await self.prove_fork_notice() if base is not None or (old or {}).get('forked_from') else None
                 if self.stopping:
                     raise RuntimeError('host stopping; launch not admitted')
@@ -3097,10 +3102,10 @@ class Host:
                     # keeps its stored profile, which may predate it). The root-search guard reads it.
                     'glob_honours_gitignore': ((spec.get('profile') or {}).get('env') or {}).get(
                         GLOB_IGNORE_ENV) == 'false', **fork_fields}
-                if (self.stdio_proof or {}).get('ok'):
+                if (stdio or {}).get('ok'):
                     record['channels'] = 1
-                elif self.stdio_proof is not None:
-                    record['channels_off_reason'] = self.stdio_proof.get('reason') or 'stdio proof unavailable'
+                elif stdio is not None:
+                    record['channels_off_reason'] = stdio.get('reason') or 'stdio proof unavailable'
                 self.store.put('sessions', sid, record)
                 with self.store.batch():
                     self.store.mark_task_inputs_complete(sid, generation)
@@ -3127,6 +3132,7 @@ class Host:
                 record['root_search_hook'] = fresh_root_search_witness(record['generation'])
                 record['initialize_request_id'] = session.control('initialize', {'hooks': INITIALIZE_HOOKS})['request_id']
                 session.update()
+                self.warn_stdio(record, stdio)
                 return record
             except BaseException as error:
                 if process is None:
@@ -3171,6 +3177,54 @@ class Host:
         if identity is None or (self.fork_notice_proof or {}).get('identity') != identity:
             self.fork_notice_proof = {**await self.fork_probe(CLI), 'identity': identity}
         return self.fork_notice_proof
+
+    # @beacon[
+    #   id=opc@Host.prove_stdio,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Under the existing launch lock, compare binary_identity before every generation and prove only a changed target; keep the bounded verdict in memory, including unavailable identity, and convert every failed/slow/unavailable check to pipe fallback, never a launch refusal or version rule.,
+    # ]
+    async def prove_stdio(self):
+        """One memory-only proof per binary identity per host; synthetic hosts keep their injected proof or pipes."""
+        if self.stdio_probe is None:
+            return self.stdio_proof
+        from .launch import CLI
+        try:
+            identity = binary_identity(CLI)
+        except Exception:
+            identity = None
+        if self.stdio_proof is None or self.stdio_proof.get('identity') != identity:
+            try:
+                verdict = await asyncio.wait_for(self.stdio_probe(CLI), STDIO_PROBE_BUDGET_SECONDS)
+                if not isinstance(verdict, dict) or type(verdict.get('ok')) is not bool:
+                    raise ValueError('stdio check did not return a verdict')
+                ok = verdict['ok']
+                reason = None if ok else (verdict.get('reason') or 'stdio proof unavailable')
+                if not ok and not isinstance(reason, str):
+                    reason = 'stdio check returned an unavailable reason'
+            except asyncio.TimeoutError:
+                ok, reason = False, f'its stdio check did not finish in {STDIO_PROBE_BUDGET_SECONDS:g} s'
+            except Exception as error:
+                ok, reason = False, f'its stdio check could not run ({type(error).__name__})'
+            self.stdio_proof = {'ok': ok, 'reason': reason, 'identity': identity}
+        return self.stdio_proof
+
+    def warn_stdio(self, record, proof):
+        """One existing nonblocking incident per failed binary identity, addressed to Dan, never a launch gate."""
+        if proof is None or proof.get('ok'):
+            return
+        try:
+            key = 'stdio-probe-' + hashlib.sha256(json.dumps(proof.get('identity')).encode()).hexdigest()
+            if key in self.stdio_warned:
+                return
+            # Existing incident rows dedupe the alert across hosts too; they never authorize a launch verdict.
+            if not self.store.db.execute('SELECT 1 FROM incidents WHERE rid=? LIMIT 1', (key,)).fetchone():
+                self.supervisor.incident(record, 'stdio_probe_failed', 'escalate', attention=True, key=key,
+                    detail={'reason': proof.get('reason'), 'binary_identity': proof.get('identity'),
+                            'transport': 'pipes', 'execution_action': 'none; launch continues on pipes'})
+            self.stdio_warned.add(key)
+        except Exception:
+            pass  # health and channels_off_reason still disclose it; an optional alert never refuses launch
 
     async def resume_snapshot(self, execution_id, admission_id=None):
         """Resume the stored conversation on its admitted account or the current new-work default."""
@@ -3808,7 +3862,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-#   comment=One local verb per capability with existing native controls, launch, accounts and durable observations; after the SIGTERM cut only read-only verbs are admitted, never fresh native work while queued writers drain.,
+#   comment=One local verb per capability and memory-only stdio-proof health beside native controls/accounts/durable observations; after the SIGTERM cut only read-only verbs are admitted while queued writers drain.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
@@ -3871,6 +3925,7 @@ class Host:
                     'collection_native_proof': list(NATIVE_PROOF),
                     # The current binary's verdict on the fork notice fix (None until its first fork).
                     'fork_notice_proof': self.fork_notice_proof,
+                    'stdio_proof': self.stdio_proof,
                     # Current only: an unattributable tick failure, cleared by the next clean tick (the last one
                     # stays as history). One session's failing part is its own supervision_attention.
                     'supervision_error': self.supervision_error,

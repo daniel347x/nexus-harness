@@ -872,7 +872,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under the seat lock with an account-bound quota check; one exact pre-spawn expired-ticket refusal may complete after UUID observation with a fresh admission/check. Lost replies remain query-only. Announce then observe readiness/one input, preserving fork and quota rules.,
+#   comment=Start under the seat/account quota admission; only exact pre-spawn ticket expiry may retry after UUID observation with a fresh check, while lost replies remain query-only. Announce fork/pipe warnings then observe readiness and one input, retaining Manager-fork and quota rules.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -959,6 +959,8 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
             + (f" · parent {parent}" if parent else "") + (f" · fork of {fork_from}" if fork_from else ""))
     if line := fork_notice_line(record):
         out(line)
+    if line := channels_warning_line(record):
+        out(line)
     if fork_self_binding is not None:
         ready, receipt = _start_manager_fork_input(host, eid, prompt, ready_budget=ready_budget,
                                                   ack_budget=ack_budget, out=out, poll=poll, sleep=sleep, clock=clock)
@@ -985,6 +987,16 @@ def fork_notice_line(record: dict) -> str | None:
         return (f"⚠️  fork notice: this fork got the false \"tasks stopped\" notice with the fix on (Claude Code {version}). "
                 "Harmless: its first message explains it. Tell Dan if forks keep showing this.")
     return None
+
+
+def channels_warning_line(record: dict) -> str | None:
+    """The generation's own pipe-fallback disclosure; never infer its lane from the current binary's proof."""
+    reason = record.get('channels_off_reason')
+    if record.get('channels') == 1 or not reason:
+        return None
+    reason = ' '.join(str(reason).splitlines())
+    return (f'⚠️  warm reboot unavailable for this generation: pipe transport ({reason}); '
+            'a host restart interrupts it. Tell Dan.')
 
 
 def _escalation_lines(host: HostConnection, eid: str, record: dict) -> list[str]:
@@ -1057,7 +1069,7 @@ def _quota(host: HostConnection, record: dict | None = None) -> str:
 #   id=oc-claude@wait,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`wait cc-…` makes fast host observations inside its own max, with gap UNKNOWN never worker failure/done; retains account, result, escalations and fork evidence, and handover checks. No hidden required wait in a polling lap.,
+#   comment=`wait cc-…` keeps fast observations and handover checks inside its own max, gap UNKNOWN never done, with generation account/receipt/fork evidence and one pipe-fallback warning per watch; no hidden required wait or relabelling from a later binary proof.,
 # ]
 def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None = None, out: Callable = print,
          poll: float = 5.0, tail: int = 1500, sleep: Callable = time.sleep, clock: Callable = time.monotonic,
@@ -1072,7 +1084,7 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
         eid = "cc-" + body
     else:
         host, eid = _resolve(execution_id, host)
-    t0, seen = clock(), None
+    t0, seen, channel_notice = clock(), None, None
     while True:
         gone = superseded() if superseded else None
         if gone:
@@ -1091,6 +1103,10 @@ def wait(execution_id: str, *, max_s: float = 540, host: HostConnection | None =
             phase, reasons = "unknown", [f"the Claude host is unreachable: {str(e).splitlines()[0][:200]}"]
             if e.exit_code == EXIT_NO_HOST:
                 host = None
+        notice = channels_warning_line(record) if record else None
+        if notice and notice != channel_notice:
+            out("   " + notice)
+            channel_notice = notice
         if phase == "done":
             result = last_result(receipt)
             out(f"✅ {eid} done · {describe(record)} · socket {record.get('socket') or '—'} · generation "
@@ -1162,7 +1178,7 @@ def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`info cc-…` stays a fast observer through host gaps; reports phase, model/context and actual generation login with default separately labelled, fork notice/cache, recovery and last-result evidence.,
+#   comment=`info cc-…` stays a fast gap observer and reports phase/context, actual account versus new-work default, fork/recovery/result evidence and one generation-owned pipe warning; never relabel a live transport from a newer binary proof.,
 # ]
 def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = None, out: Callable = print) -> dict:
     """Describe the conversation's actual process account separately from the future-start default."""
@@ -1179,6 +1195,8 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
     if fork := fork_cache(record):
         out("   " + fork["line"])
     if notice := fork_notice_line(record):
+        out("   " + notice)
+    if notice := channels_warning_line(record):
         out("   " + notice)
     extra = {k: v for k, v in labels.items() if k not in ("title",)}
     if extra:
