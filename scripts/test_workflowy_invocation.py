@@ -1,0 +1,386 @@
+"""Both real client adapters against a credential-free synthetic JSON/SSE peer.
+
+The peer models only the locked wire contract, not the concurrently built daemon.
+Every effect and every attempted tools/call is counted, including lost replies.
+"""
+import asyncio
+from contextlib import contextmanager
+from copy import deepcopy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import socket
+import threading
+import uuid
+
+import pytest
+
+import oc_common
+import oc_view
+import workflowy_invocation as I
+
+
+def result(payload, **extra):
+    return {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload, **extra}
+
+
+class Peer:
+    def __init__(self, fault=None, *, advertised=True, sse=False, fault_on=None):
+        self.fault, self.advertised, self.sse = fault, advertised, sse
+        self.requests, self.initializes, self.effects = [], [], []
+        self.receipts = {}
+        self.tool_faults = 0
+        self.reader = None
+        self.fault_on = fault_on
+
+    def tool(self, request):
+        self.requests.append(deepcopy(request))
+        args = request['params']['arguments']
+        params = args.get('params') or {}
+        params = json.loads(params) if isinstance(params, str) else deepcopy(params)
+        carrier = params.pop('_nexus', None)
+        key = carrier['invocation_id'] if carrier else None
+        recover = carrier and carrier['intent'] == 'recover'
+        fault = self.fault if not self.fault_on or self.fault_on == (request['params']['name'], args['verb']) else None
+        if fault == '404' and not self.tool_faults:
+            self.tool_faults += 1
+            return '404'
+        if fault == 'recover-404' and recover and self.tool_faults == 1:
+            self.tool_faults += 1
+            return '404'
+        if fault in {'forbidden', 'recover-forbidden'} and carrier and (fault == 'forbidden' or recover):
+            return I.error_result({'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'"})
+        if fault == 'restarting' and not self.tool_faults:
+            self.tool_faults += 1
+            return I.error_result({'code': 'restarting', 'message': 'draining', 'outcome': 'not_sent',
+                                   'retryable': True, 'retry_after': 0.001, 'restart_id': 'r', 'invocation_id': key})
+        if fault == 'conflict':
+            return I.error_result({'code': 'invocation_key_conflict', 'message': 'conflict', 'outcome': 'not_sent',
+                                   'retryable': False, 'invocation_id': key})
+        if recover:
+            if fault == 'unknown':
+                return I.error_result({'code': 'upstream_outcome_unknown', 'message': 'receipt missing',
+                                       'outcome': 'unknown', 'retryable': False, 'reason': 'not_found',
+                                       'invocation_id': key, 'recovery': 'read_back_before_retry'})
+            receipt = deepcopy(self.receipts[key])
+            receipt['_meta'][I.META_KEY]['replayed'] = True
+            return receipt
+        self.effects.append((request['params']['name'], args['verb'], params))
+        payload = self.reader(request) if self.reader else {'success': True, 'handle': '[ap:ABC123]',
+                                                           'job_id': 'etch-' + 'a' * 32}
+        reply = result(payload)
+        if key:
+            reply['_meta'] = {I.META_KEY: {'protocol': 1, 'invocation_id': key, 'state': 'completed',
+                                          'replayed': False, 'retained': True}}
+            self.receipts[key] = deepcopy(reply)
+        if fault in {'lost', 'unknown', 'recover-404', 'rollback', 'recover-forbidden', 'lost-sse', '500', 'malformed'} and not self.tool_faults:
+            self.tool_faults += 1
+            if fault == 'rollback':
+                self.advertised = False
+            return fault if fault in {'lost-sse', '500', 'malformed'} else 'lost'
+        return reply
+
+
+@contextmanager
+def serving(peer):
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *args):
+            pass
+
+        def answer(self, status, body=b'', *, session=None, sse=False):
+            self.send_response(status)
+            self.send_header('Content-Type', 'text/event-stream' if sse else 'application/json')
+            self.send_header('Content-Length', str(len(body)))
+            if session:
+                self.send_header('Mcp-Session-Id', session)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.answer(405)
+
+        def do_DELETE(self):
+            self.answer(204)
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            method = request['method']
+            if method == 'server/discover':
+                self.answer(200, json.dumps({'jsonrpc': '2.0', 'id': request['id'],
+                                            'error': {'code': -32601, 'message': 'Method not found'}}).encode())
+                return
+            if method == 'initialize':
+                session = f'session-{len(peer.initializes)}'
+                peer.initializes.append(request)
+                reply = {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}},
+                         'serverInfo': {'name': 'synthetic-workflowy', 'version': '1'}}
+                if peer.advertised:
+                    reply['_meta'] = {I.META_KEY: {'protocol': 1}}
+                self.answer(200, json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': reply}).encode(), session=session)
+                return
+            if method.startswith('notifications/'):
+                self.answer(202)
+                return
+            if method == 'tools/list':
+                reply = {'tools': []}
+            elif method == 'tools/call':
+                reply = peer.tool(request)
+            else:
+                raise AssertionError(method)
+            if reply == '404':
+                self.answer(404, b'Session not found')
+                return
+            if reply == '500':
+                self.answer(500, b'Interrupted upstream reply')
+                return
+            if reply == 'malformed':
+                self.answer(200, b'{"jsonrpc":')
+                return
+            if reply == 'lost':
+                self.close_connection = True
+                self.connection.shutdown(socket.SHUT_RDWR)
+                self.connection.close()
+                return
+            if reply == 'lost-sse':
+                self.answer(200, b'event: message\ndata: {"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":0,"progress":1}}\n\n', sse=True)
+                return
+            message = json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': reply}).encode()
+            if peer.sse:
+                message = b': keepalive\r\n\r\nevent: message\r\ndata: ' + message + b'\r\n\r\n'
+            self.answer(200, message, sse=peer.sse)
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True)
+    thread.start()
+    try:
+        yield f'http://127.0.0.1:{server.server_port}/mcp'
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.fixture(params=['http', 'fastmcp', 'sdk'])
+def adapter(request, monkeypatch):
+    if request.param != 'http':
+        pytest.importorskip('fastmcp')
+    monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only-no-credentials')
+    original_sleep = asyncio.sleep
+    async def fast_sleep(delay):
+        await original_sleep(0)
+    monkeypatch.setattr(I.asyncio, 'sleep', fast_sleep)
+    def connect(url):
+        monkeypatch.setattr(oc_view, '_mcp_url', lambda: url)
+        monkeypatch.setattr(oc_common, '_mcp_url', lambda: url)
+        return oc_common.WorkflowyHTTP() if request.param == 'http' else oc_view.Workflowy(lightweight=request.param == 'sdk')
+    return connect
+
+
+def carriers(peer):
+    return [r['params']['arguments']['params'].get('_nexus') for r in peer.requests]
+
+
+@pytest.mark.parametrize('fault', ['lost', 'lost-sse', 'restarting', '404', 'recover-404', '500', 'malformed'])
+@pytest.mark.parametrize('sse', [False, True])
+def test_restart_recovery_one_effect_same_key_and_receipt(adapter, fault, sse):
+    peer = Peer(fault, sse=sse)
+    with serving(peer) as url:
+        wf = adapter(url)
+        async def run():
+            async with wf:
+                text = await wf.call('node', 'append_note', {'node_handle': 'x', 'text': 'once'})
+                assert json.loads(text)['handle'] == '[ap:ABC123]'
+                assert wf.last_result['_meta'][I.META_KEY]['invocation_id'] == wf.last_invocation_id
+        asyncio.run(run())
+    keys = carriers(peer)
+    assert len(peer.effects) == 1
+    assert len(peer.initializes) >= 2
+    assert len({c['invocation_id'] for c in keys}) == 1
+    assert [c['intent'] for c in keys] == (['invoke', 'invoke'] if fault in {'restarting', '404'} else
+                                           ['invoke', 'recover', 'recover'] if fault == 'recover-404' else ['invoke', 'recover'])
+
+
+@pytest.mark.parametrize('fault', ['unknown', 'conflict'])
+def test_unknown_and_conflict_surface_verbatim_without_resend(adapter, fault):
+    peer = Peer(fault)
+    with serving(peer) as url:
+        async def run():
+            async with adapter(url) as wf:
+                return json.loads(await wf.call('anchor', 'point.capture', {'name': 'one'}))
+        reply = asyncio.run(run())
+    expected = 'upstream_outcome_unknown' if fault == 'unknown' else 'invocation_key_conflict'
+    assert reply['error']['code'] == expected
+    assert reply['error']['retryable'] is False
+    assert len(peer.requests) == (2 if fault == 'unknown' else 1)
+    assert len(peer.effects) == (1 if fault == 'unknown' else 0)
+    if fault == 'unknown':
+        assert reply['error']['reason'] == 'not_found'
+
+
+@pytest.mark.parametrize('advertised', [False, True])
+def test_pre_p4_no_keys_or_forbidden_fallback(adapter, advertised):
+    peer = Peer('forbidden', advertised=advertised)
+    with serving(peer) as url:
+        async def run():
+            async with adapter(url) as wf:
+                return json.loads(await wf.call('node', 'append_note', {'text': 'one'}))
+        assert asyncio.run(run())['success']
+    assert len(peer.effects) == 1
+    assert carriers(peer) == ([carriers(peer)[0], None] if advertised else [None])
+
+
+@pytest.mark.parametrize('fault,advertised', [('rollback', True), ('recover-forbidden', True), ('lost', False)])
+def test_lost_write_cannot_turn_into_unkeyed_execution(adapter, fault, advertised):
+    peer = Peer(fault, advertised=advertised)
+    with serving(peer) as url:
+        async def run():
+            async with adapter(url) as wf:
+                await wf.call('node', 'append_note', {'text': 'one'})
+        with pytest.raises(I.OutcomeUnknown) as error:
+            asyncio.run(run())
+    assert error.value.error['outcome'] == 'unknown'
+    assert error.value.error['recovery'] == 'read_back_before_retry'
+    assert len(peer.effects) == 1
+    assert len(peer.requests) == (2 if fault == 'recover-forbidden' else 1)
+
+
+def test_pre_p4_safe_poll_reopens_and_repeats_same_job(adapter):
+    peer = Peer('lost', advertised=False)
+    with serving(peer) as url:
+        async def run():
+            async with adapter(url) as wf:
+                await wf.call('system', 'job.status', {'job_id': 'etch-original'})
+        asyncio.run(run())
+    assert [p for _, _, p in peer.effects] == [{'job_id': 'etch-original'}] * 2
+    assert len(peer.initializes) == 2
+    assert carriers(peer) == [None, None]
+
+
+def test_intentionally_identical_calls_have_distinct_keys(adapter):
+    peer = Peer()
+    params = {'text': 'same'}
+    with serving(peer) as url:
+        async def run():
+            async with adapter(url) as wf:
+                await wf.call('node', 'append_note', params)
+                await wf.call('node', 'append_note', params)
+        asyncio.run(run())
+    assert params == {'text': 'same'}
+    a, b = carriers(peer)
+    assert a['invocation_id'] != b['invocation_id']
+    assert len(peer.effects) == 2
+
+
+def test_connection_refused_before_send_keeps_invoke_key(adapter):
+    peer = Peer()
+    with serving(peer) as url:
+        wf = adapter(url)
+        send = wf._send_tool
+        attempts = []
+        async def refuse_once(family, args):
+            attempts.append(deepcopy(args))
+            if len(attempts) == 1:
+                raise ConnectionRefusedError('synthetic TCP refused')
+            return await send(family, args)
+        wf._send_tool = refuse_once
+        async def run():
+            async with wf:
+                await wf.call('node', 'append_note', {'text': 'one'})
+        asyncio.run(run())
+    assert attempts[0] == attempts[1]
+    assert attempts[0]['params']['_nexus']['intent'] == 'invoke'
+    assert len(peer.effects) == 1
+
+
+def test_codec_canonical_keys_copy_and_string_params():
+    key = I.mint_invocation_id()
+    assert str(uuid.UUID(key[5:], version=4)) == key[5:]
+    params = {'nested': [1, {'exact': 'value'}]}
+    encoded = I.arguments('edit', params, key, 'recover')
+    assert params == {'nested': [1, {'exact': 'value'}]}
+    assert encoded['params']['_nexus']['intent'] == 'recover'
+    assert json.loads(I.arguments('edit', json.dumps(params), key)['params'])['nested'] == params['nested']
+    assert I.arguments('ping', None) == {'verb': 'ping', 'params': {}}
+    precise = ' {"x":1.234567890123456789123456789, "keep": [1,2]} \n'
+    assert precise[:precise.rfind('}')] in I.arguments('edit', precise, key)['params']
+    assert not I.capable({'capabilities': {}})
+    assert I.capable({'_meta': {I.META_KEY: {'protocol': 1}}})
+
+
+def test_only_request_specific_evidence_is_not_sent():
+    assert not I.not_sent(ConnectionResetError('reset after send'))
+    assert not I.not_sent(TimeoutError('reply silence'))
+    assert not I.not_sent(I.TransportFailure('unknown'))
+    assert I.not_sent(I.TransportFailure('404 for this POST', not_sent=True))
+    assert not I.not_sent(ExceptionGroup('mixed', [ConnectionRefusedError(), ConnectionResetError()]))
+
+
+def test_initial_refused_tcp_connect_reopens_before_delivering_work(adapter, monkeypatch):
+    peer = Peer()
+    with serving(peer) as url, socket.socket() as refused:
+        refused.bind(('127.0.0.1', 0))  # bound but not listening: genuinely refused, no other service
+        unavailable = f'http://127.0.0.1:{refused.getsockname()[1]}/mcp'
+        wf = adapter(url)
+        lookups = []
+        def next_url():
+            lookups.append(True)
+            return unavailable if len(lookups) == 1 else url
+        monkeypatch.setattr(oc_view, '_mcp_url', next_url)
+        monkeypatch.setattr(oc_common, '_mcp_url', next_url)
+        async def run():
+            async with wf:
+                await wf.call('node', 'append_note', {'text': 'once'})
+        asyncio.run(run())
+    assert len(lookups) >= 2 and len(peer.effects) == 1
+    assert len(peer.initializes) == 1
+
+
+def test_authentication_reply_is_not_an_endless_connection_retry():
+    class HTTPStatusError(Exception):
+        __module__ = 'httpx2'
+        response = type('Response', (), {'status_code': 401})()
+    assert not I.transport_loss(HTTPStatusError('unauthorized'))
+
+
+def test_typed_retry_advice_waits_as_given_and_retains_one_identity(monkeypatch):
+    waits, sent = [], []
+    class Client:
+        _invocation_capable = True
+        _session_generation = 0
+        async def _wait_connected(self):
+            pass
+        async def _reopen(self, generation=None):
+            pass
+        async def _send_tool(self, family, args):
+            sent.append(args)
+            if len(sent) == 1:
+                return I.error_result({'code': 'restarting', 'outcome': 'not_sent', 'retryable': True, 'retry_after': 30})
+            return result({'success': True})
+    async def sleep(delay):
+        waits.append(delay)
+    monkeypatch.setattr(I.asyncio, 'sleep', sleep)
+    asyncio.run(I.call_with_recovery(Client(), 'node', 'append_note', {'text': 'once'}))
+    assert waits == [30] and sent[0] == sent[1]
+
+
+@pytest.mark.parametrize('lightweight', [False, True])
+def test_sdk_keeps_parallel_calls_parallel(monkeypatch, lightweight):
+    monkeypatch.setattr(oc_view, '_token', lambda: 'synthetic-only')
+    async def run():
+        wf = oc_view.Workflowy(lightweight=lightweight)
+        wf._invocation_capable = True
+        both_started = asyncio.Event()
+        sent = []
+        async def send(family, args):
+            sent.append(args)
+            if len(sent) == 2:
+                both_started.set()
+            await both_started.wait()
+            return result({'success': True})
+        wf._send_tool = send
+        await asyncio.wait_for(asyncio.gather(wf.call('node', 'read', {'node_handle': 'a'}),
+                                              wf.call('node', 'read', {'node_handle': 'b'})), 1)
+        assert len({args['params']['_nexus']['invocation_id'] for args in sent}) == 2
+    asyncio.run(run())

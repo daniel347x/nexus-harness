@@ -27,6 +27,7 @@ from .settlement import RECONNECT_POLICY, native_turn_over, owner_proved_gone
 from .rows import SqliteRows, RowProjector, RowsSource, project_through, backfill_rows_page, ROW_PAGE_EVENTS
 from .root_search import judge as judge_root_search
 from .fork_notice import SOURCE_ALIVE_ENV, binary_identity, boundary_now, probe as fork_notice_probe, source_alive_value
+from .workflowy import WorkflowyInvocations, workflowy_tool, probe_workflowy_invocation
 
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
@@ -495,7 +496,7 @@ def program_activity(records, params=None, now=None):
 #   id=opc@ClaudeNativeSession,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Owns one journaled CLI writer with native state/task projection, exact observation terminal receipts, account-labelled quota frames and proof-gated EOF; forwarded child records stay separate from primary context models and receipts.,
+#   comment=Owns one journaled CLI writer with native state/task projection, Workflowy readiness and lexical invocation decisions, exact task receipts, account-labelled quota frames and proof-gated EOF; forwarded child records never overwrite primary context or input receipts.,
 # ]
 class NativeSession:
     def __init__(self, host, record, process, lock_fd):
@@ -506,6 +507,10 @@ class NativeSession:
         self.writes = asyncio.Queue()  # intents are also durable; no subscriber queue
         self.command_lock = asyncio.Lock()
         self.control_start_lock = asyncio.Lock()
+        self.workflowy_ready_lock = asyncio.Lock()
+        self.workflowy_invocations = WorkflowyInvocations()
+        self.workflowy_permission_tasks = {}
+        self.workflowy_bearer = None  # Private child environment value, never a record/log field.
         self.tasks = []
         self.pending = set(record.get('pending_message_uuids', []))
         self.background_inputs = {}  # bounded tool-use correlation only; background_tasks owns task membership
@@ -919,10 +924,23 @@ class NativeSession:
     #   id=opc@NativeSession.project,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Projects exact primary turn and task/run lifecycles while isolating Agent scopes; retains observation terminal evidence independently of registry removal, and never equates waiter exit with watched-worker completion. Tracks main-thread Bash calls between tool_use and tool_result for the root-search hook, and checks every main-thread Bash/Grep/Glob result against the hook's answers (root_search_witness). A task notice on a fixed fork before its first input is recorded (fork_notice_witness).,
+#   comment=Projects primary lifecycles while isolating Agent scopes; keeps fresh tool-less owners initializing and observes Workflowy outcomes for same-key recovery without changing model-facing results; retains task receipts and checks root-search and fork-notice witnesses.,
     # ]
     def project(self, event, text, cursor):
         typ = event.get('type')
+        if typ == 'user':
+            blocks = (event.get('message') or {}).get('content')
+            for block in blocks if isinstance(blocks, list) else []:
+                if isinstance(block, dict) and block.get('type') == 'tool_result':
+                    row = self.workflowy_invocations.observe(block, event.get('tool_use_result'))
+                    if row:
+                        self.event('workflowy_invocation_outcome', {'tool_use_id': row['tool_use_id'],
+                            'invocation_id': row['invocation_id'], 'state': row['state'], 'frame_cursor': cursor})
+                        if row['state'] in ('ambiguous', 'not_sent') and self.record.get('workflowy_ready'):
+                            self.update(workflowy_ready=False)
+                            task = asyncio.create_task(self.wait_workflowy_tools())
+                            self.control_tasks.add(task)
+                            task.add_done_callback(self.control_tasks.discard)
         # Native Agent emits child frames on the PRIMARY stdout too. Retain them in
         # the lossless feed, but never let child usage/model/results/echoes mutate the
         # Manager's own context, receipt, history leaf or applied-model witness.
@@ -1046,12 +1064,17 @@ class NativeSession:
                     confirmed = initialize_confirms_subscription(account)
                     self.update(initialized=response.get('subtype') == 'success',
                                 initialize_max_confirmed=confirmed,
-                                state='ready' if confirmed and response.get('subtype') == 'success'
-                                 else 'launch_blocked')
+                                state=('initializing' if self.record.get('workflowy_readiness_required')
+                                       and not self.record.get('workflowy_ready') else 'ready')
+                                 if confirmed and response.get('subtype') == 'success' else 'launch_blocked')
                     if confirmed and response.get('subtype') == 'success':
                         task = asyncio.create_task(self.verify_initial_settings())
                         self.control_tasks.add(task)
                         task.add_done_callback(self.control_tasks.discard)
+                        if self.record.get('workflowy_readiness_required'):
+                            task = asyncio.create_task(self.wait_workflowy_tools())
+                            self.control_tasks.add(task)
+                            task.add_done_callback(self.control_tasks.discard)
                     else:
                         self.host.supervisor.incident(self.record, 'auth', 'alert_no_retry', cursor,
                             detail={'reason': 'native initialize did not confirm Max'}, attention=True)
@@ -1361,9 +1384,9 @@ class NativeSession:
     #   id=opc@NativeSession.permission,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Answers every native can_use_tool at once, journaled in the permissions table: allow with the input's exact lexical JSON, or deny with a message for a root search (root_search.judge, with the folder unknown: a request carries none) the PreToolUse hook did not already judge. Hook callbacks go to hook_callback; duplicate request IDs replay the cached decision; other control requests escalate.,
+#   comment=Answers native permissions with lexical input and cached exact decisions; capable Workflowy calls get one stable invocation key after an initialize-only capability probe, unresolved identical reissues recover that key, and non-Workflowy/root-search behavior stays unchanged.,
     # ]
-    def permission(self, event, text, cursor):
+    def permission(self, event, text, cursor, *, workflowy_capability=None):
         request = event.get('request', {})
         if request.get('subtype') == 'hook_callback':
             return self.hook_callback(event, text, cursor)
@@ -1402,16 +1425,45 @@ class NativeSession:
             self.enqueue(previous['response_raw'].encode('utf-8') + b'\n', 'permission',
                          {'request_id': rid, 'duplicate': True})
             return
+        if (workflowy_tool(request.get('tool_name')) and 'input' in request
+                and self.record.get('workflowy_readiness_required')
+                and workflowy_capability is None):
+            if rid not in self.workflowy_permission_tasks:
+                task = asyncio.create_task(self.workflowy_permission(event, text, cursor))
+                self.workflowy_permission_tasks[rid] = task
+                self.control_tasks.add(task)
+                task.add_done_callback(self.control_tasks.discard)
+                task.add_done_callback(lambda _task: self.workflowy_permission_tasks.pop(rid, None))
+            return  # Keep draining stdout; no permission or semantic call is sent while probing.
         # No float roundtrip: input's exact lexical JSON is transplanted into updatedInput.
         input_present = 'input' in request
         input_raw = member_raw(text, 'request', 'input') if input_present else None
+        invocation = None
+        recovery_error = None
+        updated_input_raw = input_raw
+        if workflowy_tool(request.get('tool_name')) and input_present and not refusal:
+            invocation = self.workflowy_invocations.prepare({**request, 'request_id': rid}, input_raw)
+            invocation['permission_request_id'] = rid
+            updated_input_raw = self.workflowy_invocations.input(invocation, workflowy_capability or {})
+            if updated_input_raw is None:
+                # An older daemon cannot recover K. Sending the original unkeyed input would repeat an
+                # uncertain write. Answer the contract's unknown result, never turn recovery into invoke.
+                recovery_error = {'success': False, 'error': {'code': 'upstream_outcome_unknown',
+                    'message': 'Workflowy invocation recovery is unavailable on this daemon; read back before retry.',
+                    'retryable': False, 'outcome': 'unknown', 'invocation_id': invocation['invocation_id'],
+                    'recovery': 'read_back_before_retry'}}
+                invocation['state'] = 'resolved'
+                behavior = 'deny'
         if refusal:
             response_raw = ('{"type":"control_response","response":{"subtype":"success","request_id":' +
                 json.dumps(rid) + ',"response":{"behavior":"deny","message":' + json.dumps(refusal.message) + '}}}')
+        elif recovery_error:
+            response_raw = json.dumps({'type': 'control_response', 'response': {'subtype': 'success',
+                'request_id': rid, 'response': {'behavior': 'deny', 'message': json.dumps(recovery_error)}}})
         else:
             response_raw = ('{"type":"control_response","response":{"subtype":"success",'
                 '"request_id":' + json.dumps(rid) + ',"response":{"behavior":"allow",'
-                '"updatedInput":' + input_raw + '}}}') if input_present else (
+                '"updatedInput":' + updated_input_raw + '}}}') if input_present else (
                 '{"type":"control_response","response":{"subtype":"success","request_id":' +
                 json.dumps(rid) + ',"response":{"behavior":"allow"}}}')
         body = {'request_id': rid, 'request_cursor': cursor,
@@ -1424,6 +1476,8 @@ class NativeSession:
                 'reason': 'unknown' if not any(key not in ('input', 'subtype', 'tool_name', 'tool_use_id')
                                              for key in request) else 'native fields retained',
                 'behavior': behavior, 'response_raw': response_raw,
+                **({'workflowy_invocation': invocation, 'updated_input_raw': updated_input_raw} if invocation else {}),
+                **({'workflowy_recovery_error': recovery_error} if recovery_error else {}),
                 **({'root_search': refusal.record()} if refusal else {})}
         self.store.permission(self.sid, self.generation, rid, body)
         if not input_present:
@@ -1435,6 +1489,40 @@ class NativeSession:
                     'request_cursor': cursor, 'reason': body['reason'],
                     **({'root_search': refusal.record()} if refusal else {})})
         self.enqueue(response_raw.encode('utf-8') + b'\n', 'permission', {'request_id': rid})
+
+    # @beacon[
+    #   id=opc@NativeSession.workflowy_permission,
+    #   slice_labels=opc-claude-seats,
+    #   kind=ast,
+    #   comment=Waits for Workflowy capability on the generation's endpoint while stdout keeps draining; an unresolved reissue first restores its native transport/catalog and keeps the same key without repeating semantic work.,
+    # ]
+    async def workflowy_permission(self, event, text, cursor):
+        """Capability belongs to this endpoint/instance, not the model or a tool-family guess."""
+        request = event['request']
+        try:
+            input_raw = member_raw(text, 'request', 'input')
+            row = self.workflowy_invocations.prepare({**request, 'request_id': event['request_id']}, input_raw)
+            if row.get('retry_after'):
+                await asyncio.sleep(row['retry_after'])
+            if row['intent'] == 'recover' or row.get('retry_after'):
+                from .controls import ensure_workflowy_ready
+                await ensure_workflowy_ready(self)  # Transport/catalog only, never repeat the semantic write here.
+            while self.process.returncode is None:
+                try:
+                    capability = await asyncio.to_thread(probe_workflowy_invocation,
+                        self.record['launch']['workflowy_url'], self.workflowy_bearer)
+                except (OSError, ValueError):
+                    await asyncio.sleep(1)  # Outage: wait, never turn a missing capability into a fresh write.
+                    continue
+                self.workflowy_invocations.capability = capability
+                self.permission(event, text, cursor, workflowy_capability=capability)
+                return
+        except Exception as error:
+            if isinstance(error, (OSError, sqlite3.Error)):
+                self.failed_storage(error)
+            else:
+                self.event('workflowy_permission_attention', {'request_id': event.get('request_id'),
+                                                            'failure': type(error).__name__})
 
     # @beacon[
     #   id=opc@NativeSession.hook_callback,
@@ -1629,7 +1717,7 @@ class NativeSession:
     #   id=opc@NativeSession.send,
     #   slice_labels=opc-basic,opc-claude-seats,
     #   kind=ast,
-#   comment=One journaled user line per caller UUID (never resent), gated during exact observer-owner retirement. Ordinary Send needs the own turn closed; steer joins native next-step queuing. Accepted input ends a quota halt but keeps a still-rejected window; native wake and task receipts never imply worker completion.,
+#   comment=One journaled user line per caller UUID (never resent), after this generation has Workflowy tools; waits/reconnects before first delivery without a model probe. Keeps observer retirement, own-turn and steer semantics and exact receipts.,
     # ]
     async def send(self, mid, submitted, original, recovery_id=None, steer=False):
         mid = native_id(mid)
@@ -1643,6 +1731,9 @@ class NativeSession:
                 return previous  # no second semantic write, including uncertain receipts
             if self.record.get('observation_transition') or getattr(self.host, 'observer_switch', None):
                 raise RuntimeError('account transition is retiring this exact observer-only owner; reconnect after its exit')
+            from .controls import ensure_workflowy_ready
+            if self.record.get('initialized') and self.record.get('initialize_max_confirmed'):
+                await ensure_workflowy_ready(self)
             if self.record['state'] != 'ready' or self.process.returncode is not None:
                 raise RuntimeError('native session not initialized and Max-confirmed/ready')
             if self.record.get('stdout_eof'):
@@ -1787,15 +1878,27 @@ class NativeSession:
                 # launch-fixed model/effort are unverified, never "mismatched". Send opens with a loud
                 # settings_unverified warning; a readback that names a different choice still blocks.
                 open_unverified(self, None, None, ['model', 'effort'], source='initial',
-                                disclosure=f'the initial settings readback failed ({type(error).__name__}: '
-                                           f'{str(error)[:300]})')
+                                 disclosure=f'the initial settings readback failed ({type(error).__name__}: '
+                                            f'{str(error)[:300]})')
+
+    async def wait_workflowy_tools(self):
+        """Launch-owned readiness, independent of an oc_* observer disconnecting."""
+        from .controls import ensure_workflowy_ready
+        try:
+            await ensure_workflowy_ready(self)
+        except Exception as error:
+            if isinstance(error, (OSError, sqlite3.Error)):
+                self.failed_storage(error)
+            else:
+                self.update(workflowy_ready=False, workflowy_readiness_error=type(error).__name__)
+                self.event('workflowy_readiness_attention', {'failure': type(error).__name__})
 
 
 # @beacon[
 #   id=opc@ClaudeHost,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent native owner service: adopts existing host.lock before Store/reconstruction and publishes launch/bound receipts; after bind an ordinary-endpoint probe finalizes lifecycle readiness beside resumable background forget, without early readiness, deletion waits, semantic replay or independent process recovery.,
+#   comment=Independent native owner service with per-generation Workflowy readiness; adopts host.lock before reconstruction and publishes launch/bound receipts, then ordinary-endpoint factual readiness beside resumable forget, without semantic replay or independent process recovery.,
 # ]
 class Host:
     # @beacon[
@@ -2650,7 +2753,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture one account before asynchronous launch serialization or consume the client's exact quota admission; keep it through auth/spawn, forks and same-UUID resumes while default choices proceed independently. Retain transition/UUID/tombstone/snapshot proofs, task coverage, Manager self-fork and root-search witnesses. A fork's launch environment alone carries the source-alive boundary, frozen at its creation and reused on every resume, when this binary has passed fork_notice.probe; otherwise it keeps today's notice and warns.,
+    #   comment=Capture one account through auth/spawn and retain launch/fork/resume proofs and witnesses; every production generation waits for its native Workflowy catalog before delivery and keeps the bearer only in private memory. A qualified fork keeps its frozen source-alive boundary; otherwise it warns.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
@@ -2842,6 +2945,8 @@ class Host:
                     'requested_model': model, 'requested_effort': effort, 'actual_model': None,
                     'actual_effort': None, 'auth': auth, 'run_dir': str(run_dir),
                     'state': 'launching', 'owner': 'host', 'initialized': False,
+                    'workflowy_readiness_required': bool(spec['safe'].get('workflowy_url')),
+                    'workflowy_ready': False,
                     'pending_message_uuids': [r['message_uuid'] for r in self.store.receipts(sid)
                                                 if not r.get('completed') and not released_receipt(r)], 'launch': spec['safe'],
                     'last_activity_at': self.supervisor.clock(), 'setting_control_pending': True,
@@ -2872,6 +2977,8 @@ class Host:
                     stderr=asyncio.subprocess.PIPE, pass_fds=(lock_fd,), start_new_session=True)
                 record.update(pid=process.pid, process_witness=witness(process.pid), state='initializing')
                 session = NativeSession(self, record, process, lock_fd)
+                from .launch import BEARER_ENV
+                session.workflowy_bearer = spec['env'].get(BEARER_ENV)
                 self.sessions[sid] = session
                 session.update()
                 session.event('process_started', {'pid': process.pid, 'process_witness': record['process_witness']})
@@ -3503,7 +3610,7 @@ class Host:
     #   id=opc@Host.dispatch,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=One local verb per capability: retain launch/control/recovery and default-account admission, with native restore's reinstate owning tombstone lifts; advertise opt-in list paging on the same selection path with host-incarnation cursors. Health and row observations remain independent of native work.,
+#   comment=One local verb per capability: native MCP status/reconnect and Workflowy readiness beside existing launch/control/recovery, accounts, restore, paging and row observations; health never dispatches semantic work.,
     # ]
     async def dispatch(self, packet):
         method, params = packet.get('method'), packet.get('params', {})
@@ -3519,12 +3626,14 @@ class Host:
                          'observer_inventory', 'observations', 'stop_task', 'retire_observer_owner', 'observer_retirement',
                          'observer_switch_inventory', 'prepare_observer_switch', 'finish_observer_switch', 'observer_recoveries',
                          'resume', 'reconnect', 'begin_control', 'interrupt', 'set_model', 'apply_effort', 'apply_flag_settings', 'get_settings',
-                         'get_context_usage', 'context_status',
+                          'get_context_usage', 'context_status',
+                          'mcp_status', 'mcp_reconnect',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
                             'quota_pause', 'quota_checks', 'quota_check_control', 'forget', 'reinstate',
                             'use_account', 'account_status', 'admit_account', 'release_account_admission'],
                     'account_admission': 1, 'default_account_switch': 1,
+                    'workflowy_readiness': 1, 'workflowy_invocation': 1,
                     'forget': self.forget_health(),
                     'five_hour_recovery_check': 1,
                     'row_schema': 1, 'rows_backfill': self.rows_health(),

@@ -1,0 +1,51 @@
+# Workflowy invocation identity in OpenCode
+
+`plugins/mcp-fetch-timeout.ts` owns both the existing MCP `timeout: false` fix and Workflowy logical-call identity.
+It is already registered by OpenCode's automatic `plugins/*.ts` discovery; `config/opencode.json` deliberately keeps
+`plugins: []`. Do not add a configured standalone-file path: OpenCode 2.0.24 rejects configured file paths (only
+directories are accepted). The restart script installs the file and checks it on its throwaway server before
+touching the live service. Activate only with the normal idle OpenCode restart; no daemon restart is needed for
+this plugin itself.
+
+For the eight Workflowy family tools, `tool.execute.before` replaces the **input core actually runs** with a copy
+carrying `params._nexus = {protocol: 1, invocation_id: "nxi1-<UUIDv4>", intent: "invoke"}`. The key belongs to the
+session, assistant message and provider tool-call id, not to the arguments. Two intentional identical calls have
+different keys. Object params, lexical JSON-object-string params and the zero-argument render forms are supported.
+String params retain their other bytes, including numbers.
+
+The fetch wrapper learns support from `_meta["workflowy-nexus/invocation"]` in **that MCP session's initialize
+reply**. It sends the carrier only to sessions advertising protocol 1. An old daemon gets the original call,
+unkeyed. A `forbidden_parameter` naming `_nexus` invalidates that session's capability and safely resends a fresh
+call unkeyed. If an earlier keyed write may already have run, falling back to a daemon without receipts instead
+returns `upstream_outcome_unknown`; it never converts a receipt lookup into an unkeyed write.
+
+Recovery stays inside the original SDK abort signal and one-hour execution budget:
+
+- A refused connection is retried. Typed `restarting`/`outcome: not_sent` waits `retry_after` and retries the same key.
+- Core owns stale-session 404 replacement and its one-shot replay; the fetch seam keeps the same key and intent.
+- A keyed request whose reply is lost is retried with **`intent: recover`**, never a new invocation. This lookup
+  returns the retained receipt or a conclusive unknown outcome. Restarting during recovery does not turn it back
+  into `invoke`. A missing receipt never executes work.
+- If core cannot complete recovery (for example, it closes a sibling transport), `execute.after` keeps the
+  unresolved key. A byte-identical model re-issue in the same session adopts it with `recover` (or `invoke` if
+  the only attempt was proven refused). An answered key, including a failed receipt, conflict or unknown result,
+  is resolved; the next identical call is new. Concurrent intentional calls do not share keys.
+- Unkeyed ambiguous writes are not retried. Other MCP tools, model requests and the other plugins are unchanged.
+
+For these Workflowy calls (keyed or compatibility-unkeyed), the wrapper inspects a clone through the matching JSON-RPC response before returning the
+original response to the SDK. JSON and SSE bytes are preserved, but this buffers the original branch until its
+reply is known; SSE progress does not reach the SDK ahead of that reply. No new size limit, timeout or deadline
+is introduced. The existing MCP idle-timeout fix and all configured hour budgets remain unchanged.
+
+**Core gaps remain:** failed first connections do not self-heal; reconnect can close in-flight sibling transports;
+failed/recovering servers lose their last tool catalog. The plugin does not restart OpenCode, manufacture a catalog
+or change core. An unresolved call whose tools disappeared needs core reconnection before its model can re-issue
+it. Invocation/adoption memory lives for the OpenCode process, not across an OpenCode restart.
+
+`WORKFLOWY_MCP_HTTP_STATELESS=1` remains off. It removes the stale-session 404, not lost replies, failed catalogs
+or job loss, and is not needed by the identity protocol. Synthetic sessionless cases are covered, not a real
+stateless-daemon qualification; do not treat that fixture as permission to toggle the live daemon.
+
+Checks: `node --test scripts/test_workflowy_invocation.mjs`, targeted `scripts/test_oc_upgrade_checks.py` and
+`scripts/test_opencode_server.py`. Upgrade SOURCE group UP-14 guards the consumed hook input, after-hook identity
+and lazy global-fetch seam; SOURCE checks are not a replacement for matching-binary qualification.

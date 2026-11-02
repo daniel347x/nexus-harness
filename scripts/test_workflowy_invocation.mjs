@@ -1,0 +1,313 @@
+// Exercise the actual registered hooks and fetch wrapper, with inert contract-shaped JSON/SSE peers.
+// node --test scripts/test_workflowy_invocation.mjs
+import assert from "node:assert/strict"
+import test from "node:test"
+const { default: Plugin } = await import(process.env.WORKFLOWY_INVOCATION_PLUGIN ?? "../plugins/mcp-fetch-timeout.ts")
+
+const STATE = Symbol.for("opencode-companion.mcp-fetch-timeout")
+const META = "workflowy-nexus/invocation"
+const URL = "http://127.0.0.1:18987/mcp"
+const originalFetch = globalThis.fetch
+const keyPattern = /^nxi1-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+const result = (id, value = { content: [{ type: "text", text: "one effect" }] }) =>
+  Response.json({ jsonrpc: "2.0", id, result: value })
+const failure = (code, extra = {}) => {
+  const value = { success: false, error: { code, ...extra } }
+  return { isError: true, structuredContent: value, content: [{ type: "text", text: JSON.stringify(value) }] }
+}
+function event(id, input = { verb: "append_note", params: { node_handle: "abc", text: "same" } }, sessionID = "ses_one") {
+  return { tool: "workflowy_node", sessionID, messageID: `msg_${id}`, id: `call_${id}`, input }
+}
+
+async function fixture(peer, { capable = true, session = "session-one", initializeSSE = false } = {}) {
+  delete globalThis[STATE]
+  const sent = []
+  const hooks = {}
+  globalThis.fetch = Object.assign(async (input, init) => {
+    const frame = typeof init?.body === "string" ? JSON.parse(init.body) : undefined
+    sent.push({ input, init, frame })
+    if (frame?.method === "initialize") {
+      const reply = { jsonrpc: "2.0", id: frame.id, result: {
+        protocolVersion: "2025-11-25", capabilities: { tools: {} }, serverInfo: { name: "fixture", version: "1" },
+        ...(capable ? { _meta: { [META]: { protocol: 1 } } } : {}),
+      } }
+      const headers = session ? { "mcp-session-id": session } : {}
+      return initializeSSE
+        ? new Response(`: priming\r\n\r\nevent: message\r\ndata: ${JSON.stringify(reply)}\r\n\r\n`,
+          { headers: { ...headers, "content-type": "text/event-stream" } })
+        : Response.json(reply, { headers })
+    }
+    return peer(input, init, frame, sent)
+  }, { preconnect: () => "preconnect-preserved" })
+  await Plugin.setup({
+    tool: { hook: async (name, callback) => { hooks[name] = callback } },
+    mcp: { transform: async (callback) => callback({ list: () => [
+      ["workflowy", { type: "remote", url: URL }],
+      ["other", { type: "remote", url: "http://127.0.0.1:18988/mcp" }],
+    ] }) },
+  })
+  await globalThis.fetch(URL, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize" }) })
+  const headers = { "mcp-protocol-version": "2025-11-25", ...(session ? { "mcp-session-id": session } : {}) }
+  return {
+    sent, hooks,
+    before: (e) => hooks["execute.before"](e),
+    after: (e, status = "completed", message = "transport failure") => hooks["execute.after"]({ ...e, status, error: { message } }),
+    call: (e, id = 1, init = {}) => globalThis.fetch(URL, {
+      method: "POST", headers, ...init,
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "node", arguments: e.input } }),
+    }),
+    tools: () => sent.filter(({ frame }) => frame?.method === "tools/call"),
+  }
+}
+
+test.afterEach(() => { globalThis.fetch = originalFetch; delete globalThis[STATE] })
+
+test("one UUID per logical call; core-style 404 replay reuses it, intentional identical calls do not", async () => {
+  let calls = 0
+  const f = await fixture((_input, _init, frame) => ++calls === 1 ? new Response("Session not found", { status: 404 }) : result(frame.id))
+  const input = event("first").input
+  const e = event("first", input)
+  f.before(e)
+  const key = e.input.params._nexus.invocation_id
+  assert.match(key, keyPattern)
+  assert.equal(input.params._nexus, undefined, "do not mutate the model's original input")
+  assert.equal((await f.call(e)).status, 404)
+  assert.equal((await f.call(e, 2)).status, 200)
+  assert.deepEqual(f.tools().map((x) => x.frame.params.arguments.params._nexus), [
+    { protocol: 1, invocation_id: key, intent: "invoke" }, { protocol: 1, invocation_id: key, intent: "invoke" },
+  ])
+  f.after(e)
+  const next = event("intentional", input)
+  f.before(next)
+  assert.notEqual(next.input.params._nexus.invocation_id, key)
+  assert.equal(globalThis.fetch.preconnect(), "preconnect-preserved")
+})
+
+test("ambiguous lost write reply recovers the same key; a recovery miss is delivered unchanged", async () => {
+  let count = 0
+  let effects = 0
+  const unknown = failure("upstream_outcome_unknown", { outcome: "unknown", recovery: "read_back_before_retry" })
+  const f = await fixture((_input, _init, frame) => {
+    const carrier = frame.params.arguments.params._nexus
+    if (++count === 1) {
+      effects++
+      assert.equal(carrier.intent, "invoke")
+      throw Object.assign(new Error("reset after send"), { code: "ECONNRESET" })
+    }
+    assert.equal(carrier.intent, "recover")
+    return result(frame.id, unknown)
+  })
+  const e = event("lost")
+  f.before(e)
+  const response = await f.call(e)
+  assert.deepEqual((await response.json()).result, unknown)
+  assert.equal(effects, 1)
+  assert.equal(new Set(f.tools().map((x) => x.frame.params.arguments.params._nexus.invocation_id)).size, 1)
+  f.after(e, "error", unknown.content[0].text)
+  const next = event("after-unknown")
+  f.before(next)
+  assert.notEqual(next.input.params._nexus.invocation_id, e.input.params._nexus.invocation_id)
+})
+
+test("SSE priming/progress and an incomplete lost stream are not conclusive replies", async () => {
+  let count = 0
+  const f = await fixture((_input, _init, frame) => {
+    if (++count === 1) return new Response('id: p\n\ndata: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n',
+      { headers: { "content-type": "text/event-stream" } })
+    const reply = { jsonrpc: "2.0", id: frame.id, result: { content: [{ type: "text", text: "receipt" }] } }
+    const bytes = `: alive\r\n\r\nevent: message\r\ndata: ${JSON.stringify(reply)}\r\n\r\n`
+    return new Response(bytes, { headers: { "content-type": "text/event-stream" } })
+  }, { initializeSSE: true })
+  const e = event("sse")
+  f.before(e)
+  assert.match(await (await f.call(e)).text(), /receipt/)
+  assert.deepEqual(f.tools().map((x) => x.frame.params.arguments.params._nexus.intent), ["invoke", "recover"])
+})
+
+test("typed restarting retries same key after retry_after; conflict and completed failures never retry", async () => {
+  for (const terminal of [failure("invocation_key_conflict", { outcome: "not_sent" }), failure("domain_failure")]) {
+    let count = 0
+    const f = await fixture((_input, _init, frame) => result(frame.id, ++count === 1
+      ? failure("restarting", { outcome: "not_sent", retry_after: 0.002 }) : terminal))
+    const e = event("drain")
+    f.before(e)
+    assert.deepEqual((await (await f.call(e)).json()).result, terminal)
+    assert.equal(count, 2)
+    assert.deepEqual(f.tools().map((x) => x.frame.params.arguments.params._nexus.intent), ["invoke", "invoke"])
+    f.after(e, "error", terminal.content[0].text)
+    const next = event("resolved")
+    f.before(next)
+    assert.notEqual(next.input.params._nexus.invocation_id, e.input.params._nexus.invocation_id)
+  }
+})
+
+test("a successful payload containing error-shaped data is not a typed refusal", async () => {
+  let count = 0
+  const payload = { structuredContent: { error: { code: "restarting", outcome: "not_sent", retry_after: 1 } },
+    content: [{ type: "text", text: "ordinary successful data" }] }
+  const f = await fixture((_input, _init, frame) => { count++; return result(frame.id, payload) })
+  const e = event("data-not-error")
+  f.before(e)
+  assert.deepEqual((await (await f.call(e)).json()).result, payload)
+  assert.equal(count, 1)
+})
+
+test("capability is per session: old daemon is usable unkeyed, including zero-arg and lexical string params", async () => {
+  const f = await fixture((_input, _init, frame) => result(frame.id), { capable: false })
+  for (const input of [{}, { verb: "read", params: '{ "big": 9007199254740993, "x": 1.2300 }' }]) {
+    const e = event(JSON.stringify(input), input)
+    f.before(e)
+    await f.call(e)
+    assert.deepEqual(f.tools().at(-1).frame.params.arguments, input)
+  }
+  const e = event("other-session")
+  f.before(e)
+  globalThis[STATE].capabilities.set(JSON.stringify([URL, "different-session"]), true)
+  await f.call(e)
+  assert.equal(f.tools().at(-1).frame.params.arguments.params._nexus, undefined)
+})
+
+test("forbidden _nexus from pre-P4 rolls back to unkeyed without executing twice", async () => {
+  let count = 0
+  const f = await fixture((_input, _init, frame) => result(frame.id, ++count === 1
+    ? failure("forbidden_parameter", { message: "forbidden parameter '_nexus'" }) : undefined))
+  const e = event("rollback")
+  f.before(e)
+  await f.call(e)
+  assert.match(f.tools()[0].frame.params.arguments.params._nexus.invocation_id, keyPattern)
+  assert.equal(f.tools()[1].frame.params.arguments.params._nexus, undefined)
+  assert.equal(count, 2)
+})
+
+test("a possibly executed key NEVER becomes an unkeyed recovery on rollback", async () => {
+  let count = 0
+  const f = await fixture((_input, _init, frame) => {
+    count++
+    throw Object.assign(new Error("sent; reset"), { code: "ECONNRESET" })
+  })
+  const e = event("cannot-recover")
+  f.before(e)
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(), 20)
+  await assert.rejects(f.call(e, 1, { signal: controller.signal }))
+  f.after(e, "error")
+  globalThis[STATE].capabilities.clear()
+  const next = event("new-model-call")
+  f.before(next)
+  const response = await f.call(next)
+  assert.equal((await response.json()).result.structuredContent.error.code, "upstream_outcome_unknown")
+  assert.equal(count, 1)
+  assert.equal(next.input.params._nexus.invocation_id, e.input.params._nexus.invocation_id)
+})
+
+test("after timeout, byte-identical model re-issue adopts recover; session/argument changes and concurrent calls do not", async () => {
+  const f = await fixture((_input, _init, _frame) => { throw new Error("ambiguous") })
+  const e = event("first")
+  f.before(e)
+  const simultaneous = event("concurrent")
+  f.before(simultaneous)
+  assert.notEqual(simultaneous.input.params._nexus.invocation_id, e.input.params._nexus.invocation_id)
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(), 20)
+  await assert.rejects(f.call(e, 1, { signal: controller.signal }))
+  f.after(e, "error")
+  for (const different of [event("other-session", undefined, "ses_other"), event("other-args", { verb: "append_note", params: { text: "other" } })]) {
+    f.before(different)
+    assert.notEqual(different.input.params._nexus.invocation_id, e.input.params._nexus.invocation_id)
+  }
+  const next = event("reissued")
+  f.before(next)
+  assert.equal(next.input.params._nexus.invocation_id, e.input.params._nexus.invocation_id)
+  assert.equal(next.input.params._nexus.intent, "recover")
+})
+
+test("failed reconnect after a refused 404 retains invoke, not an unknown recovery", async () => {
+  const f = await fixture(() => new Response("no session", { status: 404 }))
+  const e = event("404")
+  f.before(e)
+  await f.call(e)
+  f.after(e, "error")
+  const next = event("reissued")
+  f.before(next)
+  assert.equal(next.input.params._nexus.invocation_id, e.input.params._nexus.invocation_id)
+  assert.equal(next.input.params._nexus.intent, "invoke")
+})
+
+test("an abort while waiting after typed not-sent keeps invoke for the model re-issue", async () => {
+  const f = await fixture((_input, _init, frame) => result(frame.id,
+    failure("restarting", { outcome: "not_sent", retry_after: 1 })))
+  const e = event("refused-then-aborted")
+  f.before(e)
+  const controller = new AbortController()
+  setTimeout(() => controller.abort(), 20)
+  await assert.rejects(f.call(e, 1, { signal: controller.signal }))
+  f.after(e, "error", "Request timed out")
+  const next = event("model-retries-refused")
+  f.before(next)
+  assert.equal(next.input.params._nexus.invocation_id, e.input.params._nexus.invocation_id)
+  assert.equal(next.input.params._nexus.intent, "invoke")
+})
+
+test("a reply seen by the fetch wrapper but lost by core's sibling close still adopts recover", async () => {
+  const f = await fixture((_input, _init, frame) => result(frame.id))
+  const e = event("parsed-but-lost")
+  f.before(e)
+  await f.call(e)
+  f.after(e, "error", "Connection closed")
+  const next = event("model-retries")
+  f.before(next)
+  assert.equal(next.input.params._nexus.invocation_id, e.input.params._nexus.invocation_id)
+  assert.equal(next.input.params._nexus.intent, "recover")
+})
+
+test("refused TCP is not-sent, and a lost keyed reply returns its retained receipt with only one effect", async () => {
+  let count = 0
+  let effects = 0
+  const receipt = { content: [{ type: "text", text: "original handle + etch-unique-job" }],
+    _meta: { [META]: { protocol: 1, state: "completed", replayed: true, retained: true } } }
+  const f = await fixture((_input, _init, frame) => {
+    count++
+    const intent = frame.params.arguments.params._nexus.intent
+    if (count === 1) { assert.equal(intent, "invoke"); throw Object.assign(new Error("refused"), { code: "ECONNREFUSED" }) }
+    if (count === 2) { effects++; assert.equal(intent, "invoke"); throw Object.assign(new Error("reset"), { code: "ECONNRESET" }) }
+    assert.equal(intent, "recover")
+    return result(frame.id, receipt)
+  })
+  const e = event("retained")
+  f.before(e)
+  assert.deepEqual((await (await f.call(e)).json()).result, receipt)
+  assert.equal(effects, 1)
+  assert.equal(new Set(f.tools().map((x) => x.frame.params.arguments.params._nexus.invocation_id)).size, 1)
+})
+
+test("other tools/plugins are untouched and the existing timeout/abort budgets are preserved", async () => {
+  const f = await fixture((_input, _init, frame) => result(frame?.id))
+  const e = { ...event("ssh"), tool: "ssh_a100_run_command" }
+  const input = e.input
+  f.before(e)
+  assert.equal(e.input, input)
+  const init = { method: "POST", body: "{}", timeout: 3600000 }
+  await globalThis.fetch("http://provider.invalid/responses", init)
+  assert.equal(f.sent.at(-1).init, init)
+  await globalThis.fetch("http://127.0.0.1:18988/mcp", { method: "GET" })
+  assert.deepEqual(f.sent.at(-1).init, { method: "GET", timeout: false })
+  const keyed = event("workflowy")
+  f.before(keyed)
+  const controller = new AbortController()
+  await f.call(keyed, 1, { signal: controller.signal })
+  assert.equal(f.sent.at(-1).init.timeout, false)
+  assert.equal(f.sent.at(-1).init.signal, controller.signal)
+})
+
+test("capable stateless sessions and zero-arg/string params preserve the carrier without numeric round-trip", async () => {
+  const f = await fixture((_input, _init, frame) => result(frame.id), { session: null })
+  for (const input of [{}, { verb: "read", params: '{ "big": 9007199254740993, "x": 1.2300 }' }]) {
+    const e = event(JSON.stringify(input), input)
+    f.before(e)
+    await f.call(e)
+    const params = f.tools().at(-1).frame.params.arguments.params
+    const carrier = typeof params === "string" ? JSON.parse(params)._nexus : params._nexus
+    assert.match(carrier.invocation_id, keyPattern)
+    if (typeof params === "string") assert.match(params, /9007199254740993, "x": 1\.2300/)
+  }
+})

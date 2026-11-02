@@ -23,7 +23,10 @@
  * the SDK's request timer, independent of fetch.
  *
  * The wrapper is installed once per process (a Symbol.for key on globalThis); a second plugin
- * instance (another location) only adds its URLs.
+ * instance (another location) only adds its URLs. This file also owns Workflowy invocation identity:
+ * execute.before changes the input core executes; the fetch seam learns initialize capabilities and
+ * retries only not-sent requests or lookups of an already-keyed invocation. execute.after keeps an
+ * unresolved key for an identical model re-issue when core cannot finish transport recovery.
  */
 
 const STATE_KEY = Symbol.for("opencode-companion.mcp-fetch-timeout")
@@ -32,6 +35,207 @@ interface WrapperState {
   urls: Set<string> // normalized origin+pathname of every remote MCP server
   original: typeof fetch
   hits: number // requests that got timeout:false (for probes)
+  workflowy: Set<string>
+  capabilities: Map<string, boolean>
+  invocations: Map<string, Invocation>
+}
+
+interface Invocation {
+  key: string
+  input: any
+  match: string
+  intent: "invoke" | "recover"
+  keyed: boolean
+  answered: boolean
+  errorText?: string
+}
+
+const INVOCATION_META = "workflowy-nexus/invocation"
+const FAMILY_TOOL = /^workflowy_(anchor|beacon|glimpse|lightning_rod|node|slice_group|system|tag)$/
+
+function object(value: any): value is Record<string, any> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function paramsObject(value: any): Record<string, any> | undefined {
+  if (object(value)) return value
+  if (typeof value === "string") {
+    try { const parsed = JSON.parse(value); if (object(parsed)) return parsed } catch {}
+  }
+}
+
+/** Splice string params rather than round-tripping their numbers or whitespace. */
+function withInvocation(input: any, invocation: Invocation): any {
+  const carrier = { protocol: 1, invocation_id: invocation.key, intent: invocation.intent }
+  if (typeof input.params === "string") {
+    const at = input.params.lastIndexOf("}")
+    const separator = Object.keys(paramsObject(input.params) ?? {}).length ? "," : ""
+    return { ...input, params: input.params.slice(0, at) + separator + '"_nexus":' + JSON.stringify(carrier) + input.params.slice(at) }
+  }
+  return { ...input, params: { ...input.params, _nexus: carrier } }
+}
+
+function callIdentity(event: any): string {
+  return JSON.stringify([event.sessionID, event.messageID, event.id])
+}
+
+function capabilityKey(url: string, headers: Headers): string {
+  return JSON.stringify([url, headers.get("mcp-session-id") ?? ""])
+}
+
+function toolError(result: any): any {
+  if (!result?.isError) return
+  if (object(result?.structuredContent?.error)) return result.structuredContent.error
+  for (const part of result.content ?? []) {
+    if (part.type !== "text") continue
+    try { const value = JSON.parse(part.text); if (object(value?.error)) return value.error } catch {}
+  }
+}
+
+/** Read only to the matching RPC reply. A priming/progress event is not an answer. */
+async function rpcReply(response: Response, id: any): Promise<any> {
+  const reader = response.body?.getReader()
+  if (!reader) return
+  const decoder = new TextDecoder()
+  const sse = response.headers.get("content-type")?.includes("text/event-stream")
+  let pending = ""
+  const match = (text: string) => {
+    try {
+      const value = JSON.parse(text)
+      if (value.id === id && ("result" in value || "error" in value)) return value
+    } catch {}
+  }
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      pending += decoder.decode(value, { stream: !done })
+      if (sse) {
+        for (;;) {
+          const boundary = /\r?\n\r?\n/.exec(pending)
+          if (!boundary) break
+          const frame = pending.slice(0, boundary.index)
+          pending = pending.slice(boundary.index + boundary[0].length)
+          const reply = match(frame.split(/\r?\n/).filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trimStart()).join("\n"))
+          if (reply) return reply
+        }
+      }
+      if (done) return match(pending.startsWith("data:") ? pending.slice(5).trim() : pending)
+    }
+  } finally {
+    // A tee's cancellation waits for its other branch. Do not await it: the SDK reads that branch next.
+    void reader.cancel().catch(() => {})
+  }
+}
+
+function pause(seconds: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); reject(signal?.reason ?? new Error("Aborted")) }
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve() }, seconds * 1000)
+    if (signal?.aborted) abort()
+    else signal?.addEventListener("abort", abort, { once: true })
+  })
+}
+
+function refusedConnection(error: any): boolean {
+  // A reset, timeout or generic TypeError is NOT no-send evidence.
+  return [error?.code, error?.cause?.code].some((code) => code === "ECONNREFUSED" || code === "ConnectionRefused")
+}
+
+function unknownReply(id: any, invocation: Invocation): Response {
+  const body = { success: false, error: {
+    code: "upstream_outcome_unknown", message: "The current daemon cannot recover this keyed invocation.",
+    retryable: false, outcome: "unknown", invocation_id: invocation.key, recovery: "read_back_before_retry",
+  } }
+  invocation.answered = true
+  invocation.errorText = JSON.stringify(body)
+  return Response.json({ jsonrpc: "2.0", id, result: {
+    isError: true, structuredContent: body, content: [{ type: "text", text: JSON.stringify(body) }],
+  } })
+}
+
+// @beacon[
+//   id=oc-workflowy@workflowyFetch,
+//   slice_labels=opc-basic,
+//   kind=ast,
+//   comment=Learns per-session Workflowy capability; sends keyed calls or unkeyed compatibility calls and recovers ambiguous keyed sends without starting missing work. Keeps the caller's abort signal and timeout unchanged.,
+// ]
+async function workflowyFetch(state: WrapperState, input: any, init: any, url: string): Promise<Response> {
+  let frame: any
+  try { if (typeof init?.body === "string") frame = JSON.parse(init.body) } catch {}
+  if (!frame) return state.original(input, init)
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+  if (frame.method === "initialize") {
+    const response = await state.original(input, init)
+    if (response.ok) {
+      const reply = await rpcReply(response.clone(), frame.id)
+      const sessionHeaders = new Headers()
+      const session = response.headers.get("mcp-session-id")
+      if (session) sessionHeaders.set("mcp-session-id", session)
+      state.capabilities.set(capabilityKey(url, sessionHeaders), reply?.result?._meta?.[INVOCATION_META]?.protocol === 1)
+    }
+    return response
+  }
+  if (frame.method !== "tools/call") return state.original(input, init)
+  const key = paramsObject(frame.params?.arguments?.params)?._nexus?.invocation_id
+  const invocation = state.invocations.get(key)
+  if (!invocation) return state.original(input, init)
+  const scope = capabilityKey(url, headers)
+  for (;;) {
+    init?.signal?.throwIfAborted()
+    const capable = state.capabilities.get(scope) === true
+    // A fresh call to an old daemon is unkeyed. A possibly executed call must never become a fresh unkeyed write.
+    if (!capable && invocation.keyed && invocation.intent === "recover") return unknownReply(frame.id, invocation)
+    const args = capable ? withInvocation(invocation.input, invocation) : invocation.input
+    const body = JSON.stringify({ ...frame, params: { ...frame.params, arguments: args } })
+    invocation.answered = false
+    invocation.errorText = undefined
+    if (capable) invocation.keyed = true
+    let response: Response
+    let mayHaveRun = true
+    try {
+      response = await state.original(input, { ...init, body })
+      // The SDK/core owns session replacement. A 404 refuses THIS attempt, never a previous ambiguous send.
+      if (!response.ok) {
+        if (response.status !== 404) invocation.intent = "recover"
+        return response
+      }
+      const reply = await rpcReply(response.clone(), frame.id)
+      if (!reply) throw new Error("Workflowy response stream ended before its RPC reply")
+      invocation.answered = true
+      const error = toolError(reply.result)
+      if (error?.code === "restarting" && error.outcome === "not_sent") {
+        mayHaveRun = false
+        invocation.answered = false
+        void response.body?.cancel().catch(() => {})
+        await pause(error.retry_after > 0 ? error.retry_after : 1, init?.signal)
+        continue
+      }
+      if (capable && error?.code === "forbidden_parameter" && JSON.stringify(error).includes("_nexus")) {
+        mayHaveRun = false
+        invocation.answered = false
+        state.capabilities.set(scope, false)
+        void response.body?.cancel().catch(() => {})
+        if (invocation.intent === "invoke") invocation.keyed = false
+        continue
+      }
+      if (reply.result?.isError) {
+        invocation.errorText = (reply.result.content ?? []).filter((part: any) => part.type === "text")
+          .map((part: any) => part.text).join("\n").trim() || "MCP tool returned an error"
+      }
+      return response
+    } catch (error) {
+      if (init?.signal?.aborted) {
+        if (capable && mayHaveRun && !invocation.answered && !refusedConnection(error)) invocation.intent = "recover"
+        throw error
+      }
+      if (!refusedConnection(error)) {
+        if (!capable) throw error // unkeyed work may have run; no blind resend
+        invocation.intent = "recover"
+      }
+      await pause(1, init?.signal)
+    }
+  }
 }
 
 /** origin + pathname, no trailing slash, no query/hash: the key a request URL is matched on. */
@@ -67,16 +271,19 @@ function install(): WrapperState {
   const g = globalThis as any
   if (g[STATE_KEY]) return g[STATE_KEY] as WrapperState
   const original: typeof fetch = g.fetch
-  const state: WrapperState = { urls: new Set(), original, hits: 0 }
+  const state: WrapperState = {
+    urls: new Set(), original, hits: 0, workflowy: new Set(), capabilities: new Map(), invocations: new Map(),
+  }
 
   const wrapped = function (input: any, init?: any) {
+    const key = normalize(requestUrl(input) ?? "")
     if (init?.timeout === undefined) {
-      const key = normalize(requestUrl(input) ?? "")
       if ((key && state.urls.has(key)) || hasMcpHeader(input, init)) {
         state.hits++
-        return original(input, { ...init, timeout: false } as any)
+        init = { ...init, timeout: false }
       }
     }
+    if (key && state.workflowy.has(key)) return workflowyFetch(state, input, init, requestUrl(input)!)
     return original(input, init)
   } as typeof fetch
   // Keep Bun's extras (fetch.preconnect) reachable through the wrapper.
@@ -94,17 +301,59 @@ function install(): WrapperState {
 //   role=McpFetchTimeoutPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
+//   comment=Preserves MCP timeout:false and binds Workflowy logical calls to one key through initialize capability, transport recovery and identical unresolved model re-issues; other MCP servers and provider traffic keep their existing behavior.,
 // ]
 const McpFetchTimeoutPlugin = {
   id: "opencode-companion.mcp-fetch-timeout",
   async setup(ctx: any) {
     const state = install()
+    const active = new Map<string, Invocation>()
+    const pending = new Map<string, Invocation[]>()
+    await ctx.tool.hook("execute.before", (event: any) => {
+      if (!FAMILY_TOOL.test(event.tool) || !object(event.input)) return
+      if (event.input.params !== undefined && !paramsObject(event.input.params)) return
+      const identity = callIdentity(event)
+      let invocation = active.get(identity)
+      if (!invocation) {
+        const match = JSON.stringify([event.sessionID, event.tool, event.input])
+        const previous = pending.get(match)?.shift()
+        if (!pending.get(match)?.length) pending.delete(match)
+        invocation = previous ?? {
+          key: "nxi1-" + crypto.randomUUID(), input: event.input, match, intent: "invoke",
+          keyed: false, answered: false,
+        }
+        active.set(identity, invocation)
+        state.invocations.set(invocation.key, invocation)
+      }
+      event.input = withInvocation(invocation.input, invocation)
+    })
+    await ctx.tool.hook("execute.after", (event: any) => {
+      const identity = callIdentity(event)
+      const invocation = active.get(identity)
+      if (!invocation) return
+      active.delete(identity)
+      // Keep the identity until core delivers a conclusive answer, including when it closes a sibling.
+      const deliveredError = invocation.errorText !== undefined && event.error?.message === invocation.errorText
+      if (event.status === "error" && invocation.keyed && !deliveredError) {
+        // Even a reply observed here can be lost when core closes a sibling before the SDK consumes it.
+        if (invocation.answered) invocation.intent = "recover"
+        // `invoke` survives a refused 404; an ambiguous send already made intent sticky `recover`.
+        const queue = pending.get(invocation.match) ?? []
+        queue.push(invocation)
+        pending.set(invocation.match, queue)
+      } else {
+        state.invocations.delete(invocation.key)
+      }
+    })
     // A transform is replayed on every reload; adding to a Set keeps it idempotent.
     await ctx.mcp.transform((editor: any) => {
-      for (const [, server] of editor.list()) {
+      for (const [name, server] of editor.list()) {
         if (server?.type === "remote" && typeof server.url === "string") {
           const key = normalize(server.url)
-          if (key) state.urls.add(key)
+          if (key) {
+            state.urls.add(key)
+            if (name === "workflowy") state.workflowy.add(key)
+          }
         }
       }
     })

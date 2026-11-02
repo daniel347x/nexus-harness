@@ -39,6 +39,7 @@ import time
 from pathlib import Path
 
 import pytest
+from test_workflowy_invocation import adapter, Peer, serving  # noqa: F401 — parametrized real adapters
 
 SCRIPTS = Path(__file__).resolve().parent
 DEFAULT_CLIENT = SCRIPTS / "oc_map_refresh.py"
@@ -192,7 +193,7 @@ class _FakeWorkflowy:
         self.calls.append(("node", "read", {"node_handle": handle}))
         return self.note_text
 
-    async def call(self, family: str, verb: str, params: dict | None = None) -> str:
+    async def call(self, family: str, verb: str, params: dict | None = None, *, invocation_id=None) -> str:
         p = dict(params or {})
         self.calls.append((family, verb, p))
         if (family, verb) == ("beacon", "map.refresh"):
@@ -531,3 +532,54 @@ def test_a_linked_worktree_excludes_the_probe_in_the_shared_git_dir(client, tmp_
     assert client._exclude_probe_from_git(wt / "sub") == "", "a later run adds nothing"
     assert (main / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines().count(client.PROBE_NAME) == 1
     assert not (gitdir / "info").exists(), "git reads a worktree's exclude from the common dir, not its own gitdir"
+
+
+@pytest.mark.parametrize('fault_on', [('beacon', 'map.refresh'), ('system', 'job.status')])
+def test_restart_recovers_launch_or_poll_never_refires(client, adapter, monkeypatch, capsys, fault_on):
+    peer = Peer('lost', fault_on=fault_on)
+    def read(request):
+        name, args = request['params']['name'], request['params']['arguments']
+        if (name, args['verb']) == ('beacon', 'map.refresh'):
+            return _GOOD_LAUNCH
+        if (name, args['verb']) == ('system', 'job.status'):
+            assert args['params']['job_id'] == LAUNCH_JOB
+            return _completed(3)
+        if (name, args['verb']) == ('beacon', 'resolve'):
+            return _RESOLVED
+        return json.loads(_NOTE_TEXT)
+    peer.reader = read
+    args = argparse.Namespace(node=NODE, mode='file', repo_path=None, no_probe=True, expect_symbol=SENTINEL,
+                              timeout=600, poll=0, dry_run=False)
+    with serving(peer) as url:
+        monkeypatch.setattr(client, 'Workflowy', lambda: adapter(url))
+        assert asyncio.run(client.main(args)) == 0
+    out = capsys.readouterr().out
+    launches = [r for r in peer.requests if r['params']['arguments']['verb'] == 'map.refresh']
+    assert len([e for e in peer.effects if e[:2] == ('beacon', 'map.refresh')]) == 1
+    key = launches[0]['params']['arguments']['params']['_nexus']['invocation_id']
+    assert key in out and LAUNCH_JOB in out
+    assert out.index(key) < out.index('launched ' + LAUNCH_JOB)
+    if fault_on == ('beacon', 'map.refresh'):
+        assert len(launches) == 2 and launches[1]['params']['arguments']['params']['_nexus']['intent'] == 'recover'
+    else:
+        assert len(launches) == 1
+
+
+def test_unknown_launch_keeps_probe_and_never_adopts_or_refires(client, monkeypatch, capsys, tmp_path):
+    from workflowy_invocation import OutcomeUnknown
+    repo = _repo(tmp_path)
+    wf = _FakeWorkflowy()
+    original_call = wf.call
+    async def unknown(family, verb, params=None, **kwargs):
+        if verb == 'map.refresh':
+            wf.calls.append((family, verb, dict(params)))
+            raise OutcomeUnknown(kwargs['invocation_id'], 'receipt lost')
+        return await original_call(family, verb, params, **kwargs)
+    wf.call = unknown
+    monkeypatch.setattr(client, 'Workflowy', lambda: wf)
+    args = argparse.Namespace(node=NODE, mode='folder', repo_path=str(repo), no_probe=False, expect_symbol=None,
+                              timeout=600, poll=0, dry_run=False)
+    assert asyncio.run(client.main(args)) == 4
+    assert len(_launches(wf.calls)) == 1 and not _job_list_calls(wf.calls)
+    assert 'def oc_map_refresh_probe_' in (repo / client.PROBE_NAME).read_text()
+    assert 'do NOT re-fire' in capsys.readouterr().err

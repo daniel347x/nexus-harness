@@ -16,9 +16,10 @@ What it does, and refuses to do:
      beacon.check never reports it; the script lists it in the checkout's .git/info/exclude (local, never committed).
      When no job gets launched (a refusal), the probe is put back exactly as it was, so a running job is not disturbed.
      --no-probe disables this and falls back to --expect-symbol / the blind grace. FILE mode never probes.
-  2. beacon(verb='map.refresh', {node_handle, mode}) EXACTLY ONCE. Prints the job record, keeps job_id. A refusal
+  2. One logical beacon(verb='map.refresh', {node_handle, mode}) launch. Prints and keeps its invocation key and job_id. A refusal
      (cooldown_active with retry_after · overlap_conflict · coherence_barrier_active · map_target_invalid ·
-     governance_cleanup_required · anything else) exits non-zero with the daemon's own message. NEVER retries, NEVER `force`.
+      governance_cleanup_required · anything else) exits non-zero with the daemon's own message. Transport recovery asks
+      for that same receipt; typed not-sent retries are safe. An unknown launch never refires. NEVER `force`.
   3. Polls system(verb='job.status', {job_id, view: 'summary'}) every --poll seconds until terminal
      (one logged fallback to the old default if an older daemon rejects `view`):
      completed / completed_with_warnings → continue (warnings printed) · failed / cancelled → exit non-zero.
@@ -46,6 +47,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy, note_json  # noqa: E402
+from workflowy_invocation import OutcomeUnknown, mint_invocation_id  # noqa: E402
 
 TERMINAL_OK = {"completed", "completed_with_warnings"}
 TERMINAL_BAD = {"failed", "cancelled"}
@@ -234,10 +236,10 @@ def _exclude_probe_from_git(probe_dir: Path) -> str:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One map refresh and its terminal and readiness waits: folder mode rewrites the one persistent probe with a fresh sentinel (kept and git-excluded so no ghost FILE node is left; put back as it was when nothing launches) and each job poll names the summary view with one logged legacy-schema fallback. Terminal detection warnings and exits stay unchanged.,
+#   comment=One logical map launch with its printed invocation key and job id; lost launch answers recover that receipt and polls reconnect to the same job. Unknown launches keep the sentinel and never refire; summary-view fallback and readiness waits stay unchanged.,
 # ]
 async def main(a: argparse.Namespace) -> int:
-    """Rewrite the probe, launch once, poll summaries, wait for the sentinel; an older schema falls back for this run only."""
+    """Launch once with a retained key, poll the same job through reconnects, then wait for its sentinel."""
     t0 = time.monotonic()
     probe_restore: tuple[Path, bytes | None] | None = None  # (probe, its bytes before this run) until a job is launched
     sentinel_symbol: str | None = a.expect_symbol
@@ -289,8 +291,23 @@ async def main(a: argparse.Namespace) -> int:
 
             # -- 2 · launch ONCE
             launched_at = time.time()
-            launch_txt = await wf.call("beacon", "map.refresh", {"node_handle": a.node, "mode": a.mode})
+            invocation_id = mint_invocation_id()
+            print(f"launch invocation {invocation_id}", flush=True)
+            try:
+                launch_txt = await wf.call("beacon", "map.refresh", {"node_handle": a.node, "mode": a.mode},
+                                           invocation_id=invocation_id)
+            except OutcomeUnknown as error:
+                probe_restore = None  # it may be in use by an accepted job
+                print(f"OUTCOME UNKNOWN — invocation {invocation_id}: {error}. Check system.job.status; do NOT re-fire.",
+                      file=sys.stderr)
+                return EXIT_FAILED
             launch = _j(launch_txt)
+            error = launch.get("error") or {}
+            if isinstance(error, dict) and error.get("outcome") == "unknown":
+                probe_restore = None
+                print(f"OUTCOME UNKNOWN — invocation {invocation_id}: {launch_txt}. Check system.job.status; do NOT re-fire.",
+                      file=sys.stderr)
+                return EXIT_FAILED
             job_id = _find_job_id(launch) if launch.get("success") is not False else None
             if not job_id:
                 # the reply may be a shape we do not parse: the job list is the authority, not our parser
@@ -306,7 +323,7 @@ async def main(a: argparse.Namespace) -> int:
                       file=sys.stderr)
                 return EXIT_REFUSED
             probe_restore = None  # a job is reconciling the new sentinel: the probe stays as written, whatever follows
-            print(f"launched {job_id} · status {launch.get('status', '?')}")
+            print(f"launched {job_id} · invocation {invocation_id} · status {launch.get('status', '?')}", flush=True)
 
             # -- 3 · poll to terminal
             status, rec = "", {}
@@ -362,7 +379,7 @@ async def main(a: argparse.Namespace) -> int:
                     await asyncio.sleep(SENTINEL_POLL_S)
 
         # -- 5 · the one line
-        print(f"{job_id} · {status} · {_elapsed(t0)} · files_refreshed={files if files is not None else '?'} · sentinel resolved {sentinel}"
+        print(f"{job_id} · invocation {invocation_id} · {status} · {_elapsed(t0)} · files_refreshed={files if files is not None else '?'} · sentinel resolved {sentinel}"
               + (f" ({sentinel_symbol})" if sentinel == "yes" else ""))
         return 0
     finally:
