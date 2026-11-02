@@ -490,6 +490,86 @@ def test_a_turn_adopted_mid_way_treats_the_folder_as_unknown_until_its_result(tm
         asyncio.run(scenario())
 
 
+def test_a_failed_adoption_cannot_launder_a_blocked_session_into_ready(tmp_path, monkeypatch):
+    """State is restored from durable facts, because a failed adoption overwrites `state`."""
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        scratch.stop_host()
+        write_record(scratch, {**host_store_record(scratch, row), 'state': 'launch_blocked',
+                               'financial_route_attention': True})
+        build = adoption.build
+        def raises(host, record, alive):
+            raise RuntimeError('fixture')
+        monkeypatch.setattr(adoption, 'build', raises)
+        async def first():
+            async with serving(scratch) as host:
+                assert host.store.get('sessions', row['native_uuid'])['state'] == 'ownership_unknown'
+        asyncio.run(first())
+        monkeypatch.setattr(adoption, 'build', build)
+        async def second():
+            async with serving(scratch) as host:
+                session = host.sessions[row['native_uuid']]
+                assert session.record['state'] == 'launch_blocked'
+                await caught_up(host, session)
+                assert session.record['state'] == 'launch_blocked'
+        asyncio.run(second())
+
+
+def test_workflowy_tools_are_rechecked_and_the_bearer_comes_from_the_launch_route(tmp_path, monkeypatch):
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        scratch.stop_host()
+        write_record(scratch, {**host_store_record(scratch, row), 'workflowy_readiness_required': True,
+                               'workflowy_ready': False})
+        monkeypatch.setenv('WORKFLOWY_MCP_BEARER', 'fixture-bearer')
+        async def scenario():
+            async with serving(scratch) as host:
+                session = host.sessions[row['native_uuid']]
+                assert session.record['state'] == 'initializing'
+                assert session.workflowy_bearer == 'fixture-bearer'
+                await until(lambda: session.record.get('workflowy_ready'))
+                await until(lambda: session.record['state'] == 'ready')
+                await caught_up(host, session)
+        asyncio.run(scenario())
+
+
+def test_a_missing_bearer_does_not_stop_an_adoption(tmp_path, monkeypatch):
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        scratch.stop_host()
+        write_record(scratch, {**host_store_record(scratch, row), 'workflowy_readiness_required': True,
+                               'workflowy_ready': True})
+        import claude_headless.launch as launch
+        def none(environ):
+            raise RuntimeError('no bearer')
+        monkeypatch.setattr(launch, '_resolve_bearer', none)
+        async def scenario():
+            async with serving(scratch) as host:
+                session = host.sessions[row['native_uuid']]
+                assert session.workflowy_bearer is None and session.record['state'] == 'ready'
+        asyncio.run(scenario())
+
+
+def test_an_intent_journaled_only_in_raw_stays_a_visible_intent_never_a_replay(tmp_path):
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        scratch.stop_host()
+        with Path(row['run_dir'], 'stdin.bin').open('ab') as raw:
+            raw.write(b'{"type":"user","uuid":"never-indexed"}\n')
+        async def scenario():
+            async with serving(scratch) as host:
+                session = host.sessions[row['native_uuid']]
+                gap, = rows_of(host, session.sid, 'raw_reconciliation_gap')
+                assert gap['stream'] == 'stdin'
+                await caught_up(host, session)
+                assert not users(row) and not session.record.get('protocol_attention')
+        asyncio.run(scenario())
+
+
 def test_a_quota_interrupt_lost_with_the_host_is_retried_by_the_next_retry_frame(tmp_path):
     with Scratch(tmp_path) as scratch:
         scratch.start()
@@ -688,6 +768,8 @@ def test_a_reused_pid_is_gone_and_is_never_touched(tmp_path):
             async with serving(scratch) as host:
                 await until(lambda: host.store.get('sessions', sid)['owner'] == 'gone')
                 assert host.warm['ended'] == [row['execution_id']]
+                assert rows_of(host, sid, 'generation_adopted') and rows_of(host, sid, 'process_drains_settled')
+                assert not host.store.get('sessions', sid).get('protocol_attention')  # gone, not unreadable
         asyncio.run(scenario())
 
 
@@ -714,6 +796,68 @@ def test_raw_missing_or_short_at_a_dead_generation_is_attention_never_replay(tmp
                 assert not host.store.records('recoveries', sid)
                 assert not host.empty_conversation_proved(sid, record)
                 assert not [r for r in rows_of(host, sid, 'raw_reconciliation_gap') if r['stream'] != 'stdin']
+        asyncio.run(scenario())
+
+
+def test_a_dead_generation_this_host_cannot_read_stays_unparsed_and_unreplayed(tmp_path):
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        mid = scratch.send(row, 'hold the turn open')
+        scratch.wait(lambda: scratch.state(row).get('primary_turn_open') is True)
+        scratch.stop_host()
+        emit(row, line({'type': 'assistant', 'uuid': 'unread', 'message': {'role': 'assistant', 'content': []}}))
+        path = Path(row['run_dir'], 'stdout.bin')
+        scratch.wait(lambda: b'unread' in path.read_bytes())
+        kill_child(scratch, row)
+        write_record(scratch, {**host_store_record(scratch, row), 'channels': 0})
+        sid = row['native_uuid']
+        async def scenario():
+            async with serving(scratch) as host:
+                record = host.store.get('sessions', sid)
+                assert record['protocol_attention'] and record['owner'] == 'gone'
+                assert not [r for r in rows_of(host, sid) if json.loads(r['detail']).get('uuid') == 'unread']
+                assert not [r for r in rows_of(host, sid, 'raw_reconciliation_gap') if r['stream'] != 'stdin']
+                assert incidents(host, sid, 'reconciliation_uncertain')[0]['message_uuids'] == [mid]
+                assert not host.store.records('recoveries', sid)
+        asyncio.run(scenario())
+
+
+def test_an_ended_failed_start_is_not_escalated_again_by_each_host(tmp_path):
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        scratch.stop_host()
+        kill_child(scratch, row)
+        write_record(scratch, {**host_store_record(scratch, row), 'owner': 'gone', 'state': 'exited', 'exit_code': 3,
+                               'last_result_cursor': None})
+        async def scenario():
+            async with serving(scratch) as host:
+                assert not incidents(host, row['native_uuid'], 'startup_failure')
+        asyncio.run(scenario())
+
+
+@pytest.mark.parametrize('evidence', ['queued-wake', 'wake-turn-open'])
+def test_a_lost_wake_recovers_once_with_no_inputs(tmp_path, evidence):
+    with Scratch(tmp_path) as scratch:
+        scratch.start()
+        row = scratch.launch()
+        scratch.stop_host()
+        kill_child(scratch, row)
+        write_record(scratch, {**host_store_record(scratch, row), **({'native_wake_pending': True}
+                     if evidence == 'queued-wake' else {'primary_turn_open': True})})
+        sid = row['native_uuid']
+        async def scenario():
+            async with serving(scratch) as host:
+                lost, = incidents(host, sid, 'background_lost') or [None]
+                await until(lambda: incidents(host, sid, 'background_lost'))
+                lost, = incidents(host, sid, 'background_lost')
+                assert lost['detail']['native_wake_pending'] == (evidence == 'queued-wake')
+                await until(lambda: (host.store.records('recoveries', sid) or [{}])[0].get('status') in ('accepted', 'completed'))
+                recovery, = host.store.records('recoveries', sid)
+                assert recovery['source_message_uuids'] == []
+                session = host.sessions[sid]
+                scratch.children[session.process.pid] = session.record['process_witness']
         asyncio.run(scenario())
 
 
@@ -1125,6 +1269,9 @@ def cli(run, stubborn=False):
                 output({'type': 'system', 'subtype': 'background_tasks_changed', 'tasks': tasks})
             elif subtype == 'get_settings':
                 reply(frame, {'applied': {'model': 'claude-haiku-5-5', 'effort': 'low'}, 'effective': {'effortLevel': 'low'}})
+            elif subtype == 'mcp_status':
+                reply(frame, {'mcpServers': [{'name': 'workflowy', 'status': 'connected',
+                                              'tools': [{'name': 'mcp__workflowy__node'}]}]})
             elif subtype == 'end_session':
                 reply(frame)
                 return

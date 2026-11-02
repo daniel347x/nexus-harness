@@ -157,6 +157,7 @@ def test_a_later_host_takes_over_the_first_hosts_live_generation(tmp_path, monke
             nexus = answer['response']['response']['updatedInput']['params']['_nexus']
             assert nexus == {'protocol': 1, 'invocation_id': UNRESOLVED_KEY, 'intent': 'recover'}
             assert witness(child.pid) == session.record['process_witness']  # never signalled
+            await until(lambda: host.rows_health()['remaining_sessions'] == 0)  # new journal kinds project cleanly
         finally:
             host.supervisor_task.cancel()
             session = host.sessions.get(sid)
