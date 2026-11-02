@@ -18,6 +18,7 @@
  * a reply holding its raw text, so nothing about it can stop a page. Nothing is stored anywhere else, and a turn needs no star
  * (context.ref: the row's ref). The context is the whole turn, however long (context.whole), never the note's head-and-tail crop.
  * The prompts are fixed defaults (REPLY_* in refine-defaults.js); the rest is note-editor.js's engine, so neither keeps a copy.
+ * The message he is answering stays in view through all three phases (messageView in note-editor.js, shared with the Edit Note window).
  * What each control does at this moment is one table (TIPS): the desktop's hover text, set with each label in paint, and on the phone the
  * same words under a ? (showHelp). */
 (() => {
@@ -56,30 +57,16 @@
   // A press on one of the view's controls leaves the box its focus, so its selection and the phone's keyboard stay; with the phone's
   // keyboard already down the press keeps its native default, because preventing it can revive the box's old focus on iOS (m.js
   // wirePasteSelection's rule).
-  const keyboardUp = () => { const viewport = globalThis.visualViewport; return document.activeElement === view?.box && (!viewport || viewport.height < globalThis.innerHeight); };
+  const keyboardUp = () => engine().keyboardUp(view?.box);
   function keep(event) { if (!config.sheet || keyboardUp()) event.preventDefault(); }
-  // A press keep cancels leaves the click to the browser, and nothing here depends on one: on the phone with the keyboard up a tap acts as
-  // the finger lifts, inside the tap (m.js wireTapOnLift's rule), a finger that moved or panned acts on nothing, and the click that may
-  // follow is swallowed once, so one tap is one activation either way. With the keyboard down, or on a desktop, the native click stands.
-  let lift = null, swallowUntil = 0;
+  // A press keep cancels leaves the click to the browser, and nothing here depends on one: on the phone with the keyboard up every control in
+  // the view acts as the finger lifts (the tap rule, note-editor.js liftTaps). With the keyboard down, or on a desktop, the native click stands.
   function wireLift() {
-    globalThis.addEventListener('pointerdown', event => {
-      swallowUntil = 0;
-      const on = view && config.sheet && event.pointerType !== 'mouse' && event.isPrimary && keyboardUp() && view.layer.contains(event.target);
+    engine().liftTaps(event => {
+      const on = view && config.sheet && keyboardUp() && view.layer.contains(event.target);
       const control = on ? event.target.closest?.('a, button, label, .opc-reply-help-sheet') : null;
-      lift = control && control.tagName !== 'A' ? { control, id: event.pointerId, x: event.clientX, y: event.clientY } : null;
-    }, true);
-    globalThis.addEventListener('pointercancel', () => { lift = null; }, true);
-    globalThis.addEventListener('pointerup', event => {
-      const t = lift, control = t?.control.control || t?.control; lift = null;  // a label's own input: clicking the label would hand it the focus
-      if (!t || event.pointerId !== t.id || control.disabled || Math.hypot(event.clientX - t.x, event.clientY - t.y) > 12) return;
-      control.click(); swallowUntil = performance.now() + 1000;
-    }, true);
-    globalThis.addEventListener('click', event => {
-      if (!swallowUntil) return;
-      const late = performance.now() < swallowUntil; swallowUntil = 0;
-      if (late) { event.preventDefault(); event.stopImmediatePropagation(); }
-    }, true);
+      return control && control.tagName !== 'A' ? control : null;
+    });
   }
 
   // ---- the store: one verified entry per turn; what is empty or old goes. Tabs share it: anything there but what seen holds was
@@ -354,7 +341,7 @@
     ok.addEventListener('click', () => { const chosen = blocks.filter((_, i) => ticks[i].checked); if (!chosen.length) return; closePicker(); say(r, addPills(r, chosen, asked) || 'One pill per block: ' + (draftSaid(r, chosen) || 'tap a pill, say what you want about it, then Send.')); });
     if (config.sheet) actions.append(helpButton());
     actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', 'What are you replying to? Check one or more.'), list, actions); count();
-    view.picker = sheet; view.panel.append(sheet); paint();
+    view.picker = sheet; view.work.append(sheet); paint();
   }
   function closePicker() { if (view?.picker) { focusBox(); view.picker.remove(); view.picker = null; paint(); } }
   // Chosen blocks become pills, each in the first colour no pill of this reply holds. The instruction that went has done its work, so it
@@ -513,7 +500,7 @@
     if (view.help) return closeHelp();
     const step = stepOf(view.reply), words = TIPS[step], sheet = el('div', 'opc-reply-help-sheet'), list = el('dl', 'opc-reply-help-list');
     const controls = step === 'picker' ? [view.picker.querySelector('.opc-note-picker-ok'), view.picker.querySelector('.opc-note-picker-cancel')]
-      : [view.go, view.chainButton, view.refine, view.after, view.undo, ...(step === 'pill' ? [view.tickRow, view.drop, view.more] : []), view.shut];
+      : [view.go, view.chainButton, view.refine, view.after, view.undo, ...(step === 'pill' ? [view.tickRow, view.drop, view.more] : []), view.message.grow, view.shut];
     for (const control of controls) if (!control.hidden) list.append(el('dt', '', control.textContent.trim()), el('dd', '', control.title));
     sheet.dataset.step = step; sheet.setAttribute('role', 'note');
     sheet.append(el('p', 'opc-reply-help-close', 'Tap to close'), el('h3', 'opc-reply-help-title', words.title), el('p', 'opc-reply-help-lead', words.lead), list);
@@ -546,17 +533,19 @@
     const r = view.reply, target = shownTarget(r), pill = target === r.instruction ? null : target, job = jobs.get(targetId(r, target)), writing = !!view.writing, sheet = !!view.picker;
     if (target.unread) { delete target.unread; save(r); }  // the box shows it now, so from here it counts as his
     paintPills(r);
-    view.turn.hidden = !!pill;
     view.card.hidden = !pill;
+    if (view.strip) { view.strip.hidden = !r.pills.length; view.message.lead.hidden = !pill; }
     if (view.shown !== target) {
       view.shown = target; view.box.value = target.text;
       view.box.placeholder = pill ? 'What do you want to say about this?' : 'What are you replying to, and what do you want to ask? A few words, or leave it blank for one block per topic.';
       place(target);
       if (pill) engine().drawBlock(view.summary, pill.summary);
+      if (config.sheet) view.message.top();  // the phone reads the block first, then the message under it
     }
     if (pill) {
       view.tick.checked = goes(pill); view.tick.disabled = !pill.text.trim();
       view.box.style.setProperty('--dr-box', palette()[pill.color % palette().length][1]); view.box.dataset.ring = 'true';
+      view.message.lead.style.setProperty('--dr-box', palette()[pill.color % palette().length][1]);
     } else delete view.box.dataset.ring;
     view.box.dataset.refining = String(!!job);
     const tips = pill ? TIPS.pill : TIPS.instruction;
@@ -580,39 +569,42 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box. The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is Blocks or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
+  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box, and the message he is answering stays in view (note-editor.js messageView: the row's own text, or one read of its own after a reload): beside the box on the desktop, above it on the phone, with ⤢ for a larger view and the block's summary at the head of the same scroller. text: the message; excerpt: what names a turn with no text in hand (a ★ entry still loading). The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is Blocks or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
   // ]
-  function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '' } = {}) {
+  function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
     load(); sync();
     const session = star.key.slice(5, star.key.lastIndexOf('@'));
     let r = replies.get(star.key);
-    if (!r) r = { schemaVersion: 1, key: star.key, ref: star.ref || null, turn: { who, speaker, time, title, session, excerpt: String(text).replace(/\s+/g, ' ').trim().slice(0, EXCERPT) }, instruction: blank(), pills: [], active: null, at: Date.now() };
+    if (!r) r = { schemaVersion: 1, key: star.key, ref: star.ref || null, turn: { who, speaker, time, title, session, excerpt: String(text || excerpt).replace(/\s+/g, ' ').trim().slice(0, EXCERPT) }, instruction: blank(), pills: [], active: null, at: Date.now() };
     if (star.ref) r.ref = star.ref;
     if (typeof text === 'string' && text) texts.set(star.key, text);
     return show(r);
   }
   function show(r) {
     if (view) close();
-    const layer = el('div', 'opc-note-editor opc-reply'), panel = el('div', 'opc-note-panel'), top = el('div', 'opc-note-top');
-    layer.dataset.layout = config.sheet ? 'sheet' : 'panel'; layer.setAttribute('role', 'dialog'); layer.setAttribute('aria-modal', 'true'); layer.setAttribute('aria-label', 'Reply');
+    const layer = el('div', 'opc-note-editor opc-reply'), panel = el('div', 'opc-note-panel'), top = el('div', 'opc-note-top'), work = config.sheet ? panel : el('div', 'opc-note-work');
+    layer.dataset.layout = config.sheet ? 'sheet' : 'panel'; layer.dataset.message = 'true'; panel.dataset.message = 'small'; layer.setAttribute('role', 'dialog'); layer.setAttribute('aria-modal', 'true'); layer.setAttribute('aria-label', 'Reply');
     const button = (label, cls, tip) => { const b = el('button', 'opc-note-button ' + cls, label); b.type = 'button'; b.title = tip || ''; b.addEventListener('pointerdown', keep); return b; };
     const shut = button('✕', 'opc-reply-close', 'Close: your words and pills stay on this device for a day or so');
     top.append(el('h2', 'opc-note-title', '↩ Replying to ' + turnName(r))); if (config.sheet) top.append(helpButton()); top.append(shut);
-    const turn = el('p', 'opc-reply-turn', r.turn.excerpt + (r.turn.excerpt.length >= EXCERPT ? '…' : ''));
+    const box = el('textarea', 'opc-note-text'); box.spellcheck = true; box.setAttribute('autocapitalize', 'sentences'); box.setAttribute('aria-label', 'Your words');
+    const message = engine().messageView({ key: r.key, ref: r.ref, text: texts.get(r.key), excerpt: r.turn.excerpt, box, sheet: config.sheet, onText: text => texts.set(r.key, text) });
     const pills = el('div', 'dr-row opc-reply-pills'), more = el('button', 'dr-add', '＋'); more.type = 'button'; more.title = 'More blocks from this turn: back to the instruction box'; pills.append(more);
     more.addEventListener('pointerdown', keep);
     const card = el('div', 'opc-reply-card'), cardHead = el('div', 'opc-reply-card-head'), tickRow = el('label', 'opc-reply-tick'), tick = el('input'), drop = button('Drop', 'opc-reply-drop', 'Drop this pill: its words go too');
-    tick.type = 'checkbox'; tickRow.append(tick, ' goes with Send'); tickRow.title = TIPS.tick; tickRow.addEventListener('pointerdown', keep); cardHead.append(tickRow, drop);
-    const summary = el('div', 'opc-reply-summary opc-note-md'); card.append(cardHead, summary);
-    const box = el('textarea', 'opc-note-text'); box.spellcheck = true; box.setAttribute('autocapitalize', 'sentences'); box.setAttribute('aria-label', 'Your words');
+    tick.type = 'checkbox'; tickRow.append(tick, el('span', 'opc-reply-tick-words', ' goes with Send')); tickRow.title = TIPS.tick; tickRow.addEventListener('pointerdown', keep); cardHead.append(tickRow, drop);
+    // The phone has one reading area: the block's summary heads the message's scroller, and the pills share one row with the card's tick and Drop.
+    const summary = el('div', 'opc-reply-summary opc-note-md'); card.append(cardHead); (config.sheet ? message.lead : card).append(summary);
     const status = el('div', 'opc-note-status'); status.setAttribute('role', 'status');
     const actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
     const refineButton = button('Refine', 'opc-note-refine'), afterButton = button('After ---', 'opc-note-after'), undoButton = button('Undo', 'opc-note-undo'); undoButton.hidden = true;
     const chainButton = button('RA&B', 'opc-note-ras'), go = button('✍️ Blocks', 'opc-note-save');
     tools.append(refineButton, afterButton, undoButton); end.append(chainButton, go); actions.append(tools, end);
-    panel.append(top, turn, pills, card, box, status, actions); layer.append(panel);
-    view = { reply: r, layer, panel, box, status, turn, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, go, shown: null, selection: null, writing: null, picker: null, chain: null, help: null };
+    const strip = config.sheet ? el('div', 'opc-reply-strip') : null;
+    if (strip) { strip.append(pills, card); panel.append(top, strip, message.node, box, status, actions); } else { work.append(top, pills, card, box, status, actions); panel.append(message.node, work); }
+    layer.append(panel);
+    view = { reply: r, layer, panel, work, box, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, go, shown: null, selection: null, writing: null, picker: null, chain: null, help: null };
     const state = view, remember = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
     refineButton.addEventListener('click', () => void refine(r, shownTarget(r), 'whole'));
     afterButton.addEventListener('click', () => void refine(r, shownTarget(r), 'break'));
@@ -644,7 +636,7 @@
     const open = view; if (!open) return false;
     const r = open.reply;
     settle(r); leave(shownTarget(r));
-    open.writing?.abort();
+    open.writing?.abort(); open.message.abort();
     save(r);
     view = null;
     window.removeEventListener('keydown', open.onKey, true); document.removeEventListener('selectionchange', open.onSelection);
@@ -665,7 +657,7 @@
       } catch (e) { console.error('reply chip', e); }  // nothing about one reply stops the row or the page
     }
   }
-  if (globalThis.addEventListener) wireLift();
+  if (globalThis.addEventListener && globalThis.opcNoteEditor?.engine) wireLift();
   // Other tabs write the store: its storage event says so at once; a page that slept may have missed it.
   globalThis.addEventListener?.('storage', event => { if (loaded && (event.key === null || event.key?.startsWith(config.prefix))) sync(); });
   globalThis.addEventListener?.('pageshow', () => { if (loaded) sync(); });

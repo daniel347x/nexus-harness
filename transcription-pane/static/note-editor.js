@@ -22,6 +22,9 @@
  * one or more blocks by meaning (the prompt is fixed in refine-defaults.js, NOTE_WRITER_*); the window stays open, and the
  * blocks come back on a picker, one checkbox each: OK replaces the note with the checked blocks separated by --- lines
  * (Undo puts the text from before back), Cancel changes nothing.
+ * The message in view (messageView, shared with the reply view): a window on an item shows that message, rendered, whole and scrollable,
+ * beside the box on the desktop and between the buttons and the box on the phone, with a toggle to a larger view that leaves the box its
+ * focus. A session's note has no one message, so its window stays as it is.
  */
 (() => {
   'use strict';
@@ -43,6 +46,10 @@
   const WRITER_MODELS = [['claude-opus-5-5', 'Opus 5.5'], ['claude-fable-5-1', 'Fable 5.1'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-haiku-5-5', 'Haiku 5.5']];
   const WRITER_THINKING = [['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'extra high'], ['max', 'max']];
   const WRITER_KEYS = { model: 'refine_note_writer_model', thinking: 'refine_note_writer_thinking' }, WRITER_DEFAULTS = { model: 'claude-opus-5-5', thinking: 'medium' };
+  // The message in view: drawn in the tap up to DRAW_AT_ONCE characters, just after it beyond that, so a long message never delays the
+  // keyboard; past MARKDOWN_LIMIT its exact text (item-stars.js's bound on a message rendered whole). MESSAGE_BUDGET: the least of its
+  // conversation the note-context route will send with it (bytes).
+  const DRAW_AT_ONCE = 32 * 1024, MARKDOWN_LIMIT = 1024 * 1024, MESSAGE_BUDGET = 5 * 1024;
 
   function el(tag, cls, content) { const n = document.createElement(tag); if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; }
   function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
@@ -95,6 +102,108 @@
   // The page's screen hold for a Refine & Save (configure awake); its release, or nothing to release.
   function holdAwake() {
     try { const release = config.awake?.(); return typeof release === 'function' ? release : () => {}; } catch (_) { return () => {}; }
+  }
+
+  // ---- the phone's tap rule, one owner for both windows. With the keyboard up a press on a control is cancelled, so the box keeps its focus
+  // and the keyboard stays; the page then cannot count on a click, so a tap acts as the finger lifts, inside the tap (m.js wireTapOnLift's
+  // rule), a finger that moved or panned acts on nothing, and the click that may follow is swallowed once: one tap, one activation, either way.
+  function keyboardUp(box) { const viewport = globalThis.visualViewport; return !!box && document.activeElement === box && (!viewport || viewport.height < globalThis.innerHeight); }
+  // controlOf(event): the control this press lands on while the rule applies, else nothing. A label stands for its own input: clicking the
+  // label would hand that input the focus.
+  function liftTaps(controlOf) {
+    let lift = null, swallowUntil = 0;
+    globalThis.addEventListener('pointerdown', event => {
+      swallowUntil = 0;
+      const control = event.pointerType !== 'mouse' && event.isPrimary ? controlOf(event) : null;
+      lift = control ? { control, id: event.pointerId, x: event.clientX, y: event.clientY } : null;
+    }, true);
+    globalThis.addEventListener('pointercancel', () => { lift = null; }, true);
+    globalThis.addEventListener('pointerup', event => {
+      const t = lift, control = t?.control.control || t?.control; lift = null;
+      if (!t || event.pointerId !== t.id || control.disabled || Math.hypot(event.clientX - t.x, event.clientY - t.y) > 12) return;
+      control.click(); swallowUntil = performance.now() + 1000;
+    }, true);
+    globalThis.addEventListener('click', event => {
+      if (!swallowUntil) return;
+      const late = performance.now() < swallowUntil; swallowUntil = 0;
+      if (late) { event.preventDefault(); event.stopImmediatePropagation(); }
+    }, true);
+  }
+
+  // ---- the message in view.
+  // The message a window answers, for showing only: note-context by key (and ref, a turn never starred) with subject=whole and the smallest
+  // budget, a read of its own, so Refine's context and its status line never hear of it. A message comes whole, without the route's head line;
+  // a tool call as the note's Refine reads it, its long input and output cut head and tail by the server, so a phone never fetches a huge output.
+  async function readMessage(key, ref, signal) {
+    const query = new URLSearchParams({ key, ...(ref ? { ref } : {}), subject: 'whole', historyMode: 'budgeted', budgetBytes: String(MESSAGE_BUDGET) });
+    const response = await fetch('/api/item-stars/note-context?' + query, { cache: 'no-store', credentials: 'same-origin', signal });
+    let data = null;
+    try { data = await response.json(); } catch (_) { data = null; }
+    if (!response.ok || data?.schemaVersion !== 1) throw new Error(data?.error || (response.status === 404 ? 'this pane server has no copy of it' : 'HTTP ' + response.status));
+    const item = typeof data.item === 'string' ? data.item : '', call = data.kind === 'call', text = call ? item : item.slice(item.indexOf('\n') + 1);
+    if (!text.trim()) throw new Error('no text of it was kept');
+    return { call, text, said: call ? (data.itemCut ? 'The middle of a long input or output is left out here; ⤢ Expand on its ★ Starred entry reads it whole.' : '')
+      : data.availability === 'oversize' ? 'Too large to save whole: what the reader allowed is kept.' : '' };
+  }
+  // As the conversation draws it: GFM as written (a note's line breaks are a note's), sanitized; a tool call and a message past the bound as exact text.
+  function drawMessage(node, text, call) {
+    if (call || text.length > MARKDOWN_LIMIT || !globalThis.opcMessageMarkdown?.render) { node.textContent = text; node.dataset.rendering = call ? 'call' : 'text'; return; }
+    globalThis.opcMessageMarkdown.render(node, text, true);
+  }
+  // @beacon[
+  //   id=opc-pane@noteEditorMessageView,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The message in view, one component for the Edit Note window and the reply view, so Dan reads what he is answering while he answers it: the real message rendered as the conversation renders it, whole, in its own scroller. The text comes from the caller when it has it (the row's own, the ★ entry's saved copy), else one display read of its own (readMessage), so Refine's context and status line are untouched and an unreadable item only says so here, with what is known of it, while the window works on. Drawn once per window: at once up to DRAW_AT_ONCE, just after the tap beyond it, and nothing while he dictates touches it. Handles in it stay plain text (data-opc-no-handles): a stray tap must not open View under the window. Phone: scrolling never moves or blurs the box (a press with the keyboard up is cancelled, links excepted, and a pan is not a tap) and ⤢ toggles the larger view by the tap rule (keyboardUp, liftTaps): the box keeps its focus and shows its last two lines, so dictation carries on across it. Desktop: a scrollbar press keeps the focus, and a click that selected nothing hands it back to the box, so Wispr's text never goes astray. Answers node, lead (a place above the message: the reply's block summary on the phone), grow, top(), abort().,
+  // ]
+  function messageView({ key, ref = null, text = '', excerpt = '', box, sheet = config.sheet, onText = null }) {
+    const node = el('section', 'opc-msg'), body = el('div', 'opc-msg-body'), content = el('div', 'opc-msg-content'), lead = el('div', 'opc-msg-lead'), said = el('p', 'opc-msg-said'), shown = el('div', 'opc-msg-text');
+    const controller = new AbortController(), { signal } = controller;
+    node.setAttribute('aria-label', 'The message'); node.dataset.state = 'reading'; node.dataset.opcNoHandles = ''; lead.hidden = said.hidden = true;
+    content.append(lead, said, shown); body.append(content); node.append(body);
+    const put = (value, call, note = '') => {
+      node.dataset.state = 'shown'; said.textContent = note; said.hidden = !note;
+      if (value.length <= DRAW_AT_ONCE) return drawMessage(shown, value, call);
+      shown.textContent = 'Drawing the message…';
+      setTimeout(() => { if (!signal.aborted) drawMessage(shown, value, call); }, 40);
+    };
+    if (text) put(text, false);
+    else {
+      shown.textContent = 'Reading the message…';
+      readMessage(key, ref, signal).then(({ call, text: read, said: note }) => { if (signal.aborted) return; if (!call && !note) onText?.(read); put(read, call, note); }, e => {
+        if (signal.aborted) return;
+        node.dataset.state = 'failed'; said.hidden = false; said.textContent = 'This message can’t be shown here: ' + (e.message || 'unknown error') + '. Everything else in this window works as usual.';
+        shown.textContent = excerpt ? 'It began: “' + excerpt + (excerpt.length >= 160 ? '…' : '') + '”' : '';
+      });
+    }
+    // The phone: nothing here takes the focus from the box. The desktop: a scrollbar press keeps it, and a plain click hands it back.
+    body.addEventListener('pointerdown', event => {
+      if (sheet) { if (keyboardUp(box) && !event.target.closest?.('a')) event.preventDefault(); }
+      else if (event.target === body && event.offsetX >= body.clientWidth) event.preventDefault();
+    });
+    if (!sheet) body.addEventListener('click', event => {
+      const range = body.ownerDocument.getSelection?.();
+      if (event.target.closest?.('a') || (range && !range.isCollapsed)) return;
+      try { box.focus({ preventScroll: true }); } catch (_) { /* not focusable */ }
+    });
+    let grow = null;
+    if (sheet) {
+      grow = el('button', 'opc-note-button opc-msg-grow', '⤢');
+      const paint = large => {
+        grow.textContent = large ? '⤡' : '⤢'; grow.setAttribute('aria-pressed', String(large));
+        grow.title = large ? 'Back to the smaller view: the box, the pills and the buttons as they were. The box keeps your words, and dictation carries on.' : 'A larger view of this message. The box stays below it with your last words, and dictation carries on.';
+        grow.setAttribute('aria-label', large ? 'Smaller view of the message' : 'Larger view of the message');
+      };
+      grow.type = 'button'; paint(false);
+      grow.addEventListener('pointerdown', event => { if (keyboardUp(box)) event.preventDefault(); });
+      grow.addEventListener('click', () => {
+        const panel = node.closest('.opc-note-panel'), large = panel.dataset.message !== 'large';
+        panel.dataset.message = large ? 'large' : 'small'; paint(large);
+        if (box.selectionEnd === box.value.length) box.scrollTop = box.scrollHeight;  // what he is saying stays in the box's window
+      });
+      node.append(grow);
+    }
+    return { node, lead, grow, top() { body.scrollTop = 0; }, abort() { controller.abort(); } };
   }
 
   // ---- Refine's settings, prompts and dictionary, read fresh at each tap: the desktop editor's own (app.js
@@ -348,7 +457,7 @@
   //   id=opc-pane@noteEditorPicker,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Claude's blocks on a sheet over the whole Edit Note panel (desktop and phone alike): a heading saying how many blocks came back, in how long, with which model and how much context, then one row per block, a checkbox and the block drawn as a note (drawBlock; one block comes checked, several come unchecked), then Cancel and OK (its label counts the checked blocks). OK replaces the note's text with the checked blocks in their order, separated by --- lines (the window's section break), as ordinary note text kept on this device like any edit; the window's Undo then puts the text from before back (Redo brings the blocks again). Cancel, or Escape, closes the sheet and changes nothing. Nothing is saved until Save, as ever.,
+  //   comment=Claude's blocks on a sheet over the Edit Note window's working side (the whole panel on the phone; on the desktop the message stays in sight beside it, since he chooses by reading it): a heading saying how many blocks came back, in how long, with which model and how much context, then one row per block, a checkbox and the block drawn as a note (drawBlock; one block comes checked, several come unchecked), then Cancel and OK (its label counts the checked blocks). OK replaces the note's text with the checked blocks in their order, separated by --- lines (the window's section break), as ordinary note text kept on this device like any edit; the window's Undo then puts the text from before back (Redo brings the blocks again). Cancel, or Escape, closes the sheet and changes nothing. Nothing is saved until Save, as ever.,
   // ]
   function showPicker(open, blocks, heading) {
     const sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
@@ -371,7 +480,7 @@
     });
     actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', heading + '. Check the ones to keep: OK makes them the note.'), list, actions);
     paint();
-    open.picker = sheet; open.layer.querySelector('.opc-note-panel').append(sheet); paintButtons(open);
+    open.picker = sheet; open.work.append(sheet); paintButtons(open);
   }
   function closePicker(open) {
     if (!open.picker) return;
@@ -527,10 +636,10 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, then (only when it has such a subject) the ✍️ Claude writes it button with its model and thinking chip (writeNote, its settings kept on this device), a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, a separate destructive Delete note (only for saved text), Cancel · RA&S (its menu: Refine, then Save · After ---, then Save; refineAndSave) · Save; focus goes into the box at once so the phone's keyboard comes up. Delete note uses the ★ list's same browser confirm, then save('') through the caller's save path: success clears the device draft, runs afterSave and closes as Save does; decline changes nothing, failure keeps the window and its text with the reason. Delete waits while Save, Refine, RA&S or Claude runs. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. Escape is heard first (window capture, before the page's own Escape) and closes Claude's block picker, else RA&S's menu, else the window keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success (the caller's afterSave runs on success; RA&S's background close runs it at once). A note whose Refine & Save is still running in the background does not open: a note over the page says so. Removed on close; never hidden over the page.,
+   //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, then (only when it has such a subject) the ✍️ Claude writes it button with its model and thinking chip (writeNote, its settings kept on this device), a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, a separate destructive Delete note (only for saved text), Cancel · RA&S (its menu: Refine, then Save · After ---, then Save; refineAndSave) · Save; focus goes into the box at once so the phone's keyboard comes up. Delete note uses the ★ list's same browser confirm, then save('') through the caller's save path: success clears the device draft, runs afterSave and closes as Save does; decline changes nothing, failure keeps the window and its text with the reason. Delete waits while Save, Refine, RA&S or Claude runs. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. A note on an item shows that message (messageView: message.text when the caller holds it, message.ref for a star still being saved, message.excerpt for an unreadable item): beside the box in a panel as large as the page allows on the desktop, above the box on the phone with ⤢ for a larger view; a session's note and a note with no subject keep the single column. Escape is heard first (window capture, before the page's own Escape) and closes Claude's block picker, else RA&S's menu, else the window keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success (the caller's afterSave runs on success; RA&S's background close runs it at once). A note whose Refine & Save is still running in the background does not open: a note over the page says so. Removed on close; never hidden over the page.,
   // ]
   function open(args = {}) {
-    const { title = 'Note', subtitle = '', text = '', key = null, context = null, save: saver, afterSave = null } = args || {};
+    const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null } = args || {};
     if (typeof saver !== 'function' || !document.body) return false;
     // context.item: a starred item's key; context.session: a session's key (and context.title, its name on the row).
     const noteContext = typeof context?.item === 'string' && context.item.startsWith('item:') ? { item: context.item }
@@ -545,11 +654,13 @@
     if (current) close();
     const saved = String(text ?? ''), draft = readDraft(key), restored = !!draft && draft.text !== saved;
     const layer = el('div', 'opc-note-editor'), panel = el('div', 'opc-note-panel');
+    // A note on an item shows that message; on the desktop everything else is the panel's working side, the box's sheets lying over that alone.
+    const work = noteContext?.item && !config.sheet ? el('div', 'opc-note-work') : panel;
     layer.dataset.layout = config.sheet ? 'sheet' : 'panel';
     layer.setAttribute('role', 'dialog'); layer.setAttribute('aria-modal', 'true'); layer.setAttribute('aria-label', String(title));
     const top = el('div', 'opc-note-top'), heading = el('h2', 'opc-note-title', String(title)), counter = el('span', 'opc-note-count');
-    top.append(heading, counter); panel.append(top);
-    if (subtitle) panel.append(el('p', 'opc-note-where', String(subtitle)));
+    top.append(heading, counter); work.append(top);
+    if (subtitle) work.append(el('p', 'opc-note-where', String(subtitle)));
     // ✍️ Claude writes it: only where the note has a subject Claude can read (an item, a session); its model and thinking
     // chip opens the two settings, saved on this device.
     let writeButton = null, writerChip = null, writerPanel = null;
@@ -574,11 +685,13 @@
       writerPanel.append(select('Model', WRITER_MODELS, 'model'), select('Thinking', WRITER_THINKING, 'thinking'),
         el('small', '', 'Runs on your Claude subscription (the account for new work), as one call that is not saved as a session. Kept on this device.'));
       writerChip.addEventListener('click', () => { writerPanel.hidden = !writerPanel.hidden; writerChip.setAttribute('aria-expanded', String(!writerPanel.hidden)); });
-      row.append(writeButton, writerChip, writerPanel); panel.append(row);
+      row.append(writeButton, writerChip, writerPanel); work.append(row);
     }
-    if (restored) panel.append(el('p', 'opc-note-restored', 'Unsaved text from ' + clock(draft.at) + ' on this device' +
-      (draft.base !== saved ? ' (the saved note has changed since; Save replaces it)' : '') + ' · Cancel drops it.'));
     const box = el('textarea', 'opc-note-text');
+    const shown = noteContext?.item ? messageView({ key: noteContext.item, ref: message?.ref, text: message?.text, excerpt: message?.excerpt, box }) : null;
+    if (shown) { layer.dataset.message = 'true'; panel.dataset.message = 'small'; panel.append(shown.node); if (work !== panel) panel.append(work); }
+    if (restored) work.append(el('p', 'opc-note-restored', 'Unsaved text from ' + clock(draft.at) + ' on this device' +
+      (draft.base !== saved ? ' (the saved note has changed since; Save replaces it)' : '') + ' · Cancel drops it.'));
     box.value = restored ? draft.text : saved; box.maxLength = LIMIT; box.spellcheck = true; box.setAttribute('autocapitalize', 'sentences');
     box.setAttribute('aria-label', 'Note'); box.placeholder = 'Why this matters, for later: as many lines as you like.';
     const status = el('div', 'opc-note-status'); status.setAttribute('role', 'status');
@@ -605,13 +718,13 @@
     const saveButton = button('Save', 'opc-note-save', 'Save this note (an empty note removes it)');
     undoButton.hidden = true;
     tools.append(refineButton, afterButton, undoButton); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);
-    panel.append(box, status, actions); layer.append(panel);
+    work.append(box, status, actions); layer.append(panel);
     // saver: the caller's save(text), afterSave its own step once saved; saveButton: the window's Save; args: how it was
     // opened (a stopped background Refine & Save's Open brings it back).
     const state = { key: typeof key === 'string' && key ? key : null, context: noteContext, conversation: null, saved, saver, afterSave: typeof afterSave === 'function' ? afterSave : null,
-      name, args: { title, subtitle, text: saved, key, context, save: saver }, layer, box, status, count: counter,
+      name, args: { title, subtitle, text: saved, key, context, message, save: saver }, layer, work, box, status, count: counter, shown,
       refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, deleteButton, run: null, saving: false, undoState: null, selection: null,
-      write: writeButton, writerChip, writerPanel, writing: null, picker: null, opener: document.activeElement };
+      write: writeButton, writerChip, writerPanel, writing: null, picker: null, opener: activeControl() };
     state.menu = show => { rasMenu.hidden = !show; rasButton.setAttribute('aria-expanded', String(!!show)); };
     // The window's buttons never take focus from the box (the text box's guard): the iOS keyboard and the selection stay.
     for (const b of [refineButton, afterButton, undoButton, cancel, deleteButton, rasButton, rasRefine, rasBreak, saveButton]) b.addEventListener('pointerdown', event => event.preventDefault());
@@ -658,12 +771,18 @@
     box.scrollTop = box.scrollHeight;
     return true;
   }
+  // What has the focus, through the frame it sits in: the desktop's rows open this window in the page around their frame.
+  function activeControl() {
+    let active = document.activeElement;
+    try { while (active?.contentDocument?.activeElement) active = active.contentDocument.activeElement; } catch (_) { /* another origin */ }
+    return active;
+  }
   // Closes the window: a Refine still running stops, unsaved text stays on this device (Save and Cancel clear it first).
   function close() {
     const open = current;
     if (!open) return false;
     current = null;
-    open.run?.controller.abort(); open.writing?.controller.abort();
+    open.run?.controller.abort(); open.writing?.controller.abort(); open.shown?.abort();
     window.removeEventListener('keydown', open.onKey, true);
     document.removeEventListener('selectionchange', open.onSelection);
     open.layer.remove();
@@ -672,6 +791,8 @@
     if (open.opener?.isConnected && open.opener.tagName === 'BUTTON') try { open.opener.focus({ preventScroll: true }); } catch (_) { /* gone */ }
     return true;
   }
+  // ⤢ in this window, by the phone's tap rule; the window's other buttons keep the click they have always had.
+  if (globalThis.addEventListener) liftTaps(event => current && config.sheet && keyboardUp(current.box) && current.layer.contains(event.target) ? event.target.closest?.('.opc-msg-grow') : null);
   globalThis.opcNoteEditor = Object.freeze({
     open, close, isOpen: () => !!current,
     // The page's layout, its Refine-key hint and its screen hold: the phone page (m.js) asks for the whole-screen sheet and
@@ -692,9 +813,10 @@
       return () => { watchers.delete(fn); };
     },
     // The pieces the reply view (reply.js) shares with this window, so neither keeps a copy: this browser's Refine settings,
-    // prompts and dictionary, a turn's context read, Claude's model, request and reply parser, a block's drawing, the note over the page.
+    // prompts and dictionary, a turn's context read, Claude's model, request and reply parser, a block's drawing, the note over the page,
+    // the message in view and the phone's tap rule.
     engine: Object.freeze({ refineSettings, refineParts, dictionary, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
-      sizeSaid, utf8Size, drawBlock, notify, holdAwake }),
+      sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, keyboardUp, liftTaps }),
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,
     request: () => current?.lastRequest ?? null,

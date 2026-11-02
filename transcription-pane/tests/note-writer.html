@@ -31,6 +31,8 @@
   globalThis.fetch=(url,init={})=>new Promise((resolve,reject)=>{
     init.signal?.addEventListener('abort',()=>reject(new DOMException('The operation was aborted.','AbortError')),{once:true});
     const path=new URL(String(url),location.href).pathname;
+    // The window's own read of the message it shows (subject=whole) stands apart from the context these checks count.
+    if(path==='/api/item-stars/note-context'&&String(url).includes('subject=whole')){resolve(json(200,ctx));return;}
     if(path==='/api/item-stars/note-context'){reads.push(new URL(String(url),location.href));Promise.resolve(context()).then(resolve,reject);return;}
     if(path==='/api/note-writer'){writes.push({body:JSON.parse(init.body),init,resolve,reject});return;}
     reject(new Error('unexpected '+path));
@@ -78,10 +80,10 @@
       $('.opc-note-picker-ok').textContent==='OK · 0 of 3'&&/Claude wrote 3 blocks in \d+ s \(Opus 5\.5 · medium, with 32 KB of its conversation\)/.test(status()));
     check('each block is drawn as a note (Markdown), in the reply\'s order',rows[0].querySelector('strong')?.textContent==='Retry bug'&&rows[1].textContent.includes('Pricing still open.')&&
       rows[2].textContent.includes('Deploy on Friday.'));
-    const pr=$('.opc-note-panel').getBoundingClientRect(),sr=$('.opc-note-picker').getBoundingClientRect();
-    // (inside the panel's 1px border: the sheet covers its padding box)
-    check('the picker is a sheet over the whole panel '+JSON.stringify([pr.width,pr.height,pr.top,sr.width,sr.height,sr.top].map(Math.round)),
-      Math.abs(pr.width-sr.width)<=3&&Math.abs(pr.height-sr.height)<=3&&Math.abs(pr.top-sr.top)<=2);
+    const pr=$('.opc-note-work').getBoundingClientRect(),sr=$('.opc-note-picker').getBoundingClientRect(),mr=$('.opc-msg').getBoundingClientRect();
+    // (a little past the column: it covers the focused box's ring)
+    check('the picker is a sheet over the working side, the message in sight beside it '+JSON.stringify([pr.width,pr.height,pr.top,sr.width,sr.height,sr.top,mr.right].map(Math.round)),
+      Math.abs(pr.width-sr.width)<=8&&Math.abs(pr.height-sr.height)<=8&&Math.abs(pr.top-sr.top)<=4&&sr.left>=mr.right);
     rows[0].querySelector('input').click();rows[2].querySelector('input').click();
     check('checking two blocks: OK counts 2 of 3',$('.opc-note-picker-ok').textContent==='OK · 2 of 3');
     tap($('.opc-note-picker-ok'));await sleep(5);

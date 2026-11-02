@@ -1641,7 +1641,7 @@ const phoneManager = (() => {
     row.speak.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReadAloud(chat,row.event); });
     // ☆ this message: the stamped star (none while it streams), one tap; 📝 just before it while the message is starred
     // with no note yet (one tap to the Edit Note window), so the ☆ never moves.
-    const noteHint=()=>({kind:'message',role:row.event?.kind === 'user' ? 'user' : 'assistant'});
+    const noteHint=()=>({kind:'message',role:row.event?.kind === 'user' ? 'user' : 'assistant',text:prose(row.event || {}) && !row.event.partial ? row.event.text : ''});
     row.star=globalThis.opcItemStars?.button(()=>row.event?.star,'m-star') || null;
     row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.event?.star,noteHint,'opc-item-note-add m-note-add') || null;
     // ● read/unread after the ☆ on a Manager's finished reply (paintRead): sized like the ☆, so the head never grows. Its

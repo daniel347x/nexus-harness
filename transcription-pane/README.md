@@ -2469,7 +2469,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   `#item-stars`, never squeezed into the column; Close, Escape or a press outside returns to the
   list; the rounds list's press-and-hold opens a whole message in this same reader, `readWhole`). The choices are the entry's while the list is mounted: a repaint keeps them and each reader's scroll, and waits for
   a text selection in the list to end. Below, one compact row on the iPhone (375 px and up): **Show ↗** (in conversation),
-  **Note**, **★ Unstar** (or **☆ Star**), **⋯**, then **▴**. Note opens the Edit Note window (`editNote`, below).
+  **Note**, **★ Unstar** (or **☆ Star**), **⋯**, then **▴**. Note opens the Edit Note window (`editNote`, below); **⋯** also holds a message's **↩ Reply**.
   **⋯ → Copy** (formerly **⧉ Manager**) copies a Markdown block for pasting into a Manager conversation: what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key and the
   excerpt; nothing is sent. A toast reports Copied or Copy failed after the menu closes. **Delete note**, in that same
@@ -2513,7 +2513,9 @@ or in its press-and-hold reader). It is created on the page's body when it
 opens and removed when it closes, so it is never left hidden over the page and no redraw of the Programs tree or the ★ list
 touches its text. **Phone:** the whole visible screen, on the same `--m-viewport-top` / `--m-viewport-height` that keep the
 large reader and the maximized text box above the keyboard; the Programs frame asks `/m` to open it (as it does for ★ Starred),
-and focus goes into the box at once so the keyboard comes up. **Desktop:** a large panel over the page. Notes are
+and focus goes into the box at once so the keyboard comes up. **Desktop:** a large panel over the page; an item's note opens in the
+page around the sessions frame (`item-stars.js` `noteEditor`), as the reply view does, so it has the whole window. A session's note keeps
+its single column in the frame. Notes are
 multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
 why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the large reader's own Escape) and closes it
 keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window, and Alt+R is the window's own Refine, never the page's. **Delete note** is a separate red button at the bottom, only when a saved note
@@ -2610,15 +2612,37 @@ there is no API-key fallback. It stops after 300 s, when the page goes away (its
 killing its whole process group, and a running call holds `start.sh restart` like a Send. Activation: the guarded pane
 restart (the route is new), then reload the desktop pane and `/m`.
 
+**The message in view** (`messageView` in `note-editor.js`, `.opc-msg` in `note-editor.css`, shared by this window and the reply view): a window on a
+starred or retained item, and every reply, shows the message it answers while he answers it, rendered as the conversation renders it (`opcMessageMarkdown`, GFM as
+written, not a note's line breaks), whole, in its own scroller. **Desktop:** the panel takes the page's whole size (up to 1560 × 1240), the message beside the working
+side at 55/45, or above it (30/70) on a window under 860 px; there is no divider, since the box needs less width than the reading does. Claude's block sheet lies
+over the working side alone (`work`), so he picks blocks with the message in sight. **Phone:** the view sits above the box and shares the room above the buttons with
+it, 4 to 5, the box never under about two lines; a very short screen squeezes the view first. With the keyboard up the labels give way: the where line, the Edit Note
+title (it holds no control), the status to one line (an error stays whole), Delete note to its 🗑. **⤢** (floating in the view's corner, so it costs no row) gives the
+view all but the box's last two lines, the action row, the reply's ✕ and ? and any pills, one tap there and back; the box stays, keeps its focus and scrolls to what is being said, so dictation
+carries on across it. The press is cancelled and the tap acts on the lift (`liftTaps`, the one owner of the phone's tap rule, used by both windows; in the Edit Note
+window for ⤢ alone, its other buttons keeping their click). A press in the view with the keyboard up is cancelled too, links excepted, so nothing there can blur the
+box, and scrolling is the browser's own pan; the view takes no text selection while the keyboard is up. On the desktop a press on its scrollbar keeps the focus and a
+plain click hands it back to the box, so Wispr's text never goes astray; a drag still selects, for Copy. Handles in it are plain text (`data-opc-no-handles`): a stray
+tap must not open View under the window. **The text** comes from whoever opens the window (the row's own, the ★ entry's saved copy), else from one read of its own:
+`note-context` with `subject=whole` and the 5 KiB budget, apart from Refine's context, so Refine's cache and status line never hear of it. A tool call's view is what
+the note's Refine reads, cut head and tail by the server (8 and 16 KiB), exact text and not Markdown, saying that ⤢ Expand on its ★ entry reads it whole, so a phone
+never fetches a huge output. An item that cannot be read (trimmed, gone, a failed read, no text kept) says so where the view would be, with its excerpt, and the window
+works on. A session's note has no one message and keeps its window. **Cost:** drawn once per window, at once up to 32 KiB and 40 ms after the tap beyond it, so the
+keyboard comes first; past 1 MiB its exact text; `contain: content` keeps its layout out of what he dictates beside it, and nothing he says touches it.
+
 ### ↩ Reply to an earlier turn (`static/reply.js`, `reply.css`)
 
 A **↩** on the head of every settled message that has an identity (`m.js` `makeRow`, `sessions.js` `makeRow`; desktop on hover; shown where
 the row has a stamped star, starred or not; never on a tool bar) opens one dedicated view in the page that holds the text box
 (`opcReply.open`; the sessions frame reaches it through `parent.opcReply`), so it covers that box and there are never two. A row with no
-identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. It uses the Edit Note window's layer:
+identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. A starred message's ↩ **Reply** is in its ★ entry's **⋯**
+(the saved copy in hand, no ref needed; gold while a reply waits; never on a tool call). It uses the Edit Note window's layer:
 the whole visible screen above the keyboard on the phone, a large panel on the desktop, and one textarea throughout, which stays editable
-and keeps the focus through all three phases, so nothing asks the keyboard to drop. With the phone's keyboard up a press on a control is
-cancelled to keep that focus, so every control acts as the finger lifts (`wireLift`, `m.js` `wireTapOnLift`'s rule): one activation whether or
+and keeps the focus through all three phases, so nothing asks the keyboard to drop. The message stays in view throughout (*The message in view*, above; it replaces the
+old excerpt). On the phone its scroller is the one reading area: on a pill the block's summary heads it in the pill's colour, a new pill reading from the top, and the
+pills share one row with the tick and Drop; on the desktop the card keeps the summary beside the message. With the phone's keyboard up a press on a control is
+cancelled to keep that focus, so every control acts as the finger lifts (`wireLift` on `note-editor.js` `liftTaps`, `m.js` `wireTapOnLift`'s rule): one activation whether or
 not a click follows, nothing for a finger that moved; with the keyboard down, and on the desktop, the native click stands. While the view is open it owns the screen: on the
 desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Alt+Shift+Enter) is its go action and Alt+R its Refine
 (`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
@@ -2670,7 +2694,7 @@ in its pill or says so over the page, with Open.
 **Help says what each step really does.** `TIPS` is one table of plain words: `paint` sets each button's hover text with its label, so a tip always
 fits what the button does now (RA&B or RA&S, ✍️ Blocks, Stop Claude or Send, Cancel, Undo, Redo or Use result), and the block sheet's OK and Cancel have
 theirs. Send's names the selected Manager (`host.target`), else *the Manager*. The phone has no hover: a **?** beside ✕ (and at the left of the block
-sheet's buttons, since the sheet covers it) lays this step's help over the panel (`showHelp`), the step's main action first, reading each control's own
+sheet's buttons, since the sheet covers it) lays this step's help over the panel (`showHelp`), the step's main action first, ⤢ among them, reading each control's own
 label and tip live, so the two cannot differ. It sits in the title, whose text gives up the width, so no row grows. It follows the view's tap rule: the
 box keeps its focus and the keyboard stays up, a tap anywhere on it closes it, a finger that moved scrolls it; words reaching the box and a change of
 step close it too.
@@ -4414,7 +4438,7 @@ same note refused while its run is on its way, a failed Refine and a failed save
 the text back, Refine's own stops saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
 a failure, a failed save keeping the window; and the note's row status (pending already as afterSave runs, done then
 cleared, cleared by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
-dropped). `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection. `conversation-notes` adds the ↩ on the actual pages. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no button without a subject,
+dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px. `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection. `conversation-notes` adds the ↩ on the actual pages. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no button without a subject,
 the context read once per window, the exact request (the fixed system prompt, conversation · subject · what followed · the
 task, the existing text as its own block, a session's whole conversation as the subject), the window read-only with Stop
 Claude meanwhile, the blocks on the picker drawn as notes, OK replacing the note with the checked blocks and `---` breaks,

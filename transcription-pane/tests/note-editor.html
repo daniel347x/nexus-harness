@@ -185,7 +185,9 @@
     // ---- a starred item's note: the item and its OWN conversation go along (GET /api/item-stars/note-context)
     const realFetch=globalThis.fetch,asked=[],itemKey='item:opencode:ses_note1@msg_7';let reply=null;
     // An abort rejects the read, as a real fetch does.
-    globalThis.fetch=(url,init)=>{asked.push(String(url));return new Promise((resolve,reject)=>{Promise.resolve(reply()).then(resolve,reject);
+    // The window's own read of the message it shows (subject=whole) stands apart from Refine's context, which `asked` counts.
+    const shownReads=[];let shownReply=null;
+    globalThis.fetch=(url,init)=>{const display=String(url).includes('subject=whole');(display?shownReads:asked).push(String(url));return new Promise((resolve,reject)=>{Promise.resolve((display&&shownReply||reply)()).then(resolve,reject);
       init?.signal?.addEventListener('abort',()=>reject(new DOMException('The operation was aborted.','AbortError')),{once:true});});};
     const json=(code,body)=>new Response(JSON.stringify(body),{status:code,headers:{'Content-Type':'application/json'}});
     const ctx={schemaVersion:1,key:itemKey,kind:'message',item:'A message from the assistant:\nThe build is green.',history:'[USER]\nIs the build green?',
@@ -472,6 +474,111 @@
        tap($('.opc-note-ras'));await sleep(5);tap($('.opc-note-cancel'));
      }finally{globalThis.confirm=realConfirm;E.close();E.configure({sheet:false});}
      localStorage.clear();
+
+    // ---- the message in view: the window on an item shows that message, rendered and whole; a session's note stays as it is
+    {
+      for(const src of ['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js'])await new Promise(r=>{const s=document.createElement('script');s.src='../static/'+src;s.onload=r;document.head.append(s);});
+      const MSG='## The fix\n\nThe **retry** is fixed, see [the log](https://example.com/log).\n\n| A | B |\n|---|---|\n| 1 | 2 |\n\n```\ncode line\n```\n\n'+'A long line of words for the view. '.repeat(300)+'\n\nThe very end.';
+      const K='item:opencode:ses_view@msg_1',C='item:opencode:ses_view@msg_2/call_1',asks=[],J=(code,body)=>new Response(JSON.stringify(body),{status:code,headers:{'Content-Type':'application/json'}});
+      let answer=()=>J(200,{schemaVersion:1,kind:'message',item:'A message from the assistant:\n'+MSG,availability:'full',history:'[USER]\nEarlier.',historyBytes:20,after:'',afterBytes:0});
+      globalThis.fetch=(url,init)=>new Promise((resolve,reject)=>{const u=new URL(String(url),location.href);asks.push(u);init?.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});
+        if(u.pathname==='/api/note-writer')return resolve(J(200,{schemaVersion:1,text:NOTE_WRITER_BLOCK_MARK+'\nOne.\n'+NOTE_WRITER_BLOCK_MARK+'\nTwo.'}));Promise.resolve(answer()).then(resolve,reject);});
+      const openNote=(key,message,text='')=>{localStorage.removeItem('opc_note_draft_v1:'+key);return E.open({title:'📝 Note · 💬 Answer',subtitle:'where it is',text,key,context:{item:key},message,save:async()=>true});};
+      const shown=()=>$('.opc-msg-text'),view=()=>$('.opc-msg'),scroller=()=>$('.opc-msg-body'),said=()=>$('.opc-msg-said'),rect=n=>n.getBoundingClientRect();
+      // Desktop: rendered, whole, with no read when the caller holds the text; beside the box in the page's whole size.
+      openNote(K,{text:MSG});
+      check('a note on an item shows that message, rendered as the conversation renders it, whole, with no read',asks.length===0&&shown().dataset.rendering==='markdown'&&shown().querySelector('h2')?.textContent==='The fix'&&
+        !!shown().querySelector('table td')&&!!shown().querySelector('pre code')&&shown().textContent.includes('The very end.')&&view().dataset.state==='shown');
+      const wide=[rect($('.opc-note-panel')),rect(view()),rect(box())];
+      record('desktop: the panel is as large as the page allows, the message beside the box and the larger of the two: '+JSON.stringify(wide.map(r=>[Math.round(r.width),Math.round(r.height)])),
+        wide[0].width>=Math.min(1500,innerWidth-40)&&wide[0].height>=innerHeight*.9&&wide[1].right<=wide[2].left&&wide[1].width>wide[2].width&&wide[1].height>=wide[0].height*.9);
+      check('the view scrolls, and scrolling it moves nothing else',(scroller().scrollTop=200,scroller().scrollHeight>scroller().clientHeight&&scroller().scrollTop===200&&document.activeElement===box()&&box().selectionStart===box().value.length));
+      check('every window control is still there, the box focused',['.opc-note-write','.opc-note-refine','.opc-note-after','.opc-note-cancel','.opc-note-ras','.opc-note-save'].every(s=>!!$(s))&&document.activeElement===box());
+      check('handles in it stay plain text: no tap there opens View under the window',view().matches('[data-opc-no-handles]'));
+      box().blur();shown().click();
+      check('desktop: a plain click in the message hands the focus back to the box',document.activeElement===box());
+      getSelection().selectAllChildren(shown().querySelector('h2'));box().blur();shown().querySelector('h2').click();
+      check('desktop: a click that selected text keeps the selection, for Copy',document.activeElement!==box()&&!getSelection().isCollapsed);
+      getSelection().removeAllRanges();box().focus();
+      type('words');tap($('.opc-note-write'));for(let i=0;i<100&&!$('.opc-note-picker');i++)await sleep(5);
+      const pick=$('.opc-note-picker'),inMessage=document.elementFromPoint(rect(view()).left+40,rect(view()).top+40),overBox=document.elementFromPoint(rect(box()).left+40,rect(box()).top+40);
+      check('desktop: Claude\'s blocks lie over the working side alone, so he chooses with the message in sight',pick.parentNode===$('.opc-note-work')&&view().contains(inMessage)&&pick.contains(overBox));
+      tap($('.opc-note-picker-cancel'));await sleep(2);tap($('.opc-note-cancel'));
+      // No text in hand: one read of its own, apart from Refine's.
+      asks.length=0;openNote(K,{excerpt:'The fix'});
+      check('with no text in hand it says it is reading, and the window is already at work',view().dataset.state==='reading'&&/Reading the message/.test(shown().textContent)&&document.activeElement===box());
+      await sleep(5);
+      const a=asks[0];
+      check('one read: its key, subject=whole, the smallest budget',asks.length===1&&a.pathname==='/api/item-stars/note-context'&&a.searchParams.get('key')===K&&a.searchParams.get('subject')==='whole'&&a.searchParams.get('historyMode')==='budgeted'&&a.searchParams.get('budgetBytes')==='5120'&&!a.searchParams.has('ref'));
+      check('the message without the route\'s head line, and nothing said in the status line',view().dataset.state==='shown'&&!shown().textContent.includes('A message from')&&shown().querySelector('h2')?.textContent==='The fix'&&status()==='');
+      localStorage.setItem('refine_anthropic_api_key','k');type('some words');tap($('.opc-note-refine'));await sleep(10);
+      const refineRead=asks[1];
+      check('Refine reads its own context as ever, this display read no part of it, and its status line is its own',asks.length===2&&!refineRead.searchParams.has('subject')&&refineRead.searchParams.get('budgetBytes')==='51200'&&/Refining the whole note… with/.test(status()));
+      calls.at(-1).resolve({text:'Some words.'});await sleep(5);tap($('.opc-note-undo'));tap($('.opc-note-refine'));await sleep(10);
+      check('a second Refine reads nothing new',asks.length===2);
+      calls.at(-1).resolve({text:'Some words.'});await sleep(5);localStorage.removeItem('refine_anthropic_api_key');tap($('.opc-note-cancel'));
+      asks.length=0;openNote(K,{ref:'r1.star'});await sleep(5);
+      check('a star still being saved reads by its ref',asks[0]?.searchParams.get('ref')==='r1.star');E.close();
+      // An unreadable item: the window opens and works, and says so where the view would be.
+      answer=()=>J(404,{schemaVersion:1,error:'no saved item for that key'});let savedText=null;
+      localStorage.removeItem('opc_note_draft_v1:'+K);E.open({title:'Note',text:'',key:K,context:{item:K},message:{excerpt:'The fix began here'},save:async t=>{savedText=t;return true;}});await sleep(5);
+      check('a trimmed item says so where the view would be, with what is known of it',view().dataset.state==='failed'&&/can’t be shown here: no saved item for that key/.test(said().textContent)&&/It began: “The fix began here”/.test(shown().textContent)&&!said().hidden);
+      type('my words stand');tap($('.opc-note-save'));await sleep(5);
+      check('and the window works: his words save',savedText==='my words stand'&&!editor());
+      answer=()=>Promise.reject(new TypeError('Failed to fetch'));openNote(K,{});await sleep(5);
+      check('a failed read says so too, with no excerpt to offer',view().dataset.state==='failed'&&/Failed to fetch/.test(said().textContent)&&shown().textContent==='');E.close();
+      answer=()=>J(200,{schemaVersion:1,kind:'message',item:'A message from the assistant:\n  ',availability:'full'});openNote(K,{});await sleep(5);
+      check('a read that brought no text is said, never an empty view',view().dataset.state==='failed'&&/no text of it was kept/.test(said().textContent));E.close();
+      answer=()=>J(200,{schemaVersion:1,kind:'message',item:'A message from the assistant · it was too large to save whole: what the reader allowed is here:\nThe part that was kept.',availability:'oversize'});openNote(K,{});await sleep(5);
+      check('a copy too large to keep whole says so above what was kept',/Too large to save whole/.test(said().textContent)&&shown().textContent.trim()==='The part that was kept.');E.close();
+      // A tool call: what the note's Refine reads, cut by the server, as exact text.
+      answer=()=>J(200,{schemaVersion:1,kind:'call',item:'A tool call: Bash · completed\n\nInput:\n# not a heading\n\nOutput:\n[… 41 KB omitted from the middle …]',itemCut:true,availability:'full'});openNote(C,{});await sleep(5);
+      check('a tool call\'s view: the server\'s cut text, exact, no Markdown, saying where the whole of it is',shown().dataset.rendering==='call'&&!shown().querySelector('h1')&&shown().textContent.startsWith('A tool call: Bash · completed')&&shown().textContent.includes('# not a heading')&&/⤢ Expand on its ★ Starred entry/.test(said().textContent)&&asks.at(-1).searchParams.get('budgetBytes')==='5120');E.close();
+      // Closing while it reads stops the read and says nothing.
+      let aborted=false;answer=()=>new Promise(()=>{});globalThis.addEventListener('unhandledrejection',()=>{aborted=true;},{once:true});openNote(K,{});E.close();await sleep(5);
+      check('closing during the read stops it quietly',!aborted&&!editor());
+      // A session's note has no one message: the window stays as it is.
+      asks.length=0;E.open({title:'📝 Note · a session',text:'',key:'session:opencode:ses_view',context:{session:'session:opencode:ses_view',title:'S'},save:()=>true});
+      check('a session\'s note stays as it is: no view, no read, the panel\'s old size',!view()&&!$('.opc-note-work')&&asks.length===0&&rect($('.opc-note-panel')).width<=980&&!editor().dataset.message);E.close();
+      E.open({title:'plain',text:'',key:'view:saved',save:()=>true});check('a note with no subject too',!view());E.close();
+      // Cost: a long message is drawn just after the tap, and once.
+      let draws=0;const realMarkdown=globalThis.opcMessageMarkdown;globalThis.opcMessageMarkdown={render(...args){draws++;return realMarkdown.render(...args);}};
+      const LONG='Long words. '.repeat(4000);openNote(K,{text:LONG});
+      check('a long message waits a moment, so the tap and the keyboard come first',draws===0&&/Drawing the message/.test(shown().textContent)&&document.activeElement===box());
+      await sleep(70);type('dictating');type('dictating more');await sleep(5);
+      check('it is drawn once, and nothing he says redraws it',draws===1&&shown().dataset.rendering==='markdown');E.close();
+      globalThis.opcMessageMarkdown=realMarkdown;
+      const HUGE='x'.repeat(1100000);openNote(K,{text:HUGE});await sleep(70);
+      check('past the renderer\'s bound its exact text, never a crop',shown().dataset.rendering==='text'&&shown().textContent.length===HUGE.length);E.close();
+      // The phone: the view above the box, and ⤢ by the tap rule.
+      answer=()=>J(200,{schemaVersion:1,kind:'message',item:'A message from the assistant:\n'+MSG,availability:'full'});
+      const up=h=>Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>h}),press=(n,extra={})=>{const e=new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,...extra});n.dispatchEvent(e);return e.defaultPrevented;};
+      const touch=(n,{dx=0,cancel=false}={})=>{const b=n.getBoundingClientRect(),x=b.left+b.width/2,y=b.top+b.height/2,go=(type,extra={})=>n.dispatchEvent(new PointerEvent(type,{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:7,clientX:x,clientY:y,...extra}));
+        go('pointerdown');if(cancel)go('pointercancel');else go('pointerup',{clientX:x+dx});};
+      const large=()=>$('.opc-note-panel').dataset.message==='large';
+      E.configure({sheet:true});up(innerHeight-300);openNote(K,{text:MSG},'saved words');
+      check('phone: the view above the box, no working side, ⤢ in it',!$('.opc-note-work')&&rect(view()).bottom<=rect(box()).top&&view().contains($('.opc-msg-grow'))&&$('.opc-msg-grow').textContent==='⤢');
+      check('phone: with the keyboard up a press in the view leaves the box its focus, and scrolling is the browser\'s',press(shown())&&document.activeElement===box());
+      check('phone: a link in it keeps its own native press',!press(shown().querySelector('a')));
+      touch($('.opc-msg-grow'));
+      check('phone: ⤢ acts as the finger lifts, the box keeps its focus and the larger view shows',large()&&document.activeElement===box()&&$('.opc-msg-grow').textContent==='⤡'&&$('.opc-msg-grow').getAttribute('aria-pressed')==='true');
+      $('.opc-msg-grow').click();
+      check('phone: the click that may follow is swallowed: one tap, one toggle',large());
+      check('phone: larger, the box stays with its words, the actions stay, the rest gives way',rect(box()).height>=60&&getComputedStyle($('.opc-note-write').closest('.opc-note-writer')).display==='none'&&getComputedStyle($('.opc-note-save')).display!=='none');
+      touch($('.opc-msg-grow'),{dx:40});
+      check('phone: a finger that moved acts on nothing',large());
+      touch($('.opc-msg-grow'),{cancel:true});
+      check('phone: a pan acts on nothing',large());
+      await sleep(1);touch($('.opc-msg-grow'));
+      check('phone: and back',!large()&&document.activeElement===box()&&$('.opc-msg-grow').textContent==='⤢');
+      await sleep(1);box().setSelectionRange(box().value.length,box().value.length);type('a long dictation\n'.repeat(40));box().scrollTop=0;touch($('.opc-msg-grow'));
+      check('phone: what he is saying stays in the shrunken box',large()&&box().scrollTop>0&&box().scrollTop>=box().scrollHeight-box().clientHeight-1);await sleep(1);touch($('.opc-msg-grow'));
+      up(innerHeight);
+      check('phone: with the keyboard down the press keeps its native default',!press($('.opc-msg-grow'))&&!press(shown()));
+      await sleep(1);tap($('.opc-msg-grow'));
+      check('phone: and the native click toggles it',large());
+      delete visualViewport.height;E.close();E.configure({sheet:false});globalThis.fetch=realFetch;localStorage.clear();
+    }
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

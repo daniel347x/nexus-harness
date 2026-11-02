@@ -5624,7 +5624,7 @@
       row.label.append(row.role,row.model,...(row.reply?[row.reply]:[]),row.speak,row.copy,row.meta);
       // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation;
       // 📝 just before it while the message is starred with no note yet, so the ★ never moves.
-      const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant'});
+      const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant',text:row.copySource || ''});
       row.star=globalThis.opcItemStars?.button?.(()=>row.starData,'opc-star event-star') || null;
       row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.starData,noteHint,'opc-item-note-add event-note-add') || null;
       // ● read/unread on a Manager's finished reply (paintRead), just before 📝/☆ so the ★ column never moves; its twin at

@@ -1,0 +1,71 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>The message in view on a phone, in real touch: the reply view and the Edit Note window at 390×844 with the keyboard simulated up</title>
+<link rel="stylesheet" href="../static/drafts.css"><link rel="stylesheet" href="../static/note-editor.css"><link rel="stylesheet" href="../static/reply.css">
+<style>html,body{margin:0;background:#151922}pre#results{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<div id="row" class="dr-row"></div><pre id="results">running…</pre>
+<script src="../static/vendor/marked.umd.js"></script><script src="../static/vendor/purify.min.js"></script><script src="../static/message-markdown.js"></script>
+<script src="../static/refine-defaults.js"></script><script src="../static/refine-core.js"></script><script src="../static/drafts.js"></script><script src="../static/note-editor.js"></script><script src="../static/reply.js"></script>
+<script>
+// run_phone_device_browser.cjs drives this page with REAL device metrics and REAL touch (Chrome's own hit-testing, its own pan and its own click): the view's scroll
+// by a finger, ⤢ by a tap, a finger that starts on ⤢ and moves. The keyboard is simulated as m.js sees one: the visual viewport shorter than the window, the frame on
+// --m-viewport-height and body[data-keyboard]. What only a real iPhone can answer stays out of here: whether its keyboard physically stays up.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(test,what)=>{for(let i=0;i<600;i++){const v=test();if(v)return v;await sleep(25);}throw new Error('timeout: '+what);};
+  const check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const MSG='## The retry fix\n\nThe **retry bug** is fixed in `oc_steer.py`.\n\n| Unit | State |\n|---|---|\n| Steer | fixed |\n\n```\nretry(1)\n```\n\n'+'Another sentence of the message to read while dictating. '.repeat(60)+'\n\nThe very end.';
+  const M=NOTE_WRITER_BLOCK_MARK,WRITER=[M,'### Retry fix ships Friday','You said the **retry bug** is fixed.',M,'### Pricing stays open','You asked whether pricing is still open.'].join('\n');
+  const KEY='item:opencode:ses_touch@msg_1',NOTE='item:opencode:ses_touch@msg_2',sent=[];
+  window.fetch=async url=>{const u=String(url),j=v=>new Response(JSON.stringify(v));if(u.startsWith('/api/item-stars/note-context'))return j({schemaVersion:1,kind:'message',item:'A message:\n'+MSG,history:'',after:''});if(u==='/api/note-writer')return j({schemaVersion:1,text:WRITER});throw new Error('no IO '+u);};
+  const R=globalThis.opcReply,E=globalThis.opcNoteEditor,$=s=>document.querySelector('.opc-note-editor '+s),box=()=>$('textarea'),view=()=>$('.opc-msg-body'),large=()=>$('.opc-note-panel').dataset.message==='large',rect=n=>n.getBoundingClientRect();
+  const center=n=>{const b=rect(n);return {x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)};};
+  const tap=async n=>{window.tapped=false;window.tapAt={...center(n),kind:'touch'};await until(()=>window.tapped,'tap');await sleep(120);};
+  const drag=async(x,y,yDistance)=>{window.gestured=false;window.gestureAt={x,y,yDistance,steps:10,interval:12};await until(()=>window.gestured,'drag');await sleep(500);};
+  const keyboard=(height)=>{Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>height});document.documentElement.style.setProperty('--m-viewport-height',height+'px');document.body.dataset.keyboard='true';};
+  const fits=()=>{const panel=rect($('.opc-note-panel'));return ['.opc-msg','textarea','.opc-note-actions'].every(s=>{const r=rect($(s));return r.top>=panel.top&&r.bottom<=panel.bottom+1&&r.left>=panel.left&&r.right<=panel.right;})&&document.documentElement.scrollWidth<=innerWidth;};
+  try {
+    if(innerWidth!==390||innerHeight!==844){window.deviceRequest={width:390,height:844,mobile:true,token:'mv'};await until(()=>window.deviceApplied==='mv','phone metrics');await sleep(200);}
+    localStorage.clear();localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','inert');
+    R.configure({sheet:true,host:{target:()=>({session:'opencode:ses_touch',name:'Manager-Session-247'}),send:t=>sent.push(t)}});R.shelf(document.getElementById('row'));E.configure({sheet:true});
+    for(const [name,start] of [['reply view',()=>R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG})],
+      ['Edit Note window',()=>E.open({title:'📝 Note · 💬 Manager-Session-247',subtitle:'Where it is',text:'',key:NOTE,context:{item:NOTE},message:{text:MSG},save:async()=>true})]]){
+      for(const height of [430,360]){
+        keyboard(height);start();box().focus();box().value='what I am saying';box().dispatchEvent(new Event('input',{bubbles:true}));box().setSelectionRange(box().value.length,box().value.length);await sleep(60);
+        const at=()=>[rect(view()).height,rect(box()).height].map(Math.round);
+        check(name+' at '+height+': the message and his words both have room, nothing falls off '+JSON.stringify(at()),rect(view()).height>=(height>400?100:70)&&rect(box()).height>=(height>400?120:100)&&fits()&&document.activeElement===box());
+        // A real finger scrolls the view and nothing else.
+        const top=rect(box()).top,from=view().scrollTop;
+        await drag(center(view()).x-60,center(view()).y+Math.round(rect(view()).height/4),-Math.round(rect(view()).height/2));
+        check(name+' at '+height+': a real finger scrolls the view; the box stays where it is with its focus and caret '+JSON.stringify([from,view().scrollTop]),view().scrollTop>from&&rect(box()).top===top&&document.activeElement===box()&&box().selectionStart===box().value.length&&!large());
+        // A finger that starts on ⤢ and moves activates nothing.
+        const grow=$('.opc-msg-grow'),spot=center(grow);
+        await drag(spot.x,spot.y,60);
+        check(name+' at '+height+': a finger that starts on ⤢ and moves activates nothing',!large()&&document.activeElement===box());
+        // A real tap on ⤢: one toggle, the focus stays, and dictation lands.
+        await tap(grow);
+        check(name+' at '+height+': a real tap on ⤢ shows the larger view, the box keeping its focus and its last lines '+JSON.stringify(at()),large()&&document.activeElement===box()&&rect(view()).height>=(height>400?230:160)&&rect(box()).height>=70&&fits());
+        document.execCommand('insertText',false,' and more');
+        check(name+' at '+height+': text arriving meanwhile lands in the box',box().value==='what I am saying and more');
+        await tap($('.opc-msg-grow'));
+        check(name+' at '+height+': a real tap brings it back, one toggle again',!large()&&document.activeElement===box()&&box().value==='what I am saying and more');
+        R.close();E.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);localStorage.removeItem('opc_note_draft_v1:'+NOTE);await sleep(30);
+      }
+    }
+    // The tightest case: a pill, with something said in the status line.
+    keyboard(430);R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG});box().focus();await sleep(30);
+    $('.opc-note-save').click();await until(()=>$('.opc-note-picker'),'the sheet');const rows=[...document.querySelectorAll('.opc-note-block input')];rows[0].click();rows[1].click();$('.opc-note-picker-ok').click();await sleep(40);
+    box().value='ship it';box().dispatchEvent(new Event('input',{bubbles:true}));await sleep(30);
+    const sizes=[rect(view()).height,rect(box()).height,rect($('.opc-note-status')).height].map(Math.round);
+    check('phase 3 with the keyboard up: the block and the message read in one place above enough box '+JSON.stringify(sizes),sizes[0]>=95&&sizes[1]>=115&&sizes[2]<=20&&fits()&&view().contains($('.opc-reply-summary')));
+    const pill=document.querySelectorAll('.opc-reply-pill')[1];await tap(pill);
+    check('a real tap on another pill switches it, the box keeping its focus',pill.getAttribute('aria-pressed')==='true'&&$('.opc-reply-summary').textContent.includes('Pricing stays open')&&document.activeElement===box());
+    R.close();
+    // A short message still takes the finger, so a drag on it never pans the page.
+    keyboard(430);R.open({star:{key:'item:opencode:ses_touch@msg_3',ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:'Short.'});box().focus();await sleep(40);
+    check('a short message is still its own scroller, one pixel over',view().scrollHeight>view().clientHeight);
+    R.close();
+  } catch(e){if(!checks.some(c=>!c.passed))record('threw: '+(e.stack||e.message),false);}
+  const failed=checks.filter(c=>!c.passed).length;
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks},null,1);
+  document.body.dataset.testPassed=String(!failed&&checks.length>0);
+})();
+</script>

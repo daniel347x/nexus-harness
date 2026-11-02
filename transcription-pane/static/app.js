@@ -76,6 +76,11 @@ const PARTS = [
 const PROMPT_PARTS = [...PARTS, ...READ_ALOUD_PARTS];
 
 const $ = (id) => document.getElementById(id);
+// A reply view or an Edit Note window keeps the focus, and with it the dictation: over this page, or a session's note in the sessions frame.
+function windowOverBox() {
+  if (globalThis.opcReply?.isOpen?.() || globalThis.opcNoteEditor?.isOpen?.()) return true;
+  try { return !!$('claude-sessions-frame')?.contentWindow?.opcNoteEditor?.isOpen?.(); } catch (_) { return false; }
+}
 const ls = {
   get: (k, d = null) => { const v = localStorage.getItem(k); return v === null ? d : v; },
   set: (k, v) => localStorage.setItem(k, v),
@@ -1514,7 +1519,7 @@ async function refine(mode, passage) {
       let draftSaved = true;
       if (here()) {
         box.value = next; draftChanged();
-        if (!globalThis.opcReply?.isOpen?.()) box.focus({ preventScroll: true });  // a reply view over the box keeps its own focus, and the dictation
+        if (!windowOverBox()) box.focus({ preventScroll: true });  // a reply view or Edit Note window over the box keeps its own focus, and the dictation
         box.setSelectionRange(a, a + cleaned.length);
         draftSaved = saveDraft();
       } else try { drafts.setText(id, next); } catch (_) { draftSaved = false; }
@@ -2973,7 +2978,7 @@ async function send(which) {
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
-  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!globalThis.opcReply?.isOpen?.()) box.focus(); }
+  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!windowOverBox()) box.focus(); }
 }
 
 // @beacon[
