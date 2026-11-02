@@ -2456,6 +2456,38 @@ pressed button reads **Cancel Refine**; one **Undo** (then Redo) swaps back. Not
 Send. With no key it says plainly that Refine is not set up and where the key goes (phone: Chat → Refine setup; desktop:
 the editor's ⚙ Refine settings).
 
+**✍️ Claude writes it** (`writeNote`, at the top of the window wherever the note has a subject Claude can read: a starred or
+retained item's note, from the conversation, the ★ list, the rounds list or its full view, and a session's note in Programs;
+never a saved view's or a Recent-roots card's, which have none) asks Claude to write the note itself, on Dan's Claude
+**subscription**, never an API key. Its chip names the model and thinking; ⚙ opens the two settings (Opus 5.5, Fable 5.1,
+Sonnet 5.5 or Haiku 5.5; low to max; default **Opus 5.5 · medium**), kept per device (`refine_note_writer_model`,
+`refine_note_writer_thinking`). A tap reads the same context as the window's Refine (`note-context`: the conversation before
+the item, the item whole up to 32 KiB else head and tail, a little of what followed; a session's whole conversation; nothing
+is sent when the item or the session's conversation cannot be read) and posts it, with the note's current text as Dan's hint,
+instruction or own words, to `POST /api/note-writer`. The window stays open and read-only meanwhile; the button reads **Stop
+Claude** (a tap, Escape or closing the window stops the call); the status line names the model, how much context went and,
+once done, how many blocks came back in how long. Claude answers with **one or more blocks by meaning** (one topic, one block;
+a hint picks its topic; an instruction is followed; Dan's own words come back as a block of their own; a brain dump is read as
+his instruction). The blocks appear on a sheet over the window, one checkbox each (a single block comes checked): **OK**
+replaces the note's text with the checked blocks in order, separated by `---` lines, and the window's **Undo** then puts the
+text from before back (Redo, the blocks); **Cancel** or Escape changes nothing. After OK it is ordinary note text: edit,
+Refine or Save it as ever. The prompt is a fixed default, not an editable part: `NOTE_WRITER_*` in `static/refine-defaults.js`,
+beside the other Refine prompts (framing · conversation · the subject · what followed · the existing text · the task). The
+page splits the reply on lines that are exactly `<<<NOTE-BLOCK>>>` (`parseBlocks`); a reply without one is one block, never an
+error.
+
+**The call** (`note_writer.py`, `Handler._note_writer_route`): one sealed, one-shot run of the pinned Claude Code CLI
+(`claude_headless.launch.CLI`) in print mode, the prompt on stdin, with `--no-session-persistence` (no transcript, so it is
+never a session in the Claude host, Programs, 📦 History, trimming or `oc.sh` views; `oc.sh claude_usage`, which reads
+transcripts, does not count it either), `--safe-mode`, no setting sources, hooks off, no MCP servers, no tools and no slash
+commands, in its own process group in `~/.local/state/opencode-companion/transcription-pane/note-writer/`. It runs on the
+account selected for new work (`accounts.capture_selection`, under the account-switch gate: during a switch it answers *try
+again once it settles*), in an environment with every API key, token and provider override removed (`sanitize_environment`);
+the CLI's first frame must report `apiKeySource: none` with no tools or MCP servers, else the call is stopped and refused, so
+there is no API-key fallback. It stops after 300 s, when the page goes away (its connection closes), or on any failure,
+killing its whole process group, and a running call holds `start.sh restart` like a Send. Activation: the guarded pane
+restart (the route is new), then reload the desktop pane and `/m`.
+
 ## Read Aloud (🔊 on a conversation turn)
 
 The TypingMind widget's Read Aloud, rebuilt for the conversation viewer: a turn is **rewritten for listening**, saved,
@@ -4068,7 +4100,16 @@ same note refused while its run is on its way, a failed Refine and a failed save
 the text back, Refine's own stops saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
 a failure, a failed save keeping the window; and the note's row status (pending already as afterSave runs, done then
 cleared, cleared by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
-dropped). `item-stars` adds the ★ list's Note → RA&S folding its entry at once (phone, the Programs frame's parent editor,
+dropped). `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no button without a subject,
+the context read once per window, the exact request (the fixed system prompt, conversation · subject · what followed · the
+task, the existing text as its own block, a session's whole conversation as the subject), the window read-only with Stop
+Claude meanwhile, the blocks on the picker drawn as notes, OK replacing the note with the checked blocks and `---` breaks,
+Undo and Redo, Cancel and Escape changing nothing, a reply with no (or a malformed) marker as one block, Stop, a refusal, an
+unreadable item sending nothing, closing mid-call, the per-device settings and the phone sheet; `test_note_writer.py` holds the
+call with a fake CLI (the sealed argument vector, the prompt on stdin, the selected login's environment with every API key and
+token gone, the switch gate, an API-key or tool route refused at its first frame, the time limit and the page going away
+killing the whole process group, CLI errors in plain words) and the route (schema, origin, its hold on the restart, a closed
+connection heard as gone). `item-stars` adds the ★ list's Note → RA&S folding its entry at once (phone, the Programs frame's parent editor,
 desktop) and `rounds-list` a whole read's 📝 → RA&S closing that full view at once, each then showing the refined note;
 in the same places the entry (or the round's note line) outlined until it has saved, through a repaint, then the done
 cue, a failed Refine clearing it with its red notice kept; and `item-stars` replies held and let go out of order (the

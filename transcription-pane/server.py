@@ -52,6 +52,9 @@ Open http://127.0.0.1:9911 in a Chrome split view beside CodeNomad.
                                   copy (cut head and tail) and its own conversation before and after it (live, else
                                   History), for the Edit Note window's Refine; key=session:… instead reads that
                                   session's whole conversation for its note's Refine; same origin policy as /m
+  POST /api/note-writer           {schemaVersion 1, system, user, model, effort}: Claude writes the note, one sealed
+                                  one-shot Claude Code call on the Max login selected for new work (note_writer.py: no
+                                  session saved, no tools/MCP, never an API key), answering its text; same origin policy as /m
   GET  /api/program-cards          every favorite grouped from Library cards/pins and existing live/seal evidence;
                                     mark locks stay in WSL lock_dir
   GET  /api/program-cards?core=CORE[&fresh=1] one card, starred or not; fresh heals from Workflowy within ~2 s,
@@ -161,6 +164,7 @@ from session_notes import SessionNotes  # noqa: E402  (session notes, independen
 import item_keys  # noqa: E402  (the one ☆ item-key grammar the readers stamp)
 from item_stars import CaptureError, ItemStars, capture_item, live_snapshot, locate_item  # noqa: E402  (☆ items in the Manager Library)
 import note_context  # noqa: E402  (a starred item's note context for the Edit Note window's Refine)
+import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot Claude Code call on the subscription)
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
@@ -243,7 +247,8 @@ MUTATION_PATHS = ("/api/send", "/api/claude/send", "/api/claude/control", "/api/
                   "/api/claude/launch-manager", "/api/claude/account-switch", "/api/claude/resolve-incident",
                   "/api/chatgpt/account-switch",
                   "/api/opencode/intent", "/api/opencode/send", "/api/opencode/control", "/api/opencode/launch-manager",
-                  "/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/settings")
+                  "/api/read-aloud/item", "/api/read-aloud/audio", "/api/read-aloud/settings",
+                  "/api/note-writer")  # a note being written holds start.sh restart until its call ends
 
 
 # @beacon[
@@ -2679,6 +2684,47 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, UnicodeError):
             return self._json(502, {'schemaVersion': 1, 'status': 'read-failure', 'error': f'{kind} store write failed'})
 
+    # @beacon[
+    #   id=opc-pane@Handler._note_writer_route,
+    #   slice_labels=opc-pane,
+    #   kind=ast,
+    #   comment=POST /api/note-writer behind the /m origin guard, same-origin JSON only, exactly {schemaVersion 1, system, user, model, effort} within 8 MiB: Claude writes the note, ONE sealed one-shot Claude Code call on Dan's Max subscription (note_writer.write: the login selected for new work under the switch gate, no session persistence, no tools or MCP, never an API key), answering {schemaVersion 1, text, model, effort, account, seconds, usage, route} or {status, error} in plain words (409 a switch in progress, 504 past the time limit, 502 a CLI or route failure). The page going away (its Cancel, a closed window) ends the request's connection, and _client_gone then stops the call. Counted in MUTATION_PATHS, so start.sh restart waits for it. Tests inject server.note_writer.,
+    # ]
+    def _note_writer_route(self, query):
+        """Claude writes the note: the page's prompt through one sealed subscription call; never writes a store."""
+        try:
+            self._claude_origin()
+            if self.command != 'POST':
+                raise ReaderError(405, 'method', 'the note writer is POST only')
+            if query or self.headers.get('Content-Type', '').split(';', 1)[0].strip().lower() != 'application/json':
+                raise ReaderError(403, 'origin', 'same-origin JSON note-writer request only')
+            args = self._bounded_json(note_writer.BODY_LIMIT)
+            if (not isinstance(args, dict) or set(args) != {'schemaVersion', 'system', 'user', 'model', 'effort'}
+                    or type(args['schemaVersion']) is not int or args['schemaVersion'] != 1
+                    or not all(isinstance(args[k], str) for k in ('system', 'user', 'model', 'effort'))):
+                raise ReaderError(400, 'schema', 'the note writer takes exactly schemaVersion 1, system, user, model and effort')
+            write = getattr(self.server, 'note_writer', None) or note_writer.write
+            reply = write(args['system'], args['user'], args['model'], args['effort'], gone=self._client_gone)
+            return self._json(200, {'schemaVersion': 1, **reply})
+        except note_writer.WriterError as error:
+            if error.status == 'gone':
+                return None  # nobody is listening any more
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ReaderError as error:
+            return self._json(error.code, {'schemaVersion': 1, 'status': error.status, 'error': str(error)})
+        except ToolError as error:
+            return self._json(error.code, {'schemaVersion': 1,
+                                           'status': {400: 'schema', 413: 'body-limit'}.get(error.code, 'request'),
+                                           'error': str(error)})
+
+    def _client_gone(self):
+        """True once the page has gone away (its Cancel, a closed window): the request's connection reads as closed."""
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b''
+        except (OSError, ValueError):
+            return True
+
     def _item_read_page(self, backend, address, start=None, *, cursor=None, file_epoch=None):
         """The same addressed events readers for star capture and read-only key location; no snapshots or writes."""
         params = {'cursor': cursor, 'fileEpoch': file_epoch} if cursor else {'fromSeq': start}
@@ -3961,6 +4007,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._item_stars_route(parsed.path, parsed.query)
         if parsed.path.startswith("/api/marks/"):
             return self._marks_route(parsed.path[len("/api/marks/"):], parsed.query)
+        if parsed.path == "/api/note-writer":
+            return self._note_writer_route(parsed.query)
         if parsed.path == '/api/program-cards' or parsed.path.startswith('/api/program-cards/'):
             return self._program_cards_route(parsed.path, parsed.query)
         if parsed.path == '/api/program-seal':
@@ -4094,6 +4142,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/marks/"):
             return self._json(403, {"schemaVersion": 1, "status": "origin",
                                     "error": "marks grant no cross-origin preflight"})
+        if path == "/api/note-writer":
+            return self._json(403, {"schemaVersion": 1, "status": "origin",
+                                    "error": "the note writer grants no cross-origin preflight"})
         if path == '/api/program-cards' or path.startswith('/api/program-cards/'):
             return self._json(403, {'schemaVersion': 1, 'status': 'origin',
                                     'error': 'program cards grant no cross-origin preflight'})

@@ -1,0 +1,188 @@
+<!doctype html><meta charset="utf-8"><title>Claude writes the note: the Edit Note window's ✍️ button and its block picker (server call stubbed)</title>
+<link rel="stylesheet" href="../static/note-editor.css">
+<style>body{margin:0;font:14px system-ui}pre{white-space:pre-wrap}</style>
+<button id="opener" type="button">Note</button><pre id="results">running…</pre>
+<script src="../static/vendor/marked.umd.js"></script>
+<script src="../static/vendor/purify.min.js"></script>
+<script src="../static/message-markdown.js"></script>
+<script src="../static/refine-defaults.js"></script>
+<script src="../static/refine-core.js"></script>
+<script src="../static/note-editor.js"></script>
+<script>
+// note-editor.js on a page standing in for both hosts (the desktop panel, then the phone's whole-screen sheet), with the real
+// refine-defaults.js prompt and the real Markdown renderer. fetch is stubbed: GET /api/item-stars/note-context answers the
+// note's context, POST /api/note-writer (the one sealed Claude Code call) waits for each check to answer it.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const E=globalThis.opcNoteEditor,editor=()=>document.querySelector('.opc-note-editor'),box=()=>editor()?.querySelector('textarea');
+  const $=sel=>editor()?.querySelector(sel),$$=sel=>[...(editor()?.querySelectorAll(sel) || [])],status=()=>$('.opc-note-status')?.textContent || '';
+  const type=text=>{box().value=text;box().dispatchEvent(new Event('input',{bubbles:true}));};
+  const tap=node=>{node.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));node.click();};
+  const json=(code,body)=>new Response(JSON.stringify(body),{status:code,headers:{'Content-Type':'application/json'}});
+  const M=NOTE_WRITER_BLOCK_MARK,itemKey='item:opencode:ses_w1@msg_3',sessionKey='session:claude:5b0c2f4e-1111-4222-8333-944455556666';
+  const ctx={schemaVersion:1,key:itemKey,kind:'message',item:'A message from the assistant:\nThe retry bug is fixed. Pricing is still open. Deploy Friday.',
+    history:'[USER]\nWhere are we on the three things?',historyBoundaries:[{id:'u',end:40}],historyBytes:20480,after:'[USER]\nThanks.',afterBytes:12288,unavailable:null};
+  const sessionCtx={schemaVersion:1,key:sessionKey,kind:'session',item:'',history:'[USER]\nBuild the picker.\n---\n[ASSISTANT]\nBuilt it.',historyBoundaries:[],historyBytes:4096,
+    after:'',afterBytes:0,unavailable:null};
+  let context=()=>json(200,ctx);const reads=[],writes=[];
+  // An abort rejects the call, as a real fetch does.
+  const realFetch=globalThis.fetch;
+  globalThis.fetch=(url,init={})=>new Promise((resolve,reject)=>{
+    init.signal?.addEventListener('abort',()=>reject(new DOMException('The operation was aborted.','AbortError')),{once:true});
+    const path=new URL(String(url),location.href).pathname;
+    if(path==='/api/item-stars/note-context'){reads.push(new URL(String(url),location.href));Promise.resolve(context()).then(resolve,reject);return;}
+    if(path==='/api/note-writer'){writes.push({body:JSON.parse(init.body),init,resolve,reject});return;}
+    reject(new Error('unexpected '+path));
+  });
+  const reply=(text,code=200,extra={})=>writes.at(-1).resolve(json(code,code===200?{schemaVersion:1,text,model:'claude-opus-5-5',effort:'medium',account:'work',seconds:3,...extra}:extra));
+  const writesReach=async n=>{for(let i=0;i<100&&writes.length<n;i++)await sleep(10);};
+  const saves=[],saver=text=>{saves.push(text);return Promise.resolve(true);};
+  const openItem=text=>{localStorage.removeItem('opc_note_draft_v1:'+itemKey);return E.open({title:'📝 Note · 💬 Answer',subtitle:'This conversation',text,key:itemKey,context:{item:itemKey},save:saver});};
+  try {
+    localStorage.clear();
+    // ---- the button: only where the note has a subject Claude can read
+    E.open({title:'📝 Note · Saved view',text:'',key:'view:x',save:saver});
+    check('no subject (a saved view\'s note, no context): no ✍️ button and no settings chip',!$('.opc-note-write')&&!$('.opc-note-writer-chip')&&!$('.opc-note-writer'));
+    E.close();
+    E.open({title:'t',text:'',key:'k',context:{item:'not-an-item-key'},save:saver});
+    check('a context that is not an item or session key: no button',!$('.opc-note-write'));
+    E.close();
+    openItem('');
+    check('a starred item\'s note: the ✍️ button at the top, named so it reads as Claude writing it, with its model chip (Opus 5.5 · medium by default)',
+      $('.opc-note-write')?.textContent==='✍️ Claude writes it'&&!$('.opc-note-write').disabled&&$('.opc-note-writer-chip')?.textContent==='Opus 5.5 · medium ⚙'&&
+      $('.opc-note-writer').compareDocumentPosition(box())&Node.DOCUMENT_POSITION_FOLLOWING&&/subscription/.test($('.opc-note-write').title));
+    check('the window\'s own buttons are all still there',['.opc-note-refine','.opc-note-after','.opc-note-cancel','.opc-note-ras','.opc-note-save'].every(s=>$(s))&&$('.opc-note-undo').hidden);
+    // ---- an empty note: the item's context, then the call
+    document.getElementById('opener').focus();openItem('');
+    tap($('.opc-note-write'));await writesReach(1);
+    const q=reads.at(-1),w=writes.at(-1)?.body;
+    check('it reads the note\'s context once, with the item\'s key (the route Refine reads)',reads.length===1&&q.searchParams.get('key')===itemKey&&q.searchParams.get('historyMode')==='whole');
+    check('one POST /api/note-writer: schemaVersion 1, the fixed system prompt, Opus 5.5 at medium',writes.length===1&&w.schemaVersion===1&&w.model==='claude-opus-5-5'&&w.effort==='medium'&&
+      w.system===NOTE_WRITER_SYSTEM_PROMPT.replaceAll('{{block_mark}}',M)&&w.system.includes('Begin every block with a line containing exactly '+M)&&Object.keys(w).sort().join()==='effort,model,schemaVersion,system,user');
+    const u=w.user,at=s=>u.indexOf(s);
+    check('the prompt\'s order: conversation before · the subject · what followed · the task (no existing-text part for an empty note)',
+      at('<conversation>\n[USER]\nWhere are we on the three things?\n</conversation>')>=0&&at('</conversation>')<at('<subject>\nA message from the assistant:')&&
+      at('</subject>')<at('<after>\n[USER]\nThanks.\n</after>')&&at('</after>')<at('===== YOUR TASK')&&at('<existing-note>')<0&&u.includes('the note box being empty')&&
+      u.endsWith(M+'\nThe second block\'s text.')&&!u.includes('{{'));
+    check('while Claude writes: the window stays open, read-only, everything else waits, the button reads Stop Claude, the status says what and how much: '+status(),
+      !!editor()&&box().readOnly&&$('.opc-note-save').disabled&&$('.opc-note-refine').disabled&&$('.opc-note-after').disabled&&$('.opc-note-ras').disabled&&
+      $('.opc-note-write').textContent==='Stop Claude'&&!$('.opc-note-write').disabled&&$('.opc-note-writer-chip').disabled&&
+      /Claude is writing the note \(Opus 5\.5 · medium\) with 32 KB of its conversation, \d+ KB in all/.test(status()));
+    reply(M+'\n**Retry bug** fixed.\n'+M+'\nPricing still open.\n'+M+'\nDeploy on Friday.');await sleep(20);
+    const rows=$$('.opc-note-block');
+    check('the reply\'s three blocks, each with a checkbox, none checked yet, OK counting 0 of 3; the status says it is done: '+status(),
+      !!$('.opc-note-picker')&&rows.length===3&&rows.every(r=>r.querySelector('input[type=checkbox]')&&!r.querySelector('input').checked)&&
+      $('.opc-note-picker-ok').textContent==='OK · 0 of 3'&&/Claude wrote 3 blocks in \d+ s \(Opus 5\.5 · medium, with 32 KB of its conversation\)/.test(status()));
+    check('each block is drawn as a note (Markdown), in the reply\'s order',rows[0].querySelector('strong')?.textContent==='Retry bug'&&rows[1].textContent.includes('Pricing still open.')&&
+      rows[2].textContent.includes('Deploy on Friday.'));
+    const pr=$('.opc-note-panel').getBoundingClientRect(),sr=$('.opc-note-picker').getBoundingClientRect();
+    // (inside the panel's 1px border: the sheet covers its padding box)
+    check('the picker is a sheet over the whole panel '+JSON.stringify([pr.width,pr.height,pr.top,sr.width,sr.height,sr.top].map(Math.round)),
+      Math.abs(pr.width-sr.width)<=3&&Math.abs(pr.height-sr.height)<=3&&Math.abs(pr.top-sr.top)<=2);
+    rows[0].querySelector('input').click();rows[2].querySelector('input').click();
+    check('checking two blocks: OK counts 2 of 3',$('.opc-note-picker-ok').textContent==='OK · 2 of 3');
+    tap($('.opc-note-picker-ok'));await sleep(5);
+    check('OK replaces the note\'s text with the checked blocks, in order, separated by a --- section break; the picker goes; nothing saved yet: '+status(),
+      box().value==='**Retry bug** fixed.\n\n---\n\nDeploy on Friday.'&&!$('.opc-note-picker')&&saves.length===0&&!box().readOnly&&
+      /The note is now 2 of Claude’s 3 blocks\. Undo puts back the text from before/.test(status())&&
+      JSON.parse(localStorage.getItem('opc_note_draft_v1:'+itemKey) || '{}').text==='**Retry bug** fixed.\n\n---\n\nDeploy on Friday.');
+    check('the window\'s Undo now shows',!$('.opc-note-undo').hidden&&$('.opc-note-undo').textContent==='Undo');
+    tap($('.opc-note-undo'));
+    check('Undo restores the text that was there before (empty here), Redo brings the blocks back',box().value===''&&$('.opc-note-undo').textContent==='Redo'&&/before Claude’s note is back/.test(status()));
+    tap($('.opc-note-undo'));
+    check('Redo: the blocks again',box().value==='**Retry bug** fixed.\n\n---\n\nDeploy on Friday.'&&/Claude’s blocks are back/.test(status()));
+    // After OK it is ordinary note text: Save saves it as ever.
+    tap($('.opc-note-save'));await sleep(10);
+    check('…and Save saves that text as any note',saves.at(-1)==='**Retry bug** fixed.\n\n---\n\nDeploy on Friday.'&&!editor());
+    // ---- two words as a hint: the existing text goes in its own block; Cancel changes nothing
+    openItem('pricing');
+    tap($('.opc-note-write'));await writesReach(2);
+    const hint=writes.at(-1).body.user;
+    check('existing text goes as its own delineated block, after the subject and before the task',
+      hint.includes('<existing-note>\npricing\n</existing-note>')&&hint.indexOf('</after>')<hint.indexOf('===== EXISTING NOTE TEXT')&&
+      hint.indexOf('</existing-note>')<hint.indexOf('===== YOUR TASK')&&hint.includes('read in the light of Dan\'s EXISTING NOTE TEXT')&&reads.length===2);
+    check('…and the status says the note\'s text went too: '+status(),/with 32 KB of its conversation and your note’s text/.test(status()));
+    reply(M+'\nPricing: still open, waiting on the vendor quote.\n'+M+'\nSecond.');await sleep(20);
+    $$('.opc-note-block input')[0].click();
+    tap($('.opc-note-picker-cancel'));await sleep(5);
+    check('Cancel on the picker changes nothing: the note keeps its text, no Undo appears: '+status(),box().value==='pricing'&&!$('.opc-note-picker')&&$('.opc-note-undo').hidden&&
+      /blocks were closed; your note is unchanged/.test(status())&&!box().readOnly&&!$('.opc-note-save').disabled);
+    // Escape closes only the picker.
+    tap($('.opc-note-write'));await writesReach(3);reply(M+'\nOne.\n'+M+'\nTwo.');await sleep(20);
+    document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(5);
+    check('Escape closes the picker first, the window stays with its text; a second run in the same window reads its context no more',!!editor()&&!$('.opc-note-picker')&&box().value==='pricing'&&reads.length===2);
+    // ---- a reply without the delimiter is one block, checked; OK puts it in exactly
+    tap($('.opc-note-write'));await writesReach(4);reply('Pricing is waiting on the vendor quote.\n\n- ask again Monday');await sleep(20);
+    check('a reply with no marker line: ONE block, already checked (OK · 1 of 1)',$$('.opc-note-block').length===1&&$$('.opc-note-block input')[0].checked&&$('.opc-note-picker-ok').textContent==='OK · 1 of 1');
+    tap($('.opc-note-picker-ok'));
+    check('…OK replaces the note with that whole reply, no break added',box().value==='Pricing is waiting on the vendor quote.\n\n- ask again Monday'&&/The note is now Claude’s block/.test(status()));
+    tap($('.opc-note-undo'));
+    check('…and Undo brings the hint back',box().value==='pricing');
+    // A malformed marker (text on its line) is no marker: one block, never an error.
+    tap($('.opc-note-write'));await writesReach(5);reply(M+' Topic A\nbody');await sleep(20);
+    check('a malformed marker line: the whole reply is one block',$$('.opc-note-block').length===1&&$$('.opc-note-block')[0].textContent.includes(M+' Topic A'));
+    tap($('.opc-note-picker-cancel'));
+    check('the parser: exact marker lines split, text before the first is its own block, empties drop, CRLF and a whole-reply fence are fine, no marker → one',
+      JSON.stringify(E.blocks(M+'\nA\n\n'+M+'\n\n'+M+'\r\nB\r\n'))==='["A","B"]'&&JSON.stringify(E.blocks('Intro:\n'+M+'\nA'))==='["Intro:","A"]'&&
+      JSON.stringify(E.blocks('```\n'+M+'\nA\n'+M+'\nB\n```'))==='["A","B"]'&&JSON.stringify(E.blocks('just text\n\nmore'))==='["just text\\n\\nmore"]'&&E.blocks('  \n ').length===0);
+    // ---- Stop Claude, a server error, an unreadable item: the note never changes
+    tap($('.opc-note-write'));await writesReach(6);
+    tap($('.opc-note-write'));await sleep(10);
+    check('Stop Claude aborts the call; the note is unchanged and the window usable again: '+status(),writes.at(-1).init.signal.aborted&&box().value==='pricing'&&!box().readOnly&&
+      $('.opc-note-write').textContent==='✍️ Claude writes it'&&/cancelled; your note is unchanged/.test(status()));
+    tap($('.opc-note-write'));await writesReach(7);
+    reply(null,409,{schemaVersion:1,status:'switching',error:'a Claude account switch is in progress; try again once it settles'});await sleep(10);
+    check('a server refusal says why in plain words; the note is unchanged: '+status(),box().value==='pricing'&&!$('.opc-note-picker')&&
+      /Claude couldn’t write the note: a Claude account switch is in progress/.test(status())&&$('.opc-note-status').dataset.error==='true');
+    tap($('.opc-note-write'));await writesReach(8);reply(M+'\n\n'+M);await sleep(10);
+    check('a reply with no text in it fails plainly',/Claude answered with no text/.test(status())&&!$('.opc-note-picker'));
+    E.close();
+    context=()=>json(200,{...ctx,item:'',unavailable:'opencode: the item is not in it'});const before=writes.length;
+    openItem('');tap($('.opc-note-write'));await sleep(30);
+    check('an item that cannot be read: nothing is sent, and it says so: '+status(),writes.length===before&&/can’t write this note: the item this note is about could not be read/.test(status())&&!box().readOnly);
+    E.close();
+    // Closing the window while Claude writes stops the call.
+    context=()=>json(200,ctx);openItem('');tap($('.opc-note-write'));await writesReach(before+1);
+    E.close();await sleep(5);
+    check('closing the window while Claude writes aborts the call',writes.at(-1).init.signal.aborted&&!editor());
+    // ---- settings: model and thinking, per device, used by the next call
+    openItem('');tap($('.opc-note-writer-chip'));
+    check('the chip opens the two settings',!$('.opc-note-writer-settings').hidden&&$('.opc-note-writer-model').value==='claude-opus-5-5'&&$('.opc-note-writer-thinking').value==='medium');
+    $('.opc-note-writer-model').value='claude-sonnet-5-5';$('.opc-note-writer-model').dispatchEvent(new Event('change'));
+    $('.opc-note-writer-thinking').value='low';$('.opc-note-writer-thinking').dispatchEvent(new Event('change'));
+    check('a change is kept on this device and named on the chip',localStorage.getItem('refine_note_writer_model')==='claude-sonnet-5-5'&&
+      localStorage.getItem('refine_note_writer_thinking')==='low'&&$('.opc-note-writer-chip').textContent==='Sonnet 5.5 · low ⚙');
+    tap($('.opc-note-write'));await writesReach(before+2);
+    check('the next call uses them',writes.at(-1).body.model==='claude-sonnet-5-5'&&writes.at(-1).body.effort==='low'&&/Sonnet 5\.5 · low/.test(status()));
+    reply(M+'\nx');await sleep(10);tap($('.opc-note-picker-cancel'));E.close();
+    localStorage.setItem('refine_note_writer_model','gpt-9');localStorage.setItem('refine_note_writer_thinking','huge');
+    openItem('');
+    check('an unknown saved value falls back to the default',$('.opc-note-writer-chip').textContent==='Opus 5.5 · medium ⚙');
+    E.close();localStorage.removeItem('refine_note_writer_model');localStorage.removeItem('refine_note_writer_thinking');
+    // ---- a session's note: its whole conversation is the subject; the phone's whole-screen sheet
+    E.configure({sheet:true});context=()=>json(200,sessionCtx);reads.length=0;
+    E.open({title:'📝 Note · picker build',text:'',key:sessionKey,context:{session:sessionKey,title:'picker build'},save:saver});
+    check('a session\'s note (phone sheet): the button is there too',editor().dataset.layout==='sheet'&&!!$('.opc-note-write'));
+    tap($('.opc-note-write'));await writesReach(before+3);
+    const s=writes.at(-1).body.user;
+    check('a session\'s note: read by its session key; the subject is its whole conversation, named by its row title; no conversation-before or after part',
+      reads.at(-1)?.searchParams.get('key')===sessionKey&&s.startsWith('===== THE SUBJECT: a whole session “picker build” =====')&&
+      s.includes('<subject>\n[USER]\nBuild the picker.')&&!s.includes('<conversation>')&&!s.includes('<after>'));
+    reply(M+'\nThe session built the picker.');await sleep(20);
+    const sr2=$('.opc-note-picker').getBoundingClientRect(),pr2=$('.opc-note-panel').getBoundingClientRect();
+    check('on the phone the picker covers the whole window too '+JSON.stringify([pr2.width,pr2.height,sr2.width,sr2.height].map(Math.round)),Math.abs(sr2.height-pr2.height)<=3&&Math.abs(sr2.width-pr2.width)<=3);
+    tap($('.opc-note-picker-ok'));
+    check('…and OK puts the block in',box().value==='The session built the picker.');
+    E.close();
+    context=()=>json(200,{...sessionCtx,history:''});
+    E.open({title:'t',text:'',key:sessionKey,context:{session:sessionKey,title:''},save:saver});const n=writes.length;tap($('.opc-note-write'));await sleep(30);
+    check('a session with no messages yet: nothing sent, said so',writes.length===n&&/its conversation has no messages yet/.test(status()));
+    E.close();E.configure({sheet:false});
+    globalThis.fetch=realFetch;localStorage.clear();
+    check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
+  } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
+})();
+</script>

@@ -17,6 +17,11 @@
  * saved; a failure says so in a note over the page, naming the note, with Open to bring its text back. Meanwhile the
  * note's row is outlined wherever it is shown (status/subscribe: the row painters paint data-note-pending), then a brief
  * done cue once it has saved.
+ * ✍️ Claude writes it (a note with a subject: context.item or context.session) asks Claude, on Dan's subscription
+ * (POST /api/note-writer, one sealed Claude Code call), to write the note itself from the same context Refine reads, as
+ * one or more blocks by meaning (the prompt is fixed in refine-defaults.js, NOTE_WRITER_*); the window stays open, and the
+ * blocks come back on a picker, one checkbox each: OK replaces the note with the checked blocks separated by --- lines
+ * (Undo puts the text from before back), Cancel changes nothing.
  */
 (() => {
   'use strict';
@@ -33,6 +38,11 @@
   // DONE_MS, then nothing; a failure clears it at once (its error note stays). Row painters read it as they paint and
   // hear every change through subscribe, so the outline survives any repaint of the row.
   const DONE_MS = 1600, statuses = new Map(), watchers = new Set();
+  // Claude writes the note: its model and thinking, per device (stored like the Refine settings); Opus 5.5 at medium by
+  // default, quality and speed both mattering while Dan waits for the blocks.
+  const WRITER_MODELS = [['claude-opus-5-5', 'Opus 5.5'], ['claude-fable-5-1', 'Fable 5.1'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-haiku-5-5', 'Haiku 5.5']];
+  const WRITER_THINKING = [['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'extra high'], ['max', 'max']];
+  const WRITER_KEYS = { model: 'refine_note_writer_model', thinking: 'refine_note_writer_thinking' }, WRITER_DEFAULTS = { model: 'claude-opus-5-5', thinking: 'medium' };
 
   function el(tag, cls, content) { const n = document.createElement(tag); if (cls) n.className = cls; if (content !== undefined) n.textContent = content; return n; }
   function store() { try { return globalThis.localStorage || null; } catch (_) { return null; } }
@@ -153,18 +163,25 @@
   function remember(open) { if (document.activeElement === open.box) open.selection = { start: open.box.selectionStart, end: open.box.selectionEnd }; }
   // A Refine's own button reads Cancel Refine and the other waits; RA&S's Refine in this window (its fallback, below)
   // makes RA&S read Cancel and both Refine buttons wait; saving, everything waits.
+  // Claude writing the note (or its blocks on the picker) holds everything else; its own button reads Stop Claude.
   function paintButtons(open) {
-    const running = !!open.run, chained = running && !!open.run.chained, busy = running || open.saving;
+    const running = !!open.run, chained = running && !!open.run.chained, writing = !!open.writing || !!open.picker;
+    const busy = running || open.saving || writing;
     for (const [button, mode, label] of [[open.refine, 'whole', 'Refine'], [open.after, 'break', 'After ---']]) {
       button.textContent = running && !chained && open.run.mode === mode ? 'Cancel Refine' : label;
-      button.disabled = open.saving || (running && (chained || open.run.mode !== mode));
+      button.disabled = open.saving || writing || (running && (chained || open.run.mode !== mode));
     }
     open.ras.textContent = chained ? 'Cancel' : 'RA&S';
-    open.ras.disabled = open.saving || (running && !chained);
+    open.ras.disabled = open.saving || writing || (running && !chained);
     if (busy) open.menu(false);
-    open.undo.hidden = !open.undoState || running;
+    open.undo.hidden = !open.undoState || running || writing;
     open.undo.textContent = open.undoState?.redo ? 'Redo' : 'Undo';
     open.saveButton.disabled = busy; open.box.readOnly = busy;
+    if (open.write) {
+      open.write.textContent = open.writing ? 'Stop Claude' : '✍️ Claude writes it';
+      open.write.disabled = running || open.saving || !!open.picker; open.writerChip.disabled = writing;
+      if (writing) open.writerPanel.hidden = true;
+    }
   }
 
   // What a Refine starts from, read from the window at the tap: this browser's settings and the passage (opcRefineCore.passage:
@@ -211,6 +228,164 @@
     return { cleaned, next: original.slice(0, start) + cleaned + original.slice(end), said };
   }
 
+  // ---- Claude writes the note: its settings, its request (the fixed prompt in refine-defaults.js), the reply's blocks.
+  function writerSettings() {
+    const pick = (list, key) => { const saved = setting(WRITER_KEYS[key]); return list.some(([v]) => v === saved) ? saved : WRITER_DEFAULTS[key]; };
+    return { model: pick(WRITER_MODELS, 'model'), thinking: pick(WRITER_THINKING, 'thinking') };
+  }
+  function writerLabel(s) {
+    return (WRITER_MODELS.find(([v]) => v === s.model)?.[1] || s.model) + ' · ' + (WRITER_THINKING.find(([v]) => v === s.thinking)?.[1] || s.thinking);
+  }
+  function fill(template, values) {
+    return template.replace(/\{\{(\w+)\}\}/g, (whole, name) => Object.hasOwn(values, name) ? values[name] : whole);
+  }
+  // The call's two texts from the note's context (noteConversation's data) and the text already in the box: the system
+  // prompt, then the conversation before the subject · THE SUBJECT (the item, or the session's whole conversation) · what
+  // followed it · the existing note text (only when there is some) · the task; empty parts are left out.
+  function writerRequest(open, data, existing) {
+    const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim();
+    if (open.context?.session) {
+      const title = String(open.context.title || '').trim();
+      parts.push(fill(NOTE_WRITER_SESSION_PREAMBLE, values({ session_name: title ? ' “' + title + '”' : '', subject: data.history })));
+    } else {
+      if (data.history?.trim()) parts.push(fill(NOTE_WRITER_CONVERSATION_PREAMBLE, values({ context: data.history })));
+      parts.push(fill(NOTE_WRITER_ITEM_PREAMBLE, values({ subject: data.item })));
+      if (data.after?.trim()) parts.push(fill(NOTE_WRITER_AFTER_PREAMBLE, values({ after: data.after })));
+    }
+    if (own) parts.push(fill(NOTE_WRITER_EXISTING_PREAMBLE, values({ existing: own })));
+    parts.push(fill(NOTE_WRITER_TASK, values({ existing_rule: NOTE_WRITER_EXISTING_RULES[own ? 'given' : 'empty'] })));
+    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT, values({})), user: parts.join('\n\n') };
+  }
+  // The reply's blocks, deterministically: split on the lines that are exactly NOTE_WRITER_BLOCK_MARK (spaces around it
+  // allowed); text before the first marker is a block of its own; empty blocks drop out; a reply wrapped whole in one
+  // code fence around its markers is unwrapped first. No marker line at all (missing or malformed): the whole reply is
+  // one block, never an error.
+  function parseBlocks(reply) {
+    let text = String(reply ?? '').replace(/\r\n?/g, '\n');
+    const mark = NOTE_WRITER_BLOCK_MARK, isMark = line => line.trim() === mark;
+    const fenced = text.trim().match(/^```[^\n]*\n([\s\S]*)\n```$/);
+    if (fenced && fenced[1].split('\n').some(isMark)) text = fenced[1];
+    const blocks = [];
+    let lines = [];
+    for (const line of text.split('\n')) {
+      if (isMark(line)) { blocks.push(lines.join('\n')); lines = []; } else lines.push(line);
+    }
+    blocks.push(lines.join('\n'));
+    return blocks.map(b => b.replace(/^\s*\n/, '').replace(/\s+$/, '')).filter(b => b.trim());
+  }
+  function utf8Size(text) { try { return new TextEncoder().encode(text).length; } catch (_) { return String(text).length; } }
+  function sizeSaid(bytes) { return bytes < 1024 ? bytes + ' bytes' : Math.round(bytes / 1024) + ' KB'; }
+
+  // @beacon[
+  //   id=opc-pane@noteEditorWriteNote,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=✍️ Claude writes it, the Edit Note window's button for a note with a subject (context.item or context.session; no button otherwise): the window stays open, read-only, the button reading Stop Claude (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line says what it is doing, how much context went and when it is done. The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker); a failure says why and leaves the note unchanged.,
+  // ]
+  async function writeNote(open) {
+    if (open.writing) { open.writing.controller.abort(); return 'cancelled'; }
+    if (!open.context || open.run || open.saving || open.picker) return 'refused';
+    const settings = writerSettings(), label = writerLabel(settings), existing = open.box.value;
+    const controller = new AbortController(), signal = controller.signal, started = Date.now();
+    open.writing = { controller }; paintButtons(open);
+    const show = (text, error = false) => { if (current === open) say(open, text, error); };
+    try {
+      show('Claude is writing the note (' + label + ')… reading its conversation');
+      let data = null, why = '';
+      try { data = await noteConversation(open, refineSettings(), signal); }
+      catch (e) { if (signal.aborted) throw e; why = e.message || 'unknown error'; }
+      if (signal.aborted) throw cancelled();
+      const subject = open.context.session ? data?.history : data?.item;
+      if (!subject || !subject.trim()) {
+        const what = open.context.session ? (data && !data.unavailable ? 'its conversation has no messages yet' : 'its conversation could not be read')
+          : 'the item this note is about could not be read';
+        const detail = why || data?.unavailable || '';
+        show('Claude can’t write this note: ' + what + (detail ? ' (' + detail + ')' : '') + '. Nothing was sent; your note is unchanged.', true);
+        return 'refused';
+      }
+      const request = writerRequest(open, data, existing), sent = sizeSaid(utf8Size(request.system) + utf8Size(request.user));
+      const said = contextSaid(open, data) + (existing.trim() ? ' and your note’s text' : '');
+      open.lastWrite = request;  // for checks: exactly what went
+      show('Claude is writing the note (' + label + ') ' + said + ', ' + sent + ' in all… it usually takes under a minute.');
+      const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking }) });
+      let reply = null;
+      try { reply = await response.json(); } catch (_) { reply = null; }
+      if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') {
+        throw new Error(reply?.error || (response.status === 404 ? 'this pane server is older (restart it with start.sh restart)' : 'HTTP ' + response.status));
+      }
+      if (current !== open) return 'closed';
+      const blocks = parseBlocks(reply.text);
+      if (!blocks.length) throw new Error('Claude answered with no text');
+      const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
+      const done = 'Claude wrote ' + (blocks.length === 1 ? 'one block' : blocks.length + ' blocks') + ' in ' + seconds + ' s (' + label + ', ' + said + ')';
+      open.writing = null;
+      showPicker(open, blocks, done);
+      say(open, done + ': check the ones to keep, then OK.');
+      return 'written';
+    } catch (e) {
+      if (current !== open) return 'closed';
+      if (signal.aborted || e.userCanceled || e.name === 'AbortError') { say(open, 'Stopped: Claude’s note was cancelled; your note is unchanged.'); return 'cancelled'; }
+      say(open, 'Claude couldn’t write the note: ' + (e.message || 'unknown error') + ' · your note is unchanged.', true);
+      return 'failed';
+    } finally {
+      if (open.writing?.controller === controller) open.writing = null;
+      if (current === open) paintButtons(open);
+    }
+  }
+  // One block's preview, drawn as a note is (Markdown with its line breaks kept), else its exact text.
+  function drawBlock(node, text) {
+    try {
+      if (globalThis.opcItemStars?.renderNote) return void globalThis.opcItemStars.renderNote(node, text);
+      if (globalThis.opcMessageMarkdown?.render) return void globalThis.opcMessageMarkdown.render(node, text, true, { breaks: true });
+    } catch (_) { /* the exact text below */ }
+    node.textContent = text;
+  }
+  // @beacon[
+  //   id=opc-pane@noteEditorPicker,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Claude's blocks on a sheet over the whole Edit Note panel (desktop and phone alike): a heading saying how many blocks came back, in how long, with which model and how much context, then one row per block, a checkbox and the block drawn as a note (drawBlock; one block comes checked, several come unchecked), then Cancel and OK (its label counts the checked blocks). OK replaces the note's text with the checked blocks in their order, separated by --- lines (the window's section break), as ordinary note text kept on this device like any edit; the window's Undo then puts the text from before back (Redo brings the blocks again). Cancel, or Escape, closes the sheet and changes nothing. Nothing is saved until Save, as ever.,
+  // ]
+  function showPicker(open, blocks, heading) {
+    const sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
+    sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Claude’s blocks');
+    const ticks = blocks.map(text => {
+      const row = el('label', 'opc-note-block'), tick = el('input'), body = el('div', 'opc-note-block-text opc-note-md');
+      tick.type = 'checkbox'; tick.checked = blocks.length === 1; drawBlock(body, text);
+      row.append(tick, body); list.append(row);
+      return tick;
+    });
+    const cancel = el('button', 'opc-note-button opc-note-picker-cancel', 'Cancel'), ok = el('button', 'opc-note-button opc-note-picker-ok', 'OK');
+    cancel.type = ok.type = 'button'; cancel.title = 'Close the blocks; the note stays as it is';
+    ok.title = 'Replace the note’s text with the checked blocks, in order, separated by --- lines (Undo puts the text from before back)';
+    const paint = () => { const n = ticks.filter(t => t.checked).length; ok.textContent = 'OK · ' + n + ' of ' + blocks.length; };
+    for (const tick of ticks) tick.addEventListener('change', paint);
+    cancel.addEventListener('click', () => { closePicker(open); say(open, 'Claude’s blocks were closed; your note is unchanged.'); });
+    ok.addEventListener('click', () => {
+      const chosen = blocks.filter((_, i) => ticks[i].checked);
+      closePicker(open); useBlocks(open, chosen, blocks.length);
+    });
+    actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', heading + '. Check the ones to keep: OK makes them the note.'), list, actions);
+    paint();
+    open.picker = sheet; open.layer.querySelector('.opc-note-panel').append(sheet); paintButtons(open);
+  }
+  function closePicker(open) {
+    if (!open.picker) return;
+    open.picker.remove(); open.picker = null; paintButtons(open);
+  }
+  // OK: the checked blocks become the note's text (--- between them); one Undo puts back what was there.
+  function useBlocks(open, chosen, total) {
+    const before = open.box.value, next = chosen.join('\n\n---\n\n');
+    open.undoState = { before, redo: false, what: 'writer' };
+    open.box.value = next; writeDraft(open); count(open); open.selection = null;
+    try { open.box.setSelectionRange(next.length, next.length); } catch (_) { /* not focusable */ }
+    paintButtons(open);
+    say(open, (chosen.length ? 'The note is now ' + (chosen.length === total ? (total === 1 ? 'Claude’s block' : 'all ' + total + ' of Claude’s blocks') : chosen.length + ' of Claude’s ' + total + ' blocks')
+      : 'The note is now empty (no block was checked)') + '. Undo puts back the text from before; nothing is saved until Save.');
+  }
+
   // @beacon[
   //   id=opc-pane@noteEditorRefine,
   //   slice_labels=opc-pane,
@@ -219,6 +394,7 @@
   // ]
   async function refine(open, mode, chained = false) {
     if (open.run) { open.run.controller.abort(); return 'cancelled'; }
+    if (open.writing || open.picker) return 'refused';
     const stopped = text => chained ? 'Refine & Save stopped · ' + text + ' Nothing was saved.' : text;
     const job = begin(open, mode);
     if (job.refused) { say(open, stopped(job.refused), job.error); return 'refused'; }
@@ -253,7 +429,7 @@
   // ]
   function refineAndSave(open, mode = 'break') {
     if (open.run) { if (open.run.chained) open.run.controller.abort(); return Promise.resolve('cancelled'); }
-    if (open.saving) return Promise.resolve('refused');
+    if (open.saving || open.writing || open.picker) return Promise.resolve('refused');
     if (open.key) {
       const job = begin(open, mode);
       if (job.refused) { say(open, 'Refine & Save stopped · ' + job.refused + ' Nothing was saved.', job.error); return Promise.resolve('refused'); }
@@ -317,14 +493,15 @@
   }
   function undo(open) {
     const u = open.undoState;
-    if (!u || open.run) return;
+    if (!u || open.run || open.writing || open.picker) return;
     if (u.redo) { open.box.value = u.after; u.redo = false; } else { u.after = open.box.value; open.box.value = u.before; u.redo = true; }
     writeDraft(open); count(open); paintButtons(open);
-    say(open, u.redo ? 'The text from before Refine is back; Redo brings the refined text back.' : 'The refined text is back.');
+    if (u.what === 'writer') say(open, u.redo ? 'The text from before Claude’s note is back; Redo brings Claude’s blocks back.' : 'Claude’s blocks are back.');
+    else say(open, u.redo ? 'The text from before Refine is back; Redo brings the refined text back.' : 'The refined text is back.');
   }
 
   async function save(open) {
-    if (open.saving || open.run) return false;
+    if (open.saving || open.run || open.writing || open.picker) return false;
     open.saving = true; paintButtons(open); say(open, 'Saving…');
     try {
       const ok = await open.saver(open.box.value);
@@ -369,6 +546,32 @@
     const top = el('div', 'opc-note-top'), heading = el('h2', 'opc-note-title', String(title)), counter = el('span', 'opc-note-count');
     top.append(heading, counter); panel.append(top);
     if (subtitle) panel.append(el('p', 'opc-note-where', String(subtitle)));
+    // ✍️ Claude writes it: only where the note has a subject Claude can read (an item, a session); its model and thinking
+    // chip opens the two settings, saved on this device.
+    let writeButton = null, writerChip = null, writerPanel = null;
+    if (noteContext) {
+      const row = el('div', 'opc-note-writer'), chosen = writerSettings();
+      writeButton = el('button', 'opc-note-button opc-note-write', '✍️ Claude writes it'); writeButton.type = 'button';
+      writeButton.title = 'Claude writes this note for you, on your Claude subscription: it reads ' + (noteContext.item ? 'the item and its conversation' : 'this session’s conversation') +
+        ' and answers with one or more blocks by topic, and you check the ones to keep. Text already in the note is read as a hint, an instruction or your own words.';
+      writerChip = el('button', 'opc-note-button opc-note-writer-chip', writerLabel(chosen) + ' ⚙'); writerChip.type = 'button';
+      writerChip.title = 'The model and thinking Claude writes notes with (this device)'; writerChip.setAttribute('aria-expanded', 'false');
+      writerPanel = el('div', 'opc-note-writer-settings'); writerPanel.hidden = true;
+      const select = (name, list, key) => {
+        const wrap = el('label', '', name + ' '), pick = el('select', 'opc-note-writer-' + key);
+        for (const [value, text] of list) { const o = el('option', '', text); o.value = value; pick.append(o); }
+        pick.value = chosen[key];
+        pick.addEventListener('change', () => {
+          try { store()?.setItem(WRITER_KEYS[key], pick.value); } catch (_) { /* this window only */ }
+          writerChip.textContent = writerLabel(writerSettings()) + ' ⚙';
+        });
+        wrap.append(pick); return wrap;
+      };
+      writerPanel.append(select('Model', WRITER_MODELS, 'model'), select('Thinking', WRITER_THINKING, 'thinking'),
+        el('small', '', 'Runs on your Claude subscription (the account for new work), as one call that is not saved as a session. Kept on this device.'));
+      writerChip.addEventListener('click', () => { writerPanel.hidden = !writerPanel.hidden; writerChip.setAttribute('aria-expanded', String(!writerPanel.hidden)); });
+      row.append(writeButton, writerChip, writerPanel); panel.append(row);
+    }
     if (restored) panel.append(el('p', 'opc-note-restored', 'Unsaved text from ' + clock(draft.at) + ' on this device' +
       (draft.base !== saved ? ' (the saved note has changed since; Save replaces it)' : '') + ' · Cancel drops it.'));
     const box = el('textarea', 'opc-note-text');
@@ -402,7 +605,7 @@
     const state = { key: typeof key === 'string' && key ? key : null, context: noteContext, conversation: null, saved, saver, afterSave: typeof afterSave === 'function' ? afterSave : null,
       name, args: { title, subtitle, text: saved, key, context, save: saver }, layer, box, status, count: counter,
       refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, run: null, saving: false, undoState: null, selection: null,
-      opener: document.activeElement };
+      write: writeButton, writerChip, writerPanel, writing: null, picker: null, opener: document.activeElement };
     state.menu = show => { rasMenu.hidden = !show; rasButton.setAttribute('aria-expanded', String(!!show)); };
     // The window's buttons never take focus from the box (the text box's guard): the iOS keyboard and the selection stay.
     for (const b of [refineButton, afterButton, undoButton, cancel, rasButton, rasRefine, rasBreak, saveButton]) b.addEventListener('pointerdown', event => event.preventDefault());
@@ -416,6 +619,10 @@
     // A press anywhere else in the window closes the menu.
     layer.addEventListener('pointerdown', event => { if (!rasMenu.hidden && !rasSlot.contains(event.target)) state.menu(false); }, true);
     saveButton.addEventListener('click', () => void save(state));
+    if (writeButton) {
+      writeButton.addEventListener('pointerdown', event => event.preventDefault());
+      writeButton.addEventListener('click', () => void writeNote(state));
+    }
     box.addEventListener('input', () => { writeDraft(state); count(state); remember(state); });
     for (const type of ['select', 'keyup', 'pointerup', 'focus']) box.addEventListener(type, () => remember(state));
     state.onSelection = () => remember(state);
@@ -423,7 +630,11 @@
     // Escape first, before the page's own (which would close a ★ list under the window): it closes RA&S's menu, else the
     // window, keeping unsaved text. Ctrl/⌘+Enter saves.
     state.onKey = event => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (!rasMenu.hidden) state.menu(false); else close(); }
+      if (event.key === 'Escape') {
+        event.preventDefault(); event.stopPropagation();
+        if (state.picker) { closePicker(state); say(state, 'Claude’s blocks were closed; your note is unchanged.'); }
+        else if (!rasMenu.hidden) state.menu(false); else close();
+      }
       else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); void save(state); }
     };
     window.addEventListener('keydown', state.onKey, true);
@@ -440,7 +651,7 @@
     const open = current;
     if (!open) return false;
     current = null;
-    open.run?.controller.abort();
+    open.run?.controller.abort(); open.writing?.controller.abort();
     window.removeEventListener('keydown', open.onKey, true);
     document.removeEventListener('selectionchange', open.onSelection);
     open.layer.remove();
@@ -471,5 +682,8 @@
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,
     request: () => current?.lastRequest ?? null,
+    // For checks: Claude writes the note's last request (system, user) and the reply parser.
+    writeRequest: () => current?.lastWrite ?? null,
+    blocks: parseBlocks,
   });
 })();

@@ -43,6 +43,31 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-ras-menu .opc-note-button:is(:hover, :focus-visible, :active) { background: #283d5b; }
 .opc-note-ras-menu small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--text-dim, #8b93a1); }
 
+/* ✍️ Claude writes it (note-editor.js writeNote): one row at the top of a window whose note has a subject (an item or a
+   session), with its model and thinking chip; the chip opens the two settings under it. Claude's blocks come back on a
+   sheet over the whole panel (the picker): one checkbox per block, its Markdown drawn as a note, OK and Cancel. */
+.opc-note-panel { position: relative; }
+.opc-note-writer { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.opc-note-write { border-color: #8a6fd1; background: #33295a; font-weight: 650; }
+.opc-note-writer-chip { min-height: 30px; padding: 3px 10px; font-size: 12.5px; color: var(--text-dim, #b8c2d4); }
+.opc-note-writer-settings { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; color: var(--text-dim, #b8c2d4); }
+.opc-note-writer-settings[hidden] { display: none; }
+.opc-note-writer-settings select { min-height: 30px; border: 1px solid var(--control-border, #59667d); border-radius: 6px; background: var(--control, #202837);
+  color: var(--text, #e4e8ef); font: inherit; font-size: 14px; }
+.opc-note-writer-settings small { flex-basis: 100%; font-size: 12px; }
+.opc-note-picker { position: absolute; inset: 0; z-index: 3; display: flex; flex-direction: column; gap: 8px; min-height: 0; box-sizing: border-box;
+  padding: inherit; border-radius: inherit; background: var(--surface-1, #151922); }
+.opc-note-picker-head { flex: none; margin: 0; font-size: 14px; font-weight: 600; overflow-wrap: anywhere; }
+.opc-note-picker-list { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch; }
+.opc-note-block { display: flex; align-items: flex-start; gap: 10px; padding: 8px 10px; border: 1px solid var(--line, #3a4352); border-radius: 8px;
+  background: #0e1219; cursor: pointer; }
+.opc-note-block:has(input:checked) { border-color: #8a6fd1; background: #1c1830; }
+.opc-note-block input { flex: none; width: 22px; height: 22px; margin: 2px 0 0; accent-color: #8a6fd1; cursor: pointer; }
+.opc-note-block-text { flex: 1; min-width: 0; color: #ffe3a3; font-size: 15px; line-height: 1.45; }
+.opc-note-picker-actions { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
+.opc-note-picker-ok { border-color: #8a6fd1; background: #33295a; font-weight: 650; }
+
 /* A note over the page from the window's background Refine & Save (note-editor.js notify): at the top of the visible screen
    (the phone's --m-viewport-top), over an open window too. An error stays until its ×; Open brings that note back. */
 .opc-note-toasts { position: fixed; z-index: 96; top: calc(var(--m-viewport-top, 0px) + max(8px, env(safe-area-inset-top))); left: 50%; transform: translateX(-50%);
