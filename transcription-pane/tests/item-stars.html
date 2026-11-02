@@ -304,6 +304,14 @@
         scroller.scrollTop+=140;await sleep(25);const moved=sample(moving);
         S.heldBodies.delete(moving);release();await until(()=>item(moving)?.querySelector('.opc-stars-reader'),'scrolled body');await sleep(25);
         stays(mode+' body arrival respects the reader’s own intervening scroll',moved,sample(moving));
+        // At the very end, collapsing removes the height that made this scroll position possible. Keeping the head
+        // there needs blank tail room, not a clamp down to the new end of the list. Repeated toggles must not creep.
+        const last=keys.at(-1);head(last).click();await until(()=>item(last)?.querySelector('.opc-stars-reader'),'last reader');
+        for(const note of [false,true]){
+          if(!open(last))tap(last,note);await place(last);const before=sample(last);
+          for(let n=0;n<3;n++){tap(last,note);await sleep(10);stays(mode+' last entry closes from '+(note?'note':'head')+' without end clamping #'+n,before,sample(last));
+            tap(last,note);await sleep(10);stays(mode+' last entry reopens without creep #'+n,before,sample(last));}
+        }
         // The pre-existing press and text-selection holds still own asynchronous paints.
         const held=head(keys[24]);held.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
         S.stars[keys[0]].note+='\nChanged while pressed';S.rev++;await api.refresh();
