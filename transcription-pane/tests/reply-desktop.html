@@ -76,6 +76,16 @@
     check('its result lands in the view, the main box untouched',e.w.opcReply.text()==='Refined words.'&&e.main.value==='UNSENT MAIN DRAFT');
     e.w.opcReply.close();e.key({key:'F4'});await e.settle();
     check('closed, F4 is the main box\'s Send again',e.probe.posts.at(-1).submitted==='UNSENT MAIN DRAFT'&&e.main.value==='');
+    // ---- the Edit Note window on the page: F4 and Shift+F11 are its Save, none reaches the hidden draft (a saved view's note opens here)
+    e=await editor();e.draft('HIDDEN MAIN DRAFT');
+    for(const init of [{key:'F4'},{key:'F11',shiftKey:true}]){
+      const saved=[];e.w.opcNoteEditor.open({title:'Note',text:'',key:'session:desktop:keys',save:async text=>{saved.push(text);return true;}});
+      const noteBox=e.d.querySelector('.opc-note-editor textarea');noteBox.value='Note words.';noteBox.dispatchEvent(new e.w.Event('input',{bubbles:true}));
+      e.key(init);await e.settle();
+      check((init.shiftKey?'Shift+':'')+init.key+' in the Edit Note window saves the note; the hidden draft goes nowhere',saved.length===1&&saved[0]==='Note words.'&&!e.d.querySelector('.opc-note-editor')&&e.probe.posts.length===0&&e.main.value==='HIDDEN MAIN DRAFT');
+    }
+    e.key({key:'F4'});await e.settle();
+    check('with the Edit Note window closed, F4 is the main box\'s Send again',e.probe.posts.at(-1)?.submitted==='HIDDEN MAIN DRAFT'&&e.main.value==='');
     // ---- the focus: the box under the view never takes it, and has it back when the view closes
     e=await editor();e.draft('MAIN CARET HERE');e.main.setSelectionRange(5,10);e.w.openTurn();
     check('the view has the focus',e.d.activeElement===e.$('textarea'));

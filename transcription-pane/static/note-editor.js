@@ -635,14 +635,17 @@
     state.onSelection = () => remember(state);
     document.addEventListener('selectionchange', state.onSelection);
     // Escape first, before the page's own (which would close a ★ list under the window): it closes RA&S's menu, else the
-    // window, keeping unsaved text. Ctrl/⌘+Enter saves.
+    // window, keeping unsaved text. Every Send shortcut saves (Ctrl/⌘+Enter, F4, Shift+F11; app.js `wire` lists them), heard
+    // first so that none reaches the page's Send and posts the draft under this window.
     state.onKey = event => {
       if (event.key === 'Escape') {
         event.preventDefault(); event.stopPropagation();
         if (state.picker) { closePicker(state); say(state, 'Claude’s blocks were closed; your note is unchanged.'); }
         else if (!rasMenu.hidden) state.menu(false); else close();
       }
-      else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); void save(state); }
+      else if ((event.key === 'Enter' && (event.ctrlKey || event.metaKey)) || (event.key === 'F11' && event.shiftKey) || (event.key === 'F4' && !event.ctrlKey && !event.altKey)) {
+        event.preventDefault(); event.stopPropagation(); void save(state);
+      }
     };
     window.addEventListener('keydown', state.onKey, true);
     current = state;

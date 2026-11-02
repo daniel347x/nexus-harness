@@ -2461,7 +2461,7 @@ large reader and the maximized text box above the keyboard; the Programs frame a
 and focus goes into the box at once so the keyboard comes up. **Desktop:** a large panel over the page. Notes are
 multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
 why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the large reader's own Escape) and closes it
-keeping unsaved text; Ctrl/⌘+Enter saves. **Delete note** is a separate red button at the bottom, only when a saved note
+keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window. **Delete note** is a separate red button at the bottom, only when a saved note
 exists (not while adding a new note, even with an unsaved draft). It asks **Delete this note?**, just as the ★ list's
 button does, then calls the note's own save with empty text: success clears this device's draft, runs the caller's
 after-save step and closes the window. Declining changes nothing; a failure keeps the window, edits and reason. It waits
