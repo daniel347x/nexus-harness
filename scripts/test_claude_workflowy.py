@@ -151,7 +151,7 @@ def test_native_mcp_controls_have_correlated_receipts_and_reconnect_is_not_readi
 
 
 @contextmanager
-def peer():
+def peer(capable=True):
     class Handler(BaseHTTPRequestHandler):
         calls = []
         def log_message(self, *args):
@@ -163,7 +163,7 @@ def peer():
             first = self.calls == ['initialize']
             result = {'tools': [{'name': 'node', 'inputSchema': {'type': 'object'}}]} if method == 'tools/list' else {
                 'protocolVersion': '2025-03-26', 'capabilities': {}, 'serverInfo': {'name': 'fixture', 'version': '1'},
-                '_meta': {workflowy.INVOCATION_META: {'protocol': 1}}}
+                '_meta': {workflowy.INVOCATION_META: {'protocol': 1}} if capable else {}}
             payload = json.dumps({'jsonrpc': '2.0', 'id': request.get('id'), 'result': result}).encode()
             self.send_response(503 if first else 200)
             self.send_header('Content-Type', 'application/json')
@@ -179,6 +179,21 @@ def peer():
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@pytest.mark.parametrize('capable', [False, True])
+def test_initialize_probe_honours_actual_capability_without_dispatch(capable):
+    with peer(capable) as (url, calls):
+        with pytest.raises(OSError):
+            workflowy.probe_workflowy_invocation(url)  # First connect fails; never a capability guess.
+        capability = workflowy.probe_workflowy_invocation(url)
+        assert capability['protocol'] == (1 if capable else None)
+        invocations = workflowy.WorkflowyInvocations()
+        raw = '{"verb":"capture","params":{"name":"x"}}'
+        row = invocations.prepare({'tool_name': 'mcp__workflowy__anchor', 'tool_use_id': 'a'}, raw)
+        actual = invocations.input(row, capability)
+        assert ('_nexus' in actual) is capable
+        assert calls == ['initialize', 'initialize']  # No tools/call or model health probe.
 
 
 def test_failed_first_connection_restores_actual_tools_before_host_send(tmp_path):

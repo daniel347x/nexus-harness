@@ -934,11 +934,6 @@ class NativeSession:
                 if isinstance(block, dict) and block.get('type') == 'tool_result':
                     row = self.workflowy_invocations.observe(block, event.get('tool_use_result'))
                     if row:
-                        rid = row.get('permission_request_id')
-                        decision = self.store.permission(self.sid, self.generation, rid) if rid else None
-                        if decision:
-                            decision['workflowy_invocation'] = row
-                            self.store.permission(self.sid, self.generation, rid, decision)
                         self.event('workflowy_invocation_outcome', {'tool_use_id': row['tool_use_id'],
                             'invocation_id': row['invocation_id'], 'state': row['state'], 'frame_cursor': cursor})
         # Native Agent emits child frames on the PRIMARY stdout too. Retain them in
@@ -2730,7 +2725,7 @@ class Host:
     #   id=opc@Host.launch,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Capture one account before asynchronous launch serialization or consume the client's exact quota admission; keep it through auth/spawn, forks and same-UUID resumes while default choices proceed independently. Retain transition/UUID/tombstone/snapshot proofs, task coverage, Manager self-fork and root-search witnesses. A fork's launch environment alone carries the source-alive boundary, frozen at its creation and reused on every resume, when this binary has passed fork_notice.probe; otherwise it keeps today's notice and warns.,
+    #   comment=Capture one account through auth/spawn and retain launch/fork/resume proofs and witnesses; every production generation waits for its native Workflowy catalog before delivery and keeps the bearer only in private memory. A qualified fork keeps its frozen source-alive boundary; otherwise it warns.,
     # ]
     async def launch(self, *, native_uuid, cwd, model, effort, system_prompt=None, resume=False,
                      role='worker', agent=None, program=None, socket_handle=None, parent=None,
