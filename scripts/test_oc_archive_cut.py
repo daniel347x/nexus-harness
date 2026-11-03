@@ -59,8 +59,9 @@ class ArchiveCut(unittest.TestCase):
             plan = A.plan_cut(root, [fixture, unit, unit_final, row(22, "review tail", unit["uuid"])], {}, state)
             self.assertEqual([e["row"]["uuid"] for e in plan["program"]], [unit["uuid"]])
         for missing in ({}, {"keep_writable": {"nodes": []}}):
-            with self.assertRaisesRegex(ValueError, "no keep_writable.written"):
-                A.plan_cut(root, rows, {}, missing)
+            plan = A.plan_cut(root, rows, {}, missing)
+            self.assertTrue(any("keep_writable_missing" in w for w in plan["warnings"]))
+            self.assertEqual(plan["program"], [])
 
     def test_standing_inputs_active_inflight_and_warnings(self):
         rows = [row(1, "📁 closed audit", note="x" * (2 * 1024 * 1024)), row(2, "deep", f"{1:08x}-1111-2222-3333-444444444444", ap="[ap:DEEP]"),
@@ -70,8 +71,8 @@ class ArchiveCut(unittest.TestCase):
         interface = {"seed": {"skyview": {"handle": "[ap:SKY]"}, "master_spec": {"handle": "[ap:MASTER]"}},
                      "sessions": [{"number": 2, "briefs": ["[ap:BRIEF]"]}, {"number": 1}]}
         state = {"keep_writable": {"written": 100, "nodes": ["[ap:OUTSIDE]"]}, "active_scopes": ["[ap:ACTIVE]"],
-                 "in_flight": [{"text": "doing [ap:DEEP]; cc-76a42b9f-d3ac-430b-9e30-a8fdae843169"},
-                               {"resolved": "done 13:01Z", "socket": "[ap:SKY]"}]}
+                 "in_flight": [{"socket": "[ap:DEEP]", "text": "doing cc-76a42b9f-d3ac-430b-9e30-a8fdae843169"},
+                               {"resolved": True, "socket": "[ap:SKY]"}]}
         plan = A.plan_cut({"uuid": "root"}, rows, interface, state)
         self.assertEqual(plan["program"], [])
         self.assertEqual(plan["number"], 2)
@@ -145,8 +146,8 @@ class ArchiveCut(unittest.TestCase):
         report = row(6, "Conductor Report · 004", ap="[ap:REPORT]")
         rows = [fixture, ledger, wave, final, open_wave, report]
         state = {"in_flight": ["[ap:REPORT] frozen at the last stage"], "active_scopes": ["[ap:REPORT]"]}
-        with self.assertRaisesRegex(ValueError, "--finished"):
-            A.plan_cut(root, rows, {}, state)
+        missing = A.plan_cut(root, rows, {}, state)
+        self.assertTrue(any("keep_writable_missing" in w for w in missing["warnings"]))
         plan = A.plan_cut(root, rows, {}, state, finished=True)
         self.assertEqual([e["row"]["uuid"] for e in plan["program"]], [wave["uuid"], report["uuid"]])
         stays = {e["row"]["uuid"]: e["reasons"] for e in plan["stays"]}
@@ -170,7 +171,7 @@ class ArchiveCut(unittest.TestCase):
     def test_apply_then_move_root(self):
         root = {"uuid": "root", "name": "Program", "ap_id": "[ap:ROOT]", "tags": []}
         parent = {"id": "parent", "name": "Manager-Session-001"}
-        state = {"keep_writable": {"written": 100}}
+        state = {"keep_writable": {"written": 100, "nodes": []}}
         calls = []
         class WF:
             async def __aenter__(self): return self

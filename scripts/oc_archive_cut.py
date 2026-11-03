@@ -14,10 +14,9 @@ import tempfile
 
 import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
-from oc_archive_inventory import inventory_row
+from oc_archive_inventory import HANDLE_RE, HandleIndex, decode_cut_state, decode_record, handle_tokens, inventory_row
 
 
-HANDLE_RE = re.compile(r"\[ap:[A-Z0-9]+\]|(?<![\w-])(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{8})(?![\w-])", re.I)
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
 WORKING = "📁 Working notes"
 EARLIER_WORKING = WORKING + " · earlier"
@@ -30,12 +29,8 @@ def title(row):
 
 
 def handles(value):
-    """Handle-shaped tokens in free-form YAML values, including nested in-flight rows."""
-    if isinstance(value, dict):
-        return [h for v in value.values() for h in handles(v)]
-    if isinstance(value, (list, tuple)):
-        return [h for v in value for h in handles(v)]
-    return HANDLE_RE.findall(str(value or ""))
+    """Normalize only handle-valued fields; ordinary prose is not a keep-list."""
+    return handle_tokens(value)
 
 
 def timestamp(value):
@@ -58,46 +53,44 @@ def is_unit(row):
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans whole-record cuts from inventory rows; unread note evidence retains its candidate while the live inventory route is upgraded.,
+#   comment=Plans whole-record cuts from inventory rows and live or Q3 historical keep evidence; unresolved entries are reported and unread note evidence retains its candidate.,
 # ]
 def plan_cut(root, rows, interface, state, finished=False):
     """Pure inventory-row plan; unread note evidence keeps the whole candidate.
 
     finished: a program with no Conductor left to write keep_writable (done, stopped or sealed) is cut as
     if its list were written now and empty, so only the fixtures and any open scope stay."""
-    rows = [inventory_row(r, i) for i, r in enumerate(rows) if r.get("in_program", True) and (r.get("id") or r.get("uuid")) != root["uuid"]]
-    keep = state.get("keep_writable") or {}
-    if not keep.get("written"):
-        if not finished:
-            raise ValueError("no keep_writable.written in ConductorState; ask the closing Conductor to write it "
-                             "(or --finished for a program no Conductor will run again)")
-        keep = {"written": datetime.now(timezone.utc).isoformat(), "closed": "the whole program (--finished)", "nodes": []}
-    written = timestamp(keep["written"])
+    all_rows = [inventory_row(r, i) for i, r in enumerate(rows)]
+    decoded = decode_cut_state(state, [root, *all_rows], finished=finished)
+    state, keep = decoded["state"], decoded["keep"]
+    rows = [r for r in all_rows if r.get("in_program", True) and r["uuid"] != root["uuid"]]
+    written = timestamp(keep["written"]) if keep else float("inf")
     children = defaultdict(list)
     for row in rows:
         children[row.get("parent_id")].append(row)
     direct = children[root["uuid"]]
     reasons = defaultdict(list)
-    warnings = []
+    warnings = decoded["warnings"][:]
+    index = HandleIndex([root, *all_rows])
 
     def mark(row, reason):
         if reason not in reasons[row["uuid"]]:
             reasons[row["uuid"]].append(reason)
 
     def resolve(handle):
-        if handle.lower().startswith("[ap:"):
-            return next((r for r in rows if str(r.get("ap_id") or "").lower() == handle.lower()), None) or next(
-                (r for r in rows if r.get("name", "").lower().startswith(handle.lower() + " ")), None)
-        return next((r for r in rows if r["uuid"].lower() == handle.lower()), None) or next(
-            (r for r in rows if r["uuid"].lower().startswith(handle.lower())), None)
+        return index.resolve(handle, warnings)
 
     def mark_handles(value, reason):
-        for handle in dict.fromkeys(handles(value)):
+        tokens = list(dict.fromkeys(handles(value)))
+        if value and not tokens:
+            warnings.append(f"{reason}: no handle in entry {value!r}")
+        for handle in tokens:
             row = resolve(handle)
             if row:
                 mark(row, reason)
-            elif handle not in handles(root.get("ap_id") or root["uuid"]):
-                warnings.append(f"{reason}: {handle} not found under root (outside the program or a typo)")
+            elif len(index.candidates(handle)) > 1:
+                for identifier in index.candidates(handle):
+                    mark(index.rows[identifier], reason + " (ambiguous target)")
 
     for row in direct:
         if title(row).startswith(("⚙️ ConductorState", "📒 Ledger", "📚 Doctrine pointers")) or title(row) == WORKING:
@@ -116,6 +109,8 @@ def plan_cut(root, rows, interface, state, finished=False):
     newest = max(sessions, key=lambda r: int(r.get("number") or 0), default={})
     mark_handles(newest.get("briefs"), "Brief")
     for row in rows:
+        if keep is None:
+            mark(row, "keep_writable_unavailable")
         if row["note"] is None:
             mark(row, "note_not_read")
         tags = row.get("tags") or re.findall(r"#[\w-]+", row.get("name", ""))
@@ -127,13 +122,14 @@ def plan_cut(root, rows, interface, state, finished=False):
             mark(row, "Brief")
         if any(row.get(key) is not None and timestamp(row[key]) >= written for key in ("created_at", "modified_at")):
             mark(row, "touched since written")
-    mark_handles(keep.get("nodes"), "keep_writable")
+    for value in (keep or {}).get("nodes", []):
+        mark_handles(value, "keep_writable")
     if not finished:  # a finished program's active_scopes / in_flight are frozen words, not live work
         mark_handles(state.get("active_scopes"), "active scope")
         # a row the Conductor has marked `resolved` is history it keeps for reference, not work in flight
         in_flight = state.get("in_flight") or []
-        mark_handles([r for r in in_flight if not (isinstance(r, dict) and r.get("resolved"))]
-                     if isinstance(in_flight, list) else in_flight, "in flight")
+        mark_handles([r.get("socket") for r in in_flight if isinstance(r, dict) and not r.get("resolved")]
+                     if isinstance(in_flight, list) else [], "in flight")
 
     has_waves = any(is_wave(r) for r in direct)
     for row in direct:
@@ -169,7 +165,7 @@ def plan_cut(root, rows, interface, state, finished=False):
     for e in stays:
         if e["bytes"] > 1024 * 1024:
             warnings.append(f"kept subtree over 1 MiB: {label(e['row'])} ({size_text(e['bytes'])}); " + "; ".join(e["reasons"]))
-    return {"written": keep["written"], "closed": keep.get("closed"), "number": int(newest.get("number") or 0),
+    return {"written": (keep or {}).get("written"), "closed": (keep or {}).get("closed"), "keep_source": decoded["keep_source"], "number": int(newest.get("number") or 0),
             "program": [e for e in program if not e["reasons"]],
             "working": [e for e in working if not e["reasons"]], "stays": stays,
             "warnings": list(dict.fromkeys(warnings))}
@@ -217,7 +213,14 @@ async def peek(wf, handle, recursive=False):
                        "recursive": recursive, "descend_policy": "all", "include_completed": True})
 
 
+# @beacon[
+#   id=oc-archive-cut@read_program,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Reads today's live dock inventory and source-aware state handles; note evidence absent from this legacy route remains unread until the scoped reader upgrade.,
+# ]
 async def read_program(wf, program):
+    """Legacy live transport retained for Leg 2; decode state without losing handles."""
     _, note = await wf.read_note(program)
     ancestry = await jcall(wf, "node", "ancestors", {"node_handle": program, "detail": "full", "metrics": False})
     root = {**ancestry["rows"][-1], "uuid": ancestry["rows"][-1]["id"]}
@@ -239,7 +242,7 @@ async def read_program(wf, program):
             detail = " ".join(str(error).split())[:300]
         raise ValueError(f"ConductorState {label(state_row)}: its conductor_state YAML does not parse ({detail}); "
                          "ask the Conductor to fix it at its next state write")
-    state = (block or {}).get("conductor_state") or {}
+    state = decode_record(state_note, "conductor_state") or {}
     interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
     return root, parent, rows, interface, state
 

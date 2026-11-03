@@ -17,6 +17,156 @@ from oc_view import extract_yaml_block
 AP_RE = re.compile(r"^\[ap:([a-z0-9]+)\](?:\s|$)", re.I)
 TAGS_RE = re.compile(r"(?:^|\s)(#[\w-]+)(?=\s|$)")
 REFERENCE_RE = re.compile(r"\[ap:[a-z0-9]+\]|(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?(?![\w-])", re.I)
+HANDLE_RE = re.compile(r"\[ap:[a-z0-9]+\]|\[[a-z0-9]{3,}\]|ap:[a-z0-9]{3,}|(?<![\w-])[a-f0-9]{8,}(?:-[a-f0-9]+)*(?![\w-])", re.I)
+TARGET_FIELDS = {"socket", "target", "targets", "target_handle", "target_handles", "region", "regions",
+                 "write_region", "write_regions", "declared_write_region", "declared_write_regions"}
+
+
+def handle_tokens(value):
+    """Tokens in a handle-valued field, never a whole state's arbitrary prose.
+
+    Bare entry-leading atoms use the shared >=3-base36 grammar (case-insensitive).
+    Subsequent bracket/UUID references and comma-separated bare entries are also
+    accepted. Ordinary description words after an entry's handle are not handles.
+    """
+    if isinstance(value, dict):
+        return [h for k in ("handle", "handles", "node_handle", "node") if k in value for h in handle_tokens(value[k])]
+    if isinstance(value, (list, tuple)):
+        return [h for v in value for h in handle_tokens(v)]
+    if not isinstance(value, str):
+        return []  # source-aware YAML decoding restores numeric handle spellings
+    found = [(m.start(), m.group()) for m in HANDLE_RE.finditer(value)]
+    for segment in re.finditer(r"(?:^|[,;])\s*(?:subtree\(\s*)?([a-z0-9]{3,})(?=$|[\s,)])", value, re.I):
+        found.append((segment.start(1), segment[1]))
+    return [h for _, h in sorted(set(found))]
+
+
+class HandleIndex:
+    """Frozen exact AP / normalized UUID-prefix lookup; never picks a collision."""
+    def __init__(self, rows):
+        self.rows = {r.get("id") or r["uuid"]: r for r in rows}
+        self.ap = defaultdict(list)
+        for identifier, row in self.rows.items():
+            m = AP_RE.match(row.get("name") or "")
+            ap = m[1] if m else str(row.get("ap_id") or "").removeprefix("[ap:").removesuffix("]")
+            if ap:
+                self.ap[ap.upper()].append(identifier)
+
+    def candidates(self, handle):
+        value = str(handle).strip()
+        explicit_ap = value.lower().startswith(("[ap:", "ap:"))
+        core = re.sub(r"^(?:\[ap:|ap:|\[)|\]$", "", value, flags=re.I).upper()
+        normalized = value.strip("[]").replace("-", "").lower()
+        if not explicit_ap and re.fullmatch(r"[a-f0-9]{8,32}", normalized):
+            exact = [i for i in self.rows if i.lower() == value.lower()]
+            matches = exact or [i for i in self.rows if i.replace("-", "").lower().startswith(normalized)]
+            if matches:
+                return matches
+        return self.ap.get(core, [])
+
+    def resolve(self, handle, warnings=None, context="handle"):
+        matches = self.candidates(handle)
+        if len(matches) == 1:
+            return self.rows[matches[0]]
+        if warnings is not None:
+            warnings.append(f"{context}: {handle} " + ("ambiguous: " + ", ".join(matches) if matches else "not found (outside the inventory or a typo)"))
+        return None
+
+
+def decode_record(note, key):
+    """Use the shared fenced-YAML reader, preserving source handle-valued scalars.
+
+    PyYAML 1.1 converts all-digit and leading-zero 8-hex handles to decimal/octal
+    integers. BaseLoader is used ONLY to recover those fields' lexical spelling;
+    booleans, timestamps, versions and other record values retain safe_load types.
+    """
+    import yaml
+    block = extract_yaml_block(note or "", key)
+    if not block or not isinstance(block.get(key), dict):
+        return None
+    candidates = re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", re.S)
+    if not candidates:
+        m = re.search(rf"^{re.escape(key)}\s*:\s*\n((?:[ \t]+.*\n?)+)", note or "", re.M)
+        candidates = [key + ":\n" + m[1]] if m else []
+    raw = None
+    for candidate in candidates:
+        try:
+            typed = yaml.safe_load(candidate)
+            if isinstance(typed, dict) and key in typed and typed[key] == block[key]:
+                raw = yaml.load(candidate, Loader=yaml.BaseLoader)[key]
+                break
+        except yaml.YAMLError:
+            continue
+
+    def restore(typed, lexical, path=()):
+        if isinstance(typed, dict) and isinstance(lexical, dict):
+            return {k: restore(v, lexical.get(str(k)), path + (str(k),)) for k, v in typed.items()}
+        if isinstance(typed, list) and isinstance(lexical, list):
+            return [restore(v, lexical[i], path) for i, v in enumerate(typed)]
+        handle_field = any(re.fullmatch(r"active_scopes(?:_\d+)?", p) for p in path) or "stage_configuration" in path
+        handle_field |= "nodes" in path and any(re.fullmatch(r"keep_writable(?:_\d+)?", p) for p in path)
+        handle_field |= "in_flight" in path and any(p in TARGET_FIELDS for p in path)
+        return lexical if handle_field and isinstance(lexical, str) else typed
+
+    return restore(block[key], raw) if raw is not None else block[key]
+
+
+# @beacon[
+#   id=oc-archive-cut@decode_cut_state,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Decodes live state and source-spelled handles; current valid keep-list wins otherwise Q3 referenced note-role history supplies only the newest written/version keep-list with diagnostics.,
+# ]
+def decode_cut_state(state, rows, state_note=None, finished=False):
+    """Return live state plus selected keep-list, never importing historical scopes."""
+    warnings = []
+    if state_note is not None:
+        state = decode_record(state_note, "conductor_state")
+    if not isinstance(state, dict) or not state:
+        warnings.append("conductor_state_missing_or_malformed")
+        state = {}
+    index = HandleIndex(rows)
+
+    def valid_keep(value, origin):
+        if not isinstance(value, dict) or not isinstance(value.get("nodes"), list):
+            warnings.append(f"keep_writable_malformed: {origin}: expected written and nodes list")
+            return None
+        try:
+            written = unix_time(value["written"])
+            if written is None:
+                raise ValueError("null written")
+        except (KeyError, ValueError, TypeError, OverflowError):
+            warnings.append(f"keep_writable_malformed: {origin}: invalid written")
+            return None
+        return value
+
+    keep = valid_keep(state["keep_writable"], "live") if "keep_writable" in state else None
+    source = "live" if keep is not None else None
+    if keep is None and not finished:
+        histories = []
+        for handle in dict.fromkeys(history_references(state)):
+            record = index.resolve(handle)
+            if not record:
+                continue
+            historical = decode_record(record.get("note"), "conductor_state")
+            if not historical:
+                continue
+            for key, value in historical.items():
+                if not re.fullmatch(r"keep_writable(?:_\d+)?", str(key)):
+                    continue
+                origin = f"{record.get('id') or record['uuid']}:{key}"
+                candidate = valid_keep(value, origin)
+                if candidate is not None:
+                    suffix = int(key.rsplit("_", 1)[1]) if re.search(r"_\d+$", key) else int(historical.get("version") or 0)
+                    histories.append((unix_time(candidate["written"]), suffix, origin, candidate))
+        if histories:
+            _, _, source, keep = max(histories, key=lambda r: r[:3])
+        else:
+            warnings.append("keep_writable_missing: no valid live or referenced ConductorState history list")
+    if keep is None and finished:
+        keep = {"written": datetime.now(timezone.utc).isoformat(), "closed": "the whole program (--finished)", "nodes": []}
+        source = "--finished"
+    return {"state": state, "keep": keep, "keep_source": source, "warnings": warnings}
 
 
 def unix_time(value):
@@ -99,8 +249,7 @@ def history_references(state):
 
 
 def is_keep_history(note):
-    block = extract_yaml_block(note or "", "conductor_state")
-    state = (block or {}).get("conductor_state")
+    state = decode_record(note, "conductor_state")
     return isinstance(state, dict) and any(re.fullmatch(r"keep_writable(?:_\d+)?", str(k)) for k in state)
 
 
@@ -117,20 +266,10 @@ def inventory_from_snapshot(snapshot, program, dock_tags):
     if len(index) != len(records):
         raise ValueError("snapshot has duplicate node identities")
 
-    def resolve(handle):
-        text = str(handle).lower()
-        bracketed = text.startswith("[ap:")
-        core = text[4:-1] if bracketed else text
-        ap_matches = [r for r in records if (m := AP_RE.match(r.get("name") or "")) and m[1].lower() == core]
-        if bracketed or not re.fullmatch(r"[a-f0-9]{8,}(?:-[a-f0-9-]+)?", text):
-            matches = ap_matches
-        else:
-            matches = [r for r in records if r["id"].lower().startswith(text)]
-        if len(matches) != 1:
-            raise ValueError(f"snapshot handle {handle}: {len(matches)} matches")
-        return matches[0]
-
-    root_record = resolve(program)
+    handles = HandleIndex(records)
+    root_record = handles.resolve(program)
+    if root_record is None:
+        raise ValueError(f"snapshot root {program}: unresolved or ambiguous")
     children = defaultdict(list)
     for record in records:
         children[record.get("parent_id")].append(record)
@@ -142,11 +281,10 @@ def inventory_from_snapshot(snapshot, program, dock_tags):
     for row in rows:
         row["in_program"] = True
     state_row = next((r for r in rows if r.get("parent_id") == root_record["id"] and extract_yaml_block(r["note"] or "", "conductor_state")), None)
-    state = ((extract_yaml_block(state_row["note"], "conductor_state") or {}).get("conductor_state") if state_row else {})
+    state = decode_record(state_row["note"], "conductor_state") if state_row else {}
     for handle in dict.fromkeys(history_references(state)):
-        try:
-            record = resolve(handle)
-        except ValueError:
+        record = handles.resolve(handle)
+        if record is None:
             continue  # decoder reports unresolved actual keep entries, not prose refs
         if record["id"] not in selected and is_keep_history(record.get("note")):
             rows.append({**inventory_row(record, len(rows), dock_tags), "in_program": False})
