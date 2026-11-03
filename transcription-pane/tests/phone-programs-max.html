@@ -105,8 +105,10 @@
     el('view-programs').click();
     let pd=null,pw=null;
     await until(()=>(pd=programsFrame.contentDocument)&&pd.getElementById('sessions-pinned-fold')&&!pd.getElementById('sessions-pinned-fold').hidden&&
-      pd.querySelectorAll('#sessions-list .program').length>=12,()=>'the Programs list · '+fx.frameErrors.join('; ')+' · '+JSON.stringify(fx.frameRequests.slice(-4)));
+      pd.querySelectorAll('#sessions-list .program').length>=2,()=>'the Programs list · '+fx.frameErrors.join('; ')+' · '+JSON.stringify(fx.frameRequests.slice(-4)));
     pw=programsFrame.contentWindow;
+    // Browse the other ten programs too; a fresh load now folds their home section.
+    pd.querySelector('[data-group="programs:quick"] > h3').click();
     const fold=()=>pd.getElementById('sessions-pinned-fold'),box=()=>pd.getElementById('sessions-pinned'),list=()=>pd.getElementById('sessions-scroll');
     const family230='▸3 Managers:Manager-Session-230, Manager-Session-230-a, Manager-Session-230-b';
     const thin=()=>shown(fold())&&rect(fold()).height<=40&&rect(list()).top-rect(fold()).bottom<12;

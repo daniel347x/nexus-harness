@@ -206,6 +206,11 @@
       typeof w.opcToolPreview?.preview==='function'&&typeof w.opcToolText?.size==='function');
 
     const coldClaude=fx.requests.find(([url])=>url.startsWith('/api/claude/sessions'));
+    await until(()=>fx.history?.state.tree && !fx.history.state.listPartial && fx.ocReads>=1);
+    // This long inner-tree fixture browses the homes and roots explicitly; a fresh page no longer opens them.
+    for(const key of [...fx.history.state.sections.collapsed])d.querySelector('[data-group="'+key+'"] > h3')?.click();
+    for(const head of [...d.querySelectorAll('.program-head[aria-expanded="false"]')])head.click();
+    for(const it of fx.history.state.tree.forest.top)if(it.children.length)d.querySelector('.session-open[data-anchor="'+it.key+'"][aria-expanded="false"]')?.click();
     check('the cold read asks for paginated host summaries, never native history, with the OpenCode list beside it and nothing selected',
       await until(()=>$('sessions-status').textContent.includes('host inventory')&&d.querySelector('.oc-item')&&$('sessions-filter-status').textContent.includes('OpenCode: 3 sessions'))&&
       fx.sessionPages.slice(0,2).join('|')==='|phone-programs-2'&&coldClaude?.[0]==='/api/claude/sessions?details=0&native=0&view=week'&&coldClaude?.[1]==='GET'&&fx.ocReads>=1&&
@@ -566,6 +571,7 @@
     check('◉ again gives the same minimal tree, and a tap opens the quiet branch by hand',
       fold().textContent==='◉'&&!!itemOf('a nested worker')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet leaf under the quiet branch'));
 
+    if($('sessions-cycle').textContent==='Show running')$('sessions-cycle').click(); // choose the running phase before testing its Collapse/Show-running cycle
     const cycle=$('sessions-cycle'),section=text=>groupOf(text).querySelector('h3 .section-toggle').getAttribute('aria-expanded');
     check('the phone has one two-tap control in place of ⊟ ⊞, offering Collapse first',
       !$('sessions-collapse')&&!$('sessions-expand')&&cycle.textContent==='Collapse'&&cycle.dataset.next==='collapse');

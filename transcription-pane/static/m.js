@@ -478,13 +478,13 @@ const phoneManager = (() => {
   //   id=opc-pane@syncProgramManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shares the phone's selected Manager and full picker summaries plus its maximize/header state with the lazy Programs sidebar on selection/list updates and frame load; no new reads, targeting or draft mutation.,
+  //   comment=Shares the phone's selected Manager and picker summaries plus maximize/header and on-screen state with the lazy Programs sidebar on selection/list updates and frame load; visibility lets short flips keep folds and ten-minute returns collapse. No new reads targeting or draft mutation.,
   // ]
   function syncProgramManager() {
     const frame=$('programs-frame');
     if(!state.programManagerWired){frame.addEventListener('load',syncProgramManager);state.programManagerWired=true;}
     const row=state.managers.find(t=>mid(t) === state.selected) || (mid(state.target) === state.selected ? state.target : null);
-    try { const sidebar=frame.contentWindow?.opcSidebar;sidebar?.selectManager?.(row,state.managers);sidebar?.compactHeader?.(state.maximized==='programs'); } catch (_) { /* frame not ready yet; its load retries */ }
+    try { const sidebar=frame.contentWindow?.opcSidebar;sidebar?.shown?.(state.view==='programs');sidebar?.selectManager?.(row,state.managers);sidebar?.compactHeader?.(state.maximized==='programs'); } catch (_) { /* frame not ready yet; its load retries */ }
   }
   // A chip's context share, from what the page already holds: the selected Claude Manager's own newest measured
   // figure (its chat pages and the Context view), else the list row's lastContext (the host's last completed call);
@@ -4690,6 +4690,7 @@ const phoneManager = (() => {
   // The composer (and Refine setup below it) stays under every view; body[data-view] lets the keyboard shell lay out as Chat's
   // or as the dock (m.css). Switching to another view lowers the keyboard, whichever view it goes to (Wispr keeps listening;
   // ⌨ brings it back); Chat asked for while it is already showing (Read ›, Show in conversation) keeps it, as before.
+  // Programs stays mounted: tell its shared fold owner when it leaves/returns, never refold it here.
   function showPhoneView(view) {
     stripLog?.record('view-request:'+view);
     setMaximized(null); setMoreMenu(false); setChatMenu(false); closeTune(); setRounds(false);
@@ -4718,6 +4719,7 @@ const phoneManager = (() => {
       state.contextNext.clear(); state.ocContextNext.clear(); state.nextList=0; renderContext(); void phoneReadUsage(); void window.OCAccounts?.get($('account'))?.refresh(false);
       void window.OCChatGPTAccounts?.get($('chatgpt-account'))?.refresh(); void poll();
     } else { state.nextList=0; void poll(); }
+    try { $('programs-frame').contentWindow?.opcSidebar?.shown?.(view==='programs'); } catch (_) { /* lazy frame load synchronizes it */ }
     stripLog?.record('view-shown:'+view);
   }
   // The frame's height as last applied (--m-viewport-height) and when: the strip log shows it, so a paste says whether the

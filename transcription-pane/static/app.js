@@ -818,7 +818,7 @@ const OWN_KEY_PANES = {view: 'viewPane', stars: 'starsPane'};
 //   id=opc-pane@paneToggles,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The header's six pane toggles (✎ Dictation, ⚙ Tool, ☰ Programs, 💬 Conversation, 📄 View, ★ Starred), Claude mode only: flips one (or shows one, show=true, as the sessions frame asks through opcRevealPane; or none, to redraw), remembers the hidden set in this browser (📄 View and ★ Starred apart, each hidden unless its own key says shown, so a layout saved before them keeps them hidden) and marks body with hide-‹pane› and the sessions frame's root with hide-sidebar/hide-conversation, view-on and stars-on, then tells that frame (opcDesktopView.changed, which loads or resumes View and mounts or shows ★ Starred); CSS hides the pane and its divider and the rest take its room. Never remounts: a pane's scroll positions are put back when it shows again. OpenCode mode: only 📄 View works, opening View's sheet over the pane (desktopOpenInView).,
+//   comment=The header's six remembered pane toggles mark CSS-only visibility without remounting and restore pane scrolls. Programs tells opcSidebar.shown its actual on-screen state for short-trip fold retention and ten-minute resets; opcDesktopView.changed resumes View and Starred. View and Starred keep their own hidden-unless-shown keys; in OpenCode mode only View opens its sheet.,
 // ]
 function paneToggles(flip = null, show = null) {
   let stored = null; try { stored = JSON.parse(ls.get(K.hiddenPanes, '[]')); } catch (_) { /* unreadable: every pane shown */ }
@@ -845,7 +845,7 @@ function paneToggles(flip = null, show = null) {
     button.disabled = !native && !sheet; button.setAttribute('aria-pressed', String(!sheet && !hidden.includes(pane)));
   }
   if (flip && !hidden.includes(flip)) { for (const [n, top, left] of paneScroll.get(flip) || []) if (n.isConnected) { n.scrollTop = top; n.scrollLeft = left; } paneScroll.delete(flip); }
-  try { $('claude-sessions-frame')?.contentWindow?.opcDesktopView?.changed?.(); } catch (_) { /* not loaded yet: its load redraws */ }
+  try { const frame=$('claude-sessions-frame')?.contentWindow;frame?.opcSidebar?.shown?.(native && !hidden.includes('sidebar'));frame?.opcDesktopView?.changed?.(); } catch (_) { /* not loaded yet: its load redraws */ }
 }
 // The sessions frame shows a pane the toggles hid ('view' for a handle opened in View, 'stars' for a way into ★ Starred,
 // 'conversation' for a Show in conversation from either), so the toggle and the saved layout follow.

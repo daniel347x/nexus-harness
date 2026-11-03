@@ -56,7 +56,9 @@
     const mark=text=>rowOf(text)?.querySelector('.session-name > .session-kids')?.textContent;
     const press=node=>{const panel=node.closest('.sidebar-menu-panel');if(panel?.hidden)panel.parentElement.querySelector('.sidebar-menu-toggle').click();check('original menu action is visible',node.checkVisibility());node.click();};
 
-    check('the swarm program is active and drawn in Running now, open',!!program()&&program().classList.contains('active-program')&&head().getAttribute('aria-expanded')==='true');
+    check('the fresh swarm program is active in Running now, collapsed',!!program()&&program().classList.contains('active-program')&&head().getAttribute('aria-expanded')==='false');
+    head().click(); // Deliberately open the program before exercising its existing inner-fold controls.
+    check('the swarm opens by hand',head().getAttribute('aria-expanded')==='true');
     // ◉ and ⊟ keep their meanings; expand-everything is scoped to programs/sessions, never global.
     check('the heading has ◉ (show what is running) and ⊟ (collapse everything) side by side, both buttons, ◉ in activity yellow',
       fold()?.textContent==='◉'&&shut()?.textContent==='⊟'&&fold().checkVisibility()&&fold().getAttribute('role')==='button'&&shut().getAttribute('role')==='menuitem'&&

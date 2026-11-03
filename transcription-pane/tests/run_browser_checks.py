@@ -25,7 +25,7 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'teams-break', 'diff-view', 'glimpse-view', 'handle-links', 'view-history', 'view-saved', 'desktop-view', 'phone-caret', 'glimpse-lightbox', 'glimpse-lightbox-sheet', 'glimpse-lightbox-desktop',
           'glimpse-lightbox-live', 'glimpse-lightbox-compare', 'phone-composer', 'desktop-toast',
           'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
-          'pane-toggles', 'empty-manager-offer', 'new-session-buttons', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
+          'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
           'refine-and-send', 'rounds-pill', 'rounds-map', 'round-reads', 'rounds-list', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'message-in-view', 'conversation-notes', 'conversation-width',
           'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation')
 # Suites that need a real-time / trusted-event browser run through Windows Node + Chrome CDP: run_tap_browser.cjs.

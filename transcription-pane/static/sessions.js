@@ -13,6 +13,8 @@
   const PROGRAM_PAGE = 12, LINEAGE_OPEN = 'pane_lineage_open', LINEAGE_OPEN_MAX = 1000, OC_POLL_MS = 15000, CALL_TURNS = 32;
   // The programs whose heading auto toggle is on (autoFold), remembered in this browser.
   const PROGRAM_AUTO = 'pane_program_auto', PROGRAM_AUTO_MAX = 200;
+  // A short trip out of Programs keeps its folds; ten continuous minutes off screen starts fresh.
+  const PROGRAMS_AWAY_MS = 10 * 60 * 1000;
   // Busy/tool evidence must not wait for the full inventory's background scan.
   const OC_ACTIVITY_MS = 2000, OC_EVIDENCE_MS = 15000;
   // A selected, server-validated OpenCode Manager refreshes its own readback (activity, model, context) on this lane.
@@ -72,7 +74,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: History shares canonical session stars, session notes and program bookmarks while guarding live-work writes and placement; current cards stay read-only with qualified also-live markers. Menus margin stars and independent detail lanes remain shared on desktop and phone.,
+  //   comment=Shared viewer/sidebar owner: fresh loads and ten-minute returns start Programs collapsed through foldTree; short trips keep folds. History shares canonical stars notes and bookmarks while guarding live-work writes and placement; menus and independent detail lanes stay shared on desktop and phone.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -107,6 +109,8 @@
       detailWanted:new Map(), detailRunning:new Set(), claudeTurns:new Map(), hostActivityAt:0, unread:new Map(), pillUnread:null, pillReads:false,
       focus:null, focusBusy:false, focusNextPoll:0,
       tree:null, treeDefaults:new Map(), placed:new Map(), sidebarHover:false, foldRoots:new Map(), auto:new Set(storedList(PROGRAM_AUTO)), autoSeen:new Map(),
+      treeCycle:'collapsed', collapseSeeded:new Set(), programsVisible:null, programsAwayAt:null, programsPageHidden:false,
+      programsPaneShown:!doc.documentElement?.classList?.contains('hide-sidebar') && !view?.frameElement?.closest?.('[hidden]'),
       sections:storedSections(), activeOnly:new Map(), unfolded:new Set(), pinnedOpen:sidebarOnly && storedOpen(PINNED_OPEN), pinnedFold:null,
       listAnchor:null, listHint:null, listTouch:false, listTouchAt:0, listPress:false, listPressAt:0, listHeldAt:0, listScrolledAt:0, listOwnTop:null, listSlack:0, listSlackTop:null, listSettle:null };
     function message(name, text, error=false) { $(name).textContent = text; $(name).dataset.error = String(error); }
@@ -2580,24 +2584,28 @@
     //   id=opc-pane@foldTree,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shared phone/desktop two-state activity fold: close top-level trees/home sections while retaining inner states and Pinned/Running now; otherwise clear explicit favorite-leaf display keys and open only busy/waiting paths, refolding bars. Phone mirrors overlays into saved keys; desktop follows actual placement and active-only routing.,
+    //   comment=Shared phone/desktop two-state activity fold and fresh-view default: close top-level trees/home sections retaining inner states and Pinned/Running now; otherwise open only busy/waiting paths. A reset seeds each arriving root/section once through this same owner without reclosing hand choices during a paged load; phone mirrors overlays into saved keys.,
     // ]
-    function foldTree(collapse,mirror) {
+    function foldTree(collapse,mirror,{render=true,unseen=null}={}) {
       const tree=state.tree;if(!tree)return;
+      let changed=false;
+      const take=key=>{if(!unseen)return true;if(unseen.has(key))return false;unseen.add(key);changed=true;return true;};
+      const closeSection=key=>{if(take('section:'+key))state.sections.collapsed.add(key);};
       // A freestanding node's entry follows its top's placement (Running now or its section), as reveal() does.
       const forestEntry=it=>{const place=state.placed.get(tree.ancestors.get(it.key)?.[0] || it.key);return mirror?{...tree.forest,groupKey:forestSection(it).key}:{groupKey:['running','showcase'].includes(place)?'programs:'+place:forestSection(it).key};};
       const stored=[],overlaid=[],open=collapse?false:minimalOpen;
       const route=(keys,entry)=>{if(!keys.length)return;const overlay=activeOverlay(entry);if(mirror || !overlay)stored.push(...keys);if(overlay)overlaid.push([keys,entry]);};
       const routeForest=members=>{const by=new Map();for(const it of members){const entry=forestEntry(it);if(!by.has(entry.groupKey))by.set(entry.groupKey,[[],entry]);by.get(entry.groupKey)[0].push(it.key);}for(const [keys,entry] of by.values())route(keys,entry);};
       if(collapse) {
-        for(const p of tree.programs)route([p.key],p);
-        routeForest(tree.forest.top.filter(it=>it.children.length));
+        for(const p of tree.programs)if(take('root:'+p.key))route([p.key],p);
+        routeForest(tree.forest.top.filter(it=>it.children.length && take('root:'+it.key)));
         const inner=new Set([...tree.programs.flatMap(p=>p.members),...tree.forest.members.filter(it=>it.parent)].filter(it=>it.backend==='claude').map(it=>it.row.sessionRef));
-        for(const key of [...state.expanded])if(!inner.has(key))state.expanded.delete(key);
-        for(const p of tree.programs)state.sections.collapsed.add('programs:'+p.kind);
-        state.sections.collapsed.add('programs:favorite');
-        for(const it of tree.forest.top)state.sections.collapsed.add(forestSection(it).key);
-        for(const row of state.inventory)state.sections.collapsed.add(groupOf(row).key);
+        if(unseen){for(const row of state.inventory)if(!inner.has(row.sessionRef) && take('native:'+identityOf(row)))state.expanded.delete(row.sessionRef);}
+        else for(const key of [...state.expanded])if(!inner.has(key))state.expanded.delete(key);
+        for(const p of tree.programs)closeSection('programs:'+p.kind);
+        closeSection('programs:favorite');
+        for(const it of tree.forest.top)closeSection(forestSection(it).key);
+        for(const row of state.inventory)closeSection(groupOf(row).key);
       } else {
         for(const p of tree.programs){
           const runs=quietRuns(p.top,p);
@@ -2608,18 +2616,40 @@
         for(const it of tree.forest.members)setViewOpen('leaf:'+it.key,false,forestEntry(it));
         for(const key of state.groupKeys || [])if(state.activeGroups?.has(key))state.sections.collapsed.delete(key);else state.sections.collapsed.add(key);
       }
-      if(stored.length)setLineageOpen(stored,open);
+      if(unseen && !changed)return;
+      // Exact page-local root choices also cover a load larger than the saved-preference bound.
+      if(stored.length)setLineageOpen(stored,open,!!unseen);
       for(const [keys,entry] of overlaid)setViewOpen(keys,open,entry);
       state.sections.collapsed.delete('programs:running');state.sections.collapsed.delete('programs:showcase');storeSections();
-      inventory();
+      if(render)inventory();
+    }
+    // @beacon[
+    //   id=opc-pane@programsShown,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Programs visibility boundary shared by phone tabs desktop pane toggles and browser lifecycle: ten continuous minutes away resets via foldTree; a shorter trip keeps every fold. Auto pauses off screen and takes a new activity baseline on return; no stored visit history or new timer.,
+    // ]
+    function programsShown(on) {
+      if(typeof on==='boolean')state.programsPaneShown=on;
+      const visible=state.programsPaneShown && !doc.hidden && !state.programsPageHidden;
+      if(visible===state.programsVisible)return;
+      const was=state.programsVisible;state.programsVisible=visible;
+      if(!visible){state.programsAwayAt=Date.now();return;}
+      // Changes while it was off screen must not undo either the reset or a short trip's exact folds.
+      state.autoSeen.clear();
+      if(was===false && Date.now()-state.programsAwayAt>=PROGRAMS_AWAY_MS){
+        state.collapseSeeded.clear();state.treeCycle='collapsed';inventory(true);cycleLabel();
+      }
+      state.programsAwayAt=null;
     }
     // @beacon[
     //   id=opc-pane@autoFold,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A program's remembered auto toggle acts only on activity transitions: new busy/waiting work opens its path, the last going quiet closes it and refolds its run. Explicit ⊞ choices (including a session kept out of its parent's bar) stand until their own next transition. Closes still wait under the pointer or over the selected conversation; loading/stale/failed activity is no transition.,
+    //   comment=A program's remembered auto toggle acts only on on-screen activity transitions; returning or loading takes a baseline so no reset or short trip is undone. New busy/waiting paths open and quiet paths close/refold; explicit ⊞ stands until its own next transition. Pointer selection and unknown activity still defer closes.,
     // ]
     function autoFold(tree) {
+      if(!state.programsVisible)return;
       for(const key of [...state.autoSeen.keys()])if(!state.auto.has(key))state.autoSeen.delete(key);
       const unsure=it=>it.backend==='opencode'?ocEvidence(it.row).busy==null:!!hostActivityFailure(it.row);
       for(const p of tree.programs) {
@@ -3544,7 +3574,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees and immediately repaint the empty conversation's newest-Manager offer as rows arrive. History omits live actions/pin placement resets Pinned-only and the live seal filters and offers read-only current cards plus qualified also-live unit markers. Reading folds section/role filters stay available; a seal filter draws one flat unpaged list. Claude Manager rows take ▤'s open path, with ▸ for children; live menus marks stubs and independent detail lanes stay intact.,
+    //   comment=Rebuild shared sidebar trees: seed arriving roots/sections with foldTree's collapsed fresh-view default before explicit reveal or auto; repaint the empty conversation's newest-Manager offer. History retains read-only cards and live overlap markers while hiding live-work actions. Filters menus marks reading anchors and independent detail lanes stay shared.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -3574,12 +3604,15 @@
       // freestanding forest of quick workers and helpers outside any program.
       const ocKnown=new Set(state.oc.rows.map(row=>row.id)),ocFamily=state.archive?[]:familyRows(state.managerFamilyRows?.opencode,true);
       const tree=lineageTree(primaries,[...state.oc.rows,...ocFamily.filter(row=>!ocKnown.has(row.id))],state.listWindowDays),inTree=new Set();state.tree=tree;state.treeDefaults=new Map();
-      if(state.reveal && !state.reveal.opened && Date.now()-state.reveal.at<REVEAL_MS)revealOpen(); // a session drawn for the first time
       for(const it of tree.byId.values())if(it.backend==='claude')inTree.add(it.row);
       const roots=rows.filter(row=>!inTree.has(row) && !(whole && role(row)==='subagent' && parentOf(row)) && twins.get(row.uuid)!==row);
       state.sidebarRoots=roots;
       state.activity=sidebarActivity(tree,roots);
       for(const p of tree.programs){p.live=p.members.some(memberLive);p.active=activityOf(p.key).any;}
+      // Fresh-load/reset bookkeeping, not visit history: seed each key once as asynchronous inventories arrive.
+      // A row opened while a later page is loading is never closed again by that page.
+      foldTree(true,sidebarOnly,{render:false,unseen:state.collapseSeeded});
+      if(state.reveal && !state.reveal.opened && Date.now()-state.reveal.at<REVEAL_MS)revealOpen();
       renderChildren();
       if(state.renaming){state.inventoryDirty=true;return;} // never rebuild the DOM under a rename in progress
       // Nor under a finger on the list or a moving scroll (a tap is never held back): settleList redraws once it rests,
@@ -6575,6 +6608,10 @@
       if(save)try{doc.defaultView?.localStorage?.setItem(COMPACT_HEADER,String(compact));}catch(_){/* display preference only */}
     }
     function wire() {
+      programsShown();
+      doc.addEventListener?.('visibilitychange',()=>programsShown());
+      view?.addEventListener?.('pagehide',()=>{state.programsPageHidden=true;programsShown();});
+      view?.addEventListener?.('pageshow',()=>{state.programsPageHidden=false;programsShown();});
       // The phone holds placements only for a real mouse: a touch pointer "leaves" on every lift,
       // and rebuilding the list there replaced the row iOS was about to click (taps did nothing).
       teleKey();
@@ -6785,7 +6822,7 @@
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
       programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,
-      compactHeader,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager};
+      compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
@@ -6794,7 +6831,7 @@
     // View's root widget asks this list where a socket sits and to show a session (through /m, or the desktop pane);
     // the editor's ↳ New sub-session asks it for the listed Managers' names.
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,
-      selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,managerNames:()=>(history.state.managerNames || []).map(names=>[...names])});
+      selectManager:history.selectManagerFamily,compactHeader:history.compactHeader,shown:history.programsShown,managerNames:()=>(history.state.managerNames || []).map(names=>[...names])});
     globalThis.opcOpenInView=(handle,context)=>history.openInView(handle,context);
     // The desktop page around View's frame (never the phone's sidebar page, whose View is /m's): where a socket sits, a
     // session shown in the list (View stays on screen), a conversation turn shown again, the current Manager (read, open) for the

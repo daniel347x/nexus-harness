@@ -1,0 +1,95 @@
+<!doctype html><meta charset="utf-8"><title>Programs: fresh collapsed default and short-trip retention on the actual phone and desktop</title>
+<style>body{margin:0}iframe{height:960px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="host"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async fn=>{for(let i=0;i<200;i++){if(fn())return;await sleep(10);}throw Error('fixture did not settle');};
+  try {
+    const base=new URL('../static/',location.href),shared=new URL('../../chrome-extension/codenomad-session-watcher/',base),cache=new Map();
+    const read=async name=>{if(!cache.has(name))cache.set(name,fetch(new URL(name,['tool-record-text.js','tool-preview-core.js'].includes(name)?shared:base)).then(r=>r.text()));return cache.get(name);};
+    const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const inline=async(page,mock,transform={})=>{
+      let html=await read(page);
+      // Styles and scripts are actual bytes, in their own page order. Only IO and the clock are inert.
+      for(const m of [...html.matchAll(/<link rel="stylesheet" href="\/?([^"]+)">/g)]){const css=await read(m[1]);html=html.replace(m[0],()=>'<style>'+css+'</style>');}
+      for(const m of [...html.matchAll(/<script src="\/?([^"]+)"><\/script>/g)]){let js=await read(m[1]);if(transform[m[1]])js=transform[m[1]](js);html=html.replace(m[0],()=>'<script>'+safe(js)+'<\/script>');}
+      return html.replace(/<link [^>]*>/g,'').replace('<head>',()=>'<head><script>'+safe(mock)+'<\/script>');
+    };
+    const U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+    for(const mobile of [true,false]) {
+      const label=mobile?'phone':'desktop',frame=document.getElementById('host');frame.style.width=mobile?'390px':'1400px';
+      const now=1800000000000,host=(n,extra)=>({source:'host',uuid:U(n),executionId:'cc-'+U(n),generation:1,targetRef:'target'+n,sessionRef:'s'+n,
+        scopes:[{scopeRef:'scope'+n,label:'main'}],cwd:'/fixture',createdAt:now/1000-100+n,lifecycle:'live',state:'ready',capabilities:{},liveState:{primary_turn_open:false},...extra});
+      const manager=host(1,{role:'manager',displayRole:'manager',title:'Manager-Session-250',sessionLabel:'Manager-Session-250'});
+      const conductor=(n,core)=>host(n,{role:'conductor',displayRole:'conductor',title:core,liveState:{primary_turn_open:true},
+        lineage:{program:core,kind:'conductor',conductorN:1,quickProgram:true,title:core}});
+      const c=conductor(2,'AWAY01'),pinned=conductor(3,'PIN001'),lead=host(4,{role:'worker',displayRole:'worker',title:'lead',
+        lineage:{program:'AWAY01',kind:'seat',conductorN:1}}),helper=host(5,{role:'helper',displayRole:'helper',title:'helper',
+        lineage:{program:'AWAY01',kind:'helper',parentSeat:lead.executionId}});
+      const fx=window.returnFixture={now,errors:[],calls:[],side:null,outerApi:null,rows:[manager,c,pinned,lead,helper],managers:[manager],stores:{outer:new Map(),inner:new Map([
+        ['pane_lineage_open',JSON.stringify([['p:AWAY01',true],['s:'+c.executionId,false],['heading:p:AWAY01',true]])],
+        ['pane_program_auto','["p:AWAY01"]'],['pane_sidebar_sections','{"collapsed":[],"activeOnly":["programs:quick"]}'],['pane_sidebar_pinned_open','true']])}};
+      const mock=owner=>`
+        const fx=top.returnFixture;Date.now=()=>fx.now;window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
+        addEventListener('error',e=>fx.errors.push(String(e.message||'resource error')));
+        addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason?.message||e.reason)));
+        const store=fx.stores[${JSON.stringify(owner)}];Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+          getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+        window.fetch=async(url,opts={})=>{const u=new URL(url,top.location.href),q=u.searchParams;fx.calls.push([u.pathname,opts.method||'GET']);if(opts.method && opts.method!=='GET')throw Error('no mutations');
+          let data,status=200;const env=x=>({schemaVersion:1,backend:'claude',...x});
+          if(u.pathname==='/api/claude/sessions')data=env({sessions:${owner==='outer'&&mobile?'fx.managers':"q.get('role')==='Manager'?fx.managers:fx.rows"},status:'complete',hasMore:false});
+          else if(u.pathname==='/api/opencode/programs'||u.pathname==='/api/opencode/activity')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:[],active:[],observedAt:Date.now()/1000};
+          else if(u.pathname==='/api/marks/stars')data={schemaVersion:1,kind:'stars',revision:'1',entries:{}};
+          else if(u.pathname==='/api/marks/showcase')data={schemaVersion:1,kind:'showcase',revision:'1',entries:{'program:PIN001':{pinned_at:1}}};
+          else if(u.pathname==='/api/marks/bookmarks'||u.pathname==='/api/marks/session-notes')data={schemaVersion:1,kind:u.pathname.split('/').at(-1),revision:'1',entries:{}};
+          else if(u.pathname==='/api/claude/turns')data=env({turnFacts:null});
+          else if(u.pathname==='/api/claude/subagents')data=env({sessions:[],status:'complete',hasMore:false});
+          else if(u.pathname==='/api/telemetry')data={schemaVersion:1,backend:'telemetry',sessions:{}};
+          else if(u.pathname==='/api/tool-selection')data={epoch:'mail',revision:0,selection:null};
+          else {status=404;data={schemaVersion:1,status:'unavailable',error:'not needed in this read-only fixture'};}
+          return new Response(JSON.stringify(data),{status});};`;
+      const outerTransforms=mobile?{'m.js':js=>js+'\nfx.outerApi=phoneManager;'}:{'app.js':js=>js.replace(/main\(\);\s*$/,'')+'\nfx.outerApi={state,paneToggles};wire();initializeTargetState();setBackend("claude");'};
+      const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=await inline(mobile?'m.html':'index.html',mock('outer'),outerTransforms);await loaded;
+      await until(()=>fx.outerApi);const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(mobile?'m-'+id:id);
+      const sf=el(mobile?'programs-frame':'claude-sessions-frame');
+      const sidebarHTML=await inline(mobile?'m-programs.html':'sessions.html',mock('inner'),{'sessions.js':js=>js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fx.side=history;')});
+      const mount=async()=>{const loaded=new Promise(r=>sf.onload=r);fx.side=null;sf.srcdoc=sidebarHTML;await loaded;await until(()=>fx.side?.state.tree?.programs.length===2);await sleep(30);};
+      await mount();let sw=sf.contentWindow,sd=sw.document;const api=()=>fx.side,head=core=>sd.querySelector('.program-head[data-anchor="p:'+core+'"]');
+      if(mobile)check(label+': Programs may preload for View while hidden',!api().state.programsVisible);
+      const show=on=>{if(mobile){if(!on){const vf=el('glimpse-frame');vf.setAttribute('src','about:blank');vf.srcdoc='<p>View fixture</p>';}
+          el('view-'+(on?'programs':'glimpse')).click();}
+        else if((d.querySelector('[data-pane-toggle="sidebar"]').getAttribute('aria-pressed')==='true')!==on)d.querySelector('[data-pane-toggle="sidebar"]').click();};
+      show(true);await sleep(30);
+      check(label+': fresh load ignores saved root expansion, including enabled auto',head('AWAY01')?.getAttribute('aria-expanded')==='false'&&api().state.auto.has('p:AWAY01'));
+      check(label+': inner fold, heading size, active-only and pinned-family choice stay independent',api().state.lineageOpen.get('s:'+c.executionId)===false&&head('AWAY01').classList.contains('heading-compact')&&api().state.sections.activeOnly.has('programs:quick')&&(!mobile||api().state.pinnedOpen));
+      check(label+': collapse default keeps Pinned and Running now open, with one row per program',!api().state.sections.collapsed.has('programs:showcase')&&!api().state.sections.collapsed.has('programs:running')&&sd.querySelectorAll('#sessions-list .program').length===2&&sd.querySelectorAll('#sessions-list .program .session-item').length===0&&api().state.sections.collapsed.has('programs:quick'));
+      const topToggle=()=>sd.getElementById(mobile?'sessions-cycle':'sessions-collapse');topToggle().click();await sleep(20);
+      check(label+': one top-toggle tap opens the minimal running set',head('AWAY01').getAttribute('aria-expanded')==='true'&&!!head('AWAY01').parentNode.querySelector('.session-item'));
+      // A hand-closed running program stays closed across hidden activity and short returns, even with auto on.
+      head('AWAY01').click();head('PIN001').click();await sleep(20);
+      const snapshot=()=>JSON.stringify([[...api().state.lineageOpen],[...api().state.foldOpen],[...api().state.sections.collapsed],[...api().state.expanded],
+        [...api().state.activeOnly].map(([k,o])=>[k,[...o.open]]),[...sd.querySelectorAll('.program-head')].map(h=>[h.dataset.anchor,h.getAttribute('aria-expanded')])]);
+      const draw=()=>{api().state.inventoryAt=fx.now;api().state.oc.observedAt=fx.now;api().inventory(true);};
+      const before=snapshot();show(false);fx.now+=30000;c.liveState.primary_turn_open=false;draw();c.liveState.primary_turn_open=true;draw();show(true);draw();
+      check(label+': Programs → View for 30 seconds → Programs preserves exact folds despite hidden auto transitions',snapshot()===before&&head('AWAY01').getAttribute('aria-expanded')==='false');
+      show(false);fx.now+=599999;show(true);draw();check(label+': just under ten minutes still keeps the exact view',snapshot()===before);
+      // Hidden pane + browser background is one absence: becoming a foreground page cannot show a still-hidden pane.
+      show(false);fx.now+=300000;Object.defineProperty(sd,'hidden',{configurable:true,value:true});sd.dispatchEvent(new sw.Event('visibilitychange'));
+      show(true);check(label+': revealing the pane while the browser is backgrounded does not return it',api().state.programsVisible===false);
+      fx.now+=300000;Object.defineProperty(sd,'hidden',{configurable:true,value:false});sd.dispatchEvent(new sw.Event('visibilitychange'));draw();
+      check(label+': ten continuous minutes away resets exactly the top-toggle collapsed view',head('AWAY01').getAttribute('aria-expanded')==='false'&&head('PIN001').getAttribute('aria-expanded')==='false'&&api().state.sections.collapsed.has('programs:quick')&&!api().state.sections.collapsed.has('programs:showcase')&&!api().state.sections.collapsed.has('programs:running'));
+      if(mobile)check(label+': reset leaves Show running as the next tap',topToggle().textContent==='Show running');
+      topToggle().click();check(label+': busy baseline did not disable auto or the minimal-set toggle',head('AWAY01').getAttribute('aria-expanded')==='true'&&api().state.auto.has('p:AWAY01'));
+      // A BFCache return is not a full page load: short pagehide/pageshow keeps the view, a long one resets it.
+      const opened=snapshot();sw.dispatchEvent(new sw.Event('pagehide'));fx.now+=30000;sw.dispatchEvent(new sw.Event('pageshow'));draw();check(label+': short back/forward-cache absence keeps folds',snapshot()===opened);
+      sw.dispatchEvent(new sw.Event('pagehide'));fx.now+=600000;sw.dispatchEvent(new sw.Event('pageshow'));draw();check(label+': long back/forward-cache absence collapses',head('AWAY01').getAttribute('aria-expanded')==='false');
+      topToggle().click();await mount();sw=sf.contentWindow;sd=sw.document;show(true);draw();
+      check(label+': immediate full reload always starts collapsed rather than restoring the open view',head('AWAY01').getAttribute('aria-expanded')==='false');
+      check(label+': real pages used only inert read requests with no browser errors · '+JSON.stringify(fx.errors),fx.errors.length===0&&fx.calls.every(([,method])=>method==='GET'));
+    }
+    document.body.dataset.testPassed='true';
+  }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});document.body.dataset.testPassed='false';}
+  document.getElementById('results').textContent=JSON.stringify(checks,null,2);
+})();
+</script>

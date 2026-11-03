@@ -697,6 +697,58 @@ const ocEnv=sessions=>({schemaVersion:1,backend:'opencode',status:'complete',ses
 const find=(root,cls)=>{const out=[];const walk=n=>{if(String(n.className).split(' ').includes(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(root);return out;};
 const sessionsOf=(...rows)=>url=>url.startsWith('/api/claude/sessions')?env({sessions:rows,status:'complete',hasMore:false}):undefined;
 
+for(const sidebarOnly of [false,true])test('Programs return: fresh load, paged arrivals, short flip and ten-minute reset on '+(sidebarOnly?'phone':'desktop'),()=>{
+  const c=cond(980,'AWAY01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:true}}),
+    lead=seat(981,{program:'AWAY01',kind:'seat',conductorN:1,title:'lead'}),
+    child=seat(982,{program:'AWAY01',kind:'helper',parentSeat:lead.executionId,title:'child'});
+  const saved=new Map([['pane_lineage_open',JSON.stringify([['p:AWAY01',true],['s:'+c.executionId,false],['heading:p:AWAY01',true]])],
+    ['pane_program_auto','["p:AWAY01"]'],['pane_sidebar_sections','{"collapsed":[],"activeOnly":["programs:quick"]}'],['pane_sidebar_pinned_open','true']]);
+  const storage={getItem:k=>saved.get(k)??null,setItem:(k,v)=>saved.set(k,String(v))},f=fixture(undefined,{storage,sidebarOnly}),s=f.api.state;
+  const draw=()=>{s.inventoryAt=Date.now();f.api.inventory(true);},head=()=>find(programOf(f,'AWAY01'),'program-head')[0],
+    signature=()=>JSON.stringify([[...s.lineageOpen],[...s.foldOpen],[...s.sections.collapsed],[...s.expanded],[...s.activeOnly].map(([k,o])=>[k,[...o.open]])]);
+  f.setNow(1000000);draw();s.inventory=[c,lead,child];draw();
+  assert.equal(head().getAttribute('aria-expanded'),'false','saved top-level open is not the fresh-load default');
+  assert.equal(s.lineageOpen.get('s:'+c.executionId),false,'inner choice retained');
+  assert.equal(s.lineageOpen.get('heading:p:AWAY01'),true,'one-line heading is independent');
+  assert.equal(s.sections.collapsed.has('programs:running'),false);assert.equal(s.sections.collapsed.has('programs:showcase'),false);
+  assert.ok(s.sections.collapsed.has('programs:quick'));assert.ok(s.sections.activeOnly.has('programs:quick'));
+  assert.ok(s.auto.has('p:AWAY01'));assert.equal(s.pinnedOpen,sidebarOnly);
+  if(sidebarOnly)assert.equal(f.el('sessions-cycle').textContent,'Show running');
+  head().onclick();draw();assert.equal(head().getAttribute('aria-expanded'),'true');
+  const late=cond(983,'LATE01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:true}});
+  s.inventory.push(late);draw();
+  assert.equal(head().getAttribute('aria-expanded'),'true','a later inventory page cannot reclose an opened root');
+  assert.equal(find(programOf(f,'LATE01'),'program-head')[0].getAttribute('aria-expanded'),'false','newly arriving root starts collapsed');
+  const before=signature();f.api.programsShown(false);f.setNow(1030000);f.api.programsShown(true);draw();
+  assert.equal(signature(),before,'30 seconds away preserves every fold and overlay');
+  f.api.programsShown(false);f.setNow(1629999);f.api.programsShown(false);f.api.programsShown(true);draw();
+  assert.equal(signature(),before,'just under ten minutes preserves it; repeated hidden notices do not change the boundary');
+  f.api.programsShown(false);f.setNow(2230000);f.api.programsShown(true);draw();
+  assert.equal(head().getAttribute('aria-expanded'),'false','ten minutes away collapses the root');
+  assert.equal(s.lineageOpen.get('s:'+c.executionId),false,'reset still retains inner folds');assert.ok(s.auto.has('p:AWAY01'));
+  assert.equal(s.sections.collapsed.has('programs:running'),false);assert.equal(s.sections.collapsed.has('programs:showcase'),false);
+  if(sidebarOnly){assert.equal(f.el('sessions-cycle').textContent,'Show running');f.api.cyclePhoneTree();}
+  else f.el('sessions-collapse').onclick();
+  assert.equal(head().getAttribute('aria-expanded'),'true','one top-toggle tap still shows minimal running work');
+  const reloaded=fixture(undefined,{storage,sidebarOnly});reloaded.setNow(2230000);reloaded.api.state.inventoryAt=2230000;reloaded.api.state.inventory=[c,lead,child];reloaded.api.inventory(true);
+  assert.equal(find(programOf(reloaded,'AWAY01'),'program-head')[0].getAttribute('aria-expanded'),'false','full load always resets even immediately after an open');
+});
+
+test('Programs return: auto ignores hidden transitions and first return baseline, but later on-screen transitions still act',()=>{
+  const c=cond(990,'AUTO01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false}}),
+    worker=ocRow('awayautoworker',{program:'AUTO01',kind:'seat',conductorN:1,busy:false});
+  let now=5000000;const f=fixture(),s=f.api.state,draw=()=>{f.setNow(now);s.inventoryAt=now;s.oc.observedAt=now;f.api.inventory(true);};
+  f.setNow(now);s.inventory=[c];s.oc={rows:[worker],status:'complete',observedAt:now};s.auto.add('p:AUTO01');draw();
+  f.api.programsShown(false);worker.busy=true;draw();assert.equal(s.foldOpen.get('p:AUTO01'),false,'hidden activity does not open it');
+  now=5030000;f.setNow(now);f.api.programsShown(true);draw();assert.equal(s.foldOpen.get('p:AUTO01'),false,'return is a baseline, not an auto opening');
+  worker.busy=false;draw();worker.busy=true;draw();assert.equal(s.foldOpen.get('p:AUTO01'),true,'later visible activity transition opens it');
+  // Browser background and a hidden pane form ONE continuous absence, not two timers.
+  s.programsPaneShown=true;f.doc.hidden=true;f.api.programsShown();f.setNow(5330000);f.api.programsShown(false);
+  f.doc.hidden=false;f.api.programsShown();assert.equal(s.programsVisible,false);
+  now=5630000;f.setNow(now);f.api.programsShown(true);draw();assert.equal(s.foldOpen.get('p:AUTO01'),false,'combined absence reaches ten minutes');
+  assert.ok(s.auto.has('p:AUTO01'));assert.equal(s.foldOpen.get('p:AUTO01'),false,'busy baseline cannot undo reset');
+});
+
 for(const sidebarOnly of [false,true])test('session favorites: minimal mixed-backend leaves, quiet bars, independent running and collapse on '+(sidebarOnly?'phone':'desktop'),async()=>{
   const c1=cond(940,'FAV001',1),c2=cond(941,'FAV001',2),c3=cond(942,'OTHER1',1);
   const lead=seat(943,{program:'FAV001',kind:'seat',conductorN:1,title:'favorite lead'}),quiet=seat(944,{program:'FAV001',kind:'seat',conductorN:1,title:'quiet sibling'});
