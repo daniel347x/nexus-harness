@@ -260,12 +260,24 @@ its lineage includes its child subtrees. A root audit Dock needs one child with 
 verdict children is not close proof. Untyped authorizations, steers, old Briefs and plain notes remain reported
 as lacking close evidence. Dispatch/template/quoted blocks never supply it, and hard keeps/scopes still win.
 `--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock.
-Each sequential move first rereads the program and replans current keep/scope/in-flight evidence; a newly kept
-or already-moved target is reported and skipped without moving it. Confirmed-move interruption accounting remains.
+Each sequential move rereads a depth-two program projection, current role-identified state and referenced Q3
+history, plus markers-off ancestry. A fully visible candidate is reused only when every child-set stamp is complete;
+otherwise it gets its own complete scry. Its own timestamps come from its parent's child row, never the timestamp-less
+candidate wrapper. Every candidate record must match the frozen plan, including lineage records; changed, newly kept,
+already-moved or insufficiently proved targets stay. An ancestor scope is conservatively covering unless current
+root/Dock identity or an unchanged FINAL inside the candidate proves it connective. These factual projections never
+become partial plans. Recheck time/bytes are logged per target; owned temporary projections are removed afterwards
+(the verb's runtime keystones remain ordinary scry side effects). Confirmed-move interruption accounting remains.
+Dock-placement peeks during apply still require a connected Workflowy tab; dry runs and rechecks do not.
 For an offline copy: `bash scripts/oc.sh archive_cut "[ap:PROG]" --snapshot /absolute/snapshot.json` (no daemon
 connection or writes). `--dock-tags '#custom'` overrides the offline Dock base vocabulary; live reads use the
 explicit installation vocabulary. `--inventory-out FILE --plan-out FILE` freezes the exact live input and a
 compact JSON plan without duplicating note bodies; first-read/full-plan timings are printed separately.
+Measured fresh-process live-daemon dry runs took 17.18 s wall on Swarm and 23.33 s on MCI (first reads 12.85/17.75 s).
+MCI's complete plan identified 79.760635 MB eligible; that Swarm sample reported all kept because its live state YAML
+was malformed, not a successful useful-cut acceptance. The former full recheck projected about 17 minutes and
+41.8 GB of scratch writes for MCI's 121 moves; narrow reads avoid that repeated full-tree transport. Actual live apply
+latency is not claimed by these read-only measurements.
 
 The script never edits the program root/state, exports or deletes. After `--apply`, the Manager adds the root's
 earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits
