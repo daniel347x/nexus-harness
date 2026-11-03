@@ -404,3 +404,59 @@ def test_projection_reuses_native_index_until_new_native_facts(tmp_path, monkeyp
     assert calls == [1]
     store._reduce()
     assert calls == [1]
+
+
+@pytest.mark.parametrize("end_type", ["succeeded", "failed", "interrupted"])
+@pytest.mark.parametrize("restart_before_end", [False, True])
+def test_later_execution_end_from_another_epoch_resolves_bound_and_unbound_without_phase_join(tmp_path, end_type, restart_before_end):
+    """WO-2: resolution (c) survives native replacement and an old fact's proxy reload."""
+    started = 1_700_000_000_000
+    clock = lambda: started + 13 * 3600_000
+    store = ObservationStore(tmp_path / "proxy", clock=clock)
+    headers = metadata()
+    bound = exchange(store, headers, at=started, data=frame("response.output_item.added", item={
+        "id": "fc_old_epoch", "type": "function_call", "call_id": "call_old_epoch"}))
+    unbound = exchange(store, {**headers, "x-oc-observe-call-id": str(uuid.uuid4())}, at=started,
+                       data=frame("response.output_text.delta", delta="no-shared-id"))
+    for event in (native(bound, "step.started", 1), native(bound, "tool.input.started", 2, provider_call_id="call_old_epoch")):
+        store.native_fact(event)
+    store._reduce()
+    assert row(store, bound)["provider_phase"] == "open" and row(store, unbound)["native_step"] is None
+    assert all(r["unresolved"] for r in store.snapshot()["streams"])
+    store._persist()
+    if restart_before_end:
+        store = ObservationStore(tmp_path / "proxy", clock=clock)
+        store._load()
+    before = {r["exchange_id"]: {k: r[k] for k in ("native_step", "native_attempt", "provider_phase", "step_phase", "tools")}
+              for r in store.snapshot()["streams"]}
+    epoch, generation = str(uuid.uuid4()), str(uuid.uuid4())
+    path = store.native_root / epoch / (generation + ".jsonl")
+    path.parent.mkdir(parents=True)
+    # Older than the existing one-hour GC window, but later than both relay starts.
+    # A different-session and equal-created event must not resolve these rows.
+    events = [
+        {**native(bound, "execution." + end_type, 3), "native_epoch": epoch, "plugin_generation": generation,
+         "assistant_message_id": None, "session_id": "ses_other", "created": started + 3},
+        {**native(bound, "execution." + end_type, 4), "native_epoch": epoch, "plugin_generation": generation,
+         "assistant_message_id": None, "created": started},
+    ]
+    path.write_text("".join(json.dumps({**e, "observation_seq": n}) + "\n" for n, e in enumerate(events, 1)))
+    store._tail_native(); store._reduce()
+    assert all(r["unresolved"] for r in store.snapshot()["streams"])
+    with path.open("a") as file:
+        file.write(json.dumps({**native(bound, "execution." + end_type, 5), "native_epoch": epoch,
+                               "plugin_generation": generation, "assistant_message_id": None,
+                               "observation_seq": 3, "created": started + 5}) + "\n")
+    store._tail_native(); store._reduce()
+    after = store.snapshot()["streams"]
+    assert not any(r["unresolved"] for r in after)
+    if not restart_before_end:
+        assert len(after) == 2 and all(r["resolved_by"] == "native_execution_end" for r in after)
+        assert {r["exchange_id"]: {k: r[k] for k in before[r["exchange_id"]]} for r in after} == before
+    else:
+        assert after == [], "retained history is removed, not recertified or rebound to the new epoch"
+    # The real worker reduces before GC; an old E2 end cannot disappear before resolving E1.
+    store._prune(); store._persist()
+    fresh = ObservationStore(tmp_path / "proxy", clock=clock)
+    fresh._load()
+    assert not fresh.snapshot()["streams"]

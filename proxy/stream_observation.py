@@ -366,13 +366,15 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One off-path Responses parser and usage writer joins typed native witnesses by exact identities and retains qualified unresolved endings; never controls model work.,
+#   comment=One off-path Responses parser and usage writer joins exact native witnesses and retains qualified endings; a later same-session execution end resolves across native epochs without assigning a phase; never controls work.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
 
     The unbounded SimpleQueue is a hand-off, never an admission queue. The worker
     owns parsing, file reads and file writes; status reads published snapshots only.
+    A later execution end resolves any epoch's same-session ending, never a binding
+    or phase: native step/attempt witnesses remain exact and epoch-qualified.
     """
     def __init__(self, state_dir, usage_dir=None, native_root=None, *, clock=None, proxy_hash=None):
         self.state_dir = Path(state_dir)
@@ -725,14 +727,14 @@ class ObservationStore:
                     resolved = "native_provider_return"
             else:
                 coverage.append("native_binding_ambiguous" if candidates or conflicts else "native_binding_absent")
-            if self.execution_ends.get((cell["native_epoch"], cell["session_id"]), 0) > cell["started_at_ms"]:
+            if self.execution_ends.get((None, cell["session_id"]), 0) > cell["started_at_ms"]:
                 resolved = "native_execution_end"
             if cell["relay_end_at_ms"] is not None and cell["kind"] in ("title", "generate", "compaction"):
                 resolved = "auxiliary_relay_end"
             result[key] = {"semantic": sem, **native, "coverage": sorted(set(coverage)), "resolved_by": resolved}
-        # Prior-boot facts can resolve on an exact same-epoch session execution end too.
+        # Resolution (c) is session-only across native epochs, never a step/phase join.
         for key, row in list(self.retained.items()):
-            ended = self.execution_ends.get((row.get("native_epoch"), row["session_id"]), 0) > row["started_at_ms"]
+            ended = self.execution_ends.get((None, row["session_id"]), 0) > row["started_at_ms"]
             bound = row.get("native_step")
             attempt = row.get("native_attempt")
             if bound and attempt:
