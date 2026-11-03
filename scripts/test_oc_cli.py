@@ -769,7 +769,8 @@ class SeatBaseIdentity(unittest.TestCase):
 
     def test_no_registry_leases_keeper_or_method_clauses_in_the_seat_scripts(self):
         root = Path(self.S.__file__).resolve().parent
-        for name in ("oc_seat.py", "oc_seat.sh", "oc_measure.py", "oc_pack.py"):
+        # oc_ask.py is the question tool now (`oc.sh ask`), not the removed seat-base ask: it is scanned, not absent.
+        for name in ("oc_seat.py", "oc_seat.sh", "oc_measure.py", "oc_pack.py", "oc_ask.py"):
             text = (root / name).read_text(encoding="utf-8")
             for handle in ("1ZGEO8", "FQBBE9", "GAU75C", "FUQ5BQ", "KL9T98", "GLAT7W", "H7FOFB"):
                 self.assertNotIn(handle, text, f"{name} names worker clause {handle}: the conductor chooses those")
@@ -778,7 +779,7 @@ class SeatBaseIdentity(unittest.TestCase):
                                         text), f"{name} still carries lease/keep-warm machinery")
             self.assertIsNone(re.search(r"\b(load|save)_registry\b|\brecord_hit\b|\breg_lock\b|seatbase-", text),
                               f"{name} still carries registry machinery")
-        for gone in ("oc_ask.py", "oc_ask.sh", "oc_pack.sh", "oc_registry.py", "oc_seatbases.py"):
+        for gone in ("oc_ask.sh", "oc_pack.sh", "oc_registry.py", "oc_seatbases.py"):
             self.assertFalse((root / gone).exists(), f"{gone} was removed")
 
     def _map_in(self, tmp):
