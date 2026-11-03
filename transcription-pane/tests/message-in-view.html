@@ -15,8 +15,15 @@
   const MSG='## The retry fix\n\nThe **retry bug** is fixed in `oc_steer.py`.\n\n| Unit | State |\n|---|---|\n| Steer | fixed |\n\n```\nretry(1)\n```\n\n'+'Another sentence of the message to read while dictating. '.repeat(60)+'\n\nThe very end.';
   const M=NOTE_WRITER_BLOCK_MARK,WRITER=[M,'### Retry fix ships Friday','You said the **retry bug** is fixed.',M,'### Pricing stays open','You asked whether pricing is still open.'].join('\n');
   const KEY='item:opencode:ses_touch@msg_1',NOTE='item:opencode:ses_touch@msg_2',sent=[];
-  let holdWriter=false,finishWriter=null,writerText=WRITER;const writerCalls=[];
-  window.fetch=async (url,init={})=>{const u=String(url),j=v=>new Response(JSON.stringify(v));if(u.startsWith('/api/item-stars/note-context'))return j({schemaVersion:1,kind:'message',item:'A message:\n'+MSG,history:'',after:''});if(u==='/api/note-writer'){writerCalls.push(JSON.parse(init.body));return holdWriter?new Promise(r=>{finishWriter=()=>r(j({schemaVersion:1,text:writerText}));}):j({schemaVersion:1,text:writerText});}throw new Error('no IO '+u);};
+  let holdWriter=false,finishWriter=null,writerText=WRITER,holdContext=false,finishContext=null;const writerCalls=[];
+  const CONTEXT={schemaVersion:1,kind:'message',item:'A message:\n'+MSG,history:'',after:''};
+  // A held read resolves only when this fixture says so, and rejects on abort exactly as the browser's fetch does, so a real Stop
+  // really stops the chain (and restores the holding words) instead of leaving it pending for ever.
+  const deferred=signal=>{let settle;const promise=new Promise((resolve,reject)=>{settle=resolve;signal?.addEventListener('abort',()=>reject(Object.assign(new Error('aborted'),{name:'AbortError'})),{once:true});});return {promise,settle};};
+  window.fetch=async (url,init={})=>{const u=String(url),j=v=>new Response(JSON.stringify(v));
+    if(u.startsWith('/api/item-stars/note-context')){if(!holdContext)return j(CONTEXT);const d=deferred(init.signal);finishContext=value=>d.settle(j(value||CONTEXT));return d.promise;}
+    if(u==='/api/note-writer'){writerCalls.push(JSON.parse(init.body));if(!holdWriter)return j({schemaVersion:1,text:writerText});const d=deferred(init.signal);finishWriter=()=>d.settle(j({schemaVersion:1,text:writerText}));return d.promise;}
+    throw new Error('no IO '+u);};
   const R=globalThis.opcReply,E=globalThis.opcNoteEditor,$=s=>document.querySelector('.opc-note-editor '+s),box=()=>$('textarea'),view=()=>$('.opc-msg-body'),large=()=>$('.opc-note-panel').dataset.message==='large',rect=n=>n.getBoundingClientRect();
   const center=n=>{const b=rect(n);return {x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)};};
   const tap=async n=>{window.tapped=false;window.tapAt={...center(n),kind:'touch'};await until(()=>window.tapped,'tap');await sleep(120);};
@@ -24,7 +31,8 @@
   const innerHeightDescriptor=Object.getOwnPropertyDescriptor(window,'innerHeight');
   const keyboard=(height,innerFollows=false)=>{Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>height});if(innerFollows)Object.defineProperty(window,'innerHeight',{configurable:true,get:()=>height});else Object.defineProperty(window,'innerHeight',innerHeightDescriptor);
     document.documentElement.style.setProperty('--m-viewport-height',height+'px');document.body.dataset.keyboard=String(height<844);visualViewport.dispatchEvent(new Event('resize'));};
-  const fits=()=>{const panel=rect($('.opc-note-panel'));return ['.opc-msg','textarea','.opc-note-actions'].every(s=>{const r=rect($(s));return r.top>=panel.top&&r.bottom<=panel.bottom+1&&r.left>=panel.left&&r.right<=panel.right;})&&document.documentElement.scrollWidth<=innerWidth;};
+  // The reply's holding box hides the action row on purpose (its only control is the stub's Stop), so a hidden row is not a leak.
+  const fits=()=>{const panel=rect($('.opc-note-panel'));return ['.opc-msg','textarea','.opc-note-actions'].filter(s=>$(s)?.offsetParent).every(s=>{const r=rect($(s));return r.top>=panel.top&&r.bottom<=panel.bottom+1&&r.left>=panel.left&&r.right<=panel.right;})&&document.documentElement.scrollWidth<=innerWidth;};
   try {
     if(innerWidth!==390||innerHeight!==844){window.deviceRequest={width:390,height:844,mobile:true,token:'mv'};await until(()=>window.deviceApplied==='mv','phone metrics');await sleep(200);}
     localStorage.clear();localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','inert');
@@ -114,6 +122,100 @@
       check('holding: one block takes his words with no tap, the box keeping its focus and the button row back',R.reply(one.K).pills[0].text==='straight in'&&box().value==='straight in'&&document.activeElement===box()&&!!$('.opc-note-actions').offsetParent);
       writerText=WRITER;await wipe();globalThis.opcRefineCore=core;
     }
+    // Direct ✍️ Short and ✍️ Full in phase 1: from the first tap the box is the same holding target RA&B has during the writer, so
+    // what he says while Claude reads the turn and writes never touches the instruction. REAL touches at 390×844 with the keyboard up
+    // at both heights. RA&B's own checks above and below stay as they were.
+    {
+      const holdBar=()=>$('.opc-reply-hold'),actionsBar=()=>$('.opc-note-actions'),stopBar=()=>$('.opc-reply-hold-stop'),holdText=()=>$('.opc-reply-hold-text'),holdState=()=>$('.opc-reply-hold-state');
+      const pills=()=>[...document.querySelectorAll('.opc-reply-pill')];
+      const inPanel=n=>{const p=rect($('.opc-note-panel')),r=rect(n);return r.height>0&&r.top>=p.top-1&&r.bottom<=p.bottom+1&&r.left>=p.left&&r.right<=p.right;};
+      let serial=0;
+      const directOpen=async (height,options={})=>{keyboard(height);const K='item:opencode:ses_touch@direct'+serial++;R.open({star:{key:K,ref:'r'},who:options.who||'assistant',...(options.tool?{tool:options.tool}:{}),text:MSG});
+        if(options.instruction){const b=box();b.value=options.instruction;b.dispatchEvent(new Event('input',{bubbles:true}));}
+        box().focus();box().setSelectionRange(box().value.length,box().value.length);await sleep(30);return K;};
+      const wipe=async()=>{holdContext=false;holdWriter=false;finishContext=finishWriter=null;R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);await sleep(20);};
+      const pending=async button=>{await tap(button);await until(()=>finishWriter,'direct writer pending');};
+      // Short at 430: the hold exists while the turn itself is still being read; dictation goes into it, never the instruction.
+      let K=await directOpen(430,{instruction:'keep this'});
+      holdContext=true;holdWriter=true;const w=writerCalls.length;
+      await tap($('.opc-note-save'));
+      await until(()=>finishContext,'direct turn read');
+      check('direct ✍️ Short 430: a real tap holds at once, before the turn is read: the empty focused box under the instruction, Writing… · Stop Claude, no buttons '+JSON.stringify([R.reply(K).holding?.writeOnly,box().value,document.activeElement===box()]),
+        R.reply(K).holding?.writeOnly===true&&R.reply(K).holding.text===''&&box().value===''&&box().dataset.holding==='true'&&document.activeElement===box()&&box().selectionStart===0&&R.reply(K).instruction.text==='keep this'
+        &&inPanel(holdBar())&&rect(holdBar()).bottom<=rect(box()).top&&holdBar().dataset.state==='writing'&&holdState().textContent==='Writing…'&&holdText().textContent.includes('keep this')&&!stopBar().hidden&&stopBar().textContent==='Stop Claude'&&!actionsBar().offsetParent&&writerCalls.length===w);
+      document.execCommand('insertText',false,'my answer');document.execCommand('insertText',false,' and more');
+      check('direct ✍️ Short 430: what he says goes to the holding box, never the instruction, and the caret follows',
+        R.reply(K).holding.text==='my answer and more'&&box().value==='my answer and more'&&R.reply(K).instruction.text==='keep this'&&document.activeElement===box()&&box().selectionStart===box().value.length&&box().selectionEnd===box().value.length);
+      const expected=R.blocksRequest(K,{item:'A message:\n'+MSG,history:'',after:''},'keep this','short');
+      holdContext=false;finishContext();await until(()=>writerCalls.length===w+1,'direct writer');
+      check('direct ✍️ Short 430: the writer still gets the complete instruction, not what he said meanwhile; the holding box keeps those words, focused',
+        writerCalls[w].system===expected.system&&writerCalls[w].user===expected.user&&sent.length===0&&R.reply(K).holding.text==='my answer and more'&&box().value==='my answer and more'&&document.activeElement===box()&&!actionsBar().offsetParent);
+      writerText=[M,'### Only one','The one topic.',REPLY_DRAFT_MARK,'straight in'].join('\n');
+      finishWriter();holdWriter=false;await until(()=>document.querySelector('.opc-reply-pill'),'the direct pill');
+      check('direct ✍️ Short 430: one block takes his words at once, after the draft of them, the box staying on them with the focus and caret',
+        R.reply(K).pills.length===1&&R.reply(K).pills[0].text==='straight in\n\n---\n\nmy answer and more'&&!R.reply(K).holding&&box().value===R.reply(K).pills[0].text&&document.activeElement===box()&&box().selectionStart===box().value.length&&!!actionsBar().offsetParent&&holdBar().hidden);
+      document.execCommand('insertText',false,' and more');
+      check('direct ✍️ Short 430: the next words land in the pill, at the caret',R.reply(K).pills[0].text.endsWith('my answer and more and more')&&document.activeElement===box());
+      writerText=WRITER;await wipe();
+      // Short at 430 with several blocks: the sheet stands above the still-visible holding box; two ticks make the new pills pulse,
+      // and a real tap moves his words into the one he taps.
+      K=await directOpen(430,{instruction:'keep this'});holdWriter=true;const w2=writerCalls.length;
+      await pending($('.opc-note-save'));
+      document.execCommand('insertText',false,'my answer');finishWriter();holdWriter=false;await until(()=>$('.opc-note-picker'),'the direct sheet');
+      const sheet=$('.opc-note-picker');
+      check('direct ✍️ Short 430: several blocks put the sheet above the holding box, both on screen, his words still in the box with the focus '+JSON.stringify([rect(sheet).height,rect(box()).height].map(Math.round)),
+        writerCalls.length===w2+1&&inPanel(sheet)&&inPanel(box())&&rect(sheet).bottom<=rect(box()).top&&rect(box()).height>=60&&R.reply(K).holding?.text==='my answer'&&box().value==='my answer'&&document.activeElement===box()&&!actionsBar().offsetParent);
+      for(const t of [...document.querySelectorAll('.opc-note-block input')]){t.scrollIntoView({block:'nearest'});await tap(t);}
+      await tap($('.opc-note-picker-ok'));
+      check('direct ✍️ Short 430: two ticks keep his words waiting, the new pills pulsing under the stub’s tap prompt, the box focused',
+        pills().length===2&&pills().every(p=>p.dataset.pick==='true')&&R.reply(K).holding?.pick?.length===2&&holdBar().dataset.state==='pick'&&box().dataset.holding==='true'&&box().value==='my answer'&&document.activeElement===box()&&!actionsBar().offsetParent);
+      await tap(pills()[1]);document.execCommand('insertText',false,' and more');
+      check('direct ✍️ Short 430: a real tap on a pulsing pill takes his words there, the box on it with the focus, and the next words join them',
+        R.reply(K).pills[1].text==='my answer and more'&&!R.reply(K).holding&&box().value==='my answer and more'&&document.activeElement===box()&&pills()[1].getAttribute('aria-pressed')==='true'&&!!actionsBar().offsetParent);
+      await wipe();
+      // Short at 360: the sheet's Cancel, a real tap, gives his words back into the instruction, after a --- line.
+      K=await directOpen(360,{instruction:'keep this'});holdWriter=true;
+      await pending($('.opc-note-save'));
+      document.execCommand('insertText',false,'my answer');finishWriter();holdWriter=false;await until(()=>$('.opc-note-picker'),'the direct sheet');
+      await tap($('.opc-note-picker-cancel'));
+      check('direct ✍️ Short 360: the sheet’s Cancel gives his words back into the instruction after a --- line, buttons and focus back',
+        R.reply(K).instruction.text==='keep this\n\n---\n\nmy answer'&&!R.reply(K).holding&&!R.reply(K).pills.length&&box().value==='keep this\n\n---\n\nmy answer'&&document.activeElement===box()&&!!actionsBar().offsetParent&&holdBar().hidden&&sent.length===0);
+      await wipe();
+      // Full at 360 with several blocks but one tick: OK takes his words at once into the one block he keeps.
+      K=await directOpen(360,{instruction:'keep this'});holdWriter=true;
+      await pending($('.opc-note-write-full'));
+      document.execCommand('insertText',false,'my answer');finishWriter();holdWriter=false;await until(()=>$('.opc-note-picker'),'the direct Full sheet');
+      const fullSheet=$('.opc-note-picker');
+      check('direct ✍️ Full 360: the sheet stands above the holding box, both on screen, his words and focus in the box',
+        inPanel(fullSheet)&&inPanel(box())&&rect(fullSheet).bottom<=rect(box()).top&&R.reply(K).holding?.text==='my answer'&&box().value==='my answer'&&document.activeElement===box()&&!actionsBar().offsetParent);
+      const one=[...document.querySelectorAll('.opc-note-block input')][0];one.scrollIntoView({block:'nearest'});await tap(one);await tap($('.opc-note-picker-ok'));
+      check('direct ✍️ Full 360: one ticked block takes his words at once at OK, the box on it, focus and buttons back',
+        R.reply(K).pills.length===1&&R.reply(K).pills[0].text==='my answer'&&!R.reply(K).holding&&box().value==='my answer'&&document.activeElement===box()&&!!actionsBar().offsetParent&&holdBar().hidden);
+      await wipe();
+      // Full at 360 with a blank instruction: the stub names the whole turn, the phone's help knows this step, and Stop gives what
+      // he said back into the empty instruction with no --- line.
+      K=await directOpen(360);holdWriter=true;
+      await pending($('.opc-note-write-full'));
+      const blankStub=holdText().textContent.trim();
+      document.execCommand('insertText',false,'my answer');
+      await tap($('.opc-reply-help'));const help=$('.opc-reply-help-sheet');
+      check('direct ✍️ Full 360 blank: the stub names the whole turn, and help lists this step’s Stop Claude',
+        blankStub==='📝 Whole turn · one block per topic'&&holdBar().dataset.state==='writing'&&!!help&&help.dataset.step==='holding'&&help.textContent.includes('Stop Claude'));
+      await tap(help);
+      await tap(stopBar());await until(()=>!R.reply(K).holding,'direct stop');
+      check('direct ✍️ Full 360 blank: Stop gives his words back into the empty instruction at once, focus and buttons back',
+        R.reply(K).instruction.text==='my answer'&&box().value==='my answer'&&document.activeElement===box()&&!!actionsBar().offsetParent&&!R.reply(K).pills.length&&sent.length===0&&holdBar().hidden);
+      await wipe();
+      // A tool call's blank stub names its one block, and Stop leaves the blank instruction blank.
+      K=await directOpen(430,{who:'call',tool:'Read'});holdWriter=true;
+      await pending($('.opc-note-write-full'));
+      check('direct ✍️ Full 430 on a tool call, blank: the stub names the whole call and its one block',
+        holdText().textContent.trim()==='📝 Whole call · one block'&&box().dataset.holding==='true'&&box().value===''&&document.activeElement===box()&&!actionsBar().offsetParent);
+      await tap(stopBar());await until(()=>box().dataset.holding==='false','direct call stop');
+      check('direct ✍️ Full 430 on a tool call: Stop leaves the blank instruction blank and the buttons back',
+        !R.waiting(K)&&box().value===''&&document.activeElement===box()&&!!actionsBar().offsetParent&&sent.length===0);
+      await wipe();
+    }
     // The tightest case: a pill, with something said in the status line.
     keyboard(430);R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG});box().focus();await sleep(30);
     $('.opc-note-save').click();await until(()=>$('.opc-note-picker'),'the sheet');const rows=[...document.querySelectorAll('.opc-note-block input')];rows[0].click();rows[1].click();$('.opc-note-picker-ok').click();await sleep(40);
@@ -147,11 +249,11 @@
       b.focus=focus;b.blur=blur;
     };
     keyboard(844);R.open({star:{key:'item:opencode:ses_touch@keyboard',ref:'r'},who:'assistant',text:MSG});await probeKeyboard('reply phase 1');
-    holdWriter=true;$('.opc-note-save').click();await until(()=>finishWriter,'writer pending');await probeKeyboard('reply phase 2 while Claude writes');
-    // Keep the instruction unchanged during this completion, so the first selected pill takes the box.
-    box().value=R.reply('item:opencode:ses_touch@keyboard').instruction.text;finishWriter();holdWriter=false;await until(()=>$('.opc-note-picker'),'blocks');
+    holdWriter=true;$('.opc-note-save').click();await until(()=>finishWriter,'writer pending');await probeKeyboard('reply phase 2 while Claude writes (the holding box)');
+    // The phase 1 tap now starts the holding box, so the probe's 80 lines wait there; finish the two blocks with them still in the box.
+    finishWriter();holdWriter=false;await until(()=>$('.opc-note-picker'),'blocks');
     for(const n of document.querySelectorAll('.opc-note-block input'))n.click();$('.opc-note-picker-ok').click();
-    // Words said during the writer intentionally keep the instruction on screen: pick the pill explicitly.
+    // Several blocks now wait with his words in the holding box: tap the first pill explicitly to put them there.
     document.querySelector('.opc-reply-pill').click();await sleep(20);await probeKeyboard('reply phase 3');
     keyboard(430);check('phase 3 with the keyboard up: Refine and After --- remain visible',!$('.opc-note-refine').hidden&&!$('.opc-note-after').hidden&&getComputedStyle($('.opc-note-refine')).display!=='none'&&getComputedStyle($('.opc-note-after')).display!=='none');
     const realCore=opcRefineCore,calls=[];globalThis.opcRefineCore={...realCore,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push(options);options.signal.addEventListener('abort',()=>reject(Object.assign(new Error('cancelled'),{userCanceled:true})),{once:true});})};

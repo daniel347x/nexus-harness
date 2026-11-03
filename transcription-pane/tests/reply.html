@@ -545,13 +545,15 @@
       R.close();wipe();
       // Direct ✍️ reuses exactly this hold, from the tap (even while the context read waits), in either layout and mode.
       for(const sheet of [false,true])for(const mode of ['short','full']){
+        const HK=turnK.star.key+'direct'+mode+sheet,held=()=>R.reply(HK)?.holding,storedH=()=>JSON.parse(localStorage.getItem('pane_replies_v1:'+HK)||'null');
         R.configure({sheet});if(sheet)up(innerHeight-300);
         const name='✍️ '+mode+' / '+(sheet?'phone':'desktop'),mc=models.length,wc=writes.length,original='the instruction';
         let releaseRead;context=()=>new Promise(resolve=>{releaseRead=resolve;});
-        R.open(turnK);type(original);tap($(mode==='full'?'.opc-reply-full':'.opc-note-save'));
+        R.open({...turnK,star:{...turnK.star,key:HK}});type(original);tap($(mode==='full'?'.opc-reply-full':'.opc-note-save'));
         check(name+': holds immediately before context returns, focused, stub Writing… / Stop Claude, no actions or phase controls',held()?.writeOnly===true&&held().text===''&&R.reply(HK).instruction.text===original&&
           box().value===''&&box().dataset.holding==='true'&&!box().readOnly&&document.activeElement===box()&&stub().dataset.state==='writing'&&shown(stop())&&stop().textContent==='Stop Claude'&&!shown($('.opc-note-actions')));
         type('SPOKEN WORDS');ctrlEnter();R.shortcut('go');R.shortcut('refine');
+        await sleep(5);
         releaseRead(json(200,{...ctx,key:HK}));await reach(writes,wc+1);
         check(name+': the writer gets the instruction alone; words stay in its stored holding target and no Refine or Send ran',writes.length===wc+1&&models.length===mc&&writes[wc].body.user.includes('<existing-note>\n'+original+'\n</existing-note>')&&
           !writes[wc].body.user.includes('SPOKEN WORDS')&&storedH().holding.text==='SPOKEN WORDS'&&storedH().holding.writeOnly===true&&storedH().instruction.text===original);
@@ -571,7 +573,7 @@
         check(name+': the tapped new pill takes them, earlier pill untouched',!held()&&R.reply(HK).pills[2].text==='another answer'&&R.reply(HK).pills[0].text==='DRAFT\n\n---\n\nSPOKENX WORDS'&&document.activeElement===box());
         R.close();if(sheet)delete visualViewport.height;wipe();context=()=>json(200,{...ctx,key:HK});
       }
-      R.configure({sheet:false});
+      R.configure({sheet:false});context=()=>json(200,{...ctx,key:HK});
       for(const mode of ['short','full'])for(const original of ['the instruction',''])for(const how of ['Stop Claude','writer fails','no blocks','closed','sheet Cancel','sheet Escape']){
         const wc=writes.length;R.open(turnK);type(original);tap($(mode==='full'?'.opc-reply-full':'.opc-note-save'));await reach(writes,wc+1);type('SPOKEN WORDS');
         if(!original)check('blank '+mode+': the stub describes the whole turn, not an imaginary instruction',stub().querySelector('.opc-reply-hold-text').textContent==='📝 Whole turn · one block per topic'&&R.reply(HK).instruction.text==='');
@@ -587,6 +589,12 @@
         check('direct '+mode+' / '+how+': visible words, normal actions restored',box().value===want&&!held()&&shown($('.opc-note-actions')));
         R.close();wipe();
       }
+      // A closed writer can settle its abort after the same reply was reopened and started again: it must not take the next hold.
+      R.open(turnK);type('instruction');w=writes.length;tap($('.opc-note-save'));await reach(writes,w+1);type('old words');
+      R.close();R.open(turnK);tap($('.opc-reply-full'));type('new words');await reach(writes,w+2);await sleep(10);
+      check('a closed writer’s late abort leaves the reopened view’s next hold alone',held()?.text==='new words'&&box().dataset.holding==='true'&&R.reply(HK).instruction.text==='instruction\n\n---\n\nold words'&&document.activeElement===box());
+      tap(stop());await sleep(10);
+      check('stopping that next writer returns both sets of words, once each',box().value==='instruction\n\n---\n\nold words\n\n---\n\nnew words'&&!held());R.close();wipe();
       // Direct-write reload recovery names the writer, not a Refine chain; a completed multi-pill pick stays pending across reload.
       for(const pick of [false,true]){
         const raw={...saved,holding:{...saved.holding,writeOnly:true,...(pick?{pick:['preload','preload2']}: {})},pills:pick?[{id:'preload',summary:'One',color:0,text:'',alt:null,refined:''},{id:'preload2',summary:'Two',color:1,text:'',alt:null,refined:''}]:[]};

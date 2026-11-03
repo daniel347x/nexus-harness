@@ -309,7 +309,7 @@
   //   id=opc-pane@replyWriteBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phase 2's one block writer: short (✍️ Short and desktop Send shortcuts) or full (✍️ Full); RA&B calls this same writer in its chosen mode after Refine. blocksRequest uses note-editor writerRequest with REPLY_WRITER_* and only adds NOTE_WRITER_SHORT_* for short; Full's golden stays byte-identical. Reads the turn's own conversation and whole subject plus his complete instruction, asking for topic headings and drafts where his intent is clear. Dan's own message adds its follow-up wording; a tool call uses input and output without conversation and joins any returned blocks into one. parseBlocks then splitDraft keep drafts out of quotes. Started from the instruction (blank allowed, another round through ＋ too), hold opens the existing holding box before any await; RA&B's existing hold and lifecycle stay untouched. addPills or the sheet hands its words to a block; every unsuccessful direct write pours them back into the instruction and says so. Closing stops the writer; one block becomes a pill, several open showPicker; failures keep his instruction.,
+  //   comment=Phase 2's one block writer: short (✍️ Short and desktop Send shortcuts) or full (✍️ Full); RA&B calls this same writer in its chosen mode after Refine. blocksRequest uses note-editor writerRequest with REPLY_WRITER_* and only adds NOTE_WRITER_SHORT_* for short; Full's golden stays byte-identical. Reads the turn's own conversation and whole subject plus his complete instruction, asking for topic headings and drafts where his intent is clear. Dan's own message adds its follow-up wording; a tool call uses input and output without conversation and joins any returned blocks into one. parseBlocks then splitDraft keep drafts out of quotes. Started from the instruction (blank allowed, another round through ＋ too), hold opens the existing holding box before any await; RA&B's existing hold and lifecycle stay untouched. addPills or the sheet hands its words to a block; an unsuccessful direct write pours only its own hold back into the instruction and says so, never a reopened view's next hold. Closing stops the writer; one block becomes a pill, several open showPicker; failures keep his instruction.,
   // ]
   async function writeBlocks(r, mode = 'short') {
     if (view.writing) { view.writing.abort(); return 'cancelled'; }
@@ -320,6 +320,7 @@
     const E = engine(), settings = E.writerSettings(), label = E.writerLabel(settings), controller = new AbortController(), { signal } = controller, started = Date.now(), release = E.holdAwake();
     view.writing = controller; view.writeMode = mode;
     if (fromInstruction) hold(r, true); else { save(r); paint(); }
+    const startedHold = fromInstruction ? r.holding : null;
     let written = false;
     // A tool call is one block, written from its input and output alone (the status line says so); anything else as ever.
     const what = () => mode + (r.turn.who === 'call' ? ' block' : ' blocks');
@@ -353,8 +354,8 @@
       return 'failed';
     } finally {
       if (view?.writing === controller) view.writing = null;
-      // RA&B owns its own unsuccessful ending; a direct ✍️ owns only the hold it started here.
-      if (fromInstruction && !written && unhold(r)) sayMore(r, 'What you said meanwhile is back in the instruction box.');
+      // RA&B owns its own unsuccessful ending; a direct ✍️ owns only the exact hold it started, never a reopened view's next writer.
+      if (startedHold && r.holding === startedHold && !written && unhold(r)) sayMore(r, 'What you said meanwhile is back in the instruction box.');
       release(); paint();
     }
   }
