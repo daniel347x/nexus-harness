@@ -476,10 +476,15 @@ silently downgraded). An isolated loopback probe confirmed the child's requests 
 `output_config.effort: max` while the parent's carry its own `low`
 (`scripts/fixtures/claude-agent-session-state-2.1.299.json`). Never use `general-purpose` or
 another agent type for real work. Native subagents cannot start subagents. Authorized helpers are
-`oc.sh seat quick --helper …` top-level sessions, OpenCode (`quick-ds41-flash`) or Claude Code on Max
-(`quick-opus55-‹level›`, a `cc-…` id collected with `oc.sh seat wait`); never supply the native identity
-as `--parent-seat`. Work that must outlive the conversation goes through the scripts (`oc.sh quick`, or
-`oc.sh seat quick --agent quick-opus55-‹level›` as a top-level seat).
+`oc.sh seat quick --helper …` top-level sessions: the helper default is `quick-ds41-flash` on
+OpenCode for quick helpers and seat helpers in every program, quick job, fork, forklift and
+Manager-direct job. `quick-haiku55-high` (Claude Code on Max, a `cc-…` id collected with
+`oc.sh seat wait`) is the exception for restricted/company-facing programs carrying `rule:no_chinese`
+where no Chinese model may run; a job inspecting a restricted program from
+outside is not part of it. Dan may change the default or name a different helper for a particular
+program; never supply the native identity as `--parent-seat`. Work that must outlive the
+conversation goes through the scripts (`oc.sh quick`, or `oc.sh seat quick --agent quick-opus55-‹level›`
+as a top-level seat).
 
 **A job that rests on this conversation: fork it.** For work that must carry the Manager's whole
 conversation so far — its reading this turn included — the Manager forks itself with one background call

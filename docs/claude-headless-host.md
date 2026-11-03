@@ -1368,7 +1368,10 @@ lives in `oc_client.py`. Two modules:
 or `quick-fable51-‹level›` (medium · high · xhigh · max), or any quick agent with `--model anthropic/…`, starts a Claude quick
 worker or helper: role `worker`/`helper`, cwd the quick-worker folder, labels mirroring OpenCode's
 metadata (`title`, `kind`, `quick`, `manager_session`, `parent_seat`, `conductor_id`/`_n`,
-`variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. On both backends,
+`variant`), and it prints `⚡ QUICK WORKER cc-…` the moment the host registers it. A helper's agent
+follows the helper default: `quick-ds41-flash` on OpenCode everywhere, `quick-haiku55-high` only for
+a company-facing program Dan identifies — restricted programs carrying `rule:no_chinese`, because no
+Chinese model may run there — unless Dan names a different helper. On both backends,
 program worker/lead starts (quick, dispatch and forks) keep the existing ownership prefix, then
 `[ap:SOCKET] · ROLE · existing detail`. The worker's **own** top-level `dispatch.role` supplies the
 marker (underscores become spaces), never a nested `prompt_for` role; a no-dispatch quick prompt

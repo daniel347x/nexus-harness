@@ -99,8 +99,13 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   to a newer Manager Session: write nothing about it and stop). Such a
   doorbell wakes only this conversation: at curation, TaskStop it and list it in the doorbell
   Anchor Point (Manager Sessions description, *⏰ Doorbells and the handoff*). There is no OpenCode `subagent` tool in Claude Code. A `manager-quick`
-  child's authorized helpers use `oc.sh seat quick --helper --no-wait` (OpenCode `quick-ds41-flash`
-  or Claude Code `quick-opus55-‹level›` · `quick-fable51-‹level›`); never pass this native identity as `--parent-seat`.
+  child's authorized helpers use `oc.sh seat quick --helper --no-wait`: the helper default is
+  `quick-ds41-flash` (OpenCode) for quick helpers and seat helpers in every program, quick job,
+  fork, forklift and Manager-direct job. `quick-haiku55-high` (Claude Code on Max) is the exception
+  for restricted/company-facing programs carrying `rule:no_chinese`, where no
+  Chinese model may run there; a job inspecting a restricted program from outside is not part of it. Dan may
+  change the default or name a different helper for a particular program; never pass this native
+  identity as `--parent-seat`.
   `--fork-from` is OpenCode's: a Claude conversation cannot be forked into OpenCode. Watch programs with
   `oc.sh view` (OpenCode and Claude Code sessions alike;
   `oc.sh peek --sid` reads either's history), `oc.sh steer` and `oc.sh session list`.

@@ -1,5 +1,5 @@
 ---
-description: '[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash (1017 build) via OpenRouter: the default quick helper, cheap and fast. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
+description: '[QUICK HELPER · THINKING LEVEL MAX] DeepSeek V4.1 Flash (1017 build) via OpenRouter: the default helper for quick helpers and seat helpers in every program, quick job, fork, forklift and Manager-direct job — cheap and fast; Claude Haiku (quick-haiku55-high) is the exception for company-facing programs Dan identifies (restricted programs carrying `rule:no_chinese`, because no Chinese model may run there), and Dan may change the default or name a different helper for a particular program. Started only by oc_seat quick, in the quick-worker folder, whose AGENTS.md is its whole doctrine (never ~/AGENTS.md).'
 mode: subagent
 model: openrouter/deepseek/deepseek-v4.1-flash-1017#max
 permissions:

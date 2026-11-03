@@ -101,10 +101,13 @@ role, Workflowy and the work applies unchanged; this section adapts the harness.
   "your session id" (a helper's `--parent-seat`, for example), pass exactly that id, copied, never
   retyped. `bash {OC_SEAT}` routes `cc-` ids to the Claude host (`quick --parent-seat`, `wait`,
   `info`, `socket`, `resume`); never give one to any other OpenCode tool, API or resolver.
-- **Helpers, when your instructions let you start them:** quick agents run on OpenCode
-  (`quick-ds41-flash`, `quick-sol61-…`) or on Claude Code (`quick-opus55-‹level›`,
-  `quick-fable51-‹level›`, and the cheap helper `quick-haiku55-‹level›`); the start command prints the new session's id, `ses_…` or `cc-…`: copy it. You have no Agent tool: never try to
-  start a native subagent.
+- **Helpers, when your instructions let you start them:** the helper default is `quick-ds41-flash`
+  for quick helpers and seat helpers in every program, quick job, fork, forklift and Manager-direct
+  job. `quick-haiku55-high` (Claude Code on Dan's Max) is the exception for company-facing programs
+  Dan identifies: restricted programs carrying `rule:no_chinese`, because no Chinese model may run there;
+  a job inspecting a restricted program from outside is not part of it. Dan may change the default or name a
+  different helper for a particular program. The start command prints the new session's id, `ses_…`
+  or `cc-…`: copy it. You have no Agent tool: never try to start a native subagent.
 """ + _SEAT_TOOLS_BASH_WAIT
 
 CAST_PREAMBLE = """\
@@ -317,8 +320,14 @@ Toolkit, Workflowy and the program applies unchanged; this section adapts the ha
     instructions describe. A Claude agent's lead seat is always fresh.
   - **Quick workers and quick helpers** on either backend:
     `bash {OC_SEAT} quick --agent ‹quick agent› --socket "[ap:S]" --program "[ap:PROG]" --no-wait`
-    (OpenCode: `quick-sol61-…`, `quick-ds41-flash`; Claude Code on Max: `quick-opus55-‹level›`,
-    `quick-fable51-‹level›`, and the cheap helper `quick-haiku55-‹level›`).
+    (a quick worker's agent is chosen by the program; the house default is
+    `quick-sol61-fast-xhigh`). A quick **helper** is `quick-ds41-flash` by default for quick helpers
+    and seat helpers in every program, quick job, fork, forklift and Manager-direct job;
+    `quick-haiku55-high` (Claude Code on Max) is the exception for company-facing programs Dan
+    identifies: restricted programs carrying `rule:no_chinese`, because no Chinese model may run there;
+    a job inspecting a restricted program from outside is not part of it. Dan may change the default or name
+    a different helper (e.g. `quick-opus55-‹level›` or `quick-fable51-‹level›`) for a particular
+    program.
   - **A follow-up** to an idle script-started worker, in its own session: pass this run's instruction
     socket (a further job, a new flat leg, or the same interrupted piece); track and wait by session id:
     `bash {OC_SEAT} resume ‹id› --socket "[ap:S]"`.
