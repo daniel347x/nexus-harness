@@ -742,7 +742,14 @@ class Supervisor:
             return
         self.actions[key] = asyncio.create_task(self.execute(recovery))
 
+    # @beacon[
+    #   id=opc@Supervisor.execute,
+    #   slice_labels=opc-basic,opc-claude-restart,
+    #   kind=ast,
+    #   comment=Claims one recovery before resume or Send; only a pre-effect account/host transition refusal during resume returns it to scheduled for a later tick, without spending the lineage. Every other failure stays blocked and escalated; accepted input is never replayed.,
+    # ]
     async def execute(self, recovery):
+        """Run one claimed continuation; a transition-gate refusal before resume is still scheduled work."""
         sid, rid = recovery['execution_id'][3:], recovery['recovery_id']
         record = self.host.state(sid)
         if record.get('archived'):
@@ -752,7 +759,17 @@ class Supervisor:
         self.store.put('recoveries', sid, recovery, rid)
         try:
             if record.get('owner') == 'gone':
-                resumed = await self.host.resume_snapshot(sid)
+                try:
+                    resumed = await self.host.resume_snapshot(sid)
+                except RuntimeError as error:
+                    if str(error) != 'Claude account/host transition in progress; retry after it settles':
+                        raise
+                    # capture_selection/launch_gate refused before any launch effect. Keep the same
+                    # action UUID and due time, with no wait limit; the existing tick tries it again.
+                    recovery['status'] = 'scheduled'
+                    self.store.put('recoveries', sid, recovery, rid)
+                    self.actions.pop((recovery['execution_id'], rid), None)
+                    return
                 recovery['resumed_generation'] = resumed['generation']
                 self.store.put('recoveries', sid, recovery, rid)
             session = self.host.sessions[sid]

@@ -729,7 +729,10 @@ when the record carries one and the valid follow-up command; `info` and `oc.sh s
 
 `recoveries(execution_id?:ID)` returns durable `recovery_id,incident_cursor,source_message_uuids,
 reason,due_at,delay_basis,action_uuid,submitted,status,original_replay:false,effects`.
-Status scheduled → claimed **before launch/write** → accepted → completed/blocked. Explicit
+Status scheduled → claimed **before launch/write** → accepted → completed/blocked. A resume refused
+before launch by the account/host transition gate returns to scheduled; later supervisor ticks retry
+the same action once the gate opens, with no waiting cutoff and without spending its recovery. Other
+failures still block. Explicit
 numeric/ISO reset/retry metadata governs waiting when available; otherwise conservative fallback
 **one hour** (human reset prose is not guessed). `system/api_retry` never causes a host Send and
 blocks a scheduled continuation while the native process is live; proved exit clears the stale
