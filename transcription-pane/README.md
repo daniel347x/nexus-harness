@@ -2695,10 +2695,11 @@ focus in the view. Closing it leaves the main draft and caret as they were and, 
    `REPLY_WRITER_*`); his instruction goes as the existing text. **✍️ Short**, the go button at the right end (green, where Send stands in phase 3;
    RA&B and Ctrl/⌘+Enter start it too), asks for short summaries: the reply's prompt plus the same short addition as the notes'
    (`NOTE_WRITER_SHORT_*`), the topic and the one fact that places it, about a quarter of what it summarizes; his words asking for a *full summary*
-   still win. **✍️ Full**, outlined beside it, sends the reply's prompt as it always was, byte for byte (`tests/note-writer.test.cjs`). The tapped one
-   reads Stop Claude, the other waits (Ctrl/⌘+Enter stops either), and the status line names the mode (*short blocks*, *full blocks*); ✍️ Full
-   gives way on a pill, where the go button is Send. Only the summary gets shorter: the headings, the drafts and the splitting into blocks are the
-   same in both modes. Every block opens with a short `###` heading line, so he can choose by the headings without reading each
+   still win. **✍️ Full**, outlined beside it, sends the reply's prompt as it always was, byte for byte (`tests/note-writer.test.cjs`). While
+   either writes, the go button reads Stop Claude (Ctrl/⌘+Enter too) and ✍️ Full gives way, so the phone's row is no wider than it was then;
+   the status line names the mode (*short blocks*, *full blocks*). ✍️ Full gives way on a pill too, where the go button is Send. On a 390 px
+   phone the row stays one line, except while Undo also shows after a Refine of the instruction, when its right-hand group takes a second
+   line. Only the summary gets shorter: the headings, the drafts and the splitting into blocks are the same in both modes. Every block opens with a short `###` heading line, so he can choose by the headings without reading each
    block through (the reply's prompt only; `NOTE_WRITER_*` is unchanged). It is simply the block's first line: the sheet and the card render it, a
    pill's chip is named by it (`headingOf`), and a block without one (an old stored pill, or Claude left it out) works as ever. The box stays editable meanwhile: words said while Claude writes stay, on the instruction, and the
    pills wait above them. Several blocks come on a checkbox sheet, whose controls leave the box its focus while the phone's keyboard is up and

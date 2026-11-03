@@ -51,7 +51,7 @@
     const w=writes[0].body;
     check('✍️ Short: the sealed call with the reply prompt and the short addition; his instruction as the existing text; the box stays his; Stop Claude, ✍️ Full waits',w.system.includes('THIS TIME THE BLOCKS ARE FOR A REPLY')&&w.system.includes(M)&&w.user.includes('<existing-note>\npricing and the retry\n</existing-note>')&&
       w.user.includes('following Dan\'s instruction')&&w.user.includes('<subject>\nA message from the assistant:')&&!box().readOnly&&$('.opc-note-save').textContent==='Stop Claude'&&reads.length===1&&
-      w.system.endsWith(REPLY_WRITER_SYSTEM_ADDITION+NOTE_WRITER_SHORT_ADDITION)&&w.user.endsWith('\n\n'+NOTE_WRITER_SHORT_REMINDER)&&$('.opc-reply-full').disabled&&/^Claude is writing short blocks/.test(status())&&
+      w.system.endsWith(REPLY_WRITER_SYSTEM_ADDITION+NOTE_WRITER_SHORT_ADDITION)&&w.user.endsWith('\n\n'+NOTE_WRITER_SHORT_REMINDER)&&$('.opc-reply-full').hidden&&/^Claude is writing short blocks/.test(status())&&
       JSON.stringify({system:w.system,user:w.user})===JSON.stringify(R.blocksRequest(key,ctx,'pricing and the retry','short')));
     blocks(M+'\n**Retry** fixed.\n'+M+'\nPricing open.\n'+M+'\nDeploy Friday.');await sleep(10);
     check('several blocks: the checkbox sheet, OK disabled at none',$$('.opc-note-block').length===3&&$('.opc-note-picker-ok').disabled&&$('.opc-note-picker-ok').textContent==='OK · 0 of 3');
@@ -373,11 +373,12 @@
     const z=writes.at(-1).body,zToday=opcNoteEditor.engine.writerRequest({context:{item:Z}},ctx,'the retry fix',{addition:REPLY_WRITER_SYSTEM_ADDITION,item:REPLY_WRITER_ITEM_PREAMBLE,task:REPLY_WRITER_TASK,rules:REPLY_WRITER_RULES});
     check('✍️ Full posts the reply\'s request as it always was (writeBlocks\'s call before short mode): no short addition, no reminder',z.system===zToday.system&&z.user===zToday.user&&
       !z.system.includes('SHORT SUMMARIES')&&!z.user.includes('SHORT SUMMARIES')&&JSON.stringify({system:z.system,user:z.user})===JSON.stringify(R.blocksRequest(Z,ctx,'the retry fix','full')));
-    check('while it writes ✍️ Full reads Stop Claude and ✍️ Short waits; the status says full blocks: '+status(),$('.opc-reply-full').textContent==='Stop Claude'&&!$('.opc-reply-full').disabled&&
-      $('.opc-note-save').textContent==='✍️ Short'&&$('.opc-note-save').disabled&&/^Stop Claude writing/.test(tip('.opc-reply-full'))&&/^Claude is writing full blocks/.test(status()));
+    const row=()=>$$('.opc-note-actions .opc-note-button').filter(b=>!b.hidden).map(b=>b.textContent);
+    check('while it writes the row is the one it always was then: the go button reads Stop Claude, ✍️ Full gives way; the status says full blocks: '+JSON.stringify(row())+' '+status(),
+      JSON.stringify(row())===JSON.stringify(['Refine','After ---','RA&B','Stop Claude'])&&$('.opc-reply-full').hidden&&!$('.opc-note-save').disabled&&/^Stop Claude writing/.test(tip('.opc-note-save'))&&/^Claude is writing full blocks/.test(status()));
     const zAt=writes.length;ctrlEnter();await sleep(10);
-    check('Ctrl+Enter while ✍️ Full writes is its Stop Claude, as it is for ✍️ Short: '+status(),writes.length===zAt&&$('.opc-reply-full').textContent==='✍️ Full'&&!$('.opc-reply-full').disabled&&
-      !$('.opc-note-save').disabled&&/^Stopped; your words are kept/.test(status()));
+    check('Ctrl+Enter is Stop Claude whichever mode writes; both buttons are back: '+status(),writes.length===zAt&&$('.opc-reply-full').textContent==='✍️ Full'&&!$('.opc-reply-full').hidden&&!$('.opc-reply-full').disabled&&
+      $('.opc-note-save').textContent==='✍️ Short'&&!$('.opc-note-save').disabled&&/^Stopped; your words are kept/.test(status()));
     tap($('.opc-reply-full'));await reach(writes,zAt+1);blocks(M+'\n### A\nOne.\n'+M+'\n### B\nTwo.');await sleep(10);
     check('after it the status says full blocks: '+status(),/^Claude wrote 2 full blocks in \d+ s/.test(status())&&!!$('.opc-note-picker'));
     tap($('.opc-note-picker-cancel'));ctrlEnter();await reach(writes,zAt+2);
@@ -387,7 +388,7 @@
     check('on a pill ✍️ Full gives way: the go button is Send, alone',$('.opc-reply-full').hidden&&/^Send/.test($('.opc-note-save').textContent));
     tap($('.dr-add'));type('pricing');const asksZ=models.length;tap($('.opc-note-ras'));await reach(models,asksZ+1);cleaned(asksZ,'Pricing.');await reach(writes,zAt+3);
     check('RA&B refines, then writes short blocks, as ✍️ Short does',writes.at(-1).body.system.endsWith(NOTE_WRITER_SHORT_ADDITION)&&writes.at(-1).body.user.includes('<existing-note>\nPricing.\n</existing-note>')&&
-      $('.opc-note-save').textContent==='Stop Claude'&&$('.opc-reply-full').disabled);
+      $('.opc-note-save').textContent==='Stop Claude'&&$('.opc-reply-full').hidden);
     tap($('.opc-note-save'));await sleep(10);
     R.close();wipe();
     // ---- a draft of his words, block by block: after a marker line, never in the summary; a blank box wherever his instruction wasn't clear

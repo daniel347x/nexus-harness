@@ -291,7 +291,7 @@
   //   id=opc-pane@replyWriteBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phase 2: Claude writes the blocks, short (✍️ Short, the go button, which RA&B and Ctrl/⌘+Enter also start: each block's summary about a quarter of what it summarizes, the topic and the one fact that places it) or full (✍️ Full beside it: the reply's prompt as it always was), the note writer's sealed subscription call (POST /api/note-writer, no server change) with its request built by blocksRequest, note-editor.js writerRequest in the reply's words (REPLY_WRITER_SYSTEM_ADDITION, REPLY_WRITER_TASK, REPLY_WRITER_RULES, which ask for a ### heading on the first line of every block and, block by block, a draft of his own words after a REPLY_DRAFT_MARK line wherever his instruction makes clear what he wants to ask; short mode adds NOTE_WRITER_SHORT_* and nothing else): the turn's conversation, the whole turn (REPLY_WRITER_ITEM_PREAMBLE: never the note's crop), what followed, his instruction as the existing text (blank: one block per topic, no drafts), this device's model and thinking. parseBlocks splits the blocks, then splitDraft each summary from its draft, so a draft never reaches the quote; a block left with no summary drops out. The tapped button reads Stop Claude meanwhile (the other waits), the status line names the mode, and the box stays editable, so the keyboard stays up: words said meanwhile are kept (addPills, against the instruction that went); closing the view stops it. One block goes straight to its pill, several to the checkbox sheet (showPicker, with each draft quietly under its block). A failure says why, plainly at a size limit, and keeps his instruction.,
+  //   comment=Phase 2: Claude writes the blocks, short (✍️ Short, the go button, which RA&B and Ctrl/⌘+Enter also start: each block's summary about a quarter of what it summarizes, the topic and the one fact that places it) or full (✍️ Full beside it: the reply's prompt as it always was), the note writer's sealed subscription call (POST /api/note-writer, no server change) with its request built by blocksRequest, note-editor.js writerRequest in the reply's words (REPLY_WRITER_SYSTEM_ADDITION, REPLY_WRITER_TASK, REPLY_WRITER_RULES, which ask for a ### heading on the first line of every block and, block by block, a draft of his own words after a REPLY_DRAFT_MARK line wherever his instruction makes clear what he wants to ask; short mode adds NOTE_WRITER_SHORT_* and nothing else): the turn's conversation, the whole turn (REPLY_WRITER_ITEM_PREAMBLE: never the note's crop), what followed, his instruction as the existing text (blank: one block per topic, no drafts), this device's model and thinking. parseBlocks splits the blocks, then splitDraft each summary from its draft, so a draft never reaches the quote; a block left with no summary drops out. The go button reads Stop Claude meanwhile, whichever mode was tapped (✍️ Full gives way, so the phone's row is no wider than before; Ctrl/⌘+Enter stops it too), the status line names the mode, and the box stays editable, so the keyboard stays up: words said meanwhile are kept (addPills, against the instruction that went); closing the view stops it. One block goes straight to its pill, several to the checkbox sheet (showPicker, with each draft quietly under its block). A failure says why, plainly at a size limit, and keeps his instruction.,
   // ]
   async function writeBlocks(r, mode = 'short') {
     if (view.writing) { view.writing.abort(); return 'cancelled'; }
@@ -299,7 +299,7 @@
     if (jobs.has('i:' + r.key)) return 'refused';
     mode = mode === 'full' ? 'full' : 'short';
     const E = engine(), settings = E.writerSettings(), label = E.writerLabel(settings), controller = new AbortController(), { signal } = controller, started = Date.now(), release = E.holdAwake();
-    view.writing = controller; view.writeMode = mode; save(r); paint();
+    view.writing = controller; save(r); paint();
     try {
       say(r, 'Claude is writing ' + mode + ' blocks (' + label + ')… reading the turn’s conversation');
       const turn = await readTurn(r, E.refineSettings(), signal);
@@ -441,8 +441,6 @@
   // ---- the window: one layer, one textarea, painted from the reply.
   function selectionOf() { const box = view.box; return document.activeElement === box || !view.selection ? { start: box.selectionStart, end: box.selectionEnd } : view.selection; }
   function focusBox() { try { view.box.focus({ preventScroll: true }); } catch (_) { /* not focusable */ } }
-  // What a Send shortcut means here: the go button (✍️ Short, or Send), unless it is ✍️ Full's run that Stop Claude would stop.
-  const goButton = () => view.writing && view.writeMode === 'full' && !view.full.hidden ? view.full : view.go;
   // Each target keeps its selection while the box shows another: back on it, that selection and scroll, else the caret at the end.
   function leave(target) { carets.set(target, { ...selectionOf(), top: view.box.scrollTop }); }
   function place(target) {
@@ -567,13 +565,12 @@
     view.chainButton.textContent = sends ? (view.chain ? 'Cancel' : 'RA&S') : (jobs.has('i:' + r.key) ? 'Cancel' : 'RA&B');
     view.chainButton.title = sends ? (view.chain ? TIPS.cancelChain : tips.chain) : (jobs.has('i:' + r.key) ? TIPS.cancel : tips.chain);
     view.chainButton.disabled = writing || sheet || (sends && !count);
-    // In the instruction's step the go button is ✍️ Short and ✍️ Full stands beside it: the mode tapped reads Stop Claude, the other waits.
-    const stops = mode => writing && (view.writeMode === 'full') === (mode === 'full');
-    view.go.textContent = sends ? 'Send' + (count ? ' · ' + count : '') : (stops('short') ? 'Stop Claude' : '✍️ Short');
-    view.go.title = sends ? tips.go(config.host?.target?.()?.name || 'the Manager') : (stops('short') ? TIPS.stop : tips.go());
-    view.go.disabled = sheet || (sends ? !count : !!job || stops('full'));
-    view.full.hidden = sends; view.full.textContent = stops('full') ? 'Stop Claude' : '✍️ Full'; view.full.title = stops('full') ? TIPS.stop : TIPS.instruction.full;
-    view.full.disabled = sheet || !!job || stops('short');
+    // In the instruction's step the go button is ✍️ Short and ✍️ Full stands beside it; while either writes the go button is Stop Claude and
+    // ✍️ Full gives way, so the phone's row is no wider than it ever was then (the status line names the mode).
+    view.go.textContent = sends ? 'Send' + (count ? ' · ' + count : '') : (writing ? 'Stop Claude' : '✍️ Short');
+    view.go.title = sends ? tips.go(config.host?.target?.()?.name || 'the Manager') : (writing ? TIPS.stop : tips.go());
+    view.go.disabled = sheet || (sends ? !count : !!job);
+    view.full.hidden = sends || writing; view.full.title = TIPS.instruction.full; view.full.disabled = sheet || !!job;
     view.more.disabled = !pill || writing || sheet;
     if (view.help && view.help.dataset.step !== stepOf(r)) closeHelp();
   }
@@ -581,7 +578,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box, and the message he is answering stays in view (note-editor.js messageView: the row's own text, or one read of its own after a reload): beside the box on the desktop, above it on the phone, with ⤢ for a larger view and the block's summary at the head of the same scroller. text: the message; excerpt: what names a turn with no text in hand (a ★ entry still loading). The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is ✍️ Short (Stop Claude while either runs) or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
+  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box, and the message he is answering stays in view (note-editor.js messageView: the row's own text, or one read of its own after a reload): beside the box on the desktop, above it on the phone, with ⤢ for a larger view and the block's summary at the head of the same scroller. text: the message; excerpt: what names a turn with no text in hand (a ★ entry still loading). The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is ✍️ Short (Stop Claude while either mode writes) or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
   // ]
   function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -616,7 +613,7 @@
     const strip = config.sheet ? el('div', 'opc-reply-strip') : null;
     if (strip) { strip.append(pills, card); panel.append(top, strip, message.node, box, status, actions); } else { work.append(top, pills, card, box, status, actions); panel.append(message.node, work); }
     layer.append(panel);
-    view = { reply: r, layer, panel, work, box, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, shown: null, selection: null, writing: null, writeMode: 'short', picker: null, chain: null, help: null };
+    view = { reply: r, layer, panel, work, box, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, shown: null, selection: null, writing: null, picker: null, chain: null, help: null };
     const state = view, remember = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
     refineButton.addEventListener('click', () => void refine(r, shownTarget(r), 'whole'));
     afterButton.addEventListener('click', () => void refine(r, shownTarget(r), 'break'));
@@ -633,7 +630,7 @@
     state.onSelection = remember; document.addEventListener('selectionchange', remember);
     state.onKey = event => {
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (state.help) closeHelp(); else if (state.picker) closePicker(); else close(); }
-      else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); goButton().click(); }
+      else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); go.click(); }
       else if (event.altKey && !event.ctrlKey && /^r$/i.test(event.key)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }
     };
     window.addEventListener('keydown', state.onKey, true);
@@ -678,7 +675,7 @@
   globalThis.opcReply = Object.freeze({
     open, close, isOpen: () => !!view,
     // A shortcut of the page's while the view owns the screen (app.js wire): 'refine' is its Refine, anything else its go action.
-    shortcut(kind) { if (view) (kind === 'refine' ? view.refine : goButton()).click(); },
+    shortcut(kind) { if (view) (kind === 'refine' ? view.refine : view.go).click(); },
     // The page's layout, its Refine-key hint, its storage prefix and its host: target() → {session, name} of the selected Manager (or null);
     // send(text) stages one ordinary draft and sends it by the page's ordinary Send, throwing while nothing was staged; focus() (a desktop
     // page) takes the focus back as the view closes.
