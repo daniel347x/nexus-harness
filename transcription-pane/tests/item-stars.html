@@ -504,6 +504,132 @@
       for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     }
   };
+  // The entry's ⋯ on its top row (the phone: press and hold its head), its actions on a CLOSED entry, Remove star's question
+  // in each scope, an unstar that can be undone, ⤢ Large view without opening, and This conversation's second line.
+  const reviewEntryMenu=async(w,host,S,prefix,resize=null)=>{
+    const api=w.opcItemStars,d=w.document,session='opencode:ses_entry_menu',keys={},questions=[],realConfirm=w.confirm;let answer=false,title='Manager-Session-248';
+    const make=(id,kind,retained,extra={})=>{const key='item:'+session+'@'+id;keys[id]=key;
+      const entry={kind,role:'assistant',tool:'Read',status:'stored',session,time:1760000000,pinned_at:1760001000+Object.keys(keys).length,availability:'full',
+        excerpt:'Entry menu '+id,label:{title:'Manager-Session-248',role:'Manager',managerSession:'248',program:'ABC123'},...extra};
+      S.items[key]={entry,body:kind==='call'?{kind,name:'Read',status:'stored',input:'{"file":"menu.md"}',output:'The saved menu output'}:{kind,text:'The saved '+id+' message'}};
+      (retained?S.retained:S.stars)[key]=entry;S.bodies[key]=S.items[key].body;return key;};
+    make('noted','message',false,{note:'A note to edit',noted:1760002000});make('plain','message',false);make('call','call',false);make('kept','message',true,{note:'A kept note',noted:1760003000});
+    const far='item:opencode:ses_entry_far@far';S.items[far]={entry:{kind:'message',role:'assistant',session:'opencode:ses_entry_far',time:1760000000,pinned_at:1760000999,availability:'full',
+      excerpt:'Entry menu far',label:{title:'Elsewhere',role:'Manager'}},body:{kind:'message',text:'far'}};S.stars[far]=S.items[far].entry;S.bodies[far]=S.items[far].body;
+    S.rev++;await api.refresh();w.confirm=q=>{questions.push(q);return answer;};
+    const editor=()=>d.querySelector('.opc-note-editor');
+    try{
+      api.closeList();api.openList({host,scope:'conversation',here:()=>({session,program:'ABC123',title})});
+      const filter=host.querySelector('.opc-stars-filter');filter.value='Entry menu';filter.dispatchEvent(new w.Event('input'));
+      const item=key=>[...host.querySelectorAll('.opc-stars-item')].find(n=>n.dataset.key===key);
+      const menu=key=>item(key)?.querySelector(':scope > .opc-stars-entry-menu'),labels=key=>[...menu(key).children].map(b=>b.textContent).join('|');
+      const more=key=>item(key).querySelector(':scope > .opc-stars-heading > .opc-stars-entry-more'),isOpen=key=>!!menu(key)?.matches(':popover-open');
+      const scope=name=>host.querySelector('.opc-stars-scopes [data-scope="'+name+'"]'),writes=()=>S.posts.length;
+      // A finger on the head (or on `on`), held or not, moved or not, ending in the click a real lift gives (or none).
+      const press=async(key,{hold=true,click=true,move=0,on=null}={})=>{
+        const target=on || item(key).querySelector('.opc-stars-head'),r=target.getBoundingClientRect(),x=r.left+20,y=r.top+8;
+        const ev=(type,dx=0)=>new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:5,button:0,clientX:x+dx,clientY:y});
+        target.dispatchEvent(ev('pointerdown'));await sleep(hold?520:60);const held=item(key)?.dataset.held==='true';
+        if(move)target.dispatchEvent(ev('pointermove',move));
+        target.dispatchEvent(ev('pointerup',move));if(click)(on || item(key).querySelector('.opc-stars-head')).click();await sleep(10);return held;};
+      const open=async key=>{if(resize)return press(key);more(key).click();await sleep(5);return true;};
+      const choose=async(key,cls)=>{await open(key);menu(key).querySelector(cls).click();await sleep(20);};
+      for(const px of resize?[375,390]:[null]){
+        if(resize)await resize(px);
+        for(const [id,want] of [['noted','Edit note|Remove star|Copy|⤢ Large view|Delete note'],['plain','Add note|Remove star|Copy|⤢ Large view'],
+          ['call','Add note|Remove star|Copy|⤢ Large view'],['kept','Edit note|☆ Star again|Copy|⤢ Large view|Delete note']]){
+          const key=keys[id],row=item(key),b=more(key),s=row.querySelector(':scope > .opc-stars-heading > .opc-stars-show'),h=row.querySelector('.opc-stars-heading').getBoundingClientRect();
+          const placed=resize?!b.getClientRects().length:Math.abs((b.getBoundingClientRect().top+b.getBoundingClientRect().bottom)-(s.getBoundingClientRect().top+s.getBoundingClientRect().bottom))<=4&&
+            b.getBoundingClientRect().left>=s.getBoundingClientRect().right&&b.getBoundingClientRect().right<=h.right+1;
+          record(prefix+': '+(px?px+' px / ':'')+id+' (closed'+(id==='kept'?', 📝 not starred':'')+') has the entry\'s ⋯ '+(resize?'(hidden: press and hold)':'right of Show ↗ on its top row')+' with '+labels(key),
+            labels(key)===want&&placed&&row.dataset.open!=='true'&&!isOpen(key));
+        }
+      }
+      // Opening it: the desktop's ⋯ beside Show; the phone's hold, lit while held, opening at the lift in the click it ends in.
+      const reads=S.bodyReads.length,posts=writes(),held=await open(keys.noted),p=menu(keys.noted).getBoundingClientRect(),a=(resize?item(keys.noted).querySelector('.opc-stars-heading > .opc-stars-show'):more(keys.noted)).getBoundingClientRect();
+      record(prefix+': '+(resize?'press and hold on a closed entry\'s head':'its ⋯')+' opens its menu at the top row\'s right end, the entry still closed, nothing read or written '+JSON.stringify({held,menu:[p.left,p.top,p.right],at:[a.right,a.bottom]}),
+        isOpen(keys.noted)&&(!resize||held)&&Math.abs(p.right-a.right)<=1&&Math.abs(p.top-a.bottom-4)<=1&&item(keys.noted).dataset.open!=='true'&&S.bodyReads.length===reads&&writes()===posts);
+      menu(keys.noted).querySelector('button').dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+      record(prefix+': Escape closes only the menu',!isOpen(keys.noted)&&!!item(keys.noted));
+      if(resize){
+        await press(keys.plain,{hold:false});
+        record('phone: a plain tap on the head still opens the entry, with no menu',item(keys.plain).dataset.open==='true'&&!isOpen(keys.plain));
+        await press(keys.plain,{hold:false});
+        await press(keys.plain,{move:30,click:false});await sleep(400);
+        record('phone: a held finger that moves (a scroll) opens nothing',!isOpen(keys.plain)&&item(keys.plain).dataset.open!=='true'&&!item(keys.plain).dataset.held);
+        const noteHeld=await press(keys.noted,{on:item(keys.noted).querySelector('.opc-stars-note-text')});
+        record('phone: a hold on the note is the note\'s (its text selects; no menu), and its tap still opens the entry',!noteHeld&&!isOpen(keys.noted)&&item(keys.noted).dataset.open==='true');
+        await press(keys.noted,{hold:false});
+        await press(keys.call,{click:false});const early=isOpen(keys.call);await sleep(350);
+        record('phone: a hold whose lift brings no click (iOS may send none) opens the menu a moment after the lift',!early&&isOpen(keys.call)&&item(keys.call).dataset.open!=='true');
+        menu(keys.call).hidePopover();
+      }
+      // Edit note / Add note: the Edit Note window at once, no question; Save keeps the entry closed.
+      await choose(keys.noted,'.opc-stars-menu-note');
+      const opened=!!editor()&&editor().querySelector('textarea').value==='A note to edit'&&questions.length===0&&item(keys.noted).dataset.open!=='true';
+      editor().querySelector('textarea').value='Edited from the menu';editor().querySelector('textarea').dispatchEvent(new w.Event('input',{bubbles:true}));
+      editor().querySelector('.opc-note-save').click();await until(()=>!editor(),'menu note saved');await sleep(20);
+      record(prefix+': Edit note opens the Edit Note window on the closed entry with no question; Save keeps it closed with its new note',
+        opened&&S.posts.at(-1).key===keys.noted&&S.posts.at(-1).note==='Edited from the menu'&&api.noteOf(keys.noted)==='Edited from the menu'&&item(keys.noted).dataset.open!=='true');
+      await choose(keys.plain,'.opc-stars-menu-note');const blank=!!editor()&&editor().querySelector('textarea').value==='';editor().querySelector('.opc-note-cancel').click();await sleep(10);
+      record(prefix+': Add note opens the same window, empty; Cancel changes nothing',blank&&!editor()&&!api.noteOf(keys.plain));
+      // Delete note: always asked, here in This conversation too; declined changes nothing; accepted, the empty-text save.
+      answer=false;let n=writes();await choose(keys.noted,'.opc-stars-menu-delete');
+      const kept=writes()===n&&api.noteOf(keys.noted)==='Edited from the menu'&&questions.at(-1)==='Delete this note?';
+      answer=true;n=writes();await choose(keys.noted,'.opc-stars-menu-delete');await until(()=>!api.noteOf(keys.noted),'menu delete');await sleep(10);
+      record(prefix+': Delete note asks Delete this note?; declined nothing, accepted one empty-note write; the menu then offers Add note and no Delete',
+        kept&&writes()===n+1&&S.posts.at(-1).note===''&&api.isStarred(keys.noted)&&labels(keys.noted)==='Add note|Remove star|Copy|⤢ Large view');
+      // Remove star in This conversation: no question; it stays, dimmed, and ☆ Star again (no question) restores it exactly.
+      questions.length=0;n=writes();await choose(keys.plain,'.opc-stars-menu-star');await until(()=>!api.isStarred(keys.plain),'menu unstar');await sleep(10);
+      const dimmed=item(keys.plain)?.dataset.unstarred==='true'&&labels(keys.plain).startsWith('Add note|☆ Star again')&&questions.length===0&&S.posts.at(-1).starred===false;
+      await choose(keys.plain,'.opc-stars-menu-star');await until(()=>api.isStarred(keys.plain),'menu restar');await sleep(10);
+      record(prefix+': This conversation: Remove star asks nothing, the entry stays listed, dimmed, its menu offering ☆ Star again, which restores it (no ref, no question)',
+        dimmed&&questions.length===0&&writes()===n+2&&S.posts.at(-1).starred===true&&!('ref' in S.posts.at(-1))&&item(keys.plain)?.dataset.unstarred!=='true');
+      // This program and All are wider: Remove star asks, naming the entry; declined nothing; accepted it unstars, kept listed.
+      for(const name of ['program','all']){
+        scope(name).click();await sleep(10);answer=false;n=writes();await choose(keys.call,'.opc-stars-menu-star');
+        const asked=questions.length===1&&/^Remove this star\?/.test(questions[0])&&questions[0].includes('🔧 Read · stored · Manager-Session-248')&&questions[0].includes('Entry menu call')&&
+          writes()===n&&api.isStarred(keys.call);
+        answer=true;await choose(keys.call,'.opc-stars-menu-star');await until(()=>!api.isStarred(keys.call),'asked unstar');await sleep(10);
+        const stays=item(keys.call)?.dataset.unstarred==='true'&&questions.length===2;
+        await choose(keys.call,'.opc-stars-menu-star');await until(()=>api.isStarred(keys.call),'asked restar');await sleep(10);
+        record(prefix+': '+(name==='program'?'This program':'All')+': Remove star asks first, naming the entry; declined nothing; accepted it unstars, stays listed and ☆ Star again restores it unasked '+JSON.stringify(questions[0]?.split('\n').slice(0,3)),
+          asked&&stays&&questions.length===2&&api.isStarred(keys.call)&&(name!=='all'||!!item(far)));
+        questions.length=0;
+      }
+      scope('conversation').click();await sleep(10);
+      // ⤢ Large view from a closed entry: its saved copy read once, in the large reader; the entry stays closed.
+      n=S.bodyReads.length;await choose(keys.call,'.opc-stars-menu-large');
+      await until(()=>host.querySelector('.opc-stars-expanded [data-region="output"]')?.textContent.includes('The saved menu output'),'large view');
+      record(prefix+': ⤢ Large view reads a closed entry\'s saved copy once into the large reader, the entry still closed',
+        S.bodyReads.slice(n).filter(k=>k===keys.call).length===1&&item(keys.call).dataset.open!=='true'&&api.readerOpen());
+      d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(10);
+      record(prefix+': Escape closes the large view, the list as it was',!api.readerOpen()&&!host.querySelector('.opc-stars-expanded')&&!!item(keys.call));
+      // This conversation names the conversation on a very small second line, its middle elided, its end always shown.
+      const here=scope('conversation'),label=here.querySelector('.opc-stars-scope-label'),name=here.querySelector('.opc-stars-scope-name'),cs=n=>parseFloat(w.getComputedStyle(n).fontSize);
+      const inside=(n,box)=>{const r=n.getBoundingClientRect(),b=box.getBoundingClientRect();return r.left>=b.left-1&&r.right<=b.right+1&&r.top>=b.top-1&&r.bottom<=b.bottom+1;};
+      for(const px of resize?[375,390]:[null]){
+        if(resize)await resize(px);
+        for(const t of ['Manager-Session-248','⚡ QUICK · Starred list: a ⋯ menu on every entry, press and hold, the switch names it · Manager-Session-251']){
+          title=t;api.repaintList();await sleep(10);
+          const head=name.querySelector('.opc-stars-scope-name-head'),tail=name.querySelector('.opc-stars-scope-name-tail'),long=t.length>40,buttons=[...host.querySelectorAll('.opc-stars-scopes button')];
+          const ok=label.textContent==='This conversation'&&head.textContent+tail.textContent===t&&!name.hidden&&here.getAttribute('aria-label')==='This conversation: '+t&&
+            cs(label)<cs(scope('program'))&&cs(name)<=11.5&&inside(label,here)&&inside(name,here)&&inside(tail,here)&&tail.textContent.endsWith(long?'251':'248')&&
+            (!long||head.scrollWidth>head.clientWidth)&&label.scrollWidth<=label.clientWidth+1&&buttons.every(b=>Math.abs(b.getBoundingClientRect().top-buttons[0].getBoundingClientRect().top)<=1)&&
+            here.getBoundingClientRect().height<=(resize?44:36);
+          record(prefix+': '+(px?px+' px / ':'')+'This conversation names '+(long?'a long title, elided in the middle':'Manager-Session-248')+' on a very small second line, the switch one compact row '+
+            JSON.stringify({shown:[head.textContent.slice(0,12),tail.textContent],widths:[Math.round(head.clientWidth),Math.round(tail.getBoundingClientRect().width),Math.round(here.getBoundingClientRect().width)],
+              height:Math.round(here.getBoundingClientRect().height),sizes:[cs(label),cs(name),cs(scope('program'))]}),ok);
+        }
+      }
+      title=null;api.repaintList();await sleep(10);
+      record(prefix+': with no name to give, This conversation has no second line',name.hidden&&here.getAttribute('aria-label')==='This conversation');
+    }catch(e){record(prefix+': the entry menu: '+(e.message || e),false);}
+    finally{
+      w.confirm=realConfirm;if(editor())w.opcNoteEditor?.close?.();api.closeList();
+      for(const key of [...Object.values(keys),far]){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
+    }
+  };
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
@@ -630,6 +756,9 @@
     check('phone: ⋯ → ★ Starred goes to the ★ view at This conversation, the tab pressed, the composer under it: this Manager\'s own stars, newest first ['+keys().join(' | ')+']',
       !sheet.hidden&&api.state.view==='starred'&&d.body.dataset.view==='starred'&&el('view-starred').getAttribute('aria-pressed')==='true'&&el('chat-view').hidden&&sb.bottom<=cb.top+1&&sb.height>=200&&
       scope('conversation').getAttribute('aria-checked')==='true'&&keys().join()===[callKey,userKey].join()&&scope('program').hidden&&el('more-menu').hidden);
+    const hereName=()=>scope('conversation').querySelector('.opc-stars-scope-name')?.textContent;
+    check('phone: This conversation names the conversation in Chat, the selected Manager ['+hereName()+']',hereName()==='Manager A'&&
+      scope('conversation').getAttribute('aria-label')==='This conversation: Manager A');
     const maxButton=el('starred-max');maxButton.click();await sleep(30);
     const mb=sheet.getBoundingClientRect();
     check('phone: its maximize, in the list\'s head, gives the list the whole screen over the composer; again restores it '+JSON.stringify([mb.top,mb.height,w.innerHeight]),
@@ -655,8 +784,11 @@
     const texts=(node,sel)=>[...node?.querySelectorAll(sel) || []].map(n=>n.textContent);
     const openItem=async key=>{if(item(key)?.dataset.open!=='true')item(key)?.querySelector('.opc-stars-head')?.click();
       await settle(()=>item(key)?.querySelector('.opc-stars-actions')&&!item(key).querySelector('.opc-stars-saved-note:only-child'));await sleep(10);return item(key);};
-    record('phone: a collapsed entry has only the head and Show ↗, no saved copy or bottom buttons ['+items().map(n=>n.querySelectorAll('button').length).join()+']',
-      items().every(n=>n.querySelectorAll('button').length===2&&n.querySelector('.opc-stars-heading > .opc-stars-show')&&!n.querySelector('.opc-stars-actions, .opc-stars-reading')));
+    // Its top row also carries the entry's ⋯ (hidden on the phone: press and hold instead), its menu closed.
+    const topButtons=n=>[...n.querySelectorAll(':scope > .opc-stars-heading > button')].map(b=>b.className.split(' ').at(-1)).join();
+    record('phone: a collapsed entry has only the head and Show ↗ on screen (its ⋯ hidden), no saved copy or bottom buttons ['+items().map(topButtons).join(' | ')+']',
+      items().every(n=>topButtons(n)==='opc-stars-head,opc-stars-show,opc-stars-entry-more'&&!n.querySelector('.opc-stars-entry-more').getClientRects().length&&
+        !n.querySelector('.opc-stars-menu:popover-open')&&!n.querySelector('.opc-stars-actions, .opc-stars-reading')));
     // A tap shows the saved copy, read as a tool view reads: a call's Input and Output as two regions, each exactly.
     await openItem(callKey);
     const regionText=(node,name)=>node?.querySelector('.opc-stars-reader[data-region="'+name+'"]')?.textContent;
@@ -881,6 +1013,8 @@
     // Show from the collapsed row left it collapsed: the ★ tab comes back to the same list.
     el('view-starred').click();await sleep(30);
     check('phone: after Show from a collapsed entry the ★ tab comes back to the list, the entry still collapsed',api.state.view==='starred'&&!sheet.hidden&&item(bKey)&&!item(bKey).dataset.open);
+    // This conversation is now the one Chat shows read-only, B, not the selected Manager (the Send target), A.
+    record('phone: while B is viewed read-only, This conversation names B, not the selected Manager A ['+hereName()+']',hereName()==='Manager B'&&api.state.selected===A.executionId);
     // Programs' global ⋯ asks /m for the ★ view at All.
     api.showView('programs');await sleep(20);scope('conversation').click();w.opcStarredList();await sleep(30);
     check('phone: Programs\' ⋯ → ★ Starred goes to the same ★ view at All',!sheet.hidden&&api.state.view==='starred'&&scope('all').getAttribute('aria-checked')==='true');
@@ -923,7 +1057,8 @@
      const resizePhone=async px=>{frame.style.width=(px+frame.getBoundingClientRect().width-d.documentElement.clientWidth)+'px';await sleep(25);check('phone fixture width is exactly '+px+' px',d.documentElement.clientWidth===px);};
      api.starred('all');await reviewNotes(w,sheet,PS,'phone',w,resizePhone);
     await reviewTopRows(w,sheet,PS,'phone',resizePhone);
-    await scrollEntries(w,sheet,PS,'phone',async back=>{if(back)el('view-starred').click();else api.showView('chat');});w.opcItemStars.closeList();
+    await scrollEntries(w,sheet,PS,'phone',async back=>{if(back)el('view-starred').click();else api.showView('chat');});
+    await reviewEntryMenu(w,sheet,PS,'phone',resizePhone);w.opcItemStars.closeList();
     w.opcItemStars.openList=mountList;
 
     // The Programs-frame fallback: no editor in the frame; item-stars.js calls the actual /m parent's window.
@@ -998,8 +1133,11 @@
     dd.dispatchEvent(new dw.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
     check('desktop: Escape leaves it: a pane closes with its toggle',rect(pop).width>200&&dd.documentElement.classList.contains('stars-on'));
     // This conversation follows the conversation on screen; the pane is never modal over it.
+    const dhere=()=>dscope('conversation').querySelector('.opc-stars-scope-name')?.textContent;
+    check('desktop: This conversation names the conversation on screen ['+dhere()+']',dhere()==='Manager-Session-1');
     await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u2));await until(()=>ditems().join()===d2Key,'the list following the conversation');
-    check('desktop: with the pane on screen another conversation\'s stars take This conversation\'s place ['+ditems().join(' | ')+']',dscope('conversation').getAttribute('aria-checked')==='true');
+    check('desktop: with the pane on screen another conversation\'s stars take This conversation\'s place, and its name ['+ditems().join(' | ')+' · '+dhere()+']',
+      dscope('conversation').getAttribute('aria-checked')==='true'&&dhere()==='Manager-Session-2');
     await dapi.browse(dapi.state.inventory.find(r=>r.uuid===u1));await until(()=>ditems().join()===d1Key&&drow('Desktop answer one'),'and back');await sleep(40);
     dd.querySelector('.global-menu .item-stars-open').click();await sleep(40);
     check('desktop: the global ⋯ entry points it at All ['+ditems().length+']',rect(pop).width>200&&dscope('all').getAttribute('aria-checked')==='true'&&ditems().length===2);
@@ -1016,7 +1154,9 @@
     delete DS.stars[d2Key].note;delete DS.stars[d2Key].noted;DS.rev++;await dw.opcItemStars.refresh();await sleep(20);
     dscope('all').click();await sleep(20);
     const ditem=key=>pop.querySelector('.opc-stars-item[data-key="'+key+'"]');
-    record('desktop: a collapsed entry has its head and sibling Show ↗',[...pop.querySelectorAll('.opc-stars-item')].every(n=>n.querySelectorAll('button').length===2&&n.querySelector('.opc-stars-heading > .opc-stars-show')&&!n.querySelector('.opc-stars-actions')));
+    record('desktop: a collapsed entry has its head and sibling Show ↗ and ⋯, on screen',[...pop.querySelectorAll('.opc-stars-item')].every(n=>
+      [...n.querySelectorAll(':scope > .opc-stars-heading > button')].map(b=>b.className.split(' ').at(-1)).join()==='opc-stars-head,opc-stars-show,opc-stars-entry-more'&&
+      n.querySelector('.opc-stars-entry-more').getClientRects().length&&!n.querySelector('.opc-stars-actions')));
     ditem(d2Key).querySelector('.opc-stars-head').click();
     for(let i=0;i<120&&!ditem(d2Key)?.querySelector('.opc-stars-reader .inspector-md-rendered, .opc-stars-saved-text');i++)await sleep(5);await sleep(20);
     const dtexts=sel=>[...ditem(d2Key)?.querySelectorAll(sel) || []].map(b=>b.textContent).join('|');
@@ -1037,6 +1177,7 @@
     await reviewNotes(dw,de('stars-list'),DS,'desktop');
     await reviewTopRows(dw,de('stars-list'),DS,'desktop');
     await scrollEntries(dw,de('stars-list'),DS,'desktop');
+    await reviewEntryMenu(dw,de('stars-list'),DS,'desktop');
     record('desktop: the pane keeps its one title over the list',pop.querySelector(':scope > .pane-title')?.textContent==='Starred'&&pop.querySelectorAll('.pane-title').length===1);
     dd.querySelector('.global-menu .item-stars-open').click();await sleep(20);
     check('desktop: the destination check starts from a collapsed entry',!!ditem(d2Key)&&!ditem(d2Key).dataset.open);
@@ -1048,6 +1189,7 @@
       JSON.stringify({hellos:hellos.length,viewOnly:dapi.state.viewOnly,flashed:dflash.map(n=>n.querySelector('.event-prose')?.textContent),ribbon:de('ribbon-session').textContent}),
       rect(pop).width>200&&!!ditem(d2Key)&&!ditem(d2Key).dataset.open&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&dflash[0].querySelector('.event-prose')?.textContent.trim()==='D2 answer five'&&
       /· view only$/.test(de('ribbon-session').textContent));
+    record('desktop: opened view only, This conversation is that conversation, Manager-Session-2, not the Send target ['+dhere()+']',dhere()==='Manager-Session-2'&&dapi.state.viewOnly==='host:cc-'+u2);
     de('history-reload').click();await until(()=>!dapi.state.loading&&drow('D2 message 129'),'reload');await sleep(300);
     check('desktop: Reload of that view-only conversation still targets nothing ['+hellos.length+']',hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2);
     de('history-target').disabled=false;de('history-target').click();await sleep(60);

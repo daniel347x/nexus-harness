@@ -5320,12 +5320,14 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStarredList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The phone's ★ view, its own tab beside Chat and Programs with the one composer under it: the shared list (item-stars.js openList) mounted in #m-starred on the first show and left mounted, #m-stars its large reader's full-screen overlay, its maximize in the list's head; shown again it comes back where it was (showPhoneView's starredPlaces), caught up (listShown). This conversation is the conversation in Chat (conversationKey), This program a viewed session's program; Show in conversation is phoneShowItem's read-only reveal, which goes to Chat. The tab is hidden while the pane server has no item stars.,
+  //   comment=The phone's ★ view, its own tab beside Chat and Programs with the one composer under it: the shared list (item-stars.js openList) mounted in #m-starred on the first show and left mounted, #m-stars its large reader's full-screen overlay, its maximize in the list's head; shown again it comes back where it was (showPhoneView's starredPlaces), caught up (listShown). This conversation is the conversation in Chat (conversationKey: a viewed session while one is open, else the selected Manager), named under it as Chat's title names it; This program a viewed session's program; Show in conversation is phoneShowItem's read-only reveal, which goes to Chat. The tab is hidden while the pane server has no item stars.,
   // ]
   function starredList() {
     const stars=globalThis.opcItemStars; if (!stars?.available) return false;
+    // The conversation Chat shows, by the name its title shows (display only).
+    const name=()=>{ const t=state.target; return state.viewing ? state.viewing.title : t ? t.title || t.sessionLabel || mid(t) : null; };
     if (!stars.listOpen()) return stars.openList({host:$('starred'),overlay:$('stars'),corner:$('starred-max'),
-      here:()=>({session:conversationKey(),program:state.viewing?.program || null}),show:(key,entry)=>phoneShowItem(key,entry)});
+      here:()=>({session:conversationKey(),program:state.viewing?.program || null,title:name()}),show:(key,entry)=>phoneShowItem(key,entry)});
     for (const [node,top,left] of starredPlaces) if (node.isConnected) { node.scrollTop=top; node.scrollLeft=left; }
     starredPlaces=[]; stars.listShown(true);
     return true;

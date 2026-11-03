@@ -2478,13 +2478,25 @@ program ★ and trimming: a starred item never keeps its program or conversation
   Programs' global ⋯ (All, `opcStarredList`, `phoneStarred`). A way in lights what it promises if its switch was off and
   drops any filter (`aimList`); with nothing to change it changes nothing, the list keeping its place. Escape does not
   hide the pane (a pane closes with its toggle) and closes only the large reader over it. This conversation / This
-  program / All (This program only where the conversation's program is known; both follow the conversation on screen, and
-  another scope or conversation starts at the list's top) and **★ Starred · 📝 Noted**, two switches: both lit is the stars
+  program / All (This program only where the conversation's program is known; both follow the conversation on screen:
+  on the desktop the one in the conversation pane, a view-only one included, never the Send target or the newest Manager;
+  on the phone the one Chat shows, a viewed session while one is open, else the selected Manager; another scope or
+  conversation starts at the list's top). This conversation names it on a very small second line under its smaller label
+  (the page's `here().title`: the ribbon's name, Chat's title), elided in the middle so its start and end always show
+  (`paintHere`). **★ Starred · 📝 Noted**, two switches: both lit is the stars
   then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list, newest note first;
   tapping the one lit switch hands over to the other. The scope and switches are remembered per device
   (`pane_stars_list_v1`). A text filter, newest star first. Each entry's top row, desktop and phone: **its conversation**,
   **date and time** (today included), **(sent)** for a message or **(called)** for a tool call, then
-  **Show ↗** at the far right. This is the item's time in its conversation, in every list mode, not when it was starred
+  **Show ↗** and, on the desktop, **⋯** at the far right. **The entry's ⋯** (every entry, opened or not, starred or 📝;
+  on the phone, whose one-line row has no room for it, a press and hold on the entry's head: `holdEntries`, the rounds
+  list's gesture, the menu opening as the finger lifts, its tap never opening or closing the entry; the note, its links
+  and its text selection are not part of it) holds what needs no opening: **Edit note** (or **Add note**: the Edit Note
+  window at once), **Remove star** (**☆ Star again** on an unstarred entry), **↩ Reply**, **Copy**, **⤢ Large view**
+  (the saved copy in the large reader, read first if need be; the entry stays closed) and, with a note, **Delete note**.
+  They are the bottom row's own actions (one handler each). Remove star asks first unless the list shows This
+  conversation (This program and All ask, naming the entry; `unstarAsked`), then behaves as ★ Unstar; Delete note always
+  asks **Delete this note?**. The bottom row's ★ Unstar still never asks. This is the item's time in its conversation, in every list mode, not when it was starred
   or its note changed; if that time was not recorded, the star's date/time says **(starred)** instead (neither known:
   **— (time unknown)**). A past year is included; hover gives the full conversation, star and note-last-changed stamps.
   A Manager's label is **💬 Manager-Session-237** (a sub-session its own **219-a**), from the star's saved `managerSession`,
@@ -2529,7 +2541,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
   `retainedNoted`, newest note first by its `noted` time, else its star's), in the same scope and text filter; it opens
   its saved copy as any entry, with Show ↗, Note, ☆ Star (restoring it exactly), ⋯ (Copy and Delete note) and ▴, never Unstar.
-  **Tap the entry's heading or plain note text first** for the saved copy and bottom buttons; its top-right Show is already there. Deleting its note removes that unstarred
+  **Tap the entry's heading or plain note text first** for the saved copy and bottom buttons; its top-right Show and ⋯ (the phone: press and hold) are already there. Deleting its note removes that unstarred
   entry from the group at once. The count line says "N starred · M noted".
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
@@ -4937,6 +4949,19 @@ remembered across a fresh mount); leaving the tab and coming back keeps an unsta
  long entry read to its bottom (both saved readers scrolled to their ends, its head far off screen), ▴ folding just it with
  its head near the top and the following entry in view, including the last entry's tail room, with native anchoring off
  and through the next marks repaint. `phone-glare` checks the same row widths in glare and normal mode.
+ The entry's ⋯ on a closed entry, desktop (beside Show ↗) and phone (hidden; press and hold, `pointerType: touch`):
+ its actions per kind (starred with and without a note, a call, 📝 unstarred), the menu at the top row's right end with
+ nothing read or written, Escape; on the phone a plain tap still opening the entry, a held finger that moves opening
+ nothing, a hold on the note staying the note's, and a lift with no click opening it anyway; Edit note and Add note
+ opening the window with no question (Save keeps the entry closed), Delete note asked even in This conversation, Remove
+ star unasked in This conversation and asked (naming the entry) in This program and All, each kept listed, dimmed, and
+ restored by ☆ Star again unasked; ⤢ Large view reading a closed entry's copy once; This conversation's second line at
+ 375 and 390 px and on the desktop (whole, middle-elided when long, its end shown, one compact row, hidden with no
+ name), and the pages' own `here()` naming the selected Manager, a session viewed read-only and the desktop's
+ view-only conversation. `item-stars-hold` (a device suite: a trusted finger at 390 × 844) holds a real finger on an
+ entry's head: lit while held, its menu opening as the finger lifts and staying open past the browser's own light
+ dismiss, the entry never opening; a real tap on a menu item, a tap outside closing it, a short tap opening an entry
+ and a drag from a head scrolling the list.
  Show in conversation for a missing item says so and flashes nothing, for
 another Manager opens it as a viewed session at exactly the starred row with the selection, saved target and draft
 unchanged; a History-set position opened live, an already-on-screen Claude trim tombstone opening History before

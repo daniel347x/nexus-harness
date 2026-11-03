@@ -2236,6 +2236,9 @@
       const core=!session?null:isOpenCode(session)?state.oc.rows.find(r=>r.id===session.id)?.program:session.lineage?.program;
       return /^[A-Z0-9]{6}$/.test(core || '')?core:null;
     }
+    // The list's here(): the conversation on screen in this viewer (a view-only one included), never the Send target, and
+    // its name as the ribbon shows it, for This conversation's second line (display only).
+    function starsHere() { return {session:conversationKey(),program:sessionProgram(),title:state.session?sessionName(state.session):null}; }
     function starsShown() { return !!doc.documentElement?.classList?.contains('stars-on'); }
     // @beacon[
     //   id=opc-pane@desktopStarsPane,
@@ -2248,7 +2251,7 @@
       $('pane-stars')?.setAttribute('aria-pressed',String(on));
       if(on && $('stars-list') && stars?.available && stars.openList && !stars.listOpen()) {
         state.starsOn=on;
-        return void stars.openList({host:$('stars-list'),overlay:$('item-stars'),here:()=>({session:conversationKey(),program:sessionProgram()}),show:(key,entry)=>showStar(key,entry)});
+        return void stars.openList({host:$('stars-list'),overlay:$('item-stars'),here:starsHere,show:(key,entry)=>showStar(key,entry)});
       }
       if(on===was)return;
       state.starsOn=on;stars?.listShown?.(on);
@@ -5279,8 +5282,8 @@
       if(again){again.disabled=!!state.reconnecting;again.dataset.attention=String(stale);text(again,state.reconnecting?'⟳ Reconnecting …':'⟳ Reconnect');}
       const button=$('history-follow');if(!button)return;
       latestBadge();
-      // ★ Starred's This conversation and This program follow the conversation on screen.
-      const here=conversationKey()+'\n'+sessionProgram();if(here!==state.starsHere){state.starsHere=here;globalThis.opcItemStars?.repaintList?.();}
+      // ★ Starred's This conversation (and the name under it) and This program follow the conversation on screen.
+      const here=Object.values(starsHere()).join('\n');if(here!==state.starsHere){state.starsHere=here;globalThis.opcItemStars?.repaintList?.();}
       // Following lit means pinned to the newest turn the server has: a view that stopped updating
       // (an expired handle, a refused read) never shows it, whatever the toggle was.
       button.setAttribute('aria-pressed',String(state.follow && !stale));

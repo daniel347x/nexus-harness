@@ -766,6 +766,15 @@ body.m-tune-open { overflow: hidden; }
 #m-starred .opc-stars-filter { flex: 1 1 120px; width: auto; min-height: 46px; }
 #m-starred .opc-stars-scopes button { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 5px 4px; font-size: 14.5px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
 #m-starred .opc-stars-scopes button[aria-checked="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
+/* This conversation names it on a very small second line (item-stars.js paintHere), within its own third of the switch:
+   the name's start gives way with an ellipsis, its last characters never do, so 248 never reads as 251. */
+#m-starred .opc-stars-scopes .opc-stars-scope-here { padding-block: 3px; line-height: 1.15; }
+#m-starred .opc-stars-scope-label { display: block; font-size: 13px; }
+#m-starred .opc-stars-scope-name { display: flex; justify-content: center; width: 0; min-width: 100%; margin-top: 1px; font-size: 10.5px; font-weight: 400; color: var(--dim); }
+#m-starred .opc-stars-scope-name[hidden] { display: none; }
+#m-starred .opc-stars-scopes button[aria-checked="true"] .opc-stars-scope-name { color: #c9d3e2; }
+#m-starred .opc-stars-scope-name-head { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; }
+#m-starred .opc-stars-scope-name-tail { flex: none; white-space: pre; }
 :is(#m-stars, #m-starred) .opc-stars-items { flex: 1 1 auto; min-height: 0; margin: 0; padding: 0 0 40px; list-style: none; display: flex; flex-direction: column; gap: 8px;
   overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; overflow-anchor: none; } /* paintList owns the reading anchor. */
 :is(#m-stars, #m-starred) .opc-stars-item { flex: none; padding: 8px 10px 10px; border: 1px solid var(--line); border-left: 4px solid #ffd75e; border-radius: 0 10px 10px 0; background: #1b212c; }
@@ -777,6 +786,11 @@ body.m-tune-open { overflow: hidden; }
 :is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-line { grid-area: 1 / 1; align-self: center; gap: 4px; }
 :is(#m-stars, #m-starred) .opc-stars-heading :is(.opc-stars-excerpt, .opc-stars-where) { grid-column: 1 / -1; }
 :is(#m-stars, #m-starred) .opc-stars-heading > .opc-stars-show { grid-area: 1 / 2; align-self: center; z-index: 1; min-height: 44px; padding-inline: 6px; white-space: nowrap; }
+/* The one-line top row has no room for the entry's ⋯: a press and hold on the head opens that same menu (item-stars.js
+   holdEntries), with no text selection or iOS callout for that press; once held, the entry lights until the lift. */
+:is(#m-stars, #m-starred) .opc-stars-heading > .opc-stars-entry-more { display: none; }
+:is(#m-stars, #m-starred) .opc-stars-head[data-stars-press] { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+:is(#m-stars, #m-starred) .opc-stars-item[data-held] { background: #26324a; }
 :is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-when { white-space: nowrap; }
 :is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-what { display: flex; align-items: baseline; gap: 3px; font-size: 13px; }
 :is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-speaker { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -803,7 +817,7 @@ body.m-tune-open { overflow: hidden; }
 :is(#m-stars, #m-starred) .opc-stars-menu:popover-open { display: flex; flex-direction: column; gap: 4px; }
 :is(#m-stars, #m-starred) .opc-stars-menu button { min-height: 44px; padding: 8px 12px; border: 0; background: transparent; text-align: left; }
 :is(#m-stars, #m-starred) .opc-stars-menu button:active { background: #2d3a4f; }
-:is(#m-stars, #m-starred) .opc-stars-menu .opc-stars-note-delete { color: #ffbdad; }
+:is(#m-stars, #m-starred) .opc-stars-menu :is(.opc-stars-note-delete, .opc-stars-menu-delete) { color: #ffbdad; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, with the tool view's reading blocks above), the
    toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
 :is(#m-stars, #m-starred) .opc-stars-reading { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-top: 8px; }
