@@ -12,7 +12,7 @@ Each label is one native Codex/ChatGPT enrolment, bound to the saved OpenCode cr
 `codex_home` is the directory Codex sees as CODEX_HOME, so that account's login is `<codex_home>/auth.json` and its
 refresh lock/journal/backup/recovery stay beside it. The usage cache is likewise per label
 ($XDG_STATE_HOME/opencode-companion/chatgpt-usage-<label hash>.json), so two accounts never show each other's stale reading.
-`opencode_credential_id` is the exact saved credential ID that `opencode auth switch openai ‹id›` takes; it is optional
+`opencode_credential_id` is the exact saved credential ID that `oc.sh chatgpt_accounts use LABEL` activates; it is optional
 (an entry without it can be read, but its active-account match stays unknown).
 
 The live active account is READ from OpenCode's public GET /api/integration list, never assumed: an integration's

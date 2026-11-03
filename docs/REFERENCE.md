@@ -27,6 +27,12 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
 - **Upgrade OpenCode:** `scripts/oc_upgrade.sh --check`, then without `--check` (`--rollback` undoes the last one).
 - **The Manager CLI runs through one launcher**, from any folder: `bash scripts/oc.sh ‹name› …` (`oc.sh view "[ap:PROG]"`
   is the boom; from a Windows shell, put `wsl` in front). The conductor's wrappers run in WSL. Every edit is committed and pushed.
+- **ChatGPT accounts:** `bash scripts/oc.sh chatgpt_accounts use LABEL` selects a label mapped in
+  `~/.config/opencode-companion/chatgpt-accounts.json`, waits for observed running/default/probe Location catalogs
+  and requires one exact Sol Fast `OK`. Failure restores and verifies the previous login, exiting nonzero.
+  `--timeout 30` bounds each catalog pass, `--probe-timeout 180` each probe; rollback has its own budgets.
+  `status --json` is catalog-only and read-only; `list --json` shows the public logins and mapping. No restart or
+  fleet halt, and no atomic guarantee for prepared requests or idle/new Locations. Details: [account switching](claude-headless-manager.md#one-weekly-watch-every-subscription).
 - **Workflowy daemon restarts:** the SDK and stdlib script clients negotiate invocation receipts during initialize.
   Refused requests retry automatically; a lost keyed reply is recovered under the same key, not executed again.
   Safe reads and job polls reopen their sessions. Older daemons remain usable without keys, including a fallback

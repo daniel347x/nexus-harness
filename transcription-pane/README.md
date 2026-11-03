@@ -3565,16 +3565,23 @@ including its proxy retries, keeps its old Authorization**; it has not migrated.
 confirmed stuck old-login request is a separate exact-session operator action (runbook [ap:D8NOYW]),
 not part of this switch.
 
-The pane strictly resolves the requested ID against fresh **saved OpenAI** entries, calls native
-`Credential.activate` once (`opencode auth switch openai EXACT_SAVED_ID` is the CLI equivalent),
-then verifies the actual active ID through public `GET /api/integration`. A 204 alone is not success.
-Pending, confirmed, failed, conflict/changed and uncertain outcomes stay visible. Lost replies and
-reloads **read the same caller-ID receipt**, never replay selection. A historical confirmed receipt
-does not move the active badge after a later CLI/device switch. If the active login changed since
-the view, no different selection is blindly replayed: review the fresh login and deliberately Switch
-again. Native activation has no compare-and-set/epoch, so an external CLI race cannot be atomically
-excluded; readback mismatch/unknown is reported, not called success. Failures never trigger a
-rollback selection or restart.
+The pane strictly resolves the requested ID against fresh **saved OpenAI** entries and uses the
+shared switch-and-prove operation (`bash scripts/oc.sh chatgpt_accounts use LABEL` for a mapped CLI label).
+It calls native `Credential.activate` once, then
+waits for the public available catalog in the service default, probe and running-session Locations
+observed before and after one low-effort exact-model `OK` turn; idle/new Locations are not certified.
+The named probe is deleted without a title turn; a cleanup failure names that probe, not a failed
+login, and does not undo a working selection. Confirmed means that catalog and exact-model proof,
+not a selection readback or a 204. When a change fails verification it activates the previous saved
+login again and verifies it the same way, then reports a verified restoration or an unverified
+outcome with the actual active login; a failure on the already-active login restores nothing. There
+is no automatic replay and no restart. Pending, confirmed, failed, conflict/changed and uncertain
+outcomes stay visible. Lost replies and reloads **read the same caller-ID receipt**, never replay
+selection. A historical confirmed receipt does not move the active badge after a later CLI/device
+switch. If the active login changed since the view, no different selection is blindly replayed:
+review the fresh login and deliberately Switch again. Native activation has no compare-and-set/epoch,
+so an external CLI race cannot be atomically excluded; an observed third-party selection is reported
+and left alone.
 
 #### One-time operator enrollment (not performed by the app)
 
@@ -3597,8 +3604,10 @@ opencode auth list --format json                                    # public lab
 ```
 
 The full procedure and its failure cases: Workflowy runbook [ap:D8NOYW] § *ChatGPT accounts*.
-After any switch, send one short GPT turn and switch straight back if it fails: nothing checks a
-login's usability before activating it yet.
+For a Manager or scripted switch use `bash scripts/oc.sh chatgpt_accounts use ‹label›`: it
+activates the mapped login, waits for the observed catalogs, requires one exact
+`openai/gpt-6.1-sol-fast` `OK` turn and activates the previous login again, verified, on failure;
+`chatgpt_accounts status` reads catalog readiness only, with no model turn and no switch.
 
 Keep the first login saved—no logout or credential copying. There is no `--label` login flag; native
 labels may be `OpenAI`, `OpenAI 2`, etc. Enrollment can select the newly created login, so reread the

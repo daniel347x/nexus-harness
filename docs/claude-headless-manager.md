@@ -417,15 +417,31 @@ and [ap:PMY39V] (ChatGPT). One background timer, judged cadence and remaining-ro
 recommendations are not hard thresholds. A Claude default switch uses
 `bash scripts/oc.sh claude_accounts use LABEL --json` in the same turn; keep timers, doorbells
 and healthy programs running and watch every account still in use.
-A GPT switch is `opencode auth switch openai LABEL_OR_CREDENTIAL_ID`: no OpenCode restart,
-normally no program halt. Each new model/context resolution reads the active credential,
+A GPT switch is `bash scripts/oc.sh chatgpt_accounts use LABEL`: it resolves the label through
+`~/.config/opencode-companion/chatgpt-accounts.json`, activates that saved login once, waits for the
+public available catalog to report `openai/gpt-6.1-sol-fast` in the service default Location, the
+probe folder (`/tmp`, or `--directory PATH`) and every running session's Location, then requires one
+low-effort exact-model `OK` turn through the live service and proxy. The named probe session is
+deleted and no title turn runs; a cleanup failure names only that probe for removal and does not
+undo a working login. Idle or newly opened Locations are not certified. Success reports
+`LABEL ready: openai/gpt-6.1-sol-fast answered OK;
+catalogs ready in N observed Locations (not an atomic fleet switch)`; any quota line it adds is a
+cached historical reading (`oc.sh usage --provider chatgpt` reads fresh). If an activation fails
+verification it activates the previous saved login again and verifies catalogs and that same model
+turn there, exiting nonzero even when the restore verified; it reports an unverified restore, and
+leaves a third-party selection it observed alone. `--timeout` (30 s) bounds each catalog settlement
+pass, `--probe-timeout` (180 s) each probe, and the switch-back verification gets its own same
+budgets; `--json` prints the record.
+`chatgpt_accounts status [--timeout N] [--directory PATH] [--json]` is a read-only catalog check of
+the active login (no switch, no model turn) and is not proof of a usable login. There is no OpenCode
+restart and normally no program halt. Each new model/context resolution reads the active credential,
 including within a running GPT turn; prepared/in-flight requests can keep their captured login.
 Account/routing overlays reload asynchronously, so this is not an atomic overlap guarantee
-(v2.0.24 source check [ap:J9DFW6], not live-wire proof). A genuine usage-limit request stuck in proxy backoff (30 minutes, up to
-2.5 hours with Retry-After) needs a targeted stop/interrupt and same-piece reconciliation, not
-a fleet restart. `oc.sh seat info ses_ID` shows backoff and the last API error; the procedure
-names the exact interrupt/resume path. Healthy work on either provider is not stopped for the
-other provider's switch.
+(v2.0.24 source check [ap:J9DFW6], not live-wire proof). A genuine usage-limit request stuck in
+proxy backoff (30 minutes, up to 2.5 hours with Retry-After) needs a targeted stop/interrupt and
+same-piece reconciliation, not a fleet restart. `oc.sh seat info ses_ID` shows backoff and the last
+API error; the procedure names the exact interrupt/resume path. Healthy work on either provider is
+not stopped for the other provider's switch.
 
 ChatGPT quota reads need independent file-backed Codex logins, not copied OpenCode tokens.
 Map labels in `~/.config/opencode-companion/chatgpt-accounts.json`:
@@ -444,7 +460,8 @@ are enrolled once with Sign in with ChatGPT, each extra one through a private st
 Workflowy runbook [ap:D8NOYW] § *ChatGPT accounts*); `opencode auth list --format json`
 shows their saved IDs. The binding is operator-supplied, not a token-identity comparison.
 `oc.sh usage --provider chatgpt --list-accounts --json` shows configured entries and actual
-active OpenCode ID from the secret-free integration API. `--provider chatgpt --json` reads
+active OpenCode ID from the secret-free integration API. `chatgpt_accounts list --json` shows the
+saved native logins beside that label mapping. `--provider chatgpt --json` reads
 that active binding; add `--account work` for the other quota. Existing `--account work` alone
 still means Claude. Per-home renewal state and account/binding-specific caches never pool
 credentials or stale readings. Missing/unmapped/unreachable active status stays UNKNOWN.

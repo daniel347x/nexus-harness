@@ -31,7 +31,7 @@ class ReadinessError(RuntimeError):
 
 
 class SelectionChanged(ReadinessError):
-    """Another native caller changed selection; never label its turn as our proof."""
+    """Selection does not match the requested login; never label another login as our proof."""
 
 
 def positive_seconds(value):
@@ -162,10 +162,10 @@ class ChatGptReadiness:
     #   id=chatgpt-ready@probe,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Runs one named low-effort exact Sol Fast turn through the live service/proxy; requires successful idle plus exact OK and matching model with no tools/errors. Deletes only its own known probe session on every exit.,
+    #   comment=Runs one named low-effort exact Sol Fast turn through the live service/proxy; requires successful idle plus exact OK and matching model with no tools/errors. Attempts exact owned-session deletion on every exit and reports cleanup failure without undoing a working login.,
     # ]
     def probe(self, credential_id):
-        """One explicit model, one prompt, no title-generation turn, no retained probe history."""
+        """One named model/prompt, no title turn; returns a cleanup warning if deletion fails."""
         deadline = self.clock() + self.probe_timeout
         stage = f"the exact-model probe did not finish within {self.probe_timeout:g} s"
         # Native session IDs accept a ses_ prefix and alphanumerics. A caller-known ID
@@ -173,6 +173,7 @@ class ChatGptReadiness:
         sid = "ses_" + uuid.uuid4().hex
         path = "/api/session/" + sid
         problem = None
+        cleanup_warning = None
         try:
             self._active(credential_id, deadline, stage)
             session = self.call("POST", "/api/session", {
@@ -220,24 +221,28 @@ class ChatGptReadiness:
                 self.call("DELETE", path, timeout=5)
             except oc_client.OpenCodeError as error:
                 if error.status != 404:
-                    problem = ReadinessError(f"probe cleanup failed; remove only {sid}; login not certified")
+                    cleanup_warning = f"Probe cleanup failed; remove only {sid}."
             except Exception:
-                problem = ReadinessError(f"probe cleanup unavailable; remove only {sid}; login not certified")
+                cleanup_warning = f"Probe cleanup unavailable; remove only {sid}."
         if problem:
+            if cleanup_warning:
+                raise ReadinessError(f"{problem}; {cleanup_warning}")
             raise problem
+        return cleanup_warning
 
     def verify(self, credential_id, *, probe=True):
         deadline = self.clock() + self.timeout
         directories = self._locations(deadline)
         self.wait_catalogs(credential_id, directories, deadline)
+        cleanup_warning = None
         if probe:
-            self.probe(credential_id)
+            cleanup_warning = self.probe(credential_id)
             # Recheck after the turn, including Locations whose workers started while we waited.
             deadline = self.clock() + self.timeout
             directories = sorted(set(directories) | set(self._locations(deadline)))
             self.wait_catalogs(credential_id, directories, deadline)
         return {"credential_id": credential_id, "model": MODEL_NAME, "answer": "OK" if probe else None,
-                "locations": directories, "scope": SCOPE, "probed": probe}
+                "locations": directories, "scope": SCOPE, "probed": probe, "cleanupWarning": cleanup_warning}
 
     def check(self):
         """Read-only catalog check. Never claims a successful login turn without executing one."""
@@ -284,7 +289,8 @@ class ChatGptReadiness:
                 proof = self.verify_login(credential_id)
                 return {"ok": True, "phase": "confirmed", "attempted": attempted,
                         "fromCredentialId": old_id, "label": label, "proof": proof, "nativeProblem": native_problem,
-                        "detail": f"{label} ready: {MODEL_NAME} answered OK; catalogs ready in {len(proof['locations'])} observed Locations (not an atomic fleet switch)."}
+                        "detail": f"{label} ready: {MODEL_NAME} answered OK; catalogs ready in {len(proof['locations'])} observed Locations (not an atomic fleet switch)." +
+                                  (" " + proof['cleanupWarning'] if proof.get('cleanupWarning') else "")}
             except (Exception, KeyboardInterrupt) as error:
                 reason = (str(error) if isinstance(error, ReadinessError) else
                           "interrupted" if isinstance(error, KeyboardInterrupt) else
@@ -297,7 +303,10 @@ class ChatGptReadiness:
             if not attempted:
                 return {**result, "detail": prefix + "; it was already active, so no other login was restored."}
             try:
-                current = self.inventory()["active"]
+                try:
+                    current = self.inventory()["active"]
+                except Exception:
+                    current = {"known": False}
                 if current.get("known") and current["credential_id"] not in (old_id, credential_id):
                     return {**result, "phase": "changed", "detail": prefix +
                             "; another native caller selected a different login; that selection was left alone."}
@@ -309,7 +318,8 @@ class ChatGptReadiness:
                 self._active(old_id)
                 proof = self.verify_login(old_id)
                 return {**result, "restored": True, "rollbackProof": proof,
-                        "detail": prefix + f"; switched back to {old_label}, which answered OK."}
+                        "detail": prefix + f"; switched back to {old_label}, which answered OK." +
+                                  (" " + proof['cleanupWarning'] if proof.get('cleanupWarning') else "")}
             except Exception as error:
                 reason = str(error) if isinstance(error, ReadinessError) else accounts._error_name(error)
                 try:

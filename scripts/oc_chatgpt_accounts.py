@@ -19,7 +19,7 @@ def cached_quota(account):
                    if isinstance(w.get("percent"), (int, float))]
         observed = datetime.fromtimestamp(saved["observed_at"]).astimezone().strftime("%Y-%m-%d %H:%M %Z")
         return f" Cached quota ({observed}, historical): {', '.join(windows)}." if windows else ""
-    except (OSError, ValueError, TypeError, KeyError):
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         return ""
 
 

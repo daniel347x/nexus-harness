@@ -231,13 +231,30 @@ def test_wrong_model_or_unfinished_answer_cannot_certify_login(rig):
     assert not result["ok"] and result["restored"]
 
 
-def test_cleanup_failure_names_only_owned_probe_and_does_not_certify(rig):
+def test_cleanup_failure_is_reported_but_does_not_undo_a_working_login(rig):
     native, checker = rig
     native.cleanup_fails = True
     result = checker.use("cred_personal")
-    assert not result["ok"] and result["restored"] is False
-    assert "probe cleanup" in result["detail"] and "SECRET" not in json.dumps(result)
-    assert len(native.sessions) == 2
+    assert result["ok"] and native.activations == ['cred_personal']
+    assert "Probe cleanup" in result["detail"] and "SECRET" not in json.dumps(result)
+    assert len(native.sessions) == 1
+
+
+@pytest.mark.parametrize('failed_call', ['create', 'prompt'])
+def test_lost_probe_admission_reply_cleans_only_known_session_and_restores(rig, failed_call):
+    native, checker = rig
+    call = native.call
+    def lost_reply(method, route, body=None, timeout=10):
+        result = call(method, route, body, timeout)
+        target = '/api/session' if failed_call == 'create' else '/prompt'
+        if method == 'POST' and (route == target or route.endswith(target)) and native.active == 'cred_personal':
+            raise TimeoutError('SECRET response and headers')
+        return result
+    checker.call = lost_reply
+    result = checker.use('cred_personal')
+    assert not result['ok'] and result['restored'] and native.sessions == {}
+    assert native.activations == ['cred_personal', 'cred_work']
+    assert 'SECRET' not in json.dumps(result)
 
 
 def test_preflight_and_expected_active_do_not_switch_unresolved_intents(rig):
