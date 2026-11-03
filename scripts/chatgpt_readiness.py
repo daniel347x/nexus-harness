@@ -87,14 +87,14 @@ class ChatGptReadiness:
             raise ReadinessError(stage)
         return min(5.0, left)
 
-    def _active(self, credential_id=None, deadline=None):
-        native = (accounts.native_inventory(get=self._get, timeout=self._remaining(deadline, "catalog timeout"))
+    def _active(self, credential_id=None, deadline=None, stage="active-login read timed out"):
+        native = (accounts.native_inventory(get=self._get, timeout=self._remaining(deadline, stage))
                   if deadline is not None and self.injected_inventory is None else self.inventory())
         active = native["active"]
         if not active.get("known"):
             raise ReadinessError("active login could not be read")
         if credential_id is not None and active["credential_id"] != credential_id:
-            raise SelectionChanged("the active login changed outside this operation")
+            raise SelectionChanged("the requested login is not currently active")
         return active
 
     def _locations(self, deadline):
@@ -132,7 +132,7 @@ class ChatGptReadiness:
         stage = f"catalogs did not become ready within {self.timeout:g} s"
         pending = list(directories)
         while True:
-            self._active(credential_id, deadline)
+            self._active(credential_id, deadline, stage)
             pending = []
             for directory in directories:
                 try:
@@ -148,7 +148,7 @@ class ChatGptReadiness:
                 except Exception:
                     # A transient service/read failure is not readiness. Bound the next read by the SAME deadline.
                     pending.append(directory)
-            self._active(credential_id, deadline)
+            self._active(credential_id, deadline, stage)
             if not pending:
                 return
             self.sleep(min(0.5, self._remaining(deadline, stage)))
@@ -169,7 +169,7 @@ class ChatGptReadiness:
         path = "/api/session/" + sid
         problem = None
         try:
-            self._active(credential_id, deadline)
+            self._active(credential_id, deadline, stage)
             session = self.call("POST", "/api/session", {
                 "id": sid, "title": "ChatGPT account readiness probe", "agent": "build",
                 "model": MODEL, "location": {"directory": self.directory},
@@ -180,7 +180,7 @@ class ChatGptReadiness:
             self.call("POST", path + "/prompt", {"text": "Reply with exactly: OK"},
                       timeout=self._remaining(deadline, stage))
             while True:
-                self._active(credential_id, deadline)
+                self._active(credential_id, deadline, stage)
                 session = self._get(path, timeout=self._remaining(deadline, stage))
                 outcome = session.get("outcome")
                 if outcome in ("failed", "interrupted"):
@@ -204,7 +204,7 @@ class ChatGptReadiness:
                     or answer.get("error") or answer.get("finish") != "stop"
                     or any(c.get("type") == "tool" for c in content) or text.strip() != "OK"):
                 raise ReadinessError("the exact-model probe did not answer exactly OK successfully")
-            self._active(credential_id, deadline)
+            self._active(credential_id, deadline, stage)
         except (Exception, KeyboardInterrupt) as error:
             problem = error if isinstance(error, ReadinessError) else ReadinessError(
                 "probe interrupted" if isinstance(error, KeyboardInterrupt) else
@@ -254,7 +254,7 @@ class ChatGptReadiness:
             target = next((row for row in native["accounts"] if row["id"] == credential_id), None)
             if not native["available"] or target is None:
                 return {"ok": False, "phase": "failed", "attempted": False,
-                        "detail": "That credential is no longer a saved OpenAI connection; nothing was selected."}
+                        "detail": (native.get("error") or "That credential is no longer a saved OpenAI connection") + "; nothing was selected."}
             if not previous.get("known"):
                 return {"ok": False, "phase": "failed", "attempted": False,
                         "detail": "The current login could not be read, so switch-back cannot be retained; nothing was selected."}
@@ -286,6 +286,8 @@ class ChatGptReadiness:
                           "verification failed (" + accounts._error_name(error) + ")")
             result = {"ok": False, "phase": "failed", "attempted": attempted,
                       "fromCredentialId": old_id, "nativeProblem": native_problem, "error": reason}
+            if native_problem:
+                reason = f"native activation returned {native_problem}; {reason}"
             prefix = f"{label}'s login was not verified: {reason}"
             if not attempted:
                 return {**result, "detail": prefix + "; it was already active, so no other login was restored."}
@@ -310,7 +312,8 @@ class ChatGptReadiness:
                 except Exception:
                     active = {"known": False, "credential_id": None, "credential_label": None}
                 who = self._label(active.get("credential_id"), active.get("credential_label") or "unknown")
-                return {**result, "restored": False, "activeAtFinish": active,
+                return {**result, "phase": "failed" if active.get("known") else "uncertain",
+                        "restored": False, "activeAtFinish": active,
                         "detail": prefix + f"; switch-back to {old_label} was NOT verified ({reason}); active login: {who}."}
 
     @staticmethod

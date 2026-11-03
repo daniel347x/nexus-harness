@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / 'transcription-pane'), str(ROOT / 'scripts')]
 import chatgpt_accounts as ca
 import chatgpt_switch as cs
+from chatgpt_readiness import ReadinessError
 from claude_reader import ReaderError
 import oc_client
 import server
@@ -243,6 +244,47 @@ def test_already_active_is_confirmed_without_a_native_post(rig):
     assert rig.proofs == ['cred_a']
 
 
+def test_app_confirmation_waits_for_shared_readiness_and_failure_verifies_switch_back(rig):
+    proofs = []
+    def verify(key):
+        assert rig.receipt('ready-proof')['phase'] == 'attempting'
+        proofs.append(key)
+        if key == 'cred_b':
+            raise ReadinessError('catalogs did not become ready within 30 s')
+        return {'locations': ['/tmp'], 'probed': True, 'answer': 'OK'}
+    switch = rig.new(verify=verify)
+    switch.switch('cred_b', 'ready-proof', 'cred_a')
+    rig.finish()
+    done = switch.status('ready-proof')['operation']
+    assert done['phase'] == 'failed' and done['restored'] and done['rollbackProof']['answer'] == 'OK'
+    assert 'switched back to Personal, which answered OK' in done['detail']
+    assert proofs == ['cred_b', 'cred_a'] and rig.native.activations == ['cred_b', 'cred_a']
+    switch.switch('cred_b', 'ready-proof', 'cred_a')
+    assert rig.jobs == [], 'a read/repeated request cannot replay a failed switch or its rollback'
+
+
+def test_app_reports_when_shared_rollback_cannot_be_verified(rig):
+    def verify(key):
+        raise ReadinessError('the exact-model probe failed')
+    switch = rig.new(verify=verify)
+    switch.switch('cred_b', 'bad-proof', 'cred_a')
+    rig.finish()
+    done = switch.status('bad-proof')['operation']
+    assert done['phase'] == 'failed' and done['restored'] is False
+    assert 'NOT verified' in done['detail'] and rig.native.selected == 'cred_a'
+
+
+def test_app_already_active_still_must_answer_ok_to_be_confirmed(rig):
+    def verify(key):
+        raise ReadinessError('the exact-model probe failed')
+    switch = rig.new(verify=verify)
+    switch.switch('cred_a', 'already-bad', 'cred_a')
+    rig.finish()
+    done = switch.status('already-bad')['operation']
+    assert done['phase'] == 'failed' and done['attempted'] is False
+    assert not rig.native.activations
+
+
 def test_inventory_is_rechecked_immediately_before_activation(rig):
     rig.switch.switch('cred_b', 'removed-target', 'cred_a')
     rig.native.saved = [item for item in rig.native.saved if item[0] != 'cred_b']
@@ -352,7 +394,7 @@ def test_abandoned_durable_intents_recover_as_uncertain_without_replay(rig, phas
 
 
 @pytest.mark.parametrize('mode, expected_phase', [
-    ('external-change', 'changed'), ('no-selection', 'changed'),
+    ('external-change', 'changed'), ('no-selection', 'failed'),
     ('transport-failure', 'failed'), ('reply-lost-after-selection', 'confirmed'),
     ('readback-unknown', 'uncertain'), ('readback-exception', 'uncertain'),
 ])
@@ -388,10 +430,11 @@ def test_native_outcomes_use_public_readback_not_the_transport_reply(rig, mode, 
     rig.native.selected = 'cred_b'
     assert rig.new().status('outcome')['operation'] == done, 'fresh truth cannot rewrite a terminal receipt'
     assert rig.new().switch('cred_b', 'outcome', 'cred_a')[0]['operation'] == done
-    assert rig.native.activations == ['cred_b'] and rig.jobs == []
+    expected_calls = ['cred_b'] if mode in ('external-change', 'reply-lost-after-selection') else ['cred_b', 'cred_a']
+    assert rig.native.activations == expected_calls and rig.jobs == []
 
 
-def test_a_readback_that_raises_outside_the_inventory_adapter_is_also_uncertain(rig):
+def test_a_readback_that_raises_is_a_failed_switch_with_verified_restoration(rig):
     reads = []
 
     def inventory():
@@ -404,8 +447,8 @@ def test_a_readback_that_raises_outside_the_inventory_adapter_is_also_uncertain(
     switch.switch('cred_b', 'raised-readback', 'cred_a')
     rig.finish()
     done = switch.status('raised-readback')['operation']
-    assert done['phase'] == 'uncertain' and done['attempted'] is True
-    assert 'SECRET' not in json.dumps(done) and rig.native.activations == ['cred_b']
+    assert done['phase'] == 'failed' and done['attempted'] is True and done['restored']
+    assert 'SECRET' not in json.dumps(done) and rig.native.activations == ['cred_b', 'cred_a']
 
 
 def test_unavailable_preflight_fails_without_trying_and_a_repeat_does_not_retry(rig):
