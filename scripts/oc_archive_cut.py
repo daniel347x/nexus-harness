@@ -7,7 +7,7 @@ import asyncio
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sys
 import tempfile
@@ -16,6 +16,7 @@ import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
 from oc_archive_inventory import (HANDLE_RE, TARGET_FIELDS, HandleIndex, decode_cut_state, decode_record,
                                   handle_tokens, inventory_row, parent_cycles, subtree_ids)
+from oc_archive_inventory import inventory_from_snapshot
 
 
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
@@ -316,11 +317,38 @@ def plan_cut(root, rows, interface, state, finished=False):
                           "reasons": list(dict.fromkeys(m["reason"] for m in why)), "keeps": why,
                           "extent": "subtree" if any(m["extent"] == "subtree" for m in marks[identifier]) else "connective"})
             stack.extend(reversed(children.get(identifier, [])))
+    summary = {"eligible": {"nodes": 0, "bytes": 0, "by_reason": {}}, "kept": {"nodes": 0, "bytes": 0, "by_reason": {}}}
+    priorities = ("keep_writable", "in_flight", "fixture", "SkyView", "MasterSpec", "Brief", "active_scope_explicit",
+                  "active_scope_terminal", "keep_writable_unavailable", "note_not_read", "placement_fixture",
+                  "active_scope_enclosing", "active_scope_support", "program_root", "later_edit_after_close", "connective_path", "close_evidence_missing")
+    for kind, entries in (("eligible", moves), ("kept", stays)):
+        for entry in entries:
+            reason = entry["close"]["kind"] if kind == "eligible" else next((r for r in priorities if r in entry["reasons"]), entry["reasons"][0])
+            entry["accounting_reason"] = reason
+            total = summary[kind]
+            bucket = total["by_reason"].setdefault(reason, {"nodes": 0, "bytes": 0})
+            for target in (total, bucket):
+                target["nodes"] += entry["nodes"]
+                target["bytes"] += entry["bytes"]
     return {"written": (keep or {}).get("written"), "closed": (keep or {}).get("closed"), "keep_source": decoded["keep_source"],
             "number": int(newest.get("number") or 0), "program": [e for e in moves if e["level"] == "program"],
             "working": [e for e in moves if e["level"] == "Working notes"], "stays": stays,
             "scope_key": scope_key, "scope_value": scope_value, "scope_entries": scope_rows, "in_flight_rows": in_flight_rows,
-            "tokens_read": tokens_read, "closures": closures, "warnings": list(dict.fromkeys(warnings))}
+            "tokens_read": tokens_read, "closures": closures, "summary": summary, "warnings": list(dict.fromkeys(warnings))}
+
+
+def plan_from_snapshot(snapshot, program, dock_tags):
+    """Offline entry through the same row interface and planner as the live path."""
+    inventory = inventory_from_snapshot(snapshot, program, dock_tags)
+    root, rows = inventory["root"], inventory["rows"]
+    interface = decode_record(root.get("note"), "program_interface") or {}
+    state_rows = [r for r in rows if r.get("parent_id") == root["id"] and decode_record(r.get("note"), "conductor_state") is not None]
+    state = decode_record(state_rows[0]["note"], "conductor_state") if state_rows else None
+    output = plan_cut(root, rows, interface, state)
+    output["warnings"] = list(dict.fromkeys(inventory["warnings"] + output["warnings"]))
+    output["snapshot_timestamp"] = inventory["snapshot_timestamp"]
+    output["state_records"] = [{"id": r["id"], "name": r["name"]} for r in state_rows]
+    return output
 
 
 def label(row):
@@ -335,7 +363,12 @@ def size_text(n):
 
 
 def print_plan(plan, list_all=False):
-    print(f"keep_writable.written: {plan['written']}\nclosed: {plan['closed']}")
+    print(f"keep_writable.written: {plan['written']}\nclosed: {plan['closed']}\nkeep source: {plan.get('keep_source')}")
+    print(f"live scope field: {plan.get('scope_key')} = {plan.get('scope_value')!r}")
+    for kind, totals in plan["summary"].items():
+        print(f"{kind.upper()}: {totals['nodes']} nodes, {totals['bytes']} B ({totals['bytes'] / 1_000_000:.6f} MB)")
+        for reason, bucket in totals["by_reason"].items():
+            print(f"  {reason}: {bucket['nodes']} nodes, {bucket['bytes']} B ({bucket['bytes'] / 1_000_000:.6f} MB)")
     for key, name in (("program", "program"), ("working", "Working notes")):
         entries = plan[key]
         print(f"MOVE ({name}): {len(entries)} subtrees, {sum(e['nodes'] for e in entries)} nodes, "
@@ -347,7 +380,8 @@ def print_plan(plan, list_all=False):
             print("  (--list for every title)")
     print("STAYS:")
     for e in plan["stays"]:
-        print(f"  ({e['level']}) {label(e['row'])} · {size_text(e['bytes'])} — " + "; ".join(e["reasons"]))
+        details = "; ".join(f"{k['reason']} [{k['extent']}, source {k['source']}]" for k in e["keeps"])
+        print(f"  {label(e['row'])} · {e['bytes']} B · {e['extent']} — " + details)
     for warning in plan["warnings"]:
         print("WARN: " + warning)
 
@@ -369,7 +403,7 @@ async def peek(wf, handle, recursive=False):
 #   id=oc-archive-cut@read_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads today's live dock inventory and source-aware state handles; note evidence absent from this legacy route remains unread until the scoped reader upgrade.,
+#   comment=Reads today's live dock inventory configured Dock vocabulary and source-aware state handles; missing or malformed state is reported by the planner and unread notes stay until the scoped reader upgrade.,
 # ]
 async def read_program(wf, program):
     """Legacy live transport retained for Leg 2; decode state without losing handles."""
@@ -378,23 +412,14 @@ async def read_program(wf, program):
     root = {**ancestry["rows"][-1], "uuid": ancestry["rows"][-1]["id"]}
     parent = ancestry["rows"][-2]
     inventory = await peek(wf, program, recursive=True)
-    rows = inventory["rows"]
+    config = json.loads(await wf.call("system", "config.get", {}))
+    rows = [inventory_row(r, i, config["anchor_dock_tags"]) for i, r in enumerate(inventory["rows"])]
     state_row = next((r for r in rows if r["parent_id"] == root["uuid"] and title(r).startswith("⚙️ ConductorState")), None)
-    if state_row is None:
-        raise ValueError("no ConductorState under program root; no archive cut")
-    _, state_note = await wf.read_note(state_row["uuid"])
-    block = extract_yaml_block(state_note, "conductor_state")
-    if block is None and "conductor_state:" in state_note:
-        try:
-            import yaml
-            body = re.search(r"```ya?ml\n(.*?)```", state_note, re.S)
-            yaml.safe_load(body.group(1) if body else state_note)
-            detail = "no conductor_state block found"
-        except Exception as error:  # the parse error says where: line and column
-            detail = " ".join(str(error).split())[:300]
-        raise ValueError(f"ConductorState {label(state_row)}: its conductor_state YAML does not parse ({detail}); "
-                         "ask the Conductor to fix it at its next state write")
-    state = decode_record(state_note, "conductor_state") or {}
+    state_note = None
+    if state_row is not None:
+        _, state_note = await wf.read_note(state_row["uuid"])
+        state_row["note"] = state_note
+    state = decode_record(state_note, "conductor_state")
     interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
     return root, parent, rows, interface, state
 
@@ -480,6 +505,12 @@ def print_next_calls(root, dock_id, name, number):
 
 
 async def run(args):
+    if getattr(args, "snapshot", None):
+        snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
+        plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or ["#wfy-ns", "#mealplan-docks"])
+        print_plan(plan, args.list)
+        print("OFFLINE DRY RUN: snapshot only; nothing written.")
+        return 0
     async with Workflowy() as wf:
         root, parent, rows, interface, state = await read_program(wf, args.program)
         plan = plan_cut(root, rows, interface, state, finished=args.finished)
@@ -502,12 +533,15 @@ async def run(args):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans a two-level whole-subtree earlier-record cut from ConductorState; open scopes stay; --apply moves sequentially and prints export steps without exporting or deleting, the export's output_file in the Manager Library's workflowy/ folder (settings library_dir); --move-root-to then moves the slimmed root (e.g. into the current Manager Session); --finished cuts a program no Conductor will run again as if an empty keep_writable were written now.,
+#   comment=Previews maximal closed-piece cuts from inventory rows or an offline snapshot; hard keeps and live scope extents win over local close lineages; --apply retains sequential governed moves and Manager export instructions without exporting deleting or editing state.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("program")
-    parser.add_argument("--apply", action="store_true", help="move the planned subtrees (default: dry run)")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--apply", action="store_true", help="move the planned subtrees (default: dry run)")
+    source.add_argument("--snapshot", metavar="FILE", help="offline dry run from a frozen nodes-export snapshot; no daemon connection")
+    parser.add_argument("--dock-tags", action="append", help="offline Dock base vocabulary (repeatable); defaults to wfy-ns and mealplan-docks")
     parser.add_argument("--list", action="store_true", help="list every Working-notes title to move")
     parser.add_argument("--move-root-to", metavar="HANDLE",
                         help="after the cut, move the slimmed program root under this node (e.g. the current Manager "
