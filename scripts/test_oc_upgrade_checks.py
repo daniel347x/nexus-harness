@@ -46,7 +46,11 @@ ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/s
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
               "ai/src/route/client.ts", "ai/src/effort-updates.ts", "ai/src/protocols/openai-responses.ts",
-                "ai/src/protocols/open-responses.ts", "core/src/session/execution/restart.ts", "server/src/process.ts")
+                "ai/src/protocols/open-responses.ts", "core/src/session/execution/restart.ts", "server/src/process.ts",
+              "schema/src/session-event.ts", "schema/src/session-message.ts", "schema/src/event.ts", "schema/src/event-manifest.ts",
+              "core/src/session/runner/step.ts", "core/src/session/runner/publish-llm-event.ts",
+              "core/src/session/message-updater.ts", "core/src/session/execution.ts", "core/src/bus.ts", "core/src/plugin/host.ts",
+              "plugin/src/promise/event.ts", "plugin/src/promise/plugin.ts", "plugin/src/promise/adapter.ts")
 
 # Minimal witnesses for the pre-existing (pre-§9) checks, so a bash-level green run exercises the real script.
 PREEXISTING_WITNESSES = {
@@ -332,7 +336,7 @@ def test_affinity_relocated_after_prepare_is_not_request_path_use(tmp_path):
     assert "inside named" in output
 
 
-@pytest.mark.parametrize("mutation", ["readonly-baseURL", "missing-response-agent", "missing-response-model"])
+@pytest.mark.parametrize("mutation", ["readonly-baseURL", "missing-request-agent", "missing-request-model"])
 def test_up10_checks_each_consumed_hook_shape_not_echoes_in_other_interfaces(tmp_path, mutation):
     packages = copy_fixture(tmp_path / "candidate")
     path = packages / "plugin/src/promise/session.ts"
@@ -340,7 +344,7 @@ def test_up10_checks_each_consumed_hook_shape_not_echoes_in_other_interfaces(tmp
     if mutation == "readonly-baseURL":
         text = text.replace("  baseURL?: string", "  readonly baseURL?: string", 1)
     else:
-        at = text.index("export interface SessionHttpResponse")
+        at = text.index("export interface SessionModelRequest")
         before, body = text[:at], text[at:]
         field = "agent: Agent.ID" if mutation.endswith("agent") else "model: Model.Ref"
         assert f"  readonly {field}" in body
@@ -348,6 +352,66 @@ def test_up10_checks_each_consumed_hook_shape_not_echoes_in_other_interfaces(tmp
     path.write_text(text)
     output = run_checker(packages).stdout
     assert row_marks(output)["UP-10"] == "❌", output
+
+
+def test_retired_usage_tap_has_no_replaceable_http_response_dependency(tmp_path):
+    packages = mutated_source(tmp_path, "plugin/src/promise/session.ts", "  response: Response", "  readonly response: Response")
+    output = run_checker(packages).stdout
+    assert failure_count(output) == 0, output
+    assert "must stay replaceable" not in output
+
+
+@pytest.mark.parametrize("rel,old,new", [
+    ("core/src/session/model-request.ts", 'headers: { ...base.http?.headers },', 'headers: {},'),
+    ("core/src/session/model-request.ts", 'const hasHttpHooks =\n', 'const hasHttpHooks =\n        (yield* hooks.has("session", "model.request", model.ref.providerID)) ||\n'),
+    ("schema/src/session-event.ts", 'type: "session.step.streamed",\n    ...options,\n    schema: {\n      ...Base,\n      assistantMessageID: SessionMessage.ID,',
+     'type: "session.step.streamed",\n    ...options,\n    schema: {\n      ...Base,'),
+    ("schema/src/session-event.ts", 'type: "session.tool.input.started",\n      ...options,\n      schema: {\n        ...ToolBase,',
+     'type: "session.tool.input.started",\n      ...options,\n      schema: {'),
+    ("schema/src/session-event.ts", 'type: "session.execution.succeeded", ...options, schema: Base', 'type: "session.execution.succeeded", ...options, schema: {}'),
+    ("schema/src/session-event.ts", 'schema: { ...Base, error: SessionError.Error }', 'schema: { error: SessionError.Error }'),
+    ("schema/src/session-event.ts", 'reason: Schema.Literals(["user", "shutdown", "superseded", "inactivity"])', 'reason: Schema.String'),
+    ("schema/src/event.ts", 'created: Schema.Finite,', 'created: Schema.String,'),
+    ("core/src/bus.ts", 'created: yield* Clock.currentTimeMillis,', 'created: 0,'),
+    ("core/src/session/execution.ts", 'SessionEvent.Execution.Succeeded, { sessionID },', 'SessionEvent.Execution.Succeeded, {},'),
+    ("core/src/session/execution.ts", '{ sessionID, reason: outcome.reason }', '{ reason: outcome.reason }'),
+    ("core/src/session/execution.ts", '                sessionID,\n', ''),
+    ("core/src/session/runner/publish-llm-event.ts", 'SessionEvent.Step.Started, {\n      sessionID: input.sessionID,', 'SessionEvent.Step.Started, {'),
+    ("core/src/session/runner/publish-llm-event.ts", 'executed: tool.providerExecuted,\n          state: providerState(event.providerMetadata),', 'executed: tool.providerExecuted,'),
+    ("core/src/session/runner/publish-llm-event.ts", 'id: event.id,\n          input: asRecord(event.input),', 'id: assistantMessageID,\n          input: asRecord(event.input),'),
+    ("core/src/session/runner/step.ts", 'if (!overflowFailure && publisher.hasStarted()) yield* publisher.streamed()', 'if (!overflowFailure && publisher.hasStarted()) yield* Effect.void'),
+    ("core/src/session/message-updater.ts", 'draft.time.streamed = created', 'draft.time.created = created'),
+    ("schema/src/session-message.ts", 'streamed: DateTimeUtcFromMillis.pipe(optional),', ''),
+    ("ai/src/protocols/open-responses.ts", 'const metadata = providerMetadata(state, { itemId: item.id })', 'const metadata = providerMetadata(state, {})'),
+    ("ai/src/protocols/open-responses.ts", 'LLMEvent.toolInputStart({\n        id: item.call_id,', 'LLMEvent.toolInputStart({\n        id: item.id,'),
+    ("ai/src/protocols/open-responses.ts", 'responseId: event.response.id,', 'responseId: undefined,'),
+    ("ai/src/protocols/open-responses.ts", '[state.providerMetadataKey]: metadata,', 'other: metadata,'),
+    ("plugin/src/promise/event.ts", 'Pick<EventApi, "subscribe">', 'Pick<EventApi, "list">'),
+    ("plugin/src/promise/adapter.ts", 'yield* Effect.addFinalizer(() => Effect.promise(() => Promise.all(Array.from(subscriptions, (close) => close()))))', 'yield* Effect.void'),
+    ("plugin/src/promise/adapter.ts", '(result) => (result.done ? close().then(() => result) : result)', '(result) => result'),
+    ("plugin/src/promise/adapter.ts", 'options?.signal?.addEventListener("abort", abort, { once: true })', 'void abort'),
+    ("schema/src/event-manifest.ts", 'Event.inventory(...SessionEvent.Definitions)', 'Event.inventory()'),
+    ("core/src/plugin/host.ts", 'EventManifest.isServer(event) || isRpcEvent(event),', 'false,'),
+])
+def test_observation_consumed_links_fail_the_named_upgrade_check(tmp_path, rel, old, new):
+    output = run_checker(mutated_source(tmp_path, rel, old, new)).stdout
+    uid = "UP-10" if old == 'headers: { ...base.http?.headers },' else "UP-15"
+    assert row_marks(output)[uid] == "❌", output
+    assert rel in output and "failure meaning:" in output
+
+
+def test_observation_failure_uses_existing_bash_exit4_not_a_runtime_gate(tmp_path):
+    packages = install_preexisting_witnesses(mutated_source(tmp_path, "schema/src/event.ts", 'created: Schema.Finite,', 'created: Schema.String,'))
+    home = fake_home(tmp_path, packages=packages)
+    result = run_upgrade(home, "--check", "2.0.24")
+    assert result.returncode == 4 and row_marks(result.stdout)["UP-15"] == "❌"
+
+
+def test_unrelated_source_comment_does_not_change_observation_contract(tmp_path):
+    packages = copy_fixture(tmp_path / "candidate")
+    path = packages / "core/src/session/runner/step.ts"
+    path.write_text("// harmless unrelated review comment\n" + path.read_text())
+    assert failure_count(run_checker(packages).stdout) == 0
 
 
 # ───────────────────────────── SOURCE witnesses ─────────────────────────────
@@ -576,7 +640,7 @@ def test_bash_check_keeps_the_existing_checks(tmp_path):
                      "seats and chatgpt-cache-affinity: a fork's prompt-cache key is its source's",
                      "mcp-fetch-timeout: mcp/oauth.ts is loaded only by dynamic import",
                      'ChatGPT plan: "Sign in with ChatGPT" still sends model calls to api.openai.com',
-                     'plugin API: session.hook("http.response") (openai-usage-tap)'):
+                      'openai-usage-tap: metadata-only hook/public native observation dependencies'):
         assert expected in result.stdout, expected
 
 
@@ -654,7 +718,7 @@ def test_bash_reused_clone_adds_the_ai_sparse_set(tmp_path):
         "exit 0\n"))
     clone = home / "diagnostics/opencode-src/opencode-v2.0.24"
     (clone / "packages").mkdir(parents=True)
-    for part in ("core", "protocol", "plugin", "server"):
+    for part in ("core", "protocol", "plugin", "server", "schema"):
         shutil.copytree(source / part, clone / "packages" / part)
     (clone / ".git").mkdir()
     result = run_upgrade(home, "--check", "2.0.24")

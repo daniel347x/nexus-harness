@@ -233,3 +233,69 @@ export const lowerGeneration = (request: LLMRequest, options = OpenResponsesOpti
 }
 
 export const resolveParallelToolCalls = (request: LLMRequest) => {
+
+// Verbatim observation excerpts · upstream v2.0.24 e7a34f09
+export const metadataKey = (model: LLMRequest["model"]) => model.route.providerMetadataKey ?? "openresponses"
+
+export const providerMetadata = (state: ParserState, metadata: Record<string, unknown>): ProviderMetadata => ({
+  [state.providerMetadataKey]: metadata,
+})
+
+export type StepResult = readonly [ParserState, ReadonlyArray<LLMEvent>]
+
+const reasoningMetadata = (state: ParserState, item: OutputItem) =>
+  providerMetadata(state, { itemId: item.id, reasoningEncryptedContent: item.encrypted_content ?? null })
+
+// Responses APIs normally stream reasoning items in this order:
+
+  if (item.type !== "function_call" || !item.call_id) return [state, NO_EVENTS]
+  if (state.tools[item.id] !== undefined) return [state, NO_EVENTS]
+  const metadata = providerMetadata(state, { itemId: item.id })
+  const events: LLMEvent[] = []
+  const lifecycle = Lifecycle.stepStart(state.lifecycle, events)
+  return [
+    {
+      ...state,
+      lifecycle,
+      tools: ToolStream.start(state.tools, item.id, {
+        id: item.call_id,
+        name: item.name ?? "",
+        namespace: item.namespace,
+        input: item.arguments ?? "",
+        providerMetadata: metadata,
+      }),
+    },
+    [
+      ...events,
+      LLMEvent.toolInputStart({
+        id: item.call_id,
+        name: item.name ?? "",
+        namespace: item.namespace,
+        providerMetadata: metadata,
+      }),
+    ],
+  ]
+}
+
+const onReasoningSummaryPartAdded = (state: ParserState, event: Event): StepResult => {
+
+const onResponseFinish = Effect.fnUntraced(function* (state: ParserState, event: Event) {
+// ... omitted terminal tool recovery ...
+  const lifecycle = Lifecycle.finish(current.lifecycle, events, {
+    reason: {
+      normalized: mapFinishReason(event, current.hasFunctionCall),
+      raw: event.response?.incomplete_details?.reason,
+    },
+    usage: mapUsage(event.response?.usage, current.providerMetadataKey),
+    providerMetadata:
+      event.response?.id || event.response?.service_tier
+        ? providerMetadata(current, {
+            responseId: event.response.id,
+            serviceTier: event.response.service_tier,
+          })
+        : undefined,
+  })
+  return [{ ...current, lifecycle }, events] satisfies StepResult
+})
+
+/** Error code and message from wherever the frame put them; top-level fields win over nested ones. */

@@ -33,7 +33,8 @@
 #          prompt cache by the `session-id` header, which OpenCode sends itself only for the Codex logins; our plugin
 #          sets it to the session's affinity. The live proof is scripts/oc_cache_check.py (turns after the first, and
 #          every fork's first turn, read from the cache)
-#        · openai-usage-tap: the session hook "http.response" (the tap's view of every plan call)
+#        · openai-usage-tap: metadata-only model.request and scoped public-native observation (UP-15);
+#          the proxy alone observes Responses bodies; no replaceable HTTP-response dependency remains
 #   2b. runs the §9 dependency contract (scripts/oc_upgrade_checks.py) in the SAME contract section: reference-resolved
 #      OpenAPI shape checks for session identity/prompt/model/history/active/inbox/fork and token counters, plus named
 #      SOURCE assertions for the fork boundary, projector copying, instruction inheritance, affinity request path,
@@ -56,10 +57,10 @@ SRC_ROOT="$HOME/diagnostics/opencode-src"
 STATE="$HOME/.local/state/opencode-upgrade"
 HISTORY="$STATE/history.tsv"
 UPSTREAM="https://github.com/anomalyco/opencode.git"
-SPARSE="packages/ai/src packages/core/src packages/plugin/src packages/server/src packages/cli/src packages/protocol packages/tui/src"
+SPARSE="packages/ai/src packages/schema/src packages/core/src packages/plugin/src packages/server/src packages/cli/src packages/protocol packages/tui/src"
 # What the §9 checks need on disk before they can say anything honest. An existing core/src alone is NOT enough:
 # packages/ai/src carries the effort pipeline, and protocol/openapi.json is the schema the contract is checked against.
-REQUIRED_SOURCES="packages/ai/src packages/core/src packages/protocol/openapi.json packages/server/src/process.ts"
+REQUIRED_SOURCES="packages/ai/src packages/schema/src packages/core/src packages/protocol/openapi.json packages/server/src/process.ts"
 
 CHECK_ONLY=0; ROLLBACK=0; FORCE=0; TARGET=""
 for a in "$@"; do
@@ -224,9 +225,7 @@ else
 fi
 grep -qF 'session-id' "$CHATGPT" 2>/dev/null \
   && note 'provider/chatgpt.ts mentions session-id now: OpenCode may send it on this route itself. chatgpt-cache-affinity leaves an existing header alone; confirm with scripts/oc_cache_check.py before retiring it'
-grep -qF '"http.response": SessionHttpResponse' "$SESSION_API" 2>/dev/null \
-  && ok 'plugin API: session.hook("http.response") (openai-usage-tap)' \
-  || bad 'plugin API: the "http.response" session hook changed (plugin/src/promise/session.ts): openai-usage-tap'
+note 'openai-usage-tap: metadata-only hook/public native observation dependencies are checked by UP-10/UP-15 (no HTTP body hook)'
 
 say ""; say "── dependency contract (§9): reference-resolved schema + SOURCE checks (not candidate execution) ──"
 CHECKER="$REPO/scripts/oc_upgrade_checks.py"
@@ -255,7 +254,11 @@ if [ -n "$OLD" ] && [ "$OLD" != "$NEW" ]; then
             core/src/session/instruction-state.ts core/src/session/model-request.ts \
             core/src/session/execution/restart.ts server/src/process.ts \
            core/src/session/runner/to-llm-message.ts ai/src/route/client.ts ai/src/effort-updates.ts \
-           ai/src/protocols/openai-responses.ts ai/src/protocols/open-responses.ts; do
+            ai/src/protocols/openai-responses.ts ai/src/protocols/open-responses.ts \
+            schema/src/session-event.ts schema/src/session-message.ts schema/src/event.ts schema/src/event-manifest.ts \
+            core/src/session/runner/step.ts core/src/session/runner/publish-llm-event.ts \
+            core/src/session/message-updater.ts core/src/session/execution.ts core/src/bus.ts core/src/plugin/host.ts \
+            plugin/src/promise/event.ts plugin/src/promise/plugin.ts plugin/src/promise/adapter.ts; do
     if [ -f "$OLD/packages/$f" ] && [ -f "$P/$f" ]; then
       n="$(diff -u "$OLD/packages/$f" "$P/$f" 2>/dev/null | grep -cE '^[+-][^+-]')"
       printf '  %-44s %s\n' "$f" "$([ "$n" = 0 ] && echo unchanged || echo "$n lines changed")"

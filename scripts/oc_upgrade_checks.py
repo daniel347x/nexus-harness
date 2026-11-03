@@ -54,6 +54,19 @@ REQUIRED_SOURCE_FILES = (
     "core/src/integration.ts",
     "server/src/handlers/model.ts",
     "server/src/location.ts",
+    "schema/src/session-event.ts",
+    "schema/src/session-message.ts",
+    "schema/src/event.ts",
+    "schema/src/event-manifest.ts",
+    "core/src/session/runner/step.ts",
+    "core/src/session/runner/publish-llm-event.ts",
+    "core/src/session/message-updater.ts",
+    "core/src/session/execution.ts",
+    "core/src/bus.ts",
+    "core/src/plugin/host.ts",
+    "plugin/src/promise/event.ts",
+    "plugin/src/promise/plugin.ts",
+    "plugin/src/promise/adapter.ts",
 )
 
 
@@ -815,17 +828,17 @@ def check_up09(rep: Report, src: SourceTree) -> None:
 #   id=opc@upgrade-hook-header-consumer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=UP-10 SOURCE/schema guard follows model.request hook fields through the actual outgoing HttpOptions headers mapping, plus HTTP response hooks; disconnected header-name occurrences cannot satisfy the consumer link.,
+#   comment=UP-10 checks mutable metadata-only model.request fields and session.get through the actual outgoing HttpOptions headers; no usage-tap dependency on replaceable HTTP responses remains.,
 # ]
 def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
-    """Check consumed hook shapes and the actual hook-result → outgoing request headers mapping (SOURCE only)."""
+    """Check metadata/affinity hook fields and hook-result → outgoing headers, not a retired body-hook contract."""
     c = rep.check(
-        "UP-10", "SCHEMA+SOURCE", "mutable model.request headers/baseURL, session.get, http request/response fields",
+        "UP-10", "SCHEMA+SOURCE", "mutable model.request metadata headers/baseURL and session.get",
         "U plugin/src/promise/session.ts:63–87,137–175, public Session.Info, model-request.ts 286–305; companion "
         "affinity/usage-tap hook bodies",
         "plugin/src/promise/session.ts interfaces + SessionDomain; core/src/session/model-request.ts hook application",
         "a plugin hook lost a field our plugins consume (sessionID/agent/model/kind, mutable headers/baseURL, "
-        "session.get, replaceable response) or hook results no longer reach request construction",
+        "session.get) or hook results no longer reach request construction",
         "plugin loading is the existing isolated config-check path, not --check; the usage tap stays independent "
         "smoke evidence",
     )
@@ -840,34 +853,16 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
     if model_request is not None:
         c.need(re.search(r"\breadonly\s+(?:headers|baseURL)\b", model_request) is None,
                "SessionModelRequest: `headers` and `baseURL` must stay mutable for request hooks")
-    http_response = src.need_block(c, "plugin/src/promise/session.ts", "export interface SessionHttpResponse", (
-        "readonly sessionID: Session.ID",
-        "readonly agent: Agent.ID",
-        "readonly model: Model.Ref",
-        "readonly kind: SessionRequestKind",
-        "request: Request",
-        "response: Response",
-    ))
-    if http_response is not None:
-        c.need("readonly response" not in http_response,
-               "SessionHttpResponse: `response` must stay replaceable for openai-usage-tap")
     src.need_window(c, "plugin/src/promise/session.ts", "export type SessionDomain = Pick<",
                     "readonly hook: ModelHooks<SessionHooks>", (
         '| "get"',
         "readonly hook: ModelHooks<SessionHooks>",
     ))
-    src.need_order(c, "core/src/session/model-request.ts", 'Effect.fn("SessionModelRequest.prepare")',
-                   'const http: StreamOptions["http"] = hasHttpHooks',
-                   "the http hook application must be built inside SessionModelRequest.prepare")
-    src.need_block(c, "core/src/session/model-request.ts", 'const http: StreamOptions["http"] = hasHttpHooks', (
-        'hooks.trigger("session", "http.request"',
-        'hooks.trigger("session", "http.response"',
-        "HttpClientResponse.fromWeb(sent, after.response)",
-    ))
     src.need_window(c, "core/src/session/model-request.ts",
                     "const baseURL = base.model.route.endpoint.baseURL",
                      "SessionProviderContext.provenance(model)", (
         'const modelHook = yield* hooks.trigger("session", "model.request",',
+        "headers: { ...base.http?.headers },",
         "modelHook.baseURL !== undefined",
         "modelHook.headers",
         "LLMRequest.update(base, {",
@@ -885,6 +880,96 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
         need_props(c, spec, info, ("model", "metadata", "location"), "Session.Info")
     except KeyError as exc:
         c.need(False, f"protocol/openapi.json: {exc}")
+
+
+# @beacon[
+#   id=opc-stream@check_up15,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Observation SOURCE guard follows typed native step/tool/execution identities and clocks through publication and public scoped subscription, plus the metadata-only no-HTTP-bridge predicate; review only, never a runtime gate.,
+# ]
+def check_up15(rep: Report, src: SourceTree) -> None:
+    """Check the actual observation consumer chain, including execution-end resolution (OS-05)."""
+    c = rep.check(
+        "UP-15", "SOURCE", "public native observation identities/phases, execution endings and scoped subscription",
+        "stream observation consumes typed Step/Tool/Execution events and provider witnesses via Promise event.subscribe",
+        "schema/src/{session-event,session-message,event,event-manifest}.ts; core/src/{bus,plugin/host}.ts; "
+        "core/src/session/{runner/step,runner/publish-llm-event,message-updater,execution,model-request}.ts; "
+        "plugin/src/promise/{event,plugin,adapter}.ts; ai/src/protocols/open-responses.ts",
+        "a consumed identity, boundary, public delivery or observer-disposal link changed; review the candidate "
+        "through the existing exit-4/--force policy, not a new runtime version gate",
+        "SOURCE is not candidate execution: isolated binary T01/T03/T19 must prove header/generation pickup; "
+        "these hooks do not expose raw native reads/cancel/join or universal request-to-step identity",
+    )
+    request = "core/src/session/model-request.ts"
+    predicate = src.need_window(c, request, "const hasHttpHooks =", 'const http: StreamOptions["http"] = hasHttpHooks', ())
+    need_match(c, predicate, request + ": hasHttpHooks", r'\Aconst hasHttpHooks\s*=\s*'
+               r'\(yield\* hooks\.has\("session", "http\.request", model\.ref\.providerID\)\)\s*\|\|\s*'
+               r'\(yield\* hooks\.has\("session", "http\.response", model\.ref\.providerID\)\)\s*'
+               r'const http: StreamOptions\["http"\] = hasHttpHooks\Z',
+               "metadata-only model.request must not enable the HTTP adapter predicate")
+
+    events = "schema/src/session-event.ts"
+    src.need_block(c, events, "const Base = {", ("sessionID: SessionID,",))
+    src.need_block(c, events, "const options = {", ('aggregate: "sessionID",',))
+    for name, fields in (
+        ("started", ("agent: Agent.ID,", "model: Model.Ref,", "started: NonNegativeInt,")),
+        ("streamed", ()), ("ended", ("providerState: SessionMessage.ProviderState.pipe(optional),",)),
+        ("failed", ("providerState: SessionMessage.ProviderState.pipe(optional),",))):
+        src.need_window(c, events, f'type: "session.step.{name}"', f"export type {name.title()} =",
+                        ("...Base,", "assistantMessageID: SessionMessage.ID,", *fields))
+    src.need_window(c, events, "const ToolBase = {", "export namespace Input {", ("...Base,", "assistantMessageID: SessionMessage.ID,", "id: Schema.String,"))
+    for name, end, fields in (
+        ("input.started", "Started", ()), ("called", "Called", ("state: SessionMessage.ProviderState.pipe(optional),",)),
+        ("success", "Success", ()), ("failed", "Failed", ())):
+        src.need_window(c, events, f'type: "session.tool.{name}"', f"export type {end} =", ("...ToolBase,", *fields))
+    for typ, end in (("reasoning.started", "Started"), ("reasoning.ended", "Ended"), ("text.ended", "Ended")):
+        src.need_window(c, events, f'type: "session.{typ}"', f"export type {end} =", ("assistantMessageID: SessionMessage.ID,", "state: SessionMessage.ProviderState.pipe(optional),"))
+    src.need_block(c, events, "export const RetryScheduled = Event.durable({", ("assistantMessageID: SessionMessage.ID,", "attempt: PositiveInt,", "at: NonNegativeInt,"))
+    for name, shape in (("succeeded", "schema: Base"), ("failed", "...Base,"), ("interrupted", "...Base,")):
+        src.need_window(c, events, f'type: "session.execution.{name}"', f"export type {name.title()} =", (shape,))
+    src.need_window(c, events, 'type: "session.execution.interrupted"', "export type Interrupted =", ('reason: Schema.Literals(["user", "shutdown", "superseded", "inactivity"])',))
+    src.need_window(c, "schema/src/event.ts", "export function durable<", "export function ephemeral<", ("id: ID,", "created: Schema.Finite,", "seq: DurableEnvelope.fields.seq,"))
+    src.need_window(c, "core/src/bus.ts", "function publish<D extends Event.Definition>", "function publishAll<", ("id: options?.id ?? Event.ID.create(),", "created: yield* Clock.currentTimeMillis,", "data,"))
+    src.need_window(c, "core/src/session/execution.ts", "settled: (sessionID, exit, reason) =>", "return Service.of({", (
+        "bus.publish(SessionEvent.Execution.Succeeded, { sessionID },", "SessionEvent.Execution.Interrupted,",
+        "{ sessionID, reason: outcome.reason }", "SessionEvent.Execution.Failed,", "sessionID,"))
+    src.need_window(c, "core/src/session/execution.ts", "SessionEvent.Execution.Failed,", "releaseOnCommit(sessionID)", ("sessionID,",))
+
+    publisher = "core/src/session/runner/publish-llm-event.ts"
+    src.need_window(c, publisher, "const startAssistant =", "const currentAssistantMessageID =", (
+        "bus.publish(SessionEvent.Step.Started, {", "sessionID: input.sessionID,", "assistantMessageID,", "model: input.model,"))
+    src.need_window(c, publisher, "const streamed =", "const providerState =", ("bus.publish(SessionEvent.Step.Streamed, {", "assistantMessageID: yield* startAssistant(),", "sessionID: input.sessionID,"))
+    src.need_window(c, publisher, "const publishStepFailure =", "const failUnsettledTools =", ("bus.publish(SessionEvent.Step.Failed, {", "assistantMessageID,", "sessionID: input.sessionID,", "providerState: stepSettlement?.providerState,"))
+    src.need_window(c, publisher, "const startToolInput =", "const endToolInput =", ("bus.publish(SessionEvent.Tool.Input.Started, {", "assistantMessageID,", "id: event.id,"))
+    src.need_window(c, publisher, 'case "tool-call": {', 'case "tool-result": {', ("bus.publish(SessionEvent.Tool.Called, {", "id: event.id,", "state: providerState(event.providerMetadata),"))
+    src.need_window(c, publisher, 'case "reasoning-start":', 'case "reasoning-delta":', ("bus.publish(SessionEvent.Reasoning.Started, {", "state: providerState(event.providerMetadata),"))
+    src.need_window(c, publisher, "const text = fragments(", "const reasoning = fragments(", ("bus.publish(SessionEvent.Text.Ended, {", "assistantMessageID: yield* currentAssistantMessageID(),", "state,"))
+    src.need_in(c, publisher, ("const providerState = (metadata: ProviderMetadata | undefined) => metadata?.[input.providerMetadataKey]",))
+    step = "core/src/session/runner/step.ts"
+    boundary = src.need_window(c, step, "const providerStream =", "const tools = classifyToolExits", ("Effect.ensuring(publisher.flush())",))
+    need_match(c, boundary, step + ": provider/Streamed/tool order", r"Effect\.ensuring\(publisher\.flush\(\)\).*?"
+               r"const stream = yield\* restore\(providerStream\)\.pipe\(Effect\.exit\).*?"
+               r"publisher\.streamed\(\).*?Fiber\.awaitAll", "Streamed must follow provider/flush exit and precede tool join")
+    src.need_window(c, step, "if (record.finish && usage && !record.failure)", "return Outcome.Continue", ("bus.publish(SessionEvent.Step.Ended, {", "sessionID: input.sessionID,", "assistantMessageID: yield* publisher.startAssistant(),", "providerState: record.finish.providerState,"))
+    src.need_window(c, "core/src/session/message-updater.ts", '"session.step.started":', '"session.step.ended":', ("draft.time.streamed = undefined", "draft.time.streamed = created"))
+    src.need_block(c, "schema/src/session-message.ts", "export const Assistant = Schema.Struct({", ("streamed: DateTimeUtcFromMillis.pipe(optional),", "providerState: ProviderState.pipe(optional),"))
+    responses = "ai/src/protocols/open-responses.ts"
+    src.need_window(c, responses, "const reasoningMetadata =", "// Responses APIs normally", ("itemId: item.id",))
+    src.need_window(c, responses, 'if (item.type !== "function_call" || !item.call_id)', "const onReasoningSummaryPartAdded", ("itemId: item.id", "id: item.call_id,", "providerMetadata: metadata,"))
+    src.need_window(c, responses, "LLMEvent.toolInputStart({", "}),", ("id: item.call_id,",))
+    src.need_window(c, responses, "export const metadataKey = (", "export type StepResult =", (
+        'model.route.providerMetadataKey ?? "openresponses"', "[state.providerMetadataKey]: metadata,"))
+    src.need_window(c, responses, "const onResponseFinish =", "/** Error code and message", ("responseId: event.response.id,",))
+
+    src.need_in(c, "plugin/src/promise/event.ts", ('export interface EventDomain extends Pick<EventApi, "subscribe"> {}',))
+    src.need_in(c, "plugin/src/promise/plugin.ts", ("export type Cleanup = () => Promise<void> | void", "readonly setup: (context: Context) => Promise<Cleanup | void> | Cleanup | void"))
+    src.need_window(c, "plugin/src/promise/adapter.ts", 'const makeStreams = Effect.fn("Plugin.Event.makeStreams")', "const rpcFromEffect =", (
+        "Effect.addFinalizer(", "Promise.all(Array.from(subscriptions, (close) => close()))", "Stream.toAsyncIterableWith(stream, context)",
+        '(result) => (result.done ? close().then(() => result) : result)', 'options?.signal?.addEventListener("abort", abort, { once: true })', "return: close,"))
+    src.need_window(c, "plugin/src/promise/adapter.ts", "event: {", "experimental: {", ("host.event.subscribe().pipe(", "Schema.encodeUnknownEffect(OpenCodeEvent)(event)", "options,"))
+    src.need_in(c, "schema/src/event-manifest.ts", ("const coreDefinitions = Event.inventory(...SessionEvent.Definitions)", "Server.has(event.type)"))
+    src.need_window(c, "core/src/plugin/host.ts", "    event: {", "    experimental: {", (".subscribe()", "EventManifest.isServer(event) || isRpcEvent(event),"))
 
 
 # ───────────────────────────── UP-11: ChatGPT route, proxy and cache limits ─────────────────────────────
@@ -1254,6 +1339,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_up08(rep, src)
     check_up09(rep, src)
     check_up10(rep, spec, src)
+    check_up15(rep, src)
     check_up11(rep, src)
     check_up12(rep, src)
     check_up13(rep, spec, src)
