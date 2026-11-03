@@ -156,7 +156,7 @@ def test_conductor_doctrine_is_the_sources_with_only_the_declared_overrides():
 def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules():
     text = sp.compose_conductor_prompt()["text"]
     for rule in ("never a subagent", "No in-harness subagent", f"bash {sp.OC_SEAT} quick --agent",
-                 "quick-opus55-‹level›", "`ses_…` or `cc-…`", "run_in_background: true", "timeout: 3600000",
+                 "helper**'s agent follows CAST [ap:DDXU5A]", "`ses_…` or `cc-…`", "run_in_background: true", "timeout: 3600000",
                  "--max 3000", "never above 3300", "confirm that a background waiter is registered for every in-flight",
                  "End your turn", "Never `cmd &`", "write-ahead", "4 needs attention and 5 UNKNOWN",
                  f"bash {sp.OC_SELF_RESUME}", "mcp__context__context_status", "mcp__workflowy__node",
