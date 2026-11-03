@@ -228,12 +228,28 @@ and a program bell does not follow a successor Conductor. No restart required.
 ## Archive cut at a wave boundary
 
 `bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews an earlier-record cut; `--apply` moves it.
-The closing Conductor must first write `keep_writable.written`, `closed` and `nodes` in ConductorState.
-The planner keeps fixtures, standing inputs, current Briefs, named writable/active/in-flight nodes and anything
-created or modified since `written`. It moves whole root-child records and whole program Working-notes children,
-never splits a kept subtree, and keeps a root wave (or a unit in a program without waves) until it has a direct
-`⚖️ CONSOLIDATION · accepted · FINAL` child; that FINAL's review lineage may follow it.
+The current valid `keep_writable` wins; if it was pruned, referenced ConductorState history supplies only the
+newest written/version keep-list, never historical scopes or writers. Missing/malformed evidence is reported.
+Fixtures, explicit writable targets, unresolved in-flight targets/write regions and terminal open units stay
+whole. Only Boolean `resolved: true` or a string status beginning with the word `resolved` resolves a writer;
+handles in its role/what/on-return prose are not targets. Bare AP cores and numeric-looking UUID prefixes are
+preserved, including their YAML source spelling; every keep entry resolves or is named in a warning.
+
+Live scopes use the largest numeric `active_scopes_<digits>` suffix over the unsuffixed/smaller keys. The first
+handle is primary, later handles supports. An unmarked enclosing primary, program root or global/local Dock is
+connective; a terminal primary is a subtree keep. `subtree(<handle>)` explicitly covers that target. Hard keeps
+override connective occurrences. Missing scopes report `active_scopes_missing` without refusing the run, and
+admit only accepted-FINAL-covered candidates. A FINAL must have its own accepted Consolidation/FINAL gate record,
+not merely a matching title/dispatch. A completed socket needs `## Result` with no later `## PARTIAL`.
+`close_at` is the maximum modified/fallback-created time over that terminal record, linked Decision certifications
+and their child subtrees; only later non-lineage edits retain a finished candidate. There is no global written-date
+blanket keep of finished descendants. The planner selects maximal nonoverlapping closed subtrees at any depth,
+including finished units inside an open wave, while keeping the connective paths to live work.
+The report partitions eligible/kept UTF-8 name+note bytes by reason (decimal MB), and names every retained identity's
+reason, source and extent. Flat records without FINAL/Result evidence remain reported as lacking close evidence.
 `--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock.
+For an offline copy: `bash scripts/oc.sh archive_cut "[ap:PROG]" --snapshot /absolute/snapshot.json` (no daemon
+connection or writes). `--dock-tags '#custom'` overrides the offline Dock base vocabulary; live reads use config.
 
 The script never edits the program root/state, exports or deletes. After `--apply`, the Manager adds the root's
 earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits
