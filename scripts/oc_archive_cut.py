@@ -328,7 +328,7 @@ def plan_cut(root, rows, interface, state, finished=False):
                 target["nodes"] += entry["nodes"]
                 target["bytes"] += entry["bytes"]
     return {"written": (keep or {}).get("written"), "closed": (keep or {}).get("closed"), "keep_source": decoded["keep_source"],
-            "number": int(newest.get("number") or 0), "program": [e for e in moves if e["level"] == "program"],
+            "number": int(newest.get("number") or 0), "finished": finished, "program": [e for e in moves if e["level"] == "program"],
             "working": [e for e in moves if e["level"] == "Working notes"], "stays": stays,
             "scope_key": scope_key, "scope_value": scope_value, "scope_entries": scope_rows, "in_flight_rows": in_flight_rows,
             "tokens_read": tokens_read, "closures": closures, "summary": summary, "warnings": list(dict.fromkeys(warnings))}
@@ -426,8 +426,14 @@ def created_id(ack):
     return detail.get("uuid") or (detail.get("root_node_ids") or [None])[0]
 
 
+# @beacon[
+#   id=oc-archive-cut@apply_cut,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Resumes the earlier-record Dock and sequential governed moves; rereads and replans current keep scope and writer evidence immediately before each move with confirmed-move interruption accounting.,
+# ]
 async def apply_cut(wf, root, parent, plan):
-    """Resume by sibling name; sequential node.move, with a receipt for every completed move."""
+    """Sequential confirmed moves, each rechecked against current program evidence."""
     name = f"{title(root).split(' — ', 1)[0]} · earlier record, cut at -{plan['number']:03d}"
     siblings = (await peek(wf, parent["id"]))["rows"]
     dock = next((r for r in siblings if title(r) == name), None)
@@ -452,11 +458,23 @@ async def apply_cut(wf, root, parent, plan):
         dock["ap_id"] = (ap if ap.startswith("[ap:") else f"[ap:{ap}]") if ap else dock_id
     print(f"Earlier record: {dock['ap_id']}", flush=True)
     moved = []
+
+    async def move_current(entry, destination, lane):
+        current_root, _, current_rows, interface, state = await read_program(wf, root["uuid"])
+        current = plan_cut(current_root, current_rows, interface, state, finished=plan.get("finished", False))
+        eligible = {i for e in current["program"] + current["working"] for i in e["member_ids"]}
+        identifier = entry["row"]["uuid"]
+        if identifier not in eligible:
+            reasons = next((e["reasons"] for e in current["stays"] if e["row"]["uuid"] == identifier), ["no longer under program"])
+            print(f"KEPT NOW ({lane}): {label(entry['row'])} — " + "; ".join(reasons), flush=True)
+            return
+        await jcall(wf, "node", "move", {"node_handle": identifier, "parent_handle": destination, "position": "bottom"})
+        moved.append(entry)
+        print(f"MOVED ({lane}): " + label(entry["row"]), flush=True)
+
     try:
         for e in plan["program"]:
-            await jcall(wf, "node", "move", {"node_handle": e["row"]["uuid"], "parent_handle": dock_id, "position": "bottom"})
-            moved.append(e)
-            print("MOVED (program): " + label(e["row"]), flush=True)
+            await move_current(e, dock_id, "program")
         if plan["working"]:
             children = (await peek(wf, dock_id))["rows"]
             earlier = next((r["uuid"] for r in children if title(r) == EARLIER_WORKING), None)
@@ -466,9 +484,7 @@ async def apply_cut(wf, root, parent, plan):
                 if not earlier:
                     raise RuntimeError(f"etch returned no UUID: {ack}")
             for e in plan["working"]:
-                await jcall(wf, "node", "move", {"node_handle": e["row"]["uuid"], "parent_handle": earlier, "position": "bottom"})
-                moved.append(e)
-                print("MOVED (Working notes): " + label(e["row"]), flush=True)
+                await move_current(e, earlier, "Working notes")
     except BaseException:
         print(f"STOPPED: {len(moved)} confirmed moves above; inspect the last attempted move before rerunning. "
               f"Earlier-record Dock: {dock_id}", file=sys.stderr, flush=True)
@@ -530,7 +546,7 @@ async def run(args):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews maximal closed-piece cuts from inventory rows or an offline snapshot; hard keeps and live scope extents win over local close lineages; --apply retains sequential governed moves and Manager export instructions without exporting deleting or editing state.,
+#   comment=Previews maximal closed-piece cuts from inventory rows or an offline snapshot; hard keeps and live scope extents win over local close lineages; --apply rechecks each sequential governed move without exporting deleting or editing state and --finished ignores frozen writer and scope words.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -544,9 +560,9 @@ def main(argv=None):
                         help="after the cut, move the slimmed program root under this node (e.g. the current Manager "
                              "Session Dock), so the session it was born in can be exported whole")
     parser.add_argument("--finished", action="store_true",
-                        help="a program no Conductor will run again (done, stopped or sealed): with no keep_writable "
-                             "in ConductorState, cut as if an empty list were written now (only fixtures and open "
-                             "scopes stay; frozen active_scopes/in_flight are ignored). Never for a running program.")
+                         help="a program no Conductor will run again (done, stopped or sealed): with no keep_writable "
+                              "in ConductorState, use an empty list; frozen active_scopes/in_flight are ignored, "
+                              "but actual close evidence is still required. Never for a running program.")
     args = parser.parse_args(argv)
     try:
         if args.apply:

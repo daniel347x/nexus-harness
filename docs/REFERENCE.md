@@ -248,6 +248,8 @@ including finished units inside an open wave, while keeping the connective paths
 The report partitions eligible/kept UTF-8 name+note bytes by reason (decimal MB), and names every retained identity's
 reason, source and extent. Flat records without FINAL/Result evidence remain reported as lacking close evidence.
 `--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock.
+Each sequential move first rereads the program and replans current keep/scope/in-flight evidence; a newly kept
+or already-moved target is reported and skipped without moving it. Confirmed-move interruption accounting remains.
 For an offline copy: `bash scripts/oc.sh archive_cut "[ap:PROG]" --snapshot /absolute/snapshot.json` (no daemon
 connection or writes). `--dock-tags '#custom'` overrides the offline Dock base vocabulary; live reads use config.
 

@@ -117,7 +117,9 @@ class ArchiveCut(unittest.TestCase):
         for resume in (False, True):
             wf = WF(resume)
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            current_rows = [row(1, "old", note="## Result\ndone"), row(2, "socket", note="## Result\ndone")]
+            current_state = {"active_scopes": [], "keep_writable": {"written": 100, "nodes": []}}
+            with patch.object(A, "read_program", return_value=(root, parent, current_rows, {}, current_state)), contextlib.redirect_stdout(out):
                 asyncio.run(A.apply_cut(wf, root, parent, plan))
             moves = [p for _, v, p in wf.calls if v == "move"]
             self.assertEqual([p["parent_handle"] for p in moves], ["dock", "earlier"])
@@ -130,7 +132,7 @@ class ArchiveCut(unittest.TestCase):
                 self.assertEqual(create["extra_tags"], ["#session"])
                 self.assertIn("[ap:ROOT]", create["description"])
         wf, err = WF(resume=True, fail=True), io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), self.assertRaises(RuntimeError):
+        with patch.object(A, "read_program", return_value=(root, parent, current_rows, {}, current_state)), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), self.assertRaises(RuntimeError):
             asyncio.run(A.apply_cut(wf, root, parent, plan))
         self.assertIn("1 confirmed moves", err.getvalue())
 
