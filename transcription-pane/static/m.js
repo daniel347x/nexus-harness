@@ -4010,7 +4010,8 @@ const phoneManager = (() => {
       selectionMarker:state.selectionMarker,selectionRevision:state.selectionRevision};
     ocApi.save(selectedRecord);
     notice(launch.name+' is selected · '+(opening ? 'sending its first message…' : 'no opening turn was sent.'));
-    if (opening) void phoneSendOpeningOpenCode(sid,opening,selectedRecord);
+    launch.polling=true; // the one adoption owns readiness until Send journals or hands back
+    if (opening) await phoneSendOpeningOpenCode(sid,opening,selectedRecord);
     else ocApi.save({...selectedRecord,handledLaunch:true});
     if (state.launch === launch) state.launch=null; renderNewManager(); $('new-name').value='';
   }
