@@ -41,7 +41,7 @@ REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.0.24
 LOCAL_FILES = ("plugins/chatgpt-cache-affinity.ts", "proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13", "UP-14", "UP-15", "WR-01")
+              "UP-13", "UP-14", "UP-15", "UP-16", "WR-01")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
@@ -395,7 +395,7 @@ def test_retired_usage_tap_has_no_replaceable_http_response_dependency(tmp_path)
 ])
 def test_observation_consumed_links_fail_the_named_upgrade_check(tmp_path, rel, old, new):
     output = run_checker(mutated_source(tmp_path, rel, old, new)).stdout
-    uid = "UP-10" if old == 'headers: { ...base.http?.headers },' else "UP-15"
+    uid = "UP-10" if old == 'headers: { ...base.http?.headers },' else "UP-16"
     assert row_marks(output)[uid] == "❌", output
     assert rel in output and "failure meaning:" in output
 
@@ -404,7 +404,7 @@ def test_observation_failure_uses_existing_bash_exit4_not_a_runtime_gate(tmp_pat
     packages = install_preexisting_witnesses(mutated_source(tmp_path, "schema/src/event.ts", 'created: Schema.Finite,', 'created: Schema.String,'))
     home = fake_home(tmp_path, packages=packages)
     result = run_upgrade(home, "--check", "2.0.24")
-    assert result.returncode == 4 and row_marks(result.stdout)["UP-15"] == "❌"
+    assert result.returncode == 4 and row_marks(result.stdout)["UP-16"] == "❌"
 
 
 def test_unrelated_source_comment_does_not_change_observation_contract(tmp_path):

@@ -5,7 +5,7 @@
 
     python3 scripts/oc_upgrade_checks.py --packages <clone>/packages [--repo <companion repo>]
 
-It prints one ✅/❌ row per contract group (UP-03…UP-15 and WR-01) plus the group's evidence limit, and a final
+It prints one ✅/❌ row per contract group (UP-03…UP-16 and WR-01) plus the group's evidence limit, and a final
 `__oc_upgrade_fails__=<n>` line the caller adds to its own failure count. Exit 0 means the checks ran; failures are
 reported by that count and the caller owns the existing exit 4 / `--force` policy. Exit 2 is a usage error.
 
@@ -883,15 +883,15 @@ def check_up10(rep: Report, spec: Spec, src: SourceTree) -> None:
 
 
 # @beacon[
-#   id=opc-stream@check_up15,
+#   id=opc-stream@check_up16,
 #   slice_labels=opc-basic,
 #   kind=ast,
 #   comment=Observation SOURCE guard follows typed native step/tool/execution identities and clocks through publication and public scoped subscription, plus the metadata-only no-HTTP-bridge predicate; review only, never a runtime gate.,
 # ]
-def check_up15(rep: Report, src: SourceTree) -> None:
+def check_up16(rep: Report, src: SourceTree) -> None:
     """Check the actual observation consumer chain, including execution-end resolution (OS-05)."""
     c = rep.check(
-        "UP-15", "SOURCE", "public native observation identities/phases, execution endings and scoped subscription",
+        "UP-16", "SOURCE", "public native observation identities/phases, execution endings and scoped subscription",
         "stream observation consumes typed Step/Tool/Execution events and provider witnesses via Promise event.subscribe",
         "schema/src/{session-event,session-message,event,event-manifest}.ts; core/src/{bus,plugin/host}.ts; "
         "core/src/session/{runner/step,runner/publish-llm-event,message-updater,execution,model-request}.ts; "
@@ -1339,7 +1339,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_up08(rep, src)
     check_up09(rep, src)
     check_up10(rep, spec, src)
-    check_up15(rep, src)
+    check_up16(rep, src)
     check_up11(rep, src)
     check_up12(rep, src)
     check_up13(rep, spec, src)

@@ -33,7 +33,7 @@
 #          prompt cache by the `session-id` header, which OpenCode sends itself only for the Codex logins; our plugin
 #          sets it to the session's affinity. The live proof is scripts/oc_cache_check.py (turns after the first, and
 #          every fork's first turn, read from the cache)
-#        · openai-usage-tap: metadata-only model.request and scoped public-native observation (UP-15);
+#        · openai-usage-tap: metadata-only model.request and scoped public-native observation (UP-16);
 #          the proxy alone observes Responses bodies; no replaceable HTTP-response dependency remains
 #   2b. runs the §9 dependency contract (scripts/oc_upgrade_checks.py) in the SAME contract section: reference-resolved
 #      OpenAPI shape checks for session identity/prompt/model/history/active/inbox/fork and token counters, plus named
@@ -225,7 +225,7 @@ else
 fi
 grep -qF 'session-id' "$CHATGPT" 2>/dev/null \
   && note 'provider/chatgpt.ts mentions session-id now: OpenCode may send it on this route itself. chatgpt-cache-affinity leaves an existing header alone; confirm with scripts/oc_cache_check.py before retiring it'
-note 'openai-usage-tap: metadata-only hook/public native observation dependencies are checked by UP-10/UP-15 (no HTTP body hook)'
+note 'openai-usage-tap: metadata-only hook/public native observation dependencies are checked by UP-10/UP-16 (no HTTP body hook)'
 
 say ""; say "── dependency contract (§9): reference-resolved schema + SOURCE checks (not candidate execution) ──"
 CHECKER="$REPO/scripts/oc_upgrade_checks.py"
