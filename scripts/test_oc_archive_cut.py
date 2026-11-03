@@ -13,7 +13,11 @@ import oc_archive_cut as A
 def row(n, name, parent="root", ap=None, **kw):
     return {"uuid": f"{n:08x}-1111-2222-3333-444444444444", "parent_id": parent,
             "name": name, "ap_id": ap, "tags": [], "self_bytes": 10, "created_at": 1,
-            "modified_at": 1, **kw}
+            "modified_at": 1, "note": "", **kw}
+
+
+def final_note(scope):
+    return "```yaml\ngate_record:\n  artifact: Consolidation\n  kind: FINAL\n  status: accepted\n  covers: {scope: '" + scope + "'}\n```"
 
 
 class ArchiveCut(unittest.TestCase):
@@ -24,18 +28,18 @@ class ArchiveCut(unittest.TestCase):
         working = row(3, A.WORKING)
         wave = row(4, "[ap:WAVE] 📁 Wave A · foundation")
         nested = row(5, "nested", wave["uuid"], ap="[ap:DEEP]")
-        final = row(6, A.FINAL + " · covers Wave A", wave["uuid"])
+        final = row(6, A.FINAL + " · covers Wave A", wave["uuid"], note=final_note("[ap:WAVE]"))
         recent_parent = row(14, "holds next-wave work")
         recent = row(7, "recent", recent_parent["uuid"], modified_at=100)
-        socket = row(8, "finished socket", working["uuid"])
-        old = row(9, "Conductor Report · 001")
+        socket = row(8, "finished socket", working["uuid"], note="## Result\nfinished")
+        old = row(9, "Conductor Report · 001", note="## Result\nfinished")
         opened = row(10, "📁 Wave · Single daemon (CUT-1 · N01 · MasterSpec Wave 2)")
         prefix = row(11, "⚖️ CONSOLIDATION · accepted · PREFIX through N01", opened["uuid"])
         review = row(12, "📁 Audit · FINAL fidelity", wave["uuid"])
         # A title citing another AP is not that AP's identity; it must not hide the actual deep node.
-        reference = row(13, "[ap:OTHER] cites [ap:DEEP]", ap="[ap:OTHER]")
+        reference = row(13, "[ap:OTHER] cites [ap:DEEP]", ap="[ap:OTHER]", note="## Result\nfinished")
         rows = [fixture, stage, working, reference, wave, nested, final, review, recent_parent, recent, socket, old, opened, prefix]
-        state = {"stage_configuration": "[ap:CONFIG]", "keep_writable": {"written": "1970-01-01T00:01:40Z", "nodes": []}}
+        state = {"stage_configuration": "[ap:CONFIG]", "active_scopes": [], "keep_writable": {"written": "1970-01-01T00:01:40Z", "nodes": []}}
         for handle in ("[ap:DEEP]", nested["uuid"], nested["uuid"][:8]):
             state["keep_writable"]["nodes"] = [handle + " unfinished output"]
             plan = A.plan_cut(root, rows, {}, state)
@@ -44,9 +48,10 @@ class ArchiveCut(unittest.TestCase):
             stays = {e["row"]["uuid"]: e for e in plan["stays"]}
             self.assertIn("fixture", stays[fixture["uuid"]]["reasons"])
             self.assertIn("fixture", stays[stage["uuid"]]["reasons"])
-            self.assertIn("holds keep_writable: [ap:DEEP]", stays[wave["uuid"]]["reasons"][0])
-            self.assertIn("holds touched since written:", stays[recent_parent["uuid"]]["reasons"][0])
-            self.assertIn("open scope, no accepted FINAL", stays[opened["uuid"]]["reasons"])
+            self.assertIn("keep_writable", stays[nested["uuid"]]["reasons"])
+            self.assertIn("connective_path", stays[wave["uuid"]]["reasons"])
+            self.assertIn("close_evidence_missing", stays[recent_parent["uuid"]]["reasons"])
+            self.assertIn("close_evidence_missing", stays[opened["uuid"]]["reasons"])
         state["keep_writable"]["nodes"] = []
         plan = A.plan_cut(root, rows, {}, state)
         # The accepted FINAL need not be the last child: its fidelity review follows it.
@@ -55,29 +60,32 @@ class ArchiveCut(unittest.TestCase):
             unit = row(20, unit_title)
             plan = A.plan_cut(root, [fixture, unit], {}, state)
             self.assertEqual(plan["program"], [])
-            unit_final = row(21, A.FINAL, unit["uuid"])
+            unit_final = row(21, A.FINAL, unit["uuid"], note=final_note(unit["uuid"]))
             plan = A.plan_cut(root, [fixture, unit, unit_final, row(22, "review tail", unit["uuid"])], {}, state)
             self.assertEqual([e["row"]["uuid"] for e in plan["program"]], [unit["uuid"]])
         for missing in ({}, {"keep_writable": {"nodes": []}}):
-            with self.assertRaisesRegex(ValueError, "no keep_writable.written"):
-                A.plan_cut(root, rows, {}, missing)
+            plan = A.plan_cut(root, rows, {}, missing)
+            self.assertTrue(any("keep_writable_missing" in w for w in plan["warnings"]))
+            self.assertEqual(plan["program"], [])
 
     def test_standing_inputs_active_inflight_and_warnings(self):
-        rows = [row(1, "📁 closed audit", subtree_bytes=2 * 1024 * 1024), row(2, "deep", f"{1:08x}-1111-2222-3333-444444444444", ap="[ap:DEEP]"),
+        rows = [row(1, "📁 closed audit", note="x" * (2 * 1024 * 1024)), row(2, "deep", f"{1:08x}-1111-2222-3333-444444444444", ap="[ap:DEEP]"),
                 row(3, "SkyView", ap="[ap:SKY]"), row(4, "MasterSpec", ap="[ap:MASTER]"),
                 row(5, "📨 Brief · standing"), row(6, "📨 Brief · current", ap="[ap:BRIEF]"),
                 row(7, "active", ap="[ap:ACTIVE]"), row(8, "📒 Ledger", tags=["#prog-ledger"])]
         interface = {"seed": {"skyview": {"handle": "[ap:SKY]"}, "master_spec": {"handle": "[ap:MASTER]"}},
                      "sessions": [{"number": 2, "briefs": ["[ap:BRIEF]"]}, {"number": 1}]}
         state = {"keep_writable": {"written": 100, "nodes": ["[ap:OUTSIDE]"]}, "active_scopes": ["[ap:ACTIVE]"],
-                 "in_flight": [{"text": "doing [ap:DEEP]; cc-76a42b9f-d3ac-430b-9e30-a8fdae843169"},
-                               {"resolved": "done 13:01Z", "socket": "[ap:SKY]"}]}
+                 "in_flight": [{"socket": "[ap:DEEP]", "text": "doing cc-76a42b9f-d3ac-430b-9e30-a8fdae843169"},
+                               {"resolved": True, "socket": "[ap:SKY]"}]}
         plan = A.plan_cut({"uuid": "root"}, rows, interface, state)
         self.assertEqual(plan["program"], [])
         self.assertEqual(plan["number"], 2)
-        self.assertEqual(len(plan["warnings"]), 2)
+        self.assertEqual(len(plan["warnings"]), 1)
         self.assertIn("[ap:OUTSIDE] not found", plan["warnings"][0])
-        self.assertIn("holds in flight: [ap:DEEP]", plan["warnings"][1])
+        stays = {e["row"]["uuid"]: e for e in plan["stays"]}
+        self.assertIn("in_flight", stays[rows[1]["uuid"]]["reasons"])
+        self.assertEqual(stays[rows[0]["uuid"]]["extent"], "connective")
 
     def test_apply_resume_sequential_moves_and_failure_receipt(self):
         root = {"uuid": "root", "name": "[ap:ROOT] Program — long title", "ap_id": "[ap:ROOT]", "tags": ["#prog-root", "#session"]}
@@ -109,7 +117,9 @@ class ArchiveCut(unittest.TestCase):
         for resume in (False, True):
             wf = WF(resume)
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
+            current_rows = [row(1, "old", note="## Result\ndone"), row(2, "socket", note="## Result\ndone")]
+            current_state = {"active_scopes": [], "keep_writable": {"written": 100, "nodes": []}}
+            with patch.object(A, "read_program", return_value=(root, parent, current_rows, {}, current_state)), contextlib.redirect_stdout(out):
                 asyncio.run(A.apply_cut(wf, root, parent, plan))
             moves = [p for _, v, p in wf.calls if v == "move"]
             self.assertEqual([p["parent_handle"] for p in moves], ["dock", "earlier"])
@@ -122,7 +132,7 @@ class ArchiveCut(unittest.TestCase):
                 self.assertEqual(create["extra_tags"], ["#session"])
                 self.assertIn("[ap:ROOT]", create["description"])
         wf, err = WF(resume=True, fail=True), io.StringIO()
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), self.assertRaises(RuntimeError):
+        with patch.object(A, "read_program", return_value=(root, parent, current_rows, {}, current_state)), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), self.assertRaises(RuntimeError):
             asyncio.run(A.apply_cut(wf, root, parent, plan))
         self.assertIn("1 confirmed moves", err.getvalue())
 
@@ -140,37 +150,37 @@ class ArchiveCut(unittest.TestCase):
         root = {"uuid": "root"}
         fixture, ledger = row(1, "⚙️ ConductorState"), row(2, "📒 Ledger", tags=["#prog-ledger"])
         wave = row(3, "📁 Wave A")
-        final = row(4, A.FINAL + " · covers Wave A", wave["uuid"])
+        final = row(4, A.FINAL + " · covers Wave A", wave["uuid"], note=final_note(wave["uuid"]))
         open_wave = row(5, "📁 Wave B")
-        report = row(6, "Conductor Report · 004", ap="[ap:REPORT]")
+        report = row(6, "Conductor Report · 004", ap="[ap:REPORT]", note="## Result\nfinished")
         rows = [fixture, ledger, wave, final, open_wave, report]
         state = {"in_flight": ["[ap:REPORT] frozen at the last stage"], "active_scopes": ["[ap:REPORT]"]}
-        with self.assertRaisesRegex(ValueError, "--finished"):
-            A.plan_cut(root, rows, {}, state)
+        missing = A.plan_cut(root, rows, {}, state)
+        self.assertTrue(any("keep_writable_missing" in w for w in missing["warnings"]))
         plan = A.plan_cut(root, rows, {}, state, finished=True)
         self.assertEqual([e["row"]["uuid"] for e in plan["program"]], [wave["uuid"], report["uuid"]])
         stays = {e["row"]["uuid"]: e["reasons"] for e in plan["stays"]}
-        self.assertEqual(set(stays), {fixture["uuid"], ledger["uuid"], open_wave["uuid"]})
-        self.assertIn("open scope, no accepted FINAL", stays[open_wave["uuid"]])
+        self.assertEqual(set(stays), {"root", fixture["uuid"], ledger["uuid"], open_wave["uuid"]})
+        self.assertIn("close_evidence_missing", stays[open_wave["uuid"]])
 
     def test_seal_and_card_stay_as_fixtures(self):
         root = {"uuid": "root"}
         seal = row(1, "[ap:SEAL01] 🔒 Program Seal · completed 2026-11-01", ap="[ap:SEAL01]")
         card = row(2, "📇 Card · Builder #prog-card")
         card_by_tags = row(3, "📇 Card", tags=["#prog-card"])
-        mention = row(4, "notes on #prog-card handling")   # a mid-title mention is not the tag
-        postfix = row(5, "Card #prog-card--expand")
-        old = row(6, "Conductor Report · 001")
+        mention = row(4, "notes on #prog-card handling", note="## Result\nfinished")   # a mid-title mention is not the tag
+        postfix = row(5, "Card #prog-card--expand", note="## Result\nfinished")
+        old = row(6, "Conductor Report · 001", note="## Result\nfinished")
         plan = A.plan_cut(root, [seal, card, card_by_tags, mention, postfix, old], {}, {}, finished=True)
         stays = {e["row"]["uuid"]: e["reasons"] for e in plan["stays"]}
-        self.assertEqual(set(stays), {seal["uuid"], card["uuid"], card_by_tags["uuid"]})
-        self.assertTrue(all("fixture" in r for r in stays.values()))
+        self.assertEqual(set(stays), {"root", seal["uuid"], card["uuid"], card_by_tags["uuid"]})
+        self.assertTrue(all("fixture" in r for i, r in stays.items() if i != "root"))
         self.assertEqual([e["row"]["uuid"] for e in plan["program"]], [mention["uuid"], postfix["uuid"], old["uuid"]])
 
     def test_apply_then_move_root(self):
         root = {"uuid": "root", "name": "Program", "ap_id": "[ap:ROOT]", "tags": []}
         parent = {"id": "parent", "name": "Manager-Session-001"}
-        state = {"keep_writable": {"written": 100}}
+        state = {"active_scopes": [], "keep_writable": {"written": 100, "nodes": []}}
         calls = []
         class WF:
             async def __aenter__(self): return self
@@ -179,7 +189,7 @@ class ArchiveCut(unittest.TestCase):
                 calls.append((verb, params))
                 detail = {"root_node_ids": ["dock"]} if verb == "dock.create" else {"ap_id": "[ap:DOCK]"} if verb == "point.assign_id" else {}
                 return json.dumps({"success": True, "rows": [], "detail": detail})
-        with patch.object(A, "Workflowy", WF), patch.object(A, "read_program", return_value=(root, parent, [row(1, "old")], {}, state)), contextlib.redirect_stdout(io.StringIO()):
+        with patch.object(A, "Workflowy", WF), patch.object(A, "read_program", return_value=(root, parent, [row(1, "old", note="## Result\nfinished")], {}, state)), contextlib.redirect_stdout(io.StringIO()):
             asyncio.run(A.run(argparse.Namespace(program="root", apply=True, list=False, finished=False, move_root_to="session")))
         moves = [p for v, p in calls if v == "move"]
         self.assertEqual([(p["node_handle"], p["parent_handle"]) for p in moves],
