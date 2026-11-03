@@ -1,0 +1,47 @@
+{
+  "about": "Inputs for tests/note-writer.test.cjs: the Edit Note window's and the reply view's writer requests, composed from these, are checked against note-writer-golden.json (full mode, byte for byte as before short mode existed). Never edit a case: add a new one and regenerate the golden only for an intentional change of the full prompts.",
+  "cases": {
+    "note-item-empty": {
+      "kind": "note",
+      "open": { "context": { "item": "item:opencode:ses_golden@msg_3" } },
+      "data": { "item": "A message from the assistant:\nThe retry bug is fixed. Pricing is still open. Deploy Friday.", "history": "[USER]\nWhere are we on the three things?", "after": "[USER]\nThanks." },
+      "existing": ""
+    },
+    "note-item-hint": {
+      "kind": "note",
+      "open": { "context": { "item": "item:opencode:ses_golden@msg_3" } },
+      "data": { "item": "A message from the assistant:\nThe retry bug is fixed. Pricing is still open. Deploy Friday.", "history": "[USER]\nWhere are we on the three things?", "after": "[USER]\nThanks." },
+      "existing": "  pricing\n"
+    },
+    "note-item-alone-brain-dump": {
+      "kind": "note",
+      "open": { "context": { "item": "item:claude:5b0c2f4e-1111-4222-8333-944455556666@toolu_9" } },
+      "data": { "item": "A tool call: bash (completed) · ran the suite\nInput:\npytest -q\nOutput:\n12 passed", "history": "   ", "after": "" },
+      "existing": "So this is the run where the twelve passed, and I want to remember that the flaky one {{block_mark}} was skipped; $& keep that, and {{context}} too."
+    },
+    "note-session-titled": {
+      "kind": "note",
+      "open": { "context": { "session": "session:claude:5b0c2f4e-1111-4222-8333-944455556666", "title": "picker build" } },
+      "data": { "item": "", "history": "[USER]\nBuild the picker.\n---\n[ASSISTANT]\nBuilt it." },
+      "existing": ""
+    },
+    "note-session-untitled-instruction": {
+      "kind": "note",
+      "open": { "context": { "session": "session:opencode:ses_golden2", "title": "  " } },
+      "data": { "item": "", "history": "[USER]\nWhat is left?\n---\n[ASSISTANT]\nOnly the docs." },
+      "existing": "just the open questions"
+    },
+    "reply-blank": {
+      "kind": "reply",
+      "key": "item:opencode:ses_replyGolden@msg_7",
+      "data": { "item": "A message from the assistant:\nThe retry bug is fixed. Pricing is open. We ship Friday unless the restart slips.", "history": "[USER]\nWhere are we?", "after": "[USER]\nThanks." },
+      "existing": ""
+    },
+    "reply-instruction": {
+      "kind": "reply",
+      "key": "item:opencode:ses_replyGolden@msg_7",
+      "data": { "item": "A message from the assistant:\nThe retry bug is fixed. Pricing is open. We ship Friday unless the restart slips.", "history": "", "after": "" },
+      "existing": "pricing and the retry fix; Friday, too soon?"
+    }
+  }
+}

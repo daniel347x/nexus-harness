@@ -1,0 +1,75 @@
+{
+  "recorded": "opencode-companion main 8a8267d, before short mode: writerRequest exactly as writeNote and writeBlocks called it then",
+  "cases": {
+    "note-item-empty": {
+      "system": {
+        "sha256": "4e5494b229979e406581abc1478a50720e46c472d5d9d6005d0e9e0a8e099ea1",
+        "bytes": 6335
+      },
+      "user": {
+        "sha256": "ef7add937c85a0ca6f96b840c56631374e4e3b9a0f9301807d46788e6cf0cac2",
+        "bytes": 1538
+      }
+    },
+    "note-item-hint": {
+      "system": {
+        "sha256": "4e5494b229979e406581abc1478a50720e46c472d5d9d6005d0e9e0a8e099ea1",
+        "bytes": 6335
+      },
+      "user": {
+        "sha256": "a6348f5408ade7265a176a16b24830a94c8c77204d4a10c9dc097cc14ed64c9a",
+        "bytes": 1938
+      }
+    },
+    "note-item-alone-brain-dump": {
+      "system": {
+        "sha256": "4e5494b229979e406581abc1478a50720e46c472d5d9d6005d0e9e0a8e099ea1",
+        "bytes": 6335
+      },
+      "user": {
+        "sha256": "c73b218e7afa0415ed954bbe4a0127e47c3fcbe8969a02b95de61611fa33d839",
+        "bytes": 1369
+      }
+    },
+    "note-session-titled": {
+      "system": {
+        "sha256": "4e5494b229979e406581abc1478a50720e46c472d5d9d6005d0e9e0a8e099ea1",
+        "bytes": 6335
+      },
+      "user": {
+        "sha256": "a5c94d73e3b878e9105f472527da3aada952ab178b6282b7c2311dabddbf48e7",
+        "bytes": 830
+      }
+    },
+    "note-session-untitled-instruction": {
+      "system": {
+        "sha256": "4e5494b229979e406581abc1478a50720e46c472d5d9d6005d0e9e0a8e099ea1",
+        "bytes": 6335
+      },
+      "user": {
+        "sha256": "4da253d49600aded0c0fa087e3a0d5fa5c43d13f96b4ca4fdaa975ff15d2125c",
+        "bytes": 1228
+      }
+    },
+    "reply-blank": {
+      "system": {
+        "sha256": "bf0ec1804843ab3186e89891e8ec6a2508a2da855b78fa106a985d2e17456c26",
+        "bytes": 11105
+      },
+      "user": {
+        "sha256": "b13b72d2f29150b2365f4784b6a3d16a5b219bc4234c47aad9fc0bb4bc9238c4",
+        "bytes": 1746
+      }
+    },
+    "reply-instruction": {
+      "system": {
+        "sha256": "bf0ec1804843ab3186e89891e8ec6a2508a2da855b78fa106a985d2e17456c26",
+        "bytes": 11105
+      },
+      "user": {
+        "sha256": "52c8a961ba55651318103d2e79112beeab89a9d7f5c73868991e765fde0ccc7c",
+        "bytes": 1483
+      }
+    }
+  }
+}
