@@ -2699,6 +2699,12 @@ desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Al
 (`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
 focus in the view. Closing it leaves the main draft and caret as they were and, on the desktop, gives the main box the focus back.
 
+Every assistant message with that head-row ↩ also has **↩ at its bottom right**, just left of its read/unread circle where
+there is one, and alone where there is none (including non-Manager conversations). It opens the same turn through the
+head's own reply path and turns gold with it while a reply waits. `placeReadEnd` gives both controls the existing last-line
+room: they share the free space at the end of the final paragraph, heading, list item or quote; only when it will not fit
+do they take a new line, as they do below code, tables, boards or rules. No earlier line is rewrapped.
+
 The phone's box has the same **⌨ Keyboard at the end** as the main draft and the Edit Note window, throughout all three
 phases: while the keyboard is down, at its lower right, a tap puts the caret and inner scroll at the very end and focuses
 inside the trusted lift (even if iOS sends no click), without blurring. A focus alone never hides it.
