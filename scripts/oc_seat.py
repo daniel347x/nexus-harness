@@ -1384,7 +1384,8 @@ def wait_quick_mcp(max_s: int = 90) -> None:
 
 def fork_prompt(*, sid: str, socket: str, program: str | None, map_handles: list[str]) -> str:
     """The QUICK PROGRAM fork worker's message: Manager context is background, the socket is authority;
-    cross-check every Project Map; clean pieces report in their own sockets, interrupted pieces resume in place."""
+    cross-check every Project Map; helpers follow the current DeepSeek default and company-facing exception;
+    clean pieces report in their own sockets, interrupted pieces resume in place."""
     prog = f" for program {program}" if program else ""
     cross = "".join(f"Before you act, render the current Project Map {map_handle} in full; cross-check its required and "
                    "task-relevant material against what this conversation already covers; reuse what is adequately covered, "
@@ -1976,7 +1977,7 @@ def drop_fork_receipt(receipt: str) -> None:
 #   id=oc-seat@manager_fork_prompt,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Shared socketless Manager fork doctrine: preserve FORK and native substitution anchors, fresh overlap routing and five bells; a quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line. With receipt (pre-created by the call) the fork fills that AP in and creates none; without, it creates its own. Forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
+#   comment=Shared socketless Manager fork doctrine: preserve FORK and native substitution anchors, fresh overlap routing and five bells; helpers follow the current DeepSeek default with the named company-facing exception. A quick fork worker's 🍴 Result and, on every route, a forklift's 🚜 Forklift receipt are local APs whose ID leads the final message, then ROUTE, then the Worker line. With receipt (pre-created by the call) the fork fills that AP in and creates none; without, it creates its own. Forklifts write an inline Dan-facing Purpose at either birth and repeat it after that line; only full programs get Board rows.,
 # ]
 def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, effort: str, cwd: str,
                         title: str, tool_use_id: str, forklift: bool, bell: str, runtime: str = "claude",
@@ -1988,7 +1989,8 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     (fork_receipt): the fork fills it in below its stub line and never creates another; None keeps create-your-own.
     Both kinds' final messages share one first-lines order: the AP-ID, the clause's ROUTE line and comparison, then
     the Worker line; a forklift's one Dan-facing Purpose (both birth routes) follows that line. Quick cards replace
-    Board rows. This overrides the socket clauses; the reader-keyed FORK prefix stays unchanged."""
+    Board rows. Helpers follow the current DeepSeek default and the named company-facing exception.
+    This overrides the socket clauses; the reader-keyed FORK prefix stays unchanged."""
     def native(text: str) -> str:
         if runtime != "opencode":
             return text
