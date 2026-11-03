@@ -38,7 +38,7 @@ CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-ma
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
 # 5 s countdowns and its slow first syntheses on both devices.
 VIRTUAL_MS = {'read-aloud-next': 200000, 'older-manager': 150000,
-             'round-reads': 30000}
+             'round-reads': 30000, 'phone-programs': 60000}
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation')

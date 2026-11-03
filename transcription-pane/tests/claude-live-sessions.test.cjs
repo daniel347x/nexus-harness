@@ -12,7 +12,7 @@ const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
-function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,sidebarOnly=false,family}={}) {
+function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,sidebarOnly=false,family,fresh=false}={}) {
   const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[];let selection=null,clock=null,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
   // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
@@ -59,6 +59,10 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
   }};
   vm.runInNewContext(shared+'\n'+core+'\n'+shimSource+'\nglobalThis.fetch=legacyMarks(globalThis.fetch);\n'+marksSource+'\n'+source,context);
   const api=context.opcClaudeHistory.create(doc);
+  // Legacy inner-tree cases start in an already-browsing pane, not at its cold-load boundary.
+  // Treat their directly supplied fixture keys as initialized; Programs return cases opt into
+  // the actual fresh-load seed, also exercised end to end by programs-return.html.
+  if(!fresh){api.state.collapseSeeded.has=()=>true;api.state.treeCycle=undefined;api.state.oc.status='unavailable';}
   return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('Programs opens host summaries only; native history is one deliberate read and stays through later host refreshes',async()=>{
@@ -703,7 +707,7 @@ for(const sidebarOnly of [false,true])test('Programs return: fresh load, paged a
     child=seat(982,{program:'AWAY01',kind:'helper',parentSeat:lead.executionId,title:'child'});
   const saved=new Map([['pane_lineage_open',JSON.stringify([['p:AWAY01',true],['s:'+c.executionId,false],['heading:p:AWAY01',true]])],
     ['pane_program_auto','["p:AWAY01"]'],['pane_sidebar_sections','{"collapsed":[],"activeOnly":["programs:quick"]}'],['pane_sidebar_pinned_open','true']]);
-  const storage={getItem:k=>saved.get(k)??null,setItem:(k,v)=>saved.set(k,String(v))},f=fixture(undefined,{storage,sidebarOnly}),s=f.api.state;
+  const storage={getItem:k=>saved.get(k)??null,setItem:(k,v)=>saved.set(k,String(v))},f=fixture(undefined,{storage,sidebarOnly,fresh:true}),s=f.api.state;
   const draw=()=>{s.inventoryAt=Date.now();f.api.inventory(true);},head=()=>find(programOf(f,'AWAY01'),'program-head')[0],
     signature=()=>JSON.stringify([[...s.lineageOpen],[...s.foldOpen],[...s.sections.collapsed],[...s.expanded],[...s.activeOnly].map(([k,o])=>[k,[...o.open]])]);
   f.setNow(1000000);draw();s.inventory=[c,lead,child];draw();
@@ -730,14 +734,14 @@ for(const sidebarOnly of [false,true])test('Programs return: fresh load, paged a
   if(sidebarOnly){assert.equal(f.el('sessions-cycle').textContent,'Show running');f.api.cyclePhoneTree();}
   else f.el('sessions-collapse').onclick();
   assert.equal(head().getAttribute('aria-expanded'),'true','one top-toggle tap still shows minimal running work');
-  const reloaded=fixture(undefined,{storage,sidebarOnly});reloaded.setNow(2230000);reloaded.api.state.inventoryAt=2230000;reloaded.api.state.inventory=[c,lead,child];reloaded.api.inventory(true);
+  const reloaded=fixture(undefined,{storage,sidebarOnly,fresh:true});reloaded.setNow(2230000);reloaded.api.state.inventoryAt=2230000;reloaded.api.state.inventory=[c,lead,child];reloaded.api.inventory(true);
   assert.equal(find(programOf(reloaded,'AWAY01'),'program-head')[0].getAttribute('aria-expanded'),'false','full load always resets even immediately after an open');
 });
 
 test('Programs return: auto ignores hidden transitions and first return baseline, but later on-screen transitions still act',()=>{
   const c=cond(990,'AUTO01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false}}),
     worker=ocRow('awayautoworker',{program:'AUTO01',kind:'seat',conductorN:1,busy:false});
-  let now=5000000;const f=fixture(),s=f.api.state,draw=()=>{f.setNow(now);s.inventoryAt=now;s.oc.observedAt=now;f.api.inventory(true);};
+  let now=5000000;const f=fixture(undefined,{fresh:true}),s=f.api.state,draw=()=>{f.setNow(now);s.inventoryAt=now;s.oc.observedAt=now;f.api.inventory(true);};
   f.setNow(now);s.inventory=[c];s.oc={rows:[worker],status:'complete',observedAt:now};s.auto.add('p:AUTO01');draw();
   f.api.programsShown(false);worker.busy=true;draw();assert.equal(s.foldOpen.get('p:AUTO01'),false,'hidden activity does not open it');
   now=5030000;f.setNow(now);f.api.programsShown(true);draw();assert.equal(s.foldOpen.get('p:AUTO01'),false,'return is a baseline, not an auto opening');
@@ -752,7 +756,7 @@ test('Programs return: auto ignores hidden transitions and first return baseline
 test('Programs return: late OpenCode inventory is still the first auto baseline, and new roots do not reopen hand-folded sections',()=>{
   const c=cond(995,'LOAD01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false}}),
     worker=ocRow('loadingautoworker',{program:'LOAD01',kind:'seat',conductorN:1,busy:true});
-  const f=fixture(),s=f.api.state;f.setNow(6000000);s.inventory=[c];s.inventoryAt=6000000;s.auto.add('p:LOAD01');f.api.inventory(true);
+  const f=fixture(undefined,{fresh:true}),s=f.api.state;f.setNow(6000000);s.inventory=[c];s.inventoryAt=6000000;s.auto.add('p:LOAD01');f.api.inventory(true);
   assert.equal(s.autoSeen.size,0,'host list alone cannot baseline the still-loading mixed-backend tree');
   s.oc={rows:[worker],status:'complete',observedAt:6000000};f.api.inventory(true);
   assert.equal(s.foldOpen.get('p:LOAD01'),false,'initial OpenCode busy arrivals cannot undo fresh collapse');assert.ok(s.autoSeen.has('p:LOAD01'));
