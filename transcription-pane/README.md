@@ -2546,8 +2546,12 @@ touches its text. **Phone:** the whole visible screen, on the same `--m-viewport
 large reader and the maximized text box above the keyboard; the Programs frame asks `/m` to open it (as it does for ★ Starred),
 and focus goes into the box at once so the keyboard comes up. **Desktop:** a large panel over the page; an item's note opens in the
 page around the sessions frame (`item-stars.js` `noteEditor`), as the reply view does, so it has the whole window. A session's note keeps
-its single column in the frame. Notes are
-multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
+its single column in the frame.
+
+On the phone every note box (items, calls, sessions, saved views, Recent roots and notes with no subject) has **⌨** in its
+reserved lower-right column while the keyboard is down: the main draft's end-caret, scroll-to-end and synchronous tap-focus
+behaviour, never a blur. Focus alone does not hide it; the measured keyboard does. The reply view uses the same `textEntry`.
+Notes are multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
 why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the large reader's own Escape) and closes it
 keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window, and Alt+R is the window's own Refine, never the page's. **Delete note** is a separate red button at the bottom, only when a saved note
 exists (not while adding a new note, even with an unsaved draft). It asks **Delete this note?**, just as the ★ list's
@@ -2695,6 +2699,10 @@ desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Al
 (`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
 focus in the view. Closing it leaves the main draft and caret as they were and, on the desktop, gives the main box the focus back.
 
+The phone's box has the same **⌨ Keyboard at the end** as the main draft and the Edit Note window, throughout all three
+phases: while the keyboard is down, at its lower right, a tap puts the caret and inner scroll at the very end and focuses
+inside the trusted lift (even if iOS sends no click), without blurring. A focus alone never hides it.
+
 1. **Phase 1, his instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
    `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
    (an instruction to the block writer, which may also say what he wants to ask; Refine keeps those words). **RA&B** is Refine, then short Blocks.
@@ -2746,10 +2754,22 @@ conversation views and reads plainly as raw text for the Manager. It goes as **o
 `phoneSend(true, id)` or `send(id)`), so the journal, receipt, reconnect and steer are unchanged and there is no second route. The sent pills vanish
 at once; a refused Send leaves the whole message on its own draft chip with the reason in the page's status, the chip carrying its `!` where
 the page's Send marks one (not every early return does: no selected or ready Manager, an earlier Send still unresolved and the like leave a
-plain chip); if nothing could be staged every pill stays and it says why. **RA&S** refines the ticked pills not refined as they stand, in
-parallel, then sends exactly the pills its tap chose, by identity and only if each still reads as the chain left it; words typed into another
+plain chip); if nothing could be staged every pill stays and it says why. **RA&S** opens the main box's two choices:
+**Refine, then Send** (the selection, else the whole response) and **After ---, then Send** (the selection, else after the
+last `---` line outside code fences, else the whole response). The chosen rule refines **every ticked pill** not refined
+as it stands, in parallel; a selection narrows only the pill in the box, the other pills have none. An unchanged clean
+draft skips Refine. It then sends exactly those pills, by identity and only if each still reads as the chain left it; words typed into another
 pill meanwhile stay for a later Send, and switching and background work stay free. A background result or failure with the view closed lands
 in its pill or says so over the page, with Open.
+
+Each phase-3 Refine request contains the conversation before the turn, THE TURN (a message whole; a call's name/status,
+input and output), CHAT AFTER, REPLY MODE with that pill's summary, the draft before the passage, the selected/whole/After
+`---` passage, and any draft after it, plus this browser's four saved prompt parts and matching dictionary terms. The prefix
+before `---` is draft-before, not discarded; a selection's suffix is draft-after. The browser forwards every piece the
+reader returned. Existing reader bounds still apply: Budgeted history explicitly budgets the earlier prose; CHAT AFTER is
+at most 20% of the context budget and 10 KiB even in Whole mode, and a call's input/output retain the note reader's 8/16 KiB
+head-and-tail cuts. Thus this is not a promise of 100% of an arbitrarily long later chat or tool payload. Those bounds need
+a separately authorized server change; this browser update changes no route and needs only a desktop and `/m` reload.
 
 **Help says what each step really does.** `TIPS` is one table of plain words: `paint` sets each button's hover text with its label, so a tip always
 fits what the button does now (RA&B or RA&S, ✍️ Short and ✍️ Full, Stop Claude or Send, Cancel, Undo, Redo or Use result), and the block sheet's OK and Cancel have
@@ -3324,8 +3344,9 @@ The **inner history**, browser-style:
   ends a selection in it holds, so the text can be copied. The 📝 Note box still edits the exact source. The badge still shows how many entries its inner history
   holds (brighter from 5, brighter still from 10). Source (conversation/session/turn, pick kind, program position, handle),
   *↳ at 3/7 · ‹the entry›* (or where the digging went on to), when and device share **one truncated line beside the buttons**,
-  with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card (Save,
-  Cancel; Ctrl/Cmd+Enter, Escape), **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
+  with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
+  Cancel; Ctrl/Cmd+Enter, Escape); on the phone it opens the same whole-screen Edit Note window as a saved view, with **⌨**,
+  Refine and unsaved-text recovery, and saves through this root's unchanged writer. **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
   sources and notes, including the stored text omitted by the display cut (stored names remain 2,048 characters and
   description metadata 320; no migration). Inner-history sheet cards share the caps, wrapping names and one-line
   description/source; strip rows stay their old height, name first, with description/source secondary and details on hover.

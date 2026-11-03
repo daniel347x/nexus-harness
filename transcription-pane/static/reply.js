@@ -67,7 +67,7 @@
     engine().liftTaps(event => {
       const on = view && config.sheet && keyboardUp() && view.layer.contains(event.target);
       const control = on ? event.target.closest?.('a, button, label, .opc-reply-help-sheet') : null;
-      return control && control.tagName !== 'A' ? control : null;
+      return control && control.tagName !== 'A' && !control.classList.contains('opc-note-kbd') ? control : null;  // ⌨ has the shared down-keyboard rule
     });
   }
 
@@ -427,9 +427,9 @@
   //   id=opc-pane@replyRefineAndSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=RA&S: every ticked pill not yet refined as it stands is refined (After ---'s rule), in parallel (a draft of Claude's arrives already clean, so only his edits bring Refine back), then Send of exactly the pills the tap chose, by identity, each still as the chain left it (its text the refined text, still there, still ticked). Switching, typing and the background all stay free meanwhile: words typed into another pill stay for a later Send, and any stop sends nothing.,
+  //   comment=RA&S's two-choice menu applies Refine or After --- to every ticked pill not yet refined as it stands in parallel: a selection narrows only the pill in the box and each other pill uses the chosen rule without a selection. A draft of Claude's arrives already clean. Then Send of exactly the pills the choice chose by identity each still as the chain left it. Switching typing and background work stay free; words typed into another pill stay for later and any stop sends nothing.,
   // ]
-  async function refineAndSend(r) {
+  async function refineAndSend(r, mode = 'break') {
     if (view.chain) { for (const job of view.chain) jobs.get(job)?.controller.abort(); return 'cancelled'; }
     settle(r);
     const chosen = r.pills.filter(goes);
@@ -437,7 +437,7 @@
     const todo = chosen.filter(p => p.text !== p.refined), open = view, release = engine().holdAwake();
     open.chain = todo.map(p => p.id);
     try {
-      const outcomes = await Promise.all(todo.map(p => refine(r, p, 'break')));
+      const outcomes = await Promise.all(todo.map(p => refine(r, p, mode)));
       if (outcomes.some(o => o !== 'applied')) { say(r, 'RA&S stopped: nothing was sent; your words are kept.', outcomes.includes('failed')); return 'stopped'; }
       settle(r);
       if (vanished(r)) { say(r, 'RA&S stopped: another tab sent, emptied or cleaned up this reply, so nothing was sent; your words are kept.'); return 'stopped'; }
@@ -486,7 +486,7 @@
       lead: 'One pill per block. Tap a pill, say what you want about its block in the box, then Send. ✎ on a pill is a draft of your words, written from your instruction: it goes with Send once you have opened it here.',
       refine: 'Clean up what you are saying about this block, the words the Manager will read under its summary. Nothing is sent yet. It cleans up the selection, or the whole text, with your Refine settings; the turn, its conversation and this block’s summary go as context.',
       after: 'Clean up only the part after the last --- line (or the selection); the text above it stays as it is. Nothing is sent yet.',
-      chain: 'Refine and Send in one tap: cleans up each checked pill not yet refined, as After --- does, then sends them. A draft you have not changed is already clean. If a Refine fails, or a pill changes meanwhile, nothing is sent.',
+      chain: 'Choose Refine, then Send (the selection, else the whole response) or After ---, then Send (the selection, else the text after the last ---, else the whole response). That rule cleans up EVERY checked pill not yet refined, in parallel; a selection narrows only the pill in the box. Then it sends exactly those pills. An unchanged draft is already clean. If any Refine fails, or a chosen pill changes meanwhile, nothing is sent.',
       go: manager => 'Once you have said what you want about each block (one pill above per block), send your reply: every pill with a check mark goes to ' + manager + ' as one message, your actual next message, each block’s summary above your words. Sent pills disappear; the others stay for later.',
     },
     picker: {
@@ -580,6 +580,9 @@
     view.chainButton.textContent = sends ? (view.chain ? 'Cancel' : 'RA&S') : (jobs.has('i:' + r.key) ? 'Cancel' : 'RA&B');
     view.chainButton.title = sends ? (view.chain ? TIPS.cancelChain : tips.chain) : (jobs.has('i:' + r.key) ? TIPS.cancel : tips.chain);
     view.chainButton.disabled = writing || sheet || (sends && !count);
+    if (!sends || writing || sheet || view.chain) view.menu(false);
+    if (sends) view.chainButton.setAttribute('aria-haspopup', 'menu'); else view.chainButton.removeAttribute('aria-haspopup');
+    view.chainButton.setAttribute('aria-label', sends ? 'Refine or After ---, then Send' : view.chainButton.textContent);
     // In the instruction's step the go button is ✍️ Short and ✍️ Full stands beside it; while either writes the go button is Stop Claude and
     // ✍️ Full gives way, so the phone's row is no wider than it ever was then (the status line names the mode).
     view.go.textContent = sends ? 'Send' + (count ? ' · ' + count : '') : (writing ? 'Stop Claude' : '✍️ Short');
@@ -593,7 +596,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left; who is user, assistant or call, a tool call naming its tool, its excerpt the bar's preview or its input's start): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box, and the message he is answering stays in view (note-editor.js messageView: the row's own text, or one read of its own after a reload): beside the box on the desktop, above it on the phone, with ⤢ for a larger view and the block's summary at the head of the same scroller. text: the message; excerpt: what names a turn with no text in hand (a ★ entry still loading). The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is ✍️ Short (Stop Claude while either mode writes) or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
+  //   comment=Opens one turn's reply from its stamped star key/ref without starring it: assistant user or call with its tool name; existing pills else an empty instruction. show keeps one textarea through all three phases with the real message beside it on desktop or above it on the phone. The phone uses note-editor textEntry's shared ⌨ at the box's lower right only while the keyboard is down with trusted-lift end-caret focus; desktop keeps its textarea. Phase 3 RA&S opens the two-choice Refine/After --- menu for all ticked unrefined pills; RA&B remains Refine then short blocks. Focus is inside the opening tap. Escape closes help picker or menu before the view keeping words; desktop returns the main box its unchanged draft/caret. Send shortcuts belong to this view and Alt+R its Refine.,
   // ]
   function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -625,11 +628,20 @@
     const actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
     const refineButton = button('Refine', 'opc-note-refine'), afterButton = button('After ---', 'opc-note-after'), undoButton = button('Undo', 'opc-note-undo'); undoButton.hidden = true;
     const chainButton = button('RA&B', 'opc-note-ras'), full = button('✍️ Full', 'opc-note-write-full opc-reply-full'), go = button('✍️ Short', 'opc-note-save');
-    tools.append(refineButton, afterButton, undoButton); end.append(chainButton, full, go); actions.append(tools, end);
+    const rasMenu = el('span', 'opc-note-ras-menu'), rasSlot = el('span', 'opc-note-ras-slot');
+    rasMenu.hidden = true; rasMenu.setAttribute('role', 'menu'); rasMenu.setAttribute('aria-label', 'Refine or After ---, then Send');
+    const choice = (label, hint, cls) => { const b = button(label, 'opc-note-ras-choice ' + cls, label + ': ' + hint); b.setAttribute('role', 'menuitem'); b.append(el('small', '', hint)); return b; };
+    const rasRefine = choice('Refine, then Send', 'Every checked response; a selection narrows only the one in the box', 'opc-note-ras-refine');
+    const rasBreak = choice('After ---, then Send', 'After each last ---, else the whole response; a selection here wins', 'opc-note-ras-break');
+    rasMenu.append(rasRefine, rasBreak); rasSlot.append(rasMenu, chainButton);
+    tools.append(refineButton, afterButton, undoButton); end.append(rasSlot, full, go); actions.append(tools, end);
     const strip = config.sheet ? el('div', 'opc-reply-strip') : null;
-    if (strip) { strip.append(pills, card); panel.append(top, strip, message.node, box, status, actions); } else { work.append(top, pills, card, box, status, actions); panel.append(message.node, work); }
+    const entry = engine().textEntry(box, config.sheet);
+    if (strip) { strip.append(pills, card); panel.append(top, strip, message.node, entry.node, status, actions); } else { work.append(top, pills, card, entry.node, status, actions); panel.append(message.node, work); }
     layer.append(panel);
-    view = { reply: r, layer, panel, work, box, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, shown: null, selection: null, writing: null, picker: null, chain: null, help: null };
+    view = { reply: r, layer, panel, work, box, entry, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, shown: null, selection: null, writing: null, picker: null, chain: null, help: null,
+      menu(show) { rasMenu.hidden = !show; chainButton.setAttribute('aria-expanded', String(!!show)); }, rasMenu };
+    view.menu(false);
     const state = view, remember = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
     refineButton.addEventListener('click', () => void refine(r, shownTarget(r), 'whole'));
     afterButton.addEventListener('click', () => void refine(r, shownTarget(r), 'break'));
@@ -638,14 +650,20 @@
     more.addEventListener('click', () => { if (more.disabled) return; const t = shownTarget(r); t.text = box.value; leave(t); r.active = null; save(r); paint(); focusBox(); });
     tick.addEventListener('change', () => { const p = shownTarget(r); if (p !== r.instruction) { p.ticked = tick.checked; put(r); } });
     drop.addEventListener('click', () => { const p = shownTarget(r); if (p === r.instruction || (p.text.trim() && !globalThis.confirm('Drop this pill and its words?'))) return; jobs.get(p.id)?.controller.abort(); r.pills = r.pills.filter(x => x !== p); r.active = r.pills[0]?.id || null; put(r); });
-    chainButton.addEventListener('click', () => void (r.instruction === shownTarget(r) ? refineAndBlocks(r) : refineAndSend(r)));
+    chainButton.addEventListener('click', () => {
+      if (r.instruction === shownTarget(r)) void refineAndBlocks(r);
+      else if (state.chain) void refineAndSend(r);  // Cancel still acts at once, no menu
+      else state.menu(rasMenu.hidden);
+    });
+    for (const [item, mode] of [[rasRefine, 'whole'], [rasBreak, 'break']]) item.addEventListener('click', () => { state.menu(false); if (!chainButton.disabled) void refineAndSend(r, mode); });
+    layer.addEventListener('pointerdown', event => { if (!rasMenu.hidden && !rasSlot.contains(event.target)) state.menu(false); }, true);
     go.addEventListener('click', () => void (r.instruction === shownTarget(r) ? writeBlocks(r, 'short') : send(r)));
     full.addEventListener('click', () => void (r.instruction === shownTarget(r) && writeBlocks(r, 'full')));
     box.addEventListener('input', () => { closeHelp(); shownTarget(r).text = box.value; if (!save(r)) say(r, 'This device would not keep this text: it is on this page only.', true); paintPills(r); paint(); remember(); });
     for (const type of ['select', 'keyup', 'pointerup', 'focus']) box.addEventListener(type, remember);
     state.onSelection = remember; document.addEventListener('selectionchange', remember);
     state.onKey = event => {
-      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (state.help) closeHelp(); else if (state.picker) closePicker(); else close(); }
+      if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (state.help) closeHelp(); else if (state.picker) closePicker(); else if (!rasMenu.hidden) state.menu(false); else close(); }
       else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); go.click(); }
       else if (event.altKey && !event.ctrlKey && /^r$/i.test(event.key)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }
     };
@@ -662,7 +680,7 @@
     const open = view; if (!open) return false;
     const r = open.reply;
     settle(r); leave(shownTarget(r));
-    open.writing?.abort(); open.message.abort();
+    open.writing?.abort(); open.message.abort(); open.entry.abort();
     save(r);
     view = null;
     window.removeEventListener('keydown', open.onKey, true); document.removeEventListener('selectionchange', open.onSelection);

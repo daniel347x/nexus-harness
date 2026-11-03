@@ -151,7 +151,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns View's inner history, shared Recent roots and saved views, and paints the header row (‹ · the entry's name with n/N and description below · › · 🕘 · ★): the name opens inner history, whose root card opens its pop-up. 🕘 opens the remembered All/Saved choice; ★, ⋯ → Saved views and the empty View's Saved views open that same panel on Saved for this opening only, without changing the remembered switch. The switch still remembers explicit choices; only the door for the panel's current mode lights. Names/descriptions use smart 256-character middle cuts; cards grow around names and whole Markdown notes. Navigation, source/pop-up, depth badges, metadata enrichment and ordered saves stay shared by desktop and phone.,
+  //   comment=Owns View's inner history shared Recent roots and saved views and the name-first header with navigation Recent/Saved menu and maximize. Saved doors pick Saved for this opening without changing the remembered All/Saved switch. Phone Recent-root notes use the same Edit Note window and keyboard-at-end as saved-view notes through startNote; the desktop and a page without an editor keep the inline note box and the same saveNote writer. Names/descriptions retain their 256-character middle cuts and cards grow around whole Markdown notes. Navigation source/pop-up depth metadata and ordered saves stay shared.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null,
     saved = null, editor = null, closeMenu = null}) {
@@ -445,14 +445,26 @@ const opcViewHistory = (() => {
       if (!first.selection && first.lookup === 'pending') lookup(state.entries[0]);
       return render(current());
     }
+    // @beacon[
+    //   id=opc-pane@viewRootNote,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=A Recent-root note on the phone opens the page's shared Edit Note window so it has the same ⌨ Refine and recovery as every other note. Save uses saveNote with this root's captured key through the existing roots writer. Desktop or no editor retains the inline card box and its native focus. Saved-view notes remain independent.,
+    // ]
     function startNote(key) {
       const card = cards().find(c => c.key === key); if (!card) return;
+      const ed = device === 'phone' ? (() => { try { return editor?.() || null; } catch (_) { return null; } })() : null;
+      if (ed?.open) {
+        const t = rootText(card.root || {handle: key}, false);
+        return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Recent root · ' + t.source, text: card.note || '', key: 'recent-root:' + key,
+          save: text => saveNote({key, text})});
+      }
       outer.editing = {key, text: card.note || ''}; paintPanel(true);
       const area = $('roots-list')?.querySelector?.('textarea');
       area?.focus?.(); try { area?.setSelectionRange?.(area.value.length, area.value.length); } catch (_) { /* the caret where it lands */ }
     }
-    async function saveNote() {
-      const editing = outer.editing; if (!editing) return false;
+    async function saveNote(editing = outer.editing) {
+      if (!editing) return false;
       if (editing.saved) {
         const vkey = savedKey(editing.key), now = saved?.get(vkey);
         const ok = now ? await saved.set(vkey, {...now, note: editing.text.slice(0, SAVED_NOTE_MAX)}) : false;

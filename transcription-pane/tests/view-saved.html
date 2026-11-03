@@ -143,7 +143,10 @@
       fx.roots.db.roots.find(r=>r.key===A)?.entries.length===3);
     await doorChecks(P,'phone');
     hist.openRoots();await until(()=>!g('roots-panel').hidden&&cardOf(P,A),'Recent roots open');
-    hist.startNote(A);hist.outer.editing.text='Recent note: why A mattered';await hist.saveNote();
+    opcNoteEditor.configure({sheet:true});act(cardOf(P,A),'note').click();
+    const rootEditor=document.querySelector('.opc-note-editor');
+    check('phone Recent-root Note uses the shared whole-screen Edit Note window with ⌨, not a second inline edit box',rootEditor?.dataset.layout==='sheet'&&rootEditor.querySelector('.opc-note-kbd')&&!rootEditor.querySelector('.opc-note-kbd').hidden&&rootEditor.querySelector('.opc-note-where').textContent.startsWith('Recent root · ')&&!cardOf(P,A).querySelector('textarea'));
+    rootEditor.querySelector('textarea').value='Recent note: why A mattered';rootEditor.querySelector('textarea').dispatchEvent(new Event('input',{bubbles:true}));rootEditor.querySelector('.opc-note-save').click();await until(()=>!document.querySelector('.opc-note-editor'),'Recent note saved');await settled(P);
     await until(()=>cardOf(P,A)&&!cardOf(P,A).querySelector('textarea'),'note saved');
     const star=act(cardOf(P,A),'star');
     check('Recent roots: each card has a ☆ (unlit, a button beside 📝 Note), the head has All ⇄ ★ Saved with All pressed, the cards keep their ✕/📝 and fit 390 px',
@@ -232,7 +235,7 @@
       same(fx.saved.entries[VA].entries,A1.entries)&&fx.saved.entries[VA].saved===A1.saved&&Number.isFinite(fx.saved.entries[VA].noted)&&
       cardOf(P,A).querySelector('.g-rcard-note li')&&recentA.note==='');
     hist.saved.show('all');await until(()=>cardOf(P,A)&&!cardOf(P,A).dataset.saved,'All');
-    hist.startNote(A);hist.outer.editing.text='Recent note, rewritten';await hist.saveNote();
+    hist.startNote(A);document.querySelector('.opc-note-editor textarea').value='Recent note, rewritten';document.querySelector('.opc-note-editor .opc-note-save').click();await until(()=>!document.querySelector('.opc-note-editor'),'Recent note rewritten');await settled(P);
     check('and a new Recent-roots note on A leaves the saved view\'s note as it was',fx.roots.db.roots.find(r=>r.key===A).note==='Recent note, rewritten'&&fx.saved.entries[VA].note.startsWith('## Saved note'));
     // --- unstar, with Undo
     hist.saved.show('saved');await until(()=>cardOf(P,A)?.dataset.saved==='true','saved again shown');

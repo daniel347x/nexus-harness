@@ -579,6 +579,33 @@
       check('phone: and the native click toggles it',large());
       delete visualViewport.height;E.close();E.configure({sheet:false});globalThis.fetch=realFetch;localStorage.clear();
     }
+    // Every note caller uses this one editor: no subject-specific keyboard paths to miss a session, a retained item or
+    // a saved/Recent view. The real-touch trusted-event proof is in message-in-view; here the no-click iOS lift is replayed.
+    for(const sheet of [false,true])for(const [name,key,context] of [
+      ['message','item:keyboard-message',{item:'item:keyboard-message'}],['tool call','item:keyboard-call',{item:'item:keyboard-call',call:true}],
+      ['starred/retained item','item:keyboard-starred',{item:'item:keyboard-starred'}],['session','session:keyboard',{session:'session:keyboard'}],
+      ['saved view','view:keyboard',null],['Recent root','root:keyboard',null],['other note',null,null]]){
+      E.configure({sheet});document.documentElement.style.setProperty('--m-viewport-height',innerHeight+'px');Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>innerHeight});visualViewport.dispatchEvent(new Event('resize'));
+      E.open({title:name,key,context,text:'word\n'.repeat(80),message:{text:'The message'},save:()=>true});const b=box(),kbd=$('.opc-note-kbd');
+      check(`${sheet?'phone':'desktop'} ${name}: keyboard affordance on the shared box, phone only`,sheet?!!kbd&&!kbd.hidden&&!b.readOnly:!kbd);
+      if(sheet){
+        let calls=0,blurred=0;const focus=b.focus.bind(b),blur=b.blur.bind(b);b.focus=(...a)=>{calls++;return focus(...a);};b.blur=(...a)=>{blurred++;return blur(...a);};b.setSelectionRange(0,2);b.scrollTop=0;
+        const down=new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:9,clientX:10,clientY:10});kbd.dispatchEvent(down);
+        check('phone '+name+': ⌨ never takes focus on its press',down.defaultPrevented&&document.activeElement===b&&blurred===0);
+        kbd.dispatchEvent(new PointerEvent('pointerup',{bubbles:true,pointerType:'touch',isPrimary:true,pointerId:9,clientX:10,clientY:10}));kbd.click();
+        check('phone '+name+': lift without a native click refocuses once at the end; late click swallowed',calls===1&&blurred===0&&document.activeElement===b&&b.selectionStart===b.value.length&&b.selectionEnd===b.value.length&&b.scrollTop>=b.scrollHeight-b.clientHeight-1&&!kbd.hidden);
+        Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>innerHeight-300});visualViewport.dispatchEvent(new Event('resize'));check('phone '+name+': measured keyboard hides ⌨',kbd.hidden);
+        Object.defineProperty(visualViewport,'height',{configurable:true,get:()=>innerHeight});visualViewport.dispatchEvent(new Event('resize'));check('phone '+name+': dismissal with focus kept reveals ⌨',!kbd.hidden&&document.activeElement===b);
+        if(name==='message'){
+          const width=Object.getOwnPropertyDescriptor(window,'innerWidth'),height=Object.getOwnPropertyDescriptor(window,'innerHeight');
+          Object.defineProperty(window,'innerWidth',{configurable:true,value:844});Object.defineProperty(window,'innerHeight',{configurable:true,value:390});visualViewport.dispatchEvent(new Event('resize'));
+          check('phone: a rotation after ⌨ does not mistake its old tap height for an open keyboard',!kbd.hidden);
+          Object.defineProperty(window,'innerWidth',width);Object.defineProperty(window,'innerHeight',height);visualViewport.dispatchEvent(new Event('resize'));
+        }
+      }
+      E.close();delete visualViewport.height;
+    }
+    E.configure({sheet:false});
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

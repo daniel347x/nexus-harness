@@ -185,6 +185,17 @@ body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-msg-body {
 .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message="large"] > :is(.opc-note-where, .opc-note-writer, .opc-note-restored) { display: none; }
 .opc-note-editor[data-layout="sheet"]:not(.opc-reply) .opc-note-panel[data-message="large"] > .opc-note-top { display: none; }
 
+/* Every phone reply/note box reserves the main draft's right column for ⌨. The column stays the same width with the
+   keyboard up, so opening it never rewraps text under a finger; textEntry measures visibility, never focus alone. */
+.opc-note-editor[data-layout="sheet"] .opc-note-entry { position: relative; display: flex; flex-direction: column; flex: 1 1 auto; min-height: 6em; min-width: 0; }
+.opc-note-editor[data-layout="sheet"].opc-reply .opc-note-entry { min-height: 3em; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-entry { flex: 5 1 0; min-height: 4.4em; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message="large"] .opc-note-entry { flex: 0 0 4.4em; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel .opc-note-entry > textarea.opc-note-text { flex: 1 1 auto; min-height: 0; padding-right: 56px; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel .opc-note-entry > .opc-note-kbd { position: absolute; z-index: 1; right: 6px; bottom: 6px; width: 40px; height: 40px; min-height: 0; padding: 0;
+  display: grid; place-items: center; font-size: 21px; line-height: 1; border-radius: 9px; color: var(--dim, #8b93a1); -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel .opc-note-entry > .opc-note-kbd[hidden] { display: none; }
+
 /* Notes as Markdown (item-stars.js renderNote), wherever a note is shown whole: the conversation's note lines, the ★ list
    and the session-note block on Programs rows, desktop and phone. The note keeps its own yellow and size; a heading is
    only a little larger and bold (a `#` in a note never becomes a page title); tight margins; lists, inline code and short

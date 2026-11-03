@@ -127,13 +127,60 @@
     globalThis.addEventListener('pointerup', event => {
       const t = lift, control = t?.control.control || t?.control; lift = null;
       if (!t || event.pointerId !== t.id || control.disabled || Math.hypot(event.clientX - t.x, event.clientY - t.y) > 12) return;
-      control.click(); swallowUntil = performance.now() + 1000;
+      if (typeof t.control.activate === 'function') t.control.activate(event); else control.click();
+      swallowUntil = performance.now() + 1000;
     }, true);
     globalThis.addEventListener('click', event => {
       if (!swallowUntil) return;
       const late = performance.now() < swallowUntil; swallowUntil = 0;
       if (late) { event.preventDefault(); event.stopImmediatePropagation(); }
     }, true);
+  }
+
+  // The full viewport is observed before either window opens (and focuses a box). Keep it across windows too: Chrome on
+  // iOS may shrink innerHeight along with the keyboard. As in m.js resume, a focus alone is never evidence of a keyboard.
+  const viewportHeight = () => globalThis.visualViewport?.height ?? globalThis.innerHeight;
+  let keyboardHome = viewportHeight(), keyboardWidth = globalThis.innerWidth;
+  const keyboardButtons = new WeakMap();
+  function measureKeyboard() {
+    const height = viewportHeight(), width = globalThis.innerWidth;
+    if (width !== keyboardWidth) { keyboardHome = height; keyboardWidth = width; }
+    else keyboardHome = Math.max(keyboardHome, height);
+    return height < globalThis.innerHeight || height < keyboardHome;
+  }
+  globalThis.visualViewport?.addEventListener('resize', measureKeyboard);
+  globalThis.addEventListener?.('resize', measureKeyboard);
+  // @beacon[
+  //   id=opc-pane@noteEditorTextEntry,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The phone's shared reply and note text-box wrapper: a reserved right column with the main box's ⌨ only while the measured keyboard is down. Its cancelled press keeps the field's focus; liftTaps runs the end-caret scroll and focus synchronously inside pointerup even when iOS sends no click, with native click for mouse keyboard and VoiceOver. A focus alone never hides it; measured contraction does, and a full viewport reveals it even with stale focus; a rotation retires the tap's old height. End scrolling follows the keyboard resize until Dan navigates scrolls or blurs. Desktop keeps the original textarea alone; abort removes the window's resize listeners.,
+  // ]
+  function textEntry(box, sheet = config.sheet) {
+    if (!sheet) return { node: box, abort() {} };
+    const node = el('div', 'opc-note-entry'), keyboard = el('button', 'opc-note-button opc-note-kbd', '⌨');
+    keyboard.type = 'button'; keyboard.title = 'Keyboard at the end: put the caret at the very end of your words and bring the keyboard back';
+    keyboard.setAttribute('aria-label', 'Keyboard at the end');
+    let endPin = false, atTap = null, width = globalThis.innerWidth;
+    const toEnd = () => { const end = box.value.length; box.setSelectionRange(end, end); box.scrollTop = box.scrollHeight; };
+    const fit = () => {
+      if (width !== globalThis.innerWidth) { width = globalThis.innerWidth; atTap = null; }  // a rotation isn't this tap's keyboard
+      if (atTap !== null && viewportHeight() >= atTap) atTap = null;
+      const up = measureKeyboard() || (atTap !== null && viewportHeight() < atTap);
+      keyboard.hidden = up;
+      if (endPin && box.selectionStart === box.value.length && box.selectionEnd === box.value.length) box.scrollTop = box.scrollHeight;
+    };
+    const resume = () => {
+      atTap = viewportHeight(); endPin = true;
+      toEnd(); box.focus(); toEnd();  // never blur; WebKit needs this focus inside the user's tap, not after an await or frame
+    };
+    keyboardButtons.set(keyboard, resume);
+    keyboard.addEventListener('pointerdown', event => event.preventDefault());
+    keyboard.addEventListener('click', resume);  // mouse, keyboard and VoiceOver; a touch's late click is swallowed by liftTaps
+    for (const type of ['pointerdown', 'keydown', 'wheel', 'touchmove', 'blur']) box.addEventListener(type, () => { endPin = false; }, { passive: true });
+    globalThis.visualViewport?.addEventListener('resize', fit); globalThis.addEventListener('resize', fit);
+    node.append(box, keyboard); fit();
+    return { node, abort() { globalThis.visualViewport?.removeEventListener('resize', fit); globalThis.removeEventListener('resize', fit); } };
   }
 
   // ---- the message in view.
@@ -688,7 +735,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key, a message's or a tool call's; context.call true names a call in the ✍️ buttons' words) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, then (only when it has such a subject) ✍️ Claude writes it as two buttons, ✍️ Short and ✍️ Full, with its model and thinking chip (writeNote, its settings kept on this device), a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, a separate destructive Delete note (only for saved text), Cancel · RA&S (its menu: Refine, then Save · After ---, then Save; refineAndSave) · Save; focus goes into the box at once so the phone's keyboard comes up. Delete note uses the ★ list's same browser confirm, then save('') through the caller's save path: success clears the device draft, runs afterSave and closes as Save does; decline changes nothing, failure keeps the window and its text with the reason. Delete waits while Save, Refine, RA&S or Claude runs. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. A note on an item shows that message (messageView: message.text when the caller holds it, message.ref for a star still being saved, message.excerpt for an unreadable item): beside the box in a panel as large as the page allows on the desktop, above the box on the phone with ⤢ for a larger view; a session's note and a note with no subject keep the single column. Escape is heard first (window capture, before the page's own Escape) and closes Claude's block picker, else RA&S's menu, else the window keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success (the caller's afterSave runs on success; RA&S's background close runs it at once). A note whose Refine & Save is still running in the background does not open: a note over the page says so. Removed on close; never hidden over the page.,
+  //   comment=Opens the one Edit Note window on document.body with the caller's save and afterSave: item notes read their own item and conversation; session notes that session's whole conversation; a saved view or Recent root has no subject. One multi-line textarea with Refine After --- Undo Delete Cancel RA&S and Save plus Short/Full Claude writing for a readable subject. Phone: the full visible screen and textEntry's shared ⌨ at the box's lower right while the keyboard is down; desktop: the original panel and textarea. An item shows messageView beside the work or above it on the phone with its larger-view toggle; other notes keep one column. Focus inside the tap raises the keyboard. Escape closes the picker then the menu then the window keeping unsaved text; Cancel drops it; successful Save/Delete close after the caller saves. Background RA&S keeps its per-note run and recovery; a running note says so rather than opening twice. Removed on close with its entry's listeners retired.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null } = args || {};
@@ -777,11 +824,12 @@
     const saveButton = button('Save', 'opc-note-save', 'Save this note (an empty note removes it)');
     undoButton.hidden = true;
     tools.append(refineButton, afterButton, undoButton); end.append(cancel, rasSlot, saveButton); actions.append(tools, deleteButton, end);
-    work.append(box, status, actions); layer.append(panel);
+    const entry = textEntry(box);
+    work.append(entry.node, status, actions); layer.append(panel);
     // saver: the caller's save(text), afterSave its own step once saved; saveButton: the window's Save; args: how it was
     // opened (a stopped background Refine & Save's Open brings it back).
     const state = { key: typeof key === 'string' && key ? key : null, context: noteContext, conversation: null, saved, saver, afterSave: typeof afterSave === 'function' ? afterSave : null,
-      name, args: { title, subtitle, text: saved, key, context, message, save: saver }, layer, work, box, status, count: counter, shown,
+      name, args: { title, subtitle, text: saved, key, context, message, save: saver }, layer, work, box, entry, status, count: counter, shown,
       refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, deleteButton, run: null, saving: false, undoState: null, selection: null,
       write: writeButton, writeFull, writerChip, writerPanel, writing: null, picker: null, opener: activeControl() };
     state.menu = show => { rasMenu.hidden = !show; rasButton.setAttribute('aria-expanded', String(!!show)); };
@@ -841,7 +889,7 @@
     const open = current;
     if (!open) return false;
     current = null;
-    open.run?.controller.abort(); open.writing?.controller.abort(); open.shown?.abort();
+    open.run?.controller.abort(); open.writing?.controller.abort(); open.shown?.abort(); open.entry.abort();
     window.removeEventListener('keydown', open.onKey, true);
     document.removeEventListener('selectionchange', open.onSelection);
     open.layer.remove();
@@ -850,8 +898,13 @@
     if (open.opener?.isConnected && open.opener.tagName === 'BUTTON') try { open.opener.focus({ preventScroll: true }); } catch (_) { /* gone */ }
     return true;
   }
-  // ⤢ in this window, by the phone's tap rule; the window's other buttons keep the click they have always had.
-  if (globalThis.addEventListener) liftTaps(event => current && config.sheet && keyboardUp(current.box) && current.layer.contains(event.target) ? event.target.closest?.('.opc-msg-grow') : null);
+  // ⌨ in either window acts inside the lift's trusted event even with the keyboard down (m.js's rule). ⤢ in this window
+  // keeps its shared tap rule; the window's other buttons keep the click they have always had.
+  if (globalThis.addEventListener) liftTaps(event => {
+    const button = event.target.closest?.('.opc-note-kbd'), activate = button && keyboardButtons.get(button);
+    if (activate) return { control: button, activate };
+    return current && config.sheet && keyboardUp(current.box) && current.layer.contains(event.target) ? event.target.closest?.('.opc-msg-grow') : null;
+  });
   globalThis.opcNoteEditor = Object.freeze({
     open, close, isOpen: () => !!current,
     // The page's layout, its Refine-key hint and its screen hold: the phone page (m.js) asks for the whole-screen sheet and
@@ -875,7 +928,7 @@
     // prompts and dictionary, a turn's context read, Claude's model, request and reply parser, what kind of subject a context holds and a
     // call's parts and words, a block's drawing, the note over the page, the message in view and the phone's tap rule.
     engine: Object.freeze({ refineSettings, refineParts, dictionary, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
-      subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, keyboardUp, liftTaps }),
+      subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, textEntry, keyboardUp, liftTaps }),
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,
     request: () => current?.lastRequest ?? null,
