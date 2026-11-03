@@ -75,8 +75,9 @@
         keyboard(height);const K='item:opencode:ses_touch@rab'+serial++,name='RA&B '+height+' / '+passage+' / '+mode;
         R.open({star:{key:K,ref:'r'},text:MSG});const b=box(),text='Before SELECTED after\n\n---\n\nnew words';b.value=text;b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();b.setSelectionRange(7,15);b.dispatchEvent(new Event('select'));await sleep(30);
         const actions=rect($('.opc-note-actions')),n=calls.length,w=writerCalls.length;
-        await tap($('.opc-note-ras'));const menu=$('.opc-note-ras-menu'),mr=rect(menu),choices=[...menu.querySelectorAll('button')].filter(b=>!b.hidden);
-        check(name+': one trusted tap opens four choices, on screen above the row, no calls, selection kept '+JSON.stringify([mr.left,mr.top,mr.right,mr.bottom]),!menu.hidden&&choices.length===4&&mr.top>=0&&mr.bottom<=rect($('.opc-note-ras')).top&&mr.left>=0&&mr.right<=innerWidth&&calls.length===n&&writerCalls.length===w&&b.selectionStart===7&&b.selectionEnd===15);
+        await tap($('.opc-note-ras'));const menu=$('.opc-note-ras-menu'),mr=rect(menu),choices=[...menu.querySelectorAll('.opc-note-ras-choice')].filter(b=>!b.hidden),sends=[...menu.querySelectorAll('.opc-reply-rab-send')].filter(b=>!b.hidden);
+        check(name+': one trusted tap opens four choices, each row ending in its → Send, on screen above the row, no calls, selection kept '+JSON.stringify([mr.left,mr.top,mr.right,mr.bottom]),!menu.hidden&&choices.length===4&&mr.top>=0&&mr.bottom<=rect($('.opc-note-ras')).top&&mr.left>=0&&mr.right<=innerWidth&&calls.length===n&&writerCalls.length===w&&b.selectionStart===7&&b.selectionEnd===15&&
+          sends.length===4&&sends.every((s,i)=>rect(s).left>=mr.left-1&&rect(s).right<=mr.right+1&&rect(s).width>=44&&Math.abs(rect(s).top-rect(choices[i]).top)<=1&&rect(s).left>=rect(choices[i]).right-1));
         const tops=[...document.querySelectorAll('.opc-note-actions .opc-note-button')].filter(n=>n.offsetParent&&!menu.contains(n)).map(n=>rect(n).top);
         check(name+': the action row stays exactly where it was, on one line, choices are thumb-sized',rect($('.opc-note-actions')).top===actions.top&&tops.every(t=>Math.abs(t-tops[0])<=2)&&choices.every(b=>rect(b).height>=44));
         const choice=$('.opc-reply-rab-'+passage+'-'+mode);choice.scrollIntoView({block:'nearest'});await tap(choice);await until(()=>calls.length===n+1,'RA&B choice');
@@ -120,7 +121,28 @@
       writerText=[M,'### Only one','The one topic.'].join('\n');
       const one=await startHold(430,'the one topic');document.execCommand('insertText',false,'straight in');calls[one.n].resolve({text:'The one topic.'});await until(()=>document.querySelector('.opc-reply-pill'),'the pill');
       check('holding: one block takes his words with no tap, the box keeping its focus and the button row back',R.reply(one.K).pills[0].text==='straight in'&&box().value==='straight in'&&document.activeElement===box()&&!!$('.opc-note-actions').offsetParent);
-      writerText=WRITER;await wipe();globalThis.opcRefineCore=core;
+      writerText=WRITER;await wipe();
+      // RA&B → Send in REAL touch: the → Send at the end of a choice's row is thumb-sized; one trusted tap starts the chain, a real tap on ✕
+      // closes the view mid-Refine and stops nothing, and with every block drafted the reply goes as one message with no view. With a block
+      // lacking its draft it stops at the pills, the box on that block with the focus, so the next words land there.
+      const startSend=async height=>{keyboard(height);const K='item:opencode:ses_touch@send'+holdSerial++;R.open({star:{key:K,ref:'r'},text:MSG});const b=box();b.value='retry and pricing';b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();await sleep(30);
+        const n=calls.length;await tap($('.opc-note-ras'));const s=$('.opc-reply-rab-whole-short-send');
+        check('→ Send '+height+': at the end of its row, on screen and thumb-sized '+JSON.stringify([rect(s).left,rect(s).top,rect(s).width,rect(s).height].map(Math.round)),rect(s).left>=0&&rect(s).right<=innerWidth&&rect(s).top>=0&&rect(s).height>=44&&rect(s).width>=44&&Math.abs(rect(s).top-rect($('.opc-reply-rab-whole-short')).top)<=1);
+        await tap(s);await until(()=>calls.length===n+1,'→ Send refine');
+        check('→ Send '+height+': one trusted tap starts it, the stub saying it will send, the box focused',$('.opc-reply-hold-state').textContent==='Refining… → Send'&&document.activeElement===box()&&$('.opc-note-ras-menu').hidden);
+        return {K,n};};
+      writerText=[M,'### Retry fix','You said the retry bug is fixed.',REPLY_DRAFT_MARK,'Can it ship Friday?',M,'### Pricing','Pricing is open.',REPLY_DRAFT_MARK,'Ten percent, please.'].join('\n');
+      let sendRun=await startSend(430);await tap($('.opc-reply-close'));
+      check('→ Send 430: a real tap on ✕ mid-Refine closes the view and stops nothing',!document.querySelector('.opc-reply')&&!calls[sendRun.n].signal.aborted&&sent.length===0&&R.waiting(sendRun.K));
+      calls[sendRun.n].resolve({text:'Retry and pricing.'});await until(()=>sent.length===1,'→ Send sent');
+      check('→ Send 430: with no view, both drafted blocks go as one message, nothing left behind',sent[0].includes('**User says:**\n\nCan it ship Friday?')&&sent[0].includes('**User says:**\n\nTen percent, please.')&&!R.waiting(sendRun.K));
+      writerText=[M,'### Retry fix','You said the retry bug is fixed.',REPLY_DRAFT_MARK,'Can it ship Friday?',M,'### Pricing','Pricing is open.'].join('\n');
+      sendRun=await startSend(360);calls[sendRun.n].resolve({text:'Retry and pricing.'});await until(()=>pills().length===2,'→ Send pills');
+      check('→ Send 360, a block without a draft: nothing sent; the box on that block with the focus, the drafted pill ✎, everything on screen',sent.length===1&&pills()[1].getAttribute('aria-pressed')==='true'&&box().value===''&&
+        document.activeElement===box()&&pills()[0].querySelector('.dr-mark').textContent==='✎'&&/did not send/.test($('.opc-note-status').textContent)&&fits());
+      document.execCommand('insertText',false,'Leave pricing as is.');
+      check('→ Send 360: what he says next lands in that block',R.reply(sendRun.K).pills[1].text==='Leave pricing as is.');
+      writerText=WRITER;await wipe();sent.length=0;globalThis.opcRefineCore=core;
     }
     // Direct ✍️ Short and ✍️ Full in phase 1: from the first tap the box is the same holding target RA&B has during the writer, so
     // what he says while Claude reads the turn and writes never touches the instruction. REAL touches at 390×844 with the keyboard up

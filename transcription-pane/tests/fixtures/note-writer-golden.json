@@ -1,5 +1,5 @@
 {
-  "recorded": "opencode-companion main 8a8267d, before short mode: writerRequest exactly as writeNote and writeBlocks called it then",
+  "recorded": "opencode-companion main 8a8267d, before short mode: writerRequest exactly as writeNote and writeBlocks called it then; the reply cases' system prompt re-recorded deliberately for REPLY_WRITER_SYSTEM_ADDITION's many-to-many drafts paragraph (RA&B all the way to Send), every note case still from 8a8267d",
   "cases": {
     "note-item-empty": {
       "system": {
@@ -53,8 +53,8 @@
     },
     "reply-blank": {
       "system": {
-        "sha256": "bf0ec1804843ab3186e89891e8ec6a2508a2da855b78fa106a985d2e17456c26",
-        "bytes": 11105
+        "sha256": "2fcd0c758ce558fb1ca5327ae676d22db2506c3b0a3f975b5ff2fd4cb09bf424",
+        "bytes": 11676
       },
       "user": {
         "sha256": "b13b72d2f29150b2365f4784b6a3d16a5b219bc4234c47aad9fc0bb4bc9238c4",
@@ -63,8 +63,8 @@
     },
     "reply-instruction": {
       "system": {
-        "sha256": "bf0ec1804843ab3186e89891e8ec6a2508a2da855b78fa106a985d2e17456c26",
-        "bytes": 11105
+        "sha256": "2fcd0c758ce558fb1ca5327ae676d22db2506c3b0a3f975b5ff2fd4cb09bf424",
+        "bytes": 11676
       },
       "user": {
         "sha256": "52c8a961ba55651318103d2e79112beeab89a9d7f5c73868991e765fde0ccc7c",

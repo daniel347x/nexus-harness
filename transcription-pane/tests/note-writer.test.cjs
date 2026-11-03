@@ -1,7 +1,8 @@
 // The two writers' requests in plain Node, no page: note-editor.js writerRequest as the Edit Note window's ✍️ Short and
 // ✍️ Full send it, and reply.js blocksRequest as the reply view's blocks send it. Full mode is the request as it was before
 // short mode existed, byte for byte: fixtures/note-writer-golden.json was recorded from main (8a8267d) from the inputs in
-// fixtures/note-writer-cases.json. Short mode is exactly that request plus NOTE_WRITER_SHORT_ADDITION at the end of the
+// fixtures/note-writer-cases.json (the two reply cases' system prompt re-recorded once, deliberately, when REPLY_WRITER_SYSTEM_ADDITION
+// gained its many-to-many drafts paragraph; its "recorded" says so). Short mode is exactly that request plus NOTE_WRITER_SHORT_ADDITION at the end of the
 // system prompt and NOTE_WRITER_SHORT_REMINDER as one last part after the task, and nothing else.
 // The subject's kind (subjectKind, as writeNote and writeBlocks now read it from the context): an assistant's message is still that
 // golden, byte for byte; Dan's own message is the same request plus its one section; a tool call has its input and its output in the

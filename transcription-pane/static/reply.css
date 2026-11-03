@@ -15,9 +15,15 @@
 .opc-reply-tick input { width: 20px; height: 20px; margin: 0; accent-color: #6f9a5c; }
 .opc-reply-drop { min-height: 30px !important; padding: 2px 10px !important; font-size: 13px !important; }
 /* RA&B alone has four choices. On a short keyboard-up screen its menu scrolls above the unchanged one-line action row. */
-.opc-reply-rab-menu { box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
+.opc-reply-rab-menu { box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; max-width: min(340px, 92vw); }
 .opc-reply-rab-menu .opc-note-button { flex: none; }
-.opc-reply .opc-note-ras-choice[hidden] { display: none; }
+.opc-reply .opc-note-ras-choice[hidden], .opc-reply .opc-reply-rab-send[hidden] { display: none; }
+/* Each RA&B choice ends in its → Send (the same chain, then Send): one row, one tap either way, nothing remembered. */
+.opc-reply-rab-row { flex: none; display: flex; align-items: stretch; gap: 2px; }
+.opc-reply-rab-row[hidden] { display: none; }
+.opc-reply-rab-row > .opc-note-ras-choice { flex: 1 1 auto; min-width: 0; }
+.opc-note-ras-menu .opc-reply-rab-row > .opc-reply-rab-send { flex: none; width: auto; padding: 0 10px; text-align: center; white-space: nowrap; color: #9ff5bd;
+  border-left: 1px solid var(--line, #3a4352); border-radius: 0 6px 6px 0; }
 .opc-reply-summary { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; color: #ffe3a3; font-size: 14.5px; line-height: 1.4; }
 /* The phone reads in one place: the block's summary heads the message's scroller in its pill's colour, and the pills share one row with the tick and Drop. */
 .opc-reply-strip { flex: none; display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -65,8 +71,11 @@
 .opc-reply-help-list { margin: 0; }
 .opc-reply-help-list dt { font-weight: 650; color: #ffe3a3; }
 .opc-reply-help-list dd { margin: 0 0 8px; }
-/* A reply left open: its ↩ chip at the end of the draft row. */
+/* A reply left open: its ↩ chip at the end of the draft row; it pulses with ⟳ while a chain works on it with the view closed (the drafts'
+   refining mark), and turns solid with ✎ when that chain left it waiting for him (! when it failed). */
 .opc-reply-chip { --dr: #8a6fd1; border-style: dashed; }
+.opc-reply-chip[data-mark="waiting"] { border-style: solid; border-color: var(--dr); }
+.opc-reply-chip[data-mark="refining"] { border-style: solid; }
 /* The ↩ on a message head, and in an opened tool bar's top row beside its ☆ (sized as that ☆): lit while that turn has a reply waiting. */
 .m-reply { padding: 4px 8px; font-size: 17px; line-height: 1.25; border-color: transparent; background: transparent; color: var(--faint, #8b93a1); }
 .m-head .m-reply { margin: -5px -6px -5px 0; }

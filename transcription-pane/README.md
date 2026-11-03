@@ -2720,8 +2720,9 @@ inside the trusted lift (even if iOS sends no click), without blurring. A focus 
     (an instruction to the block writer, which may also say what he wants to ask; Refine keeps those words). **RA&B** opens four choices:
     **Refine → Short blocks · Refine → Full blocks · After --- → Short blocks · After --- → Full blocks**. Refine cleans the selection,
     else the whole instruction; After --- cleans the selection, else only after the last `---` outside code fences, else the whole instruction.
-    Once that Refine applies, the complete instruction goes straight to the existing Short or Full writer. Each tap chooses both rules;
-    no mode is remembered. While it runs the box is the holding box (below), and its Cancel, on the instruction's stub, acts at once,
+    Once that Refine applies, the complete instruction goes straight to the existing Short or Full writer. Each choice's row ends in
+    **→ Send**, the same chain carried on through Send (*RA&B → Send*, below). Each tap chooses every rule; no mode is remembered.
+    While it runs the box is the holding box (below), and its Cancel, on the instruction's stub, acts at once,
     with no menu. The hover text and the phone's **?** explain the choices.
    Blank is allowed.
 2. **Phase 2, the blocks:** two buttons start the note writer's sealed call (`POST /api/note-writer`), built by `blocksRequest` (`writerRequest` with
@@ -2744,7 +2745,9 @@ inside the trusted lift (even if iOS sends no click), without blurring. A focus 
    whose OK or Cancel hand it back inside the tap; one block goes straight to its pill.
    **His instruction does double duty.** Block by block, where it makes clear what he wants to ask or say about that topic, the writer also writes
    a draft of his words after a line that is exactly `REPLY_DRAFT_MARK` (`<<<REPLY-DRAFT>>>`) inside the block; where it isn't clear the block has no
-   such line and that box stays empty, which is a correct answer. `REPLY_WRITER_SYSTEM_ADDITION` carries the rules: best effort; his own wording
+   such line and that box stays empty, which is a correct answer. The mapping is many to many and says so: each block gets a draft of exactly
+   the words that answer it (three blocks, words for two: two drafts, one empty box), and words that answer several blocks give each of them its
+   own draft, never one for the first alone. `REPLY_WRITER_SYSTEM_ADDITION` carries the rules: best effort; his own wording
    verbatim where it is good, filled in a little where it reads thin and a little more for a tiny stub; never an invented question or opinion; first
    person to the Manager; never repeating the summary or answering the question. Words that only steer the summary stay blank; a wish for more than
    the turn says (*I'd like more detail*) is something to say, so it is drafted. `splitDraft` runs after `parseBlocks`, which notes share and which is
@@ -2776,9 +2779,29 @@ with more, the new pills pulse (`holding.pick`, stored) under *↑ Tap the pill 
 them. With nothing said meanwhile the blocks land as ever. `pour` puts the words after what the target holds with a `---` line between (a
 draft stays first, so After --- cleans just his words; Undo's other side gets them too) and keeps the caret's place in them, so dictation
 landing just after the tap continues there; into an empty pill the box's value is not even rewritten. Anything else (Cancel, Stop Claude,
-a failed Refine or writer, no blocks, the view closed mid-chain, the sheet's Cancel or Escape, another tab's edit parking the Refine's
+a failed Refine or writer, no blocks, the sheet's Cancel or Escape, another tab's edit parking the Refine's
 result) pours them back into the instruction after a `---` line and says so; a reload mid-chain does the same when the reply next opens,
-unless its blocks already wait as pills for the tap. The desktop Send shortcuts still start Short and get the same holding box.
+unless its blocks already wait on the sheet or as pills for the tap. The desktop Send shortcuts still start Short and get the same holding box.
+
+**Closing the view stops nothing.** RA&B's Refine, the writer it starts and ✍️ Short / ✍️ Full started from the instruction all
+carry on with the view closed: the writer is the reply's, not the view's (`writers`, page memory), and its blocks land in the stored
+reply (`land`) whether a view shows it or not. One block becomes its pill, his held words poured in as ever; several wait as **`r.sheet`**,
+stored with the reply, so reopening (↩ again, the ↩ chip, or a reload) draws the same checkbox sheet above the same holding box, exactly as
+if he had stayed. Reopened while the chain still runs, the stub and its Cancel / Stop Claude are back. How a chain that ended with no view
+on it ended (blocks to choose, a stop, a failure) is kept as **`r.said`**: a note over the page with **Open** says it once, the status line
+says it on reopening, and the reply's **↩ chip** in the draft row carries it: **⟳** pulsing while a chain works on it with the view closed,
+**✎** (solid) when that chain left it waiting for him, **!** when it failed, its tooltip saying what happened. Only the page itself going
+away (a reload, a closed tab, iOS suspending it) ends a chain; the screen is held awake meanwhile, as for RA&S.
+
+**RA&B → Send** (each RA&B choice's **→ Send**) goes on through phase 3 with no further tap: when the blocks come, if **every** block has
+a draft of his words and he said nothing into the holding box meanwhile, every block becomes a pill, the drafts accepted as written
+(already clean, as RA&S treats them; never unread) and the pills go as one message through the ordinary Send (`send` with exactly those
+pills), view open or closed; with nothing left the reply and its chip go, and the page's own Send cue and chip show the message. A block
+with no draft does not send: every block becomes a pill (no sheet), the drafts where they came (unread, as ever), the box on the first
+block without one, and the status (or, closed, the note, chip and status on reopening) names it. Words he said into the holding box
+meanwhile do not send either (a gap he is still filling): they go into their block as ever (one block: after its draft; several: the pills
+pulse for his tap). A stop or failure sends nothing and keeps every word. A refused Send keeps the accepted pills ticked, so Send is one tap.
+The stub reads *Refining… → Send* / *Writing… → Send*; ✍️ Short / ✍️ Full have no → Send.
 Blank instructions work too: the stub reads **Whole turn · one block per topic**, or **Whole call · one block**; with no instruction text,
 returned words simply fill the instruction, with no empty prefix. **＋** starts no call: it returns to the instruction, whose next writer
 uses the holding box again, keeping earlier pills. Phase 3 has no per-block writer: Send and RA&S keep their existing behavior.
@@ -4587,7 +4610,8 @@ a failure, a failed save keeping the window; and the note's row status (pending 
 cleared, cleared by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
 dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px, ✍️ Short and ✍️ Full on one line with the rest of their row in both windows; RA&B's four choices on screen above that unchanged row, trusted taps keeping the selection and keyboard-up focus, each chaining to the exact chosen writer, and immediate Cancel; the shared holding box at 430 and 360 px (RA&B and direct ✍️ Short / Full: the stub and the box on screen, a real tap on the stub's Cancel or Stop Claude, the sheet above the box, real taps on its ticks and OK, a real tap on a pulsing pill with the next words landing there, one block taking the words with no tap, and ⌨ in the holding box).
 `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection, and the two modes (✍️ Full posting the reply's request as it always was, ✍️ Short and Ctrl/⌘+Enter the short one; RA&B's four choices across both layouts, with selection, multiple breaks, no break and fenced breaks, stops and menu closing; Stop Claude on the stub, every shortcut waiting while held, the mode said in the status, ✍️ Full giving way on a pill). Its holding checks cover RA&B unchanged and direct ✍️ in both modes/layouts: immediate hold before context arrives, the writer getting the instruction alone, one block taking the words with the caret's place kept, a draft staying first, the sheet above the box, the pulsing pick surviving a reopen, every stop, failure, close and reload pouring the words back into the instruction, blank instructions, another round through ＋, a tool call, the phone's tap rule and help.
-`reply-desktop` also checks RA&B on the actual editor page, every Send shortcut still starting Short after a Full RA&B choice, and each shortcut and ✍️ Full opening the same holding box, waiting during it, then giving its words and caret to a block without touching the hidden main draft.
+`reply-desktop` also checks RA&B on the actual editor page, every Send shortcut still starting Short after a Full RA&B choice, and each shortcut and ✍️ Full opening the same holding box, waiting during it, then giving its words and caret to a block without touching the hidden main draft; and RA&B → Send with the view closed mid-Refine going as one journalled POST.
+`reply` also closes the view mid-chain: RA&B during its Refine and its writer, one block and several, and direct ✍️, the chain carrying on, the blocks landing in the stored reply (a pill, or the stored sheet over the held words, also after a reload), the ↩ chip's ⟳ / ✎ / ! and the note with Open, reopening as if he had stayed or onto a writer still running (its Stop Claude); and RA&B → Send: the four → Send items (hidden in phase 3), every block drafted (one message with no tap, view open, closed while refining, closed while writing; a tool call's joined block), a block with no draft (no Send, the box on it, the drafts still unread, Open), words said meanwhile (one block and several), a failed Refine or writer, a stop from a reopened view and no Manager selected (nothing sent, words kept), and the phone's help. `message-in-view` adds → Send in real touch: thumb-sized at each row's end, a real ✕ mid-Refine with the message then sent with no view, and a block without a draft stopping on that block with the focus kept.
 `note-writer.test.cjs` (Node, no page) composes both writers' requests from `fixtures/note-writer-cases.json`: full mode against `fixtures/note-writer-golden.json`, recorded from main before short mode existed, byte for byte; short mode as exactly that request plus `NOTE_WRITER_SHORT_ADDITION` and `NOTE_WRITER_SHORT_REMINDER`; only an intentional change of the full prompts rewrites the golden (`GOLDEN=write`); the subject's kinds as the writers now read them: an assistant's message still that golden, Dan's own message that request plus its one section, a tool call's input and output in the places of the conversation before and after it (no conversation) with one block asked, `callParts` on the server's layout. `conversation-notes` adds the ↩ on the actual pages, a tool bar's too (the desktop's bar line, the phone's opened top row). `reply` also replies to a tool call (its title, the Refine's call turn, its one-block request, two blocks joined into one pill, its Send) and to Dan's own message (its request, its follow-up Send); `note-writer` a tool call's note (one block on the sheet) and Dan's own message's; `item-stars` ↩ Reply in a tool call's ⋯. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no buttons without a subject,
 the context read once per window, the exact request (the fixed system prompt, conversation · subject · what followed · the
 task, the existing text as its own block, a session's whole conversation as the subject; ✍️ Short with the short addition and
