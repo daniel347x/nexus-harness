@@ -67,7 +67,7 @@
     // ---- every Send shortcut is the view's go action, none reaches the hidden draft
     e=await editor();e.draft('UNSENT MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction, not ready.');
     e.key({key:'F4'});await sleep(20);
-    check('F4 with the view open is its ✍️ Short; the hidden draft goes nowhere',e.probe.writes.length===1&&e.probe.posts.length===0&&e.main.value==='UNSENT MAIN DRAFT'&&e.w.opcReply.isOpen()&&!!e.$('.opc-note-picker'));
+    check('F4 with the view open is its ✍️ Short; the hidden draft goes nowhere',e.probe.writes.length===1&&e.probe.writes[0].system.endsWith(e.w.NOTE_WRITER_SHORT_ADDITION)&&e.probe.posts.length===0&&e.main.value==='UNSENT MAIN DRAFT'&&e.w.opcReply.isOpen()&&!!e.$('.opc-note-picker'));
     e.key({key:'F4'});await e.settle();
     check('with the sheet up the go action waits, and still nothing reaches the draft',e.probe.posts.length===0&&e.probe.writes.length===1);
     for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);
@@ -84,6 +84,20 @@
     check('its result lands in the view, the main box untouched',e.w.opcReply.text()==='Refined words.'&&e.main.value==='UNSENT MAIN DRAFT');
     e.w.opcReply.close();e.key({key:'F4'});await e.settle();
     check('closed, F4 is the main box\'s Send again',e.probe.posts.at(-1).submitted==='UNSENT MAIN DRAFT'&&e.main.value==='');
+    // ---- RA&B on the actual desktop page: menu, selection, Full writer; the shortcuts remain Short afterwards.
+    e=await editor();e.draft('HIDDEN MAIN DRAFT');e.w.openTurn();e.w.typeReply('Before SELECTED after\n\n---\n\nnew words');
+    const rb=e.$('textarea');rb.focus();rb.setSelectionRange(7,15);rb.dispatchEvent(new e.w.Event('select'));
+    e.$('.opc-note-ras').click();
+    check('desktop RA&B opens exactly four choices and starts no calls',e.$$('.opc-note-ras-choice').filter(b=>!b.hidden).length===4&&e.probe.models.length===0&&e.probe.writes.length===0&&e.probe.posts.length===0);
+    e.$('.opc-reply-rab-break-full').click();await sleep(20);
+    check('desktop RA&B After --- → Full honours the selection, leaving the main draft alone',e.probe.models.length===1&&e.w.opcReply.request().transcription==='SELECTED'&&e.w.opcReply.request().draftBefore==='Before '&&e.w.opcReply.request().draftAfter===' after\n\n---\n\nnew words'&&e.main.value==='HIDDEN MAIN DRAFT');
+    e.probe.models[0].resolve('Selected.');await sleep(20);
+    const full=e.probe.writes[0],expected=e.w.opcReply.blocksRequest(KEY,{item:'A message from the assistant:\nFirst and second topics.',history:'[USER]\nEarlier words.',after:''},'Before Selected. after\n\n---\n\nnew words','full');
+    check('desktop RA&B then posts exactly ✍️ Full’s request, without a Send',e.probe.writes.length===1&&full.system===expected.system&&full.user===expected.user&&!full.system.includes('SHORT SUMMARIES')&&e.probe.posts.length===0&&!!e.$('.opc-note-picker'));
+    for(const init of [{key:'F4'},{key:'F11',shiftKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'Enter',ctrlKey:true},{key:'Enter',metaKey:true}]){
+      e.$('.opc-note-picker-cancel').click();const n=e.probe.writes.length;e.key(init);await sleep(20);
+      check('after Full RA&B, '+JSON.stringify(init)+' still starts Short and never sends the hidden draft',e.probe.writes.length===n+1&&e.probe.writes.at(-1).system.endsWith(e.w.NOTE_WRITER_SHORT_ADDITION)&&e.probe.posts.length===0&&e.main.value==='HIDDEN MAIN DRAFT');
+    }
     // ---- the Edit Note window on the page: F4 and Shift+F11 are its Save, none reaches the hidden draft (a saved view's note opens here)
     e=await editor();e.draft('HIDDEN MAIN DRAFT');
     for(const init of [{key:'F4'},{key:'F11',shiftKey:true}]){

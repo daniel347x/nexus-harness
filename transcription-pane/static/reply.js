@@ -299,7 +299,7 @@
   //   id=opc-pane@replyWriteBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phase 2: Claude writes the blocks, short (✍️ Short, the go button, which RA&B and Ctrl/⌘+Enter also start: each block's summary about a quarter of what it summarizes, the topic and the one fact that places it) or full (✍️ Full beside it: the reply's prompt as it always was), the note writer's sealed subscription call (POST /api/note-writer, no server change) with its request built by blocksRequest, note-editor.js writerRequest in the reply's words (REPLY_WRITER_SYSTEM_ADDITION, REPLY_WRITER_TASK, REPLY_WRITER_RULES, which ask for a ### heading on the first line of every block and, block by block, a draft of his own words after a REPLY_DRAFT_MARK line wherever his instruction makes clear what he wants to ask; short mode adds NOTE_WRITER_SHORT_* and nothing else): the turn's conversation, the whole turn (REPLY_WRITER_ITEM_PREAMBLE: never the note's crop), what followed, his instruction as the existing text (blank: one block per topic, no drafts), this device's model and thinking. The turn's kind (readTurn's, from the context read) adds its REPLY_WRITER_KINDS form: Dan following up on his own message (the blocks say what Dan said); a tool call as exactly one block, its input and output in the places of the conversation before and after (no conversation goes, and the status line says so), several blocks coming back joined into one (summaries, then drafts, each in order). parseBlocks splits the blocks, then splitDraft each summary from its draft, so a draft never reaches the quote; a block left with no summary drops out. The go button reads Stop Claude meanwhile, whichever mode was tapped (✍️ Full gives way, so the phone's row is no wider than before; Ctrl/⌘+Enter stops it too), the status line names the mode, and the box stays editable, so the keyboard stays up: words said meanwhile are kept (addPills, against the instruction that went); closing the view stops it. One block goes straight to its pill, several to the checkbox sheet (showPicker, with each draft quietly under its block). A failure says why, plainly at a size limit, and keeps his instruction.,
+  //   comment=Phase 2's one block writer: short (✍️ Short and desktop Send shortcuts) or full (✍️ Full); RA&B calls this same writer in its chosen mode after Refine. blocksRequest uses note-editor writerRequest with REPLY_WRITER_* and only adds NOTE_WRITER_SHORT_* for short; Full's golden stays byte-identical. Reads the turn's own conversation and whole subject plus his complete instruction, asking for topic headings and drafts where his intent is clear. Dan's own message adds its follow-up wording; a tool call uses input and output without conversation and joins any returned blocks into one. parseBlocks then splitDraft keep drafts out of quotes. Stop Claude and the mode status follow either call; the box stays editable and addPills keeps words said meanwhile. Closing stops the writer; one block becomes a pill, several open showPicker; failures keep his instruction.,
   // ]
   async function writeBlocks(r, mode = 'short') {
     if (view.writing) { view.writing.abort(); return 'cancelled'; }
@@ -445,11 +445,16 @@
       return send(r, chosen);
     } finally { open.chain = null; release(); paint(); }
   }
-  // RA&B: Refine the instruction (After ---'s rule), then Claude's short blocks (✍️ Short's; his words may still ask for a full summary).
-  async function refineAndBlocks(r) {
+  // @beacon[
+  //   id=opc-pane@replyRefineAndBlocks,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=RA&B's four menu choices refine the instruction with the standard whole or break passage rule (a selection wins), then call the existing writeBlocks in the chosen short or full mode only after Refine applied. A running instruction Refine cancels at once with no menu; a failure or edit never starts the writer. No prompt or shortcut default changes.,
+  // ]
+  async function refineAndBlocks(r, passage = 'break', mode = 'short') {
     if (jobs.has('i:' + r.key)) { jobs.get('i:' + r.key).controller.abort(); return 'cancelled'; }
-    if (await refine(r, r.instruction, 'break') !== 'applied') return 'stopped';
-    return view?.reply === r ? writeBlocks(r, 'short') : 'closed';
+    if (await refine(r, r.instruction, passage) !== 'applied') return 'stopped';
+    return view?.reply === r ? writeBlocks(r, mode) : 'closed';
   }
 
   // ---- the window: one layer, one textarea, painted from the reply.
@@ -477,7 +482,9 @@
       lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from, short (✍️ Short) or full (✍️ Full); a tool call gets exactly one. If you also say what you want to ask, Claude drafts your words for the block they belong to.',
       refine: 'Clean up the instruction you will give Claude, the agent that writes the summary blocks: a hint about which topics to summarize, any other direction, and what you want to ask if you say it here. This only tidies your words; nothing goes to that agent until ✍️ Short or ✍️ Full. It cleans up the selection, or the whole text, with your Refine settings; the turn and its conversation go as context.',
       after: 'Clean up only the part of your instruction after the last --- line (or the selection); the text above it stays as it is. Nothing goes to the agent that writes the blocks until ✍️ Short or ✍️ Full.',
-      chain: 'Refine and Blocks in one tap: cleans up your instruction as After --- does, then asks Claude for short blocks, as ✍️ Short does (for full ones say “full summary” in your instruction, or Refine, then ✍️ Full). With an empty box there is nothing to clean up: use ✍️ Short or ✍️ Full.',
+      chain: 'Refine and Blocks in one tap: choose Refine → Short blocks, Refine → Full blocks, After --- → Short blocks or After --- → Full blocks. Refine cleans the selection, else the whole instruction. After --- cleans the selection, else only after the last --- line outside code fences, else the whole instruction. Then Claude writes blocks exactly as ✍️ Short or ✍️ Full does, from the complete instruction with only that passage replaced. Your words asking for a full summary still win. With an empty box there is nothing to clean up: use ✍️ Short or ✍️ Full.',
+      rabRefine: 'Selection, else the whole instruction',
+      rabBreak: 'Selection, else after the last ---; no --- means the whole instruction',
       go: () => 'Ask Claude to write one or more SHORT summary blocks of this turn (exactly one for a tool call), for you to choose from and reply to: each one the topic and the one fact that places it, about a quarter of what it summarizes (✍️ Full keeps the detail). Leave the box empty for one block per topic, or give a hint about which topics you want, or other instructions. Where you also say what you want to ask, Claude drafts your words for that block, for you to read and edit; where that isn’t clear, its box stays empty. Claude reads the turn and writes the blocks, on your subscription.',
       full: 'The same as ✍️ Short, with FULL summary blocks: each one keeps the detail, names, numbers and next steps, as long as its topic needs. Leave the box empty for one block per topic, or give a hint or other instructions; your words are drafted as ✍️ Short drafts them. On your subscription.',
     },
@@ -556,6 +563,7 @@
     view.card.hidden = !pill;
     if (view.strip) { view.strip.hidden = !r.pills.length; view.message.lead.hidden = !pill; }
     if (view.shown !== target) {
+      view.menu(false);
       view.shown = target; view.box.value = target.text;
       view.box.placeholder = pill ? 'What do you want to say about this?' : r.turn.who === 'call' ? 'What do you want to ask about this call? A few words, or leave it blank: it is one block either way.'
         : 'What are you replying to, and what do you want to ask? A few words, or leave it blank for one block per topic.';
@@ -580,9 +588,14 @@
     view.chainButton.textContent = sends ? (view.chain ? 'Cancel' : 'RA&S') : (jobs.has('i:' + r.key) ? 'Cancel' : 'RA&B');
     view.chainButton.title = sends ? (view.chain ? TIPS.cancelChain : tips.chain) : (jobs.has('i:' + r.key) ? TIPS.cancel : tips.chain);
     view.chainButton.disabled = writing || sheet || (sends && !count);
-    if (!sends || writing || sheet || view.chain) view.menu(false);
-    if (sends) view.chainButton.setAttribute('aria-haspopup', 'menu'); else view.chainButton.removeAttribute('aria-haspopup');
-    view.chainButton.setAttribute('aria-label', sends ? 'Refine or After ---, then Send' : view.chainButton.textContent);
+    if (writing || sheet || view.chain || (!sends && job)) view.menu(false);
+    view.rasMenu.classList.toggle('opc-reply-rab-menu', !sends);
+    for (const choice of view.rabChoices) choice.hidden = sends;
+    for (const choice of view.rasChoices) choice.hidden = !sends;
+    const menuLabel = sends ? 'Refine or After ---, then Send' : 'Refine or After ---, then Short or Full blocks';
+    view.rasMenu.setAttribute('aria-label', menuLabel);
+    view.chainButton.setAttribute('aria-haspopup', 'menu');
+    view.chainButton.setAttribute('aria-label', view.chainButton.textContent === 'Cancel' ? 'Cancel' : menuLabel);
     // In the instruction's step the go button is ✍️ Short and ✍️ Full stands beside it; while either writes the go button is Stop Claude and
     // ✍️ Full gives way, so the phone's row is no wider than it ever was then (the status line names the mode).
     view.go.textContent = sends ? 'Send' + (count ? ' · ' + count : '') : (writing ? 'Stop Claude' : '✍️ Short');
@@ -596,7 +609,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens one turn's reply from its stamped star key/ref without starring it: assistant user or call with its tool name; existing pills else an empty instruction. show keeps one textarea through all three phases with the real message beside it on desktop or above it on the phone. The phone uses note-editor textEntry's shared ⌨ at the box's lower right only while the keyboard is down with trusted-lift end-caret focus; desktop keeps its textarea. Phase 3 RA&S opens the two-choice Refine/After --- menu for all ticked unrefined pills; RA&B remains Refine then short blocks. Focus is inside the opening tap. Escape closes help picker or menu before the view keeping words; desktop returns the main box its unchanged draft/caret. Send shortcuts belong to this view and Alt+R its Refine.,
+  //   comment=Opens one turn's reply from its stamped star key/ref without starring it: assistant user or call with its tool name; existing pills else an empty instruction. show keeps one textarea through all three phases with the real message beside it on desktop or above it on the phone. The phone uses note-editor textEntry's shared ⌨ at the box's lower right only while the keyboard is down with trusted-lift end-caret focus; desktop keeps its textarea. RA&B opens four Refine/After --- by Short/Full choices; phase 3 RA&S keeps its two choices for all ticked unrefined pills. Running Cancel acts without a menu. Focus is inside the opening tap. Escape closes help picker or menu before the view keeping words; desktop returns the main box its unchanged draft/caret. Send shortcuts belong to this view and keep starting Short; Alt+R is its Refine.,
   // ]
   function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -633,7 +646,14 @@
     const choice = (label, hint, cls) => { const b = button(label, 'opc-note-ras-choice ' + cls, label + ': ' + hint); b.setAttribute('role', 'menuitem'); b.append(el('small', '', hint)); return b; };
     const rasRefine = choice('Refine, then Send', 'Every checked response; a selection narrows only the one in the box', 'opc-note-ras-refine');
     const rasBreak = choice('After ---, then Send', 'After each last ---, else the whole response; a selection here wins', 'opc-note-ras-break');
-    rasMenu.append(rasRefine, rasBreak); rasSlot.append(rasMenu, chainButton);
+    const rabChoices = [];
+    for (const [passage, label, hint] of [['whole', 'Refine', TIPS.instruction.rabRefine], ['break', 'After ---', TIPS.instruction.rabBreak]]) for (const mode of ['short', 'full']) {
+      const length = mode === 'short' ? 'Short' : 'Full', item = choice(label + ' → ' + length + ' blocks', hint, 'opc-reply-rab-' + passage + '-' + mode);
+      item.title += (passage === 'break' ? ' (outside code fences)' : '') + '. Then write blocks from the complete instruction, exactly as ✍️ ' + length + ' does.';
+      item.addEventListener('click', () => { state.menu(false); if (!chainButton.disabled) void refineAndBlocks(r, passage, mode); });
+      rabChoices.push(item);
+    }
+    rasMenu.append(...rabChoices, rasRefine, rasBreak); rasSlot.append(rasMenu, chainButton);
     tools.append(refineButton, afterButton, undoButton); end.append(rasSlot, full, go); actions.append(tools, end);
     const strip = config.sheet ? el('div', 'opc-reply-strip') : null;
     const entry = engine().textEntry(box, config.sheet);
@@ -642,13 +662,15 @@
     view = { reply: r, layer, panel, work, box, entry, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, shown: null, selection: null, writing: null, picker: null, chain: null, help: null,
       menu(show) {
         rasMenu.hidden = !show; chainButton.setAttribute('aria-expanded', String(!!show)); rasMenu.style.transform = '';
+        // Four RA&B choices can outgrow a short keyboard-up screen: scroll inside the popup, never move the action row.
+        rasMenu.style.maxHeight = show && shownTarget(r) === r.instruction ? Math.max(0, chainButton.getBoundingClientRect().top - panel.getBoundingClientRect().top - 14) + 'px' : '';
         if (show) {
           // RA&S is left of Send rather than at the page edge: keep the shared popup inside the visible screen too.
           const rect = rasMenu.getBoundingClientRect(), left = globalThis.visualViewport?.offsetLeft || 0, width = globalThis.visualViewport?.width || globalThis.innerWidth;
           const shift = Math.max(left + 8 - rect.left, Math.min(0, left + width - 8 - rect.right));
           if (shift) rasMenu.style.transform = 'translateX(' + shift + 'px)';
         }
-      }, rasMenu };
+      }, rasMenu, rabChoices, rasChoices: [rasRefine, rasBreak] };
     view.menu(false);
     const state = view, remember = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
     refineButton.addEventListener('click', () => void refine(r, shownTarget(r), 'whole'));
@@ -659,7 +681,7 @@
     tick.addEventListener('change', () => { const p = shownTarget(r); if (p !== r.instruction) { p.ticked = tick.checked; put(r); } });
     drop.addEventListener('click', () => { const p = shownTarget(r); if (p === r.instruction || (p.text.trim() && !globalThis.confirm('Drop this pill and its words?'))) return; jobs.get(p.id)?.controller.abort(); r.pills = r.pills.filter(x => x !== p); r.active = r.pills[0]?.id || null; put(r); });
     chainButton.addEventListener('click', () => {
-      if (r.instruction === shownTarget(r)) void refineAndBlocks(r);
+      if (r.instruction === shownTarget(r) && jobs.has('i:' + r.key)) void refineAndBlocks(r);  // Cancel still acts at once, no menu
       else if (state.chain) void refineAndSend(r);  // Cancel still acts at once, no menu
       else state.menu(rasMenu.hidden);
     });

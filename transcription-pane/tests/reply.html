@@ -12,6 +12,7 @@
   const R=globalThis.opcReply,layer=()=>document.querySelector('.opc-reply'),$=s=>layer()?.querySelector(s),$$=s=>[...(layer()?.querySelectorAll(s)||[])],box=()=>$('textarea'),status=()=>$('.opc-note-status')?.textContent||'';
   const type=t=>{box().value=t;box().dispatchEvent(new Event('input',{bubbles:true}));},tap=n=>{n.dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));n.click();};
   const chooseRas=(mode='break')=>{tap($('.opc-note-ras'));tap($('.opc-note-ras-'+(mode==='whole'?'refine':'break')));};
+  const chooseRab=(passage='break',mode='short')=>{tap($('.opc-note-ras'));tap($('.opc-reply-rab-'+passage+'-'+mode));};
   const json=(c,b)=>new Response(JSON.stringify(b),{status:c,headers:{'Content-Type':'application/json'}}),M=NOTE_WRITER_BLOCK_MARK;
   const SID='ses_replyTest1',key='item:opencode:'+SID+'@msg_7',star={key,ref:'r1.fresh'},reads=[],models=[],writes=[];
   const ctx={schemaVersion:1,key,kind:'message',item:'A message from the assistant:\nThe retry bug is fixed. Pricing is open.',history:'[USER]\nWhere are we?',historyBoundaries:[{id:'u',end:19}],historyBytes:20480,after:'[USER]\nThanks.',afterBytes:2048,unavailable:null};
@@ -317,7 +318,7 @@
     R.open(turnH);
     check('the instruction\'s Refine says it only tidies the instruction and nothing goes to the block writer yet',/instruction you will give Claude/.test(tip('.opc-note-refine'))&&/nothing goes to that agent until ✍️ Short or ✍️ Full/.test(tip('.opc-note-refine'))&&/the turn and its conversation go as context/.test(tip('.opc-note-refine')));
     check('After --- says the same of the last section',/after the last --- line \(or the selection\)/.test(tip('.opc-note-after'))&&/until ✍️ Short or ✍️ Full/.test(tip('.opc-note-after')));
-    check('RA&B says what it chains (short blocks, and how to get full ones), ✍️ Short says short and that an empty box is fine, ✍️ Full says full',/Refine and Blocks in one tap/.test(tip('.opc-note-ras'))&&/short blocks, as ✍️ Short does/.test(tip('.opc-note-ras'))&&/full summary/.test(tip('.opc-note-ras'))&&
+    check('RA&B names its four choices and both selection rules; ✍️ Short and ✍️ Full keep their own meaning',/Refine and Blocks in one tap/.test(tip('.opc-note-ras'))&&['Refine → Short blocks','Refine → Full blocks','After --- → Short blocks','After --- → Full blocks'].every(t=>tip('.opc-note-ras').includes(t))&&/Refine cleans the selection, else the whole instruction/.test(tip('.opc-note-ras'))&&/After --- cleans the selection/.test(tip('.opc-note-ras'))&&/full summary/.test(tip('.opc-note-ras'))&&
       /SHORT summary blocks/.test(tip('.opc-note-save'))&&/Leave the box empty for one block per topic/.test(tip('.opc-note-save'))&&/on your subscription/.test(tip('.opc-note-save'))&&/FULL summary blocks/.test(tip('.opc-reply-full'))&&/one block per topic/.test(tip('.opc-reply-full')));
     type('the pricing bit');const asksH=models.length;tap($('.opc-note-refine'));await reach(models,asksH+1);
     check('a button reading Cancel says Cancel: Refine and the chain alike',$('.opc-note-refine').textContent==='Cancel'&&/^Stop this Refine/.test(tip('.opc-note-refine'))&&$('.opc-note-ras').textContent==='Cancel'&&/^Stop this Refine/.test(tip('.opc-note-ras')));
@@ -346,6 +347,7 @@
     check('a tap shows this step\'s help, the box keeping its focus and its place',!!helpOpen()&&document.activeElement===box()&&box().getBoundingClientRect().height===boxBefore&&helpOpen().dataset.step==='instruction');
     const dts=()=>[...helpOpen().querySelectorAll('dt')].map(n=>n.textContent),dd=n=>[...helpOpen().querySelectorAll('dd')][dts().indexOf(n)]?.textContent;
     check('it lists the buttons on screen, the main action first, word for word their tips',JSON.stringify(dts())===JSON.stringify(['✍️ Short','✍️ Full','RA&B','Refine','After ---','⤢','✕'])&&dd('Refine')===tip('.opc-note-refine')&&dd('✍️ Short')===tip('.opc-note-save')&&dd('✍️ Full')===tip('.opc-reply-full'));
+    check('the phone ? explains all four RA&B choices and that only the chosen passage is replaced',dd('RA&B')===tip('.opc-note-ras')&&['Refine → Short blocks','Refine → Full blocks','After --- → Short blocks','After --- → Full blocks','selection','complete instruction with only that passage replaced'].every(t=>dd('RA&B').includes(t)));
     $('.opc-reply-help').click();
     check('the click that follows is swallowed: one tap, one opening',!!helpOpen());
     const scrolled=helpOpen();touch(scrolled,{dx:40});touch(scrolled,{cancel:true});
@@ -367,7 +369,7 @@
     check('with the keyboard down the native click opens it',!!helpOpen());
     tap(helpOpen());check('and closes it',!helpOpen());
     R.close();delete visualViewport.height;R.configure({sheet:false});wipe();
-    // ---- two modes: ✍️ Full is the reply's request as it always was, byte for byte; RA&B and Ctrl/⌘+Enter write short; the mode is said throughout
+    // ---- two modes: ✍️ Full is the reply's request as it always was, byte for byte; Ctrl/⌘+Enter stays Short; RA&B's Short choice is the same writer
     const Z='item:opencode:'+SID+'@modes',turnZ={star:{key:Z,ref:'r10'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Modes.'};
     const ctrlEnter=()=>document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true,cancelable:true}));
     R.open(turnZ);type('the retry fix');tap($('.opc-reply-full'));await reach(writes,writes.length+1);
@@ -387,11 +389,56 @@
     blocks(M+'\n### A\nOne.');await sleep(10);
     check('one short block goes straight to its pill, the status saying so: '+status(),/^One short block, in \d+ s/.test(status())&&$$('.opc-reply-pill').length===1);
     check('on a pill ✍️ Full gives way: the go button is Send, alone',$('.opc-reply-full').hidden&&/^Send/.test($('.opc-note-save').textContent));
-    tap($('.dr-add'));type('pricing');const asksZ=models.length;tap($('.opc-note-ras'));await reach(models,asksZ+1);cleaned(asksZ,'Pricing.');await reach(writes,zAt+3);
-    check('RA&B refines, then writes short blocks, as ✍️ Short does',writes.at(-1).body.system.endsWith(NOTE_WRITER_SHORT_ADDITION)&&writes.at(-1).body.user.includes('<existing-note>\nPricing.\n</existing-note>')&&
+    tap($('.dr-add'));type('pricing');const asksZ=models.length;chooseRab();await reach(models,asksZ+1);cleaned(asksZ,'Pricing.');await reach(writes,zAt+3);
+    check('RA&B’s Short choice refines, then writes short blocks, as ✍️ Short does',writes.at(-1).body.system.endsWith(NOTE_WRITER_SHORT_ADDITION)&&writes.at(-1).body.user.includes('<existing-note>\nPricing.\n</existing-note>')&&
       $('.opc-note-save').textContent==='Stop Claude'&&$('.opc-reply-full').hidden);
     tap($('.opc-note-save'));await sleep(10);
     R.close();wipe();
+    // ---- RA&B: the Cartesian product is explicit, no remembered mode; the standard passage rule then the SAME writer.
+    {
+      const choices=()=>$$('.opc-note-ras-choice').filter(n=>!n.hidden),labels=['Refine → Short blocks','Refine → Full blocks','After --- → Short blocks','After --- → Full blocks'];
+      const text='PREFIX\n\n---\n\nBefore SELECTED after\n\n---\n\nFINAL DICTATION',noBreak='Before SELECTED after',fenced='PREFIX\n\n---\n\nFINAL\n```\n---\n```';
+      let serial=0;
+      for(const sheet of [false,true])for(const passage of ['whole','break'])for(const mode of ['short','full'])for(const shape of ['breaks','selection','no break','fenced break']){
+        const K='item:opencode:'+SID+'@rab'+serial++,name='RA&B '+(sheet?'phone':'desktop')+' / '+passage+' / '+mode+' / '+shape;
+        const original=shape==='no break'?noBreak:shape==='fenced break'?fenced:text,start=shape==='selection'?original.indexOf('SELECTED'):0,end=shape==='selection'?start+8:0;
+        const from=shape==='selection'?start:passage==='break'&&shape==='breaks'?original.indexOf('FINAL DICTATION'):passage==='break'&&shape==='fenced break'?original.indexOf('FINAL'):0;
+        const to=shape==='selection'?end:original.length,refined=original.slice(0,from)+'CLEANED'+original.slice(to);
+        R.configure({sheet});if(sheet)up(innerHeight-300);context=()=>json(200,{...ctx,key:K});R.open({star:{key:K,ref:'r.rab'},who:'assistant',text:'RA&B turn'});type(original);
+        box().focus();box().setSelectionRange(start,end);box().dispatchEvent(new Event('select'));
+        const n=models.length,w=writes.length,s=sent.length;tap($('.opc-note-ras'));
+        check(name+': opening only offers the four labelled choices, no Refine or writer call yet',!$('.opc-note-ras-menu').hidden&&choices().length===4&&choices().every((b,i)=>b.firstChild.textContent===labels[i])&&models.length===n&&writes.length===w&&sent.length===s&&$('.opc-note-ras').getAttribute('aria-haspopup')==='menu');
+        const chosen=$('.opc-reply-rab-'+passage+'-'+mode);
+        check(name+': the choice’s tip names the passage and its existing writer',chosen.title.includes('Selection, else')&&chosen.title.includes('exactly as ✍️ '+(mode==='short'?'Short':'Full')+' does'));
+        tap(chosen);await reach(models,n+1);
+        const q=R.request(),provider=models[n].body.messages.find(m=>m.role==='user').content;
+        check(name+': the standard passage and its whole surroundings reach the actual Refine provider, never the writer yet',q.transcription===original.slice(from,to)&&q.draftBefore===original.slice(0,from)&&q.draftAfter===original.slice(to)&&q.user===provider&&q.user.includes('<replied-turn>')&&q.user.includes('his INSTRUCTION')&&writes.length===w&&$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').textContent==='Cancel');
+        cleaned(n,'CLEANED');await reach(writes,w+1);
+        const body=writes[w].body,expected=R.blocksRequest(K,{...ctx,key:K},refined,mode);
+        check(name+': once applied, the complete refined instruction goes once to exactly the existing '+mode+' writer',writes.length===w+1&&JSON.stringify({system:body.system,user:body.user})===JSON.stringify(expected)&&body.user.includes('<existing-note>\n'+refined+'\n</existing-note>')&&body.system.endsWith(NOTE_WRITER_SHORT_ADDITION)===(mode==='short')&&sent.length===s);
+        blocks('### Topic\nThe block.');await sleep(10);
+        check(name+': its blocks land normally, the status names the mode, and RA&S still has only its two Send choices',$$('.opc-reply-pill').length===1&&status().startsWith('One '+mode+' block')&&$('.opc-reply-full').hidden&&(type('reply'),tap($('.opc-note-ras')),choices().length===2&&choices()[0].firstChild.textContent==='Refine, then Send'&&choices()[1].firstChild.textContent==='After ---, then Send'));
+        R.close();if(sheet)delete visualViewport.height;wipe();
+      }
+      for(const sheet of [false,true])for(const stop of ['Cancel','failure','edit','empty','empty tail']){
+        const K='item:opencode:'+SID+'@rabstop'+serial++,name='RA&B '+(sheet?'phone':'desktop')+' / '+stop;
+        R.configure({sheet});if(sheet)up(innerHeight-300);context=()=>json(200,{...ctx,key:K});R.open({star:{key:K,ref:'r.rab'},text:'RA&B turn'});
+        type(stop==='empty'?'':stop==='empty tail'?'PREFIX\n\n---\n\n':'um words');const n=models.length,w=writes.length;
+        chooseRab('break','full');if(stop!=='empty'&&stop!=='empty tail')await reach(models,n+1);
+        if(stop==='Cancel'){tap($('.opc-note-ras'));await sleep(10);check(name+': Cancel stops immediately without opening a menu',$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').textContent==='RA&B'&&/Refine cancelled/.test(status()));}
+        if(stop==='failure'){models[n].resolve(json(400,{error:{message:'refine failed'}}));await sleep(10);}
+        if(stop==='edit'){type('EDITED');cleaned(n,'CLEANED');await sleep(10);}
+        check(name+': no writer call, no text lost',writes.length===w&&box().value===(stop==='edit'?'EDITED':stop==='empty'?'':stop==='empty tail'?'PREFIX\n\n---\n\n':'um words')&&models.length===n+(stop==='empty'||stop==='empty tail'?0:1));
+        R.close();if(sheet)delete visualViewport.height;wipe();
+      }
+      R.configure({sheet:false});context=()=>json(200,ctx);R.open(turnZ);type('instruction');const n=models.length,w=writes.length;
+      tap($('.opc-note-ras'));tap($('.opc-note-ras'));check('RA&B again closes just its menu',!!layer()&&$('.opc-note-ras-menu').hidden&&models.length===n&&writes.length===w);
+      tap($('.opc-note-ras'));box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape closes just the RA&B menu',!!layer()&&$('.opc-note-ras-menu').hidden);
+      tap($('.opc-note-ras'));box().dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));check('a press elsewhere closes just the RA&B menu',!!layer()&&$('.opc-note-ras-menu').hidden);
+      // Full in the menu has no hidden effect on the next shortcut or the direct Short button.
+      chooseRab('whole','full');await reach(models,n+1);cleaned(n,'Instruction.');await reach(writes,w+1);tap($('.opc-note-save'));await sleep(10);ctrlEnter();await reach(writes,w+2);
+      check('Ctrl+Enter still starts Short after a Full RA&B choice',writes[w+1].body.system.endsWith(NOTE_WRITER_SHORT_ADDITION));tap($('.opc-note-save'));await sleep(10);R.close();wipe();
+    }
     // ---- a draft of his words, block by block: after a marker line, never in the summary; a blank box wherever his instruction wasn't clear
     const DM=REPLY_DRAFT_MARK,DK='item:opencode:'+SID+'@draft',turnD={star:{key:DK,ref:'r9'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Topics.'},pillsD=()=>R.reply(DK).pills;
     const askD=async text=>{R.open(turnD);tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(text);await sleep(10);};

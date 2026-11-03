@@ -15,8 +15,8 @@
   const MSG='## The retry fix\n\nThe **retry bug** is fixed in `oc_steer.py`.\n\n| Unit | State |\n|---|---|\n| Steer | fixed |\n\n```\nretry(1)\n```\n\n'+'Another sentence of the message to read while dictating. '.repeat(60)+'\n\nThe very end.';
   const M=NOTE_WRITER_BLOCK_MARK,WRITER=[M,'### Retry fix ships Friday','You said the **retry bug** is fixed.',M,'### Pricing stays open','You asked whether pricing is still open.'].join('\n');
   const KEY='item:opencode:ses_touch@msg_1',NOTE='item:opencode:ses_touch@msg_2',sent=[];
-  let holdWriter=false,finishWriter=null;
-  window.fetch=async url=>{const u=String(url),j=v=>new Response(JSON.stringify(v));if(u.startsWith('/api/item-stars/note-context'))return j({schemaVersion:1,kind:'message',item:'A message:\n'+MSG,history:'',after:''});if(u==='/api/note-writer')return holdWriter?new Promise(r=>{finishWriter=()=>r(j({schemaVersion:1,text:WRITER}));}):j({schemaVersion:1,text:WRITER});throw new Error('no IO '+u);};
+  let holdWriter=false,finishWriter=null;const writerCalls=[];
+  window.fetch=async (url,init={})=>{const u=String(url),j=v=>new Response(JSON.stringify(v));if(u.startsWith('/api/item-stars/note-context'))return j({schemaVersion:1,kind:'message',item:'A message:\n'+MSG,history:'',after:''});if(u==='/api/note-writer'){writerCalls.push(JSON.parse(init.body));return holdWriter?new Promise(r=>{finishWriter=()=>r(j({schemaVersion:1,text:WRITER}));}):j({schemaVersion:1,text:WRITER});}throw new Error('no IO '+u);};
   const R=globalThis.opcReply,E=globalThis.opcNoteEditor,$=s=>document.querySelector('.opc-note-editor '+s),box=()=>$('textarea'),view=()=>$('.opc-msg-body'),large=()=>$('.opc-note-panel').dataset.message==='large',rect=n=>n.getBoundingClientRect();
   const center=n=>{const b=rect(n);return {x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)};};
   const tap=async n=>{window.tapped=false;window.tapAt={...center(n),kind:'touch'};await until(()=>window.tapped,'tap');await sleep(120);};
@@ -57,6 +57,31 @@
         check(name+' at '+height+': a real tap brings it back, one toggle again',!large()&&document.activeElement===box()&&box().value==='what I am saying and more');
         R.close();E.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);localStorage.removeItem('opc_note_draft_v1:'+NOTE);await sleep(30);
       }
+    }
+    // RA&B's four choices in REAL touch, keyboard down and at both short keyboard-up heights. No row moves or gains a line.
+    {
+      const core=opcRefineCore,calls=[];
+      globalThis.opcRefineCore={...core,callWithRetry:options=>new Promise((resolve,reject)=>{calls.push({...options,resolve});options.signal.addEventListener('abort',()=>reject(Object.assign(new Error('cancelled'),{userCanceled:true})),{once:true});})};
+      let serial=0;
+      for(const height of [844,430,360])for(const passage of ['whole','break'])for(const mode of ['short','full']){
+        keyboard(height);const K='item:opencode:ses_touch@rab'+serial++,name='RA&B '+height+' / '+passage+' / '+mode;
+        R.open({star:{key:K,ref:'r'},text:MSG});const b=box(),text='Before SELECTED after\n\n---\n\nnew words';b.value=text;b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();b.setSelectionRange(7,15);b.dispatchEvent(new Event('select'));await sleep(30);
+        const actions=rect($('.opc-note-actions')),n=calls.length,w=writerCalls.length;
+        await tap($('.opc-note-ras'));const menu=$('.opc-note-ras-menu'),mr=rect(menu),choices=[...menu.querySelectorAll('button')].filter(b=>!b.hidden);
+        check(name+': one trusted tap opens four choices, on screen above the row, no calls, selection kept '+JSON.stringify([mr.left,mr.top,mr.right,mr.bottom]),!menu.hidden&&choices.length===4&&mr.top>=0&&mr.bottom<=rect($('.opc-note-ras')).top&&mr.left>=0&&mr.right<=innerWidth&&calls.length===n&&writerCalls.length===w&&b.selectionStart===7&&b.selectionEnd===15);
+        const tops=[...document.querySelectorAll('.opc-note-actions .opc-note-button')].filter(n=>n.offsetParent&&!menu.contains(n)).map(n=>rect(n).top);
+        check(name+': the action row stays exactly where it was, on one line, choices are thumb-sized',rect($('.opc-note-actions')).top===actions.top&&tops.every(t=>Math.abs(t-tops[0])<=2)&&choices.every(b=>rect(b).height>=44));
+        const choice=$('.opc-reply-rab-'+passage+'-'+mode);choice.scrollIntoView({block:'nearest'});await tap(choice);await until(()=>calls.length===n+1,'RA&B choice');
+        check(name+': one trusted choice tap refines the selection once, keeping keyboard-up focus, no blocks yet',calls.length===n+1&&R.request().transcription==='SELECTED'&&writerCalls.length===w&&menu.hidden&&(height===844||document.activeElement===b));
+        calls[n].resolve({text:'Selected.'});await until(()=>$('.opc-note-picker'),'RA&B blocks');
+        const body=writerCalls[w],expected=R.blocksRequest(K,{item:'A message:\n'+MSG,history:'',after:''},'Before Selected. after\n\n---\n\nnew words',mode);
+        check(name+': exactly the chosen writer gets the complete refined instruction, no Send',writerCalls.length===w+1&&body.system===expected.system&&body.user===expected.user&&sent.length===0);
+        R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);await sleep(20);
+      }
+      keyboard(430);R.open({star:{key:'item:opencode:ses_touch@rabcancel',ref:'r'},text:MSG});box().value='um words';box().dispatchEvent(new Event('input',{bubbles:true}));const n=calls.length,w=writerCalls.length;
+      await tap($('.opc-note-ras'));await tap($('.opc-reply-rab-whole-full'));await until(()=>calls.length===n+1,'RA&B pending');await tap($('.opc-note-ras'));await sleep(30);
+      check('RA&B: a trusted Cancel tap aborts immediately, no menu or blocks',calls[n].signal.aborted&&$('.opc-note-ras-menu').hidden&&writerCalls.length===w&&box().value==='um words'&&document.activeElement===box());
+      R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);globalThis.opcRefineCore=core;
     }
     // The tightest case: a pill, with something said in the status line.
     keyboard(430);R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG});box().focus();await sleep(30);
