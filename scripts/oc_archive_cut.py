@@ -660,10 +660,16 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
                 record = next((r for r in top if r["id"] == record_id),None)
                 if record is None:
                     try:
-                        reply,terrain = await source(record_id,1)
+                        if program not in [r["id"] for r in chain]:
+                            # Match read_program's external-history authority:
+                            # the live semantic note, not an older cached copy.
+                            _,note = await wf.read_note(handle)
+                            record = inventory_row({**chain[-1],"note":note},dock_tags=DOCK_TAGS)
+                        else:
+                            reply,terrain = await source(record_id,1)
+                            record = shallow_scry_rows(reply,terrain)[0]
                     except (ValueError,RuntimeError,KeyError) as error:
                         return kept(f"history_reference_unavailable: {handle}: {error}")
-                    record = shallow_scry_rows(reply,terrain)[0]
                 if record["id"] != record_id:
                     return kept("history identity changed")
                 history_rows.append(record)

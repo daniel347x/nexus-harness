@@ -54,6 +54,8 @@ class Fake:
 
     async def read_note(self,handle):
         r = self.rows[self.resolve(handle)]
+        if self.resolve(handle)==IDS["history"] and hasattr(self,"external_live_note"):
+            return r["name"],self.external_live_note
         return r["name"],r["note"]
 
     async def call(self,family,verb,params):
@@ -123,14 +125,17 @@ def change(wf,kind):
     elif kind=="missing_timestamp":
         wf.rows[IDS["two"]].pop("modifiedAt");wf.rows[IDS["two"]].pop("createdAt")
     elif kind=="malformed":wf.rows[IDS["state"]]["note"]="```yaml\nconductor_state: [broken\n```";return
-    elif kind=="history":
+    elif kind in ("history","history_external"):
         state={"keep_writable":None,"pruned_934":"moved to [ap:HISTORY]"}
-        wf.rows[IDS["history"]]={"id":IDS["history"],"parent_id":IDS["wave"],"name":"[ap:HISTORY] arbitrary title",
+        wf.rows[IDS["history"]]={"id":IDS["history"],"parent_id":IDS["parent" if kind=="history_external" else "wave"],"name":"[ap:HISTORY] arbitrary title",
             "note":"```yaml\nconductor_state_v933_pruned:\n  keep_writable_077: {written: 2, nodes: ['[ap:TWO]']}\n```","createdAt":1,"modifiedAt":2}
+        if kind=="history_external":
+            wf.external_live_note=wf.rows[IDS["history"]]["note"]
+            wf.rows[IDS["history"]]["note"]="```yaml\nconductor_state_v933_pruned:\n  keep_writable_077: {written: 1, nodes: []}\n```"
     wf.rows[IDS["state"]]["note"]=state_note(**state)
 
 
-@pytest.mark.parametrize("kind,allowed",[(k,False) for k in ("keep","writer","scope","subtree","moved","root_edit","descendant_edit","lineage_edit","missing_timestamp","malformed","history","flight_dict")]+[(k,True) for k in ("resolved","enclosing","unchanged")])
+@pytest.mark.parametrize("kind,allowed",[(k,False) for k in ("keep","writer","scope","subtree","moved","root_edit","descendant_edit","lineage_edit","missing_timestamp","malformed","history","history_external","flight_dict")]+[(k,True) for k in ("resolved","enclosing","unchanged")])
 def test_narrow_contains_full_keeps_with_real_file_readers(kind,allowed,tmp_path):
     async def run():
         wf=Fake();root,_,plan=await planned(wf,tmp_path/"initial")
