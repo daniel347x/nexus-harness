@@ -178,7 +178,7 @@ def plan_cut(root, rows, interface, state, finished=False):
 
     def resolve_targets(value, context):
         tokens = list(dict.fromkeys(handles(value)))
-        if value is not None and not tokens:
+        if not tokens:
             warnings.append(f"{context}: no handle in entry {value!r}")
         result = []
         for token in tokens:
@@ -276,12 +276,6 @@ def plan_cut(root, rows, interface, state, finished=False):
             if any(m["extent"] == "subtree" for m in marks[item["id"]]):
                 item["extent"] = "subtree"
 
-    def closure_for(identifier):
-        for candidate in (identifier, *ancestors(identifier)):
-            if candidate in closures and (not missing_scopes or closures[candidate]["kind"] == "accepted_final"):
-                return closures[candidate]
-        return None
-
     moves, stays, visited = [], [], set()
     stack = [root_id]
     while stack:
@@ -290,12 +284,15 @@ def plan_cut(root, rows, interface, state, finished=False):
             continue
         visited.add(identifier)
         row, subtree = program[identifier], members[identifier]
-        closure = closure_for(identifier)
+        # A retained unit's FINAL/certifications are not independently closed
+        # scopes. Descending exposes other actual finished units/sockets, not an
+        # arbitrary fragment blessed by an enclosing unit's old close evidence.
+        closure = closures.get(identifier)
         blocked = [i for i in subtree if marks[i]]
         why = list(marks[identifier])
         if not closure or closure["close_at"] is None:
             why.append({"reason": "close_evidence_missing", "extent": "connective", "source": identifier})
-        elif missing_scopes and closure["kind"] != "accepted_final":
+        elif missing_scopes and closure["kind"] != "accepted_final" and not any(a in finals for a in ancestors(identifier)):
             why.append({"reason": "active_scopes_missing", "extent": "connective", "source": identifier})
         else:
             late = [i for i in subtree if i not in closure["lineage"] and record_time(program[i]) is not None and record_time(program[i]) > closure["close_at"]]

@@ -43,7 +43,7 @@ class ArchiveCut(unittest.TestCase):
         for handle in ("[ap:DEEP]", nested["uuid"], nested["uuid"][:8]):
             state["keep_writable"]["nodes"] = [handle + " unfinished output"]
             plan = A.plan_cut(root, rows, {}, state)
-            self.assertEqual([e["row"]["uuid"] for e in plan["program"]], [reference["uuid"], final["uuid"], review["uuid"], old["uuid"]])
+            self.assertEqual([e["row"]["uuid"] for e in plan["program"]], [reference["uuid"], old["uuid"]])
             self.assertEqual([e["row"]["uuid"] for e in plan["working"]], [socket["uuid"]])
             stays = {e["row"]["uuid"]: e for e in plan["stays"]}
             self.assertIn("fixture", stays[fixture["uuid"]]["reasons"])

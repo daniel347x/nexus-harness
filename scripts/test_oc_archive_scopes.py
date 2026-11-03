@@ -156,6 +156,7 @@ def test_n02_prime_decision_lineage_children_exclusions_and_later_edit():
     output = plan([scope, terminal, certification, human, verdict, result, later])
     assert "later_edit_after_close" in kept(output)["n02"]["reasons"]
     assert audit["id"] not in moved(output)
+    assert terminal["id"] not in moved(output) and certification["id"] not in moved(output)
 
 
 @pytest.mark.parametrize("note,closed", [("## Result\ndone", True), ("## Result\ndone\n## PARTIAL\nunfinished", False),

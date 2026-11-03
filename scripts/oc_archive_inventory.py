@@ -92,14 +92,15 @@ def decode_record(note, key):
     block = extract_yaml_block(note, key)
     if not block or not isinstance(block.get(key), dict):
         return None
-    candidates = re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", re.S)
+    candidates = [c for c in re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", re.S)
+                  if re.search(rf"^\s*{re.escape(key)}\s*:", c, re.M)]
     if not candidates:
         m = re.search(rf"^{re.escape(key)}\s*:\s*\n((?:[ \t]+.*\n?)+)", note or "", re.M)
         candidates = [key + ":\n" + m[1]] if m else []
     raw = None
     for candidate in candidates:
         try:
-            typed = yaml.safe_load(candidate)
+            typed = block if len(candidates) == 1 else yaml.safe_load(candidate)
             if isinstance(typed, dict) and key in typed and typed[key] == block[key]:
                 raw = yaml.load(candidate, Loader=yaml.BaseLoader)[key]
                 break
@@ -117,6 +118,17 @@ def decode_record(note, key):
         return lexical if handle_field and isinstance(lexical, str) else typed
 
     return restore(block[key], raw) if raw is not None else block[key]
+
+
+def keep_history_records(note):
+    """Q3 recognizes version/prune-named YAML ConductorState records by NOTE.
+
+    Real MCI preserves ``conductor_state_v933_pruned`` (and later sections), not
+    the live key verbatim. No title, quoted comment or prose keep-list is read.
+    """
+    keys = dict.fromkeys(re.findall(r"^\s*(conductor_state(?:_[a-zA-Z0-9_]+)?)\s*:", note or "", re.M))
+    return [(key, state) for key in keys if (state := decode_record(note, key)) is not None
+            and any(re.fullmatch(r"keep_writable(?:_\d+)?", str(k)) for k in state)]
 
 
 # @beacon[
@@ -156,17 +168,15 @@ def decode_cut_state(state, rows, state_note=None, finished=False):
             record = index.resolve(handle)
             if not record:
                 continue
-            historical = decode_record(record.get("note"), "conductor_state")
-            if not historical:
-                continue
-            for key, value in historical.items():
-                if not re.fullmatch(r"keep_writable(?:_\d+)?", str(key)):
-                    continue
-                origin = f"{record.get('id') or record['uuid']}:{key}"
-                candidate = valid_keep(value, origin)
-                if candidate is not None:
-                    suffix = int(key.rsplit("_", 1)[1]) if re.search(r"_\d+$", key) else int(historical.get("version") or 0)
-                    histories.append((unix_time(candidate["written"]), suffix, origin, candidate))
+            for record_key, historical in keep_history_records(record.get("note")):
+                for key, value in historical.items():
+                    if not re.fullmatch(r"keep_writable(?:_\d+)?", str(key)):
+                        continue
+                    origin = f"{record.get('id') or record['uuid']}:{record_key}:{key}"
+                    candidate = valid_keep(value, origin)
+                    if candidate is not None:
+                        suffix = int(key.rsplit("_", 1)[1]) if re.search(r"_\d+$", key) else int(historical.get("version") or 0)
+                        histories.append((unix_time(candidate["written"]), suffix, origin, candidate))
         if histories:
             _, _, source, keep = max(histories, key=lambda r: r[:3])
         else:
@@ -257,8 +267,7 @@ def history_references(state):
 
 
 def is_keep_history(note):
-    state = decode_record(note, "conductor_state")
-    return isinstance(state, dict) and any(re.fullmatch(r"keep_writable(?:_\d+)?", str(k)) for k in state)
+    return bool(keep_history_records(note))
 
 
 # @beacon[

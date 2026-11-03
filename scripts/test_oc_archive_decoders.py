@@ -61,7 +61,7 @@ def test_current_keep_wins_and_history_supplies_only_keep_newest_written_version
     decoy = row("not-state", "DECOY", "ConductorState history: keep_writable nodes [ap:UNSAFE]")
     state = {"active_scopes_127": "[ap:LIVE] now", "pruned_934": "[ap:HISTORY1], [ap:HISTORY2], [ap:HISTORY3], [ap:DECOY]"}
     decoded = I.decode_cut_state(state, [old, new, tie, decoy])
-    assert decoded["keep"]["nodes"] == ["NEW123"] and decoded["keep_source"] == "h3:keep_writable_079"
+    assert decoded["keep"]["nodes"] == ["NEW123"] and decoded["keep_source"] == "h3:conductor_state:keep_writable_079"
     assert decoded["state"]["active_scopes_127"] == "[ap:LIVE] now"
     assert "active_scopes" not in decoded["state"]
     current = {"written": "2026-10-01T00:00Z", "nodes": ["CURRENT"]}
@@ -86,3 +86,22 @@ def test_history_multi_handle_keep_entries_resolve_every_target_and_warn_each_fa
     assert {e["row"]["uuid"] for e in plan["stays"]} == {"root", *(r["uuid"] for r in targets)}
     assert any("[ap:MISSING] not found" in w for w in plan["warnings"])
     assert any("no handle in entry '42'" in w for w in plan["warnings"])
+
+
+def test_mci_version_prune_named_history_record_not_title_or_prose():
+    note = "# prior state\n```yaml\nconductor_state_v933_pruned:\n  version: 933\n  active_scopes: ['[ap:STALE]']\n  keep_writable_077: {written: '2026-10-28T09:20Z', nodes: [ABC123]}\n```\n\n```yaml\nconductor_state_v994_pruned:\n  active_scopes_125: '[ap:STALE]'\n```"
+    history = row("history", "CV1Z6B", note)
+    output = I.decode_cut_state({"active_scopes_127": "57c0f0fd", "pruned_934": "moved to [ap:CV1Z6B]"}, [history])
+    assert output["keep"]["nodes"] == ["ABC123"]
+    assert output["keep_source"] == "history:conductor_state_v933_pruned:keep_writable_077"
+    assert output["state"]["active_scopes_127"] == "57c0f0fd" and "active_scopes" not in output["state"]
+    assert not I.is_keep_history("ConductorState keep_writable_077: ABC123")
+
+
+def test_keep_ambiguity_never_takes_first_and_null_entry_is_reported():
+    rows = [row("deadbeef-1111-2222-3333-444444444444", "ONE", note="## Result\ndone", parent_id="root"),
+            row("deadbeef-9999-2222-3333-444444444444", "TWO", note="## Result\ndone", parent_id="root")]
+    output = A.plan_cut({"uuid": "root"}, rows, {}, {"active_scopes": [], "keep_writable": {"written": 1, "nodes": ["deadbeef", None]}})
+    assert output["program"] == []
+    assert any("ambiguous" in w for w in output["warnings"])
+    assert any("no handle in entry None" in w for w in output["warnings"])
