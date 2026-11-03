@@ -27,10 +27,11 @@ def metadata(kind="primary", *, epoch=None, generation=None, call=None):
             "x-oc-observe-model": "openai/gpt-test#xhigh", "x-oc-observe-native-state": "observing"}
 
 
-def exchange(store, headers=None, *, session="ses_test", body=b"{}", end=True, at=None, data=None):
+def exchange(store, headers=None, *, session="ses_test", body=b"{}", end=True, at=None, data=None,
+             route="openai", path="/openai/v1/responses"):
     headers = metadata() if headers is None else headers
-    w = store.open_exchange(headers=headers, session=session, route="openai", model="wire-model",
-                            original_body=body, started_at_ms=at or store.clock(), path="/openai/v1/responses")
+    w = store.open_exchange(headers=headers, session=session, route=route, model="wire-model",
+                            original_body=body, started_at_ms=at or store.clock(), path=path)
     w.attempt(1)
     w.response(200, [("content-type", "text/event-stream")])
     if data is not None:
@@ -460,3 +461,64 @@ def test_later_execution_end_from_another_epoch_resolves_bound_and_unbound_witho
     fresh = ObservationStore(tmp_path / "proxy", clock=clock)
     fresh._load()
     assert not fresh.snapshot()["streams"]
+
+
+@pytest.mark.parametrize("route,path", [("openrouter", "/openrouter/api/v1/chat/completions"),
+    ("anthropic", "/v1/messages"), ("google", "/google/v1beta/models/m:streamGenerateContent"),
+    ("xai", "/xai/v1/chat/completions"), ("moonshotai", "/moonshotai/v1/chat/completions"),
+    ("openai", "/openai/v1/chat/completions")])
+def test_outside_responses_route_never_enters_unresolved_even_before_worker_or_after_reload(monkeypatch, tmp_path, route, path):
+    """WO-1: the physical status path must know coverage without waiting for parsing."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from oc_stream_status import observation_lines, retry_lines
+    now = [1_700_000_000_000]
+    store = ObservationStore(tmp_path / "proxy", clock=lambda: now[0])
+    w = store.open_exchange(headers={}, session="ses_helper", route=route, model="wire-model",
+                            original_body=b"{}", started_at_ms=now[0], path=path)
+    w.attempt(1)
+    w.retry(phase="backoff", attempt=1, max_retries=10, last_status=429, next_try_at=now[0] / 1000 + 5)
+    backing_off = store.snapshot("ses_helper")
+    assert backing_off["sessions"]["ses_helper"]["phase"] == "backoff"
+    assert retry_lines({**backing_off, "now": now[0] / 1000}, "ses_helper")
+    w.response(200, [("content-type", "text/event-stream")])
+    w.chunk(frame("response.completed"), True)
+    w.end("normal_end", upstream_eof=True, terminator_written=True, terminator_flushed=True)
+    immediate = store.snapshot("ses_helper")
+    fact = immediate["streams"][0]
+    assert not fact["unresolved"] and fact["resolved_by"] == "outside_route_coverage"
+    assert fact["semantic"]["coverage"] == "pending", "this assertion precedes the off-path worker"
+    assert not any("relay ended" in line for line in observation_lines(immediate, "ses_helper"))
+    assert immediate["sessions"] == backing_off["sessions"], "outside coverage never changes retry ownership"
+    drain(store); store._persist()
+    assert not store.parsers and not json.loads(store.persist_path.read_text())["streams"]
+    fresh = ObservationStore(tmp_path / "proxy", clock=lambda: now[0]); fresh._load()
+    assert not fresh.snapshot()["streams"]
+    assert not any("relay ended" in line for line in observation_lines(fresh.snapshot("ses_helper"), "ses_helper"))
+    assert w.base["exchange_id"] in store.requests
+    now[0] += 3600_001
+    store._prune()
+    assert not store.transport and w.base["exchange_id"] not in store.requests
+
+
+@pytest.mark.parametrize("legacy_without_path", [False, True])
+def test_load_excludes_known_outside_projection_but_retains_unstamped_openai_responses(tmp_path, legacy_without_path):
+    """WO-1: tolerate pre-activation projections without inventing an OpenAI binding."""
+    store = ObservationStore(tmp_path / "proxy")
+    outside = exchange(store, {}, route="openrouter", path="/openrouter/api/v1/chat/completions")
+    wrong_path = exchange(store, {}, route="openai", path="/openai/v1/chat/completions")
+    supported = exchange(store, {}, data=frame("response.completed"))
+    rows = store.snapshot()["streams"]
+    # Reproduce the old persisted mistake explicitly; no fixture relies on new _persist filtering.
+    for r in rows:
+        r["unresolved"] = True
+        if r["exchange_id"] in (outside.base["exchange_id"], wrong_path.base["exchange_id"]):
+            r["semantic"] = {"coverage": "outside_route_coverage"}
+        if legacy_without_path:
+            r.pop("path", None)
+    store.persist_path.write_text(json.dumps({"schema": 2, "streams": rows}))
+    fresh = ObservationStore(tmp_path / "proxy"); fresh._load()
+    kept = fresh.snapshot()["streams"]
+    assert len(kept) == 1 and kept[0]["exchange_id"] == supported.base["exchange_id"]
+    assert kept[0]["unresolved"] and kept[0]["native_step"] is None and kept[0]["provider_phase"] == "unknown"
+    fresh._persist()
+    assert len(json.loads(fresh.persist_path.read_text())["streams"]) == 1

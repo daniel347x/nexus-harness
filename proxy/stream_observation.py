@@ -60,6 +60,11 @@ def observation_header(name: str) -> bool:
     return name.lower() in OBSERVE_HEADERS or name.lower().startswith("x-oc-observe-")
 
 
+def responses_route(route, path) -> bool:
+    """One coverage predicate for immediate projection, parsing, accounting and reload."""
+    return route == "openai" and path.startswith("/openai/v1/responses")
+
+
 def request_metadata(headers) -> dict:
     h = {k.lower(): v for k, v in headers.items() if observation_header(k)}
     valid = h.get("x-oc-observe-schema") == "2" and all(uuid_id(h.get("x-oc-observe-" + k)) for k in (
@@ -366,7 +371,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One off-path Responses parser and usage writer joins exact native witnesses and retains qualified endings; a later same-session execution end resolves across native epochs without assigning a phase; never controls work.,
+#   comment=One off-path Responses parser and usage writer retains only supported-route unresolved endings; outside routes resolve at relay end and later same-session execution ends resolve across epochs without a phase join; never controls work.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -375,6 +380,8 @@ class ObservationStore:
     owns parsing, file reads and file writes; status reads published snapshots only.
     A later execution end resolves any epoch's same-session ending, never a binding
     or phase: native step/attempt witnesses remain exact and epoch-qualified.
+    Outside the OpenAI Responses route, relay end is resolved history immediately,
+    even before enrichment; retry and transport observations remain available.
     """
     def __init__(self, state_dir, usage_dir=None, native_root=None, *, clock=None, proxy_hash=None):
         self.state_dir = Path(state_dir)
@@ -436,7 +443,7 @@ class ObservationStore:
         metadata = request_metadata(headers)
         base = {"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "proxy_pid": self.pid,
                 "proxy_hash": self.proxy_hash, "exchange_id": f"{self.epoch}:{next(self.exchange_sequence)}",
-                "session_id": session, "route": route, "started_at_ms": started_at_ms, **metadata}
+                 "session_id": session, "route": route, "path": path, "started_at_ms": started_at_ms, **metadata}
         base["model"] = metadata["model"] or scalar_id(model)
         witness = RelayWitness(self, base)
         selected = {k.lower(): v for k, v in headers.items() if k.lower() == "session-id"}
@@ -496,6 +503,10 @@ class ObservationStore:
         auxiliary = cell["kind"] in ("title", "generate", "compaction")
         ended = cell["relay_end_at_ms"] is not None
         resolved_by = "auxiliary_relay_end" if auxiliary and ended else extra.get("resolved_by")
+        if not responses_route(cell["route"], cell["path"]):
+            coverage.add("outside_route_coverage")
+            if ended:
+                resolved_by = "outside_route_coverage"
         return {**cell, **extra, "as_of_ms": now, "coverage": sorted(coverage),
                 "semantic": extra.get("semantic", {"coverage": "pending"}),
                 "native_step": extra.get("native_step"), "native_attempt": extra.get("native_attempt"),
@@ -513,7 +524,7 @@ class ObservationStore:
             key, headers, selected = value
             cell = self.transport[key]
             self.response_headers[key] = selected
-            if cell["route"] == "openai" and self.requests.get(key[0], {}).get("path", "").startswith("/openai/v1/responses"):
+            if responses_route(cell["route"], cell["path"]):
                 self.parsers[key] = ResponseObserver(headers.get("content-type", ""), headers.get("content-encoding", "identity"), self.clock)
                 self.dirty.add(key)
         elif kind == "chunk":
@@ -532,7 +543,7 @@ class ObservationStore:
 
     def _write_usage(self, key):
         cell = self.transport[key]
-        if cell["route"] != "openai" or not self.requests.get(key[0], {}).get("path", "").startswith("/openai/v1/responses"):
+        if not responses_route(cell["route"], cell["path"]):
             return
         row = self._project(cell, self.enrichment.get(key), self.clock())
         semantic = row["semantic"]
@@ -755,6 +766,11 @@ class ObservationStore:
             if data.get("schema") != 2:
                 raise ValueError("schema")
             for row in data.get("streams", []):
+                # Pre-activation snapshots had no path. Keep a possible Responses
+                # ending conservatively, but never retain a known outside-route row.
+                path = row.get("path", "" if row.get("semantic", {}).get("coverage") == "outside_route_coverage" else "/openai/v1/responses")
+                if not responses_route(row.get("route"), path):
+                    continue
                 if row.get("unresolved") and row.get("exchange_id") and row.get("proxy_attempt"):
                     self.retained[(row["exchange_id"], row["proxy_attempt"])] = {
                         **row, "provider_phase": "unknown", "step_phase": "unknown",
