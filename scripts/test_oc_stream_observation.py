@@ -335,6 +335,61 @@ def test_concurrent_backoffs_same_session_and_same_call_have_exact_attempts(tmp_
     assert len(store.snapshot()["streams"]) == 3
 
 
+def test_primary_auxiliary_and_shared_affinity_interleave_without_identity_donation(tmp_path):
+    """T08: primary is physically held while auxiliary and fork exchanges end on other owner threads."""
+    store = ObservationStore(tmp_path)
+    headers = {**metadata(), "session-id": "ses_shared_affinity"}
+    a_reading, b_ended, release_a = threading.Event(), threading.Event(), threading.Event()
+    witnesses = {}
+    def primary():
+        w = store.open_exchange(headers=headers, session="ses_same", route="openai", model="wire-model",
+                                original_body=b"{}", started_at_ms=store.clock(), path="/openai/v1/responses")
+        witnesses["primary"] = w
+        w.attempt(1); w.response(200, [("content-type", "text/event-stream")])
+        w.chunk(frame("response.output_item.added", item={"type":"function_call", "id":"fc_primary", "call_id":"call_primary"}), True)
+        a_reading.set()
+        assert release_a.wait(5)
+        w.end("normal_end", upstream_eof=True, terminator_written=True, terminator_flushed=True)
+    def auxiliary():
+        assert a_reading.wait(5)
+        for kind in ("title", "generate", "compaction"):
+            h = {**headers, **metadata(kind, epoch=headers["x-oc-observe-native-epoch"], generation=headers["x-oc-observe-plugin-generation"])}
+            # Same host session/cache affinity still has a distinct prepared invocation.
+            h["session-id"] = headers["session-id"]
+            w = store.open_exchange(headers=h, session="ses_same", route="openai", model="wire-model",
+                                    original_body=b"{}", started_at_ms=store.clock(), path="/openai/v1/responses")
+            witnesses[kind] = w
+            w.attempt(1); w.response(200, [("content-type", "text/event-stream")]); w.chunk(frame("response.completed"), True)
+            w.end("normal_end", upstream_eof=True, terminator_written=True, terminator_flushed=True)
+        # A fork and a second exchange of the same prepared call share affinity, never exchange IDs.
+        for name, sid in (("fork", "ses_fork"), ("same_call_second_exchange", "ses_same")):
+            w = store.open_exchange(headers=headers, session=sid, route="openai", model="wire-model",
+                                    original_body=b"{}", started_at_ms=store.clock(), path="/openai/v1/responses")
+            witnesses[name] = w
+            w.attempt(1); w.end("normal_end", upstream_eof=True, terminator_written=True, terminator_flushed=True)
+        b_ended.set()
+    threads = [threading.Thread(target=primary), threading.Thread(target=auxiliary)]
+    for t in threads:
+        t.start()
+    try:
+        assert b_ended.wait(5)
+        status = store.snapshot()
+        assert row(store, witnesses["primary"])["relay_phase"] == "reading"
+        assert row(store, witnesses["primary"])["relay_end_at_ms"] is None
+        for kind in ("title", "generate", "compaction"):
+            r = row(store, witnesses[kind])
+            assert r["relay_phase"] == "normal_end" and not r["unresolved"] and r["native_step"] is None
+        assert len({r["exchange_id"] for r in status["streams"]}) == 6
+        assert witnesses["primary"].base["call_id"] == witnesses["same_call_second_exchange"].base["call_id"]
+        assert len(store.snapshot("ses_same")["streams"]) == 5
+    finally:
+        release_a.set()
+        for t in threads:
+            t.join(5)
+    assert all(not t.is_alive() for t in threads)
+    assert row(store, witnesses["primary"])["unresolved"]
+
+
 def test_projection_reuses_native_index_until_new_native_facts(tmp_path, monkeypatch):
     store = ObservationStore(tmp_path)
     w = exchange(store, data=frame("response.completed"))

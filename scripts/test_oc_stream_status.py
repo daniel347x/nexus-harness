@@ -135,6 +135,27 @@ def test_info_prints_shared_fact_before_native_session_or_history_can_block(monk
     assert finished.is_set()
 
 
+def test_info_prints_before_native_resolver_inventory_and_rereads_only_a_corrected_handle(monkeypatch, capsys):
+    calls = []
+    def proxy(sid):
+        calls.append(sid)
+        return payload(stream())
+    def resolver(sid):
+        # This is the first native read on the real resolver path, not a mocked-away dependency.
+        assert status.format_stream(stream()) in capsys.readouterr().out
+        return sid
+    monkeypatch.setattr(seat, "proxy_retry_state", proxy)
+    monkeypatch.setattr(seat, "resolve_sid", resolver)
+    monkeypatch.setattr(seat, "oc_request", lambda *a, **k: (404, {}))
+    with pytest.raises(SystemExit):
+        seat.cmd_info(SimpleNamespace(sid="ses_test", tail=1))
+    assert calls == ["ses_test"]
+    monkeypatch.setattr(seat, "resolve_sid", lambda _: "ses_test")
+    with pytest.raises(SystemExit):
+        seat.cmd_info(SimpleNamespace(sid="ses_prefix", tail=1))
+    assert calls[-2:] == ["ses_prefix", "ses_test"]
+
+
 def test_boom_running_and_shared_recent_rows_use_formatter_without_histories(monkeypatch):
     session = {"id": "ses_test", "agent": "test", "model": {"providerID": "openai", "id": "gpt-test"},
                "metadata": {"kind": "seat"}, "time": {"created": 1, "updated": 2}, "title": "fixture"}
@@ -148,3 +169,58 @@ def test_boom_running_and_shared_recent_rows_use_formatter_without_histories(mon
     assert status.format_stream(stream()) in recent and status.format_stream(stream()) in active
     unavailable = running.render_running({"ses_test": {}}, [session], proxy=None)
     assert "proxy observation unavailable" in unavailable
+
+
+def test_relay_status_and_info_do_not_wait_for_parser_or_native_enrichment_barriers(monkeypatch, tmp_path, capsys):
+    """§7.1 architectural fixture: real relay/status/info owners, both observers held, explicit release."""
+    from test_oc_payload_proxy import memory_relay, proxy
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "proxy"))
+    from stream_observation import ObservationStore, ResponseObserver
+    store = ObservationStore(tmp_path / "proxy").start()
+    parser_entered, release_parser = threading.Event(), threading.Event()
+    native_entered, release_native = threading.Event(), threading.Event()
+    relay_returned, info_returned = threading.Event(), threading.Event()
+    original = ResponseObserver.feed
+    def parser(self, data):
+        parser_entered.set()
+        assert release_parser.wait(5)
+        return original(self, data)
+    monkeypatch.setattr(ResponseObserver, "feed", parser)
+    terminal = b'data: {"type":"response.completed","response":{"id":"resp_fixture"}}\n\n'
+    relay, _, _ = memory_relay(monkeypatch, store, chunks=[terminal])
+    writer = relay.wfile
+    def forward():
+        relay._forward(); relay_returned.set()
+    def read_proxy(_):
+        relay.wfile = io.BytesIO(); relay.path = "/_proxy/status?session=ses_memory"
+        relay._status_endpoint()
+        return json.loads(relay.wfile.getvalue())
+    def native(*a, **k):
+        native_entered.set()
+        assert release_native.wait(5)
+        return 200, {"id":"ses_memory", "metadata":{}, "time":{"created":100}}
+    monkeypatch.setattr(seat, "proxy_retry_state", read_proxy)
+    monkeypatch.setattr(seat, "resolve_sid", lambda sid: sid)
+    monkeypatch.setattr(seat, "oc_request", native)
+    monkeypatch.setattr(seat, "oc_status", lambda: (True, {"ses_memory":"busy"}))
+    monkeypatch.setattr(seat, "oc_messages", lambda _: [])
+    def info():
+        seat.cmd_info(SimpleNamespace(sid="ses_memory", tail=1)); info_returned.set()
+    forwarder, reader = threading.Thread(target=forward), threading.Thread(target=info)
+    forwarder.start()
+    try:
+        assert relay_returned.wait(5)
+        reader.start()
+        assert native_entered.wait(5)
+        out = capsys.readouterr().out
+        assert "relay ended" in out and "native step binding unavailable" in out
+        assert parser_entered.wait(5) and not info_returned.is_set()
+        assert writer.writes == [f"{len(terminal):X}\r\n".encode()+terminal+b"\r\n", b"0\r\n\r\n"]
+    finally:
+        release_parser.set(); release_native.set()
+        forwarder.join(5)
+        if reader.ident:
+            reader.join(5)
+        store.stop(); store.worker.join(5)
+    assert relay_returned.is_set() and info_returned.is_set()
+    assert store.parsers[next(iter(store.parsers))].snapshot()["terminal_type"] == "response.completed"

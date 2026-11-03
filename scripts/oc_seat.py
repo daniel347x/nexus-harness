@@ -3501,21 +3501,26 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 #   role=cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only seat info prints shared exact proxy observations before slow native session/history reads, then preserves status and frozen first-NEW-call accounting; cc keeps its native owner.,
+#   comment=Read-only seat info prints exact proxy observations before even native session resolution, then preserves native status and frozen first-NEW-call accounting; corrected handles get an exact status reread and cc keeps its native owner.,
 # ]
 def cmd_info(a) -> int:
     """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,
     [ap:V0616D]: a raw curl with a mistyped id said 'Session not found' and a live seat was declared dead).
-    Print the independent relay facts before native enrichment can block."""
+    Print the independent relay facts before even the native resolver's inventory can block.
+    A corrected/prefix handle is reread under the resolver's canonical ID, never guessed from a stream."""
     if oc_backend.is_claude_handle(a.sid):
         with claude_hints():
             oc_claude.info(a.sid, tail=a.tail)
         return 0
-    sid = resolve_sid(a.sid)
     from oc_stream_status import status_lines
-    rs = proxy_retry_state(sid)
-    for line in status_lines(rs, sid):
+    rs = proxy_retry_state(a.sid)
+    for line in status_lines(rs, a.sid):
         print("   " + line, flush=True)
+    sid = resolve_sid(a.sid)
+    if sid != a.sid:
+        rs = proxy_retry_state(sid)
+        for line in status_lines(rs, sid):
+            print("   " + line, flush=True)
     code, s = oc_request("GET", f"/api/session/{sid}")
     if code != 200 or not isinstance(s, dict):
         raise SystemExit(f"❌ {sid}: GET → {code}")
