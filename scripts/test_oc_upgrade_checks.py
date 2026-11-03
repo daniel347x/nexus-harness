@@ -41,12 +41,12 @@ REAL_UPSTREAM = Path("/home/daniel347x/diagnostics/opencode-src/opencode-v2.0.24
 LOCAL_FILES = ("plugins/chatgpt-cache-affinity.ts", "proxy/oc_payload_proxy.py", "config/opencode.json")
 
 ALL_GROUPS = ("UP-02", "UP-03", "UP-04", "UP-05", "UP-06", "UP-07", "UP-08", "UP-09", "UP-10", "UP-11", "UP-12",
-              "UP-13", "UP-14", "WR-01")
+              "UP-13", "UP-14", "UP-15", "WR-01")
 ADDED_LOCI = ("protocol/openapi.json", "protocol/src/groups/session.ts", "core/src/session.ts",
               "core/src/session/projector.ts", "core/src/session/instruction-state.ts",
               "core/src/session/model-request.ts", "core/src/session/runner/to-llm-message.ts",
               "ai/src/route/client.ts", "ai/src/effort-updates.ts", "ai/src/protocols/openai-responses.ts",
-               "ai/src/protocols/open-responses.ts", "core/src/session/execution/restart.ts", "server/src/process.ts")
+                "ai/src/protocols/open-responses.ts", "core/src/session/execution/restart.ts", "server/src/process.ts")
 
 # Minimal witnesses for the pre-existing (pre-§9) checks, so a bash-level green run exercises the real script.
 PREEXISTING_WITNESSES = {
@@ -203,6 +203,22 @@ def test_every_source_group_names_its_locus_on_failure(tmp_path):
     assert row_marks(output)["UP-06"] == "❌"
     assert "failure meaning:" in output
     assert "core/src/session/projector.ts" in output
+
+
+@pytest.mark.parametrize('rel,old,new', [
+    ('server/src/handlers/model.ts', 'response(models.available())', 'response(models.all())'),
+    ('server/src/location.ts', 'query.get("location[directory]")', 'query.get("folder")'),
+    ('core/src/provider.ts', 'const connections = yield* integrations.list()', 'const connections = staleConnections'),
+    ('core/src/provider.ts', 'IntegrationConnection.key(integration?.connections[0])', 'oldConnectionKey'),
+    ('core/src/model.ts', 'const current = yield* providers.snapshot()', 'const current = cachedProvider'),
+    ('core/src/model.ts', 'state.invalidate()', 'state.keepCache()'),
+    ('core/src/integration.ts', 'yield* credentials.all()', 'oldCredentials'),
+])
+def test_chatgpt_readiness_source_chain_requires_fresh_location_available_catalogs(tmp_path, rel, old, new):
+    packages = mutated_source(tmp_path, rel, old, new)
+    output = run_checker(packages).stdout
+    assert row_marks(output)['UP-15'] == '❌', output
+    assert rel in output
 
 
 def bypass_consumed_link(tmp_path, uid):

@@ -98,7 +98,12 @@ class ChatGptReadiness:
         return active
 
     def _locations(self, deadline):
-        """No public loaded-Location inventory exists; don't pretend idle/new ones were checked."""
+        """Certify the working set, not unused/possibly GPT-disabled loaded Locations.
+
+        /api/debug/location also lists idle graphs. They settle independently and are
+        deliberately not claimed here; checking unrelated idle configurations must
+        not prevent switching the Locations actually running work.
+        """
         stage = f"Location discovery did not finish within {self.timeout:g} s"
         default = self._get("/api/location", timeout=self._remaining(deadline, stage))
         if not isinstance(default, dict) or not isinstance(default.get("directory"), str):

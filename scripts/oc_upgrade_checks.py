@@ -5,7 +5,7 @@
 
     python3 scripts/oc_upgrade_checks.py --packages <clone>/packages [--repo <companion repo>]
 
-It prints one ✅/❌ row per contract group (UP-03…UP-14 and WR-01) plus the group's evidence limit, and a final
+It prints one ✅/❌ row per contract group (UP-03…UP-15 and WR-01) plus the group's evidence limit, and a final
 `__oc_upgrade_fails__=<n>` line the caller adds to its own failure count. Exit 0 means the checks ran; failures are
 reported by that count and the caller owns the existing exit 4 / `--force` policy. Exit 2 is a usage error.
 
@@ -49,6 +49,11 @@ REQUIRED_SOURCE_FILES = (
     "core/src/mcp/client.ts",
     "core/src/mcp/index.ts",
     "core/src/mcp/oauth.ts",
+    "core/src/provider.ts",
+    "core/src/model.ts",
+    "core/src/integration.ts",
+    "server/src/handlers/model.ts",
+    "server/src/location.ts",
 )
 
 
@@ -1155,6 +1160,44 @@ def check_up14(rep: Report, src: SourceTree) -> None:
     ))
 
 
+# @beacon[
+#   id=oc-upgrade@check_chatgpt_readiness,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=UP-15 SOURCE guard follows the Location-scoped available-model API through fresh provider snapshots and native credential reads with sourceConnection exclusion. A stale-cache or all-model catalog cannot certify a ChatGPT switch; changes ask for upgrade review not a runtime ban.,
+# ]
+def check_chatgpt_readiness(rep: Report, src: SourceTree) -> None:
+    """Guard the substantive polling signal, not its latency or a particular subscription."""
+    c = rep.check(
+        'UP-15', 'SOURCE', 'ChatGPT switch readiness reads fresh Location-scoped available catalogs',
+        'chatgpt_accounts use waits for catalog readiness before its exact-model probe',
+        'server/src/{handlers/model,location}.ts; core/src/{provider,model,integration}.ts',
+        'the catalog may no longer exclude an old account or refresh on read; review switch readiness before upgrading',
+        'source only: status is catalog-only; the Manager owns the next real switch and exact-model acceptance',
+    )
+    src.need_block(c, 'server/src/handlers/model.ts', 'Effect.fn(function* ()', (
+        'const models = yield* Model.Service', 'response(models.available())',
+    ))
+    src.need_block(c, 'server/src/location.ts', 'export function requestRef(', (
+        'query.get("location[directory]")', 'directory: AbsolutePath.make(directory)',
+    ))
+    src.need_window(c, 'core/src/provider.ts', 'const snapshot = Effect.fn("Provider.snapshot")',
+                    'let published:', (
+        'const connections = yield* integrations.list()',
+        'IntegrationConnection.key(record.sourceConnection)',
+        'IntegrationConnection.key(integration?.connections[0])',
+        'return false',
+    ))
+    src.need_window(c, 'core/src/model.ts', 'const read = Effect.fn("Model.snapshot")',
+                    'const prepare =', (
+        'const current = yield* providers.snapshot()', 'if (input !== current)',
+        'state.invalidate()', 'available: all.filter((model) => model.enabled)',
+    ))
+    src.need_block(c, 'core/src/integration.ts', 'list: Effect.fn("Integration.list")', (
+        'yield* credentials.all()', 'resolveConnections(entry, saved.get(entry.ref.id) ?? [])',
+    ))
+
+
 # ───────────────────────────── orchestration ─────────────────────────────
 
 # @beacon[
@@ -1215,6 +1258,7 @@ def run(packages: Path, repo: Path) -> Report:
     check_up12(rep, src)
     check_up13(rep, spec, src)
     check_up14(rep, src)
+    check_chatgpt_readiness(rep, src)
     check_restart_continuity(rep, src)
     return rep
 
@@ -1223,7 +1267,7 @@ def run(packages: Path, repo: Path) -> Report:
 #   id=auto-beacon@oc_upgrade_checks-main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions and model effort and plugin hooks and Workflowy invocation carriage and managed boot restart continuity; each row names its locus and live limit and feeds the existing exit-4/--force policy.,
+#   comment=Upgrade dependency contract: reference-resolved OpenAPI shapes and named SOURCE guards for sessions model effort plugin hooks Workflowy invocation managed boot continuity and ChatGPT catalog readiness; each row names its locus and live limit and feeds the existing exit-4/--force policy.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="§9 dependency contract checks for oc_upgrade.sh --check")
