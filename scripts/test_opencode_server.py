@@ -24,6 +24,28 @@ import oc_restart  # noqa: E402
 
 
 class InstallTests(unittest.TestCase):
+    def test_usage_tap_candidate_probe_overlays_the_same_installed_filename(self):
+        """T19 staging proof, stopping inertly at the existing ss check before any process can start."""
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            repo, installed, staged = root / 'repo', root / 'installed', root / 'probe'
+            for folder in (repo / 'plugins', repo / 'config', installed / 'plugins'):
+                folder.mkdir(parents=True)
+            candidate = (Path(__file__).resolve().parents[1] / 'plugins/openai-usage-tap.ts').read_bytes()
+            (repo / 'plugins/openai-usage-tap.ts').write_bytes(candidate)
+            (repo / 'config/opencode.json').write_text('{}')
+            (installed / 'plugins/openai-usage-tap.ts').write_text('old body-hook implementation')
+            def inspect(*args, **kwargs):
+                self.assertEqual((staged / 'config/opencode/plugins/openai-usage-tap.ts').read_bytes(), candidate)
+                self.assertEqual([p.name for p in (staged / 'config/opencode/plugins').iterdir()], ['openai-usage-tap.ts'])
+                return Mock(stdout='inert-test-stops-before-process-start')
+            with patch.object(s, 'REPO', repo), patch.object(s, 'CONFIG_HOME', installed), \
+                 patch.object(s.tempfile, 'mkdtemp', return_value=str(staged)), \
+                 patch.object(s, 'opencode_agent_files', return_value=[]), patch.object(s, 'claude_only_agent_files', return_value=[]), \
+                 patch.object(s.subprocess, 'run', side_effect=inspect), patch.object(s.subprocess, 'Popen') as popen:
+                self.assertIn('port', s.probe_candidate_config())
+                popen.assert_not_called()
+
     def test_installs_copy_only_keeps_the_previous_config_and_puts_agents_in_agents(self):
         with tempfile.TemporaryDirectory() as temp:
             repo, home, user = Path(temp, 'repo'), Path(temp, 'home'), Path(temp, 'user')
@@ -157,6 +179,18 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual((self.config / 'plugins/test.ts').read_text(), 'new plugin')
         self.assertIn('new agent', (self.config / 'agents/test.md').read_text())
         self.assertEqual((self.home / 'AGENTS.md').read_text(), 'new instructions')
+
+    def test_usage_tap_same_filename_activation_replaces_old_bytes_without_config_reload(self):
+        candidate = (Path(__file__).resolve().parents[1] / 'plugins/openai-usage-tap.ts').read_bytes()
+        (self.repo / 'plugins/openai-usage-tap.ts').write_bytes(candidate)
+        (self.config / 'plugins').mkdir()
+        target = self.config / 'plugins/openai-usage-tap.ts'
+        target.write_text('old response-owning tap')
+        self.assertEqual(self.invoke('--activate'), 0)
+        self.assertEqual(target.read_bytes(), candidate)
+        self.assertEqual((self.config / 'opencode.json').read_bytes(), self.old_config)
+        self.reload.assert_not_called()
+        self.run.assert_not_called()
 
     def test_changed_config_reloads_exactly_once_after_probe_and_install(self):
         candidate = b'{"model":"p/new"}'

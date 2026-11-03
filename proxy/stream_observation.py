@@ -341,7 +341,7 @@ class RelayWitness:
     def response(self, status, headers):
         selected = {k.lower(): v for k, v in headers if KEEP_HEADERS.match(k)}
         h = {k.lower(): v for k, v in headers if k.lower() in ("content-type", "content-encoding")}
-        self._publish(upstream_status=status, encoding=h.get("content-encoding", "identity"))
+        self._publish(upstream_status=status, encoding=h.get("content-encoding", "identity"), content_type=h.get("content-type"))
         self.store.offer("response", (self.key, h, selected))
 
     def chunk(self, data, written):
@@ -399,6 +399,13 @@ class ObservationStore:
         self.native_files = {}
         self.native_generations = {}
         self.last_persisted = None
+        self.semantic = {}
+        self.dirty = set()
+        self.native_revision = 0
+        self.reduced_native_revision = -1
+        self.attempt_cache = []
+        self.native_index = {}
+        self.execution_ends = {}
 
     def start(self):
         if self.worker is None:
@@ -419,6 +426,8 @@ class ObservationStore:
             self._health_error("observation_enqueue_error")
 
     def _health_error(self, code):
+        if code.startswith("native_") and code not in self.health["coverage"]:
+            self.native_revision += 1
         self.health = {**self.health, "coverage": sorted(set(self.health["coverage"]) | {code})}
 
     def open_exchange(self, *, headers, session, route, model, original_body, started_at_ms, path):
@@ -504,14 +513,17 @@ class ObservationStore:
             self.response_headers[key] = selected
             if cell["route"] == "openai" and self.requests.get(key[0], {}).get("path", "").startswith("/openai/v1/responses"):
                 self.parsers[key] = ResponseObserver(headers.get("content-type", ""), headers.get("content-encoding", "identity"), self.clock)
+                self.dirty.add(key)
         elif kind == "chunk":
             key, chunk = value
             if key in self.parsers:
                 self.parsers[key].feed(chunk)
+                self.dirty.add(key)
         elif kind == "end":
             key = value
             if key in self.parsers:
                 self.parsers[key].finish()
+                self.dirty.add(key)
             self._reduce()
             self._persist()
             self._write_usage(key)
@@ -525,6 +537,7 @@ class ObservationStore:
         rec = {"schema": 2, "source": "proxy", "time": datetime.fromtimestamp(cell["started_at_ms"] / 1000, timezone.utc).isoformat().replace("+00:00", "Z"),
                "session": cell["session_id"], "model": cell["model"], "agent": cell["agent"], "kind": cell["kind"],
                "status": cell["upstream_status"], "ms": cell["relay_end_at_ms"] - cell["started_at_ms"],
+               "content_type": cell.get("content_type"),
                **self.requests.get(key[0], {}), **semantic, "headers": self.response_headers.get(key, {}),
                **{k: row[k] for k in ("exchange_id", "proxy_attempt", "call_id", "proxy_epoch", "proxy_pid", "proxy_hash",
                    "native_epoch", "plugin_generation", "plugin_hash", "observation_seq", "observed_at_ms", "as_of_ms",
@@ -549,6 +562,7 @@ class ObservationStore:
                 state["state"] = "retired"
             if typ in ("observation.generation.error", "observation.generation.gap"):
                 state["coverage"] = sorted(set(state["coverage"]) | {"native_event_gap" if typ.endswith("gap") else "native_writer_error"})
+            self.native_revision += 1
             return
         if typ not in NATIVE_TYPES or not scalar_id(fact.get("session_id")) or not scalar_id(fact.get("event_id")):
             return
@@ -559,7 +573,10 @@ class ObservationStore:
         for k in ("created", "aggregate_seq", "observation_seq", "observed_at_ms", "retry_attempt", "retry_at"):
             if number(fact.get(k)) is not None:
                 clean[k] = fact[k]
-        self.native_events[(gen[0], fact["event_id"])] = clean
+        key = (gen[0], fact["event_id"])
+        if self.native_events.get(key) != clean:
+            self.native_events[key] = clean
+            self.native_revision += 1
 
     def _tail_native(self):
         try:
@@ -625,11 +642,30 @@ class ObservationStore:
                 if call and e["type"].startswith("session.tool."):
                     owner["tools"][call] = {"session.tool.input.started": "streaming", "session.tool.called": "running",
                                             "session.tool.success": "completed", "session.tool.failed": "error"}.get(e["type"], "unknown")
+        for a in attempts:
+            a["types"] = {e["type"] for e in a["events"]}
+            a["as_of_ms"] = max(e.get("observed_at_ms", 0) for e in a["events"])
         return attempts
 
     def _reduce(self):
-        attempts = self._native_attempts()
-        semantic = {key: parser.snapshot() for key, parser in self.parsers.items()}
+        if not self.dirty and self.reduced_native_revision == self.native_revision and self.transport.keys() == self.enrichment.keys():
+            return
+        if self.reduced_native_revision != self.native_revision:
+            self.attempt_cache = self._native_attempts()
+            self.native_index = {}
+            self.execution_ends = {}
+            for a in self.attempt_cache:
+                for field, value in a["witnesses"]:
+                    self.native_index.setdefault((*a["identity"][:2], field, value), []).append(a)
+            for e in self.native_events.values():
+                if e["type"] in EXECUTION_ENDS:
+                    for identity in ((e["native_epoch"], e["session_id"]), (None, e["session_id"])):
+                        self.execution_ends[identity] = max(self.execution_ends.get(identity, 0), e.get("created", 0))
+        attempts = self.attempt_cache
+        for key in self.dirty:
+            if key in self.parsers:
+                self.semantic[key] = self.parsers[key].snapshot()
+        semantic = self.semantic
         # Uniqueness includes every exchange/attempt, including concurrent same-call exchanges.
         wire_index = {}
         for key, s in semantic.items():
@@ -642,14 +678,14 @@ class ObservationStore:
             sem = semantic.get(key, {"coverage": "outside_route_coverage"})
             coverage = []
             pairs = {(field, value) for plural, field in (("provider_call_ids", "provider_call_id"), ("item_ids", "item_id"), ("response_ids", "response_id")) for value in sem.get(plural, [])}
-            candidates = [a for a in attempts if a["identity"][:2] == (cell["native_epoch"], cell["session_id"]) and cell["route"] == "openai" and a["witnesses"] & pairs]
+            candidates = list({id(a): a for field, value in pairs for a in self.native_index.get((cell["native_epoch"], cell["session_id"], field, value), [])}.values()) if cell["route"] == "openai" else []
             conflicts = [value for field, value in pairs if len(wire_index.get((cell["native_epoch"], cell["session_id"], cell["route"], field, value), ())) > 1]
             native = {"native_step": None, "native_attempt": None, "provider_phase": "unknown", "step_phase": "unknown", "tools": {"phase": "unknown"}, "native_as_of_ms": None}
             resolved = None
             if len(candidates) == 1 and not conflicts:
                 a = candidates[0]
                 start = a["start"]
-                types = {e["type"] for e in a["events"]}
+                types = a["types"]
                 gen = self.native_generations.get((cell["native_epoch"], cell["plugin_generation"]), {})
                 native_coverage = gen.get("coverage", [])
                 coverage.extend(native_coverage)
@@ -663,23 +699,19 @@ class ObservationStore:
                           "native_attempt": {"start_event_id": start["event_id"], "start_seq": start["aggregate_seq"]},
                           "provider_phase": "returned" if returned else "unknown" if uncertain else "open",
                           "step_phase": "failed" if "session.step.failed" in types else "ended" if "session.step.ended" in types else "unknown" if uncertain else "open",
-                          "tools": tools, "native_as_of_ms": max(e.get("observed_at_ms", 0) for e in a["events"])}
+                          "tools": tools, "native_as_of_ms": a["as_of_ms"]}
                 if returned:
                     resolved = "native_provider_return"
             else:
                 coverage.append("native_binding_ambiguous" if candidates or conflicts else "native_binding_absent")
-            if any(e["type"] in EXECUTION_ENDS and e.get("session_id") == cell["session_id"] and
-                   (not cell["native_epoch"] or e["native_epoch"] == cell["native_epoch"]) and
-                   e.get("created", 0) > cell["started_at_ms"] for e in self.native_events.values()):
+            if self.execution_ends.get((cell["native_epoch"], cell["session_id"]), 0) > cell["started_at_ms"]:
                 resolved = "native_execution_end"
             if cell["relay_end_at_ms"] is not None and cell["kind"] in ("title", "generate", "compaction"):
                 resolved = "auxiliary_relay_end"
             result[key] = {"semantic": sem, **native, "coverage": sorted(set(coverage)), "resolved_by": resolved}
         # Prior-boot facts can resolve on an exact same-epoch session execution end too.
         for key, row in list(self.retained.items()):
-            ended = any(e["type"] in EXECUTION_ENDS and e.get("session_id") == row["session_id"] and
-                        (not row.get("native_epoch") or e["native_epoch"] == row["native_epoch"]) and
-                        e.get("created", 0) > row["started_at_ms"] for e in self.native_events.values())
+            ended = self.execution_ends.get((row.get("native_epoch"), row["session_id"]), 0) > row["started_at_ms"]
             bound = row.get("native_step")
             attempt = row.get("native_attempt")
             if bound and attempt:
@@ -688,6 +720,8 @@ class ObservationStore:
             if ended:
                 self.retained.pop(key, None)
         self.enrichment = result
+        self.dirty.clear()
+        self.reduced_native_revision = self.native_revision
 
     def _load(self):
         try:
@@ -709,8 +743,8 @@ class ObservationStore:
 
     def _persist(self):
         rows = [r for r in self.snapshot()["streams"] if r["unresolved"]]
-        # as_of is display time, not a reason to rewrite a constant projection every tick.
-        stable = [{k: v for k, v in r.items() if k != "as_of_ms"} for r in rows]
+        # Persist the last fact clock, not a fresh display clock or an invented current native phase.
+        stable = [{**r, "as_of_ms": max(r.get("observed_at_ms", 0), r.get("native_as_of_ms") or 0)} for r in rows]
         text = json.dumps({"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "streams": stable}, sort_keys=True)
         if text == self.last_persisted:
             return
@@ -733,11 +767,20 @@ class ObservationStore:
             if (cell["relay_end_at_ms"] is not None or (cell.get("retry") or {}).get("phase") == "retried") and not row["unresolved"] and (cell["relay_end_at_ms"] or cell["observed_at_ms"]) < now - 3600_000:
                 self.transport.pop(key, None)
                 self.parsers.pop(key, None)
+                self.semantic.pop(key, None)
                 self.response_headers.pop(key, None)
                 removed.add(key[0])
         exchanges = {k[0] for k in self.transport}
         for eid in removed - exchanges:
             self.requests.pop(eid, None)
+        held_sessions = {(c.get("native_epoch"), c["session_id"]) for c in list(self.transport.values()) + list(self.retained.values())}
+        old_events = [key for key, event in self.native_events.items() if
+                      (event["native_epoch"], event["session_id"]) not in held_sessions and
+                      (None, event["session_id"]) not in held_sessions and event.get("created", now) < now - 3600_000]
+        for key in old_events:
+            self.native_events.pop(key, None)
+        if old_events:
+            self.native_revision += 1
 
     def _run(self):
         try:
@@ -758,9 +801,10 @@ class ObservationStore:
                 if time.monotonic() >= next_native:
                     self._tail_native()
                     next_native = time.monotonic() + 0.25  # display transport, never a silence detector
+                    self._reduce()
+                    self._persist()
+                    self._prune()
                 self._reduce()
-                self._persist()
-                self._prune()
         except Exception:
             self.health = {**self.health, "worker_state": "failed"}
             self._health_error("observer_worker_error")

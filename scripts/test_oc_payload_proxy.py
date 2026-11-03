@@ -295,8 +295,8 @@ def memory_relay(monkeypatch, store, *, chunks=None, write_fail=None, flush_fail
 @pytest.mark.parametrize("block", ["parser", "native_read", "usage_write", "persistence", "cleanup"])
 def test_relay_end_and_return_visible_while_observer_is_blocked(monkeypatch, tmp_path, block):
     """T07: explicit interleaving barriers, including the actual first/next/final writes and return."""
-    from stream_observation import ResponseObserver
-    store = proxy.ObservationStore(tmp_path / "proxy")
+    from stream_observation import ObservationStore, ResponseObserver
+    store = ObservationStore(tmp_path / "proxy")
     entered, release, returned = threading.Event(), threading.Event(), threading.Event()
     def hold(*args, **kwargs):
         entered.set()
@@ -324,20 +324,24 @@ def test_relay_end_and_return_visible_while_observer_is_blocked(monkeypatch, tmp
     prefix = b'data: {"type":"response.in_progress"}\n\n'
     terminal = b'data: {"type":"response.completed"}\n\n'
     relay, upstream, records = memory_relay(monkeypatch, store, chunks=[prefix, terminal])
+    writer = relay.wfile
     def run():
         relay._forward(); returned.set()
     thread = threading.Thread(target=run)
     thread.start()
     try:
         assert entered.wait(5) and returned.wait(5), "forwarding/return must not join the observer"
-        state = proxy.status_payload("ses_memory", store)
-        assert len(state["streams"]) == 1
+        relay.wfile = io.BytesIO()
+        relay.path = "/_proxy/status?session=ses_memory"
+        relay._status_endpoint()  # real endpoint while the actual observer is held, not a parser-side replica
+        state = json.loads(relay.wfile.getvalue())
+        assert len(state.get("streams", [])) == 1
         fact = state["streams"][0]
         assert fact["relay_phase"] == "normal_end" and fact["upstream_eof"]
         assert fact["terminator_written"] and fact["terminator_flushed"] and fact["unresolved"]
         assert fact["exchange_id"] == records[0]["exchange_id"] and fact["proxy_attempt"] == 1
-        assert relay.wfile.writes == [f"{len(b):X}\r\n".encode() + b + b"\r\n" for b in (prefix, terminal)] + [b"0\r\n\r\n"]
-        assert upstream.closed and relay.wfile.flushes == 3
+        assert writer.writes == [f"{len(b):X}\r\n".encode() + b + b"\r\n" for b in (prefix, terminal)] + [b"0\r\n\r\n"]
+        assert upstream.closed and writer.flushes == 3
     finally:
         release.set(); thread.join(5)
         if cleanup:

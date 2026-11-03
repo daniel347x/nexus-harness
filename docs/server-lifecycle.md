@@ -30,6 +30,12 @@ which activates configuration and rebuilds MCP connections without restarting or
 unchanged config causes no reload, even when other files changed. Immediately after a reload, a step can lack
 MCP tools until they reconnect; this is why plugin/agent-only changes never reload.
 
+The metadata-only `openai-usage-tap.ts` keeps its filename and plugin ID, so this overlay replaces the old
+response-owning tap, rather than installing a second observer. Its new hook inventory reaches the next prepared
+call of an existing session. An already transformed in-flight body keeps its old wrapper; a request whose HTTP
+middleware was already selected keeps that middleware even if the live response-hook registry changes before its
+headers arrive. A hot load is not an attestation that an old body was upgraded.
+
 `--activate` does not check sessions, wait for quiet, ask for confirmation, change service settings or touch the
 proxy. Its output says whether it reloaded and why, and what still needs a restart. OpenCode silently drops a
 malformed config and can then bypass the payload proxy, so the throwaway-server probe stays in front of every reload.
@@ -78,6 +84,16 @@ bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/proxy/oc_payload_
 This independent restart has no fleet-idle check. It can cut an in-flight stream or 429 backoff; OpenCode continues
 an interrupted model response on its next step. It does not replace OpenCode or its sessions. There is no proxy
 overlap/drain protocol: proxy code activation is interruption-and-resume, not a seamless handoff.
+
+For response observation, the Manager chooses a quiet moment with no model streams or proxy backoffs in flight:
+install the metadata-only tap with `--activate` first (unchanged config: no reload), then restart the proxy
+separately. No OpenCode process replacement or `--warm` is needed. Verify plugin/proxy hashes and the new native
+generation, one fresh call and a later prepared call of a settled existing session, usage and `/_proxy/status`.
+The proxy's relay alone reads responses; its off-path observer writes usage and exact relay-ending facts.
+Unbound exchanges say `native step binding unavailable`; observation never interrupts, retries or replays work.
+The historical stall's cause remains unproved until real post-activation evidence is reviewed. Rollback, if the
+Manager chooses it, restores known plugin/proxy file versions and uses these same separate installation boundaries;
+there is no automatic rollback or work replay.
 
 ## Guarded restart
 

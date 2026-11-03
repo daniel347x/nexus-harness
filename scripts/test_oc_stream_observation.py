@@ -255,6 +255,7 @@ def test_unresolved_older_than_twelve_hours_restart_gap_and_execution_after_gap(
     retained = restarted.snapshot()["streams"][0]
     assert retained["unresolved"] and retained["exchange_id"] == w.base["exchange_id"]
     assert "proxy_restart" in retained["coverage"] and retained["provider_phase"] == "unknown"
+    assert retained["as_of_ms"] == w.cell["observed_at_ms"], "restart must retain an actual last-fact clock"
     restarted.native_fact({**native(w, "execution.interrupted", 10), "created": clock[0] + 1})
     restarted._reduce(); restarted._persist()
     assert not restarted.snapshot()["streams"]
@@ -296,3 +297,19 @@ def test_concurrent_backoffs_same_session_and_same_call_have_exact_attempts(tmp_
     state = store.snapshot()["sessions"]["ses_test"]
     assert state["exchange_id"] == b.base["exchange_id"] and state["phase"] == "backoff"
     assert len(store.snapshot()["streams"]) == 3
+
+
+def test_projection_reuses_native_index_until_new_native_facts(tmp_path, monkeypatch):
+    store = ObservationStore(tmp_path)
+    w = exchange(store, data=frame("response.completed"))
+    calls = []
+    original = store._native_attempts
+    monkeypatch.setattr(store, "_native_attempts", lambda: calls.append(1) or original())
+    for _ in range(10):
+        store._reduce()
+    assert not calls
+    store.native_fact(native(w, "step.started", 1))
+    store._reduce()
+    assert calls == [1]
+    store._reduce()
+    assert calls == [1]

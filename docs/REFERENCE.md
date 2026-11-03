@@ -10,8 +10,8 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
 | Dir | What lives here |
 |---|---|
 | `scripts/` | The **Manager CLI** (`oc_*.py`, all on `oc_client.py`, the one client of the OpenCode server API): the boom `oc_view`, `oc_steer`, `oc_ask` (`oc.sh ask ‹id | socket | program›`: one question to any agent, its answer printed whole), `oc_launch`, `oc_preflight`, `oc_peek`, `oc_seal`, `oc_session`, `oc_sessions`, `oc_shelves`, `oc_card` (the one Purpose/Result/Owed door), `oc_starred` (the favorite-card groups and Keep/Clear), and `oc_quick` (a QUICK PROGRAM in one command: root, card, job, worker and Conductor; no Board row). The **seat machinery** (`oc_seat` on `oc_pack`, `oc_measure`) and the conductor's WSL wrappers (`oc_seat.sh`, `oc_self_resume.sh`, `oc_map_refresh.sh`). The **restart and upgrade scripts** (`restart_oc_server.sh` → `opencode_server.py`, `oc_upgrade.sh`). Live checks: `oc_cache_check.py` (the ChatGPT plan's prompt cache hits through OpenCode, in a session and on a fork's first turn) and `oc_mcp_silence_test.py` (a long, silent MCP call survives). The tests (`test_*.py`). |
-| `proxy/` | The **payload proxy** in front of API-key providers (Anthropic, OpenRouter, xAI, Moonshot) and the ChatGPT plan's installed OpenAI route: cache/effort handling, 429/5xx backoff before OpenCode sees it, the request log. |
-| `plugins/` | **OpenCode plugins:** the tool-output guard (`tool-output-stub.ts`), `context_status` (`context-status.ts`), the MCP fetch timeout and [Workflowy invocation identity](workflowy-invocation.md) (`mcp-fetch-timeout.ts`: per-call keys, retained-receipt recovery), the ChatGPT cache affinity (`chatgpt-cache-affinity.ts`: sends the `session-id` header that OpenAI routes the plan's prompt cache by; keep it while the plan uses the Sign in with ChatGPT login), and the OpenAI usage tap (`openai-usage-tap.ts`: one line per ChatGPT-plan call in `~/.local/state/opencode-companion/openai-usage.jsonl`, with the usage OpenAI reported, cache reads included). |
+| `proxy/` | The **payload proxy** in front of API-key providers (Anthropic, OpenRouter, xAI, Moonshot) and the ChatGPT plan's installed OpenAI route: unchanged cache/effort handling, pre-byte 429/5xx backoff and request log. Its sole response relay publishes exact ending facts immediately; `stream_observation.py` parses already-forwarded bytes and writes Responses usage off-path. |
+| `plugins/` | **OpenCode plugins:** the tool-output guard (`tool-output-stub.ts`), `context_status` (`context-status.ts`), the MCP fetch timeout and [Workflowy invocation identity](workflowy-invocation.md) (`mcp-fetch-timeout.ts`: per-call keys, retained-receipt recovery), the ChatGPT cache affinity (`chatgpt-cache-affinity.ts`: sends the `session-id` header that OpenAI routes the plan's prompt cache by; keep it while the plan uses the Sign in with ChatGPT login), and the metadata-only OpenAI observer (`openai-usage-tap.ts`: same filename/ID, request stamps and scoped public-native scalar events, no HTTP-body hook). |
 | `agents/` | **The cast** (`agents/agent/*.md`, each with `model: provider/model#variant`; the workers are `mode: subagent` and deny only native dispatch, code mode, questions and skills), **the Manager** (`agents/agent/manager.md`, `mode: primary`: its body is the whole Manager system prompt, the default agent in the `manager-sessions` project), and `AGENTS.md`, the worker instructions, installed to `~/AGENTS.md` so it reaches every session in the home folder and never the Manager. File editing and web search/fetch are allowed for every role. |
 | `config/` | `opencode.json`, the master config. |
 | `packages/` | `seatbases.json` (seat-base handle → parked session id) and manifests. |
@@ -41,6 +41,21 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   then follows that same job through reconnects; never re-fire it after an unknown launch. `steer --record` recovers
   only the record, never delivery. `card` recovers its Workflowy write and heals a failed local projection separately.
   `seat wait` still distinguishes UNKNOWN from done and prints its existing re-arm instruction.
+- **Response observation:** `/_proxy/status[?session=ses_…]` adds exact `streams` and qualified `observation`
+  coverage beside the legacy `sessions` retry projection. `seat info` prints unresolved relay endings before slow
+  native/history reads; every ordinary `seat wait` return prints them too, even hours-old ones. Exit codes and
+  polling remain unchanged: 0 needs native run-ended proof, 2 still running at `--max`, 5 UNKNOWN, 1 gone,
+  9 superseded (and existing Manager-fork outcomes). Relay/provider/tool/step phases are independent facts,
+  never a hang verdict or an early wake. Missing shared provider IDs say `native step binding unavailable`;
+  unavailable proxy/native evidence is explicit, never an empty/healthy inventory. Nothing acts on these facts.
+  `OC_PROXY_URL` also redirects these readers to an isolated proxy.
+  Numerical accounting stays in `~/.local/state/opencode-companion/openai-usage.jsonl`, now written by the proxy
+  independently of `log_summary`. Schema 2 cites exact call/exchange/upstream-attempt identities, typed terminals
+  and missing/unknown usage; it has no legacy cancel annotation or body head. Fingerprints are stamped
+  `sha256-python-json-sort-keys-utf8-v1` (sorted compact Python JSON, UTF-8, full SHA-256), not comparable to legacy
+  JS JSON.stringify/SHA-1 digests. The existing `per-tool` switch stays in that folder. Direct/bypassing provider
+  calls still work without proxy accounting. Native scalar files live under `stream-native/<epoch>/<generation>.jsonl`;
+  the proxy persists qualified unresolved facts in `opencode-payload-proxy/stream-unresolved.json`, never replaying work.
 - `oc.sh session ledgers` shows each Ledger's held items as groups (name and count; an item joins a group with ` · group=‹name›` on its Curation line) and every open item still needing a fate; `items` lists a group's items by condition, `curate` appends fates or groups for chosen items or whole groups, `bundle` promotes any chosen items into one new AP. `--full` prints whole notes; repeatable `--program "[ap:X]"` scopes any of them. Details: `oc.sh session ledgers --help`.
   Ledger content, discovery and stamp checks read the daemon's existing in-memory cache, not the Workflowy API.
   For a multi-command pass, `oc.sh session ledgers batch --file curations.json --session 227` takes a JSON array of
@@ -131,7 +146,8 @@ even those. It does not load reports, program state or push a modal unless progr
 Running and recent share a lean entry header and one line per selected session: SID, live status,
 role/agent, model/thinking and title. Recent shows active sessions, or the newest conductor/lead and
 up to two newest workers when none are active. It fetches no histories. Program headers use the
-same ownership/verification grammar in every mode; unavailable evidence stays unverified.
+same ownership/verification grammar in every mode; unavailable evidence stays unverified. Both lean views add
+the same exact unresolved relay/phase line from one proxy status batch, without acquiring history reads.
 `oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
 the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
 An older conductor's final is the last assistant text of the turn spanning successor creation:

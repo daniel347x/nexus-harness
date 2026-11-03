@@ -429,7 +429,8 @@ class Relay(BaseHTTPRequestHandler):
                     detail = repr(err) if err is not None else (resp.read(2000).decode("utf-8", "replace") if resp else "")
                     conn.close()
                     wait = backoff_s(attempt, cfg, retry_after)
-                    history.append({"status": code, "error": repr(err) if err else None, "wait_s": round(wait, 1)})
+                    history.append({"status": code, "error": repr(err) if err else None, "wait_s": round(wait, 1),
+                                    "exchange_id": witness.base["exchange_id"], "proxy_attempt": attempt})
                     set_state(witness, phase="backoff", route=name, model=summary.get("model"), attempt=attempt,
                               max_retries=max_retries, last_status=code, last_error=(type(err).__name__ if err else "upstream_status"),
                               next_try_at=time.time() + wait, started_at=t0)
@@ -502,7 +503,8 @@ class Relay(BaseHTTPRequestHandler):
             rec = {"ts": ts, "method": self.command, "path": self.path.split("?")[0], "status": status,
                    "ms": int((time.time() - t0) * 1000), "req_bytes": len(body), "session": sess,
                    "schema": 2, "exchange_id": witness.base["exchange_id"], "proxy_attempt": attempt,
-                   "call_id": witness.base["call_id"], "proxy_epoch": observer.epoch}
+                   "call_id": witness.base["call_id"], "proxy_epoch": observer.epoch, "source": "proxy",
+                   "observation_seq": witness.cell["observation_seq"], "observed_at_ms": witness.cell["observed_at_ms"]}
             if history:
                 rec["retries"] = history
             rec.update(summary)
