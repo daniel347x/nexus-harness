@@ -561,7 +561,9 @@ class ObservationStore:
             if typ == "observation.generation.retired":
                 state["state"] = "retired"
             if typ in ("observation.generation.error", "observation.generation.gap"):
-                state["coverage"] = sorted(set(state["coverage"]) | {"native_event_gap" if typ.endswith("gap") else "native_writer_error"})
+                code = fact.get("coverage_code")
+                code = code if code in ("native_writer_error", "native_subscriber_error", "native_subscriber_ended", "native_session_identity_unavailable") else "native_event_gap" if typ.endswith("gap") else "native_observer_error"
+                state["coverage"] = sorted(set(state["coverage"]) | {code})
             self.native_revision += 1
             return
         if typ not in NATIVE_TYPES or not scalar_id(fact.get("session_id")) or not scalar_id(fact.get("event_id")):
@@ -686,13 +688,16 @@ class ObservationStore:
                 a = candidates[0]
                 start = a["start"]
                 types = a["types"]
-                gen = self.native_generations.get((cell["native_epoch"], cell["plugin_generation"]), {})
-                native_coverage = gen.get("coverage", [])
+                generations = [self.native_generations.get((cell["native_epoch"], e["plugin_generation"]), {}) for e in a["events"]]
+                native_coverage = sorted({code for gen in generations for code in gen.get("coverage", [])})
                 coverage.extend(native_coverage)
-                if gen.get("state") == "retired":
+                retired = any(gen.get("state") == "retired" for gen in generations)
+                if retired:
                     coverage.append("native_generation_retired")
                 returned = bool(types & {"session.step.streamed", "session.step.ended", "session.step.failed"})
-                uncertain = bool(native_coverage or gen.get("state") == "retired" or any(c.startswith("native_file_") or c == "native_reader_error" for c in self.health["coverage"]))
+                gap = bool(native_coverage or cell["native_state"] in ("writer_error", "subscriber_error") or
+                           any(c.startswith("native_file_") or c == "native_reader_error" for c in self.health["coverage"]))
+                uncertain = gap or retired
                 tools = {name: sum(s == name for s in a["tools"].values()) for name in ("streaming", "running", "completed", "error")}
                 tools["phase"] = "unknown" if uncertain else "pending" if tools["streaming"] + tools["running"] else "settled" if a["tools"] else "none"
                 native = {"native_step": {"native_epoch": a["identity"][0], "session_id": a["identity"][1], "assistant_message_id": a["identity"][2]},
@@ -700,7 +705,23 @@ class ObservationStore:
                           "provider_phase": "returned" if returned else "unknown" if uncertain else "open",
                           "step_phase": "failed" if "session.step.failed" in types else "ended" if "session.step.ended" in types else "unknown" if uncertain else "open",
                           "tools": tools, "native_as_of_ms": a["as_of_ms"]}
-                if returned:
+                if gap:
+                    # A missing Started on a reused assistant must not donate the older attempt's
+                    # Streamed/Ended to this exchange. Retain a *previously proved* binding only
+                    # as qualified last facts; a newly gapped join remains unbound until positive coverage.
+                    previous = self.enrichment.get(key) or {}
+                    same = previous.get("native_step") == native["native_step"] and previous.get("native_attempt") == native["native_attempt"]
+                    coverage.append("native_binding_coverage_gap")
+                    if same:
+                        native = {k: previous.get(k) for k in native}
+                        native["provider_phase"] = "returned" if previous.get("provider_phase") == "returned" else "unknown"
+                        native["step_phase"] = previous.get("step_phase") if previous.get("step_phase") in ("ended", "failed") else "unknown"
+                        native["tools"] = {**(previous.get("tools") or {}), "phase": "unknown"}
+                        resolved = previous.get("resolved_by")
+                    else:
+                        native = {"native_step": None, "native_attempt": None, "provider_phase": "unknown",
+                                  "step_phase": "unknown", "tools": {"phase": "unknown"}, "native_as_of_ms": a["as_of_ms"]}
+                elif returned:
                     resolved = "native_provider_return"
             else:
                 coverage.append("native_binding_ambiguous" if candidates or conflicts else "native_binding_absent")
@@ -716,7 +737,10 @@ class ObservationStore:
             attempt = row.get("native_attempt")
             if bound and attempt:
                 matching = [a for a in attempts if a["identity"] == (bound["native_epoch"], bound["session_id"], bound["assistant_message_id"]) and a["start"]["event_id"] == attempt["start_event_id"]]
-                ended |= any(e["type"] in ("session.step.streamed", "session.step.ended", "session.step.failed") for a in matching for e in a["events"])
+                file_gap = any(c.startswith("native_file_") or c == "native_reader_error" for c in self.health["coverage"])
+                ended |= any(e["type"] in ("session.step.streamed", "session.step.ended", "session.step.failed")
+                             for a in matching if not file_gap and not any(self.native_generations.get((bound["native_epoch"], item["plugin_generation"]), {}).get("coverage") for item in a["events"])
+                             for e in a["events"])
             if ended:
                 self.retained.pop(key, None)
         self.enrichment = result

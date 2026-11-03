@@ -275,12 +275,48 @@ def test_native_file_partial_line_gap_retirement_and_no_raw_content(tmp_path):
     with file.open("a") as f:
         f.write("\n")
     store._tail_native(); store._reduce()
-    assert row(store, w)["native_step"] and "native_file_gap" in row(store, w)["coverage"]
+    assert row(store, w)["native_step"] is None and "native_file_gap" in row(store, w)["coverage"]
+    assert "native_binding_coverage_gap" in row(store, w)["coverage"]
     assert row(store, w)["provider_phase"] == "unknown"
     assert "SENTINEL_SECRET" not in json.dumps(store.snapshot())
     store.native_fact({**first, "type": "observation.generation.retired"})
     store._reduce()
     assert "native_generation_retired" in row(store, w)["coverage"]
+
+
+def test_missing_started_after_file_gap_cannot_borrow_old_reused_attempt_return(tmp_path):
+    """T12/T14 real writer/reader interleaving: the missing generation never becomes a latest-step join."""
+    store = ObservationStore(tmp_path / "proxy")
+    headers = metadata()
+    old = exchange(store, headers, data=frame("response.output_item.added", item={"type": "function_call", "id": "fc_old", "call_id": "call_old"}))
+    path = store.native_root / old.base["native_epoch"] / (old.base["plugin_generation"] + ".jsonl")
+    path.parent.mkdir(parents=True)
+    events = [native(old, "step.started", 1), native(old, "tool.input.started", 2, provider_call_id="call_old"),
+              native(old, "step.streamed", 3), native(old, "step.ended", 4)]
+    path.write_text("".join(json.dumps({**e, "observation_seq": n}) + "\n" for n, e in enumerate(events, 1)))
+    store._tail_native(); store._reduce()
+    assert not row(store, old)["unresolved"]
+    new = exchange(store, {**headers, "x-oc-observe-call-id": str(uuid.uuid4())}, data=frame("response.output_item.added", item={"type": "function_call", "id": "fc_new", "call_id": "call_new"}))
+    ready, release, appended = threading.Event(), threading.Event(), threading.Event()
+    def writer():
+        ready.set()
+        assert release.wait(5)
+        # observation_seq 5 (the new Step.Started) was lost; seq 6 keeps the reused assistant ID.
+        with path.open("a") as f:
+            f.write(json.dumps({**native(new, "tool.input.started", 6, provider_call_id="call_new"), "observation_seq": 6}) + "\n")
+        appended.set()
+    thread = threading.Thread(target=writer)
+    thread.start()
+    assert ready.wait(5)
+    assert row(store, new)["native_step"] is None
+    release.set(); assert appended.wait(5); thread.join(5)
+    store._tail_native(); store._reduce()
+    assert row(store, new)["native_attempt"] is None and row(store, new)["unresolved"]
+    assert row(store, new)["provider_phase"] == "unknown"
+    assert not row(store, old)["unresolved"], "a gap cannot erase an already witnessed old return"
+    store.native_fact(native(new, "execution.succeeded", 7, assistant_message_id=None))
+    store._reduce()
+    assert not row(store, new)["unresolved"] and row(store, new)["native_attempt"] is None
 
 
 def test_concurrent_backoffs_same_session_and_same_call_have_exact_attempts(tmp_path):

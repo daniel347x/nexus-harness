@@ -28,8 +28,8 @@ async function fixture(t, root) {
     } },
   })
   t.after(async () => {
-    await cleanup()
-    await result.rows(rows => rows.some(r => r.type === "observation.generation.retired"))
+    await cleanup?.()
+    if (typeof cleanup === "function") await result.rows(rows => rows.some(r => r.type === "observation.generation.retired"))
     await rm(home, { recursive: true, force: true })
   })
   const result = { Plugin, inventory, cleanup, home, get closed() { return closed }, get lookup() { return lookup },
