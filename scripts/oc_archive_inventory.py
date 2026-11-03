@@ -37,7 +37,11 @@ def handle_tokens(value):
         return []  # source-aware YAML decoding restores numeric handle spellings
     found = [(m.start(), m.group()) for m in HANDLE_RE.finditer(value)]
     for segment in re.finditer(r"(?:^|[,;])\s*(?:subtree\(\s*)?([a-z0-9]{3,})(?=$|[\s,)])", value, re.I):
-        found.append((segment.start(1), segment[1]))
+        # A later prose clause ('; Purpose [ap:...]') is not a bare handle.
+        # Canonical bare AP entries are uppercase; the entry-leading atom is
+        # case-insensitive just like the shared normalizer.
+        if segment.start() == 0 or segment[1] == segment[1].upper():
+            found.append((segment.start(1), segment[1]))
     return [h for _, h in sorted(set(found))]
 
 
@@ -46,7 +50,9 @@ class HandleIndex:
     def __init__(self, rows):
         self.rows = {r.get("id") or r["uuid"]: r for r in rows}
         self.ap = defaultdict(list)
+        self.uuid_prefixes = defaultdict(list)
         for identifier, row in self.rows.items():
+            self.uuid_prefixes[identifier.replace("-", "").lower()[:8]].append(identifier)
             m = AP_RE.match(row.get("name") or "")
             ap = m[1] if m else str(row.get("ap_id") or "").removeprefix("[ap:").removesuffix("]")
             if ap:
@@ -58,8 +64,8 @@ class HandleIndex:
         core = re.sub(r"^(?:\[ap:|ap:|\[)|\]$", "", value, flags=re.I).upper()
         normalized = value.strip("[]").replace("-", "").lower()
         if not explicit_ap and re.fullmatch(r"[a-f0-9]{8,32}", normalized):
-            exact = [i for i in self.rows if i.lower() == value.lower()]
-            matches = exact or [i for i in self.rows if i.replace("-", "").lower().startswith(normalized)]
+            exact = [value.lower()] if value.lower() in self.rows else []
+            matches = exact or [i for i in self.uuid_prefixes.get(normalized[:8], ()) if i.replace("-", "").lower().startswith(normalized)]
             if matches:
                 return matches
         return self.ap.get(core, [])
@@ -81,7 +87,9 @@ def decode_record(note, key):
     booleans, timestamps, versions and other record values retain safe_load types.
     """
     import yaml
-    block = extract_yaml_block(note or "", key)
+    if not note or key + ":" not in note:
+        return None
+    block = extract_yaml_block(note, key)
     if not block or not isinstance(block.get(key), dict):
         return None
     candidates = re.findall(r"```(?:yaml|yml)?\s*\n(.*?)```", note or "", re.S)

@@ -83,6 +83,6 @@ def test_history_multi_handle_keep_entries_resolve_every_target_and_warn_each_fa
                row("12345678-1111-2222-3333-444444444444", "NOTES", parent_id="root")]
     plan = A.plan_cut({"uuid": "root"}, [*targets, history], {}, {"pruned": "[ap:HISTORY]"})
     assert plan["program"] == []
-    assert {e["row"]["uuid"] for e in plan["stays"]} == {r["uuid"] for r in targets}
+    assert {e["row"]["uuid"] for e in plan["stays"]} == {"root", *(r["uuid"] for r in targets)}
     assert any("[ap:MISSING] not found" in w for w in plan["warnings"])
     assert any("no handle in entry '42'" in w for w in plan["warnings"])

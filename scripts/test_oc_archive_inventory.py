@@ -42,4 +42,4 @@ def test_unread_note_keeps_candidate_instead_of_claiming_complete_evidence():
     rows = [{"id": "child", "parent_id": "root", "name": "record", "note": None}]
     plan = A.plan_cut(root, rows, {}, {"keep_writable": {"written": 100, "nodes": []}})
     assert plan["program"] == []
-    assert "note_not_read" in plan["stays"][0]["reasons"]
+    assert any("note_not_read" in e["reasons"] for e in plan["stays"])

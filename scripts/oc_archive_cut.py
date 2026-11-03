@@ -14,7 +14,8 @@ import tempfile
 
 import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
-from oc_archive_inventory import HANDLE_RE, HandleIndex, decode_cut_state, decode_record, handle_tokens, inventory_row
+from oc_archive_inventory import (HANDLE_RE, TARGET_FIELDS, HandleIndex, decode_cut_state, decode_record,
+                                  handle_tokens, inventory_row, parent_cycles, subtree_ids)
 
 
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
@@ -40,135 +41,286 @@ def timestamp(value):
     return dt.replace(tzinfo=timezone.utc).timestamp() if dt.tzinfo is None else dt.timestamp()
 
 
-def is_wave(row):
-    return bool(re.match(r"^(?:📁\s*)?Wave(?:\s|·|$)", title(row)))
+def resolved_in_flight(row):
+    """LG2: only Boolean true or the initial word in the status FIELD resolves."""
+    return isinstance(row, dict) and (row.get("resolved") is True or
+        isinstance(row.get("status"), str) and re.match(r"^resolved\b", row["status"], re.I) is not None)
 
 
-def is_unit(row):
-    # UNIT's current grammar, historical Session/Sxx titles, and Waypoint (= UNIT).
-    return bool(re.match(r"^(?:📁\s*)?(?:(?:Unit|Session|Waypoint)(?:\s|·|$)|[SU]\d+\b)", title(row)))
+def selected_scopes(state):
+    numbered = [(int(m[1]), k) for k in state if (m := re.fullmatch(r"active_scopes_(\d+)", str(k)))]
+    key = max(numbered)[1] if numbered else "active_scopes" if "active_scopes" in state else None
+    value = state.get(key) if key else None
+    return key, value, [value] if isinstance(value, str) else value if isinstance(value, list) else None
+
+
+def completed_result(note):
+    # A quoted/fenced example is not a real Markdown section.
+    prose = re.sub(r"```[^\n]*\n.*?```", "", note or "", flags=re.S)
+    sections = list(re.finditer(r"^##[ \t]+(Result|PARTIAL)\b", prose, re.M | re.I))
+    return bool(sections and sections[-1][1].lower() == "result")
+
+
+def record_time(row):
+    return row.get("modified_at") if row.get("modified_at") is not None else row.get("created_at")
+
+
+# @beacon[
+#   id=oc-archive-cut@close_evidence,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Finds own accepted Consolidation FINAL scopes and completed Result sockets; computes one close time over terminal records and linked Decision certification child lineages.,
+# ]
+def close_evidence(rows, index, members):
+    """LG2 record-role evidence, not FINAL words in dispatch blocks or titles."""
+    gates = {r["id"]: decode_record(r.get("note"), "gate_record") for r in rows}
+    final_scopes, closures = {}, {}
+    for row in rows:
+        gate = gates[row["id"]] or {}
+        if (gate.get("artifact"), gate.get("kind"), gate.get("status")) != ("Consolidation", "FINAL", "accepted"):
+            continue
+        scope_value = (gate.get("covers") or {}).get("scope") if isinstance(gate.get("covers"), dict) else None
+        tokens = handles(scope_value if scope_value is not None else gate.get("scope"))
+        scope = index.resolve(tokens[0]) if tokens else None
+        if scope:
+            final_scopes.setdefault(scope["id"], []).append(row["id"])
+
+    def lineage(terminal):
+        selected = {terminal}
+        gate = gates.get(terminal) or {}
+        accepted, covers = gate.get("accepted"), gate.get("covers")
+        links = [accepted.get("decision") if isinstance(accepted, dict) else None,
+                 covers.get("rows") if isinstance(covers, dict) else None, gate.get("sources"), gate.get("evidence")]
+        def linked_handles(value):
+            if isinstance(value, dict):
+                return [h for v in value.values() for h in linked_handles(v)]
+            if isinstance(value, list):
+                return [h for v in value for h in linked_handles(v)]
+            return handles(value)
+        for field in links:
+            for token in linked_handles(field):
+                record = index.resolve(token)
+                if record and (gates.get(record["id"]) or {}).get("artifact") == "Decision":
+                    selected.add(record["id"])
+        return set().union(*(members.get(i, {i}) for i in selected))
+
+    def evidence(terminal, kind):
+        ids = lineage(terminal) if kind == "accepted_final" else members[terminal]
+        times = [record_time(index.rows[i]) for i in ids if i in index.rows and record_time(index.rows[i]) is not None]
+        return {"terminal": terminal, "kind": kind, "lineage": sorted(ids), "close_at": max(times) if times else None}
+
+    for scope, finals in final_scopes.items():
+        candidates = [evidence(i, "accepted_final") for i in finals]
+        closures[scope] = max(candidates, key=lambda c: (c["close_at"] if c["close_at"] is not None else -1, c["terminal"]))
+    for row in rows:
+        if row["id"] not in closures and completed_result(row.get("note")):
+            closures[row["id"]] = evidence(row["id"], "completed_result")
+    return closures, final_scopes
 
 
 # @beacon[
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans whole-record cuts from inventory rows and live or Q3 historical keep evidence; unresolved entries are reported and unread note evidence retains its candidate.,
+#   comment=Plans maximal nonoverlapping closed subtrees at any depth using live scope topology hard keeps history-only keep fallback and candidate-local FINAL or Result close lineages; reports every retained identity and diagnostic.,
 # ]
 def plan_cut(root, rows, interface, state, finished=False):
-    """Pure inventory-row plan; unread note evidence keeps the whole candidate.
+    """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
 
-    finished: a program with no Conductor left to write keep_writable (done, stopped or sealed) is cut as
-    if its list were written now and empty, so only the fixtures and any open scope stay."""
+    No global written-date retention and no title-based scope closure. With
+    missing note/state evidence the affected candidate is retained and reported.
+    --finished ignores frozen scope/writer rows, not fixtures or explicit keeps.
+    """
+    root = inventory_row(root)
     all_rows = [inventory_row(r, i) for i, r in enumerate(rows)]
-    decoded = decode_cut_state(state, [root, *all_rows], finished=finished)
-    state, keep = decoded["state"], decoded["keep"]
-    rows = [r for r in all_rows if r.get("in_program", True) and r["uuid"] != root["uuid"]]
-    written = timestamp(keep["written"]) if keep else float("inf")
+    index = HandleIndex([*all_rows, root])
+    root_id = root["id"]
+    program = {r["id"]: r for r in all_rows if r.get("in_program", True)}
+    program[root_id] = root
     children = defaultdict(list)
-    for row in rows:
-        children[row.get("parent_id")].append(row)
-    direct = children[root["uuid"]]
-    reasons = defaultdict(list)
+    for identifier, row in program.items():
+        if identifier != root_id:
+            children[row.get("parent_id")].append(identifier)
+    for identifiers in children.values():
+        identifiers.sort(key=lambda i: program[i]["order"])
+    reachable = list(subtree_ids(root_id, children))
+    program = {i: program[i] for i in reachable}
+    members = {i: set(subtree_ids(i, children)) for i in program}
+    decoded = decode_cut_state(state, list(index.rows.values()), finished=finished)
+    state, keep = decoded["state"], decoded["keep"]
     warnings = decoded["warnings"][:]
-    index = HandleIndex([root, *all_rows])
+    warnings.extend("parent_pointer_cycle: " + " -> ".join(c) for c in parent_cycles(list(program.values())))
+    closures, finals = close_evidence(list(program.values()), index, members)
+    marks, tokens_read = defaultdict(list), []
 
-    def mark(row, reason):
-        if reason not in reasons[row["uuid"]]:
-            reasons[row["uuid"]].append(reason)
+    def ancestors(identifier):
+        seen = set()
+        current = program.get(identifier, {}).get("parent_id")
+        while current in program and current not in seen:
+            seen.add(current)
+            yield current
+            current = program[current].get("parent_id")
 
-    def resolve(handle):
-        return index.resolve(handle, warnings)
+    def mark(identifier, reason, extent="subtree", source=None):
+        if identifier not in program:
+            return
+        source = source or identifier
+        targets = members[identifier] if extent == "subtree" else {identifier}
+        for target in targets:
+            entry = {"reason": reason, "extent": extent, "source": source}
+            if entry not in marks[target]:
+                marks[target].append(entry)
+        for ancestor in ancestors(identifier):
+            entry = {"reason": "connective_path", "extent": "connective", "source": identifier}
+            if entry not in marks[ancestor]:
+                marks[ancestor].append(entry)
 
-    def mark_handles(value, reason):
+    def resolve_targets(value, context):
         tokens = list(dict.fromkeys(handles(value)))
-        if value and not tokens:
-            warnings.append(f"{reason}: no handle in entry {value!r}")
-        for handle in tokens:
-            row = resolve(handle)
-            if row:
-                mark(row, reason)
-            elif len(index.candidates(handle)) > 1:
-                for identifier in index.candidates(handle):
-                    mark(index.rows[identifier], reason + " (ambiguous target)")
+        if value is not None and not tokens:
+            warnings.append(f"{context}: no handle in entry {value!r}")
+        result = []
+        for token in tokens:
+            resolved = index.resolve(token, warnings, context)
+            candidates = [resolved["id"]] if resolved else index.candidates(token)
+            tokens_read.append({"field": context, "token": token, "ids": candidates[:], "ambiguous": len(candidates) > 1})
+            result.extend(candidates)
+        return list(dict.fromkeys(result))
 
-    for row in direct:
-        if title(row).startswith(("⚙️ ConductorState", "📒 Ledger", "📚 Doctrine pointers")) or title(row) == WORKING:
-            mark(row, "fixture")
-        # the program's seal and its 📇 Card stay with the root, never with the old record
-        trailing = re.search(r"(?:\s+#[\w-]+)+\s*\Z", row.get("name") or "")
-        tags = row.get("tags") or (trailing.group().split() if trailing else [])
-        if re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or any(t.lstrip("#") == "prog-card" for t in tags):
-            mark(row, "fixture")
-    mark_handles(state.get("stage_configuration"), "fixture")
+    def hard_targets(value, reason):
+        for identifier in resolve_targets(value, reason):
+            mark(identifier, reason)
+
+    mark(root_id, "program_root", "connective")
+    if keep is None:
+        mark(root_id, "keep_writable_unavailable")
+    for value in (keep or {}).get("nodes", []):
+        hard_targets(value, "keep_writable")
     seed = interface.get("seed") or {}
-    mark_handles(seed.get("stage_configuration"), "fixture")
-    mark_handles(seed.get("skyview"), "SkyView")
-    mark_handles(seed.get("master_spec"), "MasterSpec")
     sessions = interface.get("sessions") or []
     newest = max(sessions, key=lambda r: int(r.get("number") or 0), default={})
-    mark_handles(newest.get("briefs"), "Brief")
-    for row in rows:
-        if keep is None:
-            mark(row, "keep_writable_unavailable")
-        if row["note"] is None:
-            mark(row, "note_not_read")
-        tags = row.get("tags") or re.findall(r"#[\w-]+", row.get("name", ""))
+    for value, reason in ((state.get("stage_configuration"), "fixture"), (seed.get("stage_configuration"), "fixture"),
+                          (seed.get("skyview"), "SkyView"), (seed.get("master_spec"), "MasterSpec"), (newest.get("briefs"), "Brief")):
+        if value:
+            hard_targets(value, reason)
+    for row in program.values():
+        identifier, tags = row["id"], row["tags"]
+        if row["note"] is None and identifier != root_id:
+            mark(identifier, "note_not_read")
+        if row.get("parent_id") == root_id:
+            if title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags:
+                mark(identifier, "fixture")
+            if title(row).startswith("📚 Doctrine pointers") or title(row) == WORKING:
+                mark(identifier, "placement_fixture", "connective")
         if any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
-            mark(row, "fixture")
+            mark(identifier, "fixture")
         if any(t.lstrip("#").split("--")[0] == "prog-skyview" for t in tags):
-            mark(row, "SkyView")
+            mark(identifier, "SkyView")
         if "Brief" in title(row) and re.search(r"\bstanding\b", title(row), re.I):
-            mark(row, "Brief")
-        if any(row.get(key) is not None and timestamp(row[key]) >= written for key in ("created_at", "modified_at")):
-            mark(row, "touched since written")
-    for value in (keep or {}).get("nodes", []):
-        mark_handles(value, "keep_writable")
-    if not finished:  # a finished program's active_scopes / in_flight are frozen words, not live work
-        mark_handles(state.get("active_scopes"), "active scope")
-        # a row the Conductor has marked `resolved` is history it keeps for reference, not work in flight
-        in_flight = state.get("in_flight") or []
-        mark_handles([r.get("socket") for r in in_flight if isinstance(r, dict) and not r.get("resolved")]
-                     if isinstance(in_flight, list) else [], "in flight")
+            mark(identifier, "Brief")
 
-    has_waves = any(is_wave(r) for r in direct)
-    for row in direct:
-        if (is_wave(row) or (not has_waves and is_unit(row))) and not any(
-            title(c).startswith(FINAL) for c in children[row["uuid"]]
-        ):
-            mark(row, "open scope, no accepted FINAL")
+    scope_key, scope_value, entries = selected_scopes(state)
+    missing_scopes = entries is None and not finished
+    scope_rows, in_flight_rows = [], []
+    if missing_scopes:
+        warnings.append("active_scopes_missing" if scope_key is None else f"active_scopes_malformed: {scope_key}")
+    if not finished:
+        primaries = []
+        for entry in entries or []:
+            tokens = handles(entry)
+            resolved = resolve_targets(entry, "active_scope")
+            primary_ids = index.candidates(tokens[0]) if tokens else []
+            primaries.extend(primary_ids)
+            explicit = set()
+            if isinstance(entry, str):
+                for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", entry):
+                    for token in handles(wrapper[1]):
+                        explicit.update(index.candidates(token))
+            scope_rows.append({"raw": entry, "primary_ids": primary_ids, "ids": resolved, "explicit_subtree_ids": sorted(explicit), "classifications": []})
+        anchors = set(primaries) | set(finals)
+        for entry in scope_rows:
+            for identifier in entry["ids"]:
+                row = index.rows[identifier]
+                enclosing = any(other != identifier and other in members.get(identifier, ()) for other in anchors)
+                if identifier in entry["explicit_subtree_ids"]:
+                    reason, extent = "active_scope_explicit", "subtree"
+                elif identifier not in entry["primary_ids"]:
+                    reason, extent = "active_scope_support", "connective"
+                elif identifier == root_id or row.get("is_dock") or enclosing:
+                    reason, extent = "active_scope_enclosing", "connective"
+                else:
+                    reason, extent = "active_scope_terminal", "subtree"
+                mark(identifier, reason, extent)
+                entry["classifications"].append({"id": identifier, "reason": reason, "extent": extent})
+        raw_flight = state.get("in_flight", [])
+        if not isinstance(raw_flight, list):
+            warnings.append("in_flight_malformed: expected top-level list")
+            raw_flight = [raw_flight]
+        for n, raw in enumerate(raw_flight):
+            resolved, targets = resolved_in_flight(raw), []
+            if not resolved and isinstance(raw, dict):
+                for key in raw:
+                    if key in TARGET_FIELDS:
+                        targets.extend(resolve_targets(raw[key], f"in_flight[{n}].{key}"))
+            if not resolved:
+                if not targets:
+                    warnings.append(f"in_flight_target_missing: row {n}: {raw!r}")
+                for identifier in targets:
+                    mark(identifier, "in_flight")
+            in_flight_rows.append({"raw": raw, "resolved": resolved, "targets": list(dict.fromkeys(targets))})
 
-    def subtree(row, seen=None):
-        seen = set() if seen is None else seen
-        if row["uuid"] in seen:
-            return
-        seen.add(row["uuid"])
-        yield row
-        for child in children[row["uuid"]]:
-            yield from subtree(child, seen)
+    # Effective extent is read AFTER all hard scopes/writers have been applied.
+    for entry in scope_rows:
+        for item in entry["classifications"]:
+            if any(m["extent"] == "subtree" for m in marks[item["id"]]):
+                item["extent"] = "subtree"
 
-    def entry(row, level):
-        members = list(subtree(row))
-        witnesses = {}
-        for member in members:
-            for reason in reasons[member["uuid"]]:
-                witnesses.setdefault(reason, member)
-        size = sum(r["self_bytes"] for r in members)
-        held = [reason if witness["uuid"] == row["uuid"] else f"holds {reason}: {label(witness)}"
-                for reason, witness in witnesses.items()]
-        return {"row": row, "level": level, "nodes": len(members), "bytes": size, "reasons": held}
+    def closure_for(identifier):
+        for candidate in (identifier, *ancestors(identifier)):
+            if candidate in closures and (not missing_scopes or closures[candidate]["kind"] == "accepted_final"):
+                return closures[candidate]
+        return None
 
-    program = [entry(r, "program") for r in direct]
-    working = [entry(c, "Working notes") for r in direct if title(r) == WORKING for c in children[r["uuid"]]]
-    entries = program + working
-    stays = [e for e in entries if e["reasons"]]
-    for e in stays:
-        if e["bytes"] > 1024 * 1024:
-            warnings.append(f"kept subtree over 1 MiB: {label(e['row'])} ({size_text(e['bytes'])}); " + "; ".join(e["reasons"]))
-    return {"written": (keep or {}).get("written"), "closed": (keep or {}).get("closed"), "keep_source": decoded["keep_source"], "number": int(newest.get("number") or 0),
-            "program": [e for e in program if not e["reasons"]],
-            "working": [e for e in working if not e["reasons"]], "stays": stays,
-            "warnings": list(dict.fromkeys(warnings))}
+    moves, stays, visited = [], [], set()
+    stack = [root_id]
+    while stack:
+        identifier = stack.pop()
+        if identifier in visited:
+            continue
+        visited.add(identifier)
+        row, subtree = program[identifier], members[identifier]
+        closure = closure_for(identifier)
+        blocked = [i for i in subtree if marks[i]]
+        why = list(marks[identifier])
+        if not closure or closure["close_at"] is None:
+            why.append({"reason": "close_evidence_missing", "extent": "connective", "source": identifier})
+        elif missing_scopes and closure["kind"] != "accepted_final":
+            why.append({"reason": "active_scopes_missing", "extent": "connective", "source": identifier})
+        else:
+            late = [i for i in subtree if i not in closure["lineage"] and record_time(program[i]) is not None and record_time(program[i]) > closure["close_at"]]
+            if late:
+                why.append({"reason": "later_edit_after_close", "extent": "connective", "source": identifier, "witnesses": sorted(late)})
+        if blocked and not marks[identifier]:
+            why.append({"reason": "contains_kept_descendant", "extent": "connective", "source": identifier})
+        if identifier != root_id and not why:
+            parent_id = row.get("parent_id")
+            # Preserve the existing two destination lanes; deeper scopes go to
+            # the earlier-record Dock, nested program Working notes to its lane.
+            working = any(title(program[a]) == WORKING and program[a].get("parent_id") == root_id for a in ancestors(identifier))
+            moves.append({"row": row, "level": "Working notes" if working else "program", "nodes": len(subtree),
+                          "bytes": sum(program[i]["self_bytes"] for i in subtree), "reasons": [],
+                          "member_ids": sorted(subtree), "close": closure, "original_parent": parent_id})
+            visited.update(subtree)
+        else:
+            stays.append({"row": row, "level": "program", "nodes": 1, "bytes": row["self_bytes"],
+                          "reasons": list(dict.fromkeys(m["reason"] for m in why)), "keeps": why,
+                          "extent": "subtree" if any(m["extent"] == "subtree" for m in marks[identifier]) else "connective"})
+            stack.extend(reversed(children.get(identifier, [])))
+    return {"written": (keep or {}).get("written"), "closed": (keep or {}).get("closed"), "keep_source": decoded["keep_source"],
+            "number": int(newest.get("number") or 0), "program": [e for e in moves if e["level"] == "program"],
+            "working": [e for e in moves if e["level"] == "Working notes"], "stays": stays,
+            "scope_key": scope_key, "scope_value": scope_value, "scope_entries": scope_rows, "in_flight_rows": in_flight_rows,
+            "tokens_read": tokens_read, "closures": closures, "warnings": list(dict.fromkeys(warnings))}
 
 
 def label(row):
