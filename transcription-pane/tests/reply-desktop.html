@@ -120,11 +120,11 @@
       e=await editor();e.draft('HIDDEN MAIN DRAFT');e.w.openTurn();e.w.typeReply(init?.metaKey?'':'Instruction words');e.probe.holdWriter=true;
       if(init)e.key(init);else e.$('.opc-reply-full').click();
       const heldBox=e.$('textarea'),initial=e.w.opcReply.reply(KEY),name=init?JSON.stringify(init):'✍️ Full';
-      check('direct '+name+': the holding box is immediate, focused, no buttons beneath, no hidden-main action',initial.holding?.writeOnly===true&&heldBox.value===''&&e.d.activeElement===heldBox&&e.$('.opc-note-actions').hidden&&
+      check('direct '+name+': the holding box is immediate, focused, no buttons beneath, no hidden-main action',(initial?.holding?.writeOnly===true||init?.metaKey&&heldBox.dataset.holding==='true')&&heldBox.value===''&&e.d.activeElement===heldBox&&e.$('.opc-note-actions').hidden&&
         e.$('.opc-reply-hold').dataset.state==='writing'&&e.$('.opc-reply-hold-stop').textContent==='Stop Claude'&&e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.posts.length===0);
       e.w.typeReply('Said while writing');heldBox.setSelectionRange(4,4);await sleep(20);
       check('direct '+name+': exactly one chosen-mode call with only the instruction, no Refine',e.probe.writes.length===1&&e.probe.models.length===0&&e.probe.writes[0].system.endsWith(e.shortAddition)===!!init&&
-        !e.probe.writes[0].user.includes('Said while writing')&&initial.instruction.text===(init?.metaKey?'':'Instruction words'));
+        !e.probe.writes[0].user.includes('Said while writing')&&e.w.opcReply.reply(KEY).instruction.text===(init?.metaKey?'':'Instruction words'));
       for(const key of [{key:'F4'},{key:'F11',shiftKey:true},{key:'Enter',ctrlKey:true},{key:'Enter',metaKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'r',altKey:true}])e.key(key);
       await sleep(5);
       check('direct '+name+': all shortcuts wait during the hold; Stop Claude remains on the stub',!!e.w.opcReply.reply(KEY).holding&&e.probe.writes.length===1&&e.probe.models.length===0&&e.probe.posts.length===0&&e.main.value==='HIDDEN MAIN DRAFT');

@@ -354,7 +354,7 @@
     } finally {
       if (view?.writing === controller) view.writing = null;
       // RA&B owns its own unsuccessful ending; a direct ✍️ owns only the hold it started here.
-      if (fromInstruction && !written && unhold(r)) sayMore(r, 'What you said meanwhile is in the box, after a --- line.');
+      if (fromInstruction && !written && unhold(r)) sayMore(r, 'What you said meanwhile is back in the instruction box.');
       release(); paint();
     }
   }
@@ -389,7 +389,7 @@
   }
   function closePicker() { if (view?.picker) { focusBox(); view.picker.remove(); view.picker = null; paint(); } }
   // The sheet's Cancel, and Escape on it: no block is kept, the instruction stays, and words waiting in the holding box go back into it.
-  function cancelPicker(r) { closePicker(); say(r, 'The blocks were closed; your words are kept' + (unhold(r) ? ': what you said meanwhile is in the box, after a --- line.' : '.')); }
+  function cancelPicker(r) { const direct = r.holding?.writeOnly; closePicker(); say(r, 'The blocks were closed; your words are kept' + (unhold(r) ? (direct ? ': what you said meanwhile is back in the instruction box.' : ': what you said meanwhile is in the box, after a --- line.') : '.')); }
   // Chosen blocks become pills, each in the first colour no pill of this reply holds. The instruction that went has done its work, so it
   // empties and the first new pill takes the box; words said meanwhile (asked: what went) stay where they are, and it answers what to say.
   // A draft is the pill's text, already clean (refined: RA&S has nothing to do until he edits it), unread until the box shows it, and it
@@ -835,7 +835,7 @@
     paint();
     document.body.classList.add('opc-note-open'); document.body.append(layer);
     focusBox(); place(shownTarget(r));
-    if (stranded) say(r, (writeOnly ? 'The block writer' : 'RA&B') + ' did not finish here: what you said meanwhile is in the box, after a --- line.');
+    if (stranded) say(r, writeOnly ? 'The block writer did not finish here: what you said meanwhile is back in the instruction box.' : 'RA&B did not finish here: what you said meanwhile is in the box, after a --- line.');
     return true;
   }
   // Closes the view: a Refine carries on and lands in its pill, Claude's blocks stop, an empty reply leaves nothing. The save comes first,

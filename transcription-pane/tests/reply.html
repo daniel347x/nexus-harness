@@ -362,7 +362,7 @@
     tap($('.opc-note-save'));await reach(writes,writes.length+1);touch($('.opc-reply-help'));blocks(M+'\n### A\nOne.\n'+M+'\n### B\nTwo.');await sleep(10);
     check('the step changing under it closes it',!helpOpen()&&!!$('.opc-note-picker'));
     const pickerHelp=$('.opc-note-picker .opc-reply-help');touch(pickerHelp);
-    check('the sheet has its own ?, with the sheet\'s help, over the sheet',!!helpOpen()&&helpOpen().dataset.step==='picker'&&dts()[0].startsWith('OK')&&dts()[1]==='Cancel'&&document.activeElement===box()&&+getComputedStyle(helpOpen()).zIndex>+getComputedStyle($('.opc-note-picker')).zIndex);
+    check('the sheet has its own ?, with the sheet\'s help, over the sheet',!!helpOpen()&&helpOpen().dataset.step==='picker'&&dts()[0].startsWith('OK')&&dts()[1]==='Cancel'&&document.activeElement===box()&&+getComputedStyle(helpOpen()).zIndex>(parseInt(getComputedStyle($('.opc-note-picker')).zIndex)||0));
     touch(helpOpen());for(const t of $$('.opc-note-block input'))touch(t);touch($('.opc-note-picker-ok'));await sleep(5);touch($('.opc-reply-help'));
     check('on a pill it is the pill\'s help, Send naming the Manager and every control of that step',helpOpen().dataset.step==='pill'&&/Manager-Session-247/.test(dd('Send'))&&dts().includes('goes with Send')&&dts().includes('Drop')&&dts().includes('＋')&&dts().includes('RA&S')&&document.activeElement===box());
     touch(helpOpen());
@@ -583,7 +583,7 @@
         await sleep(15);const want=(original?original+'\n\n---\n\n':'')+'SPOKEN WORDS';
         check('direct '+mode+' / '+(original?'instruction':'blank')+' / '+how+': words return to the stored instruction, no holding target left',storedH().instruction.text===want&&!storedH().holding&&R.waiting(HK));
         if(how==='closed')R.open(turnK);
-        else check('direct '+mode+' / '+how+': status says where the words went',/what you said meanwhile is in the box, after a --- line\./i.test(status()));
+        else check('direct '+mode+' / '+how+': status says where the words went',/what you said meanwhile is back in the instruction box\./i.test(status()));
         check('direct '+mode+' / '+how+': visible words, normal actions restored',box().value===want&&!held()&&shown($('.opc-note-actions')));
         R.close();wipe();
       }
