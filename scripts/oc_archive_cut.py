@@ -64,15 +64,44 @@ def record_time(row):
     return row.get("modified_at") if row.get("modified_at") is not None else row.get("created_at")
 
 
+def own_record(note, key):
+    """Read an actual record, not a dispatch mapping or a labeled quoted sample."""
+    if not isinstance(note,str):
+        return None
+    fences = list(re.finditer(r"^```(?:yaml|yml)?[ \t]*\n(.*?)^```[ \t]*$",note,re.M|re.S))
+    found = False
+    for fence in fences:
+        if not re.search(rf"^\s*{re.escape(key)}\s*:",fence[1],re.M):
+            continue
+        found = True
+        prefix = note[:fence.start()].rstrip().splitlines()
+        previous = prefix[-1].strip() if prefix else ""
+        if re.match(r"^(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b",previous,re.I):
+            continue
+        record = decode_record(fence.group(),key)
+        if record is not None:
+            return record
+    if found:
+        return None
+    # Shared reader handles genuinely bare record blocks. Blockquote prefixes
+    # are not removed: they must never promote a quoted key into authority.
+    bare = re.search(rf"^{re.escape(key)}\s*:",note,re.M)
+    if bare:
+        prefix = note[:bare.start()].rstrip().splitlines()
+        if prefix and re.match(r"^(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b",prefix[-1].strip(),re.I):
+            return None
+    return decode_record(note,key)
+
+
 # @beacon[
 #   id=oc-archive-cut@close_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Finds own accepted Consolidation FINAL scopes and completed Result sockets; computes one close time over terminal records and linked Decision certification child lineages.,
+#   comment=Finds own accepted FINAL and Result close lineages plus C1 typed root records and root audit Docks with one settled verdict child; child subtrees count in close time and later non-lineage edits retain candidates.,
 # ]
-def close_evidence(rows, index, members):
-    """LG2 record-role evidence, not FINAL words in dispatch blocks or titles."""
-    gates = {r["id"]: decode_record(r.get("note"), "gate_record") for r in rows}
+def close_evidence(rows, index, members, root_id=None):
+    """LG2 and C1 record-role evidence, never node-title or written-date proof."""
+    gates = {r["id"]: own_record(r.get("note"), "gate_record") for r in rows}
     final_scopes, closures = {}, {}
     for row in rows:
         gate = gates[row["id"]] or {}
@@ -114,6 +143,28 @@ def close_evidence(rows, index, members):
     for row in rows:
         if row["id"] not in closures and completed_result(row.get("note")):
             closures[row["id"]] = evidence(row["id"], "completed_result")
+    for row in rows:
+        identifier = row["id"]
+        if root_id is None or row.get("parent_id") != root_id or identifier in closures:
+            continue
+        if root_id in final_scopes:  # root children are already FINAL-covered
+            continue
+        if row.get("is_dock"):
+            verdicts = [r for r in rows if r.get("parent_id") == identifier and
+                        (gates[r["id"]] or {}).get("verdict") in ("GO","AMEND","NO-GO","REVISE","UPHOLD")]
+            if len(verdicts) == 1:
+                terminal = verdicts[0]["id"]
+                ids = members[terminal]
+                times = [record_time(index.rows[i]) for i in ids if record_time(index.rows[i]) is not None]
+                closures[identifier] = {"terminal":terminal,"kind":"closed_audit_dock","lineage":sorted(ids),"close_at":max(times) if times else None}
+            continue
+        artifact = (gates[identifier] or {}).get("artifact")
+        kind = "typed_gate_record" if artifact in ("Decision","Verdict","Result","Consolidation","Handoff") else None
+        for key in ("conductor_report","program_seal"):
+            if kind is None and own_record(row.get("note"),key) is not None:
+                kind = key
+        if kind:
+            closures[identifier] = evidence(identifier,kind)
     return closures, final_scopes
 
 
@@ -150,7 +201,7 @@ def plan_cut(root, rows, interface, state, finished=False):
     state, keep = decoded["state"], decoded["keep"]
     warnings = decoded["warnings"][:]
     warnings.extend("parent_pointer_cycle: " + " -> ".join(c) for c in parent_cycles(list(program.values())))
-    closures, finals = close_evidence(list(program.values()), index, members)
+    closures, finals = close_evidence(list(program.values()), index, members,root_id=root_id)
     marks, tokens_read = defaultdict(list), []
 
     def ancestors(identifier):
@@ -208,7 +259,7 @@ def plan_cut(root, rows, interface, state, finished=False):
         if row["note"] is None and identifier != root_id:
             mark(identifier, "note_not_read")
         if row.get("parent_id") == root_id:
-            if title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags:
+            if decode_record(row["note"],"conductor_state") is not None or title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags:
                 mark(identifier, "fixture")
             if title(row).startswith("📚 Doctrine pointers") or title(row) == WORKING:
                 mark(identifier, "placement_fixture", "connective")
@@ -427,7 +478,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None):
     state = decode_record(state_row["note"],"conductor_state") if state_row else None
     interface = decode_record(root["note"],"program_interface") or {}
     index, warnings = HandleIndex(rows), []
-    if not isinstance(state,dict) or "keep_writable" not in state:
+    if decode_cut_state(state,rows)["keep_source"] != "live":
         for handle in history_locator_references(state):
             if index.candidates(handle):
                 continue

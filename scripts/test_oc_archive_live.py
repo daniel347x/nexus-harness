@@ -93,9 +93,10 @@ def test_file_original_ids_and_complete_status_are_checked():
         I.inventory_from_scry({"mode":"file","node_count":1},terrain=terrain)
 
 
-def test_external_q3_reads_only_locator_candidates_and_uses_note_role():
+@pytest.mark.parametrize("malformed_live",[False,True])
+def test_external_q3_reads_only_locator_candidates_and_uses_note_role(malformed_live):
     reply = body()
-    reply["children"][0]["note"] = "```yaml\nconductor_state:\n  active_scopes_127: '[ap:DONE]'\n  pruned_934: 'moved to [ap:HISTORY]'\n  in_flight: [{socket: '[ap:DONE]', role: '[ap:DECOY]'}]\n```"
+    reply["children"][0]["note"] = "```yaml\nconductor_state:\n  active_scopes_127: '[ap:DONE]'\n  pruned_934: 'moved to [ap:HISTORY]'\n  in_flight: [{socket: '[ap:DONE]', role: 'archived [ap:DECOY]'}]\n" + ("  keep_writable: null\n" if malformed_live else "") + "```"
     class History(Fake):
         async def read_note(self,handle):
             assert handle == "[ap:HISTORY]"

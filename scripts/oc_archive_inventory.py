@@ -334,7 +334,10 @@ def history_locator_references(state):
     if isinstance(state,dict):
         found = []
         for key,value in state.items():
-            if re.search(r"history|prun",str(key),re.I) or isinstance(value,str) and re.search(r"history|prun|archived?",value,re.I):
+            locator = bool(re.search(r"history|prun",str(key),re.I))
+            locator |= bool(isinstance(value,str) and (re.match(r"v\d+|session_",str(key)) or key == "authority")
+                            and re.search(r"history|prun|archived?",value,re.I))
+            if locator:
                 found.extend(history_references(value))
             elif isinstance(value,(dict,list)):
                 found.extend(history_locator_references(value))
