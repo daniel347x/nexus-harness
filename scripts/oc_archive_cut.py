@@ -20,6 +20,7 @@ from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, deco
                                   handle_tokens, inventory_row, parent_cycles, subtree_ids, target_field)
 from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
+from oc_archive_inventory import history_references
 from oc_archive_inventory import unix_time as timestamp
 SCRY_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/archive-implementation/u6/live")
 
@@ -450,11 +451,68 @@ async def peek(wf, handle, recursive=False):
                        "recursive": recursive, "descend_policy": "all", "include_completed": True})
 
 
+async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=None):
+    """The existing scry transport, shared by complete and factual narrow reads."""
+    params = {"root_handle":program,"allow_anchor_dock":True,"size_limit":0}
+    terrain, output = None, None
+    if depth is not None:
+        params["depth"] = depth
+    if read_route == "file":
+        directory = Path(scry_dir or os.environ.get("OC_ARCHIVE_CUT_SCRY_DIR") or SCRY_DIR)
+        directory.mkdir(parents=True,exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix="scry-",dir=directory))/"inventory.terrain.json"
+        params.update({"size_limit":sys.maxsize,"output_file":str(output)})
+    reply = await jcall(wf,"node","scry",params)
+    if output is not None:
+        terrain = json.loads(output.read_text(encoding="utf-8"))
+    return reply, terrain, output
+
+
+def shallow_scry_rows(reply, terrain):
+    """Validate a complete immediate-child SET, not a complete inventory/plan.
+
+    Depth-limited descendants are deliberately not passed to the inventory
+    adapter or planner. Their own full notes and timestamps are still evidence.
+    """
+    if terrain is not None:
+        root = {"id":terrain.get("export_root_id"),"name":terrain.get("export_root_name"),"note":terrain.get("export_root_note")}
+        children, status = terrain.get("nodes"), terrain.get("export_root_children_status")
+    else:
+        root, children, status = reply.get("root"), reply.get("children"), reply.get("export_root_children_status")
+    if not isinstance(root,dict) or not root.get("id") or status != "complete" or not isinstance(children,list):
+        raise InventoryIncomplete("inventory_incomplete: recheck immediate-child set")
+    rows = [root,*children]
+    if len({r.get("id") for r in rows}) != len(rows) or any(not r.get("id") or not isinstance(r.get("note"),str) for r in rows):
+        raise InventoryIncomplete("inventory_incomplete: recheck identities/notes")
+    if any(r.get("parent_id") != root["id"] for r in children):
+        raise InventoryIncomplete("inventory_incomplete: recheck immediate parent")
+    return [inventory_row(r,n,DOCK_TAGS) for n,r in enumerate(rows)]
+
+
+async def state_role_matches(wf, program):
+    """Exhaustive paged role-key discovery; no title inference or note previews."""
+    result, offset = {}, 0
+    while True:
+        text = await wf.call("node","search",{"root_handle":program,
+            "query":r"^\s*conductor_state(?:_[a-zA-Z0-9_]+)?\s*:","is_regex":True,
+            "context_lines":0,"match_width":0,"max_matches":200,"offset":offset,"include_completed":True})
+        for identifier,name in re.findall(r'^Matched \d+ lines in ([\w-]+) "(.*)":$',text,re.M):
+            result[identifier] = {"id":identifier,"name":name}
+        footer = re.search(r'has_more=(true|false); next_offset=(\d+|null)',text)
+        if footer is None or any(line.startswith("Matched ") and not re.match(r'^Matched \d+ lines in [\w-]+ ".*":$',line) for line in text.splitlines()):
+            raise InventoryIncomplete("inventory_incomplete: recheck role-search report")
+        if footer[1] == "false":
+            return list(result.values())
+        if footer[2] == "null" or int(footer[2]) <= offset:
+            raise InventoryIncomplete("inventory_incomplete: recheck role-search pagination")
+        offset = int(footer[2])
+
+
 # @beacon[
 #   id=oc-archive-cut@read_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads a validated complete scry terrain file by default after the measured in-band stall or an explicit uncapped in-band body; supplied Dock vocabulary and markers-off ancestry keep the whole reader tab-free with Q3 note-role history.,
+#   comment=Reads a validated complete scry terrain through the shared transport or an explicit uncapped in-band body; supplied Dock vocabulary and markers-off ancestry keep the whole reader tab-free with Q3 note-role history and frozen recheck witnesses.,
 # ]
 async def read_program(wf, program, *, read_route="file", scry_dir=None):
     """One complete cached scry, file transport by default; no tab/preview use.
@@ -463,18 +521,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None):
     verb's ordinary side effects, not a new archive or backup protocol.
     """
     started = time.perf_counter()
-    params = {"root_handle":program,"allow_anchor_dock":True,"size_limit":0}
-    terrain = None
-    if read_route == "file":
-        directory = Path(scry_dir or os.environ.get("OC_ARCHIVE_CUT_SCRY_DIR") or SCRY_DIR)
-        directory.mkdir(parents=True,exist_ok=True)
-        output = Path(tempfile.mkdtemp(prefix="scry-",dir=directory))/"inventory.terrain.json"
-        # Public file mode requires a positive explicit max_nodes. This value is
-        # above any representable in-memory tree on this machine, not a quota.
-        params.update({"size_limit":sys.maxsize,"output_file":str(output)})
-    reply = await jcall(wf,"node","scry",params)
-    if read_route == "file":
-        terrain = json.loads(output.read_text(encoding="utf-8"))
+    reply, terrain, output = await scry_source(wf,program,read_route=read_route,scry_dir=scry_dir)
     inventory = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
     del reply
     root, rows = inventory["root"], inventory["rows"]
@@ -512,6 +559,163 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None):
     return root, parent, rows, interface, state
 
 
+# @beacon[
+#   id=oc-archive-cut@read_move_evidence,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Proves a planned candidate unchanged using complete candidate scry and its parent child-row timestamps; shallow program role-state current Q3 histories and markers-off ancestry conservatively recheck hard keeps scopes and writers without replanning a partial inventory.,
+# ]
+async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
+    """A conservative proof for ONE already-planned move, never a second planner.
+
+    Every candidate record must equal its frozen witness, including timestamps
+    on the candidate ROOT (sourced from its parent's shallow scry, not the
+    timestamp-less candidate wrapper). New/removed/lineage edits also keep it.
+    Current state/keep history is discovered by note role. All hard references
+    touching the complete candidate or its current ancestors block the move.
+    An ancestor primary is treated as subtree unless its connective extent is
+    proved by Dock/root identity or an unchanged FINAL anchor in this candidate.
+    Missing witnesses keep more; they never authorize a move. Partial factual
+    projections are NOT complete inventories and never enter plan_cut.
+    """
+    started, artifacts = time.perf_counter(), []
+    identifier, program = entry["row"]["uuid"], root["uuid"]
+    result = {"eligible":False,"reasons":[],"read_seconds":0,"artifact_bytes":0}
+
+    async def source(handle, depth=None):
+        reply, terrain, output = await scry_source(wf,handle,scry_dir=scry_dir,depth=depth)
+        if output is not None:
+            artifacts.append(output.parent)
+        return reply,terrain
+
+    async def ancestry(handle):
+        return (await jcall(wf,"node","ancestors",{"node_handle":handle,"detail":"full","markers":False,"metrics":False}))["rows"]
+
+    def kept(reason):
+        result["reasons"].append(reason)
+        return result
+
+    try:
+        path = await ancestry(identifier)
+        if not path or path[-1].get("id") != identifier or program not in [r.get("id") for r in path[:-1]]:
+            return kept("no longer under program")
+        witnesses = {r["id"]:inventory_row(r,dock_tags=DOCK_TAGS) for r in root.get("_snapshot_records",[])}
+        ids = set(entry.get("member_ids",[]))
+        if not ids or not ids <= witnesses.keys() or not set(entry.get("close",{}).get("lineage",[])) <= ids:
+            return kept("recheck_witness_missing_or_external_lineage")
+        if path[-1].get("parent_id") != witnesses[identifier].get("parent_id"):
+            return kept("candidate parent changed since plan")
+        top = shallow_scry_rows(*(await source(program,1)))
+        if top[0]["id"] != program:
+            return kept("recheck program identity missing")
+        state_row = next((r for r in top[1:] if decode_record(r["note"],"conductor_state") is not None),None)
+        state = decode_record(state_row["note"],"conductor_state") if state_row else None
+        history_rows = []
+        decoded = decode_cut_state(state,history_rows,finished=finished)
+        if decoded["keep_source"] != "live" and not finished and state is not None:
+            # Discover ALL current in-program role keys, including a referenced
+            # record that acquired a history role after the original plan.
+            matches = HandleIndex(await state_role_matches(wf,program))
+            refs = list(dict.fromkeys(history_references(state)))
+            locators = set(history_locator_references(state))
+            read_ids = set()
+            for handle in dict.fromkeys([h for h in refs if matches.candidates(h)]+list(history_locator_references(state))):
+                try:
+                    chain = await ancestry(handle)  # original handle: ambiguity may not be shaved away
+                except (ValueError,RuntimeError,KeyError) as error:
+                    return kept(f"history_reference_unavailable: {handle}: {error}")
+                if not chain:
+                    return kept("history_reference_unavailable: " + handle)
+                record_id = chain[-1]["id"]
+                # In-program non-role locator records cannot supply Q3. For
+                # external locators preserve read_program's note-role fallback.
+                if record_id in read_ids or program in [r["id"] for r in chain] and record_id not in matches.rows:
+                    continue
+                if record_id not in matches.rows and handle not in locators:
+                    continue
+                try:
+                    reply,terrain = await source(record_id,1)
+                except (ValueError,RuntimeError,KeyError) as error:
+                    return kept(f"history_reference_unavailable: {handle}: {error}")
+                record = shallow_scry_rows(reply,terrain)[0]
+                if record["id"] != record_id:
+                    return kept("history identity changed")
+                history_rows.append(record)
+                read_ids.add(record_id)
+            decoded = decode_cut_state(state,history_rows,finished=finished)
+        keep = decoded["keep"]
+        if keep is None:
+            return kept("keep_writable_unavailable: " + "; ".join(decoded["warnings"]))
+
+        reply,terrain = await source(identifier)
+        current = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
+        rows = current["rows"]
+        if current["root"]["id"] != identifier or {r["id"] for r in rows} != ids:
+            return kept("candidate membership changed since plan")
+        parent_id = path[-1]["parent_id"]
+        parent_rows = top if parent_id == program else shallow_scry_rows(*(await source(parent_id,1)))
+        own = next((r for r in parent_rows[1:] if r["id"] == identifier),None)
+        if own is None or record_time(own) is None:
+            return kept("candidate root timestamps unavailable")
+        if (own["name"],own["note"]) != (rows[0]["name"],rows[0]["note"]):
+            return kept("candidate root changed during recheck")
+        rows[0] = own
+        for row in rows:
+            before = witnesses[row["id"]]
+            if record_time(row) is None or record_time(before) is None or any(row.get(k) != before.get(k) for k in ("name","note","parent_id","created_at","modified_at","completed")):
+                return kept("changed since plan: " + row["id"])
+
+        local = {r["id"]:inventory_row(r,dock_tags=DOCK_TAGS) for r in [*top,*path,*rows]}
+        index = HandleIndex(list(local.values()))
+        ancestors = {r["id"] for r in path[:-1]}
+        def targets(value):
+            return {i for h in handle_tokens(value,index.ap) for i in index.candidates(h)}
+        def blocks(value):
+            return bool(targets(value) & (ids|ancestors))
+        for value in keep.get("nodes",[]):
+            if blocks(value):
+                return kept("keep_writable")
+        interface = decode_record(top[0]["note"],"program_interface") or {}
+        seed = interface.get("seed") or {}
+        newest = max(interface.get("sessions") or [],key=lambda r:int(r.get("number") or 0),default={})
+        for value in (state_row["id"] if state_row else None,(state or {}).get("stage_configuration"),seed.get("stage_configuration"),seed.get("skyview"),seed.get("master_spec"),newest.get("briefs")):
+            if value and blocks(value):
+                return kept("fixture")
+        if not finished:
+            flight = (state or {}).get("in_flight",[])
+            for raw in flight if isinstance(flight,list) else [flight]:
+                if not resolved_in_flight(raw) and isinstance(raw,dict) and any(blocks(v) for k,v in raw.items() if target_field(k)):
+                    return kept("in_flight")
+            _,_,entries = selected_scopes(state or {})
+            if entries is None and entry["close"]["kind"] != "accepted_final":
+                return kept("active_scopes_missing")
+            children = defaultdict(list)
+            for row in rows[1:]:
+                children[row["parent_id"]].append(row["id"])
+            members = {i:set(subtree_ids(i,children)) for i in ids}
+            _,finals = close_evidence(rows,index,members)
+            for scope in entries or []:
+                tokens = handle_tokens(scope,index.ap)
+                primary = set(index.candidates(tokens[0])) if tokens else set()
+                scope_ids = targets(scope)
+                if scope_ids & ids:
+                    return kept("active_scope")
+                explicit = {i for w in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)",scope) for i in targets(w[1])} if isinstance(scope,str) else set()
+                if explicit & ancestors:
+                    return kept("active_scope_explicit")
+                for target in primary & ancestors:
+                    if target != program and not local[target].get("is_dock") and not set(finals) & ids:
+                        return kept("active_scope_ancestor_not_proven_connective")
+        result["eligible"] = True
+        return result
+    finally:
+        import shutil
+        result["read_seconds"] = time.perf_counter()-started
+        for directory in artifacts:
+            result["artifact_bytes"] += sum(p.stat().st_size for p in directory.iterdir() if p.is_file())
+            shutil.rmtree(directory)  # only this call's exact, newly created scratch
+
+
 def created_id(ack):
     detail = ack.get("detail") or {}
     return detail.get("uuid") or (detail.get("root_node_ids") or [None])[0]
@@ -521,7 +725,7 @@ def created_id(ack):
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resumes the earlier-record Dock and sequential governed moves; current full-inventory reader and planner recheck keep scope writer and local-close evidence immediately before each move with confirmed-move interruption accounting.,
+#   comment=Resumes the earlier-record Dock and sequential governed moves; narrow current-state history ancestry and unchanged-candidate proof rechecks each frozen move conservatively with root timestamps and confirmed-move interruption accounting; legacy callers without frozen witnesses retain the full recheck.,
 # ]
 async def apply_cut(wf, root, parent, plan):
     """Sequential confirmed moves, each rechecked against current program evidence."""
@@ -551,12 +755,18 @@ async def apply_cut(wf, root, parent, plan):
     moved = []
 
     async def move_current(entry, destination, lane):
-        current_root, _, current_rows, interface, state = await read_program(wf, root["uuid"])
-        current = plan_cut(current_root, current_rows, interface, state, finished=plan.get("finished", False))
-        eligible = {i for e in current["program"] + current["working"] for i in e["member_ids"]}
         identifier = entry["row"]["uuid"]
-        if identifier not in eligible:
+        if "_snapshot_records" in root:
+            proof = await read_move_evidence(wf,root,entry,finished=plan.get("finished",False))
+            allowed, reasons = proof["eligible"], proof["reasons"]
+            print("RECHECK: " + json.dumps({"candidate":identifier,"route":"narrow-file","seconds":proof["read_seconds"],"scratch_bytes":proof["artifact_bytes"]}),flush=True)
+        else:
+            current_root, _, current_rows, interface, state = await read_program(wf, root["uuid"])
+            current = plan_cut(current_root, current_rows, interface, state, finished=plan.get("finished", False))
+            eligible = {i for e in current["program"] + current["working"] for i in e["member_ids"]}
+            allowed = identifier in eligible
             reasons = next((e["reasons"] for e in current["stays"] if e["row"]["uuid"] == identifier), ["no longer under program"])
+        if not allowed:
             print(f"KEPT NOW ({lane}): {label(entry['row'])} — " + "; ".join(reasons), flush=True)
             return
         await jcall(wf, "node", "move", {"node_handle": identifier, "parent_handle": destination, "position": "bottom"})
