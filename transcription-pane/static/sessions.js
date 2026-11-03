@@ -5136,25 +5136,29 @@
     function paintRead(row) {
       const dot=row?.read;if(!dot)return;
       const entry=row.node.classList.contains('turn-final') && typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
-      const on=!!entry;placeReadEnd(row,on);
+      const on=!!entry;
       const title=entry?.read?'Read: click to mark this round unread':'Unread: click to mark this round read';
       for(const each of row.readEnd?[dot,row.readEnd]:[dot]) {
         if(each.hidden===on)each.hidden=!on;if(!on)continue;
         text(each,entry.read?'○':'●');each.dataset.read=String(entry.read);each.setAttribute('aria-pressed',String(entry.read));
         if(each.title!==title){each.title=title;each.setAttribute('aria-label',title);}
       }
+      placeReadEnd(row);
     }
     // @beacon[
     //   id=opc-pane@desktopPlaceReadEnd,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The bottom-right twin of a reply's ● (paintRead): its room (an empty inline box as wide as the dot, sessions.css .event-read-room) goes at the very end of the reply's last line of text (readEndHost: a paragraph or heading, a list's last item, a quote's last block), so the ● takes that line's free space and the reply grows by one line only when the line has none; under a closing code block, table, board or rule it is a line of its own, never inside the scroll area. The ● itself is placed out of the flow at the right edge of the room's line, so no line above it rewraps. Out of the reply while hidden; put back after a re-render replaced the prose.,
+    //   comment=The reply's end: one room (an empty inline box as wide as its bottom controls, sessions.css .event-read-room) holding the ↩ (just left) and then the ●, goes at the very end of the reply's last line of text (readEndHost: a paragraph or heading, a list's last item, a quote's last block), so they take that line's free space and the reply grows by one line only when the line has none; under a closing code block, table, board or rule it is a line of its own, never inside the scroll area. Both controls sit out of the flow at the right edge of the room's line, the ↩ offset left by the ●'s width only while that circle is shown, so no line above it rewraps. The room is out of the reply while neither is shown, and put back after a re-render replaced the prose; paintRead and paintReply call this with their own state.,
     // ]
-    function placeReadEnd(row,on) {
+    function placeReadEnd(row) {
       const room=row.readRoom;if(!room)return;
-      if(!on){room.remove();return;}
-      const host=readEndHost(row.prose),at=host || row.prose;
-      if(room.classList.contains('event-read-block')===!!host)room.classList.toggle('event-read-block',!host);
+      const readOn=!!row.readEnd && !row.readEnd.hidden,replyOn=!!row.replyEnd&&!row.replyEnd.hidden;
+      if(!readOn && !replyOn){if(room.parentNode)room.remove();return;}
+      if(room.dataset.read!==String(readOn))room.dataset.read=String(readOn);
+      if(room.dataset.reply!==String(replyOn))room.dataset.reply=String(replyOn);
+      const host=readEndHost(row.prose),at=host || row.prose,block=!host;
+      if(room.classList.contains('event-read-block')!==block)room.classList.toggle('event-read-block',block);
       if(at.lastChild!==room)at.append(room);
     }
     // Where the reply's last line of text ends: down the last children (blank text and the room itself skipped), the block
@@ -5608,11 +5612,16 @@
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it, and gives each tool bar a line of its own: the bar, ↩ (a reply to that call, who call with its tool's name and the bar's preview; shown on hover while the call has a stamped star, gold while a reply waits: paintCallReply), its 📝 and its ☆. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
+    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd); that ↩ has a twin there too, an assistant message's ↩ at the end of the reply just left of the ● or alone where that round has no circle, opening the same view (openRowReply) and gold while a reply waits (paintReply)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it, and gives each tool bar a line of its own: the bar, ↩ (a reply to that call, who call with its tool's name and the bar's preview; shown on hover while the call has a stamped star, gold while a reply waits: paintCallReply), its 📝 and its ☆. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
     // ]
     // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
     function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
-    function paintReply(row){if(!row.reply)return;const on=!!row.starData;row.reply.hidden=!on;row.reply.dataset.waiting=String(on && !!replyView()?.waiting(row.starData.key));}
+    function paintReply(row){if(!row.reply)return;const on=!!row.starData,waiting=String(on && !!replyView()?.waiting(row.starData.key));
+      row.reply.hidden=!on;row.reply.dataset.waiting=waiting;
+      if(row.replyEnd){row.replyEnd.hidden=!(on && row.speakEvent?.kind==='assistant');row.replyEnd.dataset.waiting=waiting;}
+      placeReadEnd(row);}
+    // The head's ↩ and its twin at the reply's end open the view on the same stamped turn: one path for both.
+    function openRowReply(row){const e=row.speakEvent;if(!row.starData)return;replyView()?.open({star:row.starData,who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});}
     // A tool bar's ↩ (its line, beside the ☆): shown while the call has a stamped star (its input is final), gold while that call has a reply waiting.
     function paintCallReply(call){if(!call.reply)return;const on=!!call.star?.key;call.reply.hidden=!on;call.reply.dataset.waiting=String(on && !!replyView()?.waiting(call.star.key));}
     let replyWatch=null;
@@ -5628,7 +5637,7 @@
       // ↩ reply to this turn (reply.js, in the editor page around this frame): on hover, gold while it has a reply waiting; no star needed.
       row.reply=replyView()?element('span','↩','event-reply'):null;
       if(row.reply){row.reply.title='Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn';row.reply.setAttribute('aria-label','Reply to this message');
-        row.reply.hidden=true;pressable(row.reply,()=>{const e=row.speakEvent;if(row.starData)replyView()?.open({star:row.starData,who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});});}
+        row.reply.hidden=true;pressable(row.reply,()=>openRowReply(row));}
       row.label.append(row.role,row.model,...(row.reply?[row.reply]:[]),row.speak,row.copy,row.meta);
       // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation;
       // 📝 just before it while the message is starred with no note yet, so the ★ never moves.
@@ -5641,7 +5650,15 @@
         dot.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();toggleRead(row);});return dot;};
       row.read=globalThis.opcMarks?readDot('opc-read event-read'):null;
       row.readEnd=row.read && row.star?readDot('opc-read event-read event-read-end'):null;
-      row.readRoom=row.readEnd?element('span',undefined,'event-read-room'):null;if(row.readRoom)row.readRoom.append(row.readEnd);
+      // Its ↩ twin at the end of the reply, just left of the ●: an assistant message is answered where Dan finished reading
+      // it, through the head's own open (openRowReply) and gold waiting state (paintReply), with the ● or alone where that
+      // round has no circle.
+      row.replyEnd=row.reply?element('span','↩','event-reply event-reply-end'):null;
+      if(row.replyEnd){row.replyEnd.title=row.reply.title;row.replyEnd.setAttribute('aria-label','Reply to this message');
+        row.replyEnd.hidden=true;pressable(row.replyEnd,()=>openRowReply(row));}
+      // One room ends the reply's last line of text, holding both bottom controls: ↩ left, ● right.
+      row.readRoom=(row.readEnd || row.replyEnd)?element('span',undefined,'event-read-room'):null;
+      if(row.readRoom)row.readRoom.append(...(row.replyEnd?[row.replyEnd]:[]),...(row.readEnd?[row.readEnd]:[]));
       if(row.star)row.label.append(...(row.read?[row.read]:[]),...(row.addNote?[row.addNote]:[]),row.star);
       // The message's note, under its label (thinking blocks go in before the prose, so after it).
       row.note=globalThis.opcItemStars?.noteLine?.(()=>row.starData,noteHint,'event-note') || null;

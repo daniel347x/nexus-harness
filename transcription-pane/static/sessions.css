@@ -915,13 +915,16 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .event-read[data-read=false] { color:var(--final-accent); opacity:1; }
 .event-read:hover,.event-read:focus-visible,.history-event:hover > .event-label > .event-read { opacity:1; }
 .event-read:hover { background:var(--surface-3); }
-/* Its twin at the reply's bottom right (sessions.js placeReadEnd), larger than the text so it is easy to see and hit: its
-   room, an empty inline box as wide as the dot, ends the reply's last line of text, so the dot takes that line's free
-   space and the reply grows by one line only when the line has none; after a closing code block, table, board or rule
-   the room is a line of its own (that block keeps its last-child margin). The dot sits out of the flow at the right edge
-   of the room's line, centred on it (its line-height 1lh is its host's line, so a heading's too): its glyph box is
-   taller than the line, but the visible ● stays inside the line, so no line moves and the reply is no taller. Shown, hidden and hovered as the one above. */
+/* A reply's bottom controls (sessions.js placeReadEnd): the ↩ (paintReply) just left of the ● (paintRead), larger than the
+   text so they are easy to see and hit. One room, an empty inline box as wide as the two targets, ends the reply's last line
+   of text, so they take that line's free space and the reply grows by one line only when the line has none; after a closing
+   code block, table, board or rule the room is a line of its own (that block keeps its last-child margin). Both sit out of
+   the flow at the right edge of the room's line, the ↩ offset left by the ●'s width while that circle is shown (the room's
+   data-read) and at the edge when it is not, centred on the line (their line-height 1lh is their host's line, so a heading's
+   too): their glyph boxes are taller than the line, but the visible glyphs stay inside the line, so no line moves and the
+   reply is no taller. Shown, hidden and hovered as the ●. */
 .event-read-room { display:inline-block; width:30px; height:0; user-select:none; }
+.event-read-room[data-reply=true][data-read=true]:not(.event-read-block) { width:42px; }
 .event-read-room.event-read-block { display:block; width:auto; height:1.45em; }
 .event-prose > :has(+ .event-read-room:last-child),.event-prose > .code-wrap:has(+ .event-read-room:last-child) > pre { margin-bottom:0; }
 :is(.event-prose,.event-prose *):has(> .event-read-room) { position:relative; }
@@ -929,6 +932,11 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
   width:36px; height:25px; height:calc(1lh + 4px); padding:0 6px 4px 0; background-clip:content-box; font-size:20px; line-height:21px; line-height:1lh; }
 .event-prose .event-read-end[hidden] { display:none; }
 .history-event:hover .event-read-end { opacity:1; }
+.event-prose .event-reply-end { position:absolute; right:-6px; bottom:-4px; display:flex; align-items:flex-end; justify-content:flex-end;
+  width:36px; height:25px; height:calc(1lh + 4px); margin:0; padding:0 6px 4px 0; font-size:20px; line-height:21px; line-height:1lh; }
+.event-read-room[data-read=true] .event-reply-end { right:22px; padding-right:2px; }
+.event-prose .event-reply-end[hidden] { display:none; }
+.history-event:hover .event-reply-end { opacity:1; }
 /* A message's or call's note (item-stars.js noteLine): yellow, whole, its line breaks kept, under its label or under its
    tool bar (outside the Inspect target); ✎ opens the Edit Note window. [hidden] must keep hiding it. */
 .opc-item-note { display:flex; align-items:flex-start; gap:6px; color:#ffe3a3; font-size:var(--fs-small); line-height:1.35; cursor:text; -webkit-user-select:text; user-select:text; }

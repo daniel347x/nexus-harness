@@ -1659,7 +1659,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneMakeRow,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, ● read, ↩ reply: phoneReply, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the ● after it shows only on a Manager conversation's finished reply (paintRead: ● red unread, ○ dim read, one tap toggling its round), sized like the ☆ so the head never grows, its twin made here for the reply's bottom right (placeReadEnd); the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row),
+  //   comment=One phone message row: its head (role, time, 📝 add a note, ☆ star, ● read, ↩ reply: phoneReply, 🔊 read aloud, ⧉ copy), the message's note line under it and prose. The ☆ (item-stars.js button) shows only on a row whose reader stamped a settled star, saves that exact message in one tap with no confirmation, and never opens, scrolls or refocuses anything; the 📝 just before it (item-stars.js noteButton) shows only while the message is starred with no note yet and opens the Edit Note window in one tap; the ● after it shows only on a Manager conversation's finished reply (paintRead: ● red unread, ○ dim read, one tap toggling its round), sized like the ☆ so the head never grows, its twin made here for the reply's bottom right (placeReadEnd); the ↩ after it has its own twin there too, an assistant message's ↩ at the end of the reply, just left of the ● or alone where that round has no circle (row.replyEnd, the head's own phoneReply, gold while a reply waits: paintReply); the note line (item-stars.js noteLine) shows only while that star has a note, starred or retained, its ✎ opening the Edit Note window (applyEvents repaints all three with the row),
   // ]
   function makeRow(chat, key) {
     const row={key,node:element('article',undefined,'m-row'),head:element('div',undefined,'m-head'),role:element('span',undefined,'m-role'),
@@ -1679,11 +1679,19 @@ const phoneManager = (() => {
       dot.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); toggleRead(row); }); return dot; };
     row.read=globalThis.opcMarks ? readDot('m-read') : null;
     row.readEnd=row.read ? readDot('m-read m-read-end') : null;
-    row.readRoom=row.readEnd ? element('span',undefined,'m-read-room') : null; row.readRoom?.append(row.readEnd);
     // ↩ reply to this turn (reply.js): the reply view over the whole screen, no star needed; lit while it has a reply waiting (paintReply).
     row.reply=globalThis.opcReply ? element('button','↩','m-reply') : null;
     if (row.reply) { row.reply.type='button'; row.reply.hidden=true; row.reply.title='Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn'; row.reply.setAttribute('aria-label','Reply to this message');
       row.reply.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReply(chat,row.event); }); }
+    // Its twin where the reply ends, just left of the ●, so a long reply is answered where it was read: the head's own ↩
+    // (phoneReply, the same open path) and its gold waiting state (paintReply shows it on an assistant message with a stamped
+    // star, beside the ● or alone where that round has no circle).
+    row.replyEnd=row.reply ? element('button','↩','m-reply m-reply-end') : null;
+    if (row.replyEnd) { row.replyEnd.type='button'; row.replyEnd.hidden=true; row.replyEnd.title=row.reply.title; row.replyEnd.setAttribute('aria-label','Reply to this message');
+      row.replyEnd.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReply(chat,row.event); }); }
+    // One room ends the reply's last line of text, holding both bottom controls: ↩ left, ● right.
+    row.readRoom=(row.readEnd || row.replyEnd) ? element('span',undefined,'m-read-room') : null;
+    if (row.readRoom) row.readRoom.append(...(row.replyEnd ? [row.replyEnd] : []),...(row.readEnd ? [row.readEnd] : []));
     row.head.append(row.role,row.time,...(row.addNote ? [row.addNote] : []),...(row.star ? [row.star] : []),...(row.read ? [row.read] : []),...(row.reply ? [row.reply] : []),row.speak,copyButton('⧉',()=>row.event?.text,'Copy this message'));
     // Its note, under the head (shown only while it has one).
     row.note=globalThis.opcItemStars?.noteLine?.(()=>row.event?.star,noteHint,'m-note') || null;
@@ -1695,25 +1703,29 @@ const phoneManager = (() => {
   function paintRead(row) {
     const dot=row?.read; if (!dot) return;
     const key=row.event?.star?.key, entry=row.kind === 'm-final' && typeof key === 'string' ? state.readKeys?.get(key) : null;
-    const on=!!entry; placeReadEnd(row,on);
+    const on=!!entry;
     const title=entry?.read ? 'Read: tap to mark this round unread' : 'Unread: tap to mark this round read';
     for (const each of [dot,row.readEnd]) {
       if (each.hidden === on) each.hidden=!on; if (!on) continue;
       text(each,entry.read ? '○' : '●'); each.dataset.read=String(entry.read); each.setAttribute('aria-pressed',String(entry.read));
       if (each.title !== title) { each.title=title; each.setAttribute('aria-label',title); }
     }
+    placeReadEnd(row);
   }
   // @beacon[
   //   id=opc-pane@phonePlaceReadEnd,
   //   slice_labels=opc-pane,opc-rounds,
   //   kind=ast,
-  //   comment=The bottom-right twin of a reply's ● (paintRead): its room (an empty inline box as wide as its tap target, m.css .m-read-room) goes at the very end of the reply's last line of text (readEndHost: a paragraph or heading, a list's last item, a quote's last block), so the ● takes that line's free space and the reply grows by one line only when the line has none; under a closing code block, table, board or rule it is a line of its own, never inside the scroll area. The ● itself is placed out of the flow at the right edge of the room's line, so no line above it rewraps. Out of the reply while hidden; put back after a re-render replaced the prose.,
+  //   comment=The reply's end: one room (an empty inline box as wide as its bottom controls, m.css .m-read-room) holding the ↩ (just left) and then the ●, goes at the very end of the reply's last line of text (readEndHost: a paragraph or heading, a list's last item, a quote's last block), so they take that line's free space and the reply grows by one line only when the line has none; under a closing code block, table, board or rule it is a line of its own, never inside the scroll area. Both controls sit out of the flow at the right edge of the room's line, the ↩ offset left by the ●'s width only while that circle is shown, so no line above it rewraps. The room is out of the reply while neither is shown, and put back after a re-render replaced the prose; paintRead and paintReply call this with their own state.,
   // ]
-  function placeReadEnd(row, on) {
+  function placeReadEnd(row) {
     const room=row.readRoom; if (!room) return;
-    if (!on) { room.remove(); return; }
-    const host=readEndHost(row.body), at=host || row.body;
-    if (room.classList.contains('m-read-block') === !!host) room.classList.toggle('m-read-block',!host);
+    const readOn=!!row.readEnd && !row.readEnd.hidden, replyOn=!!row.replyEnd && !row.replyEnd.hidden;
+    if (!readOn && !replyOn) { if (room.isConnected) room.remove(); return; }
+    if (room.dataset.read !== String(readOn)) room.dataset.read=String(readOn);
+    if (room.dataset.reply !== String(replyOn)) room.dataset.reply=String(replyOn);
+    const host=readEndHost(row.body), at=host || row.body, block=!host;
+    if (room.classList.contains('m-read-block') !== block) room.classList.toggle('m-read-block',block);
     if (at.lastChild !== room) at.append(room);
   }
   // Where the reply's last line of text ends: down the last children (blank text and the room itself skipped), the block
@@ -1749,10 +1761,14 @@ const phoneManager = (() => {
       title,text:typeof event.text === 'string' ? event.text : ''});
   }
   // ↩ shows on a settled message (it has a stamped star, as ☆), gold while that turn has a reply waiting; and on each of its tool bars.
+  // Its twin at the reply's end shows on the same condition for an assistant message (Dan answers where he finished reading),
+  // carrying the same gold waiting state; the room moves with it (placeReadEnd).
   function paintReply(row) {
     if (!row?.reply) return;
-    const key=row.event?.star?.key, on=row.head && !!key;
-    row.reply.hidden=!on; row.reply.dataset.waiting=String(!!on && opcReply.waiting(key));
+    const key=row.event?.star?.key, on=!!(row.head && key), waiting=String(on && opcReply.waiting(key)), end=on && row.event?.kind === 'assistant';
+    row.reply.hidden=!on; row.reply.dataset.waiting=waiting;
+    if (row.replyEnd) { row.replyEnd.hidden=!end; row.replyEnd.dataset.waiting=waiting; }
+    placeReadEnd(row);
     for (const call of row.calls?.values() || []) paintCallReply(call);
   }
   // A tool bar's ↩ shows while the call has a stamped star (its input is final, as its ☆), gold while it has a reply waiting.
@@ -1897,6 +1913,7 @@ const phoneManager = (() => {
         // OpenCode's labelled meta rows (an unknown part, a malformed tool) stay plain text, as on the desktop.
         if (event.partial) row.body.textContent=source; else opcMessageMarkdown.render(row.body,source,!(chat.reader.backend === 'opencode' && event.isMeta === true));
         row.text=event.text; row.partial=!!event.partial;
+        placeReadEnd(row);  // the room goes back after a re-render replaced the prose
       }
       text(row.time,clockTime(event.time));
       toolViews(chat,row,event); thinkingViews(chat,row,event);

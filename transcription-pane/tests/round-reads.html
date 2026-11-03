@@ -9,7 +9,10 @@
 // worker's (Conductor's) conversation has no dot, nothing unread, a grey pill, and its ☆ still there. B the ●'s twin at
 // each reply's bottom right: on exactly the replies with the top ●, one toggle for both, no taller reply where the last line
 // has room (after a paragraph, a list item, a heading, a quote), a line of its own under a closing code block or table and
-// where the last line runs to the right edge, over no text. Each scenario
+// where the last line runs to the right edge, over no text. R the ↩ at the reply's end, just left of that ● in the same room
+// (alone in a Conductor's conversation, which has no circle): every assistant message with a head ↩ carries one, never Dan's
+// own message; the same last-line placement and fallbacks as the ●; a tap opens exactly the head's turn, and a waiting reply
+// lights it gold. Each scenario
 // starts from a fresh page and a fresh store; a failed scenario is recorded and the next one still runs.
 (async()=>{
   const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
@@ -54,20 +57,20 @@
     return {uuid:id,executionId:'cc-'+id,targetRef:'target-'+id,sessionRef:'session-'+id,scopes:[{label:'main',scopeRef:'main-'+id}]};};
   const host=(n,role,title)=>({source:'host',role,...ids(n),generation:1,title,createdAt:'2026-10-20T10:00:00Z',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}});
   const M=host(7,'Manager','Reads Manager'),W=host(8,'Conductor','Reads Conductor');
-  window.F={M,W,EM:[],EW:[],requests:[],errors:[]};
+  window.F={M,W,EM:[],EW:[],requests:[],errors:[],reply:false,replies:[],subs:[],gold:null};
   // A fresh store and a fresh pair of conversations: the Manager's three rounds from before since, the Conductor's after.
   // A round's state as the engine holds it, by its reply: true read, false unread (the code before U1 has no read: its
   // seen-ness, false while unseen), undefined when it is not listed.
   const roundState=(s,word)=>{const e=s.rounds?.find(r=>r.info?.reply?.head?.startsWith(word+' answer'));return e?(e.read!==undefined?e.read:e.seen):undefined;};
   const fresh=()=>{reset();const C=conversation(M.uuid,'m');for(const word of ['Opening','Second','Third'])C.round(word);C.later();
-    const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];return C;};
+    const K=conversation(W.uuid,'w');K.later();for(const word of ['Wone','Wtwo'])K.round(word);F.EM=C.E;F.EW=K.E;F.requests=[];F.errors=[];F.replies=[];F.subs=[];F.gold=null;return C;};
   try {
     const base=new URL('../static/',location.href),read=async name=>{const r=await fetch(new URL(name,base));return r.ok?r.text():'';};
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,marks,itemStars,noteEditor,noteCSS]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,marks,itemStars,noteEditor,noteCSS,replyCSS]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','marks.js','item-stars.js','note-editor.js','note-editor.css'].map(read));
+      'vendor/highlight.min.js','diff-view.js','marks.js','item-stars.js','note-editor.js','note-editor.css','reply.css'].map(read));
     const [dhtml,djs,dcss,dmd,shared,dcore]=await Promise.all([read('sessions.html'),read('sessions.js'),read('sessions.css'),read('message-markdown.js'),
       read('../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),read('../../chrome-extension/codenomad-session-watcher/tool-preview-core.js')]);
     let loads=0;
@@ -100,10 +103,11 @@
         }
         throw new Error('No real transport permitted: '+url);
       };
+      if(fixture.reply)window.opcReply={configure(){},open:spec=>{fixture.replies.push(spec);return true},waiting:key=>fixture.gold===key,subscribe:fn=>{fixture.subs.push(fn);return()=>{};}};
     `;
     const phone=async()=>{
       const frame=document.getElementById('phone'),loaded=new Promise(r=>frame.onload=r);
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+'</style></head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+replyCSS+'</style></head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[pmock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,noteEditor,marks,itemStars,seenLatest,app+'\nfixture.phone=phoneManager;']
           .map(x=>'<script>'+safe(x)+'<\/script>').join('')+'<!-- load '+(++loads)+' --></body>');
       await loaded;
@@ -382,7 +386,7 @@
     // The reply's own text rects (never a dot's), a dot's glyph, overlap, and the row measured with the room taken out and put
     // back in the same task (nothing repaints between).
     const textRects=(w,prose)=>{const out=[],walk=w.document.createTreeWalker(prose,w.NodeFilter.SHOW_TEXT);
-      for(let n=walk.nextNode();n;n=walk.nextNode()){if(n.parentElement.closest('button'))continue;const r=w.document.createRange();r.selectNodeContents(n);
+      for(let n=walk.nextNode();n;n=walk.nextNode()){if(n.parentElement.closest('button, .m-read-room, .event-read-room'))continue;const r=w.document.createRange();r.selectNodeContents(n);
         out.push(...[...r.getClientRects()].filter(x=>x.width>0&&x.height>0));}return out;};
     // A dot's visible ●: its ink, from the glyph's own font metrics (canvas measureText) on the glyph's baseline. The ● is
     // larger than the text, so its glyph box (a Range rect) is taller than the line; only its ink has to stay on the line.
@@ -460,6 +464,93 @@
       await bottomDot('desktop B',{w:q.dw,rows:()=>[...q.de('history-events').querySelectorAll('.history-event')],rowOf:word=>q.drow(word+' answer'),state:q.dstate,C,
         top:'.event-label .event-read',end:'.event-read-end',room:'.event-read-room',prose:'.event-prose',block:'event-read-block',quiet:()=>q.dpanel.hidden});
     });
+    // ---------------------------------------------------------------- R · the ↩ at the reply's end, left of the ●
+    // A reply is answered where Dan finished reading it: the head's own ↩ again at the end of the last line, just left of
+    // the ● in the same room, alone where that round has no circle, gold while it waits, and the same open path.
+    const replyFixture=()=>{F.reply=true;F.replies=[];F.subs=[];F.gold=null;};
+    // The desktop viewer's reply view lives in the page AROUND the frame (its own replyView reads globalThis.parent).
+    const desktopReply=()=>{window.opcReply={configure(){},open:spec=>{F.replies.push(spec);return true},waiting:key=>F.gold===key,
+      subscribe:fn=>{F.subs.push(fn);return()=>{};}};};
+    const bottomReply=async(name,d)=>{
+      const of=(row,selector)=>row?.querySelector(selector),shown=n=>!!n&&!n.hidden,answer=row=>/ answer\./.test(of(row,d.prose)?.textContent || '');
+      await scenario(name+' where',async()=>{
+        const rows=d.rows(),answers=rows.filter(answer),asked=rows.filter(row=>(of(row,d.prose)?.textContent||'').includes('Dan asks about'));
+        const rooms=answers.map(row=>of(row,d.room));
+        check(name+': every assistant reply carries the head\'s ↩ again at its end, the ● staying its right-hand neighbour in one room, and never on his own message ('+answers.length+' replies, '+asked.length+' of his messages)',
+          answers.length===10&&asked.length>0&&rooms.every(room=>!!room&&room.contains(of(answers[rooms.indexOf(room)],d.reply)))&&
+          answers.every(row=>shown(of(row,d.head))&&shown(of(row,d.reply))&&of(row,d.prose).contains(of(row,d.room))&&
+            of(row,d.room).lastElementChild===of(row,d.end)&&of(row,d.end).previousElementSibling===of(row,d.reply))&&
+          asked.every(row=>!shown(of(row,d.reply))&&shown(of(row,d.head))));
+      });
+      await scenario(name+' endings',async()=>{
+        const fits=word=>{const row=d.rowOf(word),r=of(row,d.room),dot=of(row,d.end),reply=of(row,d.reply),prose=of(row,d.prose),host=r.parentNode;
+          const h=row.getBoundingClientRect().height,rects=textRects(d.w,prose),last=rects.at(-1),g=glyph(d.w,reply),c=glyph(d.w,dot),base=without(d.w,row,r,prose);
+          return {word,host:host.tagName,grew:+(h-base.h).toFixed(2),rewrapped:!base.last||Math.abs(base.last.right-last.right)>.5||Math.abs(base.last.top-last.top)>.5,
+            line:Math.abs(mid(g)-mid(last))<=4&&Math.abs(mid(c)-mid(last))<=4,left:g.right<=c.left+.5,
+            clear:rects.every(x=>!overlap(x,g)&&!overlap(x,c)),edge:+(host.getBoundingClientRect().right-c.right).toFixed(1)};};
+        const out=['Para','List','Head','Quote'].map(w=>fits(w));
+        check(name+': after a paragraph, a list item, a heading and a quote the ↩ and the ● sit together on the last line at its right edge, ↩ left of the ●, over no text; the reply no taller, no line rewrapped '+JSON.stringify(out),
+          out.map(k=>k.host).join()==='P,LI,H2,P'&&out.every(k=>Math.abs(k.grew)<.5&&!k.rewrapped&&k.line&&k.left&&k.clear&&Math.abs(k.edge)<=3));
+      });
+      await scenario(name+' blocks',async()=>{
+        const blocks=['Code','Table'].map(word=>{const row=d.rowOf(word),r=of(row,d.room),dot=of(row,d.end),reply=of(row,d.reply),prose=of(row,d.prose);
+          const block=prose.querySelector(word==='Code'?'pre':'table'),h=row.getBoundingClientRect().height,base=without(d.w,row,r,prose),g=glyph(d.w,reply),c=glyph(d.w,dot);
+          const b=block.getBoundingClientRect(),rr=row.getBoundingClientRect(),lh=parseFloat(d.w.getComputedStyle(prose).lineHeight);
+          return {word,grew:+(h-base.h).toFixed(2),lh,own:r.classList.contains(d.block)&&r.parentNode===prose&&prose.lastChild===r,
+            outside:!dot.closest('pre, table, .code-wrap')&&!reply.closest('pre, table, .code-wrap'),
+            below:g.top>=b.bottom-.5&&c.top>=b.bottom-.5&&g.bottom<=rr.bottom&&c.bottom<=rr.bottom,left:g.right<=c.left+.5,edge:+(prose.getBoundingClientRect().right-c.right).toFixed(1)};});
+        check(name+': after a closing code block or table the ↩ and the ● have a line of their own below it at the right, outside its scroll area; the reply one line taller at most '+JSON.stringify(blocks),
+          blocks.every(k=>k.own&&k.outside&&k.below&&k.left&&Math.abs(k.edge)<=3&&k.grew>0&&k.grew<=k.lh+1));
+      });
+      await scenario(name+' edge',async()=>{
+      // The last line already at the right edge: the reply narrowed a pixel at a time until its room no longer fits there.
+        const row=d.rowOf('Edge'),r=of(row,d.room),dot=of(row,d.end),reply=of(row,d.reply),prose=of(row,d.prose),host=r.parentNode,roomWidth=r.getBoundingClientRect().width;
+        let width=Math.floor(row.getBoundingClientRect().width),wrapped=false;
+        for(let i=0;i<200&&!wrapped;i++){row.style.width=(width-=5)+'px';wrapped=r.getBoundingClientRect().top>textRects(d.w,prose).at(-1).bottom;}
+        const h=row.getBoundingClientRect().height,base=without(d.w,row,r,prose),rects=textRects(d.w,prose),last=rects.at(-1),g=glyph(d.w,reply),c=glyph(d.w,dot);
+        const free=+(host.getBoundingClientRect().right-base.last.right).toFixed(1),lh=parseFloat(d.w.getComputedStyle(host).lineHeight),edge=host.getBoundingClientRect().right-c.right;
+        row.style.width='';
+        check(name+': a reply whose last line runs to the right edge ('+free+' px free there, the room '+roomWidth+'): the ↩ and the ● take a line of their own at the right over no text, the reply one line taller ('+(h-base.h).toFixed(2)+', a line '+lh+'), no line above rewrapped',
+          wrapped&&free<roomWidth&&Math.abs(h-base.h-lh)<=1&&rects.every(x=>!overlap(x,g)&&!overlap(x,c))&&g.top>=last.bottom-1&&c.top>=last.bottom-1&&
+          Math.abs(edge)<=3&&g.right<=c.left+.5&&Math.abs(base.last.right-last.right)<.5&&Math.abs(base.last.top-last.top)<.5);
+      });
+      await scenario(name+' opens',async()=>{
+        const row=d.rowOf('Para'),key=d.keyOf('Para'),run=async node=>{F.replies.length=0;node.click();await sleep(40);return F.replies.map(s=>({key:s.star?.key,who:s.who,text:s.text}));};
+        const fromEnd=await run(of(row,d.reply)),fromHead=await run(of(row,d.head));
+        check(name+': the ↩ at the reply\'s end opens exactly the head\'s: that turn\'s key and ref, assistant, the whole text, one open each '+JSON.stringify({fromEnd:fromEnd.map(x=>x.key),fromHead:fromHead.map(x=>x.key)}),
+          fromEnd.length===1&&fromHead.length===1&&fromEnd[0].key===key&&fromEnd[0].who==='assistant'&&fromEnd[0].text===ENDINGS.Para&&JSON.stringify(fromEnd)===JSON.stringify(fromHead));
+      });
+      await scenario(name+' gold',async()=>{
+        const row=d.rowOf('List'),key=d.keyOf('List'),reply=of(row,d.reply),head=of(row,d.head);
+        F.gold=key;for(const fn of F.subs)fn();await sleep(20);
+        const lit=reply.dataset.waiting==='true'&&head.dataset.waiting==='true'&&d.w.getComputedStyle(reply).color===d.gold;
+        F.gold=null;for(const fn of F.subs)fn();await sleep(20);
+        check(name+': a reply waiting on that turn lights the same gold ↩ at its end as at its head, and clears with it',
+          lit&&reply.dataset.waiting==='false'&&head.dataset.waiting==='false');
+      });
+      check(name+': no error ['+F.errors.join('; ')+']',F.errors.length===0);
+    };
+    await scenario('phone R',async()=>{
+      const C=endings();replyFixture();await blank();const p=await phone();await p.ready();
+      await until(()=>p.has('Edge answer')&&p.rounds().total===7,'phone endings',400);await sleep(60);
+      await bottomReply('phone R',{w:p.w,rows:()=>[...p.el('messages').querySelectorAll('.m-row')],rowOf:word=>p.rowOf(word+' answer'),keyOf:word=>C.keyOf(word),
+        head:'.m-head .m-reply',reply:'.m-reply-end',end:'.m-read-end',room:'.m-read-room',prose:'.m-prose',block:'m-read-block',gold:'rgb(255, 215, 94)'});
+    });
+    await scenario('desktop R',async()=>{
+      const C=endings();replyFixture();desktopReply();await blank();const q=await desktop();await q.open('s1','Edge answer');
+      await until(()=>q.drounds().total===7,'desktop endings',400);await sleep(60);
+      await bottomReply('desktop R',{w:q.dw,rows:()=>[...q.de('history-events').querySelectorAll('.history-event')],rowOf:word=>q.drow(word+' answer'),keyOf:word=>C.keyOf(word),
+        head:'.event-label .event-reply',reply:'.event-reply-end',end:'.event-read-end',room:'.event-read-room',prose:'.event-prose',block:'event-read-block',gold:'rgb(232, 189, 88)'});
+      // Where the round has no circle at all (a Conductor's conversation keeps no round marks): its ↩ at the end stands alone
+      // at the right edge of the last line, in the same room, and that room is the ●'s alone no longer.
+      await q.open('s2','Wtwo answer');await sleep(80);
+      const row=q.drow('Wtwo answer'),r=row?.querySelector('.event-read-room'),reply=row?.querySelector('.event-reply-end'),dot=row?.querySelector('.event-read-end'),prose=row?.querySelector('.event-prose');
+      const g=reply&&glyph(q.dw,reply),rects=textRects(q.dw,prose),last=rects.at(-1);
+      check('desktop R: where a reply has no ● (a Conductor\'s conversation) its ↩ at the end stands alone at the right edge of the last line, over no text, and no ● is made',
+        !!reply&&!reply.hidden&&!!r&&r.dataset.read==='false'&&r.dataset.reply==='true'&&!(dot&&!dot.hidden)&&
+        !!g&&q.dw.getComputedStyle(reply).right==='-6px'&&Math.abs(mid(g)-mid(last))<=4&&rects.every(x=>!overlap(x,g))&&Math.abs(prose.getBoundingClientRect().right-g.right)<=4);
+    });
+
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
