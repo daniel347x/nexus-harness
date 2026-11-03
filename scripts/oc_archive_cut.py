@@ -14,6 +14,7 @@ import tempfile
 
 import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
+from oc_archive_inventory import inventory_row
 
 
 HANDLE_RE = re.compile(r"\[ap:[A-Z0-9]+\]|(?<![\w-])(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{8})(?![\w-])", re.I)
@@ -53,11 +54,18 @@ def is_unit(row):
     return bool(re.match(r"^(?:📁\s*)?(?:(?:Unit|Session|Waypoint)(?:\s|·|$)|[SU]\d+\b)", title(row)))
 
 
+# @beacon[
+#   id=oc-archive-cut@plan_cut,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Plans whole-record cuts from inventory rows; unread note evidence retains its candidate while the live inventory route is upgraded.,
+# ]
 def plan_cut(root, rows, interface, state, finished=False):
-    """Pure two-level plan: whole records only; an open root scope never moves.
+    """Pure inventory-row plan; unread note evidence keeps the whole candidate.
 
     finished: a program with no Conductor left to write keep_writable (done, stopped or sealed) is cut as
     if its list were written now and empty, so only the fixtures and any open scope stay."""
+    rows = [inventory_row(r, i) for i, r in enumerate(rows) if r.get("in_program", True) and (r.get("id") or r.get("uuid")) != root["uuid"]]
     keep = state.get("keep_writable") or {}
     if not keep.get("written"):
         if not finished:
@@ -108,6 +116,8 @@ def plan_cut(root, rows, interface, state, finished=False):
     newest = max(sessions, key=lambda r: int(r.get("number") or 0), default={})
     mark_handles(newest.get("briefs"), "Brief")
     for row in rows:
+        if row["note"] is None:
+            mark(row, "note_not_read")
         tags = row.get("tags") or re.findall(r"#[\w-]+", row.get("name", ""))
         if any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
             mark(row, "fixture")
@@ -132,10 +142,14 @@ def plan_cut(root, rows, interface, state, finished=False):
         ):
             mark(row, "open scope, no accepted FINAL")
 
-    def subtree(row):
+    def subtree(row, seen=None):
+        seen = set() if seen is None else seen
+        if row["uuid"] in seen:
+            return
+        seen.add(row["uuid"])
         yield row
         for child in children[row["uuid"]]:
-            yield from subtree(child)
+            yield from subtree(child, seen)
 
     def entry(row, level):
         members = list(subtree(row))
@@ -143,9 +157,7 @@ def plan_cut(root, rows, interface, state, finished=False):
         for member in members:
             for reason in reasons[member["uuid"]]:
                 witnesses.setdefault(reason, member)
-        size = row.get("subtree_bytes")
-        if size is None:
-            size = sum(r.get("self_bytes") or 0 for r in members)
+        size = sum(r["self_bytes"] for r in members)
         held = [reason if witness["uuid"] == row["uuid"] else f"holds {reason}: {label(witness)}"
                 for reason, witness in witnesses.items()]
         return {"row": row, "level": level, "nodes": len(members), "bytes": size, "reasons": held}

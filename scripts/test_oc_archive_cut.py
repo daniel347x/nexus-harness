@@ -13,7 +13,7 @@ import oc_archive_cut as A
 def row(n, name, parent="root", ap=None, **kw):
     return {"uuid": f"{n:08x}-1111-2222-3333-444444444444", "parent_id": parent,
             "name": name, "ap_id": ap, "tags": [], "self_bytes": 10, "created_at": 1,
-            "modified_at": 1, **kw}
+            "modified_at": 1, "note": "", **kw}
 
 
 class ArchiveCut(unittest.TestCase):
@@ -63,7 +63,7 @@ class ArchiveCut(unittest.TestCase):
                 A.plan_cut(root, rows, {}, missing)
 
     def test_standing_inputs_active_inflight_and_warnings(self):
-        rows = [row(1, "📁 closed audit", subtree_bytes=2 * 1024 * 1024), row(2, "deep", f"{1:08x}-1111-2222-3333-444444444444", ap="[ap:DEEP]"),
+        rows = [row(1, "📁 closed audit", note="x" * (2 * 1024 * 1024)), row(2, "deep", f"{1:08x}-1111-2222-3333-444444444444", ap="[ap:DEEP]"),
                 row(3, "SkyView", ap="[ap:SKY]"), row(4, "MasterSpec", ap="[ap:MASTER]"),
                 row(5, "📨 Brief · standing"), row(6, "📨 Brief · current", ap="[ap:BRIEF]"),
                 row(7, "active", ap="[ap:ACTIVE]"), row(8, "📒 Ledger", tags=["#prog-ledger"])]
