@@ -100,12 +100,12 @@ def test_a_manager_is_refused_on_both_backends(claude, capsys, monkeypatch):
     assert code == 4 and "Manager conversation" in out
 
 
-def test_opencode_answer_is_the_first_completed_reply_after_the_question_even_fused(claude, capsys, monkeypatch):
-    say = lambda mid, text, completed=True: {"id": mid, "type": "assistant", "content": [{"type": "text", "text": text}],
-                                             "time": {"created": 1, **({"completed": 2} if completed else {})},
-                                             "tokens": {"input": 10, "cache": {"read": 31_000, "write": 0}}}
-    history = [say("msg_a", "Earlier work."), {"id": "msg_Q", "type": "user", "text": "q"},
-               say("msg_b", "17 × 23 =", completed=False), say("msg_c", "17 × 23 = 391.\n\nJOB DONE")]
+def test_opencode_answer_is_the_first_finished_reply_after_the_question_even_fused(claude, capsys, monkeypatch):
+    say = lambda mid, text, **t: {"id": mid, "type": "assistant", "content": [{"type": "text", "text": text}],
+                                  "time": {"created": 1, **t}, "tokens": {"input": 10, "cache": {"read": 31_000, "write": 0}}}
+    # Final text = its model output has finished (`streamed`), not the step's `completed`, which waits on its command.
+    history = [say("msg_a", "Earlier work.", completed=2), {"id": "msg_Q", "type": "user", "text": "q"},
+               say("msg_b", "17 × 23 ="), say("msg_c", "17 × 23 = 391.\n\nJOB DONE", streamed=2)]
     monkeypatch.setattr(oc_ask, "oc_session", lambda sid: {"id": sid, "agent": "quick-ds41-flash", "title": "probe",
                                                            "metadata": {"kind": "seat", "socket": "[ap:SOCK2]"}})
     monkeypatch.setattr(oc_ask, "oc_status", lambda: (True, {"ses_w": "busy"}))

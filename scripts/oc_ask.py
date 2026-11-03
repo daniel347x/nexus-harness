@@ -15,8 +15,9 @@
            delivery: taken at its next step boundary) and confirm_prompt.
   answer   the waiter rule: own turn → the result on the question's receipt (Claude) or the reply after it (OpenCode);
            mid-turn → the first reply after delivery. Claude mid-turn: the first assistant text in its transcript after
-           the receipt's delivered_at. OpenCode: the first completed assistant message with text after the question's
-           msg_ (an answer fused with the job's end comes whole).
+           the receipt's delivered_at. OpenCode: the first assistant message with text after the question's msg_ whose
+           model output has finished (time.streamed, else completed: never after the agent's next command), whole;
+           an answer fused with the job's end comes whole.
   print    one header line (who answered, its state, how long it took), the answer whole, one footer line. Above
            SPILL_BYTES the answer goes to a file under oc-scratch/ and the call prints its start and the path.
   exit     0 answered · 2 not yet (one re-wait line, `--wait-on ‹receipt | msg_…›`: the same question, never resent) ·
@@ -223,9 +224,11 @@ def send_opencode(sid: str, message: str) -> tuple[str, str, dict]:
 
 
 def opencode_answer(after: list[dict]) -> dict | None:
-    """The waiter rule on OpenCode: the first completed assistant message with text after the question, whole."""
-    return next((m for m in after if msg_type(m) == "assistant" and (m.get("time") or {}).get("completed")
-                 and msg_text(m).strip()), None)
+    """The waiter rule on OpenCode: the first assistant message after the question whose text is final, whole. Final =
+    its model output has finished (`time.streamed`), else the step is `completed`: a step that answers and then runs a
+    command is completed only when that command returns, so waiting for `completed` would wait on the agent's job."""
+    return next((m for m in after if msg_type(m) == "assistant" and msg_text(m).strip()
+                 and ((m.get("time") or {}).get("streamed") or (m.get("time") or {}).get("completed"))), None)
 
 
 def opencode_after(sid: str, mid: str) -> tuple[list[dict] | None, list[dict]]:
@@ -262,13 +265,14 @@ def wait_opencode(sid: str, mid: str, *, deadline: float, clock=time.monotonic,
             if answer:
                 return "answered", msg_text(answer).strip(), answer
             last = after[-1] if after else None
-            closed = bool(last and msg_type(last) == "assistant"
-                          and ((last.get("time") or {}).get("completed") or msg_error(last)))
+            closed = bool(last and (msg_type(last) == "idle"    # OpenCode's end-of-turn marker
+                                    or msg_type(last) == "assistant"
+                                    and ((last.get("time") or {}).get("completed") or msg_error(last))))
             ok, status = oc_status() if closed else (False, {})
             ended = ended + 1 if closed and ok and sid not in status else 0
             if ended >= 2:
-                return "attention", ("its turn ended with no reply in chat"
-                                     + (f" ({msg_error(last)[:200]})" if msg_error(last) else "")), None
+                error = next((msg_error(m) for m in reversed(after) if msg_error(m)), "")
+                return "attention", ("its turn ended with no reply in chat" + (f" ({error[:200]})" if error else "")), None
         if clock() >= deadline:
             if gap:
                 return "unknown", f"the question was sent, but the OpenCode server does not answer ({gap})", None
@@ -350,7 +354,8 @@ def ask(a: argparse.Namespace) -> int:
         else:
             mid, state, record, notes = send_claude(host, sid, compose(question), deadline=deadline)
         verdict, text = wait_claude(host, sid, mid, deadline=deadline)
-        who = f"{sid} · {oc_claude.describe(record)}"
+        title = str((record.get("labels") or {}).get("title") or "")
+        who = f"{sid} · {oc_claude.describe(record)}" + (f" · {title[:60]}" if title else "")
         socket = named_socket or record.get("socket")
         context = (lambda: oc_claude.context_of(sid, host=host)["line"].split(" · measured")[0])
         answer_msg = None
@@ -361,8 +366,8 @@ def ask(a: argparse.Namespace) -> int:
         else:
             mid, state, session = send_opencode(sid, compose(question))
         verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline)
-        who = (f"{sid} · {session.get('agent') or '?'} · {model_ref_str(session.get('model'))}"
-               + (f" · {session['title'][:60]}" if session.get("title") else ""))
+        who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
+                                              (session.get("title") or "")[:60]) if bit)
         socket = named_socket or oc_steer.seat_socket(session)
         tokens = msg_tokens(answer_msg) if answer_msg else {}
         used = (tokens.get("input", 0) + tokens.get("cache", {}).get("read", 0)
