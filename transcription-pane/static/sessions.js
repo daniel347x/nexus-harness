@@ -5136,14 +5136,16 @@
     function paintRead(row) {
       const dot=row?.read;if(!dot)return;
       const entry=row.node.classList.contains('turn-final') && typeof row.starData?.key==='string'?state.readKeys?.get(row.starData.key):null;
-      const on=!!entry;
+      const on=!!entry,before=row.readOn;
       const title=entry?.read?'Read: click to mark this round unread':'Unread: click to mark this round read';
       for(const each of row.readEnd?[dot,row.readEnd]:[dot]) {
         if(each.hidden===on)each.hidden=!on;if(!on)continue;
         text(each,entry.read?'○':'●');each.dataset.read=String(entry.read);each.setAttribute('aria-pressed',String(entry.read));
         if(each.title!==title){each.title=title;each.setAttribute('aria-label',title);}
       }
-      placeReadEnd(row);
+      row.readOn=on;
+      // The room moves only when this circle's own state changed (or a re-render replaced it), never on every recount.
+      if(before!==on || !row.readRoom?.isConnected)placeReadEnd(row);
     }
     // @beacon[
     //   id=opc-pane@desktopPlaceReadEnd,

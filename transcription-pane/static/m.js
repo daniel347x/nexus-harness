@@ -1703,14 +1703,16 @@ const phoneManager = (() => {
   function paintRead(row) {
     const dot=row?.read; if (!dot) return;
     const key=row.event?.star?.key, entry=row.kind === 'm-final' && typeof key === 'string' ? state.readKeys?.get(key) : null;
-    const on=!!entry;
+    const on=!!entry, before=row.readOn;
     const title=entry?.read ? 'Read: tap to mark this round unread' : 'Unread: tap to mark this round read';
     for (const each of [dot,row.readEnd]) {
       if (each.hidden === on) each.hidden=!on; if (!on) continue;
       text(each,entry.read ? '○' : '●'); each.dataset.read=String(entry.read); each.setAttribute('aria-pressed',String(entry.read));
       if (each.title !== title) { each.title=title; each.setAttribute('aria-label',title); }
     }
-    placeReadEnd(row);
+    row.readOn=on;
+    // The room is placed only when this circle's own state changed (or a re-render dropped it), never on every recount.
+    if (before !== on || !row.readRoom?.isConnected) placeReadEnd(row);
   }
   // @beacon[
   //   id=opc-pane@phonePlaceReadEnd,
