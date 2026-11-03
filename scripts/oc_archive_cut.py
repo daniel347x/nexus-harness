@@ -7,17 +7,21 @@ import asyncio
 from collections import defaultdict
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import sys
 import tempfile
+import time
 
 import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
 from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, decode_record,
                                   handle_tokens, inventory_row, parent_cycles, subtree_ids, target_field)
 from oc_archive_inventory import inventory_from_snapshot
+from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
 from oc_archive_inventory import unix_time as timestamp
+SCRY_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/archive-implementation/u6/live")
 
 
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
@@ -395,24 +399,61 @@ async def peek(wf, handle, recursive=False):
 #   id=oc-archive-cut@read_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads today's live dock inventory configured Dock vocabulary and source-aware state handles; missing or malformed state is reported by the planner and unread notes stay until the scoped reader upgrade.,
+#   comment=Reads a validated complete scry terrain file by default after the measured in-band stall or an explicit uncapped in-band body; supplied Dock vocabulary and markers-off ancestry keep the whole reader tab-free with Q3 note-role history.,
 # ]
-async def read_program(wf, program):
-    """Legacy live transport retained for Leg 2; decode state without losing handles."""
-    _, note = await wf.read_note(program)
-    ancestry = await jcall(wf, "node", "ancestors", {"node_handle": program, "detail": "full", "metrics": False})
-    root = {**ancestry["rows"][-1], "uuid": ancestry["rows"][-1]["id"]}
-    parent = ancestry["rows"][-2]
-    inventory = await peek(wf, program, recursive=True)
-    config = json.loads(await wf.call("system", "config.get", {}))
-    rows = [inventory_row(r, i, config["anchor_dock_tags"]) for i, r in enumerate(inventory["rows"])]
-    state_row = next((r for r in rows if r["parent_id"] == root["uuid"] and title(r).startswith("⚙️ ConductorState")), None)
-    state_note = None
-    if state_row is not None:
-        _, state_note = await wf.read_note(state_row["uuid"])
-        state_row["note"] = state_note
-    state = decode_record(state_note, "conductor_state")
-    interface = (extract_yaml_block(note, "program_interface") or {}).get("program_interface") or {}
+async def read_program(wf, program, *, read_route="file", scry_dir=None):
+    """One complete cached scry, file transport by default; no tab/preview use.
+
+    File scry's terrain/original/Markdown/keystone artifacts are that existing
+    verb's ordinary side effects, not a new archive or backup protocol.
+    """
+    started = time.perf_counter()
+    params = {"root_handle":program,"allow_anchor_dock":True,"size_limit":0}
+    terrain = None
+    if read_route == "file":
+        directory = Path(scry_dir or os.environ.get("OC_ARCHIVE_CUT_SCRY_DIR") or SCRY_DIR)
+        directory.mkdir(parents=True,exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix="scry-",dir=directory))/"inventory.terrain.json"
+        # Public file mode requires a positive explicit max_nodes. This value is
+        # above any representable in-memory tree on this machine, not a quota.
+        params.update({"size_limit":sys.maxsize,"output_file":str(output)})
+    reply = await jcall(wf,"node","scry",params)
+    if read_route == "file":
+        terrain = json.loads(output.read_text(encoding="utf-8"))
+    inventory = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
+    del reply
+    root, rows = inventory["root"], inventory["rows"]
+    state_row = next((r for r in rows if r.get("parent_id") == root["id"] and decode_record(r["note"],"conductor_state") is not None),None)
+    state = decode_record(state_row["note"],"conductor_state") if state_row else None
+    interface = decode_record(root["note"],"program_interface") or {}
+    index, warnings = HandleIndex(rows), []
+    if not isinstance(state,dict) or "keep_writable" not in state:
+        for handle in history_locator_references(state):
+            if index.candidates(handle):
+                continue
+            try:
+                _, note = await wf.read_note(handle)
+                if not is_keep_history(note):
+                    continue
+                ancestry = await jcall(wf,"node","ancestors",{"node_handle":handle,"detail":"full","metrics":False,"markers":False})
+                raw = {**ancestry["rows"][-1],"note":note}
+                history = {**inventory_row(raw,len(rows),DOCK_TAGS),"in_program":False}
+                if history["id"] not in index.rows:
+                    rows.append(history)
+                    inventory["records"].append(raw)
+                    index = HandleIndex(rows)
+            except (ValueError,RuntimeError,KeyError) as error:
+                warnings.append(f"history_reference_unavailable: {handle}: {error}")
+    ancestry = await jcall(wf,"node","ancestors",{"node_handle":root["id"],"detail":"full","metrics":False,"markers":False})
+    parent = ancestry["rows"][-2] if len(ancestry["rows"]) > 1 else {"id":root.get("parent_id"),"name":""}
+    root["parent_id"] = ancestry["rows"][-1].get("parent_id",parent.get("id"))
+    inventory["records"][0]["parent_id"] = root["parent_id"]
+    root["_snapshot_records"] = inventory["records"]
+    root["_read_warnings"] = warnings
+    root["_read_seconds"] = time.perf_counter()-started
+    root["_read_route"] = read_route
+    root["_read_artifact"] = str(output) if read_route == "file" else None
+    root["_state_records"] = [{"id":state_row["id"],"name":state_row["name"]}] if state_row else []
     return root, parent, rows, interface, state
 
 
@@ -515,13 +556,34 @@ def print_next_calls(root, dock_id, name, number):
 async def run(args):
     if getattr(args, "snapshot", None):
         snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
-        plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or ["#wfy-ns", "#mealplan-docks"])
+        plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or DOCK_TAGS)
         print_plan(plan, args.list)
         print("OFFLINE DRY RUN: snapshot only; nothing written.")
         return 0
+    started = time.perf_counter()
     async with Workflowy() as wf:
-        root, parent, rows, interface, state = await read_program(wf, args.program)
+        read_options = {}
+        if getattr(args,"read_route","file") != "file":
+            read_options["read_route"] = args.read_route
+        if getattr(args,"scry_dir",None):
+            read_options["scry_dir"] = args.scry_dir
+        print(f"READ: node.scry ({getattr(args,'read_route','file')}), complete notes, supplied Dock vocabulary; no tab required",flush=True)
+        root, parent, rows, interface, state = await read_program(wf, args.program,**read_options)
+        first_read = time.perf_counter()-started
         plan = plan_cut(root, rows, interface, state, finished=args.finished)
+        plan["warnings"] = root.get("_read_warnings",[])+plan["warnings"]
+        plan["state_records"] = root.get("_state_records",[])
+        plan["read_route"] = root.get("_read_route","file")
+        plan["read_artifact"] = root.get("_read_artifact")
+        plan["timings"] = {"first_read_seconds":first_read,"full_plan_seconds":time.perf_counter()-started,
+                           "reader_seconds":root.get("_read_seconds")}
+        print("TIMING: " + json.dumps(plan["timings"]),flush=True)
+        if getattr(args,"inventory_out",None):
+            frozen = {"snapshot_timestamp":datetime.now(timezone.utc).isoformat(),"inventory_complete":True,
+                      "nodes_export":{"nodes":root["_snapshot_records"]}}
+            Path(args.inventory_out).write_text(json.dumps(frozen,ensure_ascii=False),encoding="utf-8")
+        if getattr(args,"plan_out",None):
+            Path(args.plan_out).write_text(json.dumps(plan_manifest(plan),ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
         print_plan(plan, args.list)
         if args.move_root_to:
             print(f"THEN: move the slimmed root {label(root)} from {title(parent)} to the bottom of {args.move_root_to}; "
@@ -537,11 +599,20 @@ async def run(args):
     return 0
 
 
+def plan_manifest(plan):
+    """Evidence JSON without duplicating note bodies or frozen source records."""
+    result = {k:v for k,v in plan.items() if k not in ("program","working","stays")}
+    for key in ("program","working","stays"):
+        result[key] = [{**{k:v for k,v in e.items() if k != "row"},
+                        "row":{k:e["row"].get(k) for k in ("id","uuid","name","parent_id","created_at","modified_at","completed","self_bytes")}} for e in plan[key]]
+    return result
+
+
 # @beacon[
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews maximal closed-piece cuts from inventory rows or an offline snapshot; hard keeps and live scope extents win over local close lineages; --apply rechecks each sequential governed move without exporting deleting or editing state and --finished ignores frozen writer and scope words.,
+#   comment=Previews closed-piece cuts from uncapped validated tab-free scry or offline rows; optional frozen inventory and compact plan evidence share the same planner; --apply rechecks governed moves without exporting deleting or editing state.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -550,6 +621,10 @@ def main(argv=None):
     source.add_argument("--apply", action="store_true", help="move the planned subtrees (default: dry run)")
     source.add_argument("--snapshot", metavar="FILE", help="offline dry run from a frozen nodes-export snapshot; no daemon connection")
     parser.add_argument("--dock-tags", action="append", help="offline Dock base vocabulary (repeatable); defaults to wfy-ns and mealplan-docks")
+    parser.add_argument("--inventory-out",metavar="FILE",help="save the exact complete live inventory as an offline snapshot")
+    parser.add_argument("--plan-out",metavar="FILE",help="save compact dry-run plan evidence without note bodies")
+    parser.add_argument("--read-route",choices=("file","inband"),default="file",help="live scry transport (default file; inband is an explicit diagnostic alternative)")
+    parser.add_argument("--scry-dir",help="live file transport artifacts; default OC_ARCHIVE_CUT_SCRY_DIR or this installation's scratch directory")
     parser.add_argument("--list", action="store_true", help="list every Working-notes title to move")
     parser.add_argument("--move-root-to", metavar="HANDLE",
                         help="after the cut, move the slimmed program root under this node (e.g. the current Manager "

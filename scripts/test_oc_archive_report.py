@@ -44,23 +44,23 @@ def test_offline_snapshot_entrypoint_does_not_construct_live_client(tmp_path):
     assert A.plan_from_snapshot(snapshot, "[ap:ROOT]", ["#wfy-ns"])["state_records"][0]["id"] == "s"
 
 
-def test_legacy_live_inventory_unread_notes_and_malformed_state_report_without_refusal():
+def test_tab_free_live_inventory_and_malformed_state_report_without_refusal():
     class WF:
         async def read_note(self, handle):
-            return ("name", "conductor_state:\n  broken: [") if handle == "state" else ("name", "")
+            raise AssertionError("notes are already in the complete scry")
 
         async def call(self, family, verb, params):
             if verb == "ancestors":
+                assert params["markers"] is False
                 return json.dumps({"success": True, "rows": [{"id": "parent"}, {"id": "root", "name": "Program"}]})
-            if verb == "dock.peek":
-                assert params["include_completed"] is True
-                return json.dumps({"success": True, "rows": [{"id": "state", "parent_id": "root", "name": "⚙️ ConductorState"},
-                                                               {"id": "dock", "parent_id": "root", "name": "Workbench #custom--local"}]})
-            assert (family, verb) == ("system", "config.get")
-            return json.dumps({"anchor_dock_tags": ["#custom"]})
-    root, parent, rows, interface, state = asyncio.run(A.read_program(WF(), "root"))
-    assert rows[1]["is_dock"] and rows[1]["note"] is None
+            assert (family,verb) == ("node","scry")
+            assert params == {"root_handle":"root","size_limit":0,"allow_anchor_dock":True}
+            child = {"id":"dock","parent_id":"root","name":"Workbench #mealplan-docks--local","note":"", "children":[],"children_status":"complete"}
+            return json.dumps({"success":True,"root":{"id":"root","name":"Program","note":"conductor_state:\n  broken: [","parent_id":"parent"},
+                               "children":[child],"node_count":2,"export_root_children_status":"complete"})
+    root, parent, rows, interface, state = asyncio.run(A.read_program(WF(), "root",read_route="inband"))
+    assert rows[1]["is_dock"] and rows[1]["note"] == ""
     output = A.plan_cut(root, rows, interface, state)
     assert output["program"] == []
     assert "conductor_state_missing_or_malformed" in output["warnings"]
-    assert any("note_not_read" in e["reasons"] for e in output["stays"])
+    assert root["completed"] is None and root["modified_at"] is None

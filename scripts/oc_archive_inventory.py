@@ -20,6 +20,11 @@ REFERENCE_RE = re.compile(r"\[ap:[a-z0-9]+\]|(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9]{4
 HANDLE_RE = re.compile(r"\[ap:[a-z0-9]+\]|\[[a-z0-9]{3,}\]|ap:[a-z0-9]{3,}|(?<![\w-])[a-f0-9]{8,}(?:-[a-f0-9]+)*(?![\w-])", re.I)
 TARGET_FIELDS = {"socket", "target", "targets", "target_handle", "target_handles", "region", "regions",
                  "write_region", "write_regions", "declared_write_region", "declared_write_regions"}
+DOCK_TAGS = ("#wfy-ns", "#mealplan-docks")
+
+
+class InventoryIncomplete(ValueError):
+    """Observed incomplete source evidence; no plan may consume this inventory."""
 
 
 def target_field(key):
@@ -224,8 +229,8 @@ def inventory_row(record, order=0, dock_tags=()):
     ap = AP_RE.match(name)
     trailing = re.search(r"(?:\s+#[\w-]+)+\s*$", name)
     tags = trailing.group().split() if trailing else []
-    # Old dock.peek rows have a separate identity/tags column. The new interface
-    # derives both from full name, while accepting that old transport until U6/2.
+    # Full source names own identity/tags; separate columns remain compatible
+    # with callers of the original row interface.
     ap_id = f"[ap:{ap[1].upper()}]" if ap else record.get("ap_id")
     if not tags:
         tags = record.get("tags") or []
@@ -241,9 +246,102 @@ def inventory_row(record, order=0, dock_tags=()):
             "title": ordinary, "ap_id": ap_id, "tags": tags, "note": note,
             "created_at": unix_time(record.get("created_at", record.get("createdAt"))),
             "modified_at": unix_time(record.get("modified_at", record.get("modifiedAt"))),
-            "completed": bool(record.get("completed") or record.get("completedAt")),
+            "completed": None if record.get("_root_metadata_missing") else bool(record.get("completed") or record.get("completedAt")),
             "order": record.get("order", order), "is_dock": bool(record.get("is_dock") or is_dock),
             "self_bytes": len(name.encode("utf-8")) + len((note or "").encode("utf-8"))}
+
+
+# @beacon[
+#   id=oc-archive-cut@inventory_from_scry,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Validates an uncapped complete scry body then projects raw root and ordered descendants through the shared row interface; rejects truncation missing notes duplicate IDs and count mismatches without using preview text.,
+# ]
+def inventory_from_scry(reply, dock_tags=DOCK_TAGS, terrain=None):
+    """Pure tab-free scry adapter; incomplete records never reach the planner.
+
+    Root timestamps/completion/priority remain None; descendant fields are
+    retained and sibling order comes from children, never preview_tree.
+    """
+    original_ids = None
+    if isinstance(reply,dict) and reply.get("mode") == "file":
+        if not isinstance(terrain,dict):
+            raise InventoryIncomplete("inventory_incomplete: missing scry terrain")
+        original_ids = terrain.get("original_ids_seen")
+        reply = {"root":{"id":terrain.get("export_root_id"),"name":terrain.get("export_root_name"),
+                         "note":terrain.get("export_root_note"),"parent_id":None},
+                 "children":terrain.get("nodes"),"node_count":reply.get("node_count"),
+                 "export_root_children_status":terrain.get("export_root_children_status")}
+    issues, records, rows, seen = [], [], [], set()
+    if not isinstance(reply, dict) or not isinstance(reply.get("root"), dict):
+        raise InventoryIncomplete("inventory_incomplete: missing scry root")
+    status = reply.get("export_root_children_status")
+    if status != "complete":
+        issues.append(f"root children_status={status!r}")
+    stack = [(reply["root"], reply.get("children"), None, None, True)]
+    while stack:
+        raw, children, parent, sibling, is_root = stack.pop()
+        if not isinstance(raw, dict):
+            issues.append(f"non-record child under {parent}")
+            continue
+        identifier = raw.get("id")
+        if not isinstance(identifier, str) or not identifier:
+            issues.append(f"missing identity under {parent}")
+            continue
+        if identifier in seen:
+            issues.append(f"duplicate_id: {identifier}")
+            continue
+        seen.add(identifier)
+        if not isinstance(raw.get("note"), str):
+            issues.append(f"{identifier}: note_not_read ({type(raw.get('note')).__name__})")
+        if not is_root and raw.get("children_status") != "complete":
+            issues.append(f"{identifier}: children_status={raw.get('children_status')!r}")
+        if not is_root and raw.get("parent_id") != parent:
+            issues.append(f"{identifier}: parent mismatch {raw.get('parent_id')!r} != {parent!r}")
+        if not isinstance(children, list):
+            issues.append(f"{identifier}: children not a list")
+            children = []
+        record = {k:v for k,v in raw.items() if k != "children"}
+        if is_root:
+            record.update({"_root_metadata_missing":True,"created_at":None,"modified_at":None,
+                           "completed":None,"priority":None})
+        records.append(record)
+        if isinstance(record.get("note"), str):
+            rows.append({**inventory_row(record,len(rows),dock_tags),"sibling_order":sibling,"in_program":True})
+        stack.extend((child,child.get("children") if isinstance(child,dict) else None,identifier,n,False)
+                     for n,child in reversed(list(enumerate(children))))
+    for field in ("node_count","total_nodes","total_node_count"):
+        if field not in reply:
+            if field == "node_count":
+                issues.append("node_count missing")
+            continue
+        expected = reply[field]
+        if not isinstance(expected,int) or isinstance(expected,bool) or expected != len(seen):
+            issues.append(f"{field} mismatch: stated {expected!r}, unique flattened {len(seen)}")
+    if original_ids is not None and (not isinstance(original_ids,list) or len(original_ids) != len(set(original_ids)) or set(original_ids) != seen):
+        issues.append("original_ids_seen mismatch or duplicates")
+    if issues:
+        raise InventoryIncomplete("inventory_incomplete: " + "; ".join(issues))
+    return {"root":rows[0],"rows":rows,"records":records,"warnings":[],"node_count":len(rows)}
+
+
+def history_locator_references(state):
+    """Only history/prune locator values need external record-role reads.
+
+    Inside the inventory the decoder can cheaply test all state references.
+    Outside it, unrelated dispatch/role citations must not become per-node GETs.
+    """
+    if isinstance(state,dict):
+        found = []
+        for key,value in state.items():
+            if re.search(r"history|prun",str(key),re.I) or isinstance(value,str) and re.search(r"history|prun|archived?",value,re.I):
+                found.extend(history_references(value))
+            elif isinstance(value,(dict,list)):
+                found.extend(history_locator_references(value))
+        return list(dict.fromkeys(found))
+    if isinstance(state,list):
+        return list(dict.fromkeys(h for value in state for h in history_locator_references(value)))
+    return []
 
 
 def subtree_ids(identifier, children):
