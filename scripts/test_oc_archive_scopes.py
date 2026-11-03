@@ -185,3 +185,13 @@ def test_nested_maximal_nonoverlap_hard_keep_paths_and_resumed_projection():
     assert "done" in roots and "df" not in roots
     resumed = plan([r for r in rows if r["id"] not in moved(output)], active_scopes=["[ap:WAVE]", "[ap:OPENED]"])
     assert moved(resumed) == set()
+
+
+def test_root_fixture_tags_do_not_make_closed_wave_purpose_a_standing_fixture():
+    rows = [node("wave"), final("f", "wave"), node("purpose", parent="wave", name="[ap:PURPOSE] Purpose #prog-skyview--expand"),
+            node("sky", name="[ap:SKY] SkyView #prog-skyview--expand")]
+    output = plan(rows)
+    assert moved(output) == {"wave", "f", "purpose"}
+    assert "SkyView" in kept(output)["sky"]["reasons"]
+    output = plan(rows, keep_writable={"written": 2, "nodes": ["[ap:PURPOSE]"]})
+    assert moved(output) == set() and "keep_writable" in kept(output)["purpose"]["reasons"]

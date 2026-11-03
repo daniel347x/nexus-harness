@@ -213,9 +213,9 @@ def plan_cut(root, rows, interface, state, finished=False):
                 mark(identifier, "fixture")
             if title(row).startswith("📚 Doctrine pointers") or title(row) == WORKING:
                 mark(identifier, "placement_fixture", "connective")
-        if any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
+        if row.get("parent_id") == root_id and any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
             mark(identifier, "fixture")
-        if any(t.lstrip("#").split("--")[0] == "prog-skyview" for t in tags):
+        if row.get("parent_id") == root_id and any(t.lstrip("#").split("--")[0] == "prog-skyview" for t in tags):
             mark(identifier, "SkyView")
         if "Brief" in title(row) and re.search(r"\bstanding\b", title(row), re.I):
             mark(identifier, "Brief")
