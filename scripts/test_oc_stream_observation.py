@@ -672,3 +672,111 @@ def test_native_checkpoint_partial_line_and_failed_atomic_write_resume_from_last
     assert opened == [path] and sum(n for _, n in reads) == len(second)
     assert resumed.native_generations[(epoch, generation)]["state"] == "retired"
     assert not any(c.startswith("native_file_") for c in resumed.health["coverage"])
+
+
+@pytest.mark.parametrize("prior_failure", ["removed_while_down", "removed_while_running", "reader_error", "replaced"])
+def test_restart_drops_prior_io_qualifications_and_missing_cursors_across_two_restarts(monkeypatch, tmp_path, prior_failure):
+    """WO-R2-1: restart recovery equals full read, for new and retained exact native attempts."""
+    import shutil
+    from oc_stream_status import observation_lines
+    now = 1_800_000_000_000
+    state, root = tmp_path / "proxy", tmp_path / "native"
+    old_epoch, old_gen, epoch, generation = (str(uuid.uuid4()) for _ in range(4))
+    store = ObservationStore(state, native_root=root, clock=lambda: now)
+    old_file, old_bytes = native_file(store, old_epoch, old_gen, [
+        {"type": "observation.generation.started", "observation_seq": 1},
+        {"type": "observation.generation.retired", "observation_seq": 2}])
+    headers = metadata(epoch=epoch, generation=generation)
+    retained = exchange(store, headers, session="ses_retained", data=frame("response.output_item.added", item={
+        "id": "fc_retained_r2", "type": "function_call", "call_id": "call_retained_r2"}))
+    current_file, _ = native_file(store, epoch, generation, [
+        {"type": "observation.generation.started", "observation_seq": 1},
+        {**native(retained, "step.started", 1), "observation_seq": 2},
+        {**native(retained, "tool.input.started", 2, provider_call_id="call_retained_r2"), "observation_seq": 3}])
+    store._tail_native(); store._reduce(); store._persist()
+    assert row(store, retained)["native_step"] and row(store, retained)["unresolved"]
+    seq = 4
+    old_code = None
+    if prior_failure.startswith("removed"):
+        shutil.rmtree(old_file.parent)  # only this test's finished native epoch
+        if prior_failure == "removed_while_running":
+            store._tail_native(); store._reduce()
+            old_code = "native_file_missing"
+    elif prior_failure == "replaced":
+        replacement = old_file.with_suffix(".replacement")
+        replacement.write_bytes(old_bytes); replacement.replace(old_file)
+        store._tail_native(); store._reduce()
+        old_code = "native_file_replaced"
+    else:
+        native_file(store, epoch, generation, [{"type": "observation.generation.started", "observation_seq": seq}], append=True)
+        seq += 1
+        original = Path.open
+        def fail_read(path, *args, **kwargs):
+            if path == current_file and args and args[0] == "rb": raise PermissionError("injected transient native read")
+            return original(path, *args, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "open", fail_read)
+            store._tail_native()
+        store._tail_native(); store._reduce()
+        old_code = "native_reader_error"
+    if old_code:
+        assert old_code in store.health["coverage"], "OS-06 in-store stickiness is deliberately unchanged"
+    store._persist()
+    saved = json.loads(store.persist_path.read_text())
+    # Load even a checkpoint produced by the earlier implementation, not only new writes.
+    if old_code:
+        saved["native_checkpoint"]["coverage"].append(old_code)
+        store.persist_path.write_text(json.dumps(saved))
+    native_file(store, epoch, generation, [{**native(retained, "step.streamed", 3), "observation_seq": seq}], append=True)
+    seq += 1
+    resumed = ObservationStore(state, native_root=root, clock=lambda: now)
+    resumed._load(); resumed._tail_native(); resumed._reduce()
+    assert not any(c in resumed.health["coverage"] for c in ("native_file_missing", "native_file_replaced", "native_reader_error"))
+    assert not resumed.snapshot()["streams"], "retained bound attempt resolves on its own later Streamed"
+    if prior_failure.startswith("removed"):
+        assert old_file not in resumed.native_files
+    # A projection-only full-read control uses the same exact native facts.
+    full = ObservationStore(tmp_path / "full", native_root=root, clock=lambda: now)
+    projection = json.loads(store.persist_path.read_text()); projection.pop("native_checkpoint")
+    full.state_dir.mkdir(); full.persist_path.write_text(json.dumps(projection))
+    full._load(); full._tail_native(); full._reduce()
+    assert full.snapshot()["streams"] == resumed.snapshot()["streams"]
+    for round_number, active in enumerate((resumed, None), 1):
+        if active is None:
+            active = ObservationStore(state, native_root=root, clock=lambda: now)
+            active._load(); active._tail_native(); active._reduce()
+        w = exchange(active, metadata(epoch=epoch, generation=generation), session="ses_fresh", data=frame(
+            "response.output_item.added", item={"id": f"fc_fresh_{round_number}", "type": "function_call", "call_id": f"call_fresh_{round_number}"}))
+        facts = [native(w, "step.started", 1, mid=f"msg_fresh_{round_number}", event_id=f"evt_fresh_start_{round_number}"),
+                 native(w, "tool.input.started", 2, mid=f"msg_fresh_{round_number}", event_id=f"evt_fresh_tool_{round_number}", provider_call_id=f"call_fresh_{round_number}"),
+                 native(w, "step.streamed", 3, mid=f"msg_fresh_{round_number}", event_id=f"evt_fresh_return_{round_number}")]
+        native_file(store, epoch, generation, [{**f, "observation_seq": seq + n} for n, f in enumerate(facts)], append=True)
+        seq += len(facts)
+        active._tail_native(); active._reduce()
+        fact = row(active, w)
+        assert fact["native_step"]["assistant_message_id"] == f"msg_fresh_{round_number}"
+        assert fact["native_attempt"]["start_event_id"] == f"evt_fresh_start_{round_number}"
+        assert fact["resolved_by"] == "native_provider_return" and not fact["unresolved"]
+        assert not any(line.startswith("relay ended") for line in observation_lines(active.snapshot("ses_fresh"), "ses_fresh"))
+        assert not any(c.startswith("native_file_") or c == "native_reader_error" for c in active.health["coverage"])
+        active._persist()
+        checkpoint = json.loads(active.persist_path.read_text())["native_checkpoint"]
+        if prior_failure.startswith("removed"):
+            assert not any(old_epoch in cursor["path"] for cursor in checkpoint["files"])
+
+
+def test_checkpoint_carries_only_byte_derived_native_file_codes_even_from_old_state(tmp_path):
+    """WO-R2-1 allowlist is enforced both when writing and when loading old checkpoints."""
+    store = ObservationStore(tmp_path / "proxy")
+    byte_codes = {"native_file_gap", "native_file_invalid"}
+    transient_codes = {"native_file_missing", "native_file_replaced", "native_reader_error"}
+    for code in byte_codes | transient_codes:
+        store._health_error(code)
+    store._persist()
+    data = json.loads(store.persist_path.read_text())
+    assert set(data["native_checkpoint"]["coverage"]) == byte_codes
+    data["native_checkpoint"]["coverage"] = sorted(byte_codes | transient_codes)
+    store.persist_path.write_text(json.dumps(data))
+    fresh = ObservationStore(tmp_path / "proxy"); fresh._load(); fresh._persist()
+    assert set(fresh.health["coverage"]) & (byte_codes | transient_codes) == byte_codes
+    assert set(json.loads(fresh.persist_path.read_text())["native_checkpoint"]["coverage"]) == byte_codes

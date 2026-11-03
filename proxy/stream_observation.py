@@ -371,7 +371,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Off-path Responses observation resolves outside routes at relay end and same-session execution ends across epochs; atomic native cursors plus needed reduced witnesses resume unread bytes in every epoch without deleting history or controlling work.,
+#   comment=Off-path Responses observation resumes every epoch from atomic cursors and needed witnesses; only byte-derived file gap/invalid codes cross restart and absent cursors are dropped; outside-route/session-end resolution never controls work.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -386,6 +386,9 @@ class ObservationStore:
     the unresolved projection. Restart reads only appended/new native bytes in
     every epoch (one full read if no usable checkpoint), with no age-based read
     filter and no native-file mutation. An old process may still append later.
+    Only byte-derived native file gap/invalid qualifications cross a restart.
+    Missing/replaced/read-error qualifications belong to the store that observes
+    them; vanished files' cursors are not restored in a fresh store.
     """
     def __init__(self, state_dir, usage_dir=None, native_root=None, *, clock=None, proxy_hash=None):
         self.state_dir = Path(state_dir)
@@ -786,7 +789,9 @@ class ObservationStore:
                 if row.get("unresolved") and row.get("exchange_id") and row.get("proxy_attempt"):
                     self.retained[(row["exchange_id"], row["proxy_attempt"])] = {
                         **row, "provider_phase": "unknown", "step_phase": "unknown",
-                        "coverage": sorted(set(row.get("coverage", [])) | {"proxy_restart", "native_generation_gap"})}
+                        "coverage": sorted((set(row.get("coverage", [])) - {
+                            "native_file_missing", "native_file_replaced", "native_reader_error"}) |
+                            {"proxy_restart", "native_generation_gap"})}
             checkpoint = data.get("native_checkpoint")
             if checkpoint and checkpoint.get("version") == 1 and checkpoint.get("root") == str(self.native_root):
                 # Validate all cursors before installing any: a corrupt checkpoint gets
@@ -806,9 +811,11 @@ class ObservationStore:
                 for epoch, generation, state in checkpoint["generations"]:
                     self.native_generations[(epoch, generation)] = state
                 for code in checkpoint["coverage"]:
-                    if code.startswith("native_file_") or code == "native_reader_error":
-                        self._health_error(code)  # retain existing qualifications; not F1 remediation
-                self.native_files = files
+                    if code in ("native_file_gap", "native_file_invalid"):
+                        self._health_error(code)  # evidence in skipped bytes, not a prior store's I/O state
+                # Absence at startup is not a disappearance observed by this store.
+                # Live disappearances still take the existing _tail_native path.
+                self.native_files = {path: cursor for path, cursor in files.items() if path.exists()}
                 self.health = {**self.health, "native_state": "observed" if self.native_generations else "unavailable"}
                 self.native_revision += 1
             self.health = {**self.health, "persistence_state": "retained"}
@@ -850,7 +857,7 @@ class ObservationStore:
                                 for path, cursor in self.native_files.items()],
                       "events": list(events.values()),
                       "generations": [[*key, state] for key, state in self.native_generations.items()],
-                      "coverage": [c for c in self.health["coverage"] if c.startswith("native_file_") or c == "native_reader_error"]}
+                      "coverage": [c for c in self.health["coverage"] if c in ("native_file_gap", "native_file_invalid")]}
         text = json.dumps({"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "streams": stable,
                            "native_checkpoint": checkpoint}, sort_keys=True)
         if text == self.last_persisted:
