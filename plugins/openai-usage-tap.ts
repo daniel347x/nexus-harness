@@ -1,185 +1,197 @@
 /**
- * openai-usage-tap.ts — OpenCode plugin: one log line per OpenAI model call on the ChatGPT plan, holding what
- * OpenAI itself reported for that call, above all its prompt-cache reads.
+ * openai-usage-tap.ts — request metadata and public-native scalar observation only.
  *
- * WHY. "Sign in with ChatGPT" calls go straight to api.openai.com. Nothing of ours sees them (the payload proxy
- * carries only the API-key providers), and OpenCode records zero cache reads for them. This plugin shows what the
- * API actually answered, so a zero can be told apart from a reporting gap.
+ * Plan calls use the payload proxy's /openai/v1 route. Its existing relay is the
+ * sole response reader and the off-path accounting owner of openai-usage.jsonl.
+ * This stable filename/ID replaces the old body tap through the normal overlay.
+ * No HTTP-body hook or adapter is installed here. Direct provider calls still
+ * work, without a proxy usage witness. Missing usage is unknown, never zero.
  *
- * HOW. The session `http.response` hook, scoped to provider `openai`, hands over each model call's HTTP response.
- * The plugin re-wraps the body in a pass-through stream: every byte reaches OpenCode unchanged and in order, and a
- * cancel from OpenCode travels upstream as before. On the way through it reads the server-sent events, and when the
- * stream ends it appends one JSON line to $XDG_STATE_HOME/opencode-companion/openai-usage.jsonl (default
- * ~/.local/state/…): time, session, agent, kind, model, HTTP status, the request's prompt_cache_key, store and
- * reasoning settings, the usage totals OpenAI sent (input, cached, cache-write, output and reasoning tokens, and its
- * split between tools, instructions and messages), the rate-limit headers, and the call's duration. Never
- * logs prompt or answer text. Any error in the plugin is swallowed: the call itself is never affected.
- *
- * Read it from WSL:  tail -n 20 ~/.local/state/opencode-companion/openai-usage.jsonl
+ * One UUID per prepared model.request and process/setup provenance travel in
+ * private headers consumed by that local proxy. The hook has no I/O. A scoped
+ * public-event subscriber selects IDs, enums and clocks BEFORE serialization;
+ * its generation-owned serialized writer never holds up a model or publisher.
+ * Native item/call/response IDs permit exact joins; no latest-step/time guess.
+ * Activation reaches the next prepared call, not an already wrapped old body.
  */
-import { createHash } from "node:crypto"
-import { existsSync } from "node:fs"
-import { appendFile, mkdir } from "node:fs/promises"
+import { createHash, randomUUID } from "node:crypto"
+import { appendFile, mkdir, readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
-const DIR = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode-companion")
-const LOG = join(DIR, "openai-usage.jsonl")
-// While this file exists, each line also fingerprints every tool definition (to find what changed in a prefix).
-const PER_TOOL_SWITCH = join(DIR, "per-tool")
-const KEEP_HEADERS = /^(x-ratelimit-|x-codex-(?!turn-state)|openai-processing-ms$|x-request-id$|openai-model$)/i
-const MAX_TEXT = 65536 // a non-stream (JSON / error) body is kept up to this many characters for parsing
+const EPOCH = Symbol.for("opencode-companion.stream-native.epoch")
+const globalState = globalThis as any
+const nativeEpoch: string = globalState[EPOCH] ?? (globalState[EPOCH] = randomUUID())
+const NATIVE_ROOT = process.env.OC_STREAM_NATIVE_ROOT || join(
+  process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "opencode-companion", "stream-native",
+)
+const EXECUTION_ENDS = new Set(["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"])
+const SELECTED = new Set([
+  "session.step.started", "session.step.streamed", "session.step.ended", "session.step.failed",
+  "session.tool.input.started", "session.tool.called", "session.tool.success", "session.tool.failed",
+  "session.reasoning.started", "session.reasoning.ended", "session.text.ended", "session.retry.scheduled",
+  ...EXECUTION_ENDS,
+])
 
-let ready: Promise<unknown> | undefined
-
-function write(entry: Record<string, unknown>): void {
-  ready ??= mkdir(DIR, { recursive: true }).catch(() => undefined)
-  void ready.then(() => appendFile(LOG, JSON.stringify(entry) + "\n")).catch(() => undefined)
+function scalarID(value: unknown): string | undefined {
+  return typeof value === "string" && /^[\w.\-:/@#+]+$/.test(value) ? value : undefined
 }
 
-function pickHeaders(headers: Headers): Record<string, string> {
-  const out: Record<string, string> = {}
-  headers.forEach((value, key) => {
-    if (KEEP_HEADERS.test(key)) out[key] = value
-  })
-  return out
+function modelRef(model: any): string | undefined {
+  return scalarID(model?.providerID) && scalarID(model?.id)
+    ? `${model.providerID}/${model.id}${scalarID(model.variant) ? "#" + model.variant : ""}` : undefined
 }
 
-/** A short fingerprint, so two requests' tools and instructions can be compared without logging their text. */
-function digest(value: unknown): string {
-  return createHash("sha1").update(typeof value === "string" ? value : JSON.stringify(value) ?? "").digest("hex").slice(0, 10)
-}
-
-/** The request settings that decide caching, never its content. */
-async function requestFacts(request: Request | undefined): Promise<Record<string, unknown>> {
+function proxyRoute(baseURL: unknown): boolean {
   try {
-    if (!request) return {}
-    const text = await request.clone().text()
-    const body = JSON.parse(text)
-    const tools: any[] = Array.isArray(body.tools) ? body.tools : []
-    return {
-      path: new URL(request.url).pathname,
-      session_id_header: request.headers.get("session-id") ?? undefined,
-      request_model: body.model,
-      prompt_cache_key: body.prompt_cache_key ?? null,
-      prompt_cache_retention: body.prompt_cache_retention,
-      store: body.store,
-      service_tier: body.service_tier,
-      reasoning: body.reasoning,
-      input_items: Array.isArray(body.input) ? body.input.length : undefined,
-      request_chars: text.length,
-      // what a cache prefix is made of, fingerprinted: a change here explains a cache miss
-      prefix: {
-        tools: digest(tools),
-        instructions: digest(body.instructions ?? ""),
-        tool_count: tools.length,
-        ...(existsSync(PER_TOOL_SWITCH)
-          ? {
-              per_tool: Object.fromEntries(tools.map((t) => [t?.name ?? t?.type ?? "?", digest(t)])),
-              settings: Object.fromEntries(
-                Object.entries(body)
-                  .filter(([k]) => !["input", "tools", "instructions"].includes(k))
-                  .map(([k, v]) => [k, digest(v)]),
-              ),
-              items: (Array.isArray(body.input) ? body.input : []).map(
-                (item: any) => `${item?.type ?? item?.role ?? "?"}:${digest(item)}`,
-              ),
-            }
-          : {}),
-      },
-    }
+    if (typeof baseURL !== "string") return false
+    const target = new URL(baseURL)
+    const configured = new URL(process.env.OPENCODE_PROBE_PROXY_URL || process.env.OC_PROXY_URL ||
+      `http://127.0.0.1:${process.env.OC_PROXY_PORT || "4097"}`)
+    return target.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(target.hostname) &&
+      target.port === configured.port && (target.pathname + "/").startsWith("/openai/")
   } catch {
-    return {}
+    return false
   }
 }
 
-/** OpenAI's usage block, reduced to totals: its per-item attribution grows with every message of a session. */
-function summarize(usage: any): Record<string, unknown> {
-  const items: any[] = Object.values(usage?.attribution?.items ?? {})
-  const fields = usage?.attribution?.request_fields
-  return {
-    input_tokens: usage?.input_tokens,
-    cached_tokens: usage?.input_tokens_details?.cached_tokens,
-    cache_write_tokens: usage?.input_tokens_details?.cache_write_tokens,
-    output_tokens: usage?.output_tokens,
-    reasoning_tokens: usage?.output_tokens_details?.reasoning_tokens,
-    total_tokens: usage?.total_tokens,
-    ...(fields ? { by_field: fields } : {}),
-    ...(items.length
-      ? {
-          by_items: {
-            count: items.length,
-            input_tokens: items.reduce((n, i) => n + (i?.input_tokens ?? 0), 0),
-            cached_tokens: items.reduce((n, i) => n + (i?.cached_tokens ?? 0), 0),
-          },
-        }
-      : {}),
+/** Scalar selection is the boundary: never serialize event.data/state wholesale. */
+function nativeScalars(event: any): Record<string, unknown> | undefined {
+  if (!SELECTED.has(event?.type)) return
+  const data = event?.data
+  if (!scalarID(event.id) || !scalarID(data?.sessionID) || !Number.isFinite(event.created)) return
+  const row: Record<string, unknown> = {
+    type: event.type, event_id: event.id, created: event.created, session_id: data.sessionID,
   }
+  for (const [key, value] of [
+    ["assistant_message_id", data.assistantMessageID], ["aggregate_id", event.durable?.aggregateID],
+    ["agent", data.agent], ["model", modelRef(data.model)],
+  ]) if (scalarID(value)) row[key as string] = value
+  if (Number.isInteger(event.durable?.seq)) row.aggregate_seq = event.durable.seq
+  if (event.type.startsWith("session.tool.") && scalarID(data.id)) row.provider_call_id = data.id
+  // The native publisher has already selected its provider metadata namespace.
+  if (["session.reasoning.started", "session.reasoning.ended", "session.text.ended", "session.tool.called"].includes(event.type) && scalarID(data.state?.itemId))
+    row.item_id = data.state.itemId
+  if (["session.step.ended", "session.step.failed"].includes(event.type) && scalarID(data.providerState?.responseId))
+    row.response_id = data.providerState.responseId
+  if (event.type === "session.retry.scheduled") {
+    if (Number.isFinite(data.attempt)) row.retry_attempt = data.attempt
+    if (Number.isFinite(data.at)) row.retry_at = data.at
+  }
+  if (event.type === "session.execution.interrupted" && ["user", "superseded", "restart", "shutdown"].includes(data.reason))
+    row.interrupted_reason = data.reason
+  return row
 }
 
-/** Reads server-sent events (or a JSON body) as they pass; `result()` holds what was found. The format is told
- *  from the body's first bytes: OpenCode hands the hook a response without its content type. */
-function inspector(contentType: string) {
-  let mode: "sse" | "json" | undefined = contentType.includes("event-stream") ? "sse" : undefined
-  const decoder = new TextDecoder()
-  const found: Record<string, unknown> = {}
-  let buffer = ""
-  let events = 0
+// @beacon[
+//   id=opc-stream@subscribeNative,
+//   slice_labels=opc-basic,
+//   kind=ast,
+//   comment=Selects content-free public OpenAI event witnesses into one setup-owned asynchronous writer and returns only scoped observer cleanup; never reads a model body or controls a session.,
+// ]
+function subscribeNative(ctx: any, generation: string, pluginHash: string) {
+  const directory = join(NATIVE_ROOT, nativeEpoch)
+  const file = join(directory, generation + ".jsonl")
+  const controller = new AbortController()
+  const iterator = ctx.event.subscribe({ signal: controller.signal })[Symbol.asyncIterator]()
+  const knownSessions = new Set<string>()
+  const steps = new Map<string, boolean>()
+  const aggregateSeqs = new Map<string, number>()
+  const pending: Record<string, unknown>[] = []
+  let sequence = 0
+  let writing = false
+  let stopped = false
+  let state = "observing"
+  let writerFailed = false
 
-  const take = (line: string) => {
-    if (!line.startsWith("data:")) return
-    events++
-    if (!line.includes('"usage"') && !line.includes('"error"')) return
+  const emit = (fact: Record<string, unknown>) => {
+    if (writerFailed) return
+    pending.push({ schema: 2, source: "native", native_epoch: nativeEpoch, plugin_generation: generation,
+      plugin_hash: pluginHash, pid: process.pid, observation_seq: ++sequence, observed_at_ms: Date.now(), ...fact })
+    if (!writing) void drain()
+  }
+  const drain = async () => {
+    writing = true
     try {
-      const data = JSON.parse(line.slice(5).trim())
-      const response = data?.response ?? data
-      if (response?.usage) {
-        found.usage = summarize(response.usage)
-        found.response_id = response.id
-        found.response_model = response.model
-        found.response_service_tier = response.service_tier
-        found.response_prompt_cache_key = response.prompt_cache_key
-        found.final_event = data?.type
+      await mkdir(directory, { recursive: true })
+      while (pending.length) {
+        const fact = pending.shift()!
+        await appendFile(file, JSON.stringify(fact) + "\n")
       }
-      if (data?.type === "error" || data?.type === "response.failed" || response?.error)
-        found.error = data?.error ?? response?.error
     } catch {
-      // a line that is not JSON is not ours to judge
+      writerFailed = true
+      state = "writer_error"
+      pending.length = 0
+      // If disk itself failed, this remaining surface carries only fixed codes/IDs.
+      console.error(JSON.stringify({ schema: 2, source: "native", native_epoch: nativeEpoch,
+        plugin_generation: generation, coverage_code: "native_writer_error", observed_at_ms: Date.now() }))
+    } finally {
+      writing = false
     }
   }
 
-  return {
-    complete: () => found.final_event !== undefined,
-    push(chunk: Uint8Array) {
-      buffer += decoder.decode(chunk, { stream: true })
-      if (mode === undefined) {
-        const head = buffer.trimStart()
-        if (!head) return
-        mode = head.startsWith("event:") || head.startsWith("data:") || head.startsWith(":") ? "sse" : "json"
+  emit({ type: "observation.generation.started" })
+  const loop = (async () => {
+    while (!stopped) {
+      const item = await iterator.next()
+      if (item.done || stopped) break
+      const event: any = item.value
+      const data = event?.data
+      const sid = scalarID(data?.sessionID)
+      if (!sid) continue
+      const key = `${sid}/${scalarID(data?.assistantMessageID) || "?"}`
+      if (event.type === "session.step.started") {
+        const openai = data.model?.providerID === "openai"
+        steps.set(key, openai)
+        if (openai) knownSessions.add(sid)
       }
-      if (mode === "json") {
-        if (buffer.length > MAX_TEXT) buffer = buffer.slice(0, MAX_TEXT)
-        return
+      const aggregate = scalarID(event.durable?.aggregateID)
+      const seq = event.durable?.seq
+      if (aggregate && Number.isInteger(seq)) {
+        const previous = aggregateSeqs.get(aggregate)
+        if (knownSessions.has(sid) && previous !== undefined && seq !== previous + 1)
+          emit({ type: "observation.generation.gap", coverage_code: "native_event_gap",
+            aggregate_id: aggregate, previous_seq: previous, aggregate_seq: seq })
+        aggregateSeqs.set(aggregate, seq)
       }
-      const lines = buffer.split("\n")
-      buffer = lines.pop() ?? ""
-      for (const line of lines) take(line.trim())
-    },
-    result(): Record<string, unknown> {
-      buffer += decoder.decode()
-      if (mode === "sse") {
-        if (buffer.trim()) take(buffer.trim())
-        found.events = events
-      } else if (buffer) {
+      // After a hot-load gap, an execution end can still resolve earlier facts.
+      // Only scalar session identity/model is consulted, off the publisher path.
+      if (EXECUTION_ENDS.has(event.type) && !knownSessions.has(sid)) {
         try {
-          const body = JSON.parse(buffer)
-          if (body?.usage) found.usage = summarize(body.usage)
-          if (body?.error) found.error = body.error
+          const result = await ctx.session.get({ sessionID: sid })
+          const session = result?.data ?? result
+          if (session?.model?.providerID === "openai") knownSessions.add(sid)
         } catch {
-          found.body_head = buffer.slice(0, 300)
+          emit({ type: "observation.generation.gap", coverage_code: "native_session_identity_unavailable" })
         }
       }
-      return found
+      if (stopped) break
+      if (EXECUTION_ENDS.has(event.type) ? !knownSessions.has(sid) : steps.get(key) !== true) continue
+      const fact = nativeScalars(event)
+      if (fact) emit(fact)
+    }
+    if (!stopped) {
+      state = "subscriber_error"
+      emit({ type: "observation.generation.error", coverage_code: "native_subscriber_ended" })
+    }
+  })().catch(() => {
+    if (!stopped) {
+      state = "subscriber_error"
+      emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+    }
+  })
+
+  return {
+    state: () => state,
+    known: (sid: string) => { if (scalarID(sid)) knownSessions.add(sid) },
+    async cleanup() {
+      stopped = true
+      state = writerFailed ? "writer_error" : "retired"
+      controller.abort()
+      try { await iterator.return?.() } catch { /* observer resources only */ }
+      emit({ type: "observation.generation.retired" })
+      // No writer join, body/finalizer wait, or native-work cancellation.
+      void loop
     },
   }
 }
@@ -189,71 +201,35 @@ function inspector(contentType: string) {
 //   role=OpenAIUsageTapPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=One log line per OpenAI (ChatGPT plan) model call with the usage OpenAI reported, cached_tokens above all; a pass-through stream on the session http.response hook; observation only.,
+//   comment=Metadata-only model.request stamps on the local proxy route plus a scoped public-native scalar subscriber; the proxy alone reads responses and writes usage accounting.,
 // ]
 const OpenAIUsageTapPlugin = {
   id: "opencode-companion.openai-usage-tap",
   async setup(ctx: any) {
-    await ctx.session.hook(
-      "http.response",
-      (event: any) => {
+    const generation = randomUUID()
+    let pluginHash = "unknown"
+    try { pluginHash = createHash("sha256").update(await readFile(new URL(import.meta.url))).digest("hex") } catch { /* coverage stays unknown */ }
+    const native = subscribeNative(ctx, generation, pluginHash)
+    try {
+      await ctx.session.hook("model.request", (event: any) => {
         try {
-          const response: Response = event.response
-          const started = Date.now()
-          const model = event.model
-          const base: Record<string, unknown> = {
-            time: new Date().toISOString(),
-            session: event.sessionID,
-            agent: event.agent,
-            kind: event.kind,
-            model: model ? `${model.providerID}/${model.id}${model.variant ? "#" + model.variant : ""}` : undefined,
-            status: response.status,
-            content_type: response.headers.get("content-type") ?? undefined,
-            headers: pickHeaders(response.headers),
-          }
-          const request = requestFacts(event.request)
-          if (!response.body) {
-            void request.then((facts) => write({ ...base, ...facts, ms: Date.now() - started }))
-            return
-          }
-          const seen = inspector(response.headers.get("content-type") ?? "")
-          const done = (extra: Record<string, unknown>) => {
-            let found: Record<string, unknown> = {}
-            try {
-              found = seen.result()
-            } catch {
-              // keep what we have
-            }
-            void request.then((facts) => write({ ...base, ...facts, ...found, ...extra, ms: Date.now() - started }))
-          }
-          const passThrough = new TransformStream<Uint8Array, Uint8Array>({
-            transform(chunk, controller) {
-              controller.enqueue(chunk)
-              try {
-                seen.push(chunk)
-              } catch {
-                // never let the tap disturb the stream
-              }
-            },
-            flush() {
-              done({})
-            },
-            cancel(reason) {
-              // OpenCode closes the stream as soon as it has read the final event; that is not worth a mark
-              done(seen.complete() ? {} : { cancelled_before_end: String(reason ?? "cancelled").slice(0, 200) })
-            },
-          } as Transformer<Uint8Array, Uint8Array>)
-          event.response = new Response(response.body.pipeThrough(passThrough), {
-            status: response.status,
-            statusText: response.statusText,
-            headers: response.headers,
+          if (event.model?.providerID !== "openai" || !proxyRoute(event.baseURL)) return
+          const headers = event.headers ?? (event.headers = {})
+          Object.assign(headers, {
+            "x-oc-observe-schema": "2", "x-oc-observe-call-id": randomUUID(),
+            "x-oc-observe-native-epoch": nativeEpoch, "x-oc-observe-plugin-generation": generation,
+            "x-oc-observe-plugin-hash": pluginHash, "x-oc-observe-kind": event.kind,
+            "x-oc-observe-agent": event.agent, "x-oc-observe-model": modelRef(event.model),
+            "x-oc-observe-native-state": native.state(),
           })
-        } catch {
-          // leave the response exactly as it was
-        }
-      },
-      { providerID: "openai" },
-    )
+          native.known(event.sessionID)
+        } catch { /* request remains usable even when metadata is unavailable */ }
+      }, { providerID: "openai" })
+    } catch {
+      await native.cleanup()
+      throw new Error("openai observation model.request registration failed")
+    }
+    return () => native.cleanup()
   },
 }
 

@@ -12,21 +12,23 @@ verified 2026-09-25 05:17: a base expired between 5 and 12 minutes with the plug
 the one place that sees the FINAL bytes. It is also the instrument: every request's shape (blocks,
 breakpoints, sizes, key order) is logged, so no more guessing at what OpenCode sends.
 
-Wire-up: each provider's `options.baseURL` in config/opencode.json (installed by the restart script) points here.
+Wire-up: each provider's V2 `settings.baseURL` in config/opencode.json (installed by the restart script) points here.
 Anthropic is unprefixed (http://127.0.0.1:4097/v1, the original wiring); every other provider carries its ROUTES
 prefix, which the proxy strips before forwarding (openrouter → http://127.0.0.1:4097/openrouter/api/v1, openai →
 …/openai/v1, google → …/google/v1beta, xai → …/xai/v1, moonshotai → …/moonshotai/v1). Headers (API keys etc.)
 pass through untouched; responses, including SSE streams, are relayed byte-for-byte.
 
-REAL 429 HANDLING (Manager-Session-110, Dan's ruling in [ap:F29OSR]): OpenCode's own retry gives a 429 about one
-minute (5 tries, 30 s cap, hard-coded in session/retry.ts). This proxy retries BEFORE OpenCode sees anything: a
+REAL 429 HANDLING (Manager-Session-110, Dan's ruling in [ap:F29OSR]): native core/src/session/runner/retry.ts allows
+10 retries, 2 s exponential with jitter and a 10 s per-gap cap, Retry-After up to 15 min, at most 3 timeout retries.
+This proxy retries BEFORE OpenCode sees anything: a
 retryable status (429, 408, 502, 503, 504, 529) or a connection failure, arriving before any response byte has been
 relayed, is retried with exponential backoff (5 s, doubling, each wait capped at 5 min, 10 retries ≈ 25 minutes;
 retry-after / retry-after-ms honoured). Only after the last retry does the error reach OpenCode. Safe because no byte
 has been sent to the client yet; the request body is buffered. OpenCode's headerTimeout must exceed the total backoff
 (config/opencode.json sets one hour for every provider). If OpenCode hangs up mid-wait, the retries stop.
-Retry state per OpenCode session (the x-opencode-session-id header) is served at GET /_proxy/status[?session=ses_…], which
-`oc_seat wait` prints so a conductor never mistakes a backoff for a hang.
+Exact exchange/attempt retry state and relay-ending facts are served at GET /_proxy/status[?session=ses_…], with a
+legacy sessions retry projection. The sole relay hands already-forwarded bytes off to stream_observation.py for
+Responses accounting and exact native-event observation. Observation never owns or controls a model connection.
 
 FEATURES (each independently switchable; defaults in FEATURES below, overridden by proxy/features.json):
   cache_ttl           "5m" (default since Manager-Session-064) | "1h" | "off": every cache_control block in
@@ -65,13 +67,16 @@ Run:   python3 proxy/oc_payload_proxy.py [--port 4097] [--upstream https://api.a
 """
 from __future__ import annotations
 
-import argparse, email.utils, json, os, select, socket, ssl, sys, threading, time
+import argparse, email.utils, hashlib, json, os, select, socket, ssl, sys, threading, time
 from http.client import HTTPSConnection, HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from stream_observation import ObservationStore, observation_header
+
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state")) / "opencode-payload-proxy"
 LOG_PATH = STATE_DIR / "requests.jsonl"
 DUMP_DIR = STATE_DIR / "dumps"
@@ -160,28 +165,20 @@ def parse_retry_after(headers) -> float | None:
 
 # ------------------------------------------------------------------------------------ retry state (for oc_seat wait)
 
-_state_lock = threading.Lock()
-RETRY_STATE: dict[str, dict] = {}     # key: OpenCode session id (x-opencode-session-id) or "-"
-STATE_KEEP_S = 3600                   # resolved entries linger an hour so a late `wait` still sees what happened
+OBSERVATION: ObservationStore | None = None   # main owns startup; imports never start a worker or touch state files
 
 
-def set_state(key: str, **fields) -> None:
-    with _state_lock:
-        cur = RETRY_STATE.setdefault(key, {})
-        cur.update(fields, updated=time.time())
-        cutoff = time.time() - STATE_KEEP_S
-        for k in [k for k, v in RETRY_STATE.items() if v.get("phase") != "backoff" and v.get("updated", 0) < cutoff]:
-            RETRY_STATE.pop(k, None)
+def set_state(witness, **fields) -> None:
+    """Retry metadata belongs to this exact exchange/attempt, never a mutable session slot."""
+    witness.retry(**fields)
 
 
-def status_payload(session: str | None) -> dict:
-    now = time.time()
-    with _state_lock:
-        items = {k: dict(v) for k, v in RETRY_STATE.items() if session is None or k == session}
-    for v in items.values():
-        if v.get("next_try_at"):
-            v["next_in_s"] = max(0, round(v["next_try_at"] - now))
-    return {"now": now, "retry": FEATURES["retry"], "sessions": items}
+def status_payload(session: str | None, store=None) -> dict:
+    """Cheap joined snapshot; even a blocked observer cannot hide the relay's physical ending."""
+    store = store or OBSERVATION
+    state = store.snapshot(session) if store else {"schema": 2, "streams": [], "sessions": {},
+                                                  "observation": {"worker_state": "unavailable", "coverage": ["observation_unavailable"]}}
+    return {"now": time.time(), "retry": FEATURES["retry"], **state}
 
 # ------------------------------------------------------------------------------------ transforms
 
@@ -338,8 +335,10 @@ def dump_body(ts: str, body: bytes) -> None:
 #   role=Relay,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=The sole model-response reader and retry owner forwards unchanged bytes then hands them off; actual relay endings publish independently of parsing or native progress.,
 # ]
 class Relay(BaseHTTPRequestHandler):
+    """Own transport/retries only; accounting is an unawaited hand-off after each write attempt."""
     protocol_version = "HTTP/1.1"
     server_version = "oc-payload-proxy/2.0"
 
@@ -365,18 +364,20 @@ class Relay(BaseHTTPRequestHandler):
 
     def _status_endpoint(self) -> None:
         q = parse_qs(urlsplit(self.path).query)
-        payload = json.dumps(status_payload((q.get("session") or [None])[0]), ensure_ascii=False).encode("utf-8")
+        payload = json.dumps(status_payload((q.get("session") or [None])[0], self.server.observation_store), ensure_ascii=False).encode("utf-8")
         self._send_plain(200, "OK", payload, "application/json")
         self.close_connection = True
 
     # -- the forward, with backoff --------------------------------------------------------------------------------
 
     def _forward(self):
+        """Existing pre-byte retry loop and transparent relay, with exact memory-only transport witnesses."""
         if self.command == "GET" and self.path.split("?")[0] == "/_proxy/status":
             return self._status_endpoint()
         t0 = time.time(); ts = time.strftime("%Y%m%dT%H%M%S") + f"{int((t0 % 1) * 1000):03d}"
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
+        original_body = body  # immutable reference, before any transform; no new parse/hash/clone on the relay path
         name, origin, up_path = route(self.path)
         upstream = urlsplit(origin)
         summary: dict = {"route": name}
@@ -393,19 +394,24 @@ class Relay(BaseHTTPRequestHandler):
                 summary["model"] = json.loads(body.decode("utf-8")).get("model")
             except Exception:  # noqa: BLE001
                 pass
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP}
+        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP and not observation_header(k)}
         headers["Host"] = upstream.netloc
         if body:
             headers["Content-Length"] = str(len(body))
         sess = self.headers.get("x-opencode-session-id") or "-"
+        observer = self.server.observation_store
+        witness = observer.open_exchange(headers=self.headers, session=sess, route=name, model=summary.get("model"),
+                                         original_body=original_body, started_at_ms=int(t0 * 1000), path=self.path.split("?")[0])
         cfg = FEATURES["retry"]
         retryable = set(int(s) for s in cfg.get("statuses") or [])
         max_retries = int(cfg.get("max_retries", 0)) if cfg.get("enabled") else 0
         conn_cls = HTTPSConnection if upstream.scheme == "https" else HTTPConnection
         status = None; attempt = 0; conn = None; history: list = []
+        edge = "connect"; upstream_eof = False; terminator_written = False
         try:
             while True:
                 attempt += 1
+                witness.attempt(attempt)
                 conn = conn_cls(upstream.hostname, upstream.port, timeout=UPSTREAM_TIMEOUT_S,
                                 **({"context": ssl.create_default_context()} if upstream.scheme == "https" else {}))
                 err = None; resp = None
@@ -415,6 +421,8 @@ class Relay(BaseHTTPRequestHandler):
                 except Exception as e:  # noqa: BLE001  (connection refused / reset / DNS / TLS, before any byte)
                     err = e
                 code = resp.status if resp is not None else None
+                if resp is not None:
+                    witness.response(code, resp.getheaders())
                 failed = err is not None or code in retryable
                 if failed and attempt <= max_retries:
                     retry_after = parse_retry_after(resp.getheaders()) if resp is not None else None
@@ -422,8 +430,8 @@ class Relay(BaseHTTPRequestHandler):
                     conn.close()
                     wait = backoff_s(attempt, cfg, retry_after)
                     history.append({"status": code, "error": repr(err) if err else None, "wait_s": round(wait, 1)})
-                    set_state(sess, phase="backoff", route=name, model=summary.get("model"), attempt=attempt,
-                              max_retries=max_retries, last_status=code, last_error=(detail or "")[:300],
+                    set_state(witness, phase="backoff", route=name, model=summary.get("model"), attempt=attempt,
+                              max_retries=max_retries, last_status=code, last_error=(type(err).__name__ if err else "upstream_status"),
                               next_try_at=time.time() + wait, started_at=t0)
                     print(f"[proxy] {name} {summary.get('model')} session={sess} → {code or repr(err)}; retry "
                           f"{attempt}/{max_retries} in {wait:.0f}s", flush=True)
@@ -431,7 +439,8 @@ class Relay(BaseHTTPRequestHandler):
                     while time.time() < deadline:
                         if self._client_gone():
                             summary["client_gone"] = True
-                            set_state(sess, phase="abandoned", next_try_at=None)
+                            set_state(witness, phase="abandoned", next_try_at=None)
+                            witness.end("unknown", delivery="not_forwarded")
                             return
                         time.sleep(min(1.0, max(0.0, deadline - time.time())))
                     continue
@@ -440,9 +449,10 @@ class Relay(BaseHTTPRequestHandler):
                 break
             status = resp.status
             if history:
-                set_state(sess, phase=("recovered" if status not in retryable else "gave_up"), route=name,
+                set_state(witness, phase=("recovered" if status not in retryable else "gave_up"), route=name,
                           model=summary.get("model"), attempt=attempt, max_retries=max_retries,
                           last_status=status, next_try_at=None)
+            edge = "headers"
             self.send_response(resp.status, resp.reason)
             for k, v in resp.getheaders():
                 if k.lower() in HOP_BY_HOP or k.lower() == "content-length":
@@ -452,16 +462,34 @@ class Relay(BaseHTTPRequestHandler):
             self.send_header("Connection", "close")
             self.end_headers()
             while True:
+                edge = "read"
                 chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(4096)   # as data arrives → SSE flows
                 if not chunk:
+                    upstream_eof = True
                     break
-                self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
-                self.wfile.flush()
-            self.wfile.write(b"0\r\n\r\n"); self.wfile.flush()
+                edge = "write"
+                try:
+                    self.wfile.write(f"{len(chunk):X}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                except Exception:
+                    witness.chunk(chunk, False)  # upstream bytes read are real; a partial failed write is unknown
+                    raise
+                witness.chunk(chunk, True)       # no observer/parser/disk operation before write + flush
+            edge = "terminator_write"
+            self.wfile.write(b"0\r\n\r\n")
+            terminator_written = True
+            edge = "terminator_flush"
+            self.wfile.flush()
+            witness.end("normal_end", upstream_eof=True, terminator_written=True, terminator_flushed=True)
         except Exception as e:  # noqa: BLE001
+            witness.end("read_error" if edge in ("read", "connect") else "write_error", upstream_eof=upstream_eof,
+                        read_error=type(e).__name__ if edge in ("read", "connect") else None,
+                        write_error=type(e).__name__ if edge not in ("read", "connect") else None,
+                        terminator_written=terminator_written, terminator_flushed=False,
+                        delivery="unknown" if edge not in ("read", "connect") else witness.cell["delivery"])
             summary["relay_error"] = repr(e)
             if history:
-                set_state(sess, phase="gave_up", last_error=repr(e)[:300], next_try_at=None)
+                set_state(witness, phase="gave_up", last_error=type(e).__name__, next_try_at=None)
             try:
                 if status is None:
                     self._send_plain(502, "proxy relay failed", f"oc_payload_proxy: upstream relay failed: {e!r}".encode())
@@ -472,7 +500,9 @@ class Relay(BaseHTTPRequestHandler):
                 conn.close()
             self.close_connection = True
             rec = {"ts": ts, "method": self.command, "path": self.path.split("?")[0], "status": status,
-                   "ms": int((time.time() - t0) * 1000), "req_bytes": len(body), "session": sess}
+                   "ms": int((time.time() - t0) * 1000), "req_bytes": len(body), "session": sess,
+                   "schema": 2, "exchange_id": witness.base["exchange_id"], "proxy_attempt": attempt,
+                   "call_id": witness.base["call_id"], "proxy_epoch": observer.epoch}
             if history:
                 rec["retries"] = history
             rec.update(summary)
@@ -488,16 +518,21 @@ class Relay(BaseHTTPRequestHandler):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
+#   comment=Starts the existing proxy with one off-path observation owner and boot/code provenance; no observer join participates in relay finalization.,
 # ]
 def main() -> int:
+    """Serve the existing relay and its one observation store; never restart or control native work."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--port", type=int, default=int(os.environ.get("OC_PROXY_PORT", "4097")))
     ap.add_argument("--bind", default="127.0.0.1")
     ap.add_argument("--upstream", default=os.environ.get("OC_PROXY_UPSTREAM", "https://api.anthropic.com"))
     a = ap.parse_args()
-    global DEFAULT_UPSTREAM
+    global DEFAULT_UPSTREAM, OBSERVATION
     DEFAULT_UPSTREAM = a.upstream.rstrip("/")
+    code_hash = hashlib.sha256(Path(__file__).read_bytes() + (HERE / "stream_observation.py").read_bytes()).hexdigest()
+    OBSERVATION = ObservationStore(STATE_DIR, proxy_hash=code_hash).start()
     srv = ThreadingHTTPServer((a.bind, a.port), Relay)
+    srv.observation_store = OBSERVATION
     srv.daemon_threads = True
     print(f"[proxy] oc_payload_proxy listening on http://{a.bind}:{a.port} → default {DEFAULT_UPSTREAM} + routes "
           f"{sorted(ROUTES)}  features={FEATURES}  log={LOG_PATH}", flush=True)

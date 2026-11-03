@@ -6,6 +6,7 @@ timings, so the whole file takes a few seconds.
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import socket
 import threading
@@ -13,6 +14,8 @@ import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from email.message import Message
+from types import SimpleNamespace
 
 import pytest
 
@@ -63,8 +66,9 @@ class Upstream:
 
 
 @pytest.fixture()
-def run_proxy(monkeypatch):
+def run_proxy(monkeypatch, tmp_path):
     servers = []
+    stores = []
 
     def start(origin: str, **retry):
         monkeypatch.setitem(proxy.ROUTES, "openrouter", origin)
@@ -73,8 +77,11 @@ def run_proxy(monkeypatch):
         cfg.update(retry)
         monkeypatch.setitem(proxy.FEATURES, "retry", cfg)
         monkeypatch.setitem(proxy.FEATURES, "log_summary", False)
-        proxy.RETRY_STATE.clear()
+        store = proxy.ObservationStore(tmp_path / str(len(servers))).start()
+        stores.append(store)
+        monkeypatch.setattr(proxy, "OBSERVATION", store)
         srv = ThreadingHTTPServer(("127.0.0.1", 0), proxy.Relay)
+        srv.observation_store = store
         srv.daemon_threads = True
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         servers.append(srv)
@@ -83,6 +90,9 @@ def run_proxy(monkeypatch):
     yield start
     for s in servers:
         s.shutdown()
+    for store in stores:
+        store.stop()
+        store.worker.join(2)
 
 
 def post(base: str, path: str, session: str = "ses_test"):
@@ -165,7 +175,7 @@ def test_gives_up_after_max_retries_and_passes_the_429_on(run_proxy):
         base = run_proxy(up.origin, max_retries=2)
         code, _ = post(base, "/openrouter/api/v1/chat/completions", session="ses_b")
         assert code == 429 and len(up.calls) == 3
-        assert proxy.RETRY_STATE["ses_b"]["phase"] == "gave_up"
+        assert proxy.status_payload("ses_b")["sessions"]["ses_b"]["phase"] == "gave_up"
     finally:
         up.close()
 
@@ -175,7 +185,7 @@ def test_non_retryable_status_is_not_retried(run_proxy):
     try:
         base = run_proxy(up.origin)
         code, _ = post(base, "/v1/messages", session="ses_c")     # unprefixed → default (Anthropic) route
-        assert code == 400 and len(up.calls) == 1 and "ses_c" not in proxy.RETRY_STATE
+        assert code == 400 and len(up.calls) == 1 and "ses_c" not in proxy.status_payload("ses_c")["sessions"]
     finally:
         up.close()
 
@@ -209,7 +219,7 @@ def test_client_hangup_stops_the_retries(run_proxy):
         n = len(up.calls)
         time.sleep(1.5)
         assert len(up.calls) == n and n < 6
-        assert proxy.RETRY_STATE["ses_d"]["phase"] == "abandoned"
+        assert proxy.status_payload("ses_d")["sessions"]["ses_d"]["phase"] == "abandoned"
     finally:
         up.close()
 
@@ -226,3 +236,163 @@ def test_effort_updates_folded_last_wins_and_untouched_without_them():
     assert j["reasoning"] == {"summary": "auto", "effort": "medium"}
     assert [i["type"] for i in j["input"]] == ["message", "message"]
     assert summary["effort_updates_folded"] == 2
+
+
+def memory_relay(monkeypatch, store, *, chunks=None, write_fail=None, flush_fail=None, read_fail=False, headers=None):
+    """Run the actual Relay._forward with controlled transport edges, no service or timeout policy."""
+    upstream = SimpleNamespace(requests=[], closed=False)
+    chunks = iter(chunks or [b'data: {"type":"response.completed"}\n\n'])
+    class Response:
+        status = 200
+        reason = "OK"
+        def getheaders(self):
+            return [("content-type", "text/event-stream"), ("x-test-end-to-end", "unchanged"), ("x-oc-observe-response", "not-hop-by-hop")]
+        def read1(self, n):
+            if read_fail:
+                raise ConnectionResetError("SENTINEL_SECRET")
+            return next(chunks, b"")
+    class Connection:
+        def __init__(self, *args, **kwargs):
+            pass
+        def request(self, *args, **kwargs):
+            upstream.requests.append((args, kwargs))
+        def getresponse(self):
+            return Response()
+        def close(self):
+            upstream.closed = True
+    class Writer:
+        def __init__(self):
+            self.writes = []; self.flushes = 0
+        def write(self, data):
+            self.writes.append(data)
+            if write_fail == len(self.writes):
+                raise BrokenPipeError("SENTINEL_SECRET")
+            return len(data)
+        def flush(self):
+            self.flushes += 1
+            if flush_fail == self.flushes:
+                raise ConnectionResetError("SENTINEL_SECRET")
+    monkeypatch.setattr(proxy, "HTTPConnection", Connection)
+    monkeypatch.setitem(proxy.ROUTES, "openai", "http://127.0.0.1:1")
+    monkeypatch.setitem(proxy.FEATURES, "log_summary", False)
+    relay = object.__new__(proxy.Relay)
+    relay.command = "POST"; relay.path = "/openai/v1/responses"
+    relay.headers = Message()
+    for k, v in {"Content-Length": "2", "x-opencode-session-id": "ses_memory", **(headers or {})}.items():
+        relay.headers[k] = v
+    relay.rfile = io.BytesIO(b"{}")
+    relay.wfile = Writer()
+    relay.server = SimpleNamespace(observation_store=store)
+    relay.sent_headers = []
+    relay.send_response = lambda *args: None
+    relay.send_header = lambda *args: relay.sent_headers.append(args)
+    relay.end_headers = lambda: None
+    records = []
+    monkeypatch.setattr(proxy, "log_line", records.append)
+    return relay, upstream, records
+
+
+@pytest.mark.parametrize("block", ["parser", "native_read", "usage_write", "persistence", "cleanup"])
+def test_relay_end_and_return_visible_while_observer_is_blocked(monkeypatch, tmp_path, block):
+    """T07: explicit interleaving barriers, including the actual first/next/final writes and return."""
+    from stream_observation import ResponseObserver
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    entered, release, returned = threading.Event(), threading.Event(), threading.Event()
+    def hold(*args, **kwargs):
+        entered.set()
+        assert release.wait(10)
+    if block == "parser":
+        original = ResponseObserver.feed
+        def feed(self, chunk):
+            hold(); return original(self, chunk)
+        monkeypatch.setattr(ResponseObserver, "feed", feed)
+    elif block == "native_read":
+        monkeypatch.setattr(store, "_tail_native", hold)
+    elif block == "usage_write":
+        monkeypatch.setattr(store, "_write_usage", hold)
+    elif block == "persistence":
+        monkeypatch.setattr(store, "_persist", hold)
+    else:
+        # Cleanup is independently held by its own caller. The relay never calls/joins it.
+        monkeypatch.setattr(store, "stop", hold)
+    store.start()
+    cleanup = threading.Thread(target=store.stop) if block == "cleanup" else None
+    if cleanup:
+        cleanup.start()
+    if block in ("native_read", "persistence", "cleanup"):
+        assert entered.wait(5)
+    prefix = b'data: {"type":"response.in_progress"}\n\n'
+    terminal = b'data: {"type":"response.completed"}\n\n'
+    relay, upstream, records = memory_relay(monkeypatch, store, chunks=[prefix, terminal])
+    def run():
+        relay._forward(); returned.set()
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert entered.wait(5) and returned.wait(5), "forwarding/return must not join the observer"
+        state = proxy.status_payload("ses_memory", store)
+        assert len(state["streams"]) == 1
+        fact = state["streams"][0]
+        assert fact["relay_phase"] == "normal_end" and fact["upstream_eof"]
+        assert fact["terminator_written"] and fact["terminator_flushed"] and fact["unresolved"]
+        assert fact["exchange_id"] == records[0]["exchange_id"] and fact["proxy_attempt"] == 1
+        assert relay.wfile.writes == [f"{len(b):X}\r\n".encode() + b + b"\r\n" for b in (prefix, terminal)] + [b"0\r\n\r\n"]
+        assert upstream.closed and relay.wfile.flushes == 3
+    finally:
+        release.set(); thread.join(5)
+        if cleanup:
+            cleanup.join(5)
+        store.stop_event.set(); store.offer("stop", None); store.worker.join(5)
+    assert not thread.is_alive() and not store.worker.is_alive()
+
+
+@pytest.mark.parametrize("edge", ["read", "chunk_write", "chunk_flush", "terminator_write", "terminator_flush"])
+def test_actual_error_edges_never_become_normal_end(monkeypatch, tmp_path, edge):
+    store = proxy.ObservationStore(tmp_path)
+    relay, _, _ = memory_relay(monkeypatch, store, read_fail=edge == "read", write_fail={"chunk_write": 1, "terminator_write": 2}.get(edge),
+                               flush_fail={"chunk_flush": 1, "terminator_flush": 2}.get(edge))
+    relay._forward()
+    fact = store.snapshot()["streams"][0]
+    assert fact["relay_phase"] == ("read_error" if edge == "read" else "write_error")
+    assert fact["upstream_eof"] == edge.startswith("terminator")
+    assert not fact["terminator_flushed"]
+    if edge in ("chunk_write", "chunk_flush"):
+        assert fact["upstream_bytes"] > 0 and fact["downstream_bytes"] == 0 and fact["delivery"] == "unknown"
+        jobs = []
+        while not store.jobs.empty():
+            jobs.append(store.jobs.get())
+        assert any(k == "chunk" for k, _ in jobs), "even a failed downstream write hands off actual upstream bytes"
+    assert "SENTINEL_SECRET" not in json.dumps(fact)
+
+
+def test_private_request_headers_stripped_without_polluting_response_headers(monkeypatch, tmp_path):
+    import uuid
+    store = proxy.ObservationStore(tmp_path)
+    headers = {"x-oc-observe-schema": "2", "x-oc-observe-call-id": str(uuid.uuid4()),
+               "x-oc-observe-native-epoch": str(uuid.uuid4()), "x-oc-observe-plugin-generation": str(uuid.uuid4()),
+               "x-oc-observe-kind": "primary", "x-oc-observe-future-private": "must-not-escape",
+               "session-id": "ses_cache_affinity", "Authorization": "synthetic-key"}
+    relay, upstream, records = memory_relay(monkeypatch, store, headers=headers)
+    relay._forward()
+    sent = upstream.requests[0][1]["headers"]
+    assert not any(k.lower().startswith("x-oc-observe-") for k in sent)
+    assert sent["session-id"] == "ses_cache_affinity" and sent["Authorization"] == "synthetic-key"
+    assert ("x-oc-observe-response", "not-hop-by-hop") in relay.sent_headers
+    assert "x-oc-observe-schema" not in proxy.HOP_BY_HOP
+    assert records[0]["call_id"] == headers["x-oc-observe-call-id"]
+
+
+def test_usage_log_independent_of_summary_switch_original_effort_and_no_usage_invention(monkeypatch, tmp_path):
+    store = proxy.ObservationStore(tmp_path / "proxy", usage_dir=tmp_path / "usage")
+    monkeypatch.setitem(proxy.FEATURES, "log_summary", False)
+    relay, _, records = memory_relay(monkeypatch, store)
+    original = b'{"model":"m","reasoning":{"effort":"medium"},"input":[{"type":"configuration_update","reasoning":{"effort":"xhigh"}}]}'
+    relay.rfile = io.BytesIO(original); relay.headers.replace_header("Content-Length", str(len(original)))
+    relay._forward()
+    while not store.jobs.empty():
+        store._consume(*store.jobs.get())
+    usage = json.loads((tmp_path / "usage" / "openai-usage.jsonl").read_text())
+    assert usage["schema"] == 2 and usage["exchange_id"] == records[0]["exchange_id"]
+    assert usage["status"] == 200 and usage["time"].endswith("Z") and usage["reasoning"] == {"effort": "medium"}
+    assert records[0]["effort_after"] == "xhigh" and records[0]["effort_before"] == "medium"
+    assert "usage" not in usage and "cancelled_before_end" not in usage and "body_head" not in usage
