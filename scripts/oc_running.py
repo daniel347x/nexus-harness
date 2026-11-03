@@ -328,14 +328,9 @@ async def verify_running_roots(handles):
 
 
 def proxy_states():
-    url = os.environ.get("OC_PROXY_URL", "http://127.0.0.1:4097").rstrip("/") + "/_proxy/status"
-    try:
-        with urllib.request.urlopen(url, timeout=1) as response:
-            payload = json.loads(response.read())
-        states = payload.get("sessions")
-        return states if isinstance(states, dict) else {}
-    except Exception:
-        return {}
+    """One shared batch observation/retry read; unavailability remains explicit, never healthy-empty."""
+    from oc_stream_status import read_status
+    return read_status(timeout=1)
 
 
 def short_ids(sids):
@@ -368,6 +363,7 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
     """The shared running/recent row: sid · status · role/agent · model#variant · title + socket + active child/helper.
 
     Running passes the active API's own status values; recent passes oc_status, where absence is idle.
+    Both append the same authoritative exact relay facts, without a history read.
     """
     owners = inventory.owners
     s = session if isinstance(session, dict) else {}
@@ -386,9 +382,10 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
         parts.append("socket " + brief(md["socket"], 48))
     if children.get(sid):
         parts.append(f"+{len(children[sid])} active child/helper")
-    retry = (proxy or {}).get(sid)
-    if isinstance(retry, dict) and retry.get("phase") == "backoff":
-        parts.append(f"proxy backoff {brief(retry.get('attempt'), 6)}/{brief(retry.get('max_retries'), 6)} · next {brief(retry.get('next_in_s'), 8)}s")
+    if not sid.startswith("cc-"):
+        from oc_stream_status import observation_lines, retry_lines
+        parts.extend(retry_lines(proxy, sid, only_backoff=True))
+        parts.extend(observation_lines(proxy, sid))
     from oc_claude_view import phase_note
     if phase_note(s):
         parts.append(brief(phase_note(s), 100))
@@ -402,14 +399,15 @@ def lean_row(inventory, sid, session, status, status_ok, ids, children, proxy=No
 #   id=oc-running@render_lean_entry,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One shared lean block for running and recent: the entry's header then session rows — live sessions, or the newest conductor/lead plus up to two workers; no histories.,
+#   comment=Shared lean running/recent rows include exact unresolved relay facts from one proxy status batch; live sessions or newest conductor/lead plus two workers, never histories.,
 # ]
 def render_lean_entry(inventory, entry, status_ok, status, proxy=None, active_only=False):
     """The entry's header followed by its session rows, shared by running and recent.
 
     active_only=True renders exactly the active SIDs in `status` (running, whose status values are the
     active API's own). Otherwise every live session in the entry is shown; when none is live, the
-    newest/current conductor (or newest lead) plus the entry's newest up to two workers. No history calls.
+    newest/current conductor (or newest lead) plus the entry's newest up to two workers. Shared proxy
+    observations use the supplied batch, with no history calls.
     """
     status = status if isinstance(status, dict) else {}
     ids = short_ids(set(inventory.by_id) | set(status))

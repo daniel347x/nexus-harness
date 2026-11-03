@@ -27,8 +27,12 @@ async function fixture(t, root) {
       return { [Symbol.asyncIterator]: () => iterator }
     } },
   })
-  t.after(async () => { await cleanup(); await rm(home, { recursive: true, force: true }) })
-  return { Plugin, inventory, cleanup, home, get closed() { return closed }, get lookup() { return lookup },
+  t.after(async () => {
+    await cleanup()
+    await result.rows(rows => rows.some(r => r.type === "observation.generation.retired"))
+    await rm(home, { recursive: true, force: true })
+  })
+  const result = { Plugin, inventory, cleanup, home, get closed() { return closed }, get lookup() { return lookup },
     get subscriptions() { return subscriptions },
     push(event) { if (waiting.length) waiting.shift()({ done: false, value: event }); else queued.push(event) },
     async rows(wanted) {
@@ -45,6 +49,7 @@ async function fixture(t, root) {
       assert.fail("native scalar fixture did not arrive")
     },
   }
+  return result
 }
 
 function event(seq, type, data) {

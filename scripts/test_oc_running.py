@@ -416,7 +416,7 @@ class Reads(unittest.TestCase):
 
     def test_proxy_unavailable_is_optional_and_single_batch_request(self):
         with patch.object(R.urllib.request, "urlopen", side_effect=TimeoutError()) as opening:
-            self.assertEqual(R.proxy_states(), {})
+            self.assertEqual(R.proxy_states()["observation"]["coverage"], ["proxy_unavailable"])
         self.assertEqual(opening.call_count, 1)
         self.assertTrue(opening.call_args.args[0].endswith("/_proxy/status"))
 

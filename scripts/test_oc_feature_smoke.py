@@ -254,11 +254,14 @@ class World:
 
     def find_new_call(self, sid):
         own, _copied = smoke.split_session_turns(self.sessions[sid], self.messages[sid])
+        own[0].setdefault("providerState", {"responseId": f"resp_{sid}"})
         return own[0]
 
     def add_tap(self, job):
         sid, new = self.jobs[job], self.find_new_call(self.jobs[job])
-        self.tap_rows.append({"time": stamp(new["time"]["completed"]), "session": sid, "status": 200,
+        self.tap_rows.append({"schema": 2, "exchange_id": f"exchange_{sid}", "proxy_attempt": 1,
+                              "call_id": f"call_{sid}", "response_ids": [f"resp_{sid}"],
+                              "time": stamp(new["time"]["completed"]), "session": sid, "status": 200,
                               "reasoning": {"effort": self.sessions[sid]["model"]["variant"]},
                               "usage": {"input_tokens": total(new["tokens"]),
                                         "cached_tokens": new["tokens"]["cache"]["read"]}})
@@ -269,7 +272,9 @@ class World:
         new = self.find_new_call(sid)
         created, completed = new["time"]["created"], new["time"]["completed"]
         start = created + int(offset_s * 1000)
-        self.proxy_rows.append({"ts": local_stamp(start), "session": sid, "path": "/openai/v1/responses",
+        self.proxy_rows.append({"schema": 2, "exchange_id": f"exchange_{sid}" + ("_unrelated" if offset_s else ""),
+                                "proxy_attempt": 1, "call_id": f"call_{sid}",
+                                "ts": local_stamp(start), "session": sid, "path": "/openai/v1/responses",
                                 "route": "openai", "model": "gpt-6.1-sol", "status": 200,
                                 "ms": max(0, completed - start), "effort_updates_folded": folded,
                                 "effort_before": before, "effort_after": after})
@@ -556,13 +561,13 @@ def test_changed_level_effort_needs_post_proxy_evidence(tmp_path, monkeypatch):
     assert check(engine, "f2.effective_effort")["ok"] is None
     assert engine.observations["f2"]["effective_effort"]["verified"] is None
     assert engine.observations["f2"]["pre_proxy_effort"] == {"effort": "high"}
-    assert "no successful /openai/v1/responses proxy row overlaps" in \
+    assert "no unique successful /openai/v1/responses proxy row has the exact" in \
         engine.observations["f2"]["effective_effort"]["reason"]
 
 
 def test_missing_tap_rows_are_a_stated_limit_not_an_invented_pass(tmp_path, monkeypatch):
     _world, engine, code = run(tmp_path, monkeypatch, taps=False)
-    assert code == 0, failed(engine)
+    assert code == 1  # post-proxy effort cannot be proved without an exact accounting identity either
     assert engine.observations["f1"]["tap"] is None
     assert any("no OpenAI usage-tap row" in line for line in engine.limits)
 
@@ -573,8 +578,10 @@ def test_tap_full_input_includes_a_supplied_cache_write_without_inference(tmp_pa
     for job in smoke.FORK_JOBS:
         engine.sessions[job] = {"id": f"ses_{job}"}
         engine.observations[job] = {"expected": {"new": {"time": {"created": 1000, "completed": 2000},
+            "provider_witnesses": {"response_ids": [f"resp_{job}"]},
             "input": 100, "read": 900, "write": 50, "total": 1050}}}
     rows = [{"session": f"ses_{job}", "status": 200, "time": "1970-01-01T00:00:02Z",
+             "schema": 2, "exchange_id": f"exchange_{job}", "proxy_attempt": 1, "response_ids": [f"resp_{job}"],
              "usage": {"input_tokens": 1050, "cached_tokens": 900}} for job in smoke.FORK_JOBS]
     monkeypatch.setattr(engine, "_log_rows", lambda path, ids: rows if path.name == "openai-usage.jsonl" else [])
     engine.corroborate()
@@ -710,11 +717,31 @@ def test_a_later_correct_effort_cannot_substitute_for_a_wrong_first_request(tmp_
     assert "cannot substitute" in check(engine, "f2.effective_effort")["detail"]
 
 
-def test_an_effort_row_outside_the_first_call_window_is_unverified(tmp_path, monkeypatch):
+def test_an_effort_row_with_unrelated_identity_is_unverified(tmp_path, monkeypatch):
     _world, engine, code = run(tmp_path, monkeypatch, effort_offset_s=60.0)
     assert code == 1
     assert check(engine, "f2.effective_effort")["ok"] is None
-    assert "overlaps the first NEW call window" in engine.observations["f2"]["effective_effort"]["reason"]
+    assert "exact first NEW call identity" in engine.observations["f2"]["effective_effort"]["reason"]
+
+
+def test_schema2_corroboration_never_chooses_a_nearest_time_or_legacy_row(tmp_path):
+    engine = smoke.Smoke(smoke.load_manifest(manifest(tmp_path)), receipt_dir=tmp_path / "receipts",
+                         state_dir=tmp_path / "state", wait_max=60)
+    first = {"id": "msg_first", "time": {"created": 1000, "completed": 2000},
+             "provider_witnesses": {"response_ids": ["resp_exact"]}}
+    legacy = {"session": "ses_test", "status": 200, "time": "1970-01-01T00:00:02Z", "usage": {"input_tokens": 999}}
+    wrong = {**legacy, "schema": 2, "exchange_id": "exchange_wrong", "proxy_attempt": 1, "response_ids": ["resp_other"]}
+    exact = {**wrong, "exchange_id": "exchange_exact", "response_ids": ["resp_exact"], "time": "1990-01-01T00:00:00Z"}
+    assert engine._tap_row_for_call([legacy, wrong], "ses_test", first)[0] is None
+    chosen, how = engine._tap_row_for_call([legacy, wrong, exact], "ses_test", first)
+    assert chosen is exact and how["identity"] == "exact" and how["legacy_rows"] == 1
+    assert engine._tap_row_for_call([exact, {**exact, "exchange_id": "exchange_conflict"}], "ses_test", first)[0] is None
+    assert engine._tap_row_for_call([exact], "ses_test", {"time": first["time"]})[0] is None
+    proxy_rows = [{"schema": 2, "session": "ses_test", "status": 200, "exchange_id": "exchange_exact",
+                   "proxy_attempt": 2, "effort_updates_folded": 1, "effort_after": "high"}]
+    assert engine._proxy_witness(proxy_rows, "ses_test", first, "high", how)["verified"] is None
+    proxy_rows[0]["proxy_attempt"] = 1
+    assert engine._proxy_witness(proxy_rows, "ses_test", first, "high", how)["verified"] is True
 
 
 def test_the_manifest_must_state_the_reading_scale(tmp_path, monkeypatch):

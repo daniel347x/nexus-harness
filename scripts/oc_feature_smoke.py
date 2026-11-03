@@ -194,12 +194,25 @@ def _num(value) -> int | None:
 
 
 def _strict_counters(message: dict) -> tuple[dict, list[str]]:
-    """Raw input/read/write, validated BEFORE any convenience default can turn a missing counter into a zero."""
+    """Raw counters plus typed provider identity witnesses; no missing counter becomes zero or a clock join."""
     tokens = message.get("tokens") if isinstance(message, dict) else None
     tokens = tokens if isinstance(tokens, dict) else {}
     cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
     facts = {"id": (message or {}).get("id"), "time": (message or {}).get("time") or {},
-             "input": tokens.get("input"), "read": cache.get("read"), "write": cache.get("write")}
+              "input": tokens.get("input"), "read": cache.get("read"), "write": cache.get("write")}
+    witnesses = {"response_ids": set(), "item_ids": set(), "provider_call_ids": set()}
+    state = (message or {}).get("providerState") or {}
+    if isinstance(state, dict) and isinstance(state.get("responseId"), str):
+        witnesses["response_ids"].add(state["responseId"])
+    for part in (message or {}).get("content") or []:
+        if not isinstance(part, dict):
+            continue
+        state = part.get("providerState") if part.get("type") == "tool" else part.get("state")
+        if isinstance(state, dict) and isinstance(state.get("itemId"), str):
+            witnesses["item_ids"].add(state["itemId"])
+        if part.get("type") == "tool" and isinstance(part.get("id"), str):
+            witnesses["provider_call_ids"].add(part["id"])
+    facts["provider_witnesses"] = {k: sorted(v) for k, v in witnesses.items()}
     errors = [f"{key} counter missing/invalid ({facts[key]!r})" for key in ("input", "read", "write")
               if type(facts[key]) not in (int, float) or not math.isfinite(facts[key]) or facts[key] < 0]
     if not errors:
@@ -287,33 +300,6 @@ def _content_text(value) -> str:
             if nested:
                 parts.append(nested)
     return "\n".join(parts)
-
-
-def _local_epoch_ms(stamp) -> float | None:
-    '''The payload proxy's local `YYYYmmddTHHMMSS` + 1-6 fraction digits → epoch milliseconds (local time).'''
-    found = re.fullmatch(r"(\d{8})T(\d{6})(\d{1,6})?", (stamp or "").strip())
-    if not found:
-        return None
-    try:
-        base = time.strptime(found.group(1) + found.group(2), "%Y%m%d%H%M%S")
-    except ValueError:
-        return None
-    fraction = float("0." + found.group(3)) if found.group(3) else 0.0
-    return 1000.0 * (time.mktime(base) + fraction)
-
-
-def _utc_epoch_ms(stamp) -> float | None:
-    '''The usage tap's ISO-8601 UTC time → epoch milliseconds.'''
-    text = (stamp or "").strip()
-    found = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?Z?", text)
-    if not found:
-        return None
-    try:
-        base = calendar.timegm(time.strptime(found.group(1), "%Y-%m-%dT%H:%M:%S"))
-    except ValueError:
-        return None
-    fraction = float("0." + found.group(2)) if found.group(2) else 0.0
-    return 1000.0 * (base + fraction)
 
 
 def _verdict(read: int, base_input: int) -> str:
@@ -1275,84 +1261,76 @@ class Smoke:
 
     # -- tap / proxy corroboration (tied to the FIRST own call's request) -------------
 
-    @staticmethod
-    def _call_window(new: dict) -> tuple[float, float] | None:
-        clock = (new or {}).get("time") or {}
-        created, completed = clock.get("created"), clock.get("completed")
-        if isinstance(created, (int, float)) and isinstance(completed, (int, float)):
-            return float(created), float(completed)
-        return None
-
     def _tap_row_for_call(self, rows: list[dict], sid: str, new: dict) -> tuple[dict | None, dict]:
-        """The ONE tap row that belongs to this call: inside its window, nearest its completion."""
-        window = self._call_window(new)
-        if window is None:
-            return None, {"reason": "the first NEW call has no created/completed timestamps"}
-        created, completed = window
-        candidates = []
+        """One schema-2 accounting exchange by positive provider witnesses, never a nearest-time fallback."""
+        witnesses = new.get("provider_witnesses") or {}
+        candidates, legacy = {}, 0
         for row in rows:
             if row.get("session") != sid or row.get("status") not in (None, 200):
                 continue
-            at = _utc_epoch_ms(row.get("time"))
-            if at is None:
+            if row.get("schema") != 2:
+                legacy += 1
                 continue
-            if created - 2_000 <= at <= completed + 5_000:
-                candidates.append((abs(at - completed), at, row))
-        if not candidates:
-            return None, {"reason": "no tap row falls in the first NEW call's window",
-                          "window": {"created": created, "completed": completed}}
-        _, at, row = min(candidates, key=lambda item: item[0])
-        return row, {"offset_s": round((at - completed) / 1000, 3),
-                     "window": {"created": created, "completed": completed}}
+            if not row.get("exchange_id") or not isinstance(row.get("proxy_attempt"), int):
+                continue
+            matched = []
+            for field in ("response_ids", "item_ids", "provider_call_ids"):
+                values = set(row.get(field) or [])
+                if field == "response_ids" and row.get("response_id"):
+                    values.add(row["response_id"])
+                shared = values & set(witnesses.get(field) or [])
+                matched.extend((field, value) for value in sorted(shared))
+            if matched:
+                candidates.setdefault((row["exchange_id"], row["proxy_attempt"]), []).append((row, matched))
+        if len(candidates) != 1:
+            return None, {"verified": None, "legacy_rows": legacy, "identity": "ambiguous" if candidates else "unbound",
+                          "reason": "multiple exact accounting exchanges match" if candidates else
+                          "no positive exact accounting identity for the first NEW call; legacy rows are unverified"}
+        rows_for_identity = next(iter(candidates.values()))
+        # Conflicting duplicate records are not permission to choose the more convenient counters.
+        if any(r != rows_for_identity[0][0] for r, _ in rows_for_identity[1:]):
+            return None, {"verified": None, "identity": "ambiguous", "reason": "conflicting records for one exact accounting identity"}
+        row, matched = rows_for_identity[0]
+        return row, {"verified": True, "identity": "exact", "exchange_id": row["exchange_id"],
+                     "proxy_attempt": row["proxy_attempt"], "call_id": row.get("call_id"),
+                     "shared_witnesses": [{"field": k, "id": v} for k, v in matched], "legacy_rows": legacy}
 
-    def _proxy_witness(self, rows: list[dict], sid: str, new: dict, changed_level: str) -> dict:
-        """Post-proxy effort proof tied to the EARLIEST successful request that served this call.
-
-        A later call with the right level cannot substitute for a wrong first request: rows are ordered by their
-        local `ts` start, the first successful /openai/v1/responses row whose interval overlaps the call's
-        created→completed window is THE request, and only its folded `effort_after` counts.
-        """
-        window = self._call_window(new)
-        if window is None:
-            return {"verified": None, "reason": "the first NEW call has no created/completed timestamps to tie a "
-                                                "request to"}
-        created, completed = window
-        candidates, seen = [], []
+    def _proxy_witness(self, rows: list[dict], sid: str, new: dict, changed_level: str, identity=None) -> dict:
+        """Post-proxy effort from the exact accounting exchange/attempt; later or nearer rows cannot substitute."""
+        identity = identity or {}
+        if not identity.get("exchange_id") or not isinstance(identity.get("proxy_attempt"), int):
+            return {"verified": None, "reason": "no positive exact exchange/attempt identity for the first NEW call"}
+        candidates = []
         for row in rows:
-            if row.get("session") != sid or row.get("status") != 200:
+            if row.get("schema") != 2 or row.get("session") != sid or row.get("status") != 200:
                 continue
             if row.get("path") not in (None, "/openai/v1/responses"):
                 continue
-            start = _local_epoch_ms(row.get("ts"))
-            if start is None:
+            if (row.get("exchange_id"), row.get("proxy_attempt")) != (identity["exchange_id"], identity["proxy_attempt"]):
                 continue
-            duration = row.get("ms")
-            end = start + (duration if isinstance(duration, (int, float)) else 0)
-            seen.append({"ts": row.get("ts"), "ms": duration, "status": row.get("status"),
-                         "folded": row.get("effort_updates_folded"), "after": row.get("effort_after")})
-            if start <= completed and end >= created - 1_000:
-                candidates.append((start, end, row))
-        base = {"window": {"created": created, "completed": completed}, "rows": seen}
-        if not candidates:
-            return dict(base, verified=None,
-                        reason="no successful /openai/v1/responses proxy row overlaps the first NEW call window")
-        candidates.sort(key=lambda item: item[0])
-        start, _end, row = candidates[0]
-        witness = dict(base, ts=row.get("ts"), route=row.get("route"), model=row.get("model"),
-                       start_offset_s=round((start - created) / 1000, 3), duration_ms=row.get("ms"),
-                       effort_updates_folded=row.get("effort_updates_folded"),
+            if identity.get("call_id") and row.get("call_id") != identity["call_id"]:
+                continue
+            candidates.append(row)
+        if len(candidates) != 1:
+            return {"verified": None, "exchange_id": identity["exchange_id"], "proxy_attempt": identity["proxy_attempt"],
+                    "reason": "no unique successful /openai/v1/responses proxy row has the exact first NEW call identity"}
+        row = candidates[0]
+        witness = dict(exchange_id=row["exchange_id"], proxy_attempt=row["proxy_attempt"], call_id=row.get("call_id"),
+                        ts=row.get("ts"), route=row.get("route"), model=row.get("model"), duration_ms=row.get("ms"),
+                        effort_updates_folded=row.get("effort_updates_folded"),
                        effort_before=row.get("effort_before"), effort_after=row.get("effort_after"))
         if (isinstance(row.get("effort_updates_folded"), int) and row.get("effort_updates_folded") >= 1
                 and row.get("effort_after") == changed_level):
             return dict(witness, verified=True)
         return dict(witness, verified=False,
-                    reason="the earliest successful proxy request serving the first NEW call (start "
-                           f"{witness['start_offset_s']}s vs the call, {row.get('route')}/{row.get('model')}) does "
+                    reason="the exact proxy request serving the first NEW call "
+                           f"({row.get('exchange_id')}/{row.get('proxy_attempt')}) does "
                            f"not show a folded configuration_update ending at {changed_level!r} "
                            f"(folded={row.get('effort_updates_folded')!r}, after={row.get('effort_after')!r}); a "
                            "later correct call cannot substitute")
 
     def corroborate(self) -> None:
+        """Compare numerical counters and folded effort through one positive schema-2 exchange hierarchy."""
         created = [v["id"] for v in self.sessions.values()]
         proxy = self._log_rows(self.state_dir / "opencode-payload-proxy" / "requests.jsonl", created)
         tap = self._log_rows(self.state_dir / "opencode-companion" / "openai-usage.jsonl", created)
@@ -1386,15 +1364,15 @@ class Smoke:
         f2 = self.sid("f2")
         f2_obs = self.observations.setdefault("f2", {})
         new = (f2_obs.get("expected") or {}).get("new") or {}
-        witness = self._proxy_witness(proxy, f2, new, self.m["changed_level"])
+        witness = self._proxy_witness(proxy, f2, new, self.m["changed_level"], f2_obs.get("tap"))
         f2_obs["effective_effort"] = witness
         f2_obs["pre_proxy_effort"] = (f2_obs.get("tap") or {}).get("reasoning")
         if witness.get("verified") is True:
             self.check("f2.effective_effort", True,
-                       f"post-proxy corroboration on the FIRST request: {witness.get('route')} "
-                       f"{witness.get('model')} folded {witness.get('effort_updates_folded')} update(s), effort "
-                       f"{witness.get('effort_before')}→{witness.get('effort_after')} (start "
-                       f"{witness.get('start_offset_s')}s vs the call)", facts=witness)
+                        f"post-proxy corroboration on the FIRST request: {witness.get('route')} "
+                        f"{witness.get('model')} folded {witness.get('effort_updates_folded')} update(s), effort "
+                        f"{witness.get('effort_before')}→{witness.get('effort_after')} (exact exchange "
+                        f"{witness.get('exchange_id')}/{witness.get('proxy_attempt')})", facts=witness)
         elif witness.get("verified") is False:
             self.check("f2.effective_effort", False, witness.get("reason") or "first-request effort mismatch",
                        facts=witness)

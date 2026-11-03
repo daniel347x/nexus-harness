@@ -1,0 +1,150 @@
+"""Shared status delivery: exact, read-only, no silence rule and unchanged native wait outcomes."""
+from __future__ import annotations
+
+import io
+import json
+import sys
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import oc_stream_status as status
+import oc_seat as seat
+import oc_running as running
+
+
+def stream(**fields):
+    return {"schema": 2, "session_id": "ses_test", "exchange_id": "epoch:123", "proxy_attempt": 1,
+            "call_id": "prepared-call", "relay_phase": "normal_end", "relay_end_at_ms": 1000,
+            "as_of_ms": 50_000_000, "unresolved": True, "coverage": ["native_binding_absent"], **fields}
+
+
+def payload(*streams, **fields):
+    return {"schema": 2, "now": 100, "sessions": {}, "streams": list(streams),
+            "observation": {"worker_state": "observing", "as_of_ms": 50_000_000, "coverage": []}, **fields}
+
+
+def test_private_status_override_single_request_and_unknown_is_not_empty(monkeypatch):
+    calls = []
+    monkeypatch.setenv("OC_PROXY_URL", "http://127.0.0.1:49772/")
+    class Response(io.BytesIO):
+        pass
+    def get(url, timeout):
+        calls.append((url, timeout))
+        return Response(json.dumps(payload(stream())).encode())
+    monkeypatch.setattr(status.urllib.request, "urlopen", get)
+    result = status.read_status("ses_test", timeout=1)
+    assert calls == [("http://127.0.0.1:49772/_proxy/status?session=ses_test", 1)]
+    assert result["streams"][0]["exchange_id"] == "epoch:123"
+    monkeypatch.setattr(status.urllib.request, "urlopen", lambda *a, **k: (_ for _ in ()).throw(TimeoutError()))
+    unavailable = status.read_status()
+    assert unavailable["observation"]["coverage"] == ["proxy_unavailable"]
+    assert "unavailable" in status.observation_lines(unavailable, "ses_test")[0]
+    assert "legacy_or_missing" in status.observation_lines({"sessions": {}}, "ses_test")[0]
+
+
+def test_bound_independent_phases_unbound_exact_ids_and_old_facts_have_no_age_filter():
+    bound = stream(native_step={"assistant_message_id": "msg_own"}, native_attempt={"start_event_id": "evt_attempt"},
+                   provider_phase="open", step_phase="open", native_as_of_ms=2000,
+                   tools={"phase": "settled", "streaming": 0, "running": 0, "completed": 5, "error": 0}, coverage=[])
+    line = status.format_stream(bound)
+    for word in ("relay ended", "prepared-call", "epoch:123", "upstream attempt 1", "msg_own@evt_attempt",
+                 "provider phase open", "5 settled", "step open", "native as of", "relay end", "as of", "observation only"):
+        assert word in line
+    assert "native step binding unavailable" in status.format_stream(stream())
+    assert status.observation_lines(payload(stream()), "ses_test")
+    assert status.observation_lines(payload(stream(unresolved=False)), "ses_test") == []
+    assert status.observation_lines(payload(stream(session_id="ses_other")), "ses_test") == []
+
+
+def test_concurrent_retries_are_not_a_session_slot_or_an_old_attempt():
+    a = {"phase": "backoff", "attempt": 1, "proxy_attempt": 1, "exchange_id": "a", "next_try_at": 105, "updated": 1}
+    b = {**a, "exchange_id": "b"}
+    recovered = {**a, "phase": "recovered", "attempt": 2, "proxy_attempt": 2, "next_try_at": None, "updated": 2}
+    rows = [stream(exchange_id="a", retry=a), stream(exchange_id="a", proxy_attempt=2, retry=recovered), stream(exchange_id="b", retry=b)]
+    lines = status.retry_lines(payload(*rows), "ses_test", since=90)
+    assert len(lines) == 1 and "exchange b" in lines[0] and "next in 5s" in lines[0]
+
+
+@pytest.mark.parametrize("phase,code", [("running", 2), ("unknown", 5), ("done", 0), ("superseded", 9), ("manager_failed", 4)])
+def test_wait_every_return_prints_old_unresolved_fact_without_changing_codes_or_sleep(monkeypatch, capsys, phase, code):
+    sleeps, proxy_reads, phase_reads = [], [], []
+    monkeypatch.setattr(seat.time, "sleep", sleeps.append)
+    monkeypatch.setattr(seat, "proxy_retry_state", lambda sid: proxy_reads.append(sid) or payload(stream()))
+    messages = [{"type": "assistant", "id": "msg", "time": {"created": 200, "completed": 300},
+                 "tokens": {"input": 1, "output": 1, "cache": {"read": 0, "write": 0}}, "cost": 0},
+                {"type": "idle", "outcome": "failed" if phase == "manager_failed" else "succeeded"}]
+    def wait(sid):
+        phase_reads.append(sid)
+        return ("done" if phase in ("done", "manager_failed") else phase, messages, "fixture")
+    monkeypatch.setattr(seat, "wait_phase", wait)
+    monkeypatch.setattr(seat, "oc_request", lambda *a, **k: (200, {"id": "ses_test", "time": {"created": 100},
+                        "metadata": {"fork_source": "manager"} if phase == "manager_failed" else {}}))
+    result = seat.do_wait("ses_test", -1, superseded=(lambda: "handed over") if phase == "superseded" else None)
+    assert result == code
+    assert sleeps == [3] and proxy_reads == ["ses_test"]
+    assert len(phase_reads) == (0 if phase == "superseded" else 1)
+    out = capsys.readouterr().out
+    assert status.format_stream(stream()) in out
+    if phase not in ("done", "manager_failed"):
+        assert "✅" not in out
+
+
+def test_wait_gone_and_accounting_error_also_deliver_fact(monkeypatch, capsys):
+    monkeypatch.setattr(seat.time, "sleep", lambda _: None)
+    monkeypatch.setattr(seat, "proxy_retry_state", lambda _: payload(stream()))
+    monkeypatch.setattr(seat, "wait_phase", lambda _: ("gone", [], "fixture gone"))
+    with pytest.raises(SystemExit):
+        seat.do_wait("ses_test", 5)
+    assert status.format_stream(stream()) in capsys.readouterr().out
+
+
+def test_busy_healthy_tool_phase_is_not_a_relay_ending_or_an_early_return(monkeypatch, capsys):
+    monkeypatch.setattr(seat.time, "sleep", lambda _: None)
+    monkeypatch.setattr(seat, "proxy_retry_state", lambda _: payload(stream(unresolved=False, provider_phase="returned",
+                                     step_phase="open", tools={"phase": "pending", "running": 2})))
+    monkeypatch.setattr(seat, "wait_phase", lambda _: ("running", [], ""))
+    assert seat.do_wait("ses_test", -1) == 2
+    assert "relay ended" not in capsys.readouterr().out
+
+
+def test_info_prints_shared_fact_before_native_session_or_history_can_block(monkeypatch, capsys):
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    monkeypatch.setattr(seat, "resolve_sid", lambda sid: sid)
+    monkeypatch.setattr(seat, "proxy_retry_state", lambda _: payload(stream()))
+    def native(*a, **k):
+        entered.set()
+        assert release.wait(5)
+        return 200, {"id": "ses_test", "metadata": {}, "time": {"created": 100}}
+    monkeypatch.setattr(seat, "oc_request", native)
+    monkeypatch.setattr(seat, "oc_status", lambda: (True, {"ses_test": "busy"}))
+    monkeypatch.setattr(seat, "oc_messages", lambda _: [])
+    def run():
+        seat.cmd_info(SimpleNamespace(sid="ses_test", tail=10)); finished.set()
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert entered.wait(5)
+        assert status.format_stream(stream()) in capsys.readouterr().out
+        assert not finished.is_set()
+    finally:
+        release.set(); thread.join(5)
+    assert finished.is_set()
+
+
+def test_boom_running_and_shared_recent_rows_use_formatter_without_histories(monkeypatch):
+    session = {"id": "ses_test", "agent": "test", "model": {"providerID": "openai", "id": "gpt-test"},
+               "metadata": {"kind": "seat"}, "time": {"created": 1, "updated": 2}, "title": "fixture"}
+    from oc_view_entries import ViewEntries
+    inventory = ViewEntries([session])
+    entry = next(iter(inventory.groups.values()))
+    monkeypatch.setattr(seat, "oc_messages", lambda *a: pytest.fail("lean view must not read history"))
+    fact = payload(stream())
+    recent = "\n".join(running.render_lean_entry(inventory, entry, True, {}, proxy=fact))
+    active = running.render_running({"ses_test": {"type": "running"}}, [session], proxy=fact)
+    assert status.format_stream(stream()) in recent and status.format_stream(stream()) in active
+    unavailable = running.render_running({"ses_test": {}}, [session], proxy=None)
+    assert "proxy observation unavailable" in unavailable

@@ -78,7 +78,7 @@ function nativeScalars(event: any): Record<string, unknown> | undefined {
     if (Number.isFinite(data.attempt)) row.retry_attempt = data.attempt
     if (Number.isFinite(data.at)) row.retry_at = data.at
   }
-  if (event.type === "session.execution.interrupted" && ["user", "superseded", "restart", "shutdown"].includes(data.reason))
+  if (event.type === "session.execution.interrupted" && ["user", "superseded", "inactivity", "shutdown"].includes(data.reason))
     row.interrupted_reason = data.reason
   return row
 }
@@ -185,6 +185,7 @@ function subscribeNative(ctx: any, generation: string, pluginHash: string) {
     state: () => state,
     known: (sid: string) => { if (scalarID(sid)) knownSessions.add(sid) },
     async cleanup() {
+      if (stopped) return
       stopped = true
       state = writerFailed ? "writer_error" : "retired"
       controller.abort()

@@ -3013,29 +3013,16 @@ def claude_sessions_on_socket(socket: str) -> list[dict]:
 
 # ------------------------------------------------------------------------------------ wait
 
-def proxy_retry_state(sid: str) -> dict | None:
-    """The payload proxy's retry state for one OpenCode session (GET /_proxy/status?session=…), or None when the proxy
-    is unreachable or has nothing on it. The proxy retries 429 / 5xx before OpenCode sees them ([ap:F29OSR]), so a seat
-    held there is busy with no new turns: this is how `wait` tells a backoff from a hang."""
-    import urllib.request
-    url = os.environ.get("OC_PROXY_URL", "http://127.0.0.1:4097").rstrip("/") + f"/_proxy/status?session={sid}"
-    try:
-        with urllib.request.urlopen(url, timeout=3) as r:
-            return (json.loads(r.read().decode("utf-8")).get("sessions") or {}).get(sid)
-    except Exception:  # noqa: BLE001
-        return None
+def proxy_retry_state(sid: str) -> dict:
+    """One short shared status read: concurrent exact retries and unresolved relay facts, or explicit unavailable."""
+    from oc_stream_status import read_status
+    return read_status(sid, timeout=3)
 
 
 def fmt_retry_state(s: dict) -> str:
-    what = f"upstream {s.get('last_status') or 'connection error'} on {s.get('route')} {s.get('model') or ''}".rstrip()
-    if s.get("phase") == "backoff":
-        return (f"⏸️  busy, proxy backoff: {what}, retry {s.get('attempt')}/{s.get('max_retries')}, next in "
-                f"{s.get('next_in_s', '?')}s (not hung; keep waiting)")
-    if s.get("phase") == "recovered":
-        return f"↪️  proxy backoff over: recovered after {s.get('attempt')} attempts ({what})"
-    if s.get("phase") == "gave_up":
-        return f"❌ proxy gave up after {s.get('attempt')} attempts: {what}; the error went to OpenCode"
-    return f"proxy: {s.get('phase')} ({what})"
+    """Compatibility entry point, using the same formatter as the boom."""
+    from oc_stream_status import format_retry
+    return format_retry(s)
 
 
 def last_api_error(msgs: list[dict]) -> str | None:
@@ -3090,84 +3077,92 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat wait ses_…`: active/inbox/paged-idle lifecycle: 0 done, 2 running, 5 UNKNOWN, 1 gone, 9 handed over; Manager forks also 4 on failure. Own spend excludes copied history; shared frozen first-NEW-call account, labelled original on follow-ups, never a live-base denominator; proxy backoff/error reporting and explicit tail for 20000-character fork bells retained.,
+#   comment=Unchanged native active/inbox/paged-idle wait and exit codes with own-spend and frozen fork accounting; one shared proxy read per lap prints exact unresolved relay facts at every return without a wake or an age filter.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
     `after` own turns, so only the follow-up's turns/cost/text are reported. Any cache account remains explicitly
     the original fork's first NEW call, derived before slicing, not a follow-up warmth claim.
-    While busy, prints the proxy's retry state whenever it changes (a seat in 429 backoff is not hung). The exit codes
+    While busy, prints the proxy's retry state whenever it changes; every return prints unresolved relay facts
+    from that lap's independent short proxy read, regardless of age. Observation adds no wake or native done proof.
+    The exit codes
     are the Claude wait's where they mean the same: a server that cannot be read is UNKNOWN (5 at --max, observed
     again until then: a restarting server comes back), never "still running"; `superseded` as in oc_claude.wait.
     `tail` is the result budget on either runtime; Manager forks signal failed/interrupted work with exit 4."""
+    from oc_stream_status import observation_lines, retry_lines
     t0 = time.time()
     time.sleep(3)
-    seen, said = None, None
-    while True:
-        gone = superseded() if superseded else None
-        if gone:
-            print(gone, flush=True)
-            return oc_backend.EXIT_HANDED_OVER
-        phase, msgs, reason = wait_phase(sid)
-        if phase == "gone":
-            raise SystemExit(f"❌ {sid}: {reason}")
-        if phase == "unknown" and reason != said:
-            print(f"❓ {sid} unknown: {reason}", flush=True)
-        said = reason if phase == "unknown" else None
-        rs = proxy_retry_state(sid)
-        key = (rs or {}).get("phase"), (rs or {}).get("attempt")
-        if rs and key != seen and (rs.get("phase") == "backoff" or (rs.get("updated") or 0) >= t0 - 60):
-            print(fmt_retry_state(rs), flush=True)
-            seen = key
-        if phase == "done":
-            break
-        if time.time() - t0 > max_s:
-            if rs and rs.get("phase") == "backoff":
-                print(fmt_retry_state(rs))
-            if phase == "unknown":
-                print(f"❓ {sid} UNKNOWN after {max_s}s: {reason}. Never treat it as done; read its socket for landed "
-                      f"work, and call `{SEAT_HINT} wait {sid} --max {max_s}` again.")
-                return oc_backend.EXIT_UNKNOWN
-            print(f"⏳ {sid} still running after {max_s}s — call `{SEAT_HINT} wait {sid} --max {max_s}` again")
-            return 2
-        time.sleep(5)
-    api_err = last_api_error(msgs)
-    if api_err:
-        print(f"❌ {sid} idle on {api_err}")
-    code, session = oc_request("GET", f"/api/session/{sid}")
-    if code != 200 or not isinstance(session, dict):
-        raise SystemExit(f"❌ {sid} idle, but session accounting is unavailable (GET → {code}); no cost claimed")
-    meta = session.get("metadata") or {}
+    seen, said, rs = None, None, None
     try:
-        asst, inherited = split_session_turns(session, msgs)
-    except (ValueError, TypeError, AttributeError, OverflowError) as e:
-        line = format_fork_cache(fork_cache_account(session, msgs), original=bool(after))
-        if line:
-            print(line)
-        raise SystemExit(f"❌ {sid} idle, but {e}; no cost claimed") from e
-    account_line = format_fork_cache(fork_cache_account(session, msgs), original=bool(after))
-    if after:
-        asst, inherited = asst[after:], []
-    total = sum(msg_cost(m) for m in asst)
-    print(f"✅ {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · ${total:.4f} · outcome {outcome_of(msgs)}"
-          + (" · follow-up only (earlier turns excluded)" if after else ""))
-    if inherited:
-        copied_cost = sum(msg_cost(m) for m in inherited)
-        print(f"   excludes ${copied_cost:.4f} copied history ({len(inherited)} turn(s)); charged in the source session(s)")
-    for k, m in enumerate(asst):
+        while True:
+            rs = proxy_retry_state(sid)  # still one short read per lap, also available on handover/gone returns
+            gone = superseded() if superseded else None
+            if gone:
+                print(gone, flush=True)
+                return oc_backend.EXIT_HANDED_OVER
+            phase, msgs, reason = wait_phase(sid)
+            if phase == "gone":
+                raise SystemExit(f"❌ {sid}: {reason}")
+            if phase == "unknown" and reason != said:
+                print(f"❓ {sid} unknown: {reason}", flush=True)
+            said = reason if phase == "unknown" else None
+            lines = tuple(retry_lines(rs, sid, since=t0 - 60))
+            if lines and lines != seen:
+                for line in lines:
+                    print(line, flush=True)
+                seen = lines
+            if phase == "done":
+                break
+            if time.time() - t0 > max_s:
+                for line in retry_lines(rs, sid, only_backoff=True):
+                    print(line)
+                if phase == "unknown":
+                    print(f"❓ {sid} UNKNOWN after {max_s}s: {reason}. Never treat it as done; read its socket for landed "
+                          f"work, and call `{SEAT_HINT} wait {sid} --max {max_s}` again.")
+                    return oc_backend.EXIT_UNKNOWN
+                print(f"⏳ {sid} still running after {max_s}s — call `{SEAT_HINT} wait {sid} --max {max_s}` again")
+                return 2
+            time.sleep(5)
+        api_err = last_api_error(msgs)
+        if api_err:
+            print(f"❌ {sid} idle on {api_err}")
+        code, session = oc_request("GET", f"/api/session/{sid}")
+        if code != 200 or not isinstance(session, dict):
+            raise SystemExit(f"❌ {sid} idle, but session accounting is unavailable (GET → {code}); no cost claimed")
+        meta = session.get("metadata") or {}
         try:
-            print(fmt_turn(k, m))
-        except (ValueError, TypeError, AttributeError, OverflowError):
-            print(f"    turn {k:>2}: token details unavailable · ${msg_cost(m):.4f}")
-    if account_line:
-        print(account_line)
-    final = msg_text(asst[-1]).strip() if asst else ""
-    if final:
-        print("-" * 96)
-        print(final[-tail:])
-    if meta.get("fork_source") == "manager" and (api_err or outcome_of(msgs) in ("failed", "interrupted")):
-        return oc_backend.EXIT_ATTENTION
-    return 0
+            asst, inherited = split_session_turns(session, msgs)
+        except (ValueError, TypeError, AttributeError, OverflowError) as e:
+            line = format_fork_cache(fork_cache_account(session, msgs), original=bool(after))
+            if line:
+                print(line)
+            raise SystemExit(f"❌ {sid} idle, but {e}; no cost claimed") from e
+        account_line = format_fork_cache(fork_cache_account(session, msgs), original=bool(after))
+        if after:
+            asst, inherited = asst[after:], []
+        total = sum(msg_cost(m) for m in asst)
+        print(f"✅ {sid} idle · {meta.get('kind', 'session')} · {len(asst)} turn(s) · ${total:.4f} · outcome {outcome_of(msgs)}"
+              + (" · follow-up only (earlier turns excluded)" if after else ""))
+        if inherited:
+            copied_cost = sum(msg_cost(m) for m in inherited)
+            print(f"   excludes ${copied_cost:.4f} copied history ({len(inherited)} turn(s)); charged in the source session(s)")
+        for k, m in enumerate(asst):
+            try:
+                print(fmt_turn(k, m))
+            except (ValueError, TypeError, AttributeError, OverflowError):
+                print(f"    turn {k:>2}: token details unavailable · ${msg_cost(m):.4f}")
+        if account_line:
+            print(account_line)
+        final = msg_text(asst[-1]).strip() if asst else ""
+        if final:
+            print("-" * 96)
+            print(final[-tail:])
+        if meta.get("fork_source") == "manager" and (api_err or outcome_of(msgs) in ("failed", "interrupted")):
+            return oc_backend.EXIT_ATTENTION
+        return 0
+    finally:
+        for line in observation_lines(rs, sid):
+            print(line, flush=True)
 
 
 # @beacon[
@@ -3506,16 +3501,21 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 #   role=cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc_seat info SID`: resolver/status/socket/model/errors/proxy/last words plus the same frozen first-NEW-call account as wait (pending while busy); cc keeps its native info/accounting owner.,
+#   comment=Read-only seat info prints shared exact proxy observations before slow native session/history reads, then preserves status and frozen first-NEW-call accounting; cc keeps its native owner.,
 # ]
 def cmd_info(a) -> int:
     """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,
-    [ap:V0616D]: a raw curl with a mistyped id said 'Session not found' and a live seat was declared dead)."""
+    [ap:V0616D]: a raw curl with a mistyped id said 'Session not found' and a live seat was declared dead).
+    Print the independent relay facts before native enrichment can block."""
     if oc_backend.is_claude_handle(a.sid):
         with claude_hints():
             oc_claude.info(a.sid, tail=a.tail)
         return 0
     sid = resolve_sid(a.sid)
+    from oc_stream_status import status_lines
+    rs = proxy_retry_state(sid)
+    for line in status_lines(rs, sid):
+        print("   " + line, flush=True)
     code, s = oc_request("GET", f"/api/session/{sid}")
     if code != 200 or not isinstance(s, dict):
         raise SystemExit(f"❌ {sid}: GET → {code}")
@@ -3528,9 +3528,6 @@ def cmd_info(a) -> int:
     print(f"   kind={md.get('kind') or '?'} · socket={md.get('socket') or '—'} · parent={s.get('parentID') or '—'} · "
           f"model={model_ref_str(s.get('model'))} · messages={len(msgs)}"
           + ("" if sid in status or not status_ok else f" · last outcome {outcome_of(msgs)}"))
-    rs = proxy_retry_state(sid)
-    if rs:
-        print("   " + fmt_retry_state(rs))
     err = last_api_error(msgs)
     if err:
         print(f"   ❌ last turn ended on {err}")

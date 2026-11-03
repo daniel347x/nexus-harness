@@ -1095,10 +1095,12 @@ async def run(args: argparse.Namespace) -> int:
 #   id=oc-view@run_selected,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One observed inventory and selector pass; projects lean recent or named conductors/reports while preserving exact SID/detail/full and modal semantics. Worker/helper roster titles share the 180-character session-header budget so socket role/task tails remain readable. A named program's compact view ends with its newest implementer telemetry rows (oc_telemetry.view_lines). With --records, each recent program header is followed by its one cache-only records line.,
+#   comment=One inventory and selector pass; lean recent shares one exact proxy-observation batch without histories, named programs retain reports/telemetry, and exact SID/detail/full/modal and cache-only records semantics stay intact.,
 # ]
 async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> int:
     """Project selected entries; worker/helper roster titles keep the header's 180-character task-name budget.
+
+    Lean recent consumes one shared proxy observation batch, never conversation histories.
 
     `--records` (recent only here; running has its own entry point) reads each candidate program root once,
     cache-only, and puts its `records:` line directly under that program's header. On that path it REPLACES
@@ -1329,12 +1331,16 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
         print(f"Workflowy header/modal: {header_calls} calls; selected report/account reads counted below.")
     print(RULE)
 
+    proxy = None
+    if any(why == "recent activity" for why in selected.values()) and not args.full and not getattr(args, "detail", False):
+        from oc_running import proxy_states
+        proxy = proxy_states()
     for key, why in selected.items():
         e = inventory.groups.get(key)
         info = info_by_key.get(key)
         if e and why == "recent activity" and not args.full and not getattr(args, "detail", False):
             from oc_running import render_lean_entry
-            lines = render_lean_entry(inventory, e, status_ok, status)
+            lines = render_lean_entry(inventory, e, status_ok, status, proxy=proxy)
             print(lines[0])
             record = record_for(records, key[1]) if key[0] == "program" else ""
             if record:
