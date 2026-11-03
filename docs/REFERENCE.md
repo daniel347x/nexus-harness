@@ -48,9 +48,10 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   It shares one daemon connection and one invocation-local read set (never a persistent cache), runs in file order,
   updates later selections after its own successful appends, and stops at the first unsuccessful command. Existing
   single-command forms and their output are unchanged.
-- **Tests:** `python -X utf8 -m pytest scripts -q --ignore=scripts/test_opencode_server.py --ignore=scripts/oc_mcp_silence_test.py`
-  (Windows; `oc_mcp_silence_test.py` is a live check that pytest would collect by its name) and
-  `python3 -m pytest scripts/test_opencode_server.py -q` (WSL).
+- **Tests (all in WSL):** `python3 -m pytest scripts -q --ignore=scripts/test_opencode_server.py --ignore=scripts/oc_mcp_silence_test.py`
+  (about 10 minutes, so run it in the background; `oc_mcp_silence_test.py` is a live check that pytest would collect
+  by its name) and `python3 -m pytest scripts/test_opencode_server.py -q`. The Windows side cannot collect the suite
+  (`os.getuid` and `fcntl` at import).
 - **No version gates:** `scripts/test_no_version_gates.py` fails when non-test code anywhere in the repository
   compares against, or allowlists, an exact version of an external tool (Claude Code, OpenCode, CodeNomad): a tool
   update must never silently switch a feature off. Check the capability the code relies on instead, failing closed

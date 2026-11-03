@@ -546,7 +546,7 @@ class ModelSelection(unittest.TestCase):
         cfg = json.loads((oc_seat.REPO / "config/opencode.json").read_text())
         self.assertEqual(cfg["providers"]["openai"]["models"]["gpt-6.1-sol-fast"]["limit"],
                          {"context": 872000, "input": 872000, "output": 128000})
-        self.assertEqual(cfg["model"], "openrouter/deepseek/deepseek-v4.1-flash-1017")
+        self.assertEqual(cfg["model"], "anthropic/claude-haiku-5-5#high")
         self.assertEqual(oc_common.context_profile("gpt-6.1-sol-fast"), oc_common.context_profile("gpt-6.1-sol"))
 
 
