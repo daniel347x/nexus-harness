@@ -116,6 +116,53 @@ test('an explicit high choice survives refreshed defaults and is launched unchan
   assert.equal(server.calls.find(c => c.url === '/api/claude/launch-manager').body.effort, 'high');
 });
 
+test('the conversation top row’s ＋ and ↳ keep Programs’ hidden and disabled rule and open its one box under the row', async () => {
+  const {f, server} = setup({managerNames: [['Manager-Session-219']]});
+  // The frame's nodes, for what the fake DOM leaves out: the box moves between its two homes, and each holds what the box holds.
+  const box = f.el('claude-new-box'), slot = f.el('history-new-slot'), home = f.el('claude-new-manager-row'), inBox = ['claude-new-box','claude-new-manager-form','claude-new-sub-form','claude-new-status'].map(f.el);
+  for (const place of [slot, home]) { place.appendChild = node => { node.parentNode = place; }; place.contains = node => box.parentNode === place && inBox.includes(node); }
+  const here = id => f.el(id).onclick();
+  box.parentNode = home;
+  f.el('claude-new-manager-form').hidden = f.el('claude-new-sub-form').hidden = true;
+  vm.runInContext('wireNewManager()', f.ctx);
+  assert.equal(f.el('history-new').hidden, false);
+  f.api.state.backend = 'opencode'; f.api.renderNewManager();
+  assert.equal(f.el('history-new').hidden, true);
+  f.api.state.backend = 'claude'; f.api.renderNewManager();
+  assert.equal(f.el('history-new').hidden, false);
+  f.api.state.claudeLaunch = {phase:'launching'}; f.api.renderNewManager();
+  assert.deepEqual(['history-new-manager','history-new-sub','claude-new-manager','claude-new-sub'].map(id => f.el(id).disabled), [true, true, true, true]);
+  f.api.state.claudeLaunch = null; f.api.renderNewManager();
+  assert.deepEqual(['history-new-manager','history-new-sub'].map(id => f.el(id).disabled), [false, false]);
+  here('history-new-manager'); await settle();
+  assert.equal(box.parentNode, slot);
+  assert.equal(f.el('claude-new-manager-form').hidden, false);
+  assert.equal(f.el('claude-new-name').value, 'Manager-Session-183');
+  assert.match(f.el('claude-new-status').textContent, /first message goes out/);
+  here('history-new-sub'); await settle();  // ↳ takes over, one box at a time
+  assert.equal(f.el('claude-new-manager-form').hidden, true);
+  assert.equal(f.el('claude-new-sub-form').hidden, false);
+  assert.equal(f.el('claude-new-sub-title').textContent, 'Sub-session 219-a of Manager-Session-219');
+  here('history-new-sub');  // a second click closes it, and the line goes with it
+  assert.equal(f.el('claude-new-sub-form').hidden, true);
+  assert.equal(f.el('claude-new-status').textContent, '');
+  here('history-new-manager'); await settle();
+  f.el('claude-new-cancel').onclick();
+  assert.equal(f.el('claude-new-manager-form').hidden, true);
+  assert.equal(f.el('claude-new-status').textContent, '');
+  f.el('claude-new-status').textContent = 'a failure nobody reopened';
+  f.el('claude-new-status').onclick();
+  assert.equal(f.el('claude-new-status').textContent, '');
+  // Programs' own button fetches the box home, and there the line stays, as ever.
+  await f.api.openNewManager();
+  assert.equal(box.parentNode, home);
+  f.el('claude-new-cancel').onclick();
+  assert.match(f.el('claude-new-status').textContent, /first message goes out/);
+  f.el('claude-new-status').onclick();
+  assert.match(f.el('claude-new-status').textContent, /first message goes out/);
+  assert.ok(!server.calls.some(c => c.url === '/api/claude/launch-manager'));
+});
+
 test('with its checkbox off New Manager sends nothing; without manager-order.js it launches anyway and says so', async () => {
   for (const variant of ['unticked', 'no-order']) {
     const {f, server} = setup({order: variant !== 'no-order'});

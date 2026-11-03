@@ -45,7 +45,8 @@ not plain "Ready", UUID/source on hover), model/thinking pill, Manager model/thi
 the context line stay visible, in smaller type; the OpenCode session dropdown is hidden; receipts,
 status lines, Refresh/Wait/Re-check settings and Refine-without-context sit behind one
 **▸ details** toggle (collapsed by default, remembered). **＋ New Manager** sits at the top of the
-conversation view's session list in its normal header (round 6). The only Interrupt is the
+conversation view's session list in its normal header (round 6), and as a small ＋ at the right of
+the conversation's top row. The only Interrupt is the
 one beside Send. The context **view** dialog opens scrolled to the newest context; Escape
 closes it (native dialog). The buttons under the editor (Refine, Send, Interrupt, last sent,
 originals) are compact single-line buttons; the cost totals wrap to their own line when narrow.
@@ -408,7 +409,7 @@ Each host window or selector is read through every byte-bounded list page, with
 the same selection and a fresh per-call read deadline. An older host's array is
 the complete answer after one call; Everything live explicitly selects all ages.
 **Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
-On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before.
+On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before. The conversation top row's ＋ and ↳, and the box opened from them, are outside it.
 Press **⤡** to restore the header with open forms and drafts untouched; the desktop choice is remembered in this browser across reloads.
 Phone Programs has the same button at the right end of **Show**: it maximizes the pane, hiding the
 live-scope row and other header extras, leaving Show and the tiny activity/updated line. Press it
@@ -1669,6 +1670,25 @@ current behavior only.
   touches the Claude host, so it is the crisis route while that host is down. The pane never runs
   `oc.sh session sub` itself: the new sub-session does, per [ap:M8T0EO], and stamps
   `--session 219-b` from then on.
+* **＋ and ↳ in the conversation's top row** (desktop): the same two buttons as glyphs, the words in
+  their tooltips, at the very right of `#history-topbar`, siblings of the ribbon and never inside it
+  (`activity()` rewrites the ribbon every second). `renderNewManager` hides and disables them on
+  Programs' own rule, so they are off when the backend is not Claude and on `/sessions` alone; they
+  stay there whatever conversation is shown, and with nothing selected. A click runs Programs' own
+  opener with the one box moved under the row: `placeNewBox` (`app.js`) moves `#claude-new-box`, both
+  forms and the status line, into `#history-new-slot`, and back when opened from Programs, as it
+  moves `#manager-new-choices` between the two forms. So every control, handler and launch path is
+  the one above, nothing is duplicated, and opening from either place fetches the box, which can
+  never be left in a hidden pane; a second click on the glyph closes it. It lies over the conversation,
+  hung from the row whatever the row wraps to and fitted to the frame with its own scroll (CSS alone:
+  on this absolute box `100%` is the row's height), so opening it changes no height and Following and
+  the reading place never notice. **Launch & select** or **Send** closes it as
+  above and only the status line stays under the row, so no pane opens or closes. Under the row that
+  line lasts until its work is done: it goes when the launch is adopted (the conversation is on the
+  new session by then, and the editor's own status says Ready), on Close, or on its ✕; a refusal
+  reopens the box here with the words kept, and a failure after the box closed stays in red until
+  dismissed. In Programs the line stays as it always has. The phone has both under ⋯ in Chat's row,
+  two taps, and its row has no room: `/m` is unchanged.
 * **Quota row** (desktop sidebar only, under ＋ New Manager, above the Show filter; `static/sessions-quota.js`,
   never loaded by `/m` or `/m-programs.html`): one small gauge per allotment window the phone's Context
   view shows (Claude five-hour `5h` while Anthropic still reports it, `wk`, `Fable`; every ChatGPT window; the
@@ -4399,9 +4419,15 @@ reversed Manager row click on both backends, with its fold chip, role filters, H
 the offer agreeing with Programs' newest Manager, the same button surviving a real mouse press across
 repaints, Enter/Space, the normal selected bar and the offer returning. Both backends' clicks reach the
 actual parent editor's validated Send / Refine target; named screenshots accompany its CDP receipt.
+`new-session-buttons` runs the actual editor and sessions page with real frames and a real mouse, Programs hidden: ＋ and ↳ right of
+the ribbon through its repaints and with nothing selected, the real box under the row, the reading place and Following untouched,
+one box across both places and ⤢, a short window, a refusal, Launch and ↳ Send once through the existing route landing on the new
+session in the same pane with its first message sent once (the real `browse-session` message, which `about:srcdoc` needs the app's
+`'*'` fallback to carry), a failure after the box closed, Programs' own buttons unchanged, the hidden and disabled rule and `/sessions`
+on its own; named screenshots accompany its CDP receipt.
 `conversation-width` runs the actual editor, sessions page, toggles and `item-stars.js` in real time (a ResizeObserver needs real
 frames, which virtual time does not give) with a real mouse: Show in a squeezed conversation with ★ Starred then closed, and
-reopened, a divider drag at every step, the window resized, a row taller than the view, a tool bar deep in its row, a row
+reopened, a divider drag at every step, the window resized, the top row wrapping in a narrow column, a row taller than the view, a tool bar deep in its row, a row
 repainted under the reading position, Following pinned through all of it, a pause staying a pause and no page loaded just after
 a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width, and
 Show with the column hidden.

@@ -683,6 +683,20 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 /* While the halt line still sits inside the status topbar, it takes a whole second row of it. */
 #history-topbar > #history-halt { order:3; flex:0 0 100%; }
 #history-halt[hidden] { display:none; }
+/* ＋ New Manager and ↳ New sub-session at the very right of the row: glyphs only, the words in their tooltips. */
+#history-new { order:2; flex:none; display:flex; gap:3px; margin-left:auto; }
+#history-new[hidden] { display:none; }
+#history-new > button { width:24px; height:24px; padding:0; line-height:1; background:transparent; border-color:var(--line); color:var(--text-2); }
+#history-new > button:hover:not(:disabled) { background:var(--surface-3); color:var(--text); }
+/* The one New Manager box, moved here when opened from this row (app.js placeNewBox). It lies over the conversation, so
+   opening it changes no height: Following and the reading place never notice. It hangs from the row whatever the row wraps
+   to, and fits the frame: on this absolute box 100% is the row's own height. It shows only while it holds something. */
+#history-new-slot { display:none; position:absolute; top:calc(100% + 3px); right:0; width:min(460px,100%); max-height:calc(100vh - 27px - 100%); overflow:auto; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface); box-shadow:0 8px 28px #0008; }
+#history-new-slot:has(#claude-new-manager-form:not([hidden]),#claude-new-sub-form:not([hidden]),#claude-new-status:not(:empty)) { display:block; }
+#history-new-slot :is(#claude-new-manager-form,#claude-new-sub-form) { margin-top:0; border:0; }
+/* Box closed, launch under way: this line alone stays, and ✕ (a click on it) dismisses it. */
+#history-new-slot #claude-new-status { margin:0; padding:3px 7px; cursor:pointer; }
+#history-new-slot #claude-new-status::after { content:" ✕"; }
 /* the OpenCode conversation header: where Dan is (title, ses_ id with copy, Open in CodeNomad) */
 .oc-header { flex:none; margin:3px 0 2px; padding:3px 8px; border:1px solid var(--glance-border); border-left:2px solid var(--backend-opencode); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-small); }
 .oc-header-line { display:flex; flex-wrap:wrap; align-items:baseline; gap:3px 8px; min-width:0; }

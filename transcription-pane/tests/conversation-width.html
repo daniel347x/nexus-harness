@@ -125,6 +125,17 @@
     record('the window narrowed ('+before+' → '+width()+'px): the row held ('+offCentre(heldW)+'px off)',width()!==before&&Math.abs(offCentre(heldW))<=LINE);
     frame.style.width='1400px';await frames();
 
+    // The top row wraps in a narrow column, its ＋ and ↳ with it: its height changes too, and the place still holds.
+    await squeeze();button('stars').click();await frames();
+    const wrapped=await pause(27),oneLine=he('history-topbar').offsetHeight;
+    // The line itself, the page's own memory of it: a row's centre moves when its label wraps.
+    const heldLine=state.reading?.holds?.[0],lineOff=()=>{const r=heldLine.node.getBoundingClientRect();return Math.round(r.top+heldLine.fraction*r.height-middle());};
+    button('stars').click();await frames();
+    record('the column narrowed until the top row wrapped ('+oneLine+' → '+he('history-topbar').offsetHeight+'px), ＋ and ↳ still in it: the line being read stayed in the middle ('+lineOff()+'px off)',
+      !!heldLine&&he('history-topbar').offsetHeight>oneLine&&he('history-new-manager').getClientRects().length>0&&he('history-new-sub').getBoundingClientRect().right<=he('history-topbar').getBoundingClientRect().right+1&&Math.abs(lineOff())<=2&&!state.follow&&state.followPaused);
+    button('stars').click();await frames();
+    record('and it unwraps with the place kept ('+lineOff()+'px off)',he('history-topbar').offsetHeight===oneLine&&Math.abs(lineOff())<=2);
+
     // A row far taller than the view: the line in the middle stays there, not merely the row.
     await squeeze();
     const tallRow=await pause(40);viewport.scrollTop+=500;await frames();

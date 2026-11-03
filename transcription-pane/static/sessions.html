@@ -10,6 +10,8 @@
 <div class="side-top">
 <section id="claude-new-manager-row" class="new-manager" aria-label="Start a new Manager" hidden>
 <div class="new-manager-buttons"><button id="claude-new-manager" title="Start a fresh, named Manager conversation and select it for Send; its default first message goes out as soon as it is ready. The current Manager keeps running untouched.">＋ New Manager</button><button id="claude-new-sub" title="New sub-session of the newest Manager-Session (the next letter): its first message, with room for the reason, then Send starts it">↳ Sub-session</button></div>
+<!-- The one box: both forms and the status line. It sits here, or under the conversation's top row when opened from there (the editor's placeNewBox). -->
+<div id="claude-new-box">
 <div id="claude-new-manager-form" hidden>
 <!-- Runtime, model and thinking: one set of controls, shown in whichever box is open (＋ New Manager or ↳ Sub-session). -->
 <div id="claude-new-choices-slot" class="manager-choices-slot"><div id="manager-new-choices">
@@ -35,6 +37,7 @@
 <div class="new-manager-actions"><button id="claude-new-sub-send" title="Start this sub-session on the runtime, model and thinking chosen here (the same choices as ＋ New Manager) and send this text as its first message">Send</button><button id="claude-new-sub-cancel">Close</button></div>
 </div>
 <div id="claude-new-status" role="status"></div>
+</div>
 </section>
 <div id="quota-bar" class="quota-bar" role="button" tabindex="0" aria-label="Subscription allotments used (Claude, ChatGPT); activate to read the providers now" title="Subscription allotments used · click to read the providers now"></div>
 <div class="side-bar"><select id="sessions-role" aria-label="Show a section, pinned entries or sessions of one role" title="Sections and Pinned keep trees, headings and home stubs; roles show flat matches"><option value="all">Show: every session</option><option value="showcase">📌 Pinned only</option>
@@ -72,6 +75,8 @@
 <div id="history-topbar"><span id="context-gauge" class="context-gauge" data-known="false" role="img" aria-label="Context gauge: unknown" title="Context: no figure known yet"></span>
 <span id="history-session-name" hidden></span>
 <div id="history-activity" role="status" aria-live="off">Choose a session</div>
+<!-- Programs' two buttons as glyphs, shown by the editor on the same rule (renderNewManager); the one box opens in the slot, under this row. -->
+<div id="history-new" hidden><button id="history-new-manager" type="button" aria-label="New Manager" title="New Manager: the same box as in Programs, opened here. The current Manager keeps running untouched">＋</button><button id="history-new-sub" type="button" aria-label="New sub-session" title="New sub-session of the newest Manager-Session (the next letter): the same box as in Programs, opened here">↳</button><div id="history-new-slot"></div></div>
 <div id="history-halt" role="status" hidden></div></div>
 <div id="oc-header" class="oc-header" aria-label="OpenCode conversation" hidden></div>
 <details id="history-more-info"><summary><span class="more-label">more info &amp; options</span><span class="more-alert" title="A status line below reports a problem">●</span></summary>
