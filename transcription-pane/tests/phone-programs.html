@@ -1011,6 +1011,8 @@
       favSeat(57,'FAVR02','Favorite running quick',true,8100,{liveState:{primary_turn_open:true}}));
     await redraw(()=>!!groupOf('Full programs')&&!!groupOf('Quick programs'));
     await fx.history.loadStars();fx.history.inventory(true);await sleep(30);
+    // Full programs arrived only in this fixture phase; browse their newly folded home for the stub checks.
+    if(groupOf('Full programs').querySelector('.section-toggle').getAttribute('aria-expanded')==='false')groupOf('Full programs').querySelector('h3').click();
     const favPhoneHead=favHeading(),favPhoneItems=favItemsIn(favGroup()).map(n=>(n.classList.contains('program')?'full:':'stub:')+favNameOf(n)).join('|'),favPhoneRun=favTitlesIn(groupOf('Running now')).join(',');
     check('Favorite programs: running favorites keep their full row only in Running now and lead as plain yellow stubs, full then quick ['+favPhoneHead+' · '+favPhoneItems+' · running: '+favPhoneRun+']',
       favHeading()==='Favorite programs · 6 programs'&&

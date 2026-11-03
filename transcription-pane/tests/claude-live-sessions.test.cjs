@@ -62,7 +62,8 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
   // Legacy inner-tree cases start in an already-browsing pane, not at its cold-load boundary.
   // Treat their directly supplied fixture keys as initialized; Programs return cases opt into
   // the actual fresh-load seed, also exercised end to end by programs-return.html.
-  if(!fresh){api.state.collapseSeeded.has=()=>true;api.state.treeCycle=undefined;api.state.oc.status='unavailable';}
+  if(!fresh){api.state.collapseSeeded.has=()=>true;api.state.treeCycle=undefined;api.state.oc.status='unavailable';
+    el('sessions-cycle').textContent='Collapse';el('sessions-cycle').dataset.next='collapse';}
   return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
 test('Programs opens host summaries only; native history is one deliberate read and stays through later host refreshes',async()=>{
