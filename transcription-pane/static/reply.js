@@ -2,8 +2,8 @@
  * its parent), in the page that holds the text box, so it covers that box and there are never two. Three phases in one window,
  * around ONE textarea (the phone's keyboard never drops between them):
  *   1. His instruction: an empty box; the standard Refine (selection, After ---, Undo) with the turn's own conversation as context.
- *   2. The blocks: Claude's sealed note-writer call with the reply prompt, each block opening with a ### heading; a checkbox sheet (one
- *      block skips it). The heading is simply the block's first line, so it renders on the sheet and the card and stays in the quote of the
+ *   2. The blocks: Claude's sealed note-writer call with the reply prompt, each block opening with a ### heading, short (✍️ Short, the go
+ *      button, and RA&B) or full (✍️ Full beside it: the prompt as it always was); a checkbox sheet (one block skips it). The heading is simply the block's first line, so it renders on the sheet and the card and stays in the quote of the
  *      message; a block without one (an old stored pill, or Claude left it out) is read whole, as ever. His instruction does double duty:
  *      where it makes clear what he wants to ask about a block, that block also carries a draft of his words after a REPLY_DRAFT_MARK line
  *      (splitDraft), never part of the summary; where it doesn't, it carries none and the box stays empty.
@@ -283,25 +283,30 @@
     say(r, target.alt.kind === 'refined' ? 'The text from before Refine is back; Redo brings the refined text.' : 'The refined text is back.');
   }
 
+  // The blocks' request: the note writer's one composer in the reply's words, the whole turn as the subject, his instruction as the
+  // existing text, short or full (mode; full is the reply's request as it always was).
+  const blocksRequest = (key, turn, asked, mode) => engine().writerRequest({ context: { item: key } }, turn, asked,
+    { addition: REPLY_WRITER_SYSTEM_ADDITION, item: REPLY_WRITER_ITEM_PREAMBLE, task: REPLY_WRITER_TASK, rules: REPLY_WRITER_RULES, mode });
   // @beacon[
   //   id=opc-pane@replyWriteBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phase 2: Claude writes the blocks, the note writer's sealed subscription call (POST /api/note-writer, no server change) with its request built by note-editor.js writerRequest in the reply's words (REPLY_WRITER_SYSTEM_ADDITION, REPLY_WRITER_TASK, REPLY_WRITER_RULES, which ask for a ### heading on the first line of every block and, block by block, a draft of his own words after a REPLY_DRAFT_MARK line wherever his instruction makes clear what he wants to ask): the turn's conversation, the whole turn (REPLY_WRITER_ITEM_PREAMBLE: never the note's crop), what followed, his instruction as the existing text (blank: one block per topic, no drafts), this device's model and thinking. parseBlocks splits the blocks, then splitDraft each summary from its draft, so a draft never reaches the quote; a block left with no summary drops out. The button reads Stop Claude meanwhile and the box stays editable, so the keyboard stays up: words said meanwhile are kept (addPills, against the instruction that went); closing the view stops it. One block goes straight to its pill, several to the checkbox sheet (showPicker, with each draft quietly under its block). A failure says why, plainly at a size limit, and keeps his instruction.,
+  //   comment=Phase 2: Claude writes the blocks, short (✍️ Short, the go button, which RA&B and Ctrl/⌘+Enter also start: each block's summary about a quarter of what it summarizes, the topic and the one fact that places it) or full (✍️ Full beside it: the reply's prompt as it always was), the note writer's sealed subscription call (POST /api/note-writer, no server change) with its request built by blocksRequest, note-editor.js writerRequest in the reply's words (REPLY_WRITER_SYSTEM_ADDITION, REPLY_WRITER_TASK, REPLY_WRITER_RULES, which ask for a ### heading on the first line of every block and, block by block, a draft of his own words after a REPLY_DRAFT_MARK line wherever his instruction makes clear what he wants to ask; short mode adds NOTE_WRITER_SHORT_* and nothing else): the turn's conversation, the whole turn (REPLY_WRITER_ITEM_PREAMBLE: never the note's crop), what followed, his instruction as the existing text (blank: one block per topic, no drafts), this device's model and thinking. parseBlocks splits the blocks, then splitDraft each summary from its draft, so a draft never reaches the quote; a block left with no summary drops out. The tapped button reads Stop Claude meanwhile (the other waits), the status line names the mode, and the box stays editable, so the keyboard stays up: words said meanwhile are kept (addPills, against the instruction that went); closing the view stops it. One block goes straight to its pill, several to the checkbox sheet (showPicker, with each draft quietly under its block). A failure says why, plainly at a size limit, and keeps his instruction.,
   // ]
-  async function writeBlocks(r) {
+  async function writeBlocks(r, mode = 'short') {
     if (view.writing) { view.writing.abort(); return 'cancelled'; }
     if (r.instruction === shownTarget(r)) r.instruction.text = view.box.value;
     if (jobs.has('i:' + r.key)) return 'refused';
+    mode = mode === 'full' ? 'full' : 'short';
     const E = engine(), settings = E.writerSettings(), label = E.writerLabel(settings), controller = new AbortController(), { signal } = controller, started = Date.now(), release = E.holdAwake();
-    view.writing = controller; save(r); paint();
+    view.writing = controller; view.writeMode = mode; save(r); paint();
     try {
-      say(r, 'Claude is writing the blocks (' + label + ')… reading the turn’s conversation');
+      say(r, 'Claude is writing ' + mode + ' blocks (' + label + ')… reading the turn’s conversation');
       const turn = await readTurn(r, E.refineSettings(), signal);
       if (!turn.item.trim()) { say(r, 'Claude can’t write the blocks: the turn could not be read' + (turn.why ? ' (' + turn.why + ')' : '') + '. Nothing was sent; your words are kept.', true); return 'refused'; }
-      const asked = r.instruction.text, request = E.writerRequest({ context: { item: r.key } }, turn, asked, { addition: REPLY_WRITER_SYSTEM_ADDITION, item: REPLY_WRITER_ITEM_PREAMBLE, task: REPLY_WRITER_TASK, rules: REPLY_WRITER_RULES });
+      const asked = r.instruction.text, request = blocksRequest(r.key, turn, asked, mode);
       view.lastWrite = request;  // for checks: exactly what went
-      say(r, 'Claude is writing the blocks (' + label + ') ' + turn.said + ', ' + E.sizeSaid(E.utf8Size(request.system) + E.utf8Size(request.user)) + ' in all… it usually takes under a minute.');
+      say(r, 'Claude is writing ' + mode + ' blocks (' + label + ') ' + turn.said + ', ' + E.sizeSaid(E.utf8Size(request.system) + E.utf8Size(request.user)) + ' in all… it usually takes under a minute.');
       const body = JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking });
       if (E.utf8Size(body) > WRITER_LIMIT) throw new Error('the turn and its conversation come to ' + E.sizeSaid(E.utf8Size(body)) + ', over the 8 MiB one call can take; choose Budgeted history in the Refine settings');
       const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal, headers: { 'Content-Type': 'application/json' }, body });
@@ -313,8 +318,8 @@
       const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
       if (view?.reply !== r) return 'closed';
       view.writing = null;
-      if (blocks.length === 1) say(r, addPills(r, blocks, asked) || 'One block, in ' + seconds + ' s: ' + (draftSaid(r, blocks) || 'say what you want about it, then Send.'));
-      else { showPicker(r, blocks, asked); say(r, 'Claude wrote ' + blocks.length + ' blocks in ' + seconds + ' s: check the ones you are replying to, then OK.'); }
+      if (blocks.length === 1) say(r, addPills(r, blocks, asked) || 'One ' + mode + ' block, in ' + seconds + ' s: ' + (draftSaid(r, blocks) || 'say what you want about it, then Send.'));
+      else { showPicker(r, blocks, asked); say(r, 'Claude wrote ' + blocks.length + ' ' + mode + ' blocks in ' + seconds + ' s: check the ones you are replying to, then OK.'); }
       return 'written';
     } catch (e) {
       if (signal.aborted || e.name === 'AbortError' || e.userCanceled) { say(r, 'Stopped; your words are kept.'); return 'cancelled'; }
@@ -426,16 +431,18 @@
       return send(r, chosen);
     } finally { open.chain = null; release(); paint(); }
   }
-  // RA&B: Refine the instruction (After ---'s rule), then Claude's blocks.
+  // RA&B: Refine the instruction (After ---'s rule), then Claude's short blocks (✍️ Short's; his words may still ask for a full summary).
   async function refineAndBlocks(r) {
     if (jobs.has('i:' + r.key)) { jobs.get('i:' + r.key).controller.abort(); return 'cancelled'; }
     if (await refine(r, r.instruction, 'break') !== 'applied') return 'stopped';
-    return view?.reply === r ? writeBlocks(r) : 'closed';
+    return view?.reply === r ? writeBlocks(r, 'short') : 'closed';
   }
 
   // ---- the window: one layer, one textarea, painted from the reply.
   function selectionOf() { const box = view.box; return document.activeElement === box || !view.selection ? { start: box.selectionStart, end: box.selectionEnd } : view.selection; }
   function focusBox() { try { view.box.focus({ preventScroll: true }); } catch (_) { /* not focusable */ } }
+  // What a Send shortcut means here: the go button (✍️ Short, or Send), unless it is ✍️ Full's run that Stop Claude would stop.
+  const goButton = () => view.writing && view.writeMode === 'full' && !view.full.hidden ? view.full : view.go;
   // Each target keeps its selection while the box shows another: back on it, that selection and scroll, else the caret at the end.
   function leave(target) { carets.set(target, { ...selectionOf(), top: view.box.scrollTop }); }
   function place(target) {
@@ -455,11 +462,12 @@
   const TIPS = {
     instruction: {
       title: 'Asking for summary blocks',
-      lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from. If you also say what you want to ask, Claude drafts your words for the block they belong to.',
-      refine: 'Clean up the instruction you will give Claude, the agent that writes the summary blocks: a hint about which topics to summarize, any other direction, and what you want to ask if you say it here. This only tidies your words; nothing goes to that agent until ✍️ Blocks. It cleans up the selection, or the whole text, with your Refine settings; the turn and its conversation go as context.',
-      after: 'Clean up only the part of your instruction after the last --- line (or the selection); the text above it stays as it is. Nothing goes to the agent that writes the blocks until ✍️ Blocks.',
-      chain: 'Refine and Blocks in one tap: cleans up your instruction as After --- does, then asks Claude for the blocks. With an empty box there is nothing to clean up: use ✍️ Blocks.',
-      go: () => 'Ask Claude to write one or more summary blocks of this turn, for you to choose from and reply to. Leave the box empty for one block per topic, or give a hint about which topics you want, or other instructions. Where you also say what you want to ask, Claude drafts your words for that block, for you to read and edit; where that isn’t clear, its box stays empty. Claude reads the turn and writes the blocks, on your subscription.',
+      lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from, short (✍️ Short) or full (✍️ Full). If you also say what you want to ask, Claude drafts your words for the block they belong to.',
+      refine: 'Clean up the instruction you will give Claude, the agent that writes the summary blocks: a hint about which topics to summarize, any other direction, and what you want to ask if you say it here. This only tidies your words; nothing goes to that agent until ✍️ Short or ✍️ Full. It cleans up the selection, or the whole text, with your Refine settings; the turn and its conversation go as context.',
+      after: 'Clean up only the part of your instruction after the last --- line (or the selection); the text above it stays as it is. Nothing goes to the agent that writes the blocks until ✍️ Short or ✍️ Full.',
+      chain: 'Refine and Blocks in one tap: cleans up your instruction as After --- does, then asks Claude for short blocks, as ✍️ Short does (for full ones say “full summary” in your instruction, or Refine, then ✍️ Full). With an empty box there is nothing to clean up: use ✍️ Short or ✍️ Full.',
+      go: () => 'Ask Claude to write one or more SHORT summary blocks of this turn, for you to choose from and reply to: each one the topic and the one fact that places it, about a quarter of what it summarizes (✍️ Full keeps the detail). Leave the box empty for one block per topic, or give a hint about which topics you want, or other instructions. Where you also say what you want to ask, Claude drafts your words for that block, for you to read and edit; where that isn’t clear, its box stays empty. Claude reads the turn and writes the blocks, on your subscription.',
+      full: 'The same as ✍️ Short, with FULL summary blocks: each one keeps the detail, names, numbers and next steps, as long as its topic needs. Leave the box empty for one block per topic, or give a hint or other instructions; your words are drafted as ✍️ Short drafts them. On your subscription.',
     },
     pill: {
       title: 'Replying to this block',
@@ -500,7 +508,7 @@
     if (view.help) return closeHelp();
     const step = stepOf(view.reply), words = TIPS[step], sheet = el('div', 'opc-reply-help-sheet'), list = el('dl', 'opc-reply-help-list');
     const controls = step === 'picker' ? [view.picker.querySelector('.opc-note-picker-ok'), view.picker.querySelector('.opc-note-picker-cancel')]
-      : [view.go, view.chainButton, view.refine, view.after, view.undo, ...(step === 'pill' ? [view.tickRow, view.drop, view.more] : []), view.message.grow, view.shut];
+      : [view.go, view.full, view.chainButton, view.refine, view.after, view.undo, ...(step === 'pill' ? [view.tickRow, view.drop, view.more] : []), view.message.grow, view.shut];
     for (const control of controls) if (!control.hidden) list.append(el('dt', '', control.textContent.trim()), el('dd', '', control.title));
     sheet.dataset.step = step; sheet.setAttribute('role', 'note');
     sheet.append(el('p', 'opc-reply-help-close', 'Tap to close'), el('h3', 'opc-reply-help-title', words.title), el('p', 'opc-reply-help-lead', words.lead), list);
@@ -559,9 +567,13 @@
     view.chainButton.textContent = sends ? (view.chain ? 'Cancel' : 'RA&S') : (jobs.has('i:' + r.key) ? 'Cancel' : 'RA&B');
     view.chainButton.title = sends ? (view.chain ? TIPS.cancelChain : tips.chain) : (jobs.has('i:' + r.key) ? TIPS.cancel : tips.chain);
     view.chainButton.disabled = writing || sheet || (sends && !count);
-    view.go.textContent = sends ? 'Send' + (count ? ' · ' + count : '') : (writing ? 'Stop Claude' : '✍️ Blocks');
-    view.go.title = sends ? tips.go(config.host?.target?.()?.name || 'the Manager') : (writing ? TIPS.stop : tips.go());
-    view.go.disabled = sheet || (sends ? !count : !!job);
+    // In the instruction's step the go button is ✍️ Short and ✍️ Full stands beside it: the mode tapped reads Stop Claude, the other waits.
+    const stops = mode => writing && (view.writeMode === 'full') === (mode === 'full');
+    view.go.textContent = sends ? 'Send' + (count ? ' · ' + count : '') : (stops('short') ? 'Stop Claude' : '✍️ Short');
+    view.go.title = sends ? tips.go(config.host?.target?.()?.name || 'the Manager') : (stops('short') ? TIPS.stop : tips.go());
+    view.go.disabled = sheet || (sends ? !count : !!job || stops('full'));
+    view.full.hidden = sends; view.full.textContent = stops('full') ? 'Stop Claude' : '✍️ Full'; view.full.title = stops('full') ? TIPS.stop : TIPS.instruction.full;
+    view.full.disabled = sheet || !!job || stops('short');
     view.more.disabled = !pill || writing || sheet;
     if (view.help && view.help.dataset.step !== stepOf(r)) closeHelp();
   }
@@ -569,7 +581,7 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box, and the message he is answering stays in view (note-editor.js messageView: the row's own text, or one read of its own after a reload): beside the box on the desktop, above it on the phone, with ⤢ for a larger view and the block's summary at the head of the same scroller. text: the message; excerpt: what names a turn with no text in hand (a ★ entry still loading). The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is Blocks or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
+  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box, and the message he is answering stays in view (note-editor.js messageView: the row's own text, or one read of its own after a reload): beside the box on the desktop, above it on the phone, with ⤢ for a larger view and the block's summary at the head of the same scroller. text: the message; excerpt: what names a turn with no text in hand (a ★ entry still loading). The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is ✍️ Short (Stop Claude while either runs) or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
   // ]
   function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
@@ -599,12 +611,12 @@
     const status = el('div', 'opc-note-status'); status.setAttribute('role', 'status');
     const actions = el('div', 'opc-note-actions'), tools = el('span', 'opc-note-tools'), end = el('span', 'opc-note-end');
     const refineButton = button('Refine', 'opc-note-refine'), afterButton = button('After ---', 'opc-note-after'), undoButton = button('Undo', 'opc-note-undo'); undoButton.hidden = true;
-    const chainButton = button('RA&B', 'opc-note-ras'), go = button('✍️ Blocks', 'opc-note-save');
-    tools.append(refineButton, afterButton, undoButton); end.append(chainButton, go); actions.append(tools, end);
+    const chainButton = button('RA&B', 'opc-note-ras'), full = button('✍️ Full', 'opc-note-write-full opc-reply-full'), go = button('✍️ Short', 'opc-note-save');
+    tools.append(refineButton, afterButton, undoButton); end.append(chainButton, full, go); actions.append(tools, end);
     const strip = config.sheet ? el('div', 'opc-reply-strip') : null;
     if (strip) { strip.append(pills, card); panel.append(top, strip, message.node, box, status, actions); } else { work.append(top, pills, card, box, status, actions); panel.append(message.node, work); }
     layer.append(panel);
-    view = { reply: r, layer, panel, work, box, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, go, shown: null, selection: null, writing: null, picker: null, chain: null, help: null };
+    view = { reply: r, layer, panel, work, box, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, shown: null, selection: null, writing: null, writeMode: 'short', picker: null, chain: null, help: null };
     const state = view, remember = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
     refineButton.addEventListener('click', () => void refine(r, shownTarget(r), 'whole'));
     afterButton.addEventListener('click', () => void refine(r, shownTarget(r), 'break'));
@@ -614,13 +626,14 @@
     tick.addEventListener('change', () => { const p = shownTarget(r); if (p !== r.instruction) { p.ticked = tick.checked; put(r); } });
     drop.addEventListener('click', () => { const p = shownTarget(r); if (p === r.instruction || (p.text.trim() && !globalThis.confirm('Drop this pill and its words?'))) return; jobs.get(p.id)?.controller.abort(); r.pills = r.pills.filter(x => x !== p); r.active = r.pills[0]?.id || null; put(r); });
     chainButton.addEventListener('click', () => void (r.instruction === shownTarget(r) ? refineAndBlocks(r) : refineAndSend(r)));
-    go.addEventListener('click', () => void (r.instruction === shownTarget(r) ? writeBlocks(r) : send(r)));
+    go.addEventListener('click', () => void (r.instruction === shownTarget(r) ? writeBlocks(r, 'short') : send(r)));
+    full.addEventListener('click', () => void (r.instruction === shownTarget(r) && writeBlocks(r, 'full')));
     box.addEventListener('input', () => { closeHelp(); shownTarget(r).text = box.value; if (!save(r)) say(r, 'This device would not keep this text: it is on this page only.', true); paintPills(r); paint(); remember(); });
     for (const type of ['select', 'keyup', 'pointerup', 'focus']) box.addEventListener(type, remember);
     state.onSelection = remember; document.addEventListener('selectionchange', remember);
     state.onKey = event => {
       if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (state.help) closeHelp(); else if (state.picker) closePicker(); else close(); }
-      else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); go.click(); }
+      else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) { event.preventDefault(); event.stopPropagation(); goButton().click(); }
       else if (event.altKey && !event.ctrlKey && /^r$/i.test(event.key)) { event.preventDefault(); event.stopPropagation(); refineButton.click(); }
     };
     window.addEventListener('keydown', state.onKey, true);
@@ -665,7 +678,7 @@
   globalThis.opcReply = Object.freeze({
     open, close, isOpen: () => !!view,
     // A shortcut of the page's while the view owns the screen (app.js wire): 'refine' is its Refine, anything else its go action.
-    shortcut(kind) { if (view) (kind === 'refine' ? view.refine : view.go).click(); },
+    shortcut(kind) { if (view) (kind === 'refine' ? view.refine : goButton()).click(); },
     // The page's layout, its Refine-key hint, its storage prefix and its host: target() → {session, name} of the selected Manager (or null);
     // send(text) stages one ordinary draft and sends it by the page's ordinary Send, throwing while nothing was staged; focus() (a desktop
     // page) takes the focus back as the view closes.
@@ -679,7 +692,7 @@
     waiting: key => { load(); return replies.has(key); },
     subscribe(fn) { if (typeof fn !== 'function') return () => {}; listeners.add(fn); return () => listeners.delete(fn); },
     // For checks.
-    reply: key => replies.get(key) || null, keys: () => [...replies.keys()], request: () => view?.lastRequest ?? null, writeRequest: () => view?.lastWrite ?? null,
+    reply: key => replies.get(key) || null, keys: () => [...replies.keys()], request: () => view?.lastRequest ?? null, writeRequest: () => view?.lastWrite ?? null, blocksRequest,
     text: () => view?.box.value ?? null, section, collect, GC_AGE, GC_COUNT,
   });
 })();

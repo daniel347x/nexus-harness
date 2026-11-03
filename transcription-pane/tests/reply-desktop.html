@@ -43,7 +43,7 @@
       key(init){(d.activeElement||d.body).dispatchEvent(new w.KeyboardEvent('keydown',{bubbles:true,cancelable:true,composed:true,...init}));},
       async settle(){for(let i=0;i<200&&w.page?.state.sending;i++)await sleep(5);await sleep(10);}};
   }
-  // ✍️ Blocks, both blocks ticked, OK: the view on its first pill.
+  // ✍️ Short, both blocks ticked, OK: the view on its first pill.
   async function pills(e){e.w.openTurn();e.$('.opc-note-save').click();await sleep(20);for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);}
   try {
     // ---- the ordinary path: staged, journalled, one POST; the main draft and caret never move
@@ -67,7 +67,7 @@
     // ---- every Send shortcut is the view's go action, none reaches the hidden draft
     e=await editor();e.draft('UNSENT MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction, not ready.');
     e.key({key:'F4'});await sleep(20);
-    check('F4 with the view open is its ✍️ Blocks; the hidden draft goes nowhere',e.probe.writes.length===1&&e.probe.posts.length===0&&e.main.value==='UNSENT MAIN DRAFT'&&e.w.opcReply.isOpen()&&!!e.$('.opc-note-picker'));
+    check('F4 with the view open is its ✍️ Short; the hidden draft goes nowhere',e.probe.writes.length===1&&e.probe.posts.length===0&&e.main.value==='UNSENT MAIN DRAFT'&&e.w.opcReply.isOpen()&&!!e.$('.opc-note-picker'));
     e.key({key:'F4'});await e.settle();
     check('with the sheet up the go action waits, and still nothing reaches the draft',e.probe.posts.length===0&&e.probe.writes.length===1);
     for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);

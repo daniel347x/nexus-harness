@@ -48,11 +48,13 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-ras-menu small { display: block; margin-top: 1px; font-size: 12.5px; font-weight: 400; color: var(--text-dim, #8b93a1); }
 
 /* ✍️ Claude writes it (note-editor.js writeNote): one row at the top of a window whose note has a subject (an item or a
-   session), with its model and thinking chip; the chip opens the two settings under it. Claude's blocks come back on a
+   session): ✍️ Short, ✍️ Full (the same purple, outlined: the alternative; the reply view's ✍️ Full wears it too) and the
+   model and thinking chip, one line on a 390 px phone; the chip opens the two settings under it. Claude's blocks come back on a
    sheet over the whole panel (the picker): one checkbox per block, its Markdown drawn as a note, OK and Cancel. */
 .opc-note-panel { position: relative; }
 .opc-note-writer { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .opc-note-write { border-color: #8a6fd1; background: #33295a; font-weight: 650; }
+.opc-note-write-full { border-color: #8a6fd1; background: transparent; color: #d9ccff; }
 .opc-note-writer-chip { min-height: 30px; padding: 3px 10px; font-size: 12.5px; color: var(--text-dim, #b8c2d4); }
 .opc-note-writer-settings { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; font-size: 13px; color: var(--text-dim, #b8c2d4); }
 .opc-note-writer-settings[hidden] { display: none; }

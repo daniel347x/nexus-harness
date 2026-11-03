@@ -19,9 +19,10 @@
  * done cue once it has saved.
  * ✍️ Claude writes it (a note with a subject: context.item or context.session) asks Claude, on Dan's subscription
  * (POST /api/note-writer, one sealed Claude Code call), to write the note itself from the same context Refine reads, as
- * one or more blocks by meaning (the prompt is fixed in refine-defaults.js, NOTE_WRITER_*); the window stays open, and the
- * blocks come back on a picker, one checkbox each: OK replaces the note with the checked blocks separated by --- lines
- * (Undo puts the text from before back), Cancel changes nothing.
+ * one or more blocks by meaning (the prompt is fixed in refine-defaults.js, NOTE_WRITER_*); two buttons start it, ✍️ Short
+ * (the prompt plus NOTE_WRITER_SHORT_*: each block about a quarter of what it summarizes) and ✍️ Full (the prompt alone,
+ * as it always was). The window stays open, and the blocks come back on a picker, one checkbox each: OK replaces the note
+ * with the checked blocks separated by --- lines (Undo puts the text from before back), Cancel changes nothing.
  * The message in view (messageView, shared with the reply view): a window on an item shows that message, rendered, whole and scrollable,
  * beside the box on the desktop and between the buttons and the box on the phone, with a toggle to a larger view that leaves the box its
  * focus. A session's note has no one message, so its window stays as it is.
@@ -46,6 +47,9 @@
   const WRITER_MODELS = [['claude-opus-5-5', 'Opus 5.5'], ['claude-fable-5-1', 'Fable 5.1'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-haiku-5-5', 'Haiku 5.5']];
   const WRITER_THINKING = [['low', 'low'], ['medium', 'medium'], ['high', 'high'], ['xhigh', 'extra high'], ['max', 'max']];
   const WRITER_KEYS = { model: 'refine_note_writer_model', thinking: 'refine_note_writer_thinking' }, WRITER_DEFAULTS = { model: 'claude-opus-5-5', thinking: 'medium' };
+  // ...and how long: two modes, each its own button, so each tap says which and none is kept: short (the prompt plus
+  // NOTE_WRITER_SHORT_*, the first button) or full (the prompt alone, as it always was).
+  const WRITER_MODES = { short: '✍️ Short', full: '✍️ Full' };
   // The message in view: drawn in the tap up to DRAW_AT_ONCE characters, just after it beyond that, so a long message never delays the
   // keyboard; past MARKDOWN_LIMIT its exact text (item-stars.js's bound on a message rendered whole). MESSAGE_BUDGET: the least of its
   // conversation the note-context route will send with it (bytes).
@@ -272,7 +276,8 @@
   function remember(open) { if (document.activeElement === open.box) open.selection = { start: open.box.selectionStart, end: open.box.selectionEnd }; }
   // A Refine's own button reads Cancel Refine and the other waits; RA&S's Refine in this window (its fallback, below)
   // makes RA&S read Cancel and both Refine buttons wait; saving, everything waits.
-  // Claude writing the note (or its blocks on the picker) holds everything else; its own button reads Stop Claude.
+  // Claude writing the note (or its blocks on the picker) holds everything else; the mode's button tapped reads Stop Claude,
+  // the other waits.
   function paintButtons(open) {
     const running = !!open.run, chained = running && !!open.run.chained, writing = !!open.writing || !!open.picker;
     const busy = running || open.saving || writing;
@@ -287,8 +292,12 @@
     open.undo.textContent = open.undoState?.redo ? 'Redo' : 'Undo';
     open.saveButton.disabled = busy; open.deleteButton.disabled = busy; open.box.readOnly = busy;
     if (open.write) {
-      open.write.textContent = open.writing ? 'Stop Claude' : '✍️ Claude writes it';
-      open.write.disabled = running || open.saving || !!open.picker; open.writerChip.disabled = writing;
+      for (const [button, mode] of [[open.write, 'short'], [open.writeFull, 'full']]) {
+        const mine = open.writing?.mode === mode;
+        button.textContent = mine ? 'Stop Claude' : WRITER_MODES[mode];
+        button.disabled = running || open.saving || !!open.picker || (!!open.writing && !mine);
+      }
+      open.writerChip.disabled = writing;
       if (writing) open.writerPanel.hidden = true;
     }
   }
@@ -351,9 +360,15 @@
   // The call's two texts from the note's context (noteConversation's data) and the text already in the box: the system
   // prompt, then the conversation before the subject · THE SUBJECT (the item, or the session's whole conversation) · what
   // followed it · the existing note text (only when there is some) · the task; empty parts are left out. words: the reply's
-  // own system addition, subject preamble, task and rules.
+  // own system addition, subject preamble, task and rules, and the mode ('short' adds the short summaries' two texts).
+  // @beacon[
+  //   id=opc-pane@noteEditorWriterRequest,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The one request composer of both writers (✍️ Short and ✍️ Full in the Edit Note window; the reply view's blocks through reply.js blocksRequest): the fixed system prompt (NOTE_WRITER_SYSTEM_PROMPT plus a reply's own addition), then the user parts in reading order: the conversation before the subject · THE SUBJECT (the item, a reply's whole turn, or a session's whole conversation) · what followed it · the existing text (only when there is some) · the task with the block marker; empty parts are left out. words.mode 'short' adds exactly two texts and nothing else: NOTE_WRITER_SHORT_ADDITION at the end of the system prompt and NOTE_WRITER_SHORT_REMINDER as one last part after the task. Any other mode (full) is the request byte for byte as both writers sent it before short mode existed (tests/note-writer.test.cjs holds that golden).,
+  // ]
   function writerRequest(open, data, existing, words = {}) {
-    const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim();
+    const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim(), short = words.mode === 'short';
     if (open.context?.session) {
       const title = String(open.context.title || '').trim();
       parts.push(fill(NOTE_WRITER_SESSION_PREAMBLE, values({ session_name: title ? ' “' + title + '”' : '', subject: data.history })));
@@ -364,7 +379,8 @@
     }
     if (own) parts.push(fill(NOTE_WRITER_EXISTING_PREAMBLE, values({ existing: own })));
     parts.push(fill(words.task || NOTE_WRITER_TASK, values({ existing_rule: (words.rules || NOTE_WRITER_EXISTING_RULES)[own ? 'given' : 'empty'] })));
-    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT + (words.addition || ''), values({})), user: parts.join('\n\n') };
+    if (short) parts.push(NOTE_WRITER_SHORT_REMINDER);
+    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT + (words.addition || '') + (short ? NOTE_WRITER_SHORT_ADDITION : ''), values({})), user: parts.join('\n\n') };
   }
   // The reply's blocks, deterministically: split on the lines that are exactly NOTE_WRITER_BLOCK_MARK (spaces around it
   // allowed); text before the first marker is a block of its own; empty blocks drop out; a reply wrapped whole in one
@@ -390,17 +406,18 @@
   //   id=opc-pane@noteEditorWriteNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=✍️ Claude writes it, the Edit Note window's button for a note with a subject (context.item or context.session; no button otherwise): the window stays open, read-only, the button reading Stop Claude (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line says what it is doing, how much context went and when it is done; the phone's screen is held awake meanwhile (configure awake). The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker); a failure says why and leaves the note unchanged.,
+  //   comment=✍️ Claude writes it, the Edit Note window's two buttons for a note with a subject (context.item or context.session; none otherwise): ✍️ Short (mode short, the first: each block about a quarter of what it summarizes, the topic and the one fact that places it) and ✍️ Full (mode full: the prompt as it always was). The window stays open, read-only, the tapped button reading Stop Claude and the other waiting (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*, plus NOTE_WRITER_SHORT_* in short mode: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line names the mode first (a short note, a full note), then what it is doing, how much context went and when it is done; the phone's screen is held awake meanwhile (configure awake). The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker, its heading naming the mode); a failure says why and leaves the note unchanged.,
   // ]
-  async function writeNote(open) {
+  async function writeNote(open, mode = 'short') {
     if (open.writing) { open.writing.controller.abort(); return 'cancelled'; }
     if (!open.context || open.run || open.saving || open.picker) return 'refused';
+    mode = mode === 'full' ? 'full' : 'short';
     const settings = writerSettings(), label = writerLabel(settings), existing = open.box.value;
     const controller = new AbortController(), signal = controller.signal, started = Date.now(), release = holdAwake();
-    open.writing = { controller }; paintButtons(open);
+    open.writing = { controller, mode }; paintButtons(open);
     const show = (text, error = false) => { if (current === open) say(open, text, error); };
     try {
-      show('Claude is writing the note (' + label + ')… reading its conversation');
+      show('Claude is writing a ' + mode + ' note (' + label + ')… reading its conversation');
       let data = null, why = '';
       try { data = await noteConversation(open, refineSettings(), signal); }
       catch (e) { if (signal.aborted) throw e; why = e.message || 'unknown error'; }
@@ -413,10 +430,10 @@
         show('Claude can’t write this note: ' + what + (detail ? ' (' + detail + ')' : '') + '. Nothing was sent; your note is unchanged.', true);
         return 'refused';
       }
-      const request = writerRequest(open, data, existing), sent = sizeSaid(utf8Size(request.system) + utf8Size(request.user));
+      const request = writerRequest(open, data, existing, { mode }), sent = sizeSaid(utf8Size(request.system) + utf8Size(request.user));
       const said = contextSaid(open, data) + (existing.trim() ? ' and your note’s text' : '');
       open.lastWrite = request;  // for checks: exactly what went
-      show('Claude is writing the note (' + label + ') ' + said + ', ' + sent + ' in all… it usually takes under a minute.');
+      show('Claude is writing a ' + mode + ' note (' + label + ') ' + said + ', ' + sent + ' in all… it usually takes under a minute.');
       const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking }) });
@@ -429,9 +446,9 @@
       const blocks = parseBlocks(reply.text);
       if (!blocks.length) throw new Error('Claude answered with no text');
       const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
-      const done = 'Claude wrote ' + (blocks.length === 1 ? 'one block' : blocks.length + ' blocks') + ' in ' + seconds + ' s (' + label + ', ' + said + ')';
+      const done = 'Claude wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + seconds + ' s (' + label + ', ' + said + ')';
       open.writing = null;
-      showPicker(open, blocks, done);
+      showPicker(open, blocks, done, mode);
       say(open, done + ': check the ones to keep, then OK.');
       return 'written';
     } catch (e) {
@@ -457,9 +474,9 @@
   //   id=opc-pane@noteEditorPicker,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Claude's blocks on a sheet over the Edit Note window's working side (the whole panel on the phone; on the desktop the message stays in sight beside it, since he chooses by reading it): a heading saying how many blocks came back, in how long, with which model and how much context, then one row per block, a checkbox and the block drawn as a note (drawBlock; one block comes checked, several come unchecked), then Cancel and OK (its label counts the checked blocks). OK replaces the note's text with the checked blocks in their order, separated by --- lines (the window's section break), as ordinary note text kept on this device like any edit; the window's Undo then puts the text from before back (Redo brings the blocks again). Cancel, or Escape, closes the sheet and changes nothing. Nothing is saved until Save, as ever.,
+  //   comment=Claude's blocks on a sheet over the Edit Note window's working side (the whole panel on the phone; on the desktop the message stays in sight beside it, since he chooses by reading it): a heading saying how many blocks came back, short or full, in how long, with which model and how much context, then one row per block, a checkbox and the block drawn as a note (drawBlock; one block comes checked, several come unchecked), then Cancel and OK (its label counts the checked blocks). OK replaces the note's text with the checked blocks in their order, separated by --- lines (the window's section break), as ordinary note text kept on this device like any edit; the window's Undo then puts the text from before back (Redo brings the blocks again). Cancel, or Escape, closes the sheet and changes nothing. Nothing is saved until Save, as ever.,
   // ]
-  function showPicker(open, blocks, heading) {
+  function showPicker(open, blocks, heading, mode) {
     const sheet = el('div', 'opc-note-picker'), list = el('div', 'opc-note-picker-list'), actions = el('div', 'opc-note-picker-actions');
     sheet.setAttribute('role', 'dialog'); sheet.setAttribute('aria-label', 'Claude’s blocks');
     const ticks = blocks.map(text => {
@@ -476,7 +493,7 @@
     cancel.addEventListener('click', () => { closePicker(open); say(open, 'Claude’s blocks were closed; your note is unchanged.'); });
     ok.addEventListener('click', () => {
       const chosen = blocks.filter((_, i) => ticks[i].checked);
-      closePicker(open); useBlocks(open, chosen, blocks.length);
+      closePicker(open); useBlocks(open, chosen, blocks.length, mode);
     });
     actions.append(cancel, ok); sheet.append(el('p', 'opc-note-picker-head', heading + '. Check the ones to keep: OK makes them the note.'), list, actions);
     paint();
@@ -487,13 +504,13 @@
     open.picker.remove(); open.picker = null; paintButtons(open);
   }
   // OK: the checked blocks become the note's text (--- between them); one Undo puts back what was there.
-  function useBlocks(open, chosen, total) {
-    const before = open.box.value, next = chosen.join('\n\n---\n\n');
+  function useBlocks(open, chosen, total, mode) {
+    const before = open.box.value, next = chosen.join('\n\n---\n\n'), kind = mode + ' block' + (total === 1 ? '' : 's');
     open.undoState = { before, redo: false, what: 'writer' };
     open.box.value = next; writeDraft(open); count(open); open.selection = null;
     try { open.box.setSelectionRange(next.length, next.length); } catch (_) { /* not focusable */ }
     paintButtons(open);
-    say(open, (chosen.length ? 'The note is now ' + (chosen.length === total ? (total === 1 ? 'Claude’s block' : 'all ' + total + ' of Claude’s blocks') : chosen.length + ' of Claude’s ' + total + ' blocks')
+    say(open, (chosen.length ? 'The note is now ' + (chosen.length === total ? (total === 1 ? 'Claude’s ' + kind : 'all ' + total + ' of Claude’s ' + kind) : chosen.length + ' of Claude’s ' + total + ' ' + kind)
       : 'The note is now empty (no block was checked)') + '. Undo puts back the text from before; nothing is saved until Save.');
   }
 
@@ -636,7 +653,7 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, then (only when it has such a subject) the ✍️ Claude writes it button with its model and thinking chip (writeNote, its settings kept on this device), a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, a separate destructive Delete note (only for saved text), Cancel · RA&S (its menu: Refine, then Save · After ---, then Save; refineAndSave) · Save; focus goes into the box at once so the phone's keyboard comes up. Delete note uses the ★ list's same browser confirm, then save('') through the caller's save path: success clears the device draft, runs afterSave and closes as Save does; decline changes nothing, failure keeps the window and its text with the reason. Delete waits while Save, Refine, RA&S or Claude runs. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. A note on an item shows that message (messageView: message.text when the caller holds it, message.ref for a star still being saved, message.excerpt for an unreadable item): beside the box in a panel as large as the page allows on the desktop, above the box on the phone with ⤢ for a larger view; a session's note and a note with no subject keep the single column. Escape is heard first (window capture, before the page's own Escape) and closes Claude's block picker, else RA&S's menu, else the window keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success (the caller's afterSave runs on success; RA&S's background close runs it at once). A note whose Refine & Save is still running in the background does not open: a note over the page says so. Removed on close; never hidden over the page.,
+   //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, then (only when it has such a subject) ✍️ Claude writes it as two buttons, ✍️ Short and ✍️ Full, with its model and thinking chip (writeNote, its settings kept on this device), a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, a separate destructive Delete note (only for saved text), Cancel · RA&S (its menu: Refine, then Save · After ---, then Save; refineAndSave) · Save; focus goes into the box at once so the phone's keyboard comes up. Delete note uses the ★ list's same browser confirm, then save('') through the caller's save path: success clears the device draft, runs afterSave and closes as Save does; decline changes nothing, failure keeps the window and its text with the reason. Delete waits while Save, Refine, RA&S or Claude runs. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. A note on an item shows that message (messageView: message.text when the caller holds it, message.ref for a star still being saved, message.excerpt for an unreadable item): beside the box in a panel as large as the page allows on the desktop, above the box on the phone with ⤢ for a larger view; a session's note and a note with no subject keep the single column. Escape is heard first (window capture, before the page's own Escape) and closes Claude's block picker, else RA&S's menu, else the window keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success (the caller's afterSave runs on success; RA&S's background close runs it at once). A note whose Refine & Save is still running in the background does not open: a note over the page says so. Removed on close; never hidden over the page.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null } = args || {};
@@ -661,14 +678,19 @@
     const top = el('div', 'opc-note-top'), heading = el('h2', 'opc-note-title', String(title)), counter = el('span', 'opc-note-count');
     top.append(heading, counter); work.append(top);
     if (subtitle) work.append(el('p', 'opc-note-where', String(subtitle)));
-    // ✍️ Claude writes it: only where the note has a subject Claude can read (an item, a session); its model and thinking
-    // chip opens the two settings, saved on this device.
-    let writeButton = null, writerChip = null, writerPanel = null;
+    // ✍️ Claude writes it: only where the note has a subject Claude can read (an item, a session), as two buttons, short
+    // first, then full; its model and thinking chip opens the two settings, saved on this device.
+    let writeButton = null, writeFull = null, writerChip = null, writerPanel = null;
     if (noteContext) {
       const row = el('div', 'opc-note-writer'), chosen = writerSettings();
-      writeButton = el('button', 'opc-note-button opc-note-write', '✍️ Claude writes it'); writeButton.type = 'button';
-      writeButton.title = 'Claude writes this note for you, on your Claude subscription: it reads ' + (noteContext.item ? 'the item and its conversation' : 'this session’s conversation') +
-        ' and answers with one or more blocks by topic, and you check the ones to keep. Text already in the note is read as a hint, an instruction or your own words.';
+      const writer = (mode, cls, how) => {
+        const b = el('button', 'opc-note-button ' + cls, WRITER_MODES[mode]); b.type = 'button';
+        b.title = 'Claude writes this note for you, on your Claude subscription, as ' + how + ' It reads ' + (noteContext.item ? 'the item and its conversation' : 'this session’s conversation') +
+          ' and answers with one or more blocks by topic, and you check the ones to keep. Text already in the note is read as a hint, an instruction or your own words.';
+        return b;
+      };
+      writeButton = writer('short', 'opc-note-write', 'SHORT blocks: each one the topic and the one fact that places it, about a quarter of what it summarizes (✍️ Full keeps the detail).');
+      writeFull = writer('full', 'opc-note-write-full', 'FULL blocks: each one a summary that keeps the detail, names, numbers and next steps (✍️ Short gives just the topic and the fact that places it).');
       writerChip = el('button', 'opc-note-button opc-note-writer-chip', writerLabel(chosen) + ' ⚙'); writerChip.type = 'button';
       writerChip.title = 'The model and thinking Claude writes notes with (this device)'; writerChip.setAttribute('aria-expanded', 'false');
       writerPanel = el('div', 'opc-note-writer-settings'); writerPanel.hidden = true;
@@ -685,7 +707,7 @@
       writerPanel.append(select('Model', WRITER_MODELS, 'model'), select('Thinking', WRITER_THINKING, 'thinking'),
         el('small', '', 'Runs on your Claude subscription (the account for new work), as one call that is not saved as a session. Kept on this device.'));
       writerChip.addEventListener('click', () => { writerPanel.hidden = !writerPanel.hidden; writerChip.setAttribute('aria-expanded', String(!writerPanel.hidden)); });
-      row.append(writeButton, writerChip, writerPanel); work.append(row);
+      row.append(writeButton, writeFull, writerChip, writerPanel); work.append(row);
     }
     const box = el('textarea', 'opc-note-text');
     const shown = noteContext?.item ? messageView({ key: noteContext.item, ref: message?.ref, text: message?.text, excerpt: message?.excerpt, box }) : null;
@@ -724,7 +746,7 @@
     const state = { key: typeof key === 'string' && key ? key : null, context: noteContext, conversation: null, saved, saver, afterSave: typeof afterSave === 'function' ? afterSave : null,
       name, args: { title, subtitle, text: saved, key, context, message, save: saver }, layer, work, box, status, count: counter, shown,
       refine: refineButton, after: afterButton, undo: undoButton, ras: rasButton, saveButton, deleteButton, run: null, saving: false, undoState: null, selection: null,
-      write: writeButton, writerChip, writerPanel, writing: null, picker: null, opener: activeControl() };
+      write: writeButton, writeFull, writerChip, writerPanel, writing: null, picker: null, opener: activeControl() };
     state.menu = show => { rasMenu.hidden = !show; rasButton.setAttribute('aria-expanded', String(!!show)); };
     // The window's buttons never take focus from the box (the text box's guard): the iOS keyboard and the selection stay.
     for (const b of [refineButton, afterButton, undoButton, cancel, deleteButton, rasButton, rasRefine, rasBreak, saveButton]) b.addEventListener('pointerdown', event => event.preventDefault());
@@ -739,9 +761,9 @@
     layer.addEventListener('pointerdown', event => { if (!rasMenu.hidden && !rasSlot.contains(event.target)) state.menu(false); }, true);
     saveButton.addEventListener('click', () => void save(state));
     deleteButton.addEventListener('click', () => { if (!deleteButton.disabled && !deleteButton.hidden && globalThis.confirm('Delete this note?')) void save(state, ''); });
-    if (writeButton) {
-      writeButton.addEventListener('pointerdown', event => event.preventDefault());
-      writeButton.addEventListener('click', () => void writeNote(state));
+    for (const [b, mode] of writeButton ? [[writeButton, 'short'], [writeFull, 'full']] : []) {
+      b.addEventListener('pointerdown', event => event.preventDefault());
+      b.addEventListener('click', () => void writeNote(state, mode));
     }
     box.addEventListener('input', () => { writeDraft(state); count(state); remember(state); });
     for (const type of ['select', 'keyup', 'pointerup', 'focus']) box.addEventListener(type, () => remember(state));

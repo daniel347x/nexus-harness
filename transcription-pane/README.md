@@ -2614,20 +2614,28 @@ the editor's ⚙ Refine settings).
 **✍️ Claude writes it** (`writeNote`, at the top of the window wherever the note has a subject Claude can read: a starred or
 retained item's note, from the conversation, the ★ list, the rounds list or its full view, and a session's note in Programs;
 never a saved view's or a Recent-roots card's, which have none) asks Claude to write the note itself, on Dan's Claude
-**subscription**, never an API key. Its chip names the model and thinking; ⚙ opens the two settings (Opus 5.5, Fable 5.1,
+**subscription**, never an API key. It is two buttons, one per mode, so each tap says which and no mode is kept: **✍️ Short**
+(first, in the writer's purple) collapses each block to the topic and the one fact that places it, about a quarter of what it
+summarizes, a loose guide (nearly verbatim for a few sentences, a tenth for pages), since the item is one click away; **✍️ Full**
+(outlined) writes the blocks as they always were, every useful detail kept. Beside them, its chip names the model and thinking; ⚙ opens the two settings (Opus 5.5, Fable 5.1,
 Sonnet 5.5 or Haiku 5.5; low to max; default **Opus 5.5 · medium**), kept per device (`refine_note_writer_model`,
-`refine_note_writer_thinking`). A tap reads the same context as the window's Refine (`note-context`: the conversation before
+`refine_note_writer_thinking`). The three fit one line on a 390 px phone. A tap reads the same context as the window's Refine (`note-context`: the conversation before
 the item, the item whole up to 32 KiB else head and tail, a little of what followed; a session's whole conversation; nothing
 is sent when the item or the session's conversation cannot be read) and posts it, with the note's current text as Dan's hint,
-instruction or own words, to `POST /api/note-writer`. The window stays open and read-only meanwhile; the button reads **Stop
-Claude** (a tap, Escape or closing the window stops the call); the status line names the model, how much context went and,
-once done, how many blocks came back in how long. Claude answers with **one or more blocks by meaning** (one topic, one block;
+instruction or own words, to `POST /api/note-writer`. The window stays open and read-only meanwhile; the tapped button reads **Stop
+Claude** and the other waits (a tap, Escape or closing the window stops the call); the status line names the mode first (*a short
+note*, *a full note*), then the model, how much context went and, once done, how many short or full blocks came back in how long,
+which the sheet's heading and the status after OK repeat. Claude answers with **one or more blocks by meaning** (one topic, one block;
 a hint picks its topic; an instruction is followed; Dan's own words come back as a block of their own; a brain dump is read as
 his instruction). The blocks appear on a sheet over the window, one checkbox each (a single block comes checked): **OK**
 replaces the note's text with the checked blocks in order, separated by `---` lines, and the window's **Undo** then puts the
 text from before back (Redo, the blocks); **Cancel** or Escape changes nothing. After OK it is ordinary note text: edit,
 Refine or Save it as ever. The prompt is a fixed default, not an editable part: `NOTE_WRITER_*` in `static/refine-defaults.js`,
-beside the other Refine prompts (framing · conversation · the subject · what followed · the existing text · the task). The
+beside the other Refine prompts (framing · conversation · the subject · what followed · the existing text · the task). Short
+mode is that prompt plus one addition, never a copy (`writerRequest` with `mode: 'short'`): `NOTE_WRITER_SHORT_ADDITION` ends the
+system prompt and `NOTE_WRITER_SHORT_REMINDER` follows the task as one last part; it changes only how much a block holds, and Dan's
+own words asking for a *full summary* still win. Full mode sends the request byte for byte as before short mode existed
+(`tests/note-writer.test.cjs` holds its golden, `tests/fixtures/note-writer-golden.json`, recorded from main). The
 page splits the reply on lines that are exactly `<<<NOTE-BLOCK>>>` (`parseBlocks`); a reply without one is one block, never an
 error.
 
@@ -2681,10 +2689,16 @@ focus in the view. Closing it leaves the main draft and caret as they were and, 
 
 1. **Phase 1, his instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
    `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
-   (an instruction to the block writer, which may also say what he wants to ask; Refine keeps those words). **RA&B** is Refine, then Blocks.
+   (an instruction to the block writer, which may also say what he wants to ask; Refine keeps those words). **RA&B** is Refine, then short Blocks.
    Blank is allowed.
-2. **Phase 2, the blocks:** **✍️ Blocks** is the note writer's sealed call (`POST /api/note-writer`), built by `writerRequest` with `REPLY_WRITER_*`; his
-   instruction goes as the existing text. Every block opens with a short `###` heading line, so he can choose by the headings without reading each
+2. **Phase 2, the blocks:** two buttons start the note writer's sealed call (`POST /api/note-writer`), built by `blocksRequest` (`writerRequest` with
+   `REPLY_WRITER_*`); his instruction goes as the existing text. **✍️ Short**, the go button at the right end (green, where Send stands in phase 3;
+   RA&B and Ctrl/⌘+Enter start it too), asks for short summaries: the reply's prompt plus the same short addition as the notes'
+   (`NOTE_WRITER_SHORT_*`), the topic and the one fact that places it, about a quarter of what it summarizes; his words asking for a *full summary*
+   still win. **✍️ Full**, outlined beside it, sends the reply's prompt as it always was, byte for byte (`tests/note-writer.test.cjs`). The tapped one
+   reads Stop Claude, the other waits (Ctrl/⌘+Enter stops either), and the status line names the mode (*short blocks*, *full blocks*); ✍️ Full
+   gives way on a pill, where the go button is Send. Only the summary gets shorter: the headings, the drafts and the splitting into blocks are the
+   same in both modes. Every block opens with a short `###` heading line, so he can choose by the headings without reading each
    block through (the reply's prompt only; `NOTE_WRITER_*` is unchanged). It is simply the block's first line: the sheet and the card render it, a
    pill's chip is named by it (`headingOf`), and a block without one (an old stored pill, or Claude left it out) works as ever. The box stays editable meanwhile: words said while Claude writes stay, on the instruction, and the
    pills wait above them. Several blocks come on a checkbox sheet, whose controls leave the box its focus while the phone's keyboard is up and
@@ -2723,7 +2737,7 @@ pill meanwhile stay for a later Send, and switching and background work stay fre
 in its pill or says so over the page, with Open.
 
 **Help says what each step really does.** `TIPS` is one table of plain words: `paint` sets each button's hover text with its label, so a tip always
-fits what the button does now (RA&B or RA&S, ✍️ Blocks, Stop Claude or Send, Cancel, Undo, Redo or Use result), and the block sheet's OK and Cancel have
+fits what the button does now (RA&B or RA&S, ✍️ Short and ✍️ Full, Stop Claude or Send, Cancel, Undo, Redo or Use result), and the block sheet's OK and Cancel have
 theirs. Send's names the selected Manager (`host.target`), else *the Manager*. The phone has no hover: a **?** beside ✕ (and at the left of the block
 sheet's buttons, since the sheet covers it) lays this step's help over the panel (`showHelp`), the step's main action first, ⤢ among them, reading each control's own
 label and tip live, so the two cannot differ. It sits in the title, whose text gives up the width, so no row grows. It follows the view's tap rule: the
@@ -4491,10 +4505,11 @@ same note refused while its run is on its way, a failed Refine and a failed save
 the text back, Refine's own stops saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
 a failure, a failed save keeping the window; and the note's row status (pending already as afterSave runs, done then
 cleared, cleared by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
-dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px. `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection. `conversation-notes` adds the ↩ on the actual pages. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no button without a subject,
+dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px, ✍️ Short and ✍️ Full on one line with the rest of their row in both windows. `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection, and the two modes (✍️ Full posting the reply's request as it always was, ✍️ Short, RA&B and Ctrl/⌘+Enter the short one, Stop Claude on the button tapped, Ctrl/⌘+Enter stopping either, the mode said in the status, ✍️ Full giving way on a pill). `note-writer.test.cjs` (Node, no page) composes both writers' requests from `fixtures/note-writer-cases.json`: full mode against `fixtures/note-writer-golden.json`, recorded from main before short mode existed, byte for byte; short mode as exactly that request plus `NOTE_WRITER_SHORT_ADDITION` and `NOTE_WRITER_SHORT_REMINDER`; only an intentional change of the full prompts rewrites the golden (`GOLDEN=write`). `conversation-notes` adds the ↩ on the actual pages. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no buttons without a subject,
 the context read once per window, the exact request (the fixed system prompt, conversation · subject · what followed · the
-task, the existing text as its own block, a session's whole conversation as the subject), the window read-only with Stop
-Claude meanwhile, the blocks on the picker drawn as notes, OK replacing the note with the checked blocks and `---` breaks,
+task, the existing text as its own block, a session's whole conversation as the subject; ✍️ Short with the short addition and
+reminder, ✍️ Full as it always was), the window read-only with Stop Claude on the button tapped and the mode named meanwhile,
+on the sheet and after OK, the blocks on the picker drawn as notes, OK replacing the note with the checked blocks and `---` breaks,
 Undo and Redo, Cancel and Escape changing nothing, a reply with no (or a malformed) marker as one block, Stop, a refusal, an
 unreadable item sending nothing, closing mid-call, the per-device settings and the phone sheet; `test_note_writer.py` holds the
 call with a fake CLI (the sealed argument vector, the prompt on stdin, the selected login's environment with every API key and

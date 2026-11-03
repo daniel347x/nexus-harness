@@ -343,7 +343,7 @@ const REFINE_DEFAULT_FINAL_FENCE = [
 // message is, in this order (stable first, for the prompt cache): the conversation before the subject · THE SUBJECT (the
 // item, or a session's whole conversation) · what followed it · the existing note text, when any · the task with the
 // block marker. {{block_mark}} is NOTE_WRITER_BLOCK_MARK everywhere: the page splits the reply on lines that are exactly
-// it; a reply without one is one block, never an error.
+// it; a reply without one is one block, never an error. ✍️ Short adds NOTE_WRITER_SHORT_* (below); ✍️ Full is this alone.
 const NOTE_WRITER_BLOCK_MARK = '<<<NOTE-BLOCK>>>';
 
 const NOTE_WRITER_SYSTEM_PROMPT = [
@@ -486,6 +486,33 @@ const NOTE_WRITER_EXISTING_RULES = Object.freeze({
   empty: 'the note box being empty',
   given: 'read in the light of Dan\'s EXISTING NOTE TEXT (a hint, an instruction, his own words, or a brain dump)',
 });
+
+// Short summaries (✍️ Short, the Edit Note window's and the reply view's; note-editor.js writerRequest with mode 'short'): the
+// same request plus these two, and nothing else, for notes and replies alike. NOTE_WRITER_SHORT_ADDITION ends the system prompt
+// (after a reply's own addition); NOTE_WRITER_SHORT_REMINDER is one more part after the task. ✍️ Full sends the request without
+// them: byte for byte what both writers sent before short mode existed (tests/note-writer.test.cjs holds that golden).
+const NOTE_WRITER_SHORT_ADDITION = [
+  '',
+  'THIS TIME: SHORT SUMMARIES (this section takes the place of what is said above about how much a block holds)',
+  'Dan asked for short blocks. Collapse each block to a tight summary of its key points, aiming at about ONE QUARTER of the',
+  'length of what it summarizes. That is a loose guide with wide variance, not a target: a topic of only a few sentences may',
+  'come back nearly verbatim, one that runs for pages perhaps at a tenth. Best effort; there is no right or wrong length.',
+  'The full message is always one click away, so the detail can stay there.',
+  'A short block exists so that Dan can place it at a glance among many others: say what the topic is and the one fact that',
+  'places it (what was decided, found or asked, or what is waiting on whom), not every figure, name, file or step behind it.',
+  'For example, not "Ran the scorer on the 18 sealed meetings: timing alone scores .8235 against .6228 and leads in all 18;',
+  'a sibling label, objection versus support, is worth a look next" but "Scorer on the sealed meetings: timing alone leads',
+  'in all 18."',
+  'Only the summary gets shorter. Everything else stays exactly as described above: how you split the subject into blocks,',
+  'the block marker, and, where blocks have them, the heading line each block opens with and any draft of Dan\'s own words',
+  'after its marker (a draft is his, never shortened). If Dan\'s own words in the EXISTING NOTE TEXT ask for a full summary',
+  '(in words like "full summary" or "in full"), set this section aside and summarize as described above.',
+].join('\n');
+
+const NOTE_WRITER_SHORT_REMINDER = [
+  '===== THIS TIME: SHORT SUMMARIES =====',
+  'Keep each block short, as your instructions describe: about a quarter of the length of what it summarizes (a loose guide), the topic and the one fact that places it.',
+].join('\n');
 
 // ===== Reply to an earlier turn (reply.js): fixed defaults, not editable parts =====
 // Phase 1 and Phase 3 run the STANDARD Refine (the four editable parts, the standard draft wrappers): <chat-history> (the

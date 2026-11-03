@@ -358,7 +358,7 @@
     rlayer.querySelector('.opc-reply-close').click();await sleep(30);
     check('phone: ✕ closes it, the row and its star as they were '+JSON.stringify({row:rowOf('noted row').outerHTML===rowHtml}),
       !d.querySelector('.opc-reply')&&shownLine(replyOf(rowOf('noted row')))&&w.opcItemStars.isStarred(PK.noted)===wasStarred&&PS.posts.length===beforeReply&&rowOf('noted row').outerHTML===rowHtml);
-    // ✍️ Blocks answers with one block (the page's own writer call), the pill takes words, and Send hands the one message to
+    // ✍️ Short answers with one block (the page's own writer call), the pill takes words, and Send hands the one message to
     // the page's ordinary Send: a durable journal, then exactly one POST to /api/claude/send.
     const damagedChip=d.querySelector('.opc-reply-chip');
     check('phone: a damaged reply in the store stopped nothing: the page started, and its words wait on a ↩ chip',!!damagedChip&&(damagedChip.click(),d.querySelector('.opc-reply textarea')?.value.includes('Phone words to keep')));
@@ -376,7 +376,7 @@
     pl.querySelector('.opc-note-save').click();
     await until(()=>sends.length>sendsBefore,'the ordinary Send');await sleep(60);
     const journals=keys().filter(k=>k.startsWith('pane_m_v1:send:')&&!keysBefore.includes(k));
-    check('phone: ✍️ Blocks makes one pill; Send hands it to the page\'s ordinary journalled Send exactly once '+JSON.stringify({pill:pillOk,sends:sends.length-sendsBefore,journals:journals.length}),
+    check('phone: ✍️ Short makes one pill; Send hands it to the page\'s ordinary journalled Send exactly once '+JSON.stringify({pill:pillOk,sends:sends.length-sendsBefore,journals:journals.length}),
       pillOk&&sends.length-sendsBefore===1&&(sends[sendsBefore] || '').includes('**↩ REPLY TO AN EARLIER MESSAGE.**')&&(sends[sendsBefore] || '').includes('ship it')&&
       journals.length===1&&/↩ REPLY TO AN EARLIER MESSAGE/.test(w.localStorage.getItem(journals[0]) || '')&&!d.querySelector('.opc-reply')&&PS.posts.length===postsReply);
     w.fetch=realFetch;

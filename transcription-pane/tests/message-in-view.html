@@ -32,6 +32,11 @@
         keyboard(height);start();box().focus();box().value='what I am saying';box().dispatchEvent(new Event('input',{bubbles:true}));box().setSelectionRange(box().value.length,box().value.length);await sleep(60);
         const at=()=>[rect(view()).height,rect(box()).height].map(Math.round);
         check(name+' at '+height+': the message and his words both have room, nothing falls off '+JSON.stringify(at()),rect(view()).height>=(height>400?100:70)&&rect(box()).height>=(height>400?120:100)&&fits()&&document.activeElement===box());
+        // ✍️ Short and ✍️ Full cost no row: the reply's action row, the Edit Note window's writer row with its model chip, each one line at 390 px.
+        const row=name==='reply view'?'.opc-note-actions .opc-note-button':'.opc-note-writer > .opc-note-button',shown=[...document.querySelectorAll('.opc-note-editor '+row)].filter(n=>n.offsetParent);
+        const tops=shown.map(n=>Math.round(rect(n).top));
+        check(name+' at '+height+': ✍️ Short and ✍️ Full sit on one line with the rest of their row '+JSON.stringify(shown.map(n=>[n.textContent,Math.round(rect(n).width),tops[shown.indexOf(n)]])),
+          shown.some(n=>n.textContent==='✍️ Short')&&shown.some(n=>n.textContent==='✍️ Full')&&tops.every(t=>Math.abs(t-tops[0])<=2));
         // A real finger scrolls the view and nothing else.
         const top=rect(box()).top,from=view().scrollTop;
         await drag(center(view()).x-60,center(view()).y+Math.round(rect(view()).height/4),-Math.round(rect(view()).height/2));
