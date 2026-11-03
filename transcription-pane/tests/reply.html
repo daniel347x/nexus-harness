@@ -718,7 +718,8 @@
         check(name+': both land and both pills go as one message with the view still closed; nothing left behind',sent.length===s+1&&sent.at(-1).includes('First answer.')&&sent.at(-1).includes('Second answer.')&&sent.at(-1).split(BREAKS).length===2&&!layer()&&!R.waiting(K));
         if(sheet){delete visualViewport.height;visualViewport.dispatchEvent(new Event('resize'));}wipe();
       }
-      const K='item:opencode:'+SID+'@menu';context=()=>json(200,{...ctx,key:K});show(make(K,'assistant',[pill('pmenu','NEXUS words','Summary')]),false);
+      const K='item:opencode:'+SID+'@menu';context=()=>json(200,{...ctx,key:K});show(make(K,'assistant',[pill('pmenu','NEXUS words','Summary'),pill('pmenu2','Other words','Other summary')]),false);
+      tap($('.opc-note-ras'));tap($$('.opc-reply-pill')[1]);check('switching pills keeps the existing RA&S menu open with only its two choices',!$('.opc-note-ras-menu').hidden&&$$('.opc-note-ras-choice').filter(b=>!b.hidden&&getComputedStyle(b).display!=='none').length===2&&box().value==='Other words');tap($('.opc-note-ras'));
       const n=models.length;tap($('.opc-note-ras'));tap($('.opc-note-ras'));check('RA&S again closes only its menu',!!layer()&&$('.opc-note-ras-menu').hidden&&models.length===n);
       tap($('.opc-note-ras'));box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape closes only the RA&S menu',!!layer()&&$('.opc-note-ras-menu').hidden);
       tap($('.opc-note-ras'));box().dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));check('a press elsewhere closes the RA&S menu',!!layer()&&$('.opc-note-ras-menu').hidden);R.close();wipe();

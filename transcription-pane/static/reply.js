@@ -563,7 +563,7 @@
     view.card.hidden = !pill;
     if (view.strip) { view.strip.hidden = !r.pills.length; view.message.lead.hidden = !pill; }
     if (view.shown !== target) {
-      view.menu(false);
+      if (!pill || view.shown === r.instruction) view.menu(false);  // crossing steps, not switching between phase-three pills
       view.shown = target; view.box.value = target.text;
       view.box.placeholder = pill ? 'What do you want to say about this?' : r.turn.who === 'call' ? 'What do you want to ask about this call? A few words, or leave it blank: it is one block either way.'
         : 'What are you replying to, and what do you want to ask? A few words, or leave it blank for one block per topic.';
@@ -595,7 +595,7 @@
     const menuLabel = sends ? 'Refine or After ---, then Send' : 'Refine or After ---, then Short or Full blocks';
     view.rasMenu.setAttribute('aria-label', menuLabel);
     view.chainButton.setAttribute('aria-haspopup', 'menu');
-    view.chainButton.setAttribute('aria-label', view.chainButton.textContent === 'Cancel' ? 'Cancel' : menuLabel);
+    view.chainButton.setAttribute('aria-label', !sends && job ? 'Cancel' : menuLabel);
     // In the instruction's step the go button is ✍️ Short and ✍️ Full stands beside it; while either writes the go button is Stop Claude and
     // ✍️ Full gives way, so the phone's row is no wider than it ever was then (the status line names the mode).
     view.go.textContent = sends ? 'Send' + (count ? ' · ' + count : '') : (writing ? 'Stop Claude' : '✍️ Short');
