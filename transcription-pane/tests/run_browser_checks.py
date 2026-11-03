@@ -29,16 +29,16 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'refine-and-send', 'rounds-pill', 'rounds-map', 'round-reads', 'rounds-list', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'message-in-view', 'conversation-notes', 'conversation-width',
           'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation')
 # Suites that need a real-time / trusted-event browser run through Windows Node + Chrome CDP: run_tap_browser.cjs.
-CDP_SUITES = ('phone-caret', 'desktop-toast')
+# Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
+# settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
+CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes')
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw; a real divider drag
 # with real frames, which a ResizeObserver needs and virtual time does not give).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs'}
 # Virtual time (ms) for a suite that waits longer than the default 16 s: read-aloud-next waits out auto-play's real
 # 5 s countdowns and its slow first syntheses on both devices.
 VIRTUAL_MS = {'read-aloud-next': 200000, 'older-manager': 150000,
-             # The ●'s twin at a reply's end and the ↩ beside it: both suites place controls inside the prose and measure
-             # the reading position afterwards, which needs a little virtual-time headroom past the default 16 s.
-             'round-reads': 30000, 'conversation-notes': 30000}
+             'round-reads': 30000}
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation')

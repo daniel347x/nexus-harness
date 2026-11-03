@@ -507,12 +507,14 @@
       !!dadd(drow16)&&!dshown(dadd(drow16))&&!dshown(rc.addNote)&&!dshown(dcall(DK.never)?.addNote));
     vp.scrollTop+=Math.round(top(dreading)-top(vp)-30);await sleep(30);
     y=top(dreading);
+    const scrollDescriptor=Object.getOwnPropertyDescriptor(dw.Element.prototype,'scrollTop'),starScroll=[];
+    Object.defineProperty(vp,'scrollTop',{configurable:true,get(){return scrollDescriptor.get.call(this);},set(value){starScroll.push({from:scrollDescriptor.get.call(this),to:value,stack:new Error().stack.split('\n').slice(2,6)});return scrollDescriptor.set.call(this,value);}});
     const nc=dcall(DK.never),nright=nc.starNode.getBoundingClientRect().right,nreq=deskFixture.requests.length;
     nc.starNode.click();await until(()=>DS.stars[DK.never],'desktop call starred');await sleep(40);
-    check('desktop: one click on a call\'s ☆ only stars it: 📝 between the bar and its ★, the ★ in its column, no window, no Inspect, the reading line put '+JSON.stringify({star:nc.starNode.getBoundingClientRect().right-nright,moved:top(dreading)-y}),
+    check('desktop: one click on a call\'s ☆ only stars it: 📝 between the bar and its ★, the ★ in its column, no window, no Inspect, the reading line put '+JSON.stringify({star:nc.starNode.getBoundingClientRect().right-nright,moved:top(dreading)-y,scrollWrites:starScroll}),
       nc.starNode.textContent==='★'&&dshown(nc.addNote)&&nc.addNote.previousElementSibling===nc.node&&nc.addNote.nextElementSibling===nc.starNode&&Math.abs(nc.starNode.getBoundingClientRect().right-nright)<=1&&
       !deditor()&&!deskFixture.requests.slice(nreq).some(u=>/inspect/.test(u))&&!nc.node.classList.contains('accepted')&&Math.abs(top(dreading)-y)<=1);
-    nc.addNote.click();await sleep(30);
+    delete vp.scrollTop;nc.addNote.click();await sleep(30);
     check('desktop: one click on 📝 opens the Edit Note window for the call, empty, titled as the ★ list\'s Note titles it '+JSON.stringify({title:deditor()?.querySelector('.opc-note-title')?.textContent}),
       !!deditor()&&deditor().querySelector('.opc-note-title').textContent.startsWith('📝 Note · 🔧 Bash · stored')&&deditor().querySelector('textarea').value===''&&
       !deskFixture.requests.slice(nreq).some(u=>/inspect/.test(u))&&Math.abs(top(dreading)-y)<=1);

@@ -4566,7 +4566,9 @@ older arriving last) never repainting the older note, for two notes and for a st
 the rows are rebuilt, each on its own, then the done cue, a failure clearing it (phone and desktop). `item-stars` adds the ★ list's note rendered as Markdown under the entry's head (a heading, a list, its link opening in a new tab
 without toggling the entry, a plain tap toggling it), Note in the ★ list (multi-line,
 the list repainting under the window, an unstarred entry's note, Copy's indented note, the keyboard-up viewport).
-`conversation-notes` checks the note lines in the actual `/m` and desktop viewer: a store change alone showing, changing and
+`conversation-notes` uses real-time headless CDP frames (not virtual time) for its focus/close and scrolling measurements;
+the star-click assertion also records script scroll writes, without relaxing its pixel check.
+It checks the note lines in the actual `/m` and desktop viewer: a store change alone showing, changing and
 removing a note; a retained call's note on its closed bar and its ✎ opening the window; taps and selections never toggling
 the bar or Inspecting; a note arriving above, or inside, the row being read leaving that line in place; Following staying
 pinned; 📦 History rows; rows that leave the page dropping out of the registry; a note rendered as Markdown on a closed
