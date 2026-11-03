@@ -14,7 +14,7 @@
   const ask=async(kind,payload)=>{const token=++serial;window[kind+'Request']={...payload,token};await until(()=>window[kind+'Applied']===token,kind);};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,app,defaults,refineCore,refineView,ocJournal,historyHTML,historyJS,historyCSS,order,itemStars,marked,purify,markdown]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','opencode-manager.js','sessions.html','sessions.js','sessions.css','manager-order.js','item-stars.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js'].map(read));
+    const [html,app,defaults,refineCore,refineView,ocJournal,draftsJS,historyHTML,historyJS,historyCSS,order,itemStars,marked,purify,markdown]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','opencode-manager.js','drafts.js','sessions.html','sessions.js','sessions.css','manager-order.js','item-stars.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
     const safe=t=>t.replace(/<\/script/gi,'<\\/script'),env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32),now=Date.now()/1000;
@@ -56,7 +56,7 @@
     const mock=(owner,clock='')=>`
       window.fixture={errors:[],owner:${JSON.stringify(owner)}};addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason)));${clock}
       const inert=top.inert,store=inert.stores[${JSON.stringify(owner)}];window.fetch=(...args)=>inert.transport(...args);
-      Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size;},key:n=>[...store.keys()][n]??null,getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
       window.BroadcastChannel=class{constructor(){inert.channels.push(this);}postMessage(data){for(const other of inert.channels)if(other!==this)queueMicrotask(()=>other.onmessage?.({data}));}close(){}};`;
     const scripts=parts=>parts.map(s=>'<script>'+safe(s)+'<\/script>').join('');
     // The editor's poll stays still (a launch's adoption is called below when a step needs a second look); the viewer keeps its own one-second repaint.
@@ -65,7 +65,7 @@
     const notify="postMessage?.({schemaVersion:1,...message}, globalThis.location?.origin || '*')";
     if(!app.includes(notify))throw new Error('notifySessions changed: update this fixture');
     const editorMarkup=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>scripts([mock('editor','window.setInterval=()=>0;'),defaults,refineCore,refineView,ocJournal,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
+      .replace('</body>',()=>scripts([mock('editor','window.setInterval=()=>0;'),defaults,refineCore,refineView,ocJournal,draftsJS,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
         '\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState,adoptLaunchedManager};wire();initializeTargetState();'])+'</body>');
     const viewerMarkup=owner=>historyHTML.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+historyCSS+'</style></head>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>scripts([mock(owner),shared,preview,marked,purify,markdown,itemStars,order,historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
@@ -204,13 +204,19 @@
     await until(()=>state.session?.uuid===inert.launches[1].nativeUuid,'the sub-session in the conversation');await frames();
     record('↳ Send starts it through the same path, once, closes, and the conversation follows',inert.launches[1].name==='Manager-Session-248-a'&&closed()&&!seen(slot)&&programsHidden()&&inert.sends.length===2&&/check the rhythm$/.test(inert.sends[1].original)&&he('claude-new-sub-text').value==='');
 
-    // A failure after the box has closed: nothing reopens, so the line stays until read.
+    // The real page loads drafts.js: the opening goes to a persisted chip instead of the no-draft-store
+    // fallback's reopened sub-session box. Keep the current draft and the top-row error independently.
     inert.fail=true;
+    const keptDraft=d.getElementById('transcript').value;
     await press(plus);await until(()=>opened(newForm),'the box');
     he('claude-new-name').value='Manager-Session-301';await press(he('claude-new-launch'));
     await until(()=>inert.launches.length===3,'the failing launch');await editor.adoptLaunchedManager();
     await until(()=>/did not start/.test(status.textContent),'the failed start');await frames();
     record('a launch that fails after the box closed stays on screen in red, the box closed',closed()&&seen(slot)&&seen(status)&&status.dataset.state==='error'&&/did not start/.test(status.textContent));
+    record('the failed opening is retained exactly on a persisted draft chip, never sent',
+      [...inert.stores.editor].some(([key,value])=>key.startsWith('pane_drafts_v1:')&&JSON.parse(value).text==='Greetings, Manager-Session-301.')&&
+      !inert.sends.some(send=>send.original==='Greetings, Manager-Session-301.'));
+    record('handing back the failed opening keeps the main draft unchanged',d.getElementById('transcript').value===keptDraft);
     await sleep(1150);api.activity();
     record('…through the ribbon’s repaint',seen(status)&&/did not start/.test(status.textContent));
     await shot('failed-start');
