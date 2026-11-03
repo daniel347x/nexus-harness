@@ -522,3 +522,153 @@ def test_load_excludes_known_outside_projection_but_retains_unstamped_openai_res
     assert kept[0]["unresolved"] and kept[0]["native_step"] is None and kept[0]["provider_phase"] == "unknown"
     fresh._persist()
     assert len(json.loads(fresh.persist_path.read_text())["streams"]) == 1
+
+
+def native_file(store, epoch, generation, facts, *, append=False):
+    """Write only synthetic whitelisted native facts; returns the exact appended entity bytes."""
+    path = store.native_root / epoch / (generation + ".jsonl")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = b"".join((json.dumps({"schema": 2, "source": "native", "native_epoch": epoch,
+        "plugin_generation": generation, **fact}) + "\n").encode() for fact in facts)
+    with path.open("ab" if append else "wb") as file:
+        file.write(payload)
+    return path, payload
+
+
+def count_native_reads(monkeypatch, root):
+    """Count actual native bytes opened/read, not elapsed time or a mocked cursor decision."""
+    opened, chunks = [], []
+    original = Path.open
+    class Counted:
+        def __init__(self, path, file): self.path, self.file = path, file
+        def __enter__(self): return self
+        def __exit__(self, *args): return self.file.__exit__(*args)
+        def readline(self, *args):
+            data = self.file.readline(*args); chunks.append((self.path, len(data))); return data
+        def __getattr__(self, name): return getattr(self.file, name)
+    def open_file(path, *args, **kwargs):
+        file = original(path, *args, **kwargs)
+        if path.is_relative_to(root) and args and args[0] == "rb":
+            opened.append(path); return Counted(path, file)
+        return file
+    monkeypatch.setattr(Path, "open", open_file)
+    return opened, chunks
+
+
+def test_native_checkpoint_reads_only_appended_or_new_bytes_and_matches_full_read(monkeypatch, tmp_path):
+    """WO-3: all epochs resume, including old-process appends and cross-epoch (c)."""
+    now = 1_800_000_000_000
+    store = ObservationStore(tmp_path / "proxy", clock=lambda: now)
+    target = exchange(store, at=now - 30 * 24 * 3600_000, data=frame("response.completed"))
+    still_open = exchange(store, session="ses_still_open", data=frame("response.output_item.added", item={
+        "id": "fc_retained", "type": "function_call", "call_id": "call_retained"}))
+    epochs = [(str(uuid.uuid4()), str(uuid.uuid4())) for _ in range(4)]
+    files = []
+    for epoch, generation in epochs:
+        facts = [{"type": "session.execution.succeeded", "event_id": f"evt_{epoch}_{n}", "observation_seq": n,
+                  "session_id": f"ses_history_{n}", "created": now - 2 * 24 * 3600_000 + n,
+                  "observed_at_ms": now - 2 * 24 * 3600_000 + n} for n in range(1, 1001)]
+        files.append(native_file(store, epoch, generation, facts)[0])
+    retained_events = [{**native(still_open, "step.started", 1), "observation_seq": 1},
+                       {**native(still_open, "tool.input.started", 2, provider_call_id="call_retained"), "observation_seq": 2}]
+    bound_file, _ = native_file(store, still_open.base["native_epoch"], still_open.base["plugin_generation"], retained_events)
+    store._tail_native(); store._reduce(); store._persist()
+    assert row(store, still_open)["native_step"] and row(store, target)["unresolved"]
+    original_bytes = {p: p.read_bytes() for p in files + [bound_file]}
+    # Append to an old epoch (not just the newest) and create another new file.
+    path, append = native_file(store, *epochs[0], [{"type": "session.execution.succeeded", "event_id": "evt_cross_epoch",
+        "observation_seq": 1001, "session_id": "ses_test", "created": now, "observed_at_ms": now}], append=True)
+    new_epoch, new_generation = str(uuid.uuid4()), str(uuid.uuid4())
+    new_file, new_bytes = native_file(store, new_epoch, new_generation, [{"type": "observation.generation.started",
+        "observation_seq": 1, "observed_at_ms": now}])
+    full = ObservationStore(tmp_path / "full", native_root=store.native_root, clock=lambda: now)
+    # A full-read control starts with the same retained projection, no cursors.
+    projection = json.loads(store.persist_path.read_text()); projection.pop("native_checkpoint", None)
+    full.state_dir.mkdir(); full.persist_path.write_text(json.dumps(projection))
+    full._load(); full._tail_native(); full._reduce()
+    opened, reads = count_native_reads(monkeypatch, store.native_root)
+    resumed = ObservationStore(tmp_path / "proxy", clock=lambda: now)
+    resumed._load(); resumed._tail_native(); resumed._reduce()
+    assert set(opened) == {path, new_file} and sum(n for _, n in reads) == len(append) + len(new_bytes)
+    assert not any(c.startswith("native_file_") or c in ("native_reader_error", "native_binding_coverage_gap") for c in resumed.health["coverage"])
+    assert resumed.snapshot()["streams"] == full.snapshot()["streams"]
+    assert all(r["exchange_id"] != target.base["exchange_id"] for r in resumed.snapshot()["streams"])
+    assert len(resumed.snapshot()["streams"]) == 1
+    # No history file was mutated; the only changed file contains exactly its explicit test append.
+    assert all(p.read_bytes() == (raw + append if p == path else raw) for p, raw in original_bytes.items())
+    opened.clear(); reads.clear()
+    # Later writes to an already skipped epoch are still consumed, without restarting.
+    _, later = native_file(store, still_open.base["native_epoch"], still_open.base["plugin_generation"],
+        [{**native(still_open, "step.streamed", 3), "observation_seq": 3}], append=True)
+    resumed._tail_native(); resumed._reduce(); resumed._persist()
+    assert opened == [bound_file] and sum(n for _, n in reads) == len(later)
+    assert not resumed.snapshot()["streams"] and resumed.health["coverage"] == ["proxy_restart_coverage_gap"]
+
+
+@pytest.mark.parametrize("rewrite", ["replace", "truncate", "same_size"])
+def test_native_checkpoint_keeps_replacement_and_sequence_witnesses(monkeypatch, tmp_path, rewrite):
+    store = ObservationStore(tmp_path / "proxy")
+    epoch, generation = str(uuid.uuid4()), str(uuid.uuid4())
+    path, payload = native_file(store, epoch, generation, [{"type": "observation.generation.started", "observation_seq": 1}])
+    store._tail_native(); store._reduce(); store._persist()
+    resumed = ObservationStore(tmp_path / "proxy"); resumed._load()
+    opened, reads = count_native_reads(monkeypatch, store.native_root)
+    resumed._tail_native()
+    assert opened == [] and reads == [], "persisted EOF does not reopen already-reduced native data"
+    if rewrite == "replace":
+        replacement = path.with_suffix(".replacement")
+        replacement.write_bytes(payload); replacement.replace(path)
+    elif rewrite == "truncate":
+        path.write_bytes(b"")
+    else:
+        # Same inode and byte size, but positively modified contents/mtime.
+        before = path.stat()
+        path.write_bytes(payload.replace(b'"observation_seq": 1', b'"observation_seq": 9'))
+        import os
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+    resumed._tail_native(); resumed._reduce()
+    assert "native_file_replaced" in resumed.health["coverage"]
+    if rewrite == "same_size": assert "native_file_gap" in resumed.health["coverage"]
+
+
+def test_checkpoint_preserves_inflight_native_attempt_even_before_exchange_arrives(monkeypatch, tmp_path):
+    store = ObservationStore(tmp_path / "proxy")
+    headers = metadata()
+    # Step.Started can precede proxy acceptance of its prepared invocation.
+    fake = type("Witness", (), {"base": {"native_epoch": headers["x-oc-observe-native-epoch"],
+        "plugin_generation": headers["x-oc-observe-plugin-generation"], "session_id": "ses_test", "started_at_ms": store.clock()}})()
+    path, _ = native_file(store, fake.base["native_epoch"], fake.base["plugin_generation"],
+        [{**native(fake, "step.started", 1), "observation_seq": 1},
+         {**native(fake, "tool.input.started", 2, provider_call_id="call_inflight"), "observation_seq": 2}])
+    store._tail_native(); store._reduce(); store._persist()
+    opened, reads = count_native_reads(monkeypatch, store.native_root)
+    resumed = ObservationStore(tmp_path / "proxy"); resumed._load(); resumed._tail_native(); resumed._reduce()
+    assert not opened and not reads
+    w = exchange(resumed, headers, data=frame("response.output_item.added", item={
+        "id": "fc_inflight", "type": "function_call", "call_id": "call_inflight"}))
+    assert row(resumed, w)["native_attempt"] == {"start_event_id": "evt_1", "start_seq": 1}
+    assert row(resumed, w)["provider_phase"] == "open" and resumed.health["coverage"] == ["proxy_restart_coverage_gap"]
+
+
+def test_native_checkpoint_partial_line_and_failed_atomic_write_resume_from_last_commit(monkeypatch, tmp_path):
+    store = ObservationStore(tmp_path / "proxy")
+    epoch, generation = str(uuid.uuid4()), str(uuid.uuid4())
+    path, first = native_file(store, epoch, generation, [{"type": "observation.generation.started", "observation_seq": 1}])
+    _, second = native_file(store, epoch, generation, [{"type": "observation.generation.retired", "observation_seq": 2}], append=True)
+    path.write_bytes(first + second[:-1])
+    store._tail_native(); store._reduce(); store._persist()
+    with path.open("ab") as file: file.write(b"\n")
+    persisted = store.persist_path.read_bytes()
+    store._tail_native(); store._reduce()
+    original_replace = Path.replace
+    def fail_checkpoint(path, target):
+        if path == store.persist_path.with_suffix(".tmp"): raise OSError("injected atomic checkpoint failure")
+        return original_replace(path, target)
+    monkeypatch.setattr(Path, "replace", fail_checkpoint)
+    store._persist()
+    assert store.persist_path.read_bytes() == persisted and "persistence_writer_error" in store.health["coverage"]
+    opened, reads = count_native_reads(monkeypatch, store.native_root)
+    resumed = ObservationStore(tmp_path / "proxy"); resumed._load(); resumed._tail_native(); resumed._reduce()
+    assert opened == [path] and sum(n for _, n in reads) == len(second)
+    assert resumed.native_generations[(epoch, generation)]["state"] == "retired"
+    assert not any(c.startswith("native_file_") for c in resumed.health["coverage"])
