@@ -3,7 +3,7 @@
 const phoneManager = (() => {
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
-  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height'};
+  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', launch:NS+'launch', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const OC_SID = /^ses_[A-Za-z0-9]{8,64}$/;
   // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
@@ -613,12 +613,17 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSelectManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A deliberate chip tap selects its backend-qualified native identity, increments local revisions and writes a unique cross-tab selection marker before awaits; drafts remain intact. OpenCode explicitly revalidates its full id and creation/folder witness, while reload retains the saved witness rather than silently adopting a replacement.,
+  //   comment=A chip tap selects its backend-qualified identity and writes the cross-tab selection marker before awaits; choosing away from a native launch hands its unsent opening back without touching Dan's draft. OpenCode revalidates its id and creation/folder witness, while reload retains the saved witness.,
   // ]
   async function selectManager(executionId) {
     const row=state.managers.find(t=>mid(t) === executionId); if (!row) return;
     // A Manager chip always leaves a viewed session; the Manager underneath comes back as it was left.
     if (state.viewing && executionId === state.selected) return leaveViewer();
+    if (state.launch && state.launch.runtime !== 'opencode' && executionId !== 'cc-'+state.launch.uuid) {
+      if (state.launch.opening) openingNotSent('cc-'+state.launch.uuid,state.launch.opening,'you chose another Manager first');
+      delete state.launch.opening; // a readiness watcher must not hand the same text back again
+      forgetNativeLaunch(state.launch); state.launch=null; renderNewManager();
+    }
     state.viewing=null;
     state.selected=executionId; state.selectionRevision++;
     state.selectionEpoch=(state.selectionEpoch || 0)+1;
@@ -3806,6 +3811,30 @@ const phoneManager = (() => {
     $('new').dataset.busy=String(!!state.launch); $('chat-more').dataset.busy=String(!!state.launch);  // ＋ pulses inside ⋯, so ⋯ does too
     if ($('sub-send')) { $('sub-send').disabled=state.launch?.phase === 'launching'; text($('sub-send'),state.launch?.phase === 'launching' ? 'Starting…' : 'Send'); }
   }
+  // @beacon[
+  //   id=opc-pane@phoneSaveNativeLaunch,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Persists a native launch's exact UUID and edited opening before its POST; reload only watches that UUID. Its opening stays here through adoption/readiness until the Send journal owns it or it is handed back to a draft.,
+  // ]
+  function saveNativeLaunch(launch) {
+    try { write(KEYS.launch,JSON.stringify({uuid:launch.uuid,name:launch.name,started:launch.started,phase:launch.phase,
+      selectionRevision:launch.selectionRevision,...(typeof launch.opening === 'string' ? {opening:launch.opening} : {})})); }
+    catch (e) { notice('Launch first message is kept on this page but could not be saved: '+e.message,true); }
+  }
+  function forgetNativeLaunch(launch) {
+    try { if (JSON.parse(read(KEYS.launch) || 'null')?.uuid === launch?.uuid) localStorage.removeItem(KEYS.launch); }
+    catch (_) { /* a retained watch is query-only */ }
+  }
+  function restoreNativeLaunch() {
+    try {
+      const saved=JSON.parse(read(KEYS.launch) || 'null');
+      if (!saved || state.launch) return;
+      if (UUID.test(saved.uuid || '') && typeof saved.name === 'string' && ['launching','waiting'].includes(saved.phase))
+        state.launch={...saved,phase:'waiting',selectionRevision:state.selectionRevision};
+      else { if (typeof saved.opening === 'string') openingNotSent(null,saved.opening,'the saved launch watch ended'); forgetNativeLaunch(saved); }
+    } catch (_) { /* retain unreadable storage rather than deleting Dan's words */ }
+  }
   async function phoneOpenNewManager() {
     setMoreMenu(false); setChatMenu(false); setSubForm(false); placeChoices('new-choices-slot'); setNewForm(true); showRuntimePanels();
     subStatus('');
@@ -3824,7 +3853,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone native launch closes its New Manager or ↳ box synchronously before awaits; refusals reopen the draft and waiting keeps it closed with status outside. Retains the desktop's caller-UUID POST and adoption/first-message rules; given = {name, opening, sub} from ↳.,
+  //   comment=Phone native launch closes its New Manager or ↳ box synchronously and persists its UUID/opening before one POST; reload observes without repeating it. Refusal or replacement hands the edited opening back, waiting retains it through adoption/readiness for the one Send route. given = {name, opening, sub} from ↳.,
   // ]
   async function phoneLaunchManager(given={}) {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
@@ -3837,9 +3866,14 @@ const phoneManager = (() => {
     $('new-name').blur();
     const launch={uuid:crypto.randomUUID(),name,model,effort,phase:'launching',started:Date.now(),selectionRevision:state.selectionRevision};
     setForm(false);
+    if (state.launch?.opening) {
+      openingNotSent(null,state.launch.opening,'another launch took its place');
+      delete state.launch.opening; forgetNativeLaunch(state.launch);
+    }
     state.launch=launch; renderNewManager();
     const opening=given.opening ?? await newOpening(name);
     if (opening) launch.opening=opening;
+    saveNativeLaunch(launch);
     newStatus('Starting '+name+' …'+(state.target ? ' '+state.target.title+' keeps running untouched.' : ''));
     try {
       const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort},{budget:null});
@@ -3857,7 +3891,10 @@ const phoneManager = (() => {
         newStatus('New Manager not started: '+e.message+' · nothing changed; your draft and current Manager are kept.',true);
       }
     }
-    if (launch.phase === 'failed' && state.launch === launch) state.launch=null;
+    if (launch.phase === 'failed' && state.launch === launch) {
+      if (launch.opening) openingNotSent(null,launch.opening,'the launch was refused');
+      forgetNativeLaunch(launch); state.launch=null;
+    } else if (state.launch === launch) saveNativeLaunch(launch);
     renderNewManager();
     if (launch.phase === 'waiting') { state.nextList=0; await phoneLoadManagers(); }
     return launch.phase === 'waiting';
@@ -3866,7 +3903,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLaunchOpenCodeManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone OpenCode launch closes its New Manager or ↳ box before preparation awaits, reopening the draft on refusal/failed/conflict but not while waiting; status stays outside. The shared journal still persists one exact create intent, polls lost replies query-only and sends the first message only after adoption. given = {name, opening, sub} from ↳.,
+  //   comment=Phone OpenCode launch closes its New Manager or ↳ box before preparation awaits; refusal/failed/conflict hands its opening back without overwriting a draft. The shared journal persists one exact create intent, polls lost replies query-only and hands the first message to Send only after adoption. given = {name, opening, sub} from ↳.,
   // ]
   async function phoneLaunchOpenCode(given={}) {
     // A native launch in flight owns the one launch slot; an OpenCode launch owns it only while still launching. A
@@ -3903,6 +3940,7 @@ const phoneManager = (() => {
       if (executed.receipt?.state === 'created') { await adoptOpenCodeLaunch(executed); return true; }
       if (['failed','conflict'].includes(executed.receipt?.state)) {
         setForm(true);
+        if (launch.opening) openingNotSent(null,launch.opening,'the OpenCode launch failed');
         state.launch=null; renderNewManager();
         newStatus('New Manager not started: '+(executed.receipt?.detail || executed.receipt?.state)+' · nothing changed; your draft and current Manager are kept.',true);
         return false;
@@ -3911,48 +3949,70 @@ const phoneManager = (() => {
       return true;
     } catch (e) {
       setForm(true);
-      if (state.launch === launch || state.launch === pendingLaunch) state.launch=null; renderNewManager();
-      notice('New Manager not started: '+e.message+' · saved intents are query-only; your draft and current Manager are kept.',true);
+      if (state.launch === launch || state.launch === pendingLaunch) {
+        if (launch.opening) openingNotSent(null,launch.opening,'the OpenCode launch did not finish');
+        state.launch=null;
+      } renderNewManager();
+      newStatus('New Manager not started: '+e.message+' · saved intents are query-only; your draft and current Manager are kept.',true);
       return false;
     }
   }
+  // @beacon[
+  //   id=opc-pane@phoneAdoptOpenCodeLaunch,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Adopts the exact created OpenCode Manager unless a newer selection won; every cancelled adoption hands its opening to a draft. Self-selection updates the saved witness so a reload through readiness retains the first message until the one Send journal owns it.,
+  // ]
   async function adoptOpenCodeLaunch(record) {
     if (state.launch?.operationId && record?.operationId && state.launch.operationId !== record.operationId) return;
     const launch=state.launch || {}, sid=record?.nativeId, target=record?.receipt?.target;
+    const opening=typeof record.opening === 'string' && record.opening.trim() ? record.opening : null;
     if (!ocApi.valid(target) || target.sessionId !== sid) return notice('The launch answered a session whose exact identity did not verify; nothing selected. This intent is checked, never created again.',true);
     // Another tab's persisted selection epoch/target is authority too: never adopt into a selection this tab has not
     // seen (the same page can have two open phone tabs).
     const storedEpoch=Math.max(0,parseInt(read(KEYS.selectionEpoch) || '0',10) || 0), storedTarget=read(KEYS.target);
     if (storedEpoch !== state.selectionEpoch || (storedTarget && storedTarget !== state.selected) ||
-        (launch.selectionMarker && (launch.selectionMarker !== state.selectionMarker || read(KEYS.selectionMarker) !== launch.selectionMarker))) {
+         (launch.selectionMarker && (launch.selectionMarker !== state.selectionMarker || read(KEYS.selectionMarker) !== launch.selectionMarker))) {
+      if (opening) openingNotSent(sid,opening,'another tab chose another Manager first');
       state.launch=null; renderNewManager();
       try { ocApi.save({...record,handledLaunch:true,note:'Another tab changed the selection; not adopted.'}); } catch (_) {}
-      return notice(launch.name+' started ('+sid+'); it was not selected because another tab changed the selection.');
+      if (!opening) notice(launch.name+' started ('+sid+'); it was not selected because another tab changed the selection.');
+      return;
     }
     const chosen=state.selected, revision=state.selectionRevision, epoch=state.selectionEpoch;
     const sameTarget=launch.selected === chosen;
     const sameRevision=launch.selectionRevision == null || launch.selectionRevision === revision;
     const sameEpoch=!Number.isSafeInteger(launch.selectionEpoch) || launch.selectionEpoch === epoch;
-    state.launch=null; renderNewManager(); $('new-name').value='';
     if (!sameTarget || !sameRevision || !sameEpoch) {
+      if (opening) openingNotSent(sid,opening,'you chose another Manager first');
+      state.launch=null; renderNewManager();
       try { ocApi.save({...record,handledLaunch:true,note:'Another Manager/selection was chosen; not adopted.'}); } catch (_) {}
-      return notice(launch.name+' started ('+sid+'); it was not selected because you chose another Manager.');
+      if (!opening) notice(launch.name+' started ('+sid+'); it was not selected because you chose another Manager.');
+      return;
     }
-    try { ocApi.save({...record,handledLaunch:true,note:'Selected after an exact created receipt'}); } catch (_) {}
     let row=await revalidateOpenCodeManager(sid);
     if (!row) row={id:sid,backend:'opencode',sessionId:sid,kind:'manager',manager:true,role:'Manager',title:launch.name,
       agent:launch.agent,model:launch.model,witness:target.witness,busy:false};
-    if (state.selectionEpoch !== epoch || state.selectionRevision !== revision || state.selected !== chosen ||
-        (launch.selectionMarker && read(KEYS.selectionMarker) !== launch.selectionMarker)) {
+      if (state.selectionEpoch !== epoch || state.selectionRevision !== revision || state.selected !== chosen ||
+         (launch.selectionMarker && read(KEYS.selectionMarker) !== launch.selectionMarker)) {
+      if (opening) openingNotSent(sid,opening,'the Manager choice changed during validation');
+      if (state.launch === launch) state.launch=null; renderNewManager();
       try { ocApi.save({...record,handledLaunch:true,note:'Selection changed during identity revalidation; not adopted.'}); } catch (_) {}
-      return notice(launch.name+' started ('+sid+'); it was not selected because the Manager choice changed during validation.');
+      if (!opening) notice(launch.name+' started ('+sid+'); it was not selected because the Manager choice changed during validation.');
+      return;
     }
     if (!state.managers.some(t=>mid(t) === sid)) state.managers=[...state.managers,row].sort(managerOrder);
     newStatus(''); setNewForm(false); renderList();
     await selectManager(sid);
-    const opening=typeof record.opening === 'string' && record.opening.trim() ? record.opening : null;
+    // Self-adoption updates the existing selection witness; a reload during readiness is still this
+    // launch, not a new deliberate choice. Keep it unhandled until Send journals or hands back.
+    const selectedRecord={...record,selected:state.selected,selectionEpoch:state.selectionEpoch,
+      selectionMarker:state.selectionMarker,selectionRevision:state.selectionRevision};
+    ocApi.save(selectedRecord);
     notice(launch.name+' is selected · '+(opening ? 'sending its first message…' : 'no opening turn was sent.'));
-    if (opening) void phoneSendOpeningOpenCode(sid,opening);
+    if (opening) void phoneSendOpeningOpenCode(sid,opening,selectedRecord);
+    else ocApi.save({...selectedRecord,handledLaunch:true});
+    if (state.launch === launch) state.launch=null; renderNewManager(); $('new-name').value='';
   }
   async function adoptOcLaunched() {
     const launch=state.launch;
@@ -3964,8 +4024,10 @@ const phoneManager = (() => {
       const out=await ocApi.poll(record);
       launch.record=out;
       if (out.receipt?.state === 'created') await adoptOpenCodeLaunch(out);
-      else if (['failed','conflict'].includes(out.receipt?.state)) {
-        state.launch=null; renderNewManager();
+       else if (['failed','conflict'].includes(out.receipt?.state)) {
+        if (out.opening || launch.opening) openingNotSent(null,out.opening || launch.opening,'the OpenCode launch failed');
+        ocApi.save({...out,handledLaunch:true});
+        if (state.launch === launch) state.launch=null; renderNewManager();
         newStatus('New Manager not started: '+(out.receipt?.detail || out.receipt?.state)+' · nothing changed.',true);
       }
     } finally { launch.polling=false; }
@@ -3974,18 +4036,23 @@ const phoneManager = (() => {
   //   id=opc-pane@restoreOpenCodeLaunch,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A launch persisted before a reload is adopted by polling its same native ses_ id only when the user did not choose another Manager since; an unresolved intent is never re-created, never pointed at a different session and its original record is retained.,
+  //   comment=Restores a persisted OpenCode launch for query-only adoption of its exact ses_ id, including while its first message waits for readiness; failed or superseded launches return their opening to a draft, never overwrite Dan's draft or repeat create.,
   // ]
   // A launch persisted before a reload: poll/adopt the same native ses_ id only when the user did not choose another
   // Manager since; an unresolved intent is never re-created and never URLs a different session.
   function restoreOpenCodeLaunch() {
     if (!ocApi) return;
     try {
-      const records=ocApi.entries('launch').filter(r=>!r.handledLaunch && !['failed','conflict'].includes(r.receipt?.state));
+      const records=ocApi.entries('launch').filter(r=>!r.handledLaunch);
       const rec=records.at(-1); if (!rec) return;
+      if (['failed','conflict'].includes(rec.receipt?.state)) {
+        if (rec.opening) openingNotSent(rec.nativeId,rec.opening,'the OpenCode launch failed');
+        ocApi.save({...rec,handledLaunch:true}); return;
+      }
       const sameEpoch=(!Number.isSafeInteger(rec.selectionEpoch) || rec.selectionEpoch === state.selectionEpoch) &&
         (!rec.selectionMarker || rec.selectionMarker === state.selectionMarker);
       if (!sameEpoch || (rec.selected ?? null) !== (state.selected ?? null)) {
+        if (rec.opening) openingNotSent(rec.nativeId,rec.opening,'you chose another Manager first');
         ocApi.save({...rec,handledLaunch:true,note:'Another Manager/selection was chosen; this launch was not adopted after reload.'});
         return;
       }
@@ -3999,27 +4066,37 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneAdoptLaunched,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Selects a ＋ New Manager launch in the chip row the moment the Manager list carries it, before it has any message, and hands its first message to phoneSendOpening (which waits for it to be ready); choosing another Manager meanwhile wins and sends nothing, and a launch that ended or never appears says so.,
+  //   comment=Selects a native launch as soon as its row appears and hands its opening to phoneSendOpening; its persisted copy stays through readiness until the Send journal owns it. A missing/failed row or choosing another Manager hands the text back to a Sendable draft, never over Dan's other draft.,
   // ]
   function adoptLaunched(rows) {
     const launch=state.launch, row=rows.get('cc-'+launch.uuid);
+    if (launch.adopting) return;
+    if (state.selectionRevision !== launch.selectionRevision) {
+      if (launch.opening) openingNotSent('cc-'+launch.uuid,launch.opening,'you chose another Manager first');
+      forgetNativeLaunch(launch); state.launch=null; renderNewManager();
+      return newStatus(launch.name+' was not selected because you chose another Manager.');
+    }
     if (!row) {
       if (Date.now()-launch.started > LAUNCH_WATCH_MS) {
+        if (launch.opening) openingNotSent(null,launch.opening,launch.name+' did not appear in the Manager list');
+        forgetNativeLaunch(launch);
         state.launch=null; renderNewManager();
         newStatus(launch.name+' did not appear in the Manager list; check: bash scripts/claude_host.sh call list',true);
       }
       return;
     }
-    state.launch=null; renderNewManager(); $('new-name').value='';
-    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited'].includes(row.state))
+    if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited'].includes(row.state)) {
+      if (launch.opening) openingNotSent(row.executionId,launch.opening,launch.name+' did not start ('+String(row.state)+')');
+      forgetNativeLaunch(launch); state.launch=null; renderNewManager();
       return newStatus(launch.name+' did not start ('+String(row.state)+'). The host’s incidents for it say why; your draft and Manager are unchanged.',true);
-    if (state.selectionRevision !== launch.selectionRevision)
-      return newStatus(launch.name+' is in the Manager list; it was not selected because you chose another Manager'+(launch.opening ? ', and its first message was not sent.' : '.'));
+    }
+    launch.adopting=true; $('new-name').value='';
     newStatus(''); setNewForm(false);
     void selectManager(row.executionId);
     notice(launch.name+' is selected'+(launch.opening ? ' · its first message goes out as soon as it is ready.' :
       writable(row) ? ' and ready for your first message.' : ' · starting up; your first Send waits until it is ready.'));
-    if (launch.opening) void phoneSendOpening(row.executionId,launch.opening);
+    if (launch.opening) void phoneSendOpening(row.executionId,launch.opening,launch);
+    else { forgetNativeLaunch(launch); state.launch=null; renderNewManager(); } // no opening to hand off
   }
   // Dan's default first messages (GET/POST /api/claude/first-messages): one saved copy for the phone and the desktop,
   // read fresh for every launch (the last good copy if that read fails); fill puts them in New Manager's editor.
@@ -4087,41 +4164,54 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLaunchNewSub,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sub-session Send uses the selected New Manager runtime with its own box as the synchronous close/refusal-reopen owner; retains the edited first message on refusal and clears it only after an accepted launch.,
+  //   comment=Sub-session Send uses the selected runtime with its box as close/refusal-reopen owner; the persisted launch owns its edited opening while waiting, then the one Send journal or a handed-back draft owns it, including after reload and when Dan's main draft is nonempty.,
   // ]
   async function phoneLaunchNewSub() {
     const form=$('sub-form'), name=form.dataset.name, opening=$('sub-text').value;
     if (!name) return subStatus('Open ↳ again: no sub-session is named yet.',true);
     if (!opening.trim()) return subStatus('The first message is empty; nothing was started.',true);
     $('sub-text').blur(); subStatus('');
-    if (await phoneLaunchManager({name,opening,sub:true})) { setSubForm(false); $('sub-text').value=''; form.dataset.name=''; }
+    if (await phoneLaunchManager({name,opening,sub:true})) { if (form.hidden) { $('sub-text').value=''; form.dataset.name=''; } }
     // The launch's own refusal is already in this box (newStatus); one said elsewhere (the page's status) is copied in.
     else if ($('sub-status').dataset.error !== 'true')
       subStatus('Not started.'+($('status').dataset.error === 'true' && $('status').textContent ? ' '+$('status').textContent : ''),true);
   }
-  // A first message that could not go out: in an empty draft for a deliberate Send; a draft of Dan's is never touched.
+  // A first message that could not go out: a Sendable draft, never over Dan's existing words.
   function openingNotSent(id, text, why) {
-    const box=$('draft'), placed=state.selected === id && !box.value.trim();
-    if (placed) { box.value=text; changedDraft(); }
-    notice('First message not sent: '+why+(placed ? ' · it is in the text box: tap Send' : ' · your draft is kept (the first message is not in it)'),true);
+    const box=$('draft'); let where;
+    if (!box.value.trim()) { box.value=text; changedDraft(); where='it is in the text box: tap Send'; }
+    else {
+      if (drafts) try { const d=drafts.stage(text); where='it is on the '+drafts.nameOf(d.id)+' draft chip: select it and tap Send; your draft is kept'; } catch (_) { /* keep it visible below */ }
+      if (!where) {
+        const sub=$('sub-text'); sub.value=sub.value && sub.value !== text ? sub.value+'\n\n'+text : text;
+        if (!$('sub-form').dataset.name) $('sub-form').dataset.name=state.launch?.name || state.target?.title || '';
+        setSubForm(true);
+        where='it is in the reopened ↳ Sub-session box; your draft is kept';
+      }
+    }
+    notice('First message not sent: '+why+' · '+where,true);
   }
   // @beacon[
   //   id=opc-pane@phoneSendOpening,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The first message of a phone ＋ New Manager / ↳ launch, never the draft: waits for the new Claude Manager's native input (every 2 s, up to the launch watch), then one journaled host Send as phoneSend journals one; its ACK clears nothing. Choosing another Manager first cancels it; a refusal hands the text to an empty draft. A host gap restarts its readiness watch rather than spending it.,
+  //   comment=The phone launch's first message, never the draft: waits for native input with its launch copy persisted, then hands it to one journaled Send; ACK clears nothing. Choosing away, a refusal or watch expiry returns a Sendable draft, using a chip when Dan's draft is nonempty. A host gap restarts the readiness watch.,
   // ]
-  async function phoneSendOpening(executionId, text) {
+  async function phoneSendOpening(executionId, text, launch=null) {
+    try {
     let started=Date.now();
     for (;;) {
+      if (launch && !launch.opening) return; // selecting away already handed it back
       if (state.selected !== executionId) return openingNotSent(executionId,text,'you chose another Manager first');
       let t=state.target;
       if (registered(t) && t.executionId === executionId && !state.sending) {
         try {
           const data=envelope(await request('/api/claude/state?'+query(t)),t);
           if (state.selected === executionId && !state.sending) {
+            if (data.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited'].includes(data.liveState?.state))
+              return openingNotSent(executionId,text,'the new Manager ended before its first message');
             t={...t,lifecycle:data.lifecycle,capabilities:data.capabilities,liveState:data.liveState};
-            if (writable(t)) { state.target=t; renderState(data); return postOpening(t,text); }
+            if (writable(t)) { state.target=t; renderState(data); return await postOpening(t,text,launch); }
           }
         } catch (e) {
           if (REFUSED.has(e.status)) return openingNotSent(executionId,text,e.message);
@@ -4131,8 +4221,14 @@ const phoneManager = (() => {
       if (Date.now()-started > LAUNCH_WATCH_MS) return openingNotSent(executionId,text,'it was not ready after ten minutes');
       await delay(2000);
     }
+    } finally {
+      if (launch) {
+        forgetNativeLaunch(launch);
+        if (state.launch === launch) { state.launch=null; renderNewManager(); } // Send or openingNotSent owns it now
+      }
+    }
   }
-  async function postOpening(t, text) {
+  async function postOpening(t, text, launch=null) {
     restoreJournals();
     if (pending(t)) return openingNotSent(t.executionId,text,'an earlier Send to it is unresolved');
     state.sending=true; renderState();
@@ -4142,6 +4238,7 @@ const phoneManager = (() => {
       op={schemaVersion:1,target:{...identity(t),source:'host',role:'Manager',uuid:t.uuid,title:t.title},messageUuid,original:text,submitted:text.trim(),
         createdAt:Date.now(),state:'pending',witness:frozenIntent(),opening:true,handledAck:true};
       saveJournal(op); posted=true;
+      if (launch) forgetNativeLaunch(launch); // the same-ID Send journal now owns the text, before the POST
       phoneApplyReceipt(op,await request('/api/claude/send',{...identity(t),messageUuid,original:op.original,submitted:op.submitted}));
       notice('First message to '+t.title+': '+(state.journals.get(messageUuid)?.note || 'sent'));
     } catch (e) {
@@ -4154,8 +4251,14 @@ const phoneManager = (() => {
       else notice('First message uncertain: '+e.message+' · querying its receipt only, never resent',true);
     } finally { state.sending=false; renderState(); renderJournals(); }
   }
-  // The same for a new OpenCode Manager, once it is the validated selected target: one journaled intent, executed once.
-  async function phoneSendOpeningOpenCode(sid, text) {
+  // @beacon[
+  //   id=opc-pane@phoneSendOpeningOpenCode,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Waits for the selected OpenCode Manager with its first message still in the launch journal, then hands it to one Send intent before marking launch handled; a refusal or changed target hands it back to a Sendable draft, never over Dan's words.,
+  // ]
+  async function phoneSendOpeningOpenCode(sid, text, launchRecord=null) {
+    try {
     const started=Date.now();
     while (state.selected === sid && !(ocReady(state.target) && state.target.sessionId === sid && !state.sending)) {
       if (Date.now()-started > 60000) break;
@@ -4166,14 +4269,17 @@ const phoneManager = (() => {
       return openingNotSent(sid,text,'the new Manager was not the free Send target');
     state.sending=true; renderState();
     try {
-      const record=await ocApi.begin('send',{target:ocTarget(t),original:text,submitted:text.trim(),delivery:'steer'},{page:state.page,
+      const preparing=ocApi.begin('send',{target:ocTarget(t),original:text,submitted:text.trim(),delivery:'steer'},{page:state.page,
         selectionRevision:state.selectionRevision,draftRevision:state.draftRevision,selected:sid,selectionEpoch:state.selectionEpoch,
         selectionMarker:state.selectionMarker,backend:'opencode',sessionId:sid,witness:t.witness,opening:true,handledAck:true});
+      if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); // begin saved the text before its first await
+      const record=await preparing;
       const result=await ocApi.execute(record);
       phoneApplyOcReceipt(result);
       notice('First message '+(ocApi.acknowledged(result) ? 'delivered' : (result.receipt?.state || 'uncertain')+' · checking this operation only, never resent'));
     } catch (e) { openingNotSent(sid,text,e.message); }
     finally { state.sending=false; renderState(); renderJournals(); }
+    } finally { if (launchRecord) ocApi.save({...launchRecord,handledLaunch:true}); }
   }
   function closeRefineView() {
     state.refineViewSeq++; $('refine-sheet').hidden=true; document.body.classList.remove('m-sheet-open');
@@ -5216,7 +5322,7 @@ const phoneManager = (() => {
         syncRefine();
       } catch (e) { drafts=null; $('drafts').hidden=true; notice('Drafts unavailable ('+e.message+'); the box keeps one draft as before.',true); }
     } else if ($('drafts')) $('drafts').hidden=true;
-    restoreJournals(); restoreControls(); restoreOpenCodeLaunch(); showSetup(); fitDraft(); setMaximized(null);
+    restoreJournals(); restoreControls(); restoreOpenCodeLaunch(); restoreNativeLaunch(); showSetup(); fitDraft(); setMaximized(null);
     compactDraft.addEventListener('change',fitDraft);
     if (new URLSearchParams(location.search).get('thumbdebug') === '1') startStripLog();
     wirePasteSelection();

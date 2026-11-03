@@ -26,6 +26,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -505,7 +506,7 @@ def test_bash_check_is_green_on_a_complete_candidate(tmp_path):
 
 @pytest.mark.parametrize('rollback', [False, True])
 def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_path, rollback):
-    """Exercise the shell route on a copied repo and fake binary, never a service or installed binary."""
+    """A refused connection permits both shell routes: scratch HOME/binary, real Manager check, stub restart."""
     home = fake_home(tmp_path, current='2.0.24', target='2.0.25')
     repo = tmp_path / 'repo'
     (repo / 'scripts').mkdir(parents=True)
@@ -517,6 +518,10 @@ def test_upgrade_and_rollback_use_manager_only_preflight_and_warm_restart(tmp_pa
         'restart_oc_server.sh': f'#!/usr/bin/env bash\nprintf "restart %s\\n" "$*" >> "{log}"\necho READY\n',
     }.items():
         (repo / 'scripts' / name).write_text(body)
+    (repo / 'scripts/opencode_server.py').write_text(
+        f'import sys, runpy\nsys.path.insert(0, {str(REPO / "scripts")!r})\n'
+        f'open({str(log)!r}, "a").write("manager-check " + " ".join(sys.argv[1:]) + "\\n")\n'
+        f'runpy.run_path({str(REPO / "scripts/opencode_server.py")!r}, run_name="__main__")\n')
     version = home / 'version'
     version.write_text('2.0.24')
     binary = home / '.opencode/bin/opencode'
@@ -533,12 +538,18 @@ esac
         state.mkdir(parents=True)
         (state / 'history.tsv').write_text('now\t2.0.23\t2.0.24\tupgrade\n')
         args = ['--rollback']
-    result = subprocess.run(['bash', str(repo / 'scripts/oc_upgrade.sh'), *args],
-                            env=dict(os.environ, HOME=str(home), PATH=f'{home}/bin:' + os.environ['PATH']),
-                            cwd=repo, capture_output=True, text=True, timeout=60)
+    with socket.socket() as service, socket.socket() as probe:
+        service.bind(('127.0.0.1', 0))
+        probe.bind(('127.0.0.1', 0))
+        env = dict(os.environ, HOME=str(home), PATH=f'{home}/bin:' + os.environ['PATH'],
+                   OPENCODE_BASE=f'http://127.0.0.1:{service.getsockname()[1]}', OPENCODE_PASSWORD='scratch-only',
+                   OPENCODE_SERVICE_PORT=str(service.getsockname()[1]), OPENCODE_PROBE_PORT=str(probe.getsockname()[1]))
+        result = subprocess.run(['bash', str(repo / 'scripts/oc_upgrade.sh'), *args], env=env,
+                                cwd=repo, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
     assert log.read_text().splitlines() == [
         'manager-check --check-managers', 'upgrade ' + ('2.0.23' if rollback else '2.0.25'), 'restart --warm']
+    assert 'No OpenCode service is running (connection refused).' in result.stdout
 
 
 def test_bash_check_keeps_the_existing_checks(tmp_path):

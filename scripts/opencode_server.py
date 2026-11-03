@@ -309,16 +309,22 @@ def service_pid(*, registered: bool = False) -> int | None:
 #   id=oc-server@check_running_managers,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read active OpenCode sessions through the shared client and classify genuine Manager conversations with oc_running's owner; refuse named running Managers before a warm restart or upgrade. Manager-quick is a worker subagent and Claude Managers are outside this API.,
+#   comment=Read active OpenCode sessions through the shared client and refuse genuine running Managers before warm restart or upgrade; connection refused means no service, not a running Manager. HTTP errors and timeouts still refuse. Manager-quick and Claude Managers stay outside this check.,
 # ]
 def check_running_managers() -> None:
-    """Only a genuine running OpenCode Manager holds a warm restart; no fleet-wide quiet check."""
+    """Refuse a running Manager or an unreadable service, but permit an absent service to be restored."""
     from oc_running import is_manager_session
     managers = []
-    for sid in oc_get('/api/session/active') or {}:
-        session = oc_get(f'/api/session/{sid}')
-        if is_manager_session(session):
-            managers.append(f'{sid} ({session.get("agent")}: {session.get("title") or "untitled"})')
+    try:
+        for sid in oc_get('/api/session/active') or {}:
+            session = oc_get(f'/api/session/{sid}')
+            if is_manager_session(session):
+                managers.append(f'{sid} ({session.get("agent")}: {session.get("title") or "untitled"})')
+    except urllib.error.URLError as error:
+        if not isinstance(error.reason, ConnectionRefusedError):
+            raise
+        print('No OpenCode service is running (connection refused).', flush=True)
+        return
     if managers:
         raise RuntimeError('OpenCode Manager turn running: ' + ', '.join(managers) + '. End that Manager turn, then '
                            'rerun --warm (or queue `oc.sh restart --warm` as its last action). Other sessions may keep running.')

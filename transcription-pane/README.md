@@ -1654,8 +1654,11 @@ current behavior only.
 * **The first message.** Once the new Manager is the Send target, the pane sends it Dan's default
   first message (his Manager Sessions opener, `Manager-Session-{N}` filled in from the name) as one
   journaled Send, exactly as Send journals one (OpenCode: one journaled intent), never the draft; its
-  ACK clears, copies and records nothing. Picking another target first cancels it; a refusal puts
-  the text in an empty draft for a deliberate Send. Untick *send its first message* in the form to
+  ACK clears, copies and records nothing. If the launch never appears, ends or fails, or another
+  Manager is chosen first, its unsent text returns to the empty editor or a separate draft chip
+  when the editor already holds words; the status says where to select it and Send. Waiting native
+  launches keep their UUID and edited first message across desktop and phone reloads, through
+  readiness until the Send journal owns it. Nothing is resent automatically. Untick *send its first message* in the form to
   launch without one. **Default first messages** (folded in the form; the phone's New Manager form
   has the same) edits the two templates, one saved copy for desktop and phone (`GET`/`POST
   /api/claude/first-messages`, the Library's `app-marks/first-messages.json`, with its lock in WSL `lock_dir`; an empty box or

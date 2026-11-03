@@ -16,8 +16,8 @@ function oldTarget() {
     cwd:'/w',executionId:'cc-'+OLD,generation:3,role:'Manager',lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true}};
 }
 
-function setup({launchError = null, ready = true, managerNames = [], order = true} = {}) {
-  const f = pane();
+function setup({launchError = null, ready = true, managerNames = [], order = true, storage} = {}) {
+  const f = pane({storage});
   // The sessions frame's manager-order.js and its Manager list (opcSidebar.managerNames), as on the real page.
   if (order) vm.runInContext(ORDER, f.ctx);
   vm.runInContext('Object.assign(this.api,{openNewSub,launchNewSub,saveFirstMessages})', f.ctx);
@@ -56,7 +56,7 @@ function setup({launchError = null, ready = true, managerNames = [], order = tru
     }
     if (url.startsWith('/api/claude/sessions')) {
       const rows = server.launched ? [{source:'host',uuid:server.launched,role:'Manager',executionId:'cc-'+server.launched,generation:1,
-        state:server.ready?'ready':'initializing',lifecycle:server.ready?'live':'pending',
+        state:server.rowState || (server.ready?'ready':'initializing'),lifecycle:server.lifecycle || (server.ready?'live':'pending'),
         capabilities:{nativeInput:server.ready,controls:server.ready},sessionRef:ref('a'),scopes:[{label:'main',scopeRef:ref('b')}]}] : [];
       return response({schemaVersion:1,backend:'claude',sessions:rows,hasMore:false});
     }
@@ -288,4 +288,186 @@ test('guard sweep: an earlier Send whose turn completed never holds later Sends,
   assert.equal(f.api.pendingConversationSend(t), op);                       // still unresolved: held
   op.receipt = {durable:true, completed:true};                              // native result for that UUID
   assert.equal(f.api.pendingConversationSend(t), null);
+});
+
+// Retention is asserted through the actual editors/draft store, not merely a hidden launch object.
+const OPENING = 'Dan typed this exact first message.\nKeep every word, including 🦉.';
+const DRAFTS = fs.readFileSync(path.join(__dirname, '../static/drafts.js'), 'utf8');
+function desktopDrafts(f) {
+  vm.runInContext(DRAFTS, f.ctx);
+  vm.runInContext("drafts=opcDrafts.create({prefix:'test-drafts'});drafts.load();this.testDrafts=drafts;", f.ctx);
+  return f.ctx.testDrafts;
+}
+async function startSub(f) {
+  f.el('claude-new-sub-form').dataset.name='Manager-Session-219-a';
+  f.el('claude-new-sub-text').value=OPENING;
+  await f.api.launchNewSub(); await settle();
+}
+for (const outcome of ['502-expiry','ended','launch_failed','launch_blocked','exited']) {
+  test('desktop retains an unsent sub-session opening after '+outcome, async () => {
+    const {f,server}=setup({ready:false});
+    server.noReply=outcome === '502-expiry'; await startSub(f);
+    if (server.noReply) f.api.state.claudeLaunch.started=Date.now()-601000;
+    else { server.rowState=outcome; if (outcome === 'ended') server.lifecycle='ended'; }
+    await f.api.adoptLaunchedManager();
+    assert.equal(f.api.state.claudeLaunch,null);
+    assert.equal(f.box.value,OPENING);
+    assert.match(f.el('status').textContent,/text box.*Send/);
+    assert.equal(server.sends.length,0);
+  });
+}
+test('desktop hands the opening to a saved draft chip without overwriting a nonempty draft', async () => {
+  const {f,server}=setup({ready:false}); const drafts=desktopDrafts(f);
+  f.box.value='Dan’s other draft'; f.api.draftChanged(); f.api.saveDraft();
+  await startSub(f); server.rowState='launch_failed'; await f.api.adoptLaunchedManager();
+  assert.equal(f.box.value,'Dan’s other draft');
+  assert.ok(drafts.list().some(d=>d.text === OPENING));
+  assert.match(f.el('status').textContent,/draft chip/);
+  assert.ok([...f.storage.values()].some(raw=>raw.includes(JSON.stringify(OPENING).slice(1,-1))));
+});
+test('desktop choosing another Manager hands back the opening without sending it', async () => {
+  const {f,server}=setup({ready:false}); await startSub(f);
+  server.launched=OLD; server.name='Manager-Session-182';
+  await f.api.handleTargetMessage({source:f.el('claude-sessions-frame').contentWindow,origin:undefined,
+    data:{schemaVersion:1,type:'target',clientId:'test',editorId:f.api.state.editorId,actionId:'pick',actionRevision:1,
+      targetRevision:f.api.state.targetRevision,targetRef:ref('N')}});
+  assert.equal(f.api.state.claudeLaunch,null);
+  assert.equal(f.box.value,OPENING);
+  assert.match(f.el('status').textContent,/text box.*Send/);
+  assert.equal(server.sends.length,0);
+});
+test('desktop reload after a launch POST but before its reply keeps the opening, even past the watch', async () => {
+  const {f,server}=setup({ready:false}); let release;
+  server.holdLaunch=new Promise(r=>{release=r;});
+  f.el('claude-new-sub-form').dataset.name='Manager-Session-219-a'; f.el('claude-new-sub-text').value=OPENING;
+  const pending=f.api.launchNewSub(); await settle();
+  const reloaded=setup({storage:new Map(f.storage),ready:false}); reloaded.f.api.restoreLaunch();
+  assert.equal(reloaded.f.api.state.claudeLaunch?.opening,OPENING);
+  reloaded.f.api.state.claudeLaunch.started=Date.now()-901000;
+  // A second reload used to silently discard the expired saved opening.
+  vm.runInContext('saveLaunch(state.claudeLaunch)',reloaded.f.ctx);
+  reloaded.f.api.state.claudeLaunch=null; reloaded.f.api.restoreLaunch();
+  await reloaded.f.api.adoptLaunchedManager();
+  assert.equal(reloaded.f.box.value,OPENING);
+  release(); await pending; await settle();
+});
+test('desktop OpenCode launch exits also hand back the saved opening on failure or another Manager choice',async()=>{
+  for(const outcome of ['failed','other-manager']) {
+    const {f}=setup();
+    const record={opening:OPENING,launchSelection:'older-selection',receipt:{state:outcome === 'failed'?'failed':'created'}};
+    f.ctx.testRecord=record;
+    vm.runInContext('ocManagerJournal={entries:()=>[testRecord],acknowledged:()=>true,save:r=>r};',f.ctx);
+    await f.api.adoptOpenCodeLaunch();
+    assert.equal(f.box.value,OPENING,outcome);
+    assert.match(f.el('status').textContent,/text box.*Send/);
+  }
+});
+
+function phoneNode() {
+  return {children:[],dataset:{},style:{setProperty(){},removeProperty(){}},hidden:false,textContent:'',value:'',
+    get firstChild(){return this.children[0]||null;},get lastChild(){return this.children.at(-1)||null;},
+    classList:{add(){},remove(){},toggle(){},contains(){return false;}},
+    append(...nodes){this.children.push(...nodes);},replaceChildren(...nodes){this.children=nodes;},remove(){},
+    setAttribute(){},getAttribute(){return null;},removeAttribute(){},addEventListener(){},removeEventListener(){},
+    focus(){},blur(){},setSelectionRange(){},scrollIntoView(){},closest(){return null;},
+    querySelector(selector){return selector.startsWith('.')?this.children.find(n=>n.className?.split(' ').includes(selector.slice(1)))||null:null;},
+    querySelectorAll(){return [];},getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
+}
+function phone({storage=new Map(),oc=null}={}) {
+  const elements=new Map(),el=id=>{if(!elements.has(id))elements.set(id,phoneNode());return elements.get(id);};
+  const store={get length(){return storage.size;},key:i=>[...storage.keys()][i]??null,getItem:k=>storage.get(k)??null,
+    setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)};
+  const server={launched:null,name:'Manager-Session-219-a',ready:false,noReply:false,sends:[],calls:[]};
+  const row=()=>({source:'host',role:'Manager',uuid:server.launched,executionId:'cc-'+server.launched,generation:1,
+    targetRef:ref('N'),title:server.name,state:server.rowState || (server.ready?'ready':'initializing'),
+    lifecycle:server.lifecycle || 'live',capabilities:{nativeInput:server.ready,controls:server.ready}});
+  const ctx={console,URL,URLSearchParams,TextEncoder,TextDecoder,AbortController,DOMException,Response,
+    crypto:require('node:crypto').webcrypto,localStorage:store,opcOpenCodeManager:oc?{create:()=>oc}:undefined,
+    document:{hidden:false,body:phoneNode(),documentElement:phoneNode(),getElementById:el,createElement:phoneNode,createTextNode:text=>({textContent:text}),addEventListener(){}},
+    innerHeight:800,scrollY:0,scrollTo(){},requestAnimationFrame:()=>0,visualViewport:null,
+    matchMedia:()=>({matches:false,addEventListener(){},addListener(){}}),performance:{now:()=>Date.now()},
+    navigator:{clipboard:{writeText:async()=>{}},sendBeacon(){return true;}},
+    location:{protocol:'http:',href:'http://pane.test/m',search:'',origin:'http://pane.test'},
+    setTimeout:()=>0,clearTimeout(){},setInterval:()=>0,clearInterval(){},fetch:async(url,options)=>{
+      const body=options?.body&&JSON.parse(options.body); server.calls.push({url,body});
+      if(url === '/api/claude/launch-manager') {
+        if(server.holdLaunch)await server.holdLaunch;
+        if(server.noReply)return response({error:'host reply pending'},502);
+        server.launched=body.nativeUuid;server.name=body.name;
+        return response({schemaVersion:1,backend:'claude',uuid:body.nativeUuid,executionId:'cc-'+body.nativeUuid});
+      }
+      if(url.startsWith('/api/claude/sessions'))return response({schemaVersion:1,backend:'claude',sessions:server.visible&&server.launched?[row()]:[],hasMore:false});
+      if(url.startsWith('/api/claude/state?'))return response({schemaVersion:1,backend:'claude',...row(),liveState:{state:'ready',pending_message_uuids:[]}});
+      if(url === '/api/claude/send') {server.sends.push(body);return response({schemaVersion:1,backend:'claude',...row(),receipt:{durable:true,acknowledged:true,message_uuid:body.messageUuid}});}
+      return response({schemaVersion:1,backend:'claude',status:'unavailable',error:'offline '+url},503);
+    }};
+  vm.createContext(ctx); vm.runInContext('globalThis.window=globalThis;',ctx); vm.runInContext(DRAFTS,ctx);
+  const source=fs.readFileSync(path.join(__dirname,'../static/m.js'),'utf8').replace(/\nphoneManager\.start\(\);\s*$/,'\n')
+    .replace('rules:{backendOf','test:{adoptLaunched,adoptOpenCodeLaunch,restoreOpenCodeLaunch,openingNotSent,launch:phoneLaunchManager,restore:()=>{if(typeof restoreNativeLaunch === "function")restoreNativeLaunch();}},rules:{backendOf');
+  vm.runInContext(source+'\nglobalThis.api=phoneManager;',ctx);
+  const api=ctx.api;api.drafts().load();api.state.selected='cc-'+OLD;
+  el('m-new-runtime').value='claude'; el('m-new-model').value='claude-opus-5-5';el('m-new-effort').value='high';
+  return {ctx,api,el,storage,server,row};
+}
+async function phoneSub(p) {
+  p.el('m-sub-form').dataset.name='Manager-Session-219-a';p.el('m-sub-text').value=OPENING;
+  await p.api.launchNewSub();await settle();
+}
+for(const outcome of ['502-expiry','ended','launch_failed','launch_blocked','exited','other-manager']) {
+  test('phone retains an unsent sub-session opening after '+outcome,async()=>{
+    const p=phone();p.server.noReply=outcome === '502-expiry';await phoneSub(p);
+    if(outcome === '502-expiry')p.api.state.launch.started=Date.now()-601000;
+    else if(outcome === 'other-manager')p.api.state.selectionRevision++;
+    else {p.server.rowState=outcome;if(outcome === 'ended')p.server.lifecycle='ended';}
+    await p.api.test.adoptLaunched(new Map(p.server.launched ? [['cc-'+p.server.launched,p.row()]] : []));
+    assert.equal(p.api.state.launch,null);
+    assert.ok(p.el('m-draft').value === OPENING || p.api.drafts().list().some(d=>d.text === OPENING));
+    assert.match(p.el('m-status').textContent,/text box|draft chip/);
+    assert.equal(p.server.sends.length,0);
+  });
+}
+test('phone openingNotSent retains a chip and does not overwrite a nonempty main draft',()=>{
+  const p=phone();p.el('m-draft').value='Dan’s other draft';
+  p.api.test.openingNotSent(p.api.state.selected,OPENING,'it was not free');
+  assert.equal(p.el('m-draft').value,'Dan’s other draft');
+  assert.ok(p.api.drafts().list().some(d=>d.text === OPENING));
+  assert.match(p.el('m-status').textContent,/draft chip/);
+});
+test('phone reload while waiting retains the opening and a successful launch sends it once',async()=>{
+  const p=phone();await phoneSub(p);
+  const next=phone({storage:new Map(p.storage)});next.api.test.restore();
+  assert.equal(next.api.state.launch?.opening,OPENING);
+  next.server.launched=p.server.launched;next.server.ready=true;next.server.visible=true;
+  await next.api.loadManagers();await settle();
+  assert.equal(next.server.sends.length,1,JSON.stringify({target:next.api.state.target,status:next.el('m-status').textContent,list:next.el('m-list-status').textContent,calls:next.server.calls}));assert.equal(next.server.sends[0].original,OPENING);
+  const again=phone({storage:new Map(next.storage)});again.api.test.restore();
+  assert.equal(again.api.state.launch,null); // the existing Send journal, not a launch watch, owns it now
+  assert.equal(again.server.sends.length,0);
+});
+test('phone reload before the launch reply and after adoption but before readiness keeps the exact opening',async()=>{
+  const p=phone();let release;p.server.holdLaunch=new Promise(r=>{release=r;});
+  p.el('m-sub-form').dataset.name='Manager-Session-219-a';p.el('m-sub-text').value=OPENING;
+  const pending=p.api.launchNewSub();await settle();
+  const next=phone({storage:new Map(p.storage)});next.api.test.restore();
+  assert.equal(next.api.state.launch?.opening,OPENING);
+  next.server.launched=next.api.state.launch.uuid;next.server.visible=true;
+  await next.api.loadManagers();await settle();
+  assert.equal(next.server.sends.length,0);
+  const again=phone({storage:new Map(next.storage)});again.api.test.restore();
+  assert.equal(again.api.state.launch?.opening,OPENING);
+  release();await pending;await settle();
+});
+test('phone OpenCode launch exits also hand back the opening on failure or another Manager choice, including reload',async()=>{
+  for(const outcome of ['failed','other-manager']) {
+    let record={kind:'launch',opening:OPENING,nativeId:'ses_0123456789abABCDEFGHIJKLMN',intent:{name:'Manager-Session-219-a'},
+      receipt:{state:outcome === 'failed'?'failed':'created',target:{sessionId:'ses_0123456789abABCDEFGHIJKLMN'}},
+      selected:'older-selection',selectionEpoch:5};
+    const oc={entries:kind=>kind === 'launch'?[record]:[],save:r=>(record=r),valid:()=>true};
+    const p=phone({oc}); p.api.state.launch={runtime:'opencode',record,opening:OPENING,selectionEpoch:5};
+    if(outcome === 'other-manager')await p.api.test.adoptOpenCodeLaunch(record);
+    else {p.api.state.launch=null;p.api.test.restoreOpenCodeLaunch();}
+    assert.equal(p.el('m-draft').value,OPENING,outcome);
+    assert.equal(record.handledLaunch,true);
+    assert.match(p.el('m-status').textContent,/text box.*Send/);
+  }
 });

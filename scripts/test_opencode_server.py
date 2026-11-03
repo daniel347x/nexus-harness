@@ -4,10 +4,15 @@ previous opencode.json kept), which probe log lines fail the config check, and w
 Linux only (the script locks with fcntl). Run: python3 -m pytest scripts/test_opencode_server.py -q
 """
 import json
+import os
+import socket
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -285,6 +290,55 @@ class WarmStopTests(unittest.TestCase):
         signal.assert_called_once_with(42, s.signal.SIGTERM)
         wait.assert_called_once_with([42], [], [])
         close.assert_called_once_with(42)
+
+
+def test_manager_check_accepts_a_closed_port_but_refuses_a_running_manager_and_service_errors(tmp_path):
+    script = Path(s.__file__)
+    env = dict(os.environ, HOME=str(tmp_path), OPENCODE_PASSWORD='scratch-only')
+    with socket.socket() as closed:
+        closed.bind(('127.0.0.1', 0))  # reserved but not listening: real ECONNREFUSED
+        env.update(OPENCODE_BASE=f'http://127.0.0.1:{closed.getsockname()[1]}',
+                   OPENCODE_SERVICE_PORT=str(closed.getsockname()[1]))
+        result = subprocess.run([sys.executable, str(script), '--check-managers'], env=env,
+                                capture_output=True, text=True, timeout=10)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.splitlines() == ['No OpenCode service is running (connection refused).']
+
+    class Handler(BaseHTTPRequestHandler):
+        status = 200
+
+        def do_GET(self):
+            data = {'ses_manager': {'type': 'running'}} if self.path == '/api/session/active' else {
+                'agent': 'manager-gpt', 'title': 'Manager-Session-999'}
+            body = json.dumps({'data': data}).encode()
+            self.send_response(self.status)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        env['OPENCODE_BASE'] = f'http://127.0.0.1:{server.server_port}'
+        result = subprocess.run([sys.executable, str(script), '--check-managers'], env=env,
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode != 0
+        assert 'OpenCode Manager turn running: ses_manager' in result.stdout + result.stderr
+        Handler.status = 503
+        result = subprocess.run([sys.executable, str(script), '--check-managers'], env=env,
+                                capture_output=True, text=True, timeout=10)
+        assert result.returncode != 0
+        assert 'No OpenCode service is running' not in result.stdout
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    with patch.object(s, 'oc_get', side_effect=TimeoutError('scratch timeout')):
+        with unittest.TestCase().assertRaises(TimeoutError):
+            s.check_running_managers()
 
 
 class RestartQueueTests(unittest.TestCase):

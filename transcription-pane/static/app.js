@@ -659,16 +659,17 @@ async function handleTargetMessage(event) {
   const current = () => state.targetActions.get(m.clientId) === m.actionRevision && state.targetRevision === m.targetRevision;
   try {
     if (m.backend === 'opencode') {
+      const opening = state.claudeLaunch?.opening;
       await acceptOpenCodeManager(m.sessionId,m.targetRevision,()=>state.targetActions.get(m.clientId) === m.actionRevision);
-      status(state.nativeTargetStatus,'ok'); ack(true,state.nativeTargetStatus); return;
+      if (!opening) status(state.nativeTargetStatus,'ok'); ack(true,state.nativeTargetStatus); return;
     }
     await acceptClaudeTarget(m.targetRef, m.targetRevision, () => state.targetActions.get(m.clientId) === m.actionRevision);
     if (state.claudeLaunch && state.claudeTarget?.uuid !== state.claudeLaunch.uuid) {
       // Dan chose another target while a New Manager was starting: his choice wins.
       newManagerStatus(state.claudeLaunch.name+' keeps starting and stays in the list; it was not selected because you chose '+state.claudeTarget.title+'.');
+      if (state.claudeLaunch.opening) openingNotSent(state.claudeLaunch.opening, 'you chose another Manager first');
       state.claudeLaunch = null; saveLaunch(null);
-    }
-    status(state.nativeTargetStatus,isClaudeManager() ? 'ok' : 'info');
+    } else status(state.nativeTargetStatus,isClaudeManager() ? 'ok' : 'info');
     ack(true, state.nativeTargetStatus);
   } catch (e) {
     if (m.automatic && m.backend !== 'opencode' && current()) {
@@ -1520,7 +1521,7 @@ function openCodeManagerApi() {
 //   id=opc-pane@acceptOpenCodeManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=GET-only root-Manager validation by full OpenCode id and server creation/directory witness, independent of inventory age; retarget revisions and direct-frame action order win, drafts and native legacy keys remain intact.,
+//   comment=GET-only root-Manager validation by full OpenCode id and server creation/directory witness, independent of inventory age; retarget revisions and direct-frame action order win, returning an older native launch's unsent opening to a draft before clearing its watch.,
 // ]
 async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision, current=()=>true, revalidate=false, saved=null) {
   if (expectedRevision !== state.targetRevision) throw new Error('target revision changed; not applied');
@@ -1534,7 +1535,10 @@ async function acceptOpenCodeManager(sid, expectedRevision=state.targetRevision,
     if (!revalidate) {
       ls.set(K.managerTarget,JSON.stringify({backend:'opencode',target:data.target,selection:crypto.randomUUID()}));
       ls.set(K.backend,'claude'); invalidateTarget(); state.backend='claude'; state.target=null;
-      if (state.claudeLaunch) { state.claudeLaunch=null; saveLaunch(null); } // explicit runtime selection wins over an older native launch
+      if (state.claudeLaunch) {
+        if (state.claudeLaunch.opening) openingNotSent(state.claudeLaunch.opening, 'you chose an OpenCode Manager first');
+        state.claudeLaunch=null; saveLaunch(null);
+      } // explicit runtime selection wins over an older native launch
     }
     state.ocManagerTarget=data.target; state.ocManager=data; state.ocManagerError=null; state.ocManagerCatalog=null;
     state.claudePendingSelection=null; state.claudeTargetError=null;
@@ -1737,9 +1741,9 @@ function restoreLaunch() {
   try {
     const saved = JSON.parse(ls.get(K.claudeLaunch, 'null'));
     if (saved && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(saved.uuid || '') &&
-        typeof saved.name === 'string' && saved.phase === 'waiting' && Date.now() - saved.started < 15 * 60 * 1000)
-      state.claudeLaunch = {...saved, ...(typeof saved.opening === 'string' ? {} : {opening:undefined})};
-    else if (saved) saveLaunch(null);
+        typeof saved.name === 'string' && ['launching','waiting'].includes(saved.phase))
+      state.claudeLaunch = {...saved, phase:'waiting', ...(typeof saved.opening === 'string' ? {} : {opening:undefined})};
+    else if (saved) { if (typeof saved.opening === 'string') openingNotSent(saved.opening, 'the saved launch watch ended'); saveLaunch(null); }
   } catch (_) { saveLaunch(null); }
 }
 function notifySessions(message) {
@@ -1831,7 +1835,7 @@ async function launchOpenCodeManager(given={}) {
 //   id=opc-pane@adoptOpenCodeLaunch,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Query-only desktop launch recovery adopts the exact created native session if no newer selection token/revision won, including across reloads; never repeats create, sends the launch's saved first message once after the adoption is recorded, and selecting another Manager preserves that choice.,
+//   comment=Query-only desktop OpenCode launch recovery adopts the exact created session if no newer selection won, including across reloads; never repeats create. Failed or superseded launches hand their saved opening to a draft, while adoption hands it to the one Send route.,
 // ]
 async function adoptOpenCodeLaunch(given=null) {
   if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
@@ -1839,11 +1843,16 @@ async function adoptOpenCodeLaunch(given=null) {
   const api=openCodeManagerApi();
   try {
   for (let record of given ? [given] : api.entries('launch')) {
-    if (record.adopted || record.releasedAt || record.receipt?.state === 'conflict' || record.receipt?.state === 'failed') continue;
+    if (record.adopted || record.releasedAt) continue;
     if (!api.acknowledged(record)) record=await api.poll(record);
+    if (['failed','conflict'].includes(record.receipt?.state)) {
+      if (record.opening) openingNotSent(record.opening, 'the OpenCode launch failed');
+      api.save({...record,adopted:true}); continue;
+    }
     if (!api.acknowledged(record) || record.receipt.state !== 'created') continue;
     if (record.launchSelection !== ls.get(K.managerTarget) ||
         record.launchPage === state.pageEpoch && record.launchRevision !== state.targetRevision) {
+      if (record.opening) openingNotSent(record.opening, 'you chose another Manager first');
       api.save({...record,adopted:true,notSelected:'A newer deliberate target selection won'}); continue;
     }
     if (state.sending || state.refineAbort || state.targetValidationAbort) continue;
@@ -1862,7 +1871,7 @@ async function adoptOpenCodeLaunch(given=null) {
 //   id=opc-pane@launchNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Closes the accepted launch's New Manager or ↳ Sub-session box synchronously; a refusal reopens its draft and a waiting launch stays closed. Native Claude keeps caller-UUID launch/adoption and OpenCode its persisted intent; the first message still waits for adoption. given = {name, opening, form} from ↳ Sub-session.,
+//   comment=Closes the New Manager or ↳ box synchronously and persists its UUID and opening before the POST; reload observes that UUID even without a reply. Replacing or refusing a native launch hands its opening back, while a waiting launch keeps it for adoption and the one Send route. given = {name, opening, form} from ↳.,
 // ]
 async function launchNewManager(given={}) {
   if (nm('manager-new-runtime')?.value === 'opencode') return launchOpenCodeManager(given);
@@ -1875,6 +1884,7 @@ async function launchNewManager(given={}) {
   if (!globalThis.crypto?.randomUUID) { if (form) form.hidden=false; newManagerStatus('This browser cannot allocate a session UUID; nothing was launched.', true); return false; }
   const launch = {uuid:crypto.randomUUID(), name, model, effort, phase:'launching', started:Date.now()};
   if (form) form.hidden=true;
+  if (state.claudeLaunch?.opening) openingNotSent(state.claudeLaunch.opening, 'another launch took its place');
   state.claudeLaunch = launch; renderNewManager();
   const opening = given.opening ?? await newManagerOpening(name);
   if (opening) launch.opening = opening;
@@ -1899,7 +1909,10 @@ async function launchNewManager(given={}) {
       newManagerStatus('New Manager not launched: '+e.message+' · nothing changed; your draft and current target are kept.', true);
     }
   }
-  if (state.claudeLaunch === launch) { saveLaunch(launch.phase === 'waiting' ? launch : null); if (launch.phase !== 'waiting') state.claudeLaunch = null; }
+  if (state.claudeLaunch === launch) {
+    if (launch.phase !== 'waiting' && launch.opening) openingNotSent(launch.opening, 'the launch was refused');
+    saveLaunch(launch.phase === 'waiting' ? launch : null); if (launch.phase !== 'waiting') state.claudeLaunch = null;
+  }
   notifySessions({type:'host-launch'});
   renderTarget();
   if (launch.phase === 'waiting') void adoptLaunchedManager();
@@ -1976,25 +1989,36 @@ async function openNewSub() {
 //   id=opc-pane@launchNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Launches the named sub-session through New Manager's selected runtime with this box as the synchronous close/refusal-reopen owner; keeps the edited first message on refusal and clears it only after the launch is accepted.,
+//   comment=Launches the named sub-session through New Manager's selected runtime with this box as the synchronous close/refusal-reopen owner; the launch journal owns its edited opening while waiting, and every unsent exit hands it back to a Sendable draft without replacing Dan's other draft.,
 // ]
 async function launchNewSub() {
   const form = nm('claude-new-sub-form'), name = form?.dataset?.name, text = nm('claude-new-sub-text')?.value || '';
   if (!name) return newManagerStatus('Open ↳ Sub-session again: no sub-session is named yet.', true);
   if (!text.trim()) return newManagerStatus('The first message is empty; nothing was started.', true);
-  if (await launchNewManager({name, opening:text, form})) { form.hidden = true; nm('claude-new-sub-text').value = ''; form.dataset.name = ''; }
+  if (await launchNewManager({name, opening:text, form}) && form.hidden) { nm('claude-new-sub-text').value = ''; form.dataset.name = ''; }
 }
-// A first message that could not go out: in an empty draft, for a deliberate Send; a draft of Dan's is never touched.
+// A first message that could not go out: a Sendable draft, never over Dan's existing words.
 function openingNotSent(text, why) {
   const box = $('transcript'), placed = !box.value.trim();
-  if (placed) { box.value = text; draftChanged(); saveDraft(); }
-  status('First message not sent: '+why+(placed ? ' · it is in the text box: press Send' : ' · your draft is kept (the first message is not in it)'),'err');
+  let where;
+  if (placed) { box.value = text; draftChanged(); saveDraft(); where = 'it is in the text box: press Send'; }
+  else {
+    if (drafts) try { const d = drafts.stage(text); where = 'it is on the '+drafts.nameOf(d.id)+' draft chip: select it and press Send; your draft is kept'; } catch (_) { /* keep it visible below */ }
+    if (!where) {
+      const sub = nm('claude-new-sub-text'); sub.value = sub.value && sub.value !== text ? sub.value+'\n\n'+text : text;
+      const form = nm('claude-new-sub-form');
+      if (!form.dataset.name) form.dataset.name = state.claudeLaunch?.name || state.claudeTarget?.title || '';
+      form.hidden = false;
+      where = 'it is in the reopened ↳ Sub-session box; your draft is kept';
+    }
+  }
+  status('First message not sent: '+why+' · '+where,'err');
 }
 // @beacon[
 //   id=opc-pane@sendOpening,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The first message of a ＋ New Manager / ↳ Sub-session launch: one journaled host Send of the given text (never the draft) to the Claude Manager just adopted; its replay ACK clears, copies and records nothing, an uncertain reply is query-only and a refusal hands the text to an empty draft.,
+//   comment=The first message of a ＋ New Manager / ↳ launch: one journaled host Send of the given text (never the draft) to the adopted Claude Manager; its replay ACK clears nothing, an uncertain reply is query-only and a refusal returns a Sendable draft, using a separate chip when Dan's draft is nonempty.,
 // ]
 async function sendOpening(t, text) {
   if (!isClaudeManager(t) || state.sending || state.refineAbort || state.claudeControlSending || state.claudeJournalError || pendingConversationSend(t))
@@ -2049,7 +2073,7 @@ async function launchedManagerRow(uuid) {
 //   id=opc-pane@adoptLaunchedManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Selects a pane-launched Manager as the Send target once its row is ready, through the ordinary validated target path, then sends the launch's first message once (sendOpening); Dan choosing another target first cancels both, and a failed launch shows the host's own reason.,
+//   comment=Selects a pane-launched Manager once its row is ready through ordinary target validation, then hands its opening to the one journaled Send before clearing the launch; missing or failed rows hand the text back to a Sendable draft, as does Dan choosing another Manager first.,
 // ]
 async function adoptLaunchedManager() {
   const launch = state.claudeLaunch;
@@ -2060,11 +2084,14 @@ async function adoptLaunchedManager() {
     const row = await launchedManagerRow(launch.uuid);
     if (state.claudeLaunch !== launch) return;
     if (!row) {
-      if (Date.now() - launch.started > 10 * 60 * 1000) { state.claudeLaunch = null; saveLaunch(null);
+      if (Date.now() - launch.started > 10 * 60 * 1000) {
+        if (launch.opening) openingNotSent(launch.opening, launch.name+' did not appear in the session list');
+        state.claudeLaunch = null; saveLaunch(null);
         newManagerStatus(launch.name+' did not appear in the session list; check: bash scripts/claude_host.sh call list', true); }
       return;
     }
     if (row.lifecycle === 'ended' || ['launch_failed','launch_blocked','exited'].includes(row.state)) {
+      if (launch.opening) openingNotSent(launch.opening, launch.name+' did not start ('+String(row.state)+')');
       state.claudeLaunch = null; saveLaunch(null);
       return newManagerStatus(launch.name+' did not start ('+String(row.state)+'). The host’s incidents for it say why; your draft and target are unchanged.', true);
     }
@@ -2077,14 +2104,17 @@ async function adoptLaunchedManager() {
     if (!isClaudeManager(target) || target.uuid !== launch.uuid) return;
     const previous = isClaudeManager() && state.claudeTarget.uuid !== launch.uuid ? state.claudeTarget.title : null;
     await acceptClaudeTarget(target.targetRef, state.targetRevision, () => state.claudeLaunch === launch);
-    // Forgotten before its first message goes out: a reload from here on never sends it a second time.
-    state.claudeLaunch = null; saveLaunch(null);
     status('Ready: sending to '+launch.name+(previous ? ' · '+previous+' keeps running and stays in the list' : ''),'ok');
     newManagerStatus(launch.name+' is ready and selected for Send'+(launch.opening ? '; its first message is going out.' : '.'));
     if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
     if (nm('claude-new-name')) nm('claude-new-name').value = '';
     notifySessions({type:'browse-session', uuid:launch.uuid});
-    if (launch.opening && state.claudeTarget?.uuid === launch.uuid) void sendOpening(state.claudeTarget, launch.opening);
+    if (launch.opening) {
+      if (state.claudeTarget?.uuid === launch.uuid) void sendOpening(state.claudeTarget, launch.opening);
+      else openingNotSent(launch.opening, 'you chose another Manager first');
+    }
+    // Send journals (or hands back) synchronously before its first await; reload never repeats it.
+    state.claudeLaunch = null; saveLaunch(null);
   } catch (e) { launch.lastError = e.message; /* the next poll tries again; nothing launched or sent */ }
   finally { launch.adopting = false; renderTarget(); }
 }
