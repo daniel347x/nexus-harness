@@ -33,7 +33,7 @@
     R.configure({host:{target:()=>target,send(text){if(refuse)throw new Error(refuse);sent.push(text);return 'd1';}}});R.shelf(document.getElementById('row'));
     // ---- Phase 1: an empty box, the standard Refine
     check('it opens at once, empty, the box focused, over the text box',open()&&box().value===''&&document.activeElement===box()&&getComputedStyle(layer()).position==='fixed'&&$('.opc-note-title').textContent.startsWith('↩ Replying to Manager’s reply'));
-    check('Phase 1 reads Refine · After --- · RA&B · Blocks; the turn shows; no pills, no card',$('.opc-note-refine').textContent==='Refine'&&$('.opc-note-ras').textContent==='RA&B'&&$('.opc-note-save').textContent==='✍️ Blocks'&&!$('.opc-reply-turn').hidden&&$('.opc-reply-pills').hidden&&$('.opc-reply-card').hidden);
+    check('Phase 1 reads Refine · After --- · RA&B · Blocks; the message shows; no pills, no card',$('.opc-note-refine').textContent==='Refine'&&$('.opc-note-ras').textContent==='RA&B'&&$('.opc-note-save').textContent==='✍️ Blocks'&&$('.opc-msg-text').textContent.includes('The retry bug is fixed.')&&$('.opc-reply-pills').hidden&&$('.opc-reply-card').hidden);
     check('nothing typed, nothing stored',R.keys().length===0&&!R.waiting(key));
     type('the pricing bit\n\n---\n\nsloppy words');tap($('.opc-note-after'));await reach(models,1);
     let u=models[0].body.messages,all=JSON.stringify(u);const q=reads[0];
@@ -55,7 +55,7 @@
     // ---- Phase 3: one pill per block
     let pills=$$('.opc-reply-pill');
     check('two pills in the draft chips\' look, the first in the box, its summary on the card, the box empty and ringed; Send waits',pills.length===2&&pills[0].getAttribute('aria-pressed')==='true'&&$('.opc-reply-summary').textContent.includes('Retry fixed.')&&box().value===''&&box().dataset.ring==='true'&&
-      $('.opc-note-save').textContent==='Send'&&$('.opc-note-save').disabled&&$('.opc-note-ras').disabled&&$('.opc-reply-turn').hidden&&document.activeElement===box());
+      $('.opc-note-save').textContent==='Send'&&$('.opc-note-save').disabled&&$('.opc-note-ras').disabled&&$('.opc-msg-text').textContent.includes('The retry bug is fixed.')&&document.activeElement===box());
     type('ship it');
     check('words tick the pill: Send · 1, the chip marked',$('.opc-note-save').textContent==='Send · 1'&&pills[0].dataset.mark==='goes'&&$('.opc-reply-tick input').checked);
     tap($('.opc-note-refine'));await reach(models,2);
@@ -339,7 +339,7 @@
     touch($('.opc-reply-help'));
     check('a tap shows this step\'s help, the box keeping its focus and its place',!!helpOpen()&&document.activeElement===box()&&box().getBoundingClientRect().height===boxBefore&&helpOpen().dataset.step==='instruction');
     const dts=()=>[...helpOpen().querySelectorAll('dt')].map(n=>n.textContent),dd=n=>[...helpOpen().querySelectorAll('dd')][dts().indexOf(n)]?.textContent;
-    check('it lists the buttons on screen, the main action first, word for word their tips',JSON.stringify(dts())===JSON.stringify(['✍️ Blocks','RA&B','Refine','After ---','✕'])&&dd('Refine')===tip('.opc-note-refine')&&dd('✍️ Blocks')===tip('.opc-note-save'));
+    check('it lists the buttons on screen, the main action first, word for word their tips',JSON.stringify(dts())===JSON.stringify(['✍️ Blocks','RA&B','Refine','After ---','⤢','✕'])&&dd('Refine')===tip('.opc-note-refine')&&dd('✍️ Blocks')===tip('.opc-note-save'));
     $('.opc-reply-help').click();
     check('the click that follows is swallowed: one tap, one opening',!!helpOpen());
     const scrolled=helpOpen();touch(scrolled,{dx:40});touch(scrolled,{cancel:true});
@@ -361,6 +361,175 @@
     check('with the keyboard down the native click opens it',!!helpOpen());
     tap(helpOpen());check('and closes it',!helpOpen());
     R.close();delete visualViewport.height;R.configure({sheet:false});wipe();
+    // ---- a draft of his words, block by block: after a marker line, never in the summary; a blank box wherever his instruction wasn't clear
+    const DM=REPLY_DRAFT_MARK,DK='item:opencode:'+SID+'@draft',turnD={star:{key:DK,ref:'r9'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Topics.'},pillsD=()=>R.reply(DK).pills;
+    const askD=async text=>{R.open(turnD);tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(text);await sleep(10);};
+    const allD=async()=>{for(const t of $$('.opc-note-block input'))t.click();tap($('.opc-note-picker-ok'));await sleep(5);};
+    const chip=n=>$$('.opc-reply-pill')[n],mark=n=>chip(n).querySelector('.dr-mark').textContent,storedD=()=>JSON.parse(localStorage.getItem('pane_replies_v1:'+DK)||'null');
+    check('the reply prompt asks for a draft block by block, carries his rules, and shows the shape',asked.system.includes('decide for EACH block')&&asked.system.includes(DM)&&/there is no right or wrong/.test(asked.system)&&/verbatim/.test(asked.system)&&/A blank\n?\s*box is a correct answer/.test(asked.system)&&/Never invent a question/.test(asked.system)&&/first person/.test(asked.system)&&asked.user.includes('The first block\'s text.\n'+DM+'\nWhat Dan says about the first topic'));
+    check('the note writer\'s own prompt knows nothing of drafts',!note.system.includes(DM)&&!note.user.includes(DM)&&!/DRAFT/.test(note.system));
+    check('with no instruction the task says no drafts',asked.user.includes('with no instruction from him: one block per topic of the whole subject, and no drafts'));
+    check('the first Refine is told his instruction may hold what he wants to ask, and to keep it',REPLY_MODE_INSTRUCTION.includes('his INSTRUCTION')&&/what he wants to ask or say/.test(REPLY_MODE_INSTRUCTION)&&/they stay/.test(REPLY_MODE_INSTRUCTION));
+    await askD(M+'\n### Retry fix\nYou said Friday.\n'+DM+'\nCan we move it to Monday?');
+    check('one block with a draft: straight to its pill, its box filled, the summary without it',box().value==='Can we move it to Monday?'&&pillsD()[0].summary==='### Retry fix\nYou said Friday.'&&$('.opc-reply-summary').textContent.includes('You said Friday.')&&!$('.opc-reply-summary').textContent.includes('Monday'));
+    check('a lone block is shown at once, so it is ticked and Send is one tap',$('.opc-note-save').textContent==='Send · 1'&&$('.opc-reply-tick input').checked&&mark(0)==='✓'&&!pillsD()[0].unread&&!storedD().pills[0].unread&&/your words are drafted in the box/.test(status()));
+    check('a draft is already clean, so its Undo has nothing to go back to',pillsD()[0].refined===box().value&&pillsD()[0].alt===null&&$('.opc-note-undo').hidden);
+    const asksD=models.length,sentD=sent.length;tap($('.opc-note-ras'));await sleep(15);
+    check('RA&S on an unchanged draft spares the Refine and sends it',models.length===asksD&&sent.length===sentD+1);
+    check('its message quotes the summary alone and heads the draft as his words',sent[sentD].includes('> ### Retry fix\n> You said Friday.\n\n**User says:**\n\nCan we move it to Monday?')&&!sent[sentD].includes(DM)&&!layer()&&!R.waiting(DK));
+    wipe();await askD(M+'\n### One\nFirst.\n'+DM+'\nFirst words.\n'+M+'\n### Two\nSecond, only named.\n'+M+'\n### Three\nThird.\n'+DM+'\nThird words.\n'+M+'\n### Four\nFourth.\n'+DM+'\nFourth words.');
+    const rows=$$('.opc-note-block');
+    check('on the sheet a draft sits quietly under its block, a blank block has none',rows[0].querySelector('.opc-reply-block-draft')?.textContent==='✎ First words.'&&!rows[1].querySelector('.opc-reply-block-draft')&&rows[2].querySelector('.opc-reply-block-draft')?.textContent==='✎ Third words.');
+    check('the block above it is drawn as ever, its heading a heading, no draft in it',rows[0].querySelector('.opc-note-block-text').firstElementChild?.tagName==='H3'&&!rows[0].querySelector('.opc-note-block-text').textContent.includes('First words.')&&getComputedStyle(rows[0].querySelector('.opc-reply-block-draft')).fontSize!==getComputedStyle(rows[0].querySelector('.opc-note-block-text')).fontSize);
+    await allD();
+    check('only the pill he can see counts: Send · 1, with four pills',$$('.opc-reply-pill').length===4&&box().value==='First words.'&&$('.opc-note-save').textContent==='Send · 1');
+    check('a draft waiting to be opened shows ✎ and isn\'t ticked; a blank pill shows nothing',mark(0)==='✓'&&mark(1)===''&&mark(2)==='✎'&&mark(3)==='✎'&&chip(2).dataset.mark==='draft'&&/draft of your words: tap to read it/.test(chip(2).title)&&!/draft of your words/.test(chip(1).title)&&/✎ on a pill is a draft of your words/.test(status()));
+    check('the store keeps which are unread, and the summaries clean',storedD().pills[2].unread===true&&storedD().pills[3].unread===true&&!storedD().pills[0].unread&&storedD().pills.every(p=>!p.summary.includes('words.')&&!p.summary.includes(DM)));
+    tap(chip(1));await sleep(2);
+    check('a blank block\'s box is empty, as ever',box().value===''&&$('.opc-note-save').textContent==='Send · 1'&&$('.opc-reply-tick input').disabled);
+    tap(chip(2));await sleep(2);
+    check('opening a draft shows it in the box and ticks it: Send · 2, the chip now ✓',box().value==='Third words.'&&$('.opc-note-save').textContent==='Send · 2'&&mark(2)==='✓'&&$('.opc-reply-tick input').checked&&!storedD().pills[2].unread);
+    tap(chip(3));await sleep(2);tap(chip(2));await sleep(2);
+    check('a seen draft stays seen; its tick is his from then on',mark(3)==='✓'&&$('.opc-note-save').textContent==='Send · 3');
+    $('.opc-reply-tick input').click();await sleep(2);tap(chip(0));await sleep(2);tap(chip(2));await sleep(2);
+    check('held back by hand it stays held back, as any pill',!$('.opc-reply-tick input').checked&&$('.opc-note-save').textContent==='Send · 2');
+    $('.opc-reply-tick input').click();R.close();wipe();
+    await askD(M+'\n### One\nFirst.\n'+DM+'\nFirst words.\n'+M+'\n### Two\nSecond.\n'+DM+'\nSecond words.\n'+M+'\n### Three\nThird.\n'+DM+'\nThird words.');await allD();
+    const sentE=sent.length;tap($('.opc-note-save'));await sleep(5);
+    check('Send takes only the draft he has seen; the unread ones stay, and none goes by accident',sent.length===sentE+1&&sent[sentE].includes('First words.')&&!sent[sentE].includes('Second words.')&&!sent[sentE].includes('Third words.')&&$$('.opc-reply-pill').length===2);
+    check('the next pill moves into the box, so that one has now been shown; the other still waits',box().value==='Second words.'&&$('.opc-note-save').textContent==='Send · 1'&&mark(0)==='✓'&&mark(1)==='✎');
+    tap($('.opc-reply-close'));await sleep(2);R.configure({prefix:'pane_replies_v1:'});R.open(turnD);
+    check('closed and read back from the store, a draft not yet opened still waits',mark(1)==='✎'&&$('.opc-note-save').textContent==='Send · 1');
+    const elsewhereD=JSON.parse(localStorage.getItem('pane_replies_v1:'+DK));delete elsewhereD.pills[1].unread;localStorage.setItem('pane_replies_v1:'+DK,JSON.stringify(elsewhereD));dispatchEvent(new Event('pageshow'));await sleep(5);
+    check('opened in another tab, it counts as seen here too',mark(1)==='✓'&&$('.opc-note-save').textContent==='Send · 2');
+    R.close();wipe();
+    await askD(M+'\n### One\nFirst.\n'+DM+'\nDrafted words.');
+    const fromDraft=models.length;type('Drafted words, and my own.');
+    check('any edit of his brings Refine back: the pill is no longer clean, and still goes',pillsD()[0].text!==pillsD()[0].refined&&$('.opc-note-save').textContent==='Send · 1');
+    tap($('.opc-note-ras'));await reach(models,fromDraft+1);
+    check('RA&S refines what he changed, as his words, with the block as read-only context',models.length===fromDraft+1&&JSON.stringify(models[fromDraft].body.messages).includes('<transcription>\\nDrafted words, and my own.\\n</transcription>')&&JSON.stringify(models[fromDraft].body.messages).includes('<replying-to>\\n### One\\nFirst.\\n</replying-to>'));
+    tap($('.opc-note-ras'));await sleep(10);R.close();wipe();
+    await askD(M+'\n### One\nFirst.\n'+DM+'\nDrafted words.');
+    const undoFrom=models.length;tap($('.opc-note-refine'));await reach(models,undoFrom+1);cleaned(undoFrom,'Refined draft.');await sleep(10);
+    check('Refine works on a draft like any words',box().value==='Refined draft.'&&$('.opc-note-undo').textContent==='Undo');
+    tap($('.opc-note-undo'));
+    check('and Undo goes back to the draft',box().value==='Drafted words.'&&$('.opc-note-undo').textContent==='Redo');
+    type('Drafted words.\n\n---\n\nnew dictation');const afterFrom=models.length;tap($('.opc-note-after'));await reach(models,afterFrom+1);
+    check('After --- on a draft cleans only what came after the line',JSON.stringify(models[afterFrom].body.messages).includes('<transcription>\\nnew dictation\\n</transcription>'));
+    cleaned(afterFrom,'New dictation.');await sleep(10);
+    check('and its result lands there, the draft above it unchanged',box().value==='Drafted words.\n\n---\n\nNew dictation.');
+    type('');
+    check('cleared, the box is blank: nothing goes, the summary stays',$('.opc-note-save').textContent==='Send'&&$('.opc-note-save').disabled&&$('.opc-reply-summary').textContent.includes('First.')&&!$('.opc-reply-tick input').checked);
+    R.close();wipe();
+    // ---- however the marker comes back, the summary stays whole and nothing after a marker reaches the quote
+    const shapes=[
+      ['nothing after the marker',M+'\nThe summary.\n'+DM,'The summary.',''],
+      ['only spaces after it',M+'\nThe summary.\n'+DM+'\n   \n','The summary.',''],
+      ['his words on the marker\'s own line',M+'\nThe summary.\n'+DM+' His words.','The summary.','His words.'],
+      ['the marker at the end of a summary line',M+'\nThe summary. '+DM+'\nHis words.','The summary.','His words.'],
+      ['the marker inside a line',M+'\nThe summary. '+DM+' His words.','The summary.','His words.'],
+      ['a second marker',M+'\nThe summary.\n'+DM+'\nHis words.\n'+DM+'\nMore words.','The summary.','His words.\n\nMore words.'],
+      ['no block marker at all','The summary.\n'+DM+'\nHis words.','The summary.','His words.'],
+      ['spaces round the marker',M+'\nThe summary.\n  '+DM+'  \nHis words.','The summary.','His words.'],
+      ['a marker only mentioned, in backticks','### The marker\n'+'Lines of `'+DM+'` split a block.','### The marker\nLines of `'+DM+'` split a block.',''],
+    ];
+    for(const [name,reply,summary,draft] of shapes){await askD(reply);check('malformed, '+name+': the summary whole, the draft apart',pillsD()[0]?.summary===summary&&box().value===draft&&!R.section(R.reply(DK),{...pillsD()[0],text:'x'},target).includes('His words.'));R.close();wipe();}
+    await askD(M+'\n### Kept\nThe summary.\n'+M+'\n'+DM+'\nWords with no block above them.');
+    check('a draft with no summary above it is no block: the one with a summary stands',R.reply(DK).pills.length===1&&pillsD()[0].summary==='### Kept\nThe summary.');
+    R.close();wipe();
+    R.open(turnD);type('my instruction');tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(DM+'\nOnly a draft.');await sleep(10);
+    check('nothing but a draft is treated as no text at all: it says so and keeps his instruction',/couldn’t write the blocks: Claude answered with no text/.test(status())&&box().value==='my instruction'&&!pillsD().length);
+    R.close();wipe();
+    // ---- words said while Claude wrote: the instruction stays on screen, so no draft has been shown
+    R.open(turnD);tap($('.opc-note-save'));await reach(writes,writes.length+1);type('and the deadline');blocks(M+'\n### One\nFirst.\n'+DM+'\nDrafted words.');await sleep(10);
+    check('words said meanwhile keep the box, so the pill\'s draft stays unread until he opens it',box().value==='and the deadline'&&mark(0)==='✎'&&R.reply(DK).pills[0].unread===true);
+    tap(chip(0));await sleep(2);
+    check('and opening it shows it',box().value==='Drafted words.'&&mark(0)==='✓'&&$('.opc-note-save').textContent==='Send · 1');
+    R.close();wipe();
+    // ---- a long draft opens at its head with the caret at its end; the phone's tap rule and help hold
+    const longDraft=Array.from({length:40},(_,i)=>'Line '+i+' of a long draft.').join('\n');
+    await askD(M+'\n### One\nFirst.\n'+DM+'\n'+longDraft);
+    check('a long draft opens at its head, the caret at its end, ready to add to',box().scrollTop===0&&box().selectionStart===longDraft.length&&box().selectionEnd===longDraft.length&&box().scrollHeight>box().clientHeight);
+    R.close();wipe();
+    R.configure({sheet:true});up(innerHeight-300);await askD(M+'\n### One\nFirst.\n'+DM+'\nFirst words.\n'+M+'\n### Two\nSecond.\n'+DM+'\nSecond words.');
+    const marksD=$$('.opc-note-block input');touch(marksD[0]);touch($$('.opc-note-block')[1].querySelector('.opc-reply-block-draft'));
+    check('with the keyboard up a tap on a draft under its block ticks that block',marksD[0].checked&&marksD[1].checked&&document.activeElement===box());
+    touch($('.opc-note-picker-ok'));await sleep(5);
+    check('OK: the first draft in the box, the second waiting, the box keeping its focus',box().value==='First words.'&&mark(1)==='✎'&&document.activeElement===box());
+    touch(chip(1));await sleep(2);$$('.opc-reply-pill')[1].click();await sleep(2);
+    check('a tap on the waiting pill opens it on the lift, once, the focus staying',box().value==='Second words.'&&$('.opc-note-save').textContent==='Send · 2'&&document.activeElement===box());
+    touch($('.opc-note-top .opc-reply-help'));
+    check('the phone\'s help tells him what ✎ means and what opening a draft does',/✎ on a pill is a draft of your words/.test(helpOpen().textContent)&&/once you have opened a draft/.test(helpOpen().textContent));
+    touch(helpOpen());R.close();delete visualViewport.height;R.configure({sheet:false});wipe();
+    // ---- the help says his instruction can also carry what he wants to ask, in plain words
+    R.open(turnH);
+    check('the instruction box\'s Refine and Blocks tips say so, without a phase number',/what you want to ask/.test(tip('.opc-note-refine'))&&/Claude drafts your words for that block/.test(tip('.opc-note-save'))&&/its box stays empty/.test(tip('.opc-note-save'))&&/what do you want to ask/.test(box().placeholder)&&noPhase());
+    R.close();wipe();
+
+    // ---- the message in view, through all three phases
+    {
+      const V='item:opencode:'+SID+'@view',M2='## Heading\n\nThe **whole** message.\n\n'+'Words to scroll through. '.repeat(400)+'\n\nThe very end.',turnV={star:{key:V,ref:'r.view'},who:'assistant',speaker:'Manager',time:1790000000,title:'M'};
+      const shown=()=>$('.opc-msg-text'),view=()=>$('.opc-msg'),scroller=()=>$('.opc-msg-body'),rect=n=>n.getBoundingClientRect(),large=()=>$('.opc-note-panel').dataset.message==='large';
+      const wipeV=()=>{R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);};
+      const readsAt=reads.length;let draws=0;const realMarkdown=globalThis.opcMessageMarkdown;globalThis.opcMessageMarkdown={render(...args){draws++;return realMarkdown.render(...args);}};
+      R.open({...turnV,text:M2});
+      check('desktop: the message rendered and whole, from the row, with no read; the excerpt\'s place is gone',reads.length===readsAt&&shown().dataset.rendering==='markdown'&&shown().querySelector('h2')?.textContent==='Heading'&&shown().textContent.includes('The very end.')&&!$('.opc-reply-turn'));
+      const wide=[rect($('.opc-note-panel')),rect(view()),rect(box())];
+      check('desktop: a larger panel, the message beside the box: '+JSON.stringify(wide.map(r=>[Math.round(r.width),Math.round(r.height)])),wide[0].width>=Math.min(1500,innerWidth-40)&&wide[1].right<=wide[2].left&&wide[1].width>wide[2].width&&wide[1].height>=wide[0].height*.9&&!$('.opc-msg-grow'));
+      type('pricing');type('pricing and more');await sleep(2);
+      check('it is drawn once, and nothing he says redraws it',draws===1);
+      tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(M+'\n### One\nFirst.\n'+M+'\n### Two\nSecond.');await sleep(10);
+      const pick=$('.opc-note-picker'),inMessage=document.elementFromPoint(rect(view()).left+40,rect(view()).top+40);
+      check('desktop: the block sheet lies over the working side alone, the message in sight beside it',pick.parentNode===$('.opc-note-work')&&view().contains(inMessage)&&pick.contains(document.elementFromPoint(rect(box()).left+40,rect(box()).top+40)));
+      $$('.opc-note-block input')[0].click();$$('.opc-note-block input')[1].click();tap($('.opc-note-picker-ok'));await sleep(5);
+      check('desktop: on a pill the card keeps its summary beside the message, as ever',$('.opc-reply-card').contains($('.opc-reply-summary'))&&!$('.opc-reply-card').hidden&&!view().contains($('.opc-reply-summary'))&&shown().textContent.includes('The very end.'));
+      wipeV();draws=0;
+      // After a reload the row's text is gone: one read by key and ref, then page memory.
+      const K2='item:opencode:'+SID+'@view2',turn2={star:{key:K2,ref:'r.view2'},who:'assistant',speaker:'Manager',time:1790000000,title:'M'};
+      R.open({...turn2,text:''});
+      check('no row text: it says it is reading, the box already his',view().dataset.state==='reading'&&document.activeElement===box());
+      await reach(reads,readsAt+1);await sleep(5);
+      const q2=reads.at(-1);
+      check('no row text: one read of its own, by key and ref, the smallest budget; the message whole, without the route\'s head',q2.searchParams.get('key')===K2&&q2.searchParams.get('ref')==='r.view2'&&q2.searchParams.get('subject')==='whole'&&q2.searchParams.get('budgetBytes')==='5120'&&shown().textContent.includes('The retry bug is fixed.')&&!shown().textContent.includes('A message from'));
+      const readCount=reads.length;R.close();R.open({...turn2,text:''});
+      check('reopened, it comes from page memory: no second read',reads.length===readCount&&view().dataset.state==='shown');
+      R.close();
+      // An unreadable turn: the view says so, and the reply still works.
+      const K3='item:opencode:'+SID+'@view3',realContext=context;context=()=>json(409,{schemaVersion:1,error:'the item could not be read again'});
+      R.open({star:{key:K3},who:'assistant',speaker:'Manager',title:'M',text:'',excerpt:'It began like this'});await sleep(10);
+      check('a turn that cannot be read says so where the view would be, with its excerpt',view().dataset.state==='failed'&&/can’t be shown here: the item could not be read again/.test($('.opc-msg-said').textContent)&&/It began: “It began like this”/.test(shown().textContent));
+      type('still my words');
+      check('and the window works: his words stay and are stored',R.reply(K3)?.instruction.text==='still my words'&&document.activeElement===box());
+      context=realContext;wipeV();
+      // The phone: one reading area, the pills sharing a row with the tick and Drop; ⤢ by the view's tap rule.
+      globalThis.opcMessageMarkdown=realMarkdown;
+      R.configure({sheet:true});up(innerHeight-300);R.open({...turnV,text:M2});
+      check('phone: the view above the box, no pills row while none exist, the excerpt\'s place gone',!$('.opc-note-work')&&rect(view()).bottom<=rect(box()).top&&$('.opc-reply-strip').hidden&&$('.opc-msg-lead').hidden&&$('.opc-msg-grow').textContent==='⤢');
+      const pressView=n=>{const e=new PointerEvent('pointerdown',{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true});n.dispatchEvent(e);return e.defaultPrevented;};
+      check('phone: with the keyboard up a press in the view leaves the box its focus',pressView(shown())&&document.activeElement===box());
+      touch($('.opc-msg-grow'));
+      check('phone: ⤢ acts on the lift, the box keeps its focus, the larger view shows, ✕ and ? still there',large()&&document.activeElement===box()&&rect($('.opc-reply-close')).height>0&&rect($('.opc-reply-help')).height>0);
+      $('.opc-msg-grow').click();
+      check('phone: one tap, one toggle, the late click swallowed',large());
+      document.execCommand('insertText',false,'said while larger');
+      check('phone: dictation lands in the box across the toggle, and stays stored',box().value==='said while larger'&&R.reply(V)?.instruction.text==='said while larger');
+      touch($('.opc-msg-grow'),{dx:40});touch($('.opc-msg-grow'),{cancel:true});
+      check('phone: a finger that moved, or panned, acts on nothing',large());
+      await sleep(1);touch($('.opc-msg-grow'));
+      check('phone: and back, the words still there',!large()&&document.activeElement===box()&&box().value==='said while larger');
+      await sleep(1);tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(M+'\n### One\nFirst block.\n'+M+'\n### Two\nSecond block.');await sleep(10);
+      check('phone: the block sheet lies over the whole panel',$('.opc-note-picker').parentNode===$('.opc-note-panel'));
+      marks=$$('.opc-note-block input');touch(marks[0]);touch(marks[1]);touch($('.opc-note-picker-ok'));await sleep(5);
+      check('phone: on a pill its summary heads the message\'s scroller, the card its tick and Drop beside the pills',view().contains($('.opc-reply-summary'))&&!$('.opc-msg-lead').hidden&&$('.opc-reply-summary').textContent.includes('First block.')&&shown().textContent.includes('The very end.')&&!$('.opc-reply-strip').hidden&&$('.opc-reply-strip').contains($('.opc-reply-tick'))&&$('.opc-reply-strip').contains($('.opc-reply-drop')));
+      scroller().scrollTop=200;touch($$('.opc-reply-pill')[1]);await sleep(2);
+      check('phone: another pill reads from the top: its summary, then the message',$('.opc-reply-summary').textContent.includes('Second block.')&&scroller().scrollTop===0&&document.activeElement===box());
+      tap($('.opc-reply-help'));
+      check('phone: the ? help lists ⤢ with its words',$('.opc-reply-help-sheet').textContent.includes('⤢')&&$('.opc-reply-help-sheet').textContent.includes('A larger view of this message'));
+      touch($('.opc-reply-help-sheet'));await sleep(1);
+      up(innerHeight);
+      check('phone: with the keyboard down the press in the view keeps its native default',!pressView(shown()));
+      delete visualViewport.height;R.configure({sheet:false});wipeV();
+    }
   } catch(e){checks.push({name:'threw: '+e.message,passed:false});}
   const failed=checks.filter(c=>!c.passed).length;
   document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks},null,1);

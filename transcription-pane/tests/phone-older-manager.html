@@ -1,0 +1,244 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>The banner on an older Manager · actual /m modules with drafts, inert host and OpenCode, 390×844 touch</title>
+<style>html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#000}iframe{display:block;width:100%;height:100%;border:0}pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
+<iframe id="phone" title="Actual phone page"></iframe><pre id="results">running…</pre>
+<script>
+// Dan twice dictated to an older Manager by mistake: an older conversation looks just like the current one. The selected
+// Manager is the composer's one Send target, so a bar above the box says so when that Manager is older than the strip's first,
+// with one tap to carry the words across through the ordinary Send. The actual m.html/m.css/m.js with drafts, the host and
+// OpenCode inert. Run by Chrome's touch driver (trusted touches) and by Playwright WebKit (no driver: the same pointer events
+// and iOS's late click are dispatched in the page). The keyboard is simulated up with iOS WebKit's coordinates.
+(async()=>{
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what,n=240)=>{for(let i=0;i<n;i++){try{if(fn())return;}catch(_){}await sleep(25);}throw Error(what+' did not settle');};
+  const section=async(name,fn)=>{try{await fn();}catch(e){record(name+' · stopped: '+(e.message||e),false);}};
+  try{
+    if(innerWidth!==390||innerHeight!==844){window.deviceRequest={width:390,height:844,mobile:true,token:'om'};await until(()=>window.deviceApplied==='om','phone metrics');}
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,css,draftsCss,toastCss,olderCss,...scripts]=await Promise.all(['m.html','m.css','drafts.css','status-toast.css','older-manager.css','vendor/marked.umd.js','vendor/purify.min.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','refine-view.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js',
+      'tool-reading.js','seen-latest.js','manager-order.js','older-manager.js','status-toast.js','opencode-manager.js','drafts.js','m.js'].map(read));
+    const app=scripts.at(-1),safe=s=>s.replace(/<\/script/gi,'<\\/script'),at=new Date().toISOString();
+    const fx=window.omFixture={errors:[],requests:[],unknown:[],claudePosts:[],claudeReceipts:new Map(),claudeAck:true,claudeRefuse:false,hold:false,
+      intentPosts:[],sendPosts:[],ops:new Map(),seq:0,ocRows:[],managers:[],confirms:0};
+    const manager=(n,title,extra={})=>{const uuid=n.repeat(8)+'-'+n.repeat(4)+'-4'+n.repeat(3)+'-8'+n.repeat(3)+'-'+n.repeat(12);
+      return {source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+n,sessionRef:'session-'+n,
+        scopes:[{label:'main',scopeRef:'main-'+n}],title,createdAt:at,lifecycle:'live',capabilities:{nativeInput:true,controls:true,reconnect:true},...extra};};
+    const closed=reconnect=>({capabilities:{nativeInput:false,controls:false,reconnect}});
+    const CURRENT=manager('1','Manager-Session-301'),SUB=manager('2','Manager-Session-301-a'),OLDER=manager('3','Manager-Session-300'),OLDER_SUB=manager('4','Manager-Session-300-a');
+    const SLEEPING=manager('5','Manager-Session-298',{lifecycle:'sleeping',...closed(true)}),ENDED=manager('6','Manager-Session-297',{lifecycle:'ended',...closed(false)}),UNNAMED=manager('7','A scratch Manager');
+    fx.managers=[CURRENT,SUB,OLDER,OLDER_SUB,SLEEPING,ENDED,UNNAMED];
+    const sid=c=>'ses_'+c.repeat(12)+'A'.repeat(14),opencode=(c,title)=>({id:sid(c),kind:'manager',role:'Manager',backend:'opencode',manager:true,title,agent:'manager',
+      model:'openrouter/deepseek/flash#medium',createdAt:at,busy:false,directory:'/w/manager-sessions'});
+    const OC_OLDER=opencode('a','Manager-Session-299'),OC_NEWEST=opencode('b','Manager-Session-302');fx.ocRows=[OC_OLDER];
+    const events=[0,1,2,3].map(i=>({seq:i,kind:i%2?'assistant':'user',uuid:'event-'+i,recordRef:'record-'+i,scope:'main',calls:[],partial:false,text:'TURN-'+i}));
+    const mock=`{
+      const fx=parent.omFixture;
+      addEventListener('error',e=>fx.errors.push(String(e.message||e.target?.src||'resource error')));
+      addEventListener('unhandledrejection',e=>fx.errors.push('rejection: '+String(e.reason?.message||e.reason)));
+      window.confirm=()=>{fx.confirms++;return true;};
+      const store=new Map();
+      Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return store.size;},key:i=>[...store.keys()][i]??null,
+        getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      Object.defineProperty(navigator,'clipboard',{configurable:true,value:{readText:()=>Promise.resolve(''),writeText:()=>Promise.resolve()}});
+      Object.defineProperty(navigator,'wakeLock',{configurable:true,value:{request:()=>Promise.resolve({released:false,release(){return Promise.resolve();}})}});
+      const rect=Element.prototype.getBoundingClientRect,layoutY=()=>document.scrollingElement?.scrollTop||0;
+      const vv=new EventTarget();Object.assign(vv,{offsetTop:0,offsetLeft:0,width:innerWidth,height:innerHeight,scale:1});
+      Object.defineProperty(vv,'pageTop',{get:()=>layoutY()+vv.offsetTop});
+      Element.prototype.getBoundingClientRect=function(){const r=rect.call(this);return new DOMRect(r.x,r.y-vv.offsetTop,r.width,r.height);};
+      for(const key of ['scrollY','pageYOffset'])Object.defineProperty(window,key,{configurable:true,get:()=>vv.pageTop});
+      Object.defineProperty(window,'visualViewport',{configurable:true,value:vv});
+      window.__vv=(height,top=0)=>{vv.width=innerWidth;vv.height=height;vv.offsetTop=top;vv.dispatchEvent(new Event('resize'));vv.dispatchEvent(new Event('scroll'));};
+      const byRef=k=>fx.managers.find(m=>[m.targetRef,m.executionId,m.sessionRef].includes(k));
+      const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:{'Content-Type':'application/json'}});
+      const env=x=>({schemaVersion:1,backend:'claude',...x}),oc=x=>({schemaVersion:1,backend:'opencode',...x});
+      const target=id=>({backend:'opencode',sessionId:id,witness:id===${JSON.stringify(sid('a'))}?'a'.repeat(64):'b'.repeat(64)});
+      const id=m=>({targetRef:m.targetRef,executionId:m.executionId,generation:1,uuid:m.uuid});
+      window.fetch=async(url,options={})=>{
+        url=String(url);fx.requests.push([url,options.method||'GET']);
+        const u=new URL(url,parent.location.href),q=Object.fromEntries(u.searchParams),body=options.body?JSON.parse(options.body):null,now=Date.now()/1000;
+        let data;
+        if(u.pathname==='/api/claude/sessions')data=env({sessions:fx.managers,hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/claude/events'){const m=byRef(q.sessionRef);
+          data=env({sessionRef:q.sessionRef,scopeRef:q.scopeRef,source:'host',role:'Manager',executionId:m.executionId,generation:1,fileEpoch:'epoch',
+            events:q.cursor||q.fromSeq==='9007199254740991'?[]:${JSON.stringify(events)},eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'});}
+        else if(u.pathname==='/api/claude/state'){const m=byRef(q.executionId);data=env({...m,liveState:{native_session_state:'idle',primary_turn_open:false,settings_unverified:false,
+          controls_effective:{model:'claude-opus-5-5',effort:'high'},setting_control_state:'applied',setting_control_pending:false}});}
+        else if(u.pathname==='/api/claude/send'){fx.claudePosts.push(body);
+          if(fx.claudeRefuse)return json({error:'refused by the fixture host'},409);
+          const receipt={execution_id:body.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
+            durable:true,acknowledged:fx.claudeAck,queued:false,status:fx.claudeAck?'acknowledged':'accepted'};
+          fx.claudeReceipts.set(body.messageUuid,receipt);
+          data=env({...id(byRef(body.executionId)),receipt:{...receipt}});}
+        else if(u.pathname==='/api/claude/receipt'){const r=fx.claudeReceipts.get(q.messageUuid);data=env({...id(byRef(q.executionId)),receipt:r?{...r}:null});}
+        else if(u.pathname==='/api/claude/control-receipt')data=env({...id(byRef(q.executionId)),controlReceipt:null});
+        else if(u.pathname==='/api/usage')return json({schemaVersion:1,backend:'usage',status:'origin',error:'fixture'},403);
+        else if(u.pathname==='/api/opencode/programs')data=oc({status:'complete',sessions:fx.ocRows,observedAt:now});
+        else if(u.pathname==='/api/opencode/manager'){const row=fx.ocRows.find(r=>r.id===q.id);data=oc({target:target(q.id),sessionId:q.id,title:row.title,agent:'manager',model:row.model,
+          directory:row.directory,createdAt:row.createdAt,busy:false,observedAt:now,capabilities:{send:true,control:true,context:true},context:null});}
+        else if(u.pathname==='/api/opencode/activity')data=oc({status:'complete',observedAt:now,active:[],sessions:[]});
+        else if(u.pathname==='/api/opencode/events')data=oc({source:'opencode',sessionRef:q.id,scopeRef:'main',fileEpoch:'oc-epoch',busy:false,observedAt:now,runningCalls:[],
+          events:[],eventUpdates:[],deltaCursor:'oc-delta',hasMore:false,status:'complete'});
+        else if(u.pathname==='/api/opencode/intent'){fx.intentPosts.push(body);
+          if(!fx.ops.has(body.operationId)){fx.seq++;fx.ops.set(body.operationId,{operationId:body.operationId,intent:body,kind:body.kind,state:'prepared',
+            nativeId:'msg_'+String(fx.seq).padStart(12,'0')+'S'+String(fx.seq).padStart(13,'0'),acceptedAt:now,acknowledged:false});}
+          data=oc({...fx.ops.get(body.operationId)});}
+        else if(u.pathname==='/api/opencode/send'){fx.sendPosts.push(body);const rec=fx.ops.get(body.operationId);
+          Object.assign(rec,{state:'delivered',acknowledged:true,detail:'Exact native delivered evidence'});data=oc({...rec});}
+        else if(u.pathname==='/api/opencode/receipt'){const rec=fx.ops.get(q.operationId);if(!rec)return json(oc({error:'missing'}),404);data=oc({...rec});}
+        else{fx.unknown.push(url);throw Error('No real transport permitted: '+url);}
+        return json(data);
+      };
+    }`;
+    const frame=document.getElementById('phone');
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+[css,draftsCss,toastCss,olderCss].join('\n')+'\n*,*::before,*::after{overflow-anchor:none!important}</style></head>')
+      .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,...scripts.slice(0,-1),app+'\nparent.omFixture.api=phoneManager;']
+        .map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+    await new Promise(r=>frame.onload=r);await until(()=>fx.api,'phone start');
+    const w=frame.contentWindow,d=w.document,el=id=>d.getElementById('m-'+id),api=fx.api,box=el('draft'),bar=el('older'),move=el('older-move'),line=bar.querySelector('.older-line'),note=bar.querySelector('.older-note');
+    const key=row=>row.executionId||row.id,chip=row=>el('managers').querySelector('[data-execution-id="'+key(row)+'"]');
+    await until(()=>chip(CURRENT)&&chip(UNNAMED)&&chip(OC_OLDER),'the Manager chips');
+    const select=async row=>{await until(()=>!api.state.sending&&!api.state.managerMove,'quiet');
+      // A second click only if the first went to the last tap's late-click guard, which a real next touch clears at once.
+      for(let i=0;i<3&&api.rules.mid(api.state.target)!==key(row);i++){chip(row).click();await sleep(40);}
+      await until(()=>api.rules.mid(api.state.target)===key(row),'selected '+row.title);await sleep(60);};
+    const edit=async text=>{box.value=text;box.dispatchEvent(new w.InputEvent('input',{bubbles:true,inputType:'insertText',data:text}));await sleep(30);};
+    const settle=()=>until(()=>!api.state.sending&&!api.state.managerMove,'the Send settles');
+    const shown=()=>!bar.hidden&&bar.getClientRects().length>0;
+    const status=()=>el('status').textContent;
+    // ?shot=banner|sent stops the fixture at that view for a headless screenshot.
+    const shot=async name=>{if(new URLSearchParams(location.search).get('shot')===name){document.body.dataset.shotReady='true';await sleep(600000);}};
+    // A real finger where a driver gives one; else the same pointer events and iOS's late click, in the page.
+    const tap=async node=>{
+      const r=node.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
+      if(window.nativeTapDriver){window.tapped=false;window.tapAt={x:Math.round(x),y:Math.round(y+w.visualViewport.offsetTop),kind:'touch'};await until(()=>window.tapped,'the trusted tap');await sleep(120);return;}
+      const fire=(type,target=node)=>target.dispatchEvent(new w.PointerEvent(type,{bubbles:true,cancelable:true,composed:true,pointerId:7,pointerType:'touch',isPrimary:true,button:0,clientX:x,clientY:y}));
+      fire('pointerdown');await sleep(40);const late=d.elementFromPoint(x,y)||node;fire('pointerup');await sleep(30);
+      if(late.isConnected)late.click();await sleep(120);
+    };
+    record('actual /m markup, the older-manager module and its bar in the composer, at 390×844',w.innerWidth===390&&!!w.opcOlderManager&&bar.parentNode===el('composer-body')&&bar.nextElementSibling===el('chips-row'));
+
+    await section('who gets the banner',async()=>{
+      const said={};
+      for(const [row,want] of [[CURRENT,null],[SUB,null],[OLDER,'Send goes to 300. The current Manager is 301.'],[OLDER_SUB,'Send goes to 300-a. The current Manager is 301.'],
+        [SLEEPING,'Send goes to 298. The current Manager is 301.'],[ENDED,null],[UNNAMED,null],[OC_OLDER,'Send goes to 299. The current Manager is 301.']]){
+        await select(row);said[row.title]=shown()?line.textContent:null;
+        record(row.title+': '+(want?'the banner names both':'no banner')+' ['+said[row.title]+']',want?shown()&&line.textContent===want:!shown());
+      }
+    });
+
+    await section('look and place',async()=>{
+      await select(CURRENT);await edit('');const before=box.getBoundingClientRect(),boxTall=before.height;
+      await select(OLDER);await edit('some unsent words');
+      await shot('banner');
+      const r=bar.getBoundingClientRect(),m=move.getBoundingClientRect(),style=w.getComputedStyle(bar);
+      record('directly above the draft chips, the width of the page, one compact block, a thumb-sized button ['+[r.top,r.bottom,r.height,m.width,m.height].map(Math.round).join(' ')+']',
+        r.bottom<=el('chips-row').getBoundingClientRect().top+0.5&&r.left>=0&&r.right<=390&&r.height<=64&&m.height>=40&&m.right<=r.right&&bar.scrollWidth<=bar.clientWidth);
+      record('amber, unlike anything else on the box: a border and a filled button',style.borderTopStyle==='solid'&&style.borderTopColor==='rgb(232, 169, 58)'&&w.getComputedStyle(move).backgroundColor==='rgb(232, 169, 58)');
+      record('the text box keeps its three lines ['+Math.round(boxTall)+' → '+Math.round(box.getBoundingClientRect().height)+']',Math.abs(box.getBoundingClientRect().height-boxTall)<1);
+      record('with text in the box the tap says Send to the current Manager',move.textContent==='Send to 301'&&!move.hidden&&!move.disabled);
+      await edit('');
+      record('with an empty box and nothing just sent it says Go to',move.textContent==='Go to 301'&&!note.textContent);
+      await edit('some unsent words');
+      api.showView('context');await sleep(120);
+      record('the same bar under Context: the box always talks to the selected Manager',shown()&&el('composer').contains(bar)&&line.textContent.includes('300'));
+      api.showView('chat');await sleep(80);
+      api.maximize('draft');await sleep(120);
+      const top=bar.getBoundingClientRect(),boxed=box.getBoundingClientRect();
+      record('and above the maximized text box, the words still in view',shown()&&top.bottom<=boxed.top+40&&top.top>=0);
+      api.maximize(null);await sleep(120);await edit('');
+    });
+
+    await section('a warning, never a refusal',async()=>{
+      await select(OLDER);await edit('meant for the older Manager');const posts=fx.claudePosts.length;fx.claudeAck=false;
+      el('send').click();await until(()=>fx.claudePosts.length===posts+1,'Send');await settle();await sleep(80);
+      record('Send with the banner up goes to the older Manager at once, one POST, no confirmation or extra tap',fx.claudePosts.at(-1).executionId===OLDER.executionId&&fx.claudePosts.at(-1).submitted==='meant for the older Manager'&&fx.confirms===0);
+      record('while it awaits its acknowledgement the banner offers nothing: those words are on their way, still in the box',shown()&&move.hidden&&box.value==='meant for the older Manager');
+      const receipt=fx.claudeReceipts.get(fx.claudePosts.at(-1).messageUuid);Object.assign(receipt,{acknowledged:true,status:'acknowledged'});
+      await api.pollReceipts();await until(()=>box.value==='','the delivered draft clearing');await sleep(60);
+      record('delivered: the draft cleared as ever, and now the banner offers those words ['+move.textContent+' · '+note.textContent+']',
+        move.textContent==='Send it to 301 too'&&note.textContent==='Just sent: “meant for the older Manager”. 300 keeps it.'&&/undoes nothing/.test(move.title));
+      fx.claudeAck=true;await shot('sent');
+    });
+
+    await section('just-sent text moved',async()=>{
+      const posts=fx.claudePosts.length,drafts=api.drafts().list().length;let clicks=0;const count=()=>clicks++;move.addEventListener('click',count);
+      await tap(move);await until(()=>fx.claudePosts.length>posts,'the moved Send');await settle();await sleep(120);
+      move.removeEventListener('click',count);
+      record('one tap: one more POST, to the current Manager, with the very text just sent ['+clicks+' click]',clicks===1&&fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).executionId===CURRENT.executionId&&
+        fx.claudePosts.at(-1).submitted==='meant for the older Manager'&&fx.claudePosts.at(-1).messageUuid!==fx.claudePosts.at(-2).messageUuid);
+      record('it landed by the ordinary path: the selected Manager is now the current one, its receipt journalled and cleared, the banner gone',api.rules.mid(api.state.target)===CURRENT.executionId&&!shown()&&
+        api.state.journals.size>=2&&box.value==='');
+      await until(()=>api.drafts().list().length===drafts,'the moved draft leaving its chip',200);
+      await select(OLDER);await edit('');
+      record('back on the older Manager it is not offered again',shown()&&move.textContent==='Go to 301'&&!note.textContent&&/older_moved/.test([...Array(w.localStorage.length).keys()].map(i=>w.localStorage.key(i)).join(' ')));
+    });
+
+    await section('unsent draft, keyboard up, one real tap',async()=>{
+      await select(OLDER);await edit('an unsent thought');box.focus();await sleep(40);const draftId=api.drafts().activeId(),colour=box.dataset.draftColor;
+      fx.claudeAck=false;w.__vv(494,350);await sleep(280);
+      const posts=fx.claudePosts.length;let clicks=0;const count=()=>clicks++;move.addEventListener('click',count);
+      const visible=move.getBoundingClientRect();
+      record('with the keyboard up the bar and its button are on the screen ['+Math.round(visible.top)+'–'+Math.round(visible.bottom)+']',visible.top>=0&&visible.bottom<=494);
+      await tap(move);await until(()=>fx.claudePosts.length>posts,'the moved Send');await settle();await sleep(160);
+      move.removeEventListener('click',count);
+      record('one tap acts once ['+clicks+' click · '+(fx.claudePosts.length-posts)+' POST]',clicks===1&&fx.claudePosts.length===posts+1);
+      record('the box keeps its focus and the keyboard stays up',d.activeElement===box&&document.body.dataset.keyboard!=='false'&&w.visualViewport.height===494);
+      const post=fx.claudePosts.at(-1);
+      record('the draft goes to the current Manager once, the older Manager nothing',post.executionId===CURRENT.executionId&&post.submitted==='an unsent thought'&&!fx.claudePosts.slice(posts+1).length);
+      record('the words stay in their own draft, same colour, until the exact acknowledgement',box.value==='an unsent thought'&&api.drafts().activeId()===draftId&&box.dataset.draftColor===colour);
+      Object.assign(fx.claudeReceipts.get(post.messageUuid),{acknowledged:true,status:'acknowledged'});
+      await api.pollReceipts();await until(()=>box.value==='','the draft clearing');fx.claudeAck=true;
+      box.blur();w.__vv(844,0);await sleep(250);
+    });
+
+    await section('a double tap sends once',async()=>{
+      await select(OLDER);await edit('tapped twice');const posts=fx.claudePosts.length;
+      move.click();move.click();await settle();await sleep(120);
+      record('two taps in a row: one POST ['+(fx.claudePosts.length-posts)+']',fx.claudePosts.length===posts+1&&fx.claudePosts.at(-1).submitted==='tapped twice');
+      await until(()=>box.value==='','the draft clearing');
+    });
+
+    await section('a failure keeps the words',async()=>{
+      await select(OLDER);await edit('the host refuses this');const posts=fx.claudePosts.length;fx.claudeRefuse=true;
+      await tap(move);await until(()=>fx.claudePosts.length>posts,'the refused Send');await settle();await sleep(120);
+      record('a refused Send keeps the text in the box and says so ['+status()+']',box.value==='the host refuses this'&&/Host refused/.test(status())&&/draft kept/.test(status())&&el('status').dataset.error==='true');
+      record('the failed Send made one attempt and resent nothing',fx.claudePosts.length===posts+1);
+      fx.claudeRefuse=false;d.querySelector('.pane-toast-dismiss')?.click();await edit('');
+      await select(OLDER);await edit('first delivered, then refused');el('send').click();await until(()=>box.value==='','the Send to the older Manager');await settle();await sleep(60);
+      const sent=fx.claudePosts.length;
+      fx.claudeRefuse=true;await tap(move);await until(()=>fx.claudePosts.length>sent,'the refused move');await settle();await sleep(120);fx.claudeRefuse=false;
+      const kept=api.drafts().list().filter(x=>x.text==='first delivered, then refused'&&x.mark==='failed');
+      record('just-sent text refused at the current Manager stays on a chip of its own, marked, the box as it was',kept.length===1&&box.value==='');
+      api.drafts().remove(kept[0].id);await edit('');d.querySelector('.pane-toast-dismiss')?.click();
+    });
+
+    await section('going without words',async()=>{
+      await select(OLDER);await edit('');const posts=fx.claudePosts.length;
+      await tap(move);await until(()=>api.rules.mid(api.state.target)===CURRENT.executionId,'the current Manager');await settle();await sleep(60);
+      record('Go to: the current Manager selected, nothing sent, the banner gone',fx.claudePosts.length===posts&&!shown());
+    });
+
+    await section('both backends',async()=>{
+      await select(OC_OLDER);await edit('from an OpenCode Manager');const posts=fx.claudePosts.length,intents=fx.intentPosts.length;
+      await tap(move);await until(()=>fx.claudePosts.length>posts,'the moved Send');await settle();await sleep(80);
+      record('an older OpenCode Manager to a Claude current: the host Send, once, nothing to OpenCode',fx.claudePosts.at(-1).executionId===CURRENT.executionId&&fx.claudePosts.at(-1).submitted==='from an OpenCode Manager'&&fx.intentPosts.length===intents);
+      await until(()=>box.value==='','the draft clearing');
+      fx.ocRows.push(OC_NEWEST);await api.loadManagers();await sleep(60);
+      record('a newer OpenCode Manager makes a Claude Manager older, across backends ['+line.textContent+']',shown()&&line.textContent==='Send goes to 301. The current Manager is 302.');
+      await edit('to an OpenCode Manager');const claude=fx.claudePosts.length,sends=fx.sendPosts.length;
+      await tap(move);await until(()=>fx.sendPosts.length>sends,'the OpenCode Send');await settle();await sleep(120);
+      const sent=fx.ops.get(fx.sendPosts.at(-1).operationId);
+      record('an older Claude Manager to an OpenCode current: its journalled intent and one execute, nothing to the host',fx.sendPosts.length===sends+1&&sent.intent.submitted==='to an OpenCode Manager'&&
+        sent.intent.target.sessionId===OC_NEWEST.id&&fx.claudePosts.length===claude&&api.state.target?.sessionId===OC_NEWEST.id);
+      await until(()=>box.value==='','the OpenCode draft clearing');
+      await select(OC_OLDER);await edit('delivered to the older OpenCode Manager');el('send').click();await until(()=>box.value==='','the OpenCode Send');await settle();await sleep(80);
+      record('just-sent text from the OpenCode journal is offered too ['+note.textContent+']',move.textContent==='Send it to 302 too'&&note.textContent.includes('delivered to the older OpenCode'));
+    });
+
+    record('no page errors, no confirmation, and every request went to an inert fixture route ['+fx.errors.concat(fx.unknown).join('; ')+']',!fx.errors.length&&!fx.unknown.length&&fx.confirms===0&&fx.requests.every(([u])=>u.startsWith('/api/')));
+  }catch(e){record(e.stack||e.message,false);}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>

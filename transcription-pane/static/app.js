@@ -39,6 +39,8 @@ const K = {
   claudeLaunch: 'pane_claude_launch_v1',
   managerTarget: 'pane_manager_target_v1',
   managerDraft: 'pane_manager_draft_v1',
+  // The Sends the older-Manager banner already carried across (older-manager.js movedStore).
+  olderMoved: 'pane_older_moved_v1',
   // A bad journal's export-and-clear: the exported copy (when it fits) and the recorded disposition.
   claudeJournalQuarantine: 'pane_claude_journal_quarantine_v1',
   claudeJournalDisposition: 'pane_claude_journal_disposition_v1',
@@ -74,6 +76,11 @@ const PARTS = [
 const PROMPT_PARTS = [...PARTS, ...READ_ALOUD_PARTS];
 
 const $ = (id) => document.getElementById(id);
+// A reply view or an Edit Note window keeps the focus, and with it the dictation: over this page, or a session's note in the sessions frame.
+function windowOverBox() {
+  if (globalThis.opcReply?.isOpen?.() || globalThis.opcNoteEditor?.isOpen?.()) return true;
+  try { return !!$('claude-sessions-frame')?.contentWindow?.opcNoteEditor?.isOpen?.(); } catch (_) { return false; }
+}
 const ls = {
   get: (k, d = null) => { const v = localStorage.getItem(k); return v === null ? d : v; },
   set: (k, v) => localStorage.setItem(k, v),
@@ -227,6 +234,7 @@ const state = {
   claudeSends: new Map(), claudeControls: new Map(), claudeRecovering: false, claudePendingSelection: null,
   claudeLaunch: null, claudeReconnectRefusal: null,
   ocManagerTarget: null, ocManager: null, ocManagerCatalog: null, ocManagerObserving: false, ocManagerError: null,
+  managerMove: null,
 };
 // Several drafts (drafts.js, mounted by wire()): the box shows the active one; each Refine and Send keeps the draft it
 // started on. null without drafts.js (the offline fixtures, an older page): one box, exactly as before.
@@ -933,9 +941,101 @@ function paintSendCue() {
 }
 function sendCueDelivered() { sendCueFor()?.delivered(); }
 
+// ---------------------------------------------------------------- The banner on an older Manager (older-manager.js)
+// The sessions frame answers for the current Manager: Programs' own order, across both backends.
+function currentManagerFrame() {
+  try { return $('claude-sessions-frame')?.contentWindow?.opcCurrentManager || null; } catch (_) { return null; }
+}
+let lastCurrentManager = null, olderMovedSends = null;
+function olderMoved() {
+  return olderMovedSends ||= opcOlderManager.movedStore(() => ls.get(K.olderMoved), value => ls.set(K.olderMoved, value));
+}
+// This Manager's newest Send from this page, from the Send journals themselves: delivered, or not yet; {id, text, at, delivered}.
+function justSentTo(oc, t) {
+  if (oc) {
+    const api = openCodeManagerApi(), r = api.entries('send', oc).at(-1);
+    return r ? {id: r.operationId, text: r.intent.submitted, at: r.createdAt, delivered: !r.releasedAt && api.acknowledged(r)} : null;
+  }
+  rememberClaudeJournals();
+  const op = [...state.claudeSends.values()].filter(x => x?.target?.executionId === t.executionId).sort((a, b) => (b.at || 0) - (a.at || 0))[0];
+  return op ? {id: op.messageUuid, text: op.submitted, at: op.at, delivered: !op.refused && !op.released && !op.receipt?.cancelled && !!(op.acknowledged || op.receipt?.completed)} : null;
+}
+// @beacon[
+//   id=opc-pane@olderManagerView,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The older-Manager banner's facts, read only: it follows Send's own validated target (a live or reconnectable Claude Manager, or an OpenCode Manager), never the conversation on screen, so a ★ view-only open, a worker on screen, an ended Manager, 📦 History and the legacy CodeNomad surface get none. The current Manager comes from the sessions frame; Programs on 📦 History keeps the last word, without the move. Nothing is offered while a Send, Refine, control or selection is on its way; just-sent text comes from the Send journals and only with drafts, where a stopped Send keeps it.,
+// ]
+function olderManagerView() {
+  const lib = globalThis.opcOlderManager, oc = state.ocManagerTarget, t = state.claudeTarget;
+  if (!lib || state.backend !== 'claude' || (!oc && !isClaudeManager() && !reconnectableManager())) return null;
+  const read = currentManagerFrame()?.read(oc ? {sessionId: oc.sessionId} : {executionId: t.executionId}) || null;
+  if (read) lastCurrentManager = read;
+  const info = read || (lastCurrentManager && {...lastCurrentManager, sendable: false, targetNames: null});
+  const verdict = info && lib.judge(managerOrder(), info.targetNames || [oc ? state.ocManager?.title : t.title], info.names);
+  if (!verdict) return null;
+  const active = drafts ? drafts.activeId() : null, draft = $('transcript').value;
+  let unresolved = true, sent = null;
+  try {
+    unresolved = !!(oc ? openCodeManagerApi().pending(oc) : pendingConversationSend(t));
+    if (drafts && !draft.trim()) sent = justSentTo(oc, t);
+  } catch (_) { /* an unreadable journal offers nothing; its own warning stands */ }
+  const busy = unresolved || !!(state.sending || state.refineAbort || jobs.size || state.claudeControlSending || state.targetValidationAbort || state.claudePendingSelection || drafts?.live(active)?.mark === 'sending');
+  return {verdict, info, choice: lib.offer({draft, busy, sent, moved: olderMoved()})};
+}
+function renderOlderManager() {
+  const lib = globalThis.opcOlderManager, node = $('older-manager');
+  if (!lib || !node) return;
+  // Under this width the full names take more lines than the warning is worth; the numbers say it.
+  const compact = ($('dictation-area')?.clientWidth || 0) < 420;
+  if (state.managerMove) { lib.paint(node, lib.words(state.managerMove, null, {compact, moving: true})); return; }
+  const view = olderManagerView();
+  lib.paint(node, view && lib.words(view.verdict, view.info.sendable ? view.choice : null, {compact}));
+}
+const MANAGER_MOVE_MS = 20000;  // past the frame's own target action: its 1.5 s discovery and 13 s ACK wait
+async function currentManagerSelected(info) {
+  const end = Date.now() + MANAGER_MOVE_MS;
+  const there = () => !state.targetValidationAbort && !state.claudePendingSelection && (info.backend === 'opencode' ? state.ocManagerTarget?.sessionId === info.id :
+    !state.ocManagerTarget && state.claudeTarget?.executionId === info.id && (isClaudeManager() || reconnectableManager()));
+  while (!there()) {
+    if (Date.now() >= end) throw new Error('its selection did not finish');
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+}
+// @beacon[
+//   id=opc-pane@moveToCurrentManager,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The older-Manager banner's one tap: selects the current Manager through its row's own path (the sessions frame's openCurrentManager), revoking the older target at once so no Send lands there meanwhile, waits for the editor's validated target, then the ordinary send() of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, and any stop keeps the words and says so. It undoes nothing the older Manager already received.,
+// ]
+async function moveToCurrentManager() {
+  const view = state.managerMove ? null : olderManagerView();
+  if (!view?.choice || !view.info.sendable) return;
+  const {choice, info, verdict} = view;
+  let id = drafts ? drafts.activeId() : null, staged = null;
+  state.managerMove = verdict; renderOlderManager();
+  try {
+    if (choice.kind === 'sent') { staged = drafts.stage(choice.text); id = staged.id; olderMoved().add(choice.id); }
+    const text = choice.kind === 'go' ? null : draftText(id);
+    if (!currentManagerFrame()?.open(info.id)) throw new Error('it could not be opened');
+    revokeManagerAuthority();
+    await currentManagerSelected(info);
+    if (choice.kind === 'go') return;
+    if (draftText(id) !== text) throw new Error('the text changed while moving');
+    await send(id);
+  } catch (e) {
+    if (staged) drafts.mark(staged.id, 'failed', 'Not sent: ' + e.message);
+    status('Not moved to Manager-Session-' + verdict.current + ': ' + e.message + ' · your words are kept', 'err');
+  } finally {
+    state.managerMove = null; renderOlderManager();
+    if (!globalThis.opcReply?.isOpen?.()) $('transcript').focus({preventScroll: true});
+  }
+}
+
 function renderTarget() {
   const native = state.backend === 'claude';
   paintSendCue();
+  if (globalThis.opcOlderManager) renderOlderManager();
   renderClaudeLayout(native);
   $('backend-select').value = native ? 'claude' : 'opencode';
   $('target-select').disabled = native;
@@ -1420,7 +1520,7 @@ async function refine(mode, passage) {
       let draftSaved = true;
       if (here()) {
         box.value = next; draftChanged();
-        if (!globalThis.opcReply?.isOpen?.()) box.focus({ preventScroll: true });  // a reply view over the box keeps its own focus, and the dictation
+        if (!windowOverBox()) box.focus({ preventScroll: true });  // a reply view or Edit Note window over the box keeps its own focus, and the dictation
         box.setSelectionRange(a, a + cleaned.length);
         draftSaved = saveDraft();
       } else try { drafts.setText(id, next); } catch (_) { draftSaved = false; }
@@ -1709,17 +1809,20 @@ function nm(id) {
 //   id=opc-pane@wireNewManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Wires the existing New Manager form in the same-origin sessions frame, including native Claude or catalog-backed OpenCode runtime/model/persona choices, ↳ Sub-session and the default first messages; launch and target adoption stay in the editor.,
+//   comment=Wires the existing New Manager form in the same-origin sessions frame, including native Claude or catalog-backed OpenCode runtime/model/persona choices, ↳ Sub-session, the default first messages and the conversation top row's compact ＋ and ↳ (the same openers, with the box under that row); launch and target adoption stay in the editor.,
 // ]
 function wireNewManager() {
   const button = nm('claude-new-manager'); if (!button || button.dataset?.wired === '1') return;
   if (button.dataset) button.dataset.wired = '1';
   button.onclick = () => void openNewManager();
   if (nm('claude-new-launch')) nm('claude-new-launch').onclick = () => void launchNewManager();
-  if (nm('claude-new-cancel')) nm('claude-new-cancel').onclick = () => { nm('claude-new-manager-form').hidden = true; };
+  if (nm('claude-new-cancel')) nm('claude-new-cancel').onclick = () => closeNewBox('claude-new-manager-form');
   if (nm('claude-new-sub')) nm('claude-new-sub').onclick = () => void openNewSub();
   if (nm('claude-new-sub-send')) nm('claude-new-sub-send').onclick = () => void launchNewSub();
-  if (nm('claude-new-sub-cancel')) nm('claude-new-sub-cancel').onclick = () => { nm('claude-new-sub-form').hidden = true; };
+  if (nm('claude-new-sub-cancel')) nm('claude-new-sub-cancel').onclick = () => closeNewBox('claude-new-sub-form');
+  if (nm('history-new-manager')) nm('history-new-manager').onclick = () => newBoxHere('claude-new-manager-form', openNewManager);
+  if (nm('history-new-sub')) nm('history-new-sub').onclick = () => newBoxHere('claude-new-sub-form', openNewSub);
+  if (nm('claude-new-status')) nm('claude-new-status').onclick = newStatusDone;
   if (nm('claude-first-save')) nm('claude-first-save').onclick = () => void saveFirstMessages(false);
   if (nm('claude-first-restore')) nm('claude-first-restore').onclick = () => void saveFirstMessages(true);
   if (nm('manager-new-runtime')) nm('manager-new-runtime').onchange = () => void newManagerRuntime();
@@ -1731,6 +1834,20 @@ function wireNewManager() {
 function newManagerStatus(text, error = false) {
   const node = nm('claude-new-status'); if (!node) return;
   node.textContent = text || ''; if (node.dataset) node.dataset.state = error ? 'error' : 'info';
+}
+// Under the conversation's top row the box's status line lasts until its work is done (Close, the launch adopted, or its
+// own ✕); nothing else would clear it from over the conversation. In Programs it stays, as ever.
+function newStatusDone() {
+  if (nm('history-new-slot')?.contains?.(nm('claude-new-status'))) newManagerStatus('');
+}
+function closeNewBox(formId) {
+  nm(formId).hidden = true;
+  newStatusDone();
+}
+// The top row's ＋ and ↳: Programs' own opener with the box under the row; a second click on the one open there closes it.
+function newBoxHere(formId, open) {
+  const form = nm(formId);
+  if (!form?.hidden && nm('history-new-slot')?.contains?.(form)) closeNewBox(formId); else void open(true);
 }
 function saveLaunch(launch) {
   try { if (launch) ls.set(K.claudeLaunch, JSON.stringify({uuid:launch.uuid,name:launch.name,started:launch.started,phase:launch.phase,
@@ -1753,22 +1870,30 @@ function notifySessions(message) {
 function renderNewManager() {
   const row = nm('claude-new-manager-row'); if (!row) return;
   row.hidden = state.backend !== 'claude';
+  if (nm('history-new')) nm('history-new').hidden = row.hidden;
+  for (const id of ['history-new-manager','history-new-sub']) if (nm(id)) nm(id).disabled = state.claudeLaunch?.phase === 'launching';
   const launching = nm('manager-new-runtime')?.value === 'opencode' ? state.ocLaunching : state.claudeLaunch?.phase === 'launching';
   if (nm('claude-new-manager')) nm('claude-new-manager').disabled = state.claudeLaunch?.phase === 'launching';
   if (nm('claude-new-launch')) nm('claude-new-launch').disabled = launching || !!state.sending || !!state.refineAbort;
   if (nm('claude-new-sub')) nm('claude-new-sub').disabled = state.claudeLaunch?.phase === 'launching';
   if (nm('claude-new-sub-send')) nm('claude-new-sub-send').disabled = launching || !!state.sending || !!state.refineAbort;
 }
-// ＋ New Manager and ↳ Sub-session share ONE set of runtime/model/thinking controls (#manager-new-choices): it moves
-// into the box being opened, so a sub-session offers exactly New Manager's choices. One box is open at a time.
-function placeManagerChoices(slotId) {
-  const choices = nm('manager-new-choices'), slot = nm(slotId);
-  if (choices && typeof slot?.appendChild === 'function' && choices.parentNode !== slot) slot.appendChild(choices);
+// @beacon[
+//   id=opc-pane@placeNewBox,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=The one New Manager box is moved, never copied: #claude-new-box (both forms and the status line) goes to the Programs header, or under the conversation's top row when opened from there (here), and ＋ New Manager and ↳ Sub-session's ONE set of runtime/model/thinking controls goes into the form being opened, so a sub-session offers exactly New Manager's choices. Every id, handler and draft travels with it; one box is open at a time, and opening from either place fetches it, so it is never left in a hidden pane.,
+// ]
+function placeNewBox(choicesSlot, here = false) {
+  for (const [id, slotId] of [['claude-new-box', here ? 'history-new-slot' : 'claude-new-manager-row'], ['manager-new-choices', choicesSlot]]) {
+    const node = nm(id), slot = nm(slotId);
+    if (node && typeof slot?.appendChild === 'function' && node.parentNode !== slot) slot.appendChild(node);
+  }
 }
-async function openNewManager() {
+async function openNewManager(here = false) {
   const form = nm('claude-new-manager-form'); if (!form || state.backend !== 'claude') return;
   if (nm('claude-new-sub-form')) nm('claude-new-sub-form').hidden = true;
-  placeManagerChoices('claude-new-choices-slot');
+  placeNewBox('claude-new-choices-slot', here);
   form.hidden = false;
   const busy = isClaudeManager() && state.claudeManager?.liveState ? claudeBusy(state.claudeManager.liveState) : '';
   newManagerStatus(busy ? 'Note: '+state.claudeTarget.title+' is busy ('+busy+'). It keeps running; the new Manager is a separate conversation.' :
@@ -1835,7 +1960,7 @@ async function launchOpenCodeManager(given={}) {
 //   id=opc-pane@adoptOpenCodeLaunch,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Query-only desktop OpenCode launch recovery adopts the exact created session if no newer selection won, including across reloads; never repeats create. Failed or superseded launches hand their saved opening to a draft, while adoption hands it to the one Send route.,
+//   comment=Query-only desktop OpenCode launch recovery adopts the exact created session if no newer selection won, including across reloads; never repeats create. Failed or superseded launches hand their saved opening to a draft, while adoption hands it to the one Send route. Under the conversation's top row the launch's status line goes once adopted.,
 // ]
 async function adoptOpenCodeLaunch(given=null) {
   if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
@@ -1860,6 +1985,7 @@ async function adoptOpenCodeLaunch(given=null) {
     api.save({...record,adopted:true});
     if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden=true;
     notifySessions({type:'browse-opencode',sessionId:record.nativeId});
+    newStatusDone();
     const opening=typeof record.opening === 'string' && record.opening.trim() ? record.opening : null;
     status('OpenCode Manager '+record.intent.name+' created and selected · '+(opening ? 'sending its first message' : 'no opening turn')+'; your draft is kept','ok');
     if (opening) void sendOpeningOpenCode(record.nativeId,opening);
@@ -1958,15 +2084,15 @@ async function newManagerOpening(name) {
 //   id=opc-pane@openNewSub,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices.,
+//   comment=↳ Sub-session: names the next sub-session of the newest primary in the sidebar's Manager Sessions (manager-order.js nextSub) and opens its first-message box, the saved default with number and letter filled in and room for the reason, under ＋ New Manager's own runtime/model/thinking controls (moved into the box; default Native Claude, so a crisis sub-session can be OpenCode/GPT with the Claude host down); reopening keeps Dan's text and choices. here = opened from the conversation's top row, the box under that row (placeNewBox).,
 // ]
-async function openNewSub() {
+async function openNewSub(here = false) {
   const form = nm('claude-new-sub-form'); if (!form || state.backend !== 'claude') return;
   let names = [];
   try { names = $('claude-sessions-frame')?.contentWindow?.opcSidebar?.managerNames?.() || []; } catch (_) { /* no list yet */ }
   const next = managerOrder()?.nextSub?.(names);
   if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
-  placeManagerChoices('claude-new-sub-choices-slot');
+  placeNewBox('claude-new-sub-choices-slot', here);
   form.hidden = false;
   if (!next) {
     nm('claude-new-sub-title').textContent = 'New sub-session'; form.dataset.name = '';
@@ -2073,7 +2199,7 @@ async function launchedManagerRow(uuid) {
 //   id=opc-pane@adoptLaunchedManager,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Selects a pane-launched Manager once its row is ready through ordinary target validation, then hands its opening to the one journaled Send before clearing the launch; missing or failed rows hand the text back to a Sendable draft, as does Dan choosing another Manager first.,
+//   comment=Selects a pane-launched Manager once its row is ready through ordinary target validation and shows it in the conversation pane (browse-session), then hands its opening to the one journaled Send before clearing the launch; missing or failed rows hand the text back to a Sendable draft, as does Dan choosing another Manager first. Under the conversation's top row the launch's status line goes once adopted.,
 // ]
 async function adoptLaunchedManager() {
   const launch = state.claudeLaunch;
@@ -2109,6 +2235,7 @@ async function adoptLaunchedManager() {
     if (nm('claude-new-manager-form')) nm('claude-new-manager-form').hidden = true;
     if (nm('claude-new-name')) nm('claude-new-name').value = '';
     notifySessions({type:'browse-session', uuid:launch.uuid});
+    newStatusDone();
     if (launch.opening) {
       if (state.claudeTarget?.uuid === launch.uuid) void sendOpening(state.claudeTarget, launch.opening);
       else openingNotSent(launch.opening, 'you chose another Manager first');
@@ -2924,7 +3051,7 @@ async function send(which) {
     setTimeout(() => refreshContext(false), 1500);
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
-  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!globalThis.opcReply?.isOpen?.()) box.focus(); }
+  } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!windowOverBox()) box.focus(); }
 }
 
 // @beacon[
@@ -3136,6 +3263,7 @@ function wire() {
       if (box.value !== d.text) { box.value = d.text; draftChanged(); saveDraft(); }
       opcDrafts.mount($('drafts'), drafts, {pick: switchDraft, add: () => switchDraft(null), act: (kind, id) => void draftAction(kind, id)});
       drafts.onChange(what => { if (what === 'sync' && drafts.activeId() !== shownDraft) showActiveDraft(); else paintDraftBox(); });
+      drafts.onChange(renderOlderManager);
       globalThis.addEventListener?.('storage', e => drafts?.sync(e));
       paintDraftBox();
     } catch (e) { drafts = null; $('drafts').hidden = true; status('drafts unavailable (' + e.message + '); the box keeps one draft as before', 'err'); }
@@ -3155,9 +3283,10 @@ function wire() {
     },
     focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));
-  box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); });
+  box.addEventListener('input', () => { draftChanged(); clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 400); renderOlderManager(); });
   $('refine-btn').onclick = refine;
   $('send-btn').onclick = send;
+  if ($('older-manager-move')) $('older-manager-move').onclick = () => void moveToCurrentManager();
   if ($('refine-send-btn')) {
     $('refine-send-btn').onclick = () => state.refineAbort ? refineAndSend() : setRasMenu($('ras-menu').hidden);
     for (const [id, passage] of [['ras-refine', 'refine'], ['ras-break', 'break']])
@@ -3271,6 +3400,7 @@ recheckClaudeSettings = paneActivity('control', recheckClaudeSettings);
 launchNewManager = paneActivity('launch', launchNewManager);
 sendOpening = paneActivity('send', sendOpening);
 sendOpeningOpenCode = paneActivity('send', sendOpeningOpenCode);
+moveToCurrentManager = paneActivity('send', moveToCurrentManager);
 resolveClaudeIncident = paneActivity('resolve', resolveClaudeIncident);
 
 async function main() {

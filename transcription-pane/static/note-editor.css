@@ -1,7 +1,8 @@
 /* The Edit Note window (note-editor.js): created on document.body when it opens, removed when it closes, so it never sits
    hidden over the page. Desktop: a large panel over a dim backdrop. Phone (/m, data-layout="sheet"): the whole visible
    screen, on the same --m-viewport-top / --m-viewport-height m.js keeps above the keyboard for the ★ sheet and the
-   maximized text box, so the box and its buttons stay above the keyboard while it is up. */
+   maximized text box, so the box and its buttons stay above the keyboard while it is up. The reply view wears the same
+   layer and panel; a window on a message shows it (.opc-msg, below). */
 body.opc-note-open { overflow: hidden; }
 .opc-note-editor { position: fixed; inset: 0; z-index: 92; display: flex; align-items: flex-start; justify-content: center; padding: 5vh 24px 24px;
   background: rgba(0,0,0,.55); color: var(--text, #e4e8ef); font: 15px/1.45 system-ui, -apple-system, sans-serif; }
@@ -71,6 +72,58 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-picker-actions { flex: none; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 6px; }
 .opc-note-picker-ok { border-color: #8a6fd1; background: #33295a; font-weight: 650; }
 
+/* The message in view (note-editor.js messageView), in both windows. Desktop: the page's whole size, the message beside the working side at a
+   fixed 55/45 (the box needs less width than the reading does, and no divider earns its place in a window this large), one above the other on
+   a narrow window. The box's sheets lie over the working side alone, so he picks blocks with the message in sight. It reads as the conversation
+   reads (sessions.css .event-prose, m.css .m-prose); `contain` keeps a long message's layout out of what he dictates beside it. */
+.opc-note-editor[data-message]:not([data-layout="sheet"]) { padding: 2.5vh 16px; }
+.opc-note-editor[data-message]:not([data-layout="sheet"]) .opc-note-panel { flex-direction: row; gap: 14px; width: min(1560px, 100%); height: min(95vh, 1240px); }
+.opc-note-editor[data-message]:not([data-layout="sheet"]) .opc-msg { flex: 11 1 0; }
+.opc-note-work { position: relative; flex: 9 1 0; display: flex; flex-direction: column; gap: 8px; min-width: 0; min-height: 0; }
+/* The sheets reach just past the column, over the focused box's ring. */
+.opc-note-work > .opc-note-picker { inset: -3px; padding: 3px; }
+@media (max-width: 860px) {
+  .opc-note-editor[data-message]:not([data-layout="sheet"]) .opc-note-panel { flex-direction: column; gap: 8px; }
+  .opc-note-editor[data-message]:not([data-layout="sheet"]) .opc-msg { flex: 3 1 0; min-height: 96px; }
+  .opc-note-work { flex: 7 1 0; }
+  .opc-note-editor[data-message]:not([data-layout="sheet"]) .opc-note-text { min-height: 5em; }
+}
+.opc-msg { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; border: 1px solid var(--line, #3a4352); border-radius: 8px; background: #0e1219; overflow: hidden; }
+.opc-msg-body { flex: 1 1 auto; display: flex; flex-direction: column; min-height: 0; box-sizing: border-box; padding: 10px 12px 0; overflow: hidden auto; overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch; contain: content; font: 15px/1.5 system-ui, -apple-system, sans-serif; color: var(--text, #e4e8ef); cursor: default; }
+/* One pixel taller than the view at the least, so a finger on a short message scrolls here and never pans the page. */
+.opc-msg-content { flex: 1 0 calc(100% + 1px); box-sizing: border-box; min-width: 0; padding-bottom: 10px; overflow-wrap: anywhere; }
+/* A fade at the bottom edge while more is below; in flow, so at the end it sits under the last line. */
+.opc-msg-body::after { content: ''; position: sticky; bottom: 0; flex: none; display: block; height: 14px; margin: -14px -12px 0; background: linear-gradient(transparent, #0e1219); pointer-events: none; }
+.opc-msg-lead[hidden], .opc-msg-said[hidden] { display: none; }
+.opc-msg-said { margin: 0 0 8px; font-size: 13px; line-height: 1.4; color: #e9c479; }
+.opc-msg[data-state="reading"] .opc-msg-text { color: var(--text-dim, #8b93a1); }
+.opc-msg-text { white-space: pre-wrap; }
+.opc-msg-text[data-rendering="markdown"] { white-space: normal; }
+.opc-msg-text[data-rendering="call"] { font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.opc-msg-text > :first-child { margin-top: 0; }
+.opc-msg-text > :last-child { margin-bottom: 0; }
+.opc-msg-text p { margin: .6em 0; }
+.opc-msg-text :is(h1, h2, h3, h4, h5, h6) { margin: 1em 0 .4em; line-height: 1.25; }
+.opc-msg-text h1 { font-size: 1.35em; }
+.opc-msg-text h2 { font-size: 1.2em; }
+.opc-msg-text h3 { font-size: 1.08em; }
+.opc-msg-text h4 { font-size: 1em; }
+.opc-msg-text :is(ul, ol) { padding-left: 1.6em; }
+.opc-msg-text blockquote { margin: .7em 0; padding: .1em .85em; border-left: 3px solid #8392aa; color: #cad8ee; }
+.opc-msg-text blockquote > :is(h1, h2, h3, h4, h5, h6):first-child { margin-top: .2em; }
+.opc-msg-text code { padding: .1em .3em; border-radius: 3px; background: #1b2230; font: .9em/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.opc-msg-text pre { max-width: 100%; box-sizing: border-box; overflow: auto; padding: 9px; border: 1px solid var(--line, #3a4352); border-radius: 4px; background: #1b2230; white-space: pre; overflow-wrap: normal; }
+.opc-msg-text pre code { padding: 0; background: transparent; }
+.opc-msg-text table { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; margin: .7em 0; overflow-wrap: normal; }
+.opc-msg-text :is(th, td) { min-width: 8ch; padding: 5px 8px; border: 1px solid #627083; }
+.opc-msg-text th { background: #303a4a; font-weight: 650; }
+.opc-msg-text tr:nth-child(even) { background: #1b2230; }
+.opc-msg-text hr { border: 0; border-top: 1px solid #627083; margin: .9em 0; }
+.opc-msg-text a { color: #9ac3ff; text-decoration: underline; }
+/* A ★ entry's ↩, lit while that turn has a reply waiting. */
+.opc-stars-reply[data-waiting="true"] { color: #ffd75e; }
+
 /* A note over the page from the window's background Refine & Save (note-editor.js notify): at the top of the visible screen
    (the phone's --m-viewport-top), over an open window too. An error stays until its ×; Open brings that note back. */
 .opc-note-toasts { position: fixed; z-index: 96; top: calc(var(--m-viewport-top, 0px) + max(8px, env(safe-area-inset-top))); left: 50%; transform: translateX(-50%);
@@ -100,6 +153,35 @@ body.opc-note-open { overflow: hidden; }
 .opc-note-editor[data-layout="sheet"] .opc-note-text { font-size: 17px; }
 .opc-note-editor[data-layout="sheet"] .opc-note-button { min-height: 40px; padding: 6px 12px; font-size: 15px; }
 body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel { padding-bottom: 6px; }
+
+/* The phone with the message in view: it shares the room above the buttons with the box, 4 to 5, and the box never goes under about two lines, so he
+   always sees what he is dictating; on a very short screen the view gives way first. With the keyboard up what is only a label goes (the where line;
+   the Edit Note title, which holds no control, unless it is showing the count). ⤢ (.opc-msg-grow: it floats, so it costs no row, and the text wraps
+   round it) gives the view everything but the box's last two lines, the action row, the reply's ✕ and ? and any pills, one tap there and back; the box stays and keeps its focus. */
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] { gap: 6px; }
+.opc-note-editor[data-layout="sheet"] .opc-msg { flex: 4 1 0; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-text { flex: 5 1 0; min-height: 4.4em; padding: 8px 10px; }
+.opc-note-editor[data-layout="sheet"] .opc-msg-body { padding: 7px 10px 0; line-height: 1.42; }
+.opc-note-editor[data-layout="sheet"] .opc-msg-body::after { margin: -14px -10px 0; }
+.opc-note-editor[data-layout="sheet"] .opc-msg-content::before { content: ''; float: right; width: 40px; height: 30px; }
+.opc-note-editor[data-layout="sheet"] .opc-msg-grow { position: absolute; z-index: 1; top: 3px; right: 3px; min-width: 40px; min-height: 36px; padding: 0; border-color: var(--line, #3a4352);
+  background: rgba(32, 40, 55, .88); font-size: 18px; line-height: 1; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] :is(.opc-note-tools, .opc-note-end) { gap: 4px; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-actions { gap: 4px 6px; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-actions .opc-note-button { padding: 6px 9px; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-where { display: none; }
+/* The status line takes one line (an error always shows whole, and its words come back in full with the keyboard down); Delete note is its 🗑, so the action row stays one. */
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-status:not([data-error="true"]) { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-actions .opc-note-button { padding: 6px 7px; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-delete { margin-left: 0; padding: 0; min-width: 38px; font-size: 0; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message] .opc-note-delete::before { content: '🗑'; font-size: 16px; }
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"]:not(.opc-reply) .opc-note-panel[data-message] .opc-note-top:has(.opc-note-count:empty) { display: none; }
+/* With the keyboard up nothing in it may take a selection, and with it the focus, from the box. */
+body[data-keyboard="true"] .opc-note-editor[data-layout="sheet"] .opc-msg-body { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message="large"] .opc-msg { flex: 1 1 0; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message="large"] .opc-note-text { flex: 0 0 4.4em; }
+.opc-note-editor[data-layout="sheet"] .opc-note-panel[data-message="large"] > :is(.opc-note-where, .opc-note-writer, .opc-note-restored) { display: none; }
+.opc-note-editor[data-layout="sheet"]:not(.opc-reply) .opc-note-panel[data-message="large"] > .opc-note-top { display: none; }
 
 /* Notes as Markdown (item-stars.js renderNote), wherever a note is shown whole: the conversation's note lines, the ★ list
    and the session-note block on Programs rows, desktop and phone. The note keeps its own yellow and size; a heading is

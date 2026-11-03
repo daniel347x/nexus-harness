@@ -79,16 +79,69 @@
     const cardOf=(v,key)=>rcards(v).find(c=>c.dataset.key===key)||null;
     const act=(card,name)=>card?.querySelector('[data-act="'+name+'"]')||null;
     const handles=v=>v.hist.state.entries.map(e=>e.handle).join();
+    const showKey=v=>'pane_view_roots_show_v1:'+v.d.documentElement.dataset.viewEmbed;
+    const onlySaved=v=>!v.g('roots-panel').hidden&&v.g('roots-title').textContent.startsWith('★ Saved views')&&
+      v.g('roots-show').querySelector('[data-show="saved"]').getAttribute('aria-pressed')==='true';
+    const hit=v=>{const b=v.g('saved-open'),r=b.getBoundingClientRect();return b.contains(v.d.elementFromPoint(r.x+r.width/2,r.y+r.height/2));};
+    const doorChecks=async(v,embed)=>{
+      const {g,hist,w,d}=v,pressed=(id,on)=>g(id).getAttribute('aria-expanded')===String(on);
+      hist.saved.show('all');hist.closeRoots();
+      g('saved-open').click();
+      check(embed+': the header ★ opens the existing panel on Saved, lights only ★ and leaves the remembered All alone; its hit target stays reachable',
+        onlySaved(v)&&pressed('saved-open',true)&&pressed('roots-open',false)&&w.localStorage.getItem(showKey(v))==='all'&&hit(v));
+      g('saved-open').click();
+      check(embed+': a second ★ press closes it and neither door is lit',g('roots-panel').hidden&&pressed('saved-open',false)&&pressed('roots-open',false));
+      hist.openRoots();
+      check(embed+': Recent roots still opens on its remembered All, lit alone',!onlySaved(v)&&pressed('roots-open',true)&&pressed('saved-open',false));
+      g('roots-filter').value='no such view';g('roots-filter').dispatchEvent(new w.Event('input'));
+      g('saved-open').click();
+      check(embed+': ★ with Recent roots already open switches to Saved rather than closing, and drops the old filter without remembering Saved',
+        onlySaved(v)&&g('roots-filter').value===''&&w.localStorage.getItem(showKey(v))==='all'&&hit(v));
+      hist.closeRoots();g('menu-open').click();
+      g('menu-roots').focus();g('menu-roots').dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowDown',bubbles:true}));
+      check(embed+': Saved views is the labelled menuitem right after Recent roots, joined by Up/Down',
+        g('menu-roots').nextElementSibling===g('menu-saved')&&g('menu-saved').getAttribute('role')==='menuitem'&&
+        g('menu-saved').querySelector('.g-menu-label').textContent==='Saved views'&&d.activeElement===g('menu-saved'));
+      g('menu-saved').click();
+      check(embed+': ⋯ → Saved views closes the menu and lands on Saved without changing remembered All',g('menu').hidden&&onlySaved(v)&&w.localStorage.getItem(showKey(v))==='all');
+      hist.closeRoots();g('menu-open').click();g('menu-roots').click();
+      check(embed+': ⋯ → Recent roots still lands on the remembered All',!g('roots-panel').hidden&&!onlySaved(v)&&pressed('roots-open',true));
+      g('roots-show').querySelector('[data-show="saved"]').click();hist.closeRoots();hist.openRoots();
+      check(embed+': explicitly choosing Saved in the switch still remembers it for Recent roots, with ★ (not 🕘) lit',
+        onlySaved(v)&&w.localStorage.getItem(showKey(v))==='saved'&&pressed('saved-open',true)&&pressed('roots-open',false));
+      g('saved-open').click();g('saved-open').click();g('roots-show').querySelector('[data-show="all"]').click();hist.closeRoots();hist.openRoots();
+      check(embed+': the switch inside a direct Saved opening also remembers All for the next Recent roots opening',
+        !onlySaved(v)&&w.localStorage.getItem(showKey(v))==='all'&&pressed('roots-open',true));
+      hist.closeRoots();
+      for(const glare of [false,true]){
+        d.documentElement.dataset.glare=glare?'on':'off';
+        const ids=['back','now','fwd','saved-open','menu-open','max'],r=ids.map(id=>g(id).getBoundingClientRect());
+        check(embed+': the header keeps its title and maximize, with a one-tap ★ on one line'+(glare?' in glare':''),
+          r.every((b,i)=>b.height>0&&Math.abs(b.top-r[0].top)<2&&(!i||b.left>=r[i-1].right-1))&&
+          r.at(-1).right<=w.innerWidth&&d.documentElement.scrollWidth<=w.innerWidth+1&&
+          (embed!=='phone'||r.every(b=>b.width>=44&&b.height>=44)&&r[1].width>=130&&g('now-title').clientWidth>=108));
+      }
+      d.documentElement.dataset.glare='off';g('max').click();g('saved-open').click();
+      check(embed+': ★ stays available and opens Saved while maximized, with the header target reachable',d.documentElement.dataset.viewMax==='true'&&onlySaved(v)&&hit(v));
+      g('saved-open').click();g('max').click();
+    };
     const A='node:ap:ROOTAA',VA='view:'+A,R0='node:ap:ROOT00',R1='node:ap:ROOT01';
     const P=await load('phone'),{hist,g,api}=P;
     check('the phone\'s View reads the saved views at start (one GET, no query) and offers nothing yet: no root, ⋯\'s Save this view hidden',
       fx.saved.log.length===1&&fx.saved.log[0].method==='GET'&&!fx.saved.log[0].rev&&P.saved.available&&g('menu-save').hidden&&!hist.root());
+    check('cold start with no recent roots or saved views: the empty View still offers Saved views, beside the conditional Recent roots offer',
+      !g('empty').hidden&&!g('empty-saved').hidden&&g('empty-roots').hidden&&g('empty-roots').nextElementSibling===g('empty-saved'));
+    g('empty-saved').click();
+    check('the empty View\'s Saved views opens the same panel already on Saved, explains an empty list and writes no remembered switch',
+      onlySaved(P)&&g('roots-status').textContent.startsWith('No saved views yet:')&&!P.w.localStorage.getItem(showKey(P)));
+    g('roots-close').click();
     // --- dig into a root, give its Recent-roots card a note, then ★ it
     await api.openHandle('[ap:ROOTAA]','node',{from:'outside',where:'Chat'});await settled(P);
     for(const h of ['[ap:LINKA1]','[ap:LINKB2]']){await api.openFromPage(h,{node:g('doc')});await settled(P);}
     await flushed(P);
     check('dug: A, L1, L2 at 3/3; Recent roots keeps that trail',handles(P)==='[ap:ROOTAA],[ap:LINKA1],[ap:LINKB2]'&&hist.state.cursor===2&&
       fx.roots.db.roots.find(r=>r.key===A)?.entries.length===3);
+    await doorChecks(P,'phone');
     hist.openRoots();await until(()=>!g('roots-panel').hidden&&cardOf(P,A),'Recent roots open');
     hist.startNote(A);hist.outer.editing.text='Recent note: why A mattered';await hist.saveNote();
     await until(()=>cardOf(P,A)&&!cardOf(P,A).querySelector('textarea'),'note saved');
@@ -228,13 +281,23 @@
     act(cardOf(D,R0),'star').click();await until(()=>!fx.saved.entries['view:'+R0],'desktop unstar');
     await P.saved.refresh();
     check('the desktop\'s unstar reaches the phone on its next read (the shared cadence, with rev)',!P.saved.has('view:'+R0)&&P.saved.has(VA)&&fx.saved.log.filter(e=>e.method==='GET').some(e=>e.rev));
+    D.hist.closeRoots();D.g('empty-saved').click();
+    check('the desktop empty View also opens directly on Saved without replacing its remembered Saved choice',onlySaved(D)&&D.w.localStorage.getItem(showKey(D))==='saved');
+    D.hist.closeRoots();await D.api.openHandle('[ap:ROOTAA]');await settled(D);
+    await doorChecks(D,'desktop');
+    // A new page takes the switch, not a direct door's temporary choice.
+    D.g('saved-open').click();
+    const Reload=await load('desktop');Reload.hist.openRoots();
+    check('a reload after a direct Saved opening retains the explicit All choice, never its opening override',
+      !onlySaved(Reload)&&Reload.g('roots-title').textContent.startsWith('Recent roots')&&Reload.w.localStorage.getItem(showKey(Reload))==='all');
     // --- an older pane server (404): no ★, no switch, no ⋯ item; the list shows Recent roots
     fx.saved.status=404;
     const O=await load('phone');
     O.hist.openRoots();await until(()=>!O.g('roots-panel').hidden&&rcards(O).length,'old-server list');
     O.g('menu-open').click();
     check('a pane server without the kind (404): no ★ on the cards, no All ⇄ ★ Saved, no ⋯ Save this view; the list is Recent roots even though ★ Saved was chosen here',
-      !O.d.querySelector('.g-rcard-star')&&O.g('roots-show').hidden&&O.g('menu-save').hidden&&O.g('roots-title').textContent.startsWith('Recent roots')&&!O.saved.available);
+      !O.d.querySelector('.g-rcard-star')&&O.g('roots-show').hidden&&O.g('menu-save').hidden&&O.g('roots-title').textContent.startsWith('Recent roots')&&!O.saved.available&&
+      ['saved-open','menu-saved','empty-saved'].every(id=>O.g(id).hidden));
     O.g('menu-open').click();fx.saved.status=200;
     check('no page error ['+fx.errors.join('; ')+']',!fx.errors.length);
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }

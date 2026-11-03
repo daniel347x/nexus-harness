@@ -26,7 +26,7 @@
     window.openTurn=()=>opcReply.open({star:{key:'${KEY}',ref:'inert'},who:'assistant',speaker:'Manager A',title:'Manager A',text:'First and second topics.'});
     window.typeReply=t=>{const b=document.querySelector('.opc-reply textarea');b.value=t;b.dispatchEvent(new Event('input',{bubbles:true}));};
   `;
-  const [html,appText,...libs]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','opencode-manager.js','drafts.js','note-editor.js','reply.js'].map(read));
+  const [html,appText,...libs]=await Promise.all(['index.html','app.js','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','opencode-manager.js','drafts.js','note-editor.js','reply.js'].map(read));
   const app=appText.replace(/main\(\);\s*$/,'')+`
     window.desktopTarget={schemaVersion:1,backend:'claude',targetRef:'T'.repeat(32),storeRef:'S'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32),uuid:'11111111-1111-4111-8111-111111111111',leafUuid:null,source:'host',scope:'main',title:'Manager A',executionId:'cc-11111111-1111-4111-8111-111111111111',generation:1,role:'Manager',capabilities:{nativeInput:true,controls:true}};
     state.backend='claude';state.claudeTarget=desktopTarget;wire();window.page={state,drafts:()=>drafts,send,refine};
@@ -56,6 +56,14 @@
     check('a reply to a busy Manager: one journalled POST, a steer, the reply\'s whole message',e.probe.posts.length===1&&post.steer===true&&post.submitted.includes('**User says:**\n\nReply words.')&&post.submitted.startsWith('**↩ REPLY TO AN EARLIER MESSAGE.**')&&!!e.w.localStorage.getItem('pane_claude_send_v1'));
     check('the main draft, its selection and its active chip stay as they were',e.main.value==='MAIN DRAFT MUST STAY'&&e.main.selectionStart===5&&e.main.selectionEnd===10&&e.w.page.drafts().active().text==='MAIN DRAFT MUST STAY');
     check('the sent pill vanished, the other stays, the view with it, and nothing went wrong',e.$$('.opc-reply-pill').length===1&&e.probe.errors.length===0);
+    // ---- a draft of his words on the real page: one journalled POST with the draft under the quote, and only what he has seen
+    e=await editor();e.draft('MAIN DRAFT STAYS');e.probe.writer=`${M}\n### First\nFirst summary.\n<<<REPLY-DRAFT>>>\nFirst drafted words.\n${M}\n### Second\nSecond summary.\n<<<REPLY-DRAFT>>>\nSecond drafted words.`;
+    await pills(e);
+    check('two drafted pills: Send counts the one in the box, the other waits under ✎',e.$('.opc-note-save').textContent==='Send · 1'&&e.$$('.opc-reply-pill')[1].querySelector('.dr-mark').textContent==='✎');
+    e.key({key:'F4'});await e.settle();
+    post=e.probe.posts[0];
+    check('F4 sends the draft he has seen, journalled, and the unread one stays',e.probe.posts.length===1&&post.submitted.includes('> ### First\n> First summary.\n\n**User says:**\n\nFirst drafted words.')&&!post.submitted.includes('Second')&&!post.submitted.includes('REPLY-DRAFT')&&e.$$('.opc-reply-pill').length===1&&e.main.value==='MAIN DRAFT STAYS');
+    check('the next draft is in the box now',e.w.opcReply.text()==='Second drafted words.'&&e.$('.opc-note-save').textContent==='Send · 1'&&e.probe.errors.length===0);
     // ---- every Send shortcut is the view's go action, none reaches the hidden draft
     e=await editor();e.draft('UNSENT MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction, not ready.');
     e.key({key:'F4'});await sleep(20);
@@ -117,6 +125,27 @@
     if(modelCalls){e.w.openTurn();e.w.typeReply('Dictating here.');e.probe.models[0].resolve('Main words refined.');await sleep(60);
       check('a main-box Refine landing under the view leaves the focus, and the dictation, in the view',e.d.activeElement===e.$('textarea')&&e.main.value==='Main words refined.'&&e.w.opcReply.text()==='Dictating here.');}
     else checks.push({name:'(not exercised here: a main-box Refine landing under the view; its Refine did not reach the provider in this fixture)',passed:true});
+    // ---- the message in view on the real page: both windows the page's whole size, the message beside the box
+    e=await editor();e.w.openTurn();
+    const rect=n=>n.getBoundingClientRect(),sizes=(scope)=>{const q=s=>e.d.querySelector(scope+' '+s);return {panel:rect(q('.opc-note-panel')),view:rect(q('.opc-msg')),box:rect(q('textarea')),actions:rect(q('.opc-note-actions'))};};
+    let at=sizes('.opc-reply');
+    check('the reply view fills the page, the rendered message beside the box and larger: '+JSON.stringify([at.panel.width,at.panel.height,at.view.width,at.box.width].map(Math.round)),at.panel.width>=1300&&at.panel.height>=900&&at.view.right<=at.box.left&&at.view.width>at.box.width&&e.$('.opc-msg-text').dataset.rendering==='markdown'&&e.$('.opc-msg-text').textContent.includes('First and second topics.'));
+    e.w.opcReply.close();
+    e.w.opcNoteEditor.open({title:'📝 Note',subtitle:'where',text:'',key:KEY,context:{item:KEY},message:{text:'**The message** itself.'},save:async()=>true});
+    at=sizes('.opc-note-editor');
+    check('so does the Edit Note window on an item, with every control',at.panel.width>=1300&&at.view.right<=at.box.left&&e.d.querySelector('.opc-note-editor .opc-msg-text strong')?.textContent==='The message'&&['.opc-note-write','.opc-note-refine','.opc-note-ras','.opc-note-save','.opc-note-cancel'].every(s=>!!e.d.querySelector('.opc-note-editor '+s)));
+    const noteBox=e.d.querySelector('.opc-note-editor textarea');
+    e.w.page.state.backend='opencode';e.w.page.state.target={id:'ses_legacy',title:'Legacy'};e.draft('LEGACY DRAFT');noteBox.focus();
+    await e.w.page.send();await sleep(10);
+    check('a Send ending under the Edit Note window leaves the focus, and the dictation, in the window',e.d.activeElement===noteBox);
+    e.d.querySelector('.opc-note-editor .opc-note-cancel').click();await sleep(5);
+    e.d.getElementById('claude-sessions-frame').contentWindow.opcNoteEditor={isOpen:()=>true};e.d.activeElement?.blur?.();e.draft('LEGACY DRAFT TWO');
+    await e.w.page.send();await sleep(10);
+    check('so does a session\'s note in the sessions frame: the main box does not take the focus back',e.d.activeElement!==e.main);
+    e=await editor();document.getElementById('pane').style.width='700px';await sleep(30);e.w.openTurn();await sleep(5);
+    at=sizes('.opc-reply');
+    check('in a narrow window the message goes above the box, still not tiny, the box and actions inside the panel: '+JSON.stringify([at.panel.width,at.view.height,at.box.height].map(Math.round)),at.view.bottom<=at.box.top&&at.view.height>=120&&at.box.height>=90&&at.actions.bottom<=at.panel.bottom);
+    e.w.opcReply.close();document.getElementById('pane').style.width='';
     // ---- a damaged reply in the store never stops the page
     e=await editor({['pane_replies_v1:'+KEY]:JSON.stringify({schemaVersion:1,key:KEY,instruction:{text:'Words to keep'},pills:[],active:null,at:Date.now()})});
     check('a malformed record: wire finishes, the main box has its Send',!!e.w.page&&typeof e.d.getElementById('send-btn').onclick==='function'&&e.probe.errors.length===0);

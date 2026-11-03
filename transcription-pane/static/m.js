@@ -3,7 +3,7 @@
 const phoneManager = (() => {
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
-  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', launch:NS+'launch', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height'};
+  const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', launch:NS+'launch', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height', olderMoved:NS+'older_moved'};
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   const OC_SID = /^ses_[A-Za-z0-9]{8,64}$/;
   // The lead's shared server-journal mechanics (static/opencode-manager.js). Absent (an old fixture or an older
@@ -142,7 +142,7 @@ const phoneManager = (() => {
   function changedDraft() {
     state.draftRevision++;
     try { drafts?.setText(drafts.activeId(),$('draft').value); saveDraft(); } catch (e) { notice('Draft is visible but not saved: '+e.message,true); }
-    fitDraft();
+    fitDraft(); renderOlder();
   }
   // ---- The draft a Refine or Send was started on, wherever the box is now (drafts.js); without drafts, the one box.
   function draftText(id) { return !drafts || id === drafts.activeId() ? $('draft').value : drafts.get(id)?.text ?? null; }
@@ -189,7 +189,7 @@ const phoneManager = (() => {
     const job=jobs.get(drafts ? drafts.activeId() : null);
     state.refineAbort=job?.controller || null;
     for (const [id,text] of Object.entries(REFINE_LABELS)) { const b=$(id); b.textContent=job?.button === id ? 'Cancel' : text; b.dataset.busy=String(job?.button === id); }
-    markBreakButton(); paintDraftBox();
+    markBreakButton(); paintDraftBox(); renderOlder();
   }
   // @beacon[
   //   id=opc-pane@phoneSwitchDraft,
@@ -403,6 +403,7 @@ const phoneManager = (() => {
   //   comment=The target chip at the right end of the draft chips: the selected Manager as the strip shows it (gauge, bold Manager-Session index, elided name; markManager), shown outside Chat and in Chat while another session is viewed, because the one composer always talks to the selected Manager (state.target). Its tap (phoneStart) goes to Chat, and in Chat brings that Manager's own conversation back (leaveViewer). Display only: no selection, read or draft change.,
   // ]
   function renderTarget() {
+    renderOlder();
     const chip=$('target'); if (!chip) return;
     const row=!state.selected ? null : state.managers.find(t=>mid(t) === state.selected) || (mid(state.target) === state.selected ? state.target : null);
     chip.hidden=!row || (state.view === 'chat' && !state.viewing);
@@ -415,6 +416,63 @@ const phoneManager = (() => {
     const name=row.title || mid(row), back=state.view === 'chat';
     chip.title='Send, Refine and RA&S go to '+name+' · tap: '+(back ? 'show its conversation' : 'Chat');
     chip.setAttribute('aria-label',chip.title);
+  }
+  // ---- The banner on an older Manager (older-manager.js), above the one text box in every view.
+  let olderMovedSends=null;
+  function olderMoved() { return olderMovedSends ||= opcOlderManager.movedStore(()=>read(KEYS.olderMoved),value=>write(KEYS.olderMoved,value)); }
+  // This Manager's newest Send from this phone, from the Send journals themselves: {id, text, at, delivered}.
+  function justSentTo(t) {
+    if (backendOf(t) === 'opencode') {
+      const r=ocEntries('send').filter(rec=>rec.intent?.target?.sessionId === t.sessionId).at(-1);
+      return r ? {id:r.operationId,text:r.intent.submitted,at:r.createdAt,delivered:!r.releasedAt && ocApi.acknowledged(r)} : null;
+    }
+    const op=[...state.journals.values()].filter(o=>o.target.executionId === t.executionId).sort((a,b)=>b.createdAt-a.createdAt)[0];
+    return op ? {id:op.messageUuid,text:op.submitted,at:op.createdAt,delivered:op.state === 'settled' && !op.receipt?.cancelled && !!(op.receipt?.acknowledged || op.receipt?.completed)} : null;
+  }
+  // Can the composer's Send reach this Manager: live, reconnecting on Send, still starting, or an OpenCode Manager.
+  function takesSend(t) { return backendOf(t) === 'opencode' ? !!mid(t) : writable(t) || reconnectable(t) || (registered(t) && t.lifecycle === 'pending'); }
+  // @beacon[
+  //   id=opc-pane@phoneOlderView,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The older-Manager banner's facts on the phone, read only: it follows the selected Manager, the composer's one Send target, never a session opened with Read ›; the current Manager is the strip's first, state.managers[0] in managerOrder, Programs' own order across both backends. An ended Manager Send cannot reconnect gets none. Nothing is offered while a Send, Refine or selection is on its way; just-sent text comes from the Send journals and only with drafts, where a stopped Send keeps it.,
+  // ]
+  function olderView() {
+    const lib=globalThis.opcOlderManager, t=state.target, row=state.managers[0];
+    if (!lib || !row || !takesSend(t)) return null;
+    const verdict=lib.judge(globalThis.opcManagerOrder,managerNames(t),managerNames(row));
+    if (!verdict) return null;
+    const active=drafts ? drafts.activeId() : null, draft=$('draft').value;
+    const busy=!!(state.sending || state.refineAbort || jobs.size || drafts?.live(active)?.mark === 'sending' || pending(t) || ocPending(backendOf(t) === 'opencode' ? t : null));
+    return {verdict,row,choice:lib.offer({draft,busy,moved:olderMoved(),sent:drafts && !draft.trim() ? justSentTo(t) : null})};
+  }
+  function renderOlder() {
+    const lib=globalThis.opcOlderManager, node=$('older');
+    if (!lib || !node) return;
+    const view=state.managerMove ? null : olderView();
+    const painted=lib.paint(node,state.managerMove ? lib.words(state.managerMove,null,{compact:true,moving:true}) :
+      view && lib.words(view.verdict,takesSend(view.row) ? view.choice : null,{compact:true}));
+    if (painted) fitDraft();  // the composer changed height: the keyboard shell's home, and Following's end
+  }
+  // @beacon[
+  //   id=opc-pane@phoneMoveToCurrent,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The older-Manager banner's one tap on the phone (acting on the lift, as the action row does): selects the current Manager as its chip does (selectManager, which binds it at once), then the ordinary phoneSend of the box's draft, or of just-sent text staged as a draft of its own (the reply view's way), so a stopped Send keeps the words on a chip. It adds no Send route, journal or receipt; state.managerMove makes a second tap nothing, the box keeps its focus and the view stays where it is. It undoes nothing the older Manager already received.,
+  // ]
+  async function phoneMoveToCurrent() {
+    const view=state.managerMove ? null : olderView();
+    if (!view?.choice || !takesSend(view.row)) return;
+    const {choice,verdict,row}=view;
+    let id=drafts ? drafts.activeId() : null;
+    state.managerMove=verdict; renderOlder();
+    try {
+      if (choice.kind === 'sent') { id=drafts.stage(choice.text).id; olderMoved().add(choice.id); }
+      const selecting=selectManager(mid(row));  // bound before its first await, so this Send has the current Manager
+      if (choice.kind !== 'go') await phoneSend(false,id);
+      await selecting;
+    } catch (e) { notice('Not moved to '+verdict.current+': '+e.message+' · your words are kept',true); }
+    finally { state.managerMove=null; renderOlder(); }
   }
   // @beacon[
   //   id=opc-pane@syncProgramManager,
@@ -1604,7 +1662,7 @@ const phoneManager = (() => {
     row.speak.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReadAloud(chat,row.event); });
     // ☆ this message: the stamped star (none while it streams), one tap; 📝 just before it while the message is starred
     // with no note yet (one tap to the Edit Note window), so the ☆ never moves.
-    const noteHint=()=>({kind:'message',role:row.event?.kind === 'user' ? 'user' : 'assistant'});
+    const noteHint=()=>({kind:'message',role:row.event?.kind === 'user' ? 'user' : 'assistant',text:prose(row.event || {}) && !row.event.partial ? row.event.text : ''});
     row.star=globalThis.opcItemStars?.button(()=>row.event?.star,'m-star') || null;
     row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.event?.star,noteHint,'opc-item-note-add m-note-add') || null;
     // ● read/unread after the ☆ on a Manager's finished reply (paintRead): sized like the ☆, so the head never grows. Its
@@ -2636,6 +2694,7 @@ const phoneManager = (() => {
     const ocPendingTarget=(backendOf(state.target) === 'opencode' || OC_SID.test(state.selected || '')) ? state.target : null;
     const ocHeld=ocPendingTarget ? ocPending(ocPendingTarget) : null, claudeHeld=pending(state.target);
     $('send').disabled=$('refine-send').disabled=state.sending || !!claudeHeld || !!ocHeld;
+    renderOlder();
     // The box shows the same Send on its way until its acknowledgement; a busy Manager's queued steer has already arrived
     // where it waits (its delivered cue lit), and an OpenCode conflict is an error the toast shows instead.
     const queued=op=>op.steer && op.receipt?.queued && !op.receipt.uncertain && op.receipt.status !== 'uncertain' && !op.receipt.cancelled;
@@ -4643,7 +4702,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneThumbStrip,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume, synchronously inside its tap's own trusted pointerup and click, its pointerdown cancelled so the draft keeps any focus it has): never a blur, the caret and the box's inner scroll go to the draft's end, then focus() for WebKit to raise the keyboard; the shell follows the measured keyboard, not any focus (the dismissal stays remembered, so iOS's own refocus at the tap moves nothing, until fit() sees the visual viewport shrink below its height at the tap, then opens at home with the end pinned), so a tap that brings no keyboard leaves ⌨ and no strip. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ or ● and the ★ sheet's keep geometry through blur and viewport changes until their tap is done, and whatever ends the tap always ends the press: its click (heard in the capture phase, before a handler such as ●'s or ☆'s can stop it), the action row's lift (wireTapOnLift acts there or declines it, and a declined lift gets no click), any touch lift beyond a tap's slop (liftStayed, the keyboard's pan reset allowed for), cancellation or the next press elsewhere; so a press whose click never comes no longer holds the keyboard-up frame after the keyboard has gone. A blur during the press that no focus followed ends the shell at its release, even with the draft still reported active. wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press (its control and age)/home/hold and scroll writers.,
+  //   comment=Owns the phone keyboard shell and strip, in every view: in Chat as before, outside Chat as the dock (m.css: the same lifecycle, the page keeps its width with no strip, the view's panel exactly filling the screen above the composer at home from the composer block fit() publishes, ⌄ blurring; no strip drag, reading-line hold or frame scroll writes there). ⌨ (resume, synchronously inside its tap's own trusted pointerup and click, its pointerdown cancelled so the draft keeps any focus it has): never a blur, the caret and the box's inner scroll go to the draft's end, then focus() for WebKit to raise the keyboard; the shell follows the measured keyboard, not any focus (the dismissal stays remembered, so iOS's own refocus at the tap moves nothing, until fit() sees the visual viewport shrink below its height at the tap, then opens at home with the end pinned), so a tap that brings no keyboard leaves ⌨ and no strip. Focus opens at the draft's existing position without rewrapping its text; measured viewport contraction brings it home. After contraction, FULL viewport height ends the shell even if activeElement stays the draft; that dismissal survives late focus notifications until a fresh draft press or measured keyboard reopening. Viewport-only reopening keeps the prior reading line and the last unobscured document position, not the keyboard-panned window. No guessed keyboard height, timer or forced focus/blur. stripScroll joins frame, conversation and rows above, downward flicks resting at home; native lower-row slides still reveal the views. Independently preserves the conversation's current top reading line at every shell boundary and after fit/viewport/page-scroll, with visualViewport.pageTop less window.scrollY for WebKit and Chrome; real intent releases it and Following pins the end. Draft end-pin only follows actual size/pan changes, never the focus tap; navigation, scrolling, selection, mid-text input or blur releases it, and earlier carets in tall editors stay native. Composer/view/Latest/rounds-sheet presses, a conversation ☆ or ● and the ★ sheet's keep geometry through blur and viewport changes until their tap is done, and whatever ends the tap always ends the press: its click (heard in the capture phase, before a handler such as ●'s or ☆'s can stop it), the action row's lift (wireTapOnLift acts there or declines it, and a declined lift gets no click), any touch lift beyond a tap's slop (liftStayed, the keyboard's pan reset allowed for), cancellation or the next press elsewhere; so a press whose click never comes no longer holds the keyboard-up frame after the keyboard has gone. A blur during the press that no focus followed ends the shell at its release, even with the draft still reported active. wireTapOnLift alone owns action-row lift activation. No synthetic view activation or iOS scroll reversal. A change of the page's own width (a rotation, an iPad's window; never a height, never the shell's narrowing) makes the line last remembered as the conversation scrolled the held line (widthChanged), kept through every later resize with no timer, unless Following or Dan's own scroll is moving (nothing written then); a conversation off the screen waits for Chat's return. Its handle gives the part of the conversation on the screen and retakes the held reading line after a deliberate jump (phoneShowTurn). Diagnostics expose measured keyboard dismissal plus press (its control and age)/home/hold and scroll writers.,
   // ]
   function wireThumbStrip() {
     const strip=$('thumb'), box=$('draft'), view=$('scroll'), conv=$('conversation');
@@ -4724,8 +4783,8 @@ const phoneManager = (() => {
       return {top:Math.max(top,s.top,f.top),bottom:Math.min(top+conv.clientHeight,s.bottom,f.bottom)};
     }
     // The line at the top of that part (1 px in): the innermost block there, and how far down that block it is.
-    function readingLine() {
-      if (state.follow || state.view !== 'chat') return null;
+    function readingLine(following=state.follow) {
+      if (following || state.view !== 'chat') return null;
       const part=seenPart(), y=part.top+1;
       if (!(part.bottom > part.top)) return null;
       const row=[...$('messages').children].find(n=>n.getBoundingClientRect().bottom > y); if (!row) return null;
@@ -4814,7 +4873,7 @@ const phoneManager = (() => {
     document.addEventListener('pointerdown',event=>{
       if (shell && event.target.closest?.('#m-composer button, #m-composer a, #m-views button, #m-latest, #m-notes, #m-rounds, #m-messages .m-reply, #m-messages .m-star, #m-messages .m-read, #m-stars, #m-starred')) {
         // A press on a held control while another is held takes the hold over: its own lift or click now ends it.
-        const lift=event.pointerType !== 'mouse' && event.isPrimary && !!event.target.closest('#m-actions > button'), node=event.target.closest('[id]');
+        const lift=event.pointerType !== 'mouse' && event.isPrimary && !!event.target.closest(LIFT_CONTROLS), node=event.target.closest('[id]');
         press={blurred:!!press?.blurred,id:event.pointerId,touch:event.pointerType !== 'mouse',lift,x:event.clientX,y:event.clientY,pan:pressPan(),
           at:performance.now(),target:node?.id || event.target.tagName?.toLowerCase() || '-'};
         stripLog?.record('press-start',undefined,{target:press.target,pointerType:event.pointerType,lift});
@@ -4957,6 +5016,35 @@ const phoneManager = (() => {
       }
     }
     if (typeof ResizeObserver === 'function') { const keep=new ResizeObserver(fit); keep.observe(view); keep.observe($('composer')); keep.observe(conv); keep.observe(box); }
+    // The page's own width changing (a rotation, an iPad's window split or resized) rewraps every row as the shell does, but
+    // unannounced: by the time anything here runs the layout has moved, and going wider the browser may already have clamped
+    // scrollTop, whose scroll event can come first and, at the very end, read as Following. So the line at the top is
+    // remembered as the conversation scrolls, and the change makes it the held line: put back before paint, again by fit
+    // however many resizes follow, until Dan's own touch lets it go (block and fraction mean the same at any width, so
+    // there and back does not creep, and the next change holds it again). Only the page's width triggers it: never a
+    // height (the keyboard), never the conversation's width (the shell narrows that and holds its own line). A
+    // conversation off the screen waits for Chat to come back. While Dan's scroll moves iOS owns the position: nothing is
+    // written (WIDTH_STILL_MS, not STILL_MS: a rotation can stall the page, and a page that has heard nothing for 150 ms
+    // may only be stalled while the fling goes on). A spurious change finds the line where it is and writes nothing.
+    // Following stays fit's.
+    const WIDTH_STILL_MS=500;
+    let line=null, pageWidth=document.documentElement.clientWidth;
+    function widthChanged() {
+      const width=document.documentElement.clientWidth;
+      if (width === pageWidth || !conv.clientWidth) return false;
+      pageWidth=width;
+      if (!state.follow && !drag && !glide && performance.now()-state.scrollMoved >= WIDTH_STILL_MS && (hold ||= line)) {
+        line=hold; keepReading();
+        // Neither the clamp's scroll event nor this write's is Dan's scroll: already judged (no Following), no page read.
+        state.stripConvAt=conv.scrollTop; state.scrollIntent=-INTENT_MS;
+        stripLog?.record('width-hold',undefined,{width,top:conv.scrollTop});
+      }
+      return true;
+    }
+    // Ahead of the page's own scroll listener (phoneStart), so a clamp arriving first is taken for what it is; and so ahead
+    // of its followCheck: the line is taken whatever Following says, and Following is judged at the change.
+    conv.addEventListener('scroll',()=>{ if (!widthChanged()) line=hold || readingLine(false) || line; },{passive:true});
+    if (typeof ResizeObserver === 'function') { const turned=new ResizeObserver(widthChanged); turned.observe(document.documentElement); turned.observe(conv); }
     // The page scrolling under the conversation moves what is on screen of it (iOS scrolls the page back as the keyboard
     // leaves, after the shell has gone): the held line goes back to the top.
     window.addEventListener('scroll',()=>{
@@ -5014,17 +5102,20 @@ const phoneManager = (() => {
     const now=pressPan(), dx=event.clientX-down.x, dy=event.clientY-down.y;
     return [0,...now.map((at,i)=>at-down.pan[i])].some(shift=>Math.hypot(dx,dy-shift) <= 12 || Math.hypot(dx,dy+shift) <= 12);
   }
+  // The controls that act on a touch's lift, before the keyboard shell can come or go under the finger: the action row and
+  // the older-Manager banner's one tap.
+  const LIFT_CONTROLS='#m-actions > button, #m-older-move';
   // @beacon[
   //   id=opc-pane@phoneTapOnLift,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The text box's action row (Refine, After ---, ⋯, RA&S, Send; any #m-actions > button) acts when a touch lifts on a button, not on the click iOS sends after it (⋯ and RA&S then open their menus, whose items keep the ordinary click): between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A touch that went down on a button and lifts within 12 px of where it went down (liftStayed: as reported, or with the page's pan reset undone, which a keyboard hiding during the press causes, so Dan's RA&S tap after a dictation acts though iOS sends no click) clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). Its click ends the keyboard shell's press hold (wireThumbStrip letGo), and a lift it declines (disabled, or the finger moved off) ends that hold too. wirePasteSelection separately preserves the live-keyboard range and leaves full-height controls' focus native; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a declined lift and a swallowed late click even when the log's capture listener was enabled after this handler.,
+  //   comment=The text box's action row (Refine, After ---, ⋯, RA&S, Send; any #m-actions > button) and the older-Manager banner's one tap (LIFT_CONTROLS) act when a touch lifts on a button, not on the click iOS sends after it (⋯ and RA&S then open their menus, whose items keep the ordinary click): between the two, the compat mousedown moves focus (Send leaves the box) and the keyboard shell with its thumb strip comes or goes, shifting the row before iOS hit-tests the click where the finger lifted, so the tap was lost or landed elsewhere. A touch that went down on a button and lifts within 12 px of where it went down (liftStayed: as reported, or with the page's pan reset undone, which a keyboard hiding during the press causes, so Dan's RA&S tap after a dictation acts though iOS sends no click) clicks the button at once; the click iOS sends next, wherever it lands, is swallowed once (the next touch or a second clears that). Its click ends the keyboard shell's press hold (wireThumbStrip letGo), and a lift it declines (disabled, or the finger moved off) ends that hold too. wirePasteSelection separately preserves the live-keyboard range and leaves full-height controls' focus native; mouse, keyboard and VoiceOver keep the ordinary click. Opt-in strip diagnostics name a declined lift and a swallowed late click even when the log's capture listener was enabled after this handler.,
   // ]
   function wireTapOnLift() {
     let tap=null, swallowUntil=0;
     document.addEventListener('pointerdown',event=>{
       swallowUntil=0;  // a new touch: the last lift's click is not coming any more
-      const button=event.pointerType !== 'mouse' && event.isPrimary ? event.target.closest?.('#m-actions > button') : null;
+      const button=event.pointerType !== 'mouse' && event.isPrimary ? event.target.closest?.(LIFT_CONTROLS) : null;
       tap=button ? {button,id:event.pointerId,x:event.clientX,y:event.clientY,pan:pressPan()} : null;
     },true);
     document.addEventListener('pointercancel',()=>{ tap=null; },true);
@@ -5274,13 +5365,13 @@ const phoneManager = (() => {
     // The maximized text box's rounds pill and the rounds sheet too: opened mid-dictation, any tap in it (a round, Close,
     // the backdrop) keeps the text box as it was. RA&S's two choices as well: the range they refine is the box's. So do
     // ⋯ → ★ Starred and the notes badge (until the ★ view lowers it), a ☆ in the conversation (a message head, a tool bar) and the ★ view's and its large reader's
-    // buttons; a tap into the list's filter or note field still takes the keyboard there.
+    // buttons; a tap into the list's filter or note field still takes the keyboard there. The older-Manager banner's one tap too.
     const keepKeyboard=event=>{
       const viewport=window.visualViewport;
       if (event.target.closest?.('input, textarea, select')) return;
       if (document.activeElement === box && (!viewport || viewport.height < window.innerHeight)) event.preventDefault();
     };
-    for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars','starred','notes'])
+    for (const action of ['paste','refine','refine-break','refine-send','ras-refine','ras-break','draft-max','more','interrupt','refine-view','teams','strip-log','rounds-pill','rounds','stars-open','stars','starred','notes','older-move'])
       $(action).addEventListener('pointerdown',keepKeyboard);
     $('messages').addEventListener('pointerdown',event=>{ if (event.target.closest?.('.m-star, .m-read, .m-reply')) keepKeyboard(event); });
     // A draft chip, ＋ and a chip's menu: switching drafts with the keyboard up keeps it up, on the same box.
@@ -5319,6 +5410,7 @@ const phoneManager = (() => {
         if ($('draft').value !== d.text) $('draft').value=d.text;
         opcDrafts.mount($('drafts'),drafts,{pick:switchDraft,add:()=>switchDraft(null),act:(kind,id)=>void draftAction(kind,id)});
         drafts.onChange(what=>{ if (what === 'sync' && drafts.activeId() !== shownDraft) showActiveDraft(); else paintDraftBox(); });
+        drafts.onChange(renderOlder);
         window.addEventListener('storage',event=>drafts?.sync(event));
         syncRefine();
       } catch (e) { drafts=null; $('drafts').hidden=true; notice('Drafts unavailable ('+e.message+'); the box keeps one draft as before.',true); }
@@ -5388,6 +5480,7 @@ const phoneManager = (() => {
     globalThis.opcItemStars?.holdReading?.({scroller:()=>$('conversation'),following:()=>state.follow,
       pin:()=>{ const n=$('conversation'); n.scrollTop=n.scrollHeight; }});
     $('interrupt').addEventListener('click',paneActivity('control',phoneInterrupt));
+    $('older-move').addEventListener('click',paneActivity('send',phoneMoveToCurrent));
     $('status-history').addEventListener('click',()=>setMoreMenu(false)); // status-toast.js opens the log without changing the draft
     $('recheck').addEventListener('click',()=>{setMoreMenu(false); void phoneRecheck();});
     $('refine-view').addEventListener('click',()=>void phoneRefineView());
@@ -5488,7 +5581,7 @@ const phoneManager = (() => {
     document.addEventListener('visibilitychange',()=>{if (!document.hidden) { state.nextList=0; poll(); }});
     // The clock: the visible tool rows' elapsed times tick once a second in place, then the ordinary
     // poll (its own cadence is unchanged).
-    setInterval(()=>{if (!document.hidden) { refreshToolRunning(); void phoneOpenCodeActivity(); poll(); }},1000);
+    setInterval(()=>{if (!document.hidden) { refreshToolRunning(); void phoneOpenCodeActivity(); poll(); renderOlder(); }},1000);
     await poll();
   }
   return {start:phoneStart,loadManagers:phoneLoadManagers,selectManager,readChat:phoneReadChat,observeState,

@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="status-toast.css">
   <link rel="stylesheet" href="teams-break.css">
   <link rel="stylesheet" href="drafts.css">
+  <link rel="stylesheet" href="older-manager.css">
   <link rel="stylesheet" href="note-editor.css">
   <link rel="stylesheet" href="reply.css">
   <link rel="stylesheet" href="diff-view.css">
@@ -139,6 +140,8 @@
 
   <main id="work-area">
   <section id="dictation-area" aria-label="Dictation">
+  <!-- The warning on an older Manager (older-manager.js; app.js renderOlderManager): it follows Send's target, whatever the conversation shows. -->
+  <div id="older-manager" class="older-manager" role="status" hidden><div class="older-words"><span class="older-line"></span><span class="older-note" hidden></span></div><button id="older-manager-move" class="older-move" type="button" hidden></button></div>
   <!-- The drafts: one colour chip per draft, then ＋ (drafts.js mounts it; app.js switches the box). -->
   <div id="drafts" class="dr-row" role="toolbar" aria-label="Drafts"></div>
   <textarea id="transcript" spellcheck="true" data-teams-break placeholder="Dictate here (Wispr Flow types into this box).&#10;&#10;Alt+R = ✨ Refine (selection, or everything)&#10;Ctrl+Enter / Ctrl+Alt+Shift+Enter / Shift+F11 / F4 = 📤 Send&#10;Ctrl+M = Teams message break"></textarea>
@@ -286,6 +289,8 @@
   <script src="opencode-manager.js"></script>
   <script src="status-toast.js"></script>
   <script src="drafts.js"></script>
+  <script src="manager-order.js"></script>
+  <script src="older-manager.js"></script>
   <script src="note-editor.js"></script>
   <script src="reply.js"></script>
   <script src="app.js"></script>

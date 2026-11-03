@@ -151,7 +151,7 @@ const opcViewHistory = (() => {
   //   id=opc-pane@viewHistory,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Owns View's inner history and shared Recent roots, and paints View's one header row (‹ · the entry's name with n/N and its description below · › · 🕘 Recent roots): a tap on the name opens the inner-history sheet, whose root card opens the root's pop-up; 🕘 (and the empty View's button, and ⋯) drops Recent roots under the row. Name and one-line description each use a smart 256-character middle cut; outer cards keep source/digging/time on one truncated action-row line and grow around names and Dan's notes (rendered as Markdown, viewRootCard). Inner cards share the caps and the header row stays fixed-height. Full available metadata remains searchable; render/picker facts and asynchronous cache-only enrichment never change notes or digging. Navigation, root pop-up, depth badges, note buttons and ordered saves remain shared by desktop and phone.,
+  //   comment=Owns View's inner history, shared Recent roots and saved views, and paints the header row (‹ · the entry's name with n/N and description below · › · 🕘 · ★): the name opens inner history, whose root card opens its pop-up. 🕘 opens the remembered All/Saved choice; ★, ⋯ → Saved views and the empty View's Saved views open that same panel on Saved for this opening only, without changing the remembered switch. The switch still remembers explicit choices; only the door for the panel's current mode lights. Names/descriptions use smart 256-character middle cuts; cards grow around names and whole Markdown notes. Navigation, source/pop-up, depth badges, metadata enrichment and ordered saves stay shared by desktop and phone.,
   // ]
   function create({doc = document, storageKey, render, position = null, reveal = null, showTurn = null, revealPlace = 'Programs', roots = null, device = null, note = null,
     saved = null, editor = null, closeMenu = null}) {
@@ -486,8 +486,9 @@ const opcViewHistory = (() => {
     const SHOW_KEY = 'pane_view_roots_show_v1:' + (device || 'page');
     const savedKey = key => 'view:' + key, savedOn = () => !!saved?.available;
     const views = {show: (() => { try { return storage()?.getItem(SHOW_KEY) === 'saved' ? 'saved' : 'all'; } catch (_) { return 'all'; } })(),
-      busy: new Set(), undo: null, undoTimer: null};
-    const savedMode = () => views.show === 'saved' && savedOn();
+      openingShow: null, busy: new Set(), undo: null, undoTimer: null};
+    // A direct Saved door selects this opening only; Recent roots keeps the switch's remembered choice.
+    const savedMode = () => (views.openingShow ?? views.show) === 'saved' && savedOn();
     // A saved view as a card: the same shape as a Recent-roots card (cleanCard's), from its frozen copy.
     function savedCard(key, value) {
       const entries = Array.isArray(value?.entries) ? value.entries.slice(0, MAX_ENTRIES) : [];
@@ -596,8 +597,9 @@ const opcViewHistory = (() => {
     }
     function setShow(show) {
       views.show = show === 'saved' ? 'saved' : 'all';
+      views.openingShow = null;
       try { storage()?.setItem(SHOW_KEY, views.show); } catch (_) { /* this page only */ }
-      outer.editing = null; paintPanel(true);
+      outer.editing = null; paintOuter(true);
     }
     // ⋯'s item for the root on screen: ★ Save this view, or ↻ Save again once it has a saved copy.
     function paintSaveItem() {
@@ -642,11 +644,11 @@ const opcViewHistory = (() => {
       return '';
     }
 
-    // ---- the header row, View's one row of controls: ‹ · what is on screen · › with 🕘 Recent roots, ⋯ and maximize
+    // ---- the header row, View's one row of controls: ‹ · what is on screen · › with 🕘 Recent roots, ★ Saved, ⋯ and maximize
     // at its right (glimpse.js wires those two). The name is the entry's own (a root's real name first, however it was
     // opened), with n/N (while there is more than one entry) and its description or source dimmer below; a tap opens the
     // inner-history sheet, whose root card opens the root's pop-up. Shown with a root; nothing shown yet, the empty View
-    // (glimpse.js) offers Recent roots instead.
+    // (glimpse.js) offers Recent roots and Saved views instead.
     function paint() {
       const strip = $('hist'); if (!strip) return;
       const first = root();
@@ -662,8 +664,9 @@ const opcViewHistory = (() => {
       if (!$('pos').hidden) paintPosition();
     }
     // The header row shown with a root (from the start, before anything renders); 🕘 on it (where it has room) and the
-    // empty View's Recent roots: how many roots the list holds; a pane server from before the list says it needs its restart.
-    function paintOuter() {
+    // empty View's Recent roots: how many roots the list holds; Saved doors follow the saved kind's availability, even
+    // with no saved views yet. Each header door lights only for the panel's current mode, not just an open panel.
+    function paintOuter(force = false) {
       const button = $('roots-open'); if (!button) return;
       const first = root(), key = first ? rootKey(first) : null;
       $('hist').hidden = $('hist-nav').hidden = !first;
@@ -673,12 +676,14 @@ const opcViewHistory = (() => {
       $('roots-count').textContent = outer.status === 'missing' || outer.status === 'error' ? '⚠' : said;
       const empty = $('empty-roots');
       if (empty) { empty.hidden = outer.status === 'off' || (outer.status === 'ready' && !count); $('empty-roots-count').textContent = '· ' + said; }
-      const open = !$('roots-panel').hidden;
-      button.setAttribute('aria-expanded', String(open));
+      const open = !$('roots-panel').hidden, only = savedMode();
+      button.setAttribute('aria-expanded', String(open && !only));
+      for (const id of ['saved-open', 'menu-saved', 'empty-saved']) { const door = $(id); if (door) door.hidden = !savedOn(); }
+      $('saved-open')?.setAttribute('aria-expanded', String(open && only));
       button.title = outer.status === 'missing' ? 'Recent roots need the pane server restarted once (bash transcription-pane/start.sh restart); the inner history works as before.' :
         'Recent roots · ' + said + ' (the outer history): the roots you opened lately on the phone and the desktop, each with its own inner history and your note. Tap one to go back to where its digging went.';
       button.setAttribute('aria-label', 'Recent roots · ' + said);
-      if (open) paintPanel();
+      if (open) paintPanel(force);
     }
     // ---- the sheet: every entry as a card; the one showing marked, the ones ahead of it dimmed
     function paintSheet() {
@@ -806,9 +811,10 @@ const opcViewHistory = (() => {
       if (select) select.value = String(outer.limit);
       $('roots-keep').textContent = 'roots · a root with a note stays (up to ' + outer.notedMax + ' more)';
     }
-    function openRoots() {
-      if (outer.status === 'off') return;
+    function openRoots(show = null) {
+      if (show === 'saved' ? !savedOn() : outer.status === 'off') return;
       closeInner();
+      views.openingShow = show === 'saved' ? 'saved' : null;
       // Dropped under the header row (🕘 or ⋯ on it); from the empty View, with no header row, from the top.
       const panel = $('roots-panel'), row = $('hist-nav').getBoundingClientRect?.();
       panel.style?.setProperty?.('--g-drop-top', Math.round((row?.height ? row.bottom : 4) + 4) + 'px');
@@ -816,7 +822,7 @@ const opcViewHistory = (() => {
       panel.hidden = false; paintOuter();
       void readOuter();  // the list again: the other device may have added to it
     }
-    function closeRoots() { const panel = $('roots-panel'); if (panel) panel.hidden = true; outer.editing = null; paintOuter(); }
+    function closeRoots() { const panel = $('roots-panel'); if (panel) panel.hidden = true; views.openingShow = null; outer.editing = null; paintOuter(); }
     // ---- the root's pop-up: what the root is; for a socket, the sidebar's tree pruned to its sessions
     function positionLine(line, depth, leaf) {
       const row = el('div', 'g-pos-line' + (leaf ? ' g-pos-leaf' : ''));
@@ -933,6 +939,7 @@ const opcViewHistory = (() => {
       // buttons note or remove it
       $('roots-panel').addEventListener('click', event => { if (event.target === $('roots-panel')) closeRoots(); });
       $('roots-open').addEventListener('click', () => { if ($('roots-panel').hidden) openRoots(); else closeRoots(); });
+      $('saved-open')?.addEventListener('click', () => { if (!$('roots-panel').hidden && savedMode()) closeRoots(); else openRoots('saved'); });
       $('roots-close').addEventListener('click', closeRoots);
       $('roots-filter').addEventListener('input', () => { outer.filter = $('roots-filter').value; paintPanel(true); });
       $('roots-show')?.addEventListener('click', event => { const b = event.target.closest?.('[data-show]'); if (b) setShow(b.dataset.show); });
@@ -986,7 +993,7 @@ const opcViewHistory = (() => {
     }
     wire2();
     // Saved views change here or on the other device (marks.js's cadence): the open list, the cards' ★ and ⋯'s item follow.
-    saved?.subscribe?.(() => { paintSaveItem(); if ($('roots-panel') && !$('roots-panel').hidden) paintPanel(); });
+    saved?.subscribe?.(() => { paintSaveItem(); paintOuter(); });
     // Recent roots change on the other device too: a store on the marks layer (view-roots, marks.js's cadence) hands every
     // newer list here, as a read's answer would be.
     roots?.subscribe?.(reply => accept(reply));

@@ -14,7 +14,7 @@
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<1200;i++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   // ---- the item store, as /api/item-stars answers (one per page): captures by key + ref, unstar keeps it retained,
   // a star with no ref only restores, notes, saved copies and resolve.
-  const store=()=>({stars:{},retained:{},bodies:{},items:{},posts:[],fail:0,rev:1,readers:{},archives:{},trimmed:{},readerCalls:[]});
+  const store=()=>({stars:{},retained:{},bodies:{},items:{},posts:[],bodyReads:[],fail:0,rev:1,readers:{},archives:{},trimmed:{},readerCalls:[]});
   const readerKey=(backend,address)=>JSON.stringify({backend,address});
   const archive=(S,session,key,call=false)=>{
     const events=Array.from({length:550},(_,n)=>({seq:n,uuid:'history-u'+n,recordRef:'history-r'+n,kind:n%2?'assistant':'user',status:'stored',
@@ -55,7 +55,7 @@
         history:a?{key:session,sessionRef:a.sessionRef,scopeRef:a.scopeRef,title:a.title}:null});}
     if(!init?.method || init.method==='GET'){
       if(q.key&&S.heldBodies?.has(q.key))return S.heldBodies.get(q.key).then(()=>answer(S,url,init));
-      if(q.key){const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
+      if(q.key){S.bodyReads.push(q.key);const e=S.stars[q.key] || S.retained[q.key];return e?ok({schemaVersion:1,key:q.key,starred:!!S.stars[q.key],entry:e,body:S.bodies[q.key]}):err(404,'missing');}
       return q.rev===String(S.rev)?ok({schemaVersion:1,revision:String(S.rev),unchanged:true}):ok({schemaVersion:1,revision:String(S.rev),stars:S.stars,retainedNotes:retainedNotes(),retainedNoted:retainedNoted()});
     }
     const body=JSON.parse(init.body);S.posts.push(body);
@@ -212,6 +212,13 @@
      try{
        await api.saveNote(message,'Delete the starred note');await api.saveNote(call,'Delete the retained note');await api.set({key:call},false);
        api.closeList();api.openList({host,scope:'all'});await open(message);await open(call);await open(peer);
+        // ↩ on a saved message, where the page has the reply view (here a stand-in, as this fixture has no reply.js): never on a tool call.
+        const replied=[];w.opcReply={open:spec=>{replied.push(spec);return true;},waiting:key=>key===message};api.closeList();api.openList({host,scope:'all'});await open(message);await open(call);
+        const replyOf=key=>menu(key).querySelector('.opc-stars-reply');
+        check(prefix+': a saved message has ↩ Reply in its ⋯, gold while a reply waits, and a tool call has none',!!replyOf(message)&&replyOf(message).dataset.waiting==='true'&&menu(message).firstElementChild===replyOf(message)&&!replyOf(call)&&!item(message).querySelector('.opc-stars-actions > .opc-stars-reply'));
+        replyOf(message).click();
+        check(prefix+': ↩ opens the reply view on that item with its saved copy in hand '+JSON.stringify({who:replied[0]?.who,speaker:replied[0]?.speaker}),replied.length===1&&replied[0].star.key===message&&!replied[0].star.ref&&typeof replied[0].text==='string'&&replied[0].text.length>0&&typeof replied[0].excerpt==='string');
+        delete w.opcReply;api.closeList();api.openList({host,scope:'all'});await open(message);await open(call);await open(peer);
         check(prefix+': Delete note is in ⋯ on starred and 📝 entries, never beside Note or on an entry without a note',
           [message,call].every(key=>menu(key).querySelector('.opc-stars-note-delete')&&!item(key).querySelector('.opc-stars-actions > .opc-stars-note-delete')&&
             item(key).querySelector('.opc-stars-note-edit').nextElementSibling.matches('.opc-stars-toggle'))&&
@@ -291,6 +298,91 @@
      }finally{w.confirm=realConfirm;EW.confirm=realEditorConfirm;if(editor())EW.opcNoteEditor.close();}
      for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();
     const restoredFilter=host.querySelector('.opc-stars-filter');restoredFilter.value=oldFilter;restoredFilter.dispatchEvent(new w.Event('input'));host.querySelector('[data-scope="'+oldScope+'"]').click();
+  };
+  // The new top row on both actual surfaces. Deliberately different item/star/note stamps make a falsely labelled
+  // timestamp fail; no note-creation stamp exists. This isolated list spies only the existing Show callback, while the
+  // destination checks below exercise that callback's real read-only navigation from a collapsed entry.
+  const reviewTopRows=async(w,host,S,prefix,resize=null)=>{
+    const api=w.opcItemStars,d=w.document,keys=[],shown=[],today=new w.Date();today.setHours(17,5,0,0);
+    const now=today.getTime()/1000,old=new w.Date(today.getFullYear()-1,8,30,12,59).getTime()/1000;
+    const cases=[['you','message','user',now,'sent'],['answer','message','assistant',now,'sent'],['call','call','assistant',now,'called'],
+      ['noted','message','assistant',now,'sent'],['retained','call','assistant',now,'called'],['missing-time','message','assistant',null,'starred'],
+      ['old','call','assistant',old,'called'],['unknown','message','assistant',null,'time unknown'],['sub','message','assistant',now,'sent'],
+      ['worker','message','assistant',now,'sent'],['no-session','message','assistant',now,'sent'],['role-only','message','assistant',now,'sent'],['unlabelled','message','assistant',now,'sent']];
+    for(const [id,kind,role,time] of cases){
+      const key='item:opencode:ses_top_rows@'+id;keys.push(key);
+      const entry={kind,role,tool:'workflowy_anchor',status:'stored',session:'opencode:ses_top_rows',time,pinned_at:id==='unknown'?null:now-86400,
+        label:{title:'Renamed release discussion',role:'Manager',managerSession:id==='you'?'238':id==='sub'?'219-a':'237'},excerpt:'Top row fixtures '+id,availability:'full'};
+      if(id==='worker')entry.label={title:'[ap:PFBT0X] · IMPLEMENTER · R36 · wild · a frontier text module',role:'Quick worker',managerSession:'240'};
+      if(id==='no-session')entry.label={title:'Older release discussion',role:'Manager'};
+      if(id==='role-only')entry.label={role:'Quick worker'};
+      if(id==='unlabelled')entry.label={};
+      if(['noted','retained'].includes(id)){entry.note='A note written later';entry.noted=now+3600;}
+      S.items[key]={entry,body:kind==='call'?{kind,name:'workflowy_anchor',input:'{}',output:'Saved call'}:{kind,text:'Saved message'}};
+      (id==='retained'?S.retained:S.stars)[key]=entry;S.bodies[key]=S.items[key].body;
+    }
+    S.rev++;await api.refresh();api.closeList();api.openList({host,scope:'all',show:(key,entry)=>shown.push({key,entry})});
+    const filter=host.querySelector('.opc-stars-filter');filter.value='Top row fixtures';filter.dispatchEvent(new w.Event('input'));
+    const item=key=>[...host.querySelectorAll('.opc-stars-item')].find(n=>n.dataset.key===key),items=host.querySelector('.opc-stars-items');
+    const order=()=>[...items.querySelectorAll('.opc-stars-item')].map(n=>n.dataset.key).join();
+    const tap=node=>{node.dispatchEvent(new w.PointerEvent('pointerdown',{bubbles:true,pointerType:'touch'}));
+      node.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true,pointerType:'touch'}));node.click();};
+    try{
+      for(let n=0;n<cases.length;n++){
+        const [id,kind,role,time,basis]=cases[n],key=keys[n],row=item(key),stamp=row.querySelector('.opc-stars-when');
+        const date=row.querySelector('.opc-stars-date').textContent,expected=new w.Date((time??S.stars[key]?.pinned_at)*1000);
+        record(prefix+' top row: '+id+' uses the real '+basis+' time, not the star or note date ['+stamp.textContent+']',
+          row.querySelector('.opc-stars-basis').textContent.trim()==='('+basis+')'&&
+          (id==='unknown'?date==='—':date.includes(expected.toLocaleDateString([],{month:'short',day:'numeric'}))&&date.includes(expected.toLocaleTimeString([],{hour:'numeric',minute:'2-digit'})))&&
+          (!['noted','retained'].includes(id)||stamp.title.includes('Note last changed:')&&!/note (created|edited)/i.test(stamp.title))&&
+          (id!=='missing-time'||stamp.title.startsWith('In conversation: not recorded'))&&
+          (id!=='old'||date.includes(String(today.getFullYear()-1))));
+      }
+      const label=id=>item(keys[cases.findIndex(c=>c[0]===id)]).querySelector('.opc-stars-what').title;
+      record(prefix+' label: saved Manager index wins over a renamed title; sub-session keeps its own index',label('answer')==='💬 Manager-Session-237'&&label('sub')==='💬 Manager-Session-219-a');
+      record(prefix+' label: Dan stays You, with the conversation named too; a call keeps its tool and status as well as its conversation',
+        label('you')==='💬 You · Manager-Session-238'&&label('call')==='🔧 workflowy_anchor · stored · Manager-Session-237');
+      record(prefix+' label: a non-Manager names its saved title, never its launching Manager (no lookup)',
+        label('worker')==='💬 [ap:PFBT0X] · IMPLEMENTER · R36 · wild · a frontier text module'&&!label('worker').includes('240'));
+      record(prefix+' label: no session falls back to title, then role, then the old Answer wording, never a blank',
+        label('no-session')==='💬 Older release discussion'&&label('role-only')==='💬 Quick worker'&&label('unlabelled')==='💬 Answer');
+      const savedGlare=d.documentElement.dataset.glare;
+      for(const px of resize?[375,390]:[null]){
+        if(resize)await resize(px);
+        for(const glare of resize?['off','on']:['off']){
+          d.documentElement.dataset.glare=glare;await sleep(20);
+          for(const key of keys){
+            const row=item(key),head=row.querySelector('.opc-stars-head'),show=row.querySelector('.opc-stars-heading > .opc-stars-show');
+            const nodes=['.opc-stars-what',resize?'.opc-stars-date-short':'.opc-stars-date','.opc-stars-basis'].map(s=>row.querySelector(s)),r=nodes.map(n=>n.getBoundingClientRect()),b=show.getBoundingClientRect(),h=row.querySelector('.opc-stars-heading').getBoundingClientRect();
+            const fits=r[0].width>=24&&r.every(p=>Math.abs((p.top+p.bottom)/2-(r[0].top+r[0].bottom)/2)<=2)&&
+              r.every((p,n)=>!n||p.left>=r[n-1].right-1)&&r.at(-1).right<=b.left+1&&b.right<=h.right+1&&b.left>=h.left&&
+              nodes.slice(1).every(n=>n.scrollWidth<=n.clientWidth+1)&&Math.abs((b.top+b.bottom)/2-(r[0].top+r[0].bottom)/2)<=3;
+            record(prefix+' top row: '+(px||'desktop')+' px / '+glare+' / '+key.split('@')[1]+' is ONE contained line: what · date/time · (basis) · Show ↗ '+
+              JSON.stringify({widths:r.map(p=>Math.round(p.width)),show:Math.round(b.width),available:Math.round(h.width)}),
+              fits&&show.textContent==='Show ↗'&&show.parentNode===head.parentNode&&!head.contains(show)&&!row.querySelector('button button')&&(!resize||b.height>=44));
+            const index=row.querySelector(resize?'.opc-stars-conversation-short':'.opc-stars-index');
+            if(index){const i=index.getBoundingClientRect();record(prefix+' label: '+(px||'desktop')+' px / '+glare+' / '+key.split('@')[1]+' keeps its session number readable ['+index.textContent+']',
+              i.width>0&&index.scrollWidth<=index.clientWidth+1&&i.left>=r[0].left-1&&i.right<=r[0].right+1&&
+              (key.endsWith('@you')?row.querySelector('.opc-stars-speaker').scrollWidth<=row.querySelector('.opc-stars-speaker').clientWidth+1:true));}
+          }
+        }
+      }
+      if(savedGlare===undefined)delete d.documentElement.dataset.glare;else d.documentElement.dataset.glare=savedGlare;
+      for(const key of [keys[0],keys[2],keys[4]]){
+        const before=order(),top=items.scrollTop,posts=S.posts.length,reads=S.bodyReads.length,n=shown.length,row=item(key),show=row.querySelector('.opc-stars-heading > .opc-stars-show');
+        tap(show);await sleep(10);
+        record(prefix+' top Show: collapsed '+row.dataset.kind+' calls exactly the existing Show once, without opening, loading, writing, reordering or scrolling',
+          shown.length===n+1&&shown.at(-1).key===key&&JSON.stringify(shown.at(-1).entry)===JSON.stringify(S.stars[key]||S.retained[key])&&item(key)===row&&!row.dataset.open&&
+          !row.querySelector('.opc-stars-reader,.opc-stars-actions')&&items.scrollTop===top&&order()===before&&S.posts.length===posts&&S.bodyReads.length===reads);
+        row.querySelector('.opc-stars-head').click();await until(()=>item(key)?.querySelector('.opc-stars-reader'),'top row opened');
+        const opened=item(key),reader=opened.querySelector('.opc-stars-reading'),n2=shown.length;
+        tap(opened.querySelector('.opc-stars-heading > .opc-stars-show'));tap(opened.querySelector('.opc-stars-actions > .opc-stars-show'));await sleep(10);
+        record(prefix+' top Show: opened '+row.dataset.kind+' keeps BOTH identical Shows, neither closing the entry or replacing its reader',
+          shown.length===n2+2&&shown.slice(-2).every(s=>s.key===key)&&opened.querySelectorAll('.opc-stars-show').length===2&&
+          opened.dataset.open==='true'&&item(key)===opened&&opened.querySelector('.opc-stars-reading')===reader&&
+          opened.querySelector('.opc-stars-heading > .opc-stars-show').outerHTML===opened.querySelector('.opc-stars-actions > .opc-stars-show').outerHTML);
+      }
+    }finally{api.closeList();for(const key of keys){delete S.stars[key];delete S.retained[key];delete S.items[key];delete S.bodies[key];}S.rev++;await api.refresh();}
   };
   // The actual list renderer on both pages, scrolled well into tall entries. Keep several saved readers open above the
   // tap: paintList moves those mounted boxes into its fragment before replacing the rows. That layout change is part of
@@ -409,10 +501,10 @@
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS,glareCSS]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css'].map(read));
+      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css','glare.css'].map(read));
     // ---------------------------------------------------------------- the phone (/m): Managers A (selected) and B
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',ub='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
     const manager=(uuid,title,created)=>({source:'host',role:'Manager',uuid,executionId:'cc-'+uuid,generation:1,targetRef:'target-'+uuid,sessionRef:'session-'+uuid,
@@ -464,7 +556,7 @@
       };
     `;
     const frame=document.getElementById('phone');
-    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+'</style></head>')
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+glareCSS+'</style></head>')
       .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,noteEditor,itemStars,app+'\nfixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation');
@@ -539,7 +631,7 @@
     maxButton.click();await sleep(30);
     check('phone: restored, the composer is back under the list',maxButton.getAttribute('aria-pressed')==='false'&&sheet.getBoundingClientRect().bottom<=el('composer').getBoundingClientRect().top+1);
     check('phone: each entry says what it is, the excerpt, where and when ['+items().map(n=>n.querySelector('.opc-stars-what').textContent).join(' | ')+']',
-      items()[0].querySelector('.opc-stars-what').textContent==='🔧 Bash · stored'&&items()[1].querySelector('.opc-stars-what').textContent==='💬 You'&&
+      items()[0].querySelector('.opc-stars-what').textContent==='🔧 Bash · stored · Manager A'&&items()[1].querySelector('.opc-stars-what').textContent==='💬 You · Manager A'&&
       items()[1].querySelector('.opc-stars-excerpt').textContent==='Please check the build'&&/Manager A/.test(items()[1].querySelector('.opc-stars-where').textContent));
     scope('all').click();await sleep(20);
     check('phone: All lists every star, other conversations included ['+keys().length+']',keys().length===4&&keys().includes(bKey));
@@ -550,15 +642,15 @@
     w.visualViewport.height=w.innerHeight-320;el('draft').focus();
     check('phone: a press on the sheet\'s filter is never held (the field takes the keyboard); its buttons are',!press(filter)&&press(scope('all')));
     d.dispatchEvent(new w.PointerEvent('pointerup',{bubbles:true}));el('draft').blur();w.visualViewport.height=w.innerHeight;w.visualViewport.dispatchEvent(new w.Event('resize'));await sleep(10);
-    // A collapsed entry is its head alone: its saved copy and its buttons show only once it is opened. The reader's
+    // A collapsed entry has the head and its sibling Show: saved-copy controls and the bottom row wait until opened. The reader's
     // checks keep going on a red (guarded, recorded), so a run of the code before them records every case.
     const item=key=>items().find(n=>n.dataset.key===key);
     const settle=async(fn,ms=600)=>{for(let i=0;i<ms/5;i++){if(fn())return true;await sleep(5);}return false;};
     const texts=(node,sel)=>[...node?.querySelectorAll(sel) || []].map(n=>n.textContent);
     const openItem=async key=>{if(item(key)?.dataset.open!=='true')item(key)?.querySelector('.opc-stars-head')?.click();
       await settle(()=>item(key)?.querySelector('.opc-stars-actions')&&!item(key).querySelector('.opc-stars-saved-note:only-child'));await sleep(10);return item(key);};
-    record('phone: a collapsed entry is its head alone: no buttons, no saved copy ['+items().map(n=>n.querySelectorAll('button').length).join()+']',
-      items().every(n=>n.querySelectorAll('button').length===1&&n.querySelector('.opc-stars-head')&&!n.querySelector('.opc-stars-actions, .opc-stars-reading')));
+    record('phone: a collapsed entry has only the head and Show ↗, no saved copy or bottom buttons ['+items().map(n=>n.querySelectorAll('button').length).join()+']',
+      items().every(n=>n.querySelectorAll('button').length===2&&n.querySelector('.opc-stars-heading > .opc-stars-show')&&!n.querySelector('.opc-stars-actions, .opc-stars-reading')));
     // A tap shows the saved copy, read as a tool view reads: a call's Input and Output as two regions, each exactly.
     await openItem(callKey);
     const regionText=(node,name)=>node?.querySelector('.opc-stars-reader[data-region="'+name+'"]')?.textContent;
@@ -743,7 +835,7 @@
       tools:[...layer?.querySelectorAll('.opc-stars-tools button') || []].map(b=>b.textContent).join('|'),pretty:layer?.querySelector('[data-mode="pretty"]')?.getAttribute('aria-pressed'),
       maxHeight:out&&w.getComputedStyle(out).maxHeight,inner:out&&[out.scrollHeight,out.clientHeight]};
     record('phone: ⤢ Expand lays the saved copy over the whole screen (the large reader\'s own sheet): its toggles on top (no Expand), Pretty kept, readers at full height '+JSON.stringify(expandedView),
-      !!layer&&lb.top<=1&&lb.height>=w.innerHeight-2&&expandedView.what==='🔧 Write · stored'&&expandedView.tools==='Readable|Pretty|Raw|Wrap|Copy'&&
+      !!layer&&lb.top<=1&&lb.height>=w.innerHeight-2&&expandedView.what==='🔧 Write · stored · Manager A'&&expandedView.tools==='Readable|Pretty|Raw|Wrap|Copy'&&
       expandedView.pretty==='true'&&expandedView.maxHeight==='none'&&Math.abs(out.scrollHeight-out.clientHeight)<=1);
     layer?.querySelector('[data-mode="readable"]')?.click();await sleep(10);
     record('phone: a choice in the Expand view is the entry\'s choice too',layer?.querySelector('.opc-stars-reader .inspector-document')?.textContent==='line one\nline two\n\tindented'&&
@@ -772,16 +864,17 @@
     await api.leaveViewer();await until(()=>settled()&&rowOf('The build is green.'),'back to A');
     // Another Manager's star: opened read-only (a viewed session), the starred row itself flashed, Send and the draft untouched.
     api.starred('all');await sleep(30);
-    await openItem(bKey);item(bKey).querySelector('.opc-stars-show').click();
+    if(item(bKey).dataset.open==='true')item(bKey).querySelector('.opc-stars-head').click();
+    item(bKey).querySelector('.opc-stars-heading > .opc-stars-show').click();
     await until(()=>settled()&&d.querySelector('.m-flash'),'jump to B');await sleep(30);
     const flashed=d.querySelector('.m-flash');
     check('phone: Show in conversation opens another Manager read-only at exactly the starred row: viewed, not selected, the draft and saved target as they were '+
       JSON.stringify({viewing:api.state.viewing?.executionId,selected:api.state.selected,from:chat().from,flashed:flashed?.querySelector('.m-prose')?.textContent}),
       api.state.viewing?.executionId===B.executionId&&api.state.selected===A.executionId&&savedTarget()===A.executionId&&el('draft').value==='my draft, untouched'&&
       flashed?.querySelector('.m-prose')?.textContent.trim()==='B answer five'&&d.querySelectorAll('.m-flash').length===1&&chat().from===0&&!el('target').hidden);
-    // Show left the list where it was: the ★ tab comes back to it, the entry still open.
+    // Show from the collapsed row left it collapsed: the ★ tab comes back to the same list.
     el('view-starred').click();await sleep(30);
-    check('phone: after Show in conversation the ★ tab comes back to the list, the entry still open',api.state.view==='starred'&&!sheet.hidden&&item(bKey)?.dataset.open==='true');
+    check('phone: after Show from a collapsed entry the ★ tab comes back to the list, the entry still collapsed',api.state.view==='starred'&&!sheet.hidden&&item(bKey)&&!item(bKey).dataset.open);
     // Programs' global ⋯ asks /m for the ★ view at All.
     api.showView('programs');await sleep(20);scope('conversation').click();w.opcStarredList();await sleep(30);
     check('phone: Programs\' ⋯ → ★ Starred goes to the same ★ view at All',!sheet.hidden&&api.state.view==='starred'&&scope('all').getAttribute('aria-checked')==='true');
@@ -823,6 +916,7 @@
     const mountList=w.opcItemStars.openList;w.opcItemStars.openList=options=>mountList({corner:maxButton,...options});
      const resizePhone=async px=>{frame.style.width=(px+frame.getBoundingClientRect().width-d.documentElement.clientWidth)+'px';await sleep(25);check('phone fixture width is exactly '+px+' px',d.documentElement.clientWidth===px);};
      api.starred('all');await reviewNotes(w,sheet,PS,'phone',w,resizePhone);
+    await reviewTopRows(w,sheet,PS,'phone',resizePhone);
     await scrollEntries(w,sheet,PS,'phone',async back=>{if(back)el('view-starred').click();else api.showView('chat');});w.opcItemStars.closeList();
     w.opcItemStars.openList=mountList;
 
@@ -916,7 +1010,7 @@
     delete DS.stars[d2Key].note;delete DS.stars[d2Key].noted;DS.rev++;await dw.opcItemStars.refresh();await sleep(20);
     dscope('all').click();await sleep(20);
     const ditem=key=>pop.querySelector('.opc-stars-item[data-key="'+key+'"]');
-    record('desktop: a collapsed entry is its head alone',[...pop.querySelectorAll('.opc-stars-item')].every(n=>n.querySelectorAll('button').length===1&&!n.querySelector('.opc-stars-actions')));
+    record('desktop: a collapsed entry has its head and sibling Show ↗',[...pop.querySelectorAll('.opc-stars-item')].every(n=>n.querySelectorAll('button').length===2&&n.querySelector('.opc-stars-heading > .opc-stars-show')&&!n.querySelector('.opc-stars-actions')));
     ditem(d2Key).querySelector('.opc-stars-head').click();
     for(let i=0;i<120&&!ditem(d2Key)?.querySelector('.opc-stars-reader .inspector-md-rendered, .opc-stars-saved-text');i++)await sleep(5);await sleep(20);
     const dtexts=sel=>[...ditem(d2Key)?.querySelectorAll(sel) || []].map(b=>b.textContent).join('|');
@@ -934,16 +1028,17 @@
       record('desktop: a press outside the Expand panel closes it alone',!dbigHost.querySelector('.opc-stars-expanded')&&dbigHost.hidden&&rect(pop).width>200);
     }else record('desktop: Escape and a press outside (no Expand view to close)',false);
     await reviewNotes(dw,pop,DS,'desktop');
+    await reviewTopRows(dw,pop,DS,'desktop');
     await scrollEntries(dw,pop,DS,'desktop');
     dd.querySelector('.global-menu .item-stars-open').click();await sleep(20);
-    ditem(d2Key).querySelector('.opc-stars-head').click();await until(()=>ditem(d2Key)?.querySelector('.opc-stars-reader'),'desktop reader restored');
+    check('desktop: the destination check starts from a collapsed entry',!!ditem(d2Key)&&!ditem(d2Key).dataset.open);
     hellos.length=0;
-    ditem(d2Key).querySelector('.opc-stars-show').click();
+    ditem(d2Key).querySelector('.opc-stars-heading > .opc-stars-show').click();
     await until(()=>dapi.state.session?.uuid===u2&&!dapi.state.loading&&de('history-events').querySelector('.reveal-flash'),'desktop jump').catch(e=>{throw new Error(e.message+' '+JSON.stringify({uuid:dapi.state.session?.uuid,loading:dapi.state.loading,notice:de('sessions-notice')?.textContent,status:de('history-status')?.textContent,rows:dapi.state.rows.size,viewOnly:dapi.state.viewOnly,errors:deskFixture.errors,req:deskFixture.requests.filter(u=>/events|item-stars/.test(u)).slice(-6)}));});await sleep(300);
     const dflash=[...de('history-events').querySelectorAll('.reveal-flash')];
-    check('desktop: Show in conversation opens the other Manager view only at exactly the starred row, with no target action (no hello), the pane staying with its entry open '+
+    check('desktop: Show from the collapsed entry opens the other Manager view only at exactly the starred row, with no target action (no hello), the pane staying with its entry collapsed '+
       JSON.stringify({hellos:hellos.length,viewOnly:dapi.state.viewOnly,flashed:dflash.map(n=>n.querySelector('.event-prose')?.textContent),ribbon:de('ribbon-session').textContent}),
-      rect(pop).width>200&&ditem(d2Key)?.dataset.open==='true'&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&dflash[0].querySelector('.event-prose')?.textContent.trim()==='D2 answer five'&&
+      rect(pop).width>200&&!!ditem(d2Key)&&!ditem(d2Key).dataset.open&&hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2&&dflash.length===1&&dflash[0].querySelector('.event-prose')?.textContent.trim()==='D2 answer five'&&
       /· view only$/.test(de('ribbon-session').textContent));
     de('history-reload').click();await until(()=>!dapi.state.loading&&drow('D2 message 129'),'reload');await sleep(300);
     check('desktop: Reload of that view-only conversation still targets nothing ['+hellos.length+']',hellos.length===0&&dapi.state.viewOnly==='host:cc-'+u2);

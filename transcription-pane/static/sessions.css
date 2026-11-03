@@ -683,6 +683,20 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 /* While the halt line still sits inside the status topbar, it takes a whole second row of it. */
 #history-topbar > #history-halt { order:3; flex:0 0 100%; }
 #history-halt[hidden] { display:none; }
+/* ＋ New Manager and ↳ New sub-session at the very right of the row: glyphs only, the words in their tooltips. */
+#history-new { order:2; flex:none; display:flex; gap:3px; margin-left:auto; }
+#history-new[hidden] { display:none; }
+#history-new > button { width:24px; height:24px; padding:0; line-height:1; background:transparent; border-color:var(--line); color:var(--text-2); }
+#history-new > button:hover:not(:disabled) { background:var(--surface-3); color:var(--text); }
+/* The one New Manager box, moved here when opened from this row (app.js placeNewBox). It lies over the conversation, so
+   opening it changes no height: Following and the reading place never notice. It hangs from the row whatever the row wraps
+   to, and fits the frame: on this absolute box 100% is the row's own height. It shows only while it holds something. */
+#history-new-slot { display:none; position:absolute; top:calc(100% + 3px); right:0; width:min(460px,100%); max-height:calc(100vh - 27px - 100%); overflow:auto; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface); box-shadow:0 8px 28px #0008; }
+#history-new-slot:has(#claude-new-manager-form:not([hidden]),#claude-new-sub-form:not([hidden]),#claude-new-status:not(:empty)) { display:block; }
+#history-new-slot :is(#claude-new-manager-form,#claude-new-sub-form) { margin-top:0; border:0; }
+/* Box closed, launch under way: this line alone stays, and ✕ (a click on it) dismisses it. */
+#history-new-slot #claude-new-status { margin:0; padding:3px 7px; cursor:pointer; }
+#history-new-slot #claude-new-status::after { content:" ✕"; }
 /* the OpenCode conversation header: where Dan is (title, ses_ id with copy, Open in CodeNomad) */
 .oc-header { flex:none; margin:3px 0 2px; padding:3px 8px; border:1px solid var(--glance-border); border-left:2px solid var(--backend-opencode); border-radius:4px; background:var(--glance-bg); font-size:var(--fs-small); }
 .oc-header-line { display:flex; flex-wrap:wrap; align-items:baseline; gap:3px 8px; min-width:0; }
@@ -1083,6 +1097,19 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .opc-stars-item { flex:none; padding:6px 10px 8px; border:1px solid var(--line); border-left:4px solid #ffd75e; border-radius:0 8px 8px 0; background:var(--surface-2); }
 :is(#item-stars,#stars-pane) .opc-stars-item[data-unstarred=true] { border-left-color:var(--line); opacity:.7; }
 :is(#item-stars,#stars-pane) .opc-stars-head { display:flex; flex-direction:column; gap:2px; width:100%; padding:0; text-align:left; border:0; background:transparent; }
+/* Sibling buttons, one shared top row; excerpt/place still use the whole width of the head's three-row grid. */
+:is(#item-stars,#stars-pane) .opc-stars-heading { display:grid; grid-template-columns:minmax(0,1fr) auto; gap:2px 6px; }
+:is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-head { grid-area:1 / 1 / 4 / 3; display:grid; grid-template-columns:subgrid; grid-template-rows:subgrid; min-width:0; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-line { grid-area:1 / 1; align-self:center; }
+:is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-excerpt, .opc-stars-where) { grid-column:1 / -1; }
+:is(#item-stars,#stars-pane) .opc-stars-heading > .opc-stars-show { grid-area:1 / 2; align-self:center; z-index:1; white-space:nowrap; padding-inline:8px; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-when { flex:none; white-space:nowrap; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-what { display:flex; align-items:baseline; gap:4px; }
+:is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-speaker,.opc-stars-conversation) { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-conversation { display:flex; }
+:is(#item-stars,#stars-pane) .opc-stars-heading .opc-stars-conversation-prefix { min-width:0; overflow:hidden; text-overflow:ellipsis; }
+:is(#item-stars,#stars-pane) .opc-stars-heading :is(.opc-stars-index,.opc-stars-what[data-you] .opc-stars-speaker) { flex:none; }
+:is(#item-stars,#stars-pane) :is(.opc-stars-conversation-short,.opc-stars-date-short) { display:none; }
 :is(#item-stars,#stars-pane) .opc-stars-line { display:flex; align-items:baseline; gap:8px; min-width:0; }
 :is(#item-stars,#stars-pane) .opc-stars-what { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 :is(#item-stars,#stars-pane) :is(.opc-stars-when, .opc-stars-where) { font-size:var(--fs-small,12px); color:var(--text-dim); overflow-wrap:anywhere; }

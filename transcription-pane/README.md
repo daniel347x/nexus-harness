@@ -45,7 +45,8 @@ not plain "Ready", UUID/source on hover), model/thinking pill, Manager model/thi
 the context line stay visible, in smaller type; the OpenCode session dropdown is hidden; receipts,
 status lines, Refresh/Wait/Re-check settings and Refine-without-context sit behind one
 **▸ details** toggle (collapsed by default, remembered). **＋ New Manager** sits at the top of the
-conversation view's session list in its normal header (round 6). The only Interrupt is the
+conversation view's session list in its normal header (round 6), and as a small ＋ at the right of
+the conversation's top row. The only Interrupt is the
 one beside Send. The context **view** dialog opens scrolled to the newest context; Escape
 closes it (native dialog). The buttons under the editor (Refine, Send, Interrupt, last sent,
 originals) are compact single-line buttons; the cost totals wrap to their own line when narrow.
@@ -414,7 +415,7 @@ Each host window or selector is read through every byte-bounded list page, with
 the same selection and a fresh per-call read deadline. An older host's array is
 the complete answer after one call; Everything live explicitly selects all ages.
 **Last 7 days · 30 days · Everything live** selects the live scope, desktop and phone Programs.
-On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before.
+On desktop (embedded or `/sessions`), **⤢** immediately right of **Show** toggles a compact Programs header: only the Show row remains above the list, hiding New Manager/sub-session and their forms/status, quota, live-scope selector, host/activity captions, list info and stored native history; a nonempty notice still shows, and every list section, filter and fold works as before. The conversation top row's ＋ and ↳, and the box opened from them, are outside it.
 Press **⤡** to restore the header with open forms and drafts untouched; the desktop choice is remembered in this browser across reloads.
 Phone Programs has the same button at the right end of **Show**: it maximizes the pane, hiding the
 live-scope row and other header extras, leaving Show and the tiny activity/updated line. Press it
@@ -1680,6 +1681,25 @@ current behavior only.
   touches the Claude host, so it is the crisis route while that host is down. The pane never runs
   `oc.sh session sub` itself: the new sub-session does, per [ap:M8T0EO], and stamps
   `--session 219-b` from then on.
+* **＋ and ↳ in the conversation's top row** (desktop): the same two buttons as glyphs, the words in
+  their tooltips, at the very right of `#history-topbar`, siblings of the ribbon and never inside it
+  (`activity()` rewrites the ribbon every second). `renderNewManager` hides and disables them on
+  Programs' own rule, so they are off when the backend is not Claude and on `/sessions` alone; they
+  stay there whatever conversation is shown, and with nothing selected. A click runs Programs' own
+  opener with the one box moved under the row: `placeNewBox` (`app.js`) moves `#claude-new-box`, both
+  forms and the status line, into `#history-new-slot`, and back when opened from Programs, as it
+  moves `#manager-new-choices` between the two forms. So every control, handler and launch path is
+  the one above, nothing is duplicated, and opening from either place fetches the box, which can
+  never be left in a hidden pane; a second click on the glyph closes it. It lies over the conversation,
+  hung from the row whatever the row wraps to and fitted to the frame with its own scroll (CSS alone:
+  on this absolute box `100%` is the row's height), so opening it changes no height and Following and
+  the reading place never notice. **Launch & select** or **Send** closes it as
+  above and only the status line stays under the row, so no pane opens or closes. Under the row that
+  line lasts until its work is done: it goes when the launch is adopted (the conversation is on the
+  new session by then, and the editor's own status says Ready), on Close, or on its ✕; a refusal
+  reopens the box here with the words kept, and a failure after the box closed stays in red until
+  dismissed. In Programs the line stays as it always has. The phone has both under ⋯ in Chat's row,
+  two taps, and its row has no room: `/m` is unchanged.
 * **Quota row** (desktop sidebar only, under ＋ New Manager, above the Show filter; `static/sessions-quota.js`,
   never loaded by `/m` or `/m-programs.html`): one small gauge per allotment window the phone's Context
   view shows (Claude five-hour `5h` while Anthropic still reports it, `wk`, `Fable`; every ChatGPT window; the
@@ -1788,6 +1808,41 @@ tab's) is added back on load. The old single draft becomes the first (yellow) dr
 version (its text before its last applied Refine, or a parked result). Checks: `tests/drafts.test.cjs` (the store, and the
 desktop's actual `app.js` refining one draft in the background while another is sent, RA&S from the background, an edit
 during Refine). Activation: a page reload (desktop and `/m`).
+
+### The banner on an older Manager (desktop and phone)
+
+An older Manager conversation looks just like the current one, so Dan could dictate to it by mistake. When the Manager
+a Send would reach is older than the current one, an amber bar right above the text box says so, naming both: **Send goes
+to Manager-Session-246. The current Manager is Manager-Session-247.** It is a warning, never a refusal: Send to the older
+Manager works exactly as before, with no confirmation and no extra tap.
+
+- **Current** is the top of Programs: `newestManagerRow` on the desktop (through `opcCurrentManager.read`), the first of
+  `state.managers` on the phone, both by `opcManagerOrder` across both backends. **Older** is a lower Manager-Session number
+  (`opcOlderManager.judge`): the current Manager and its sub-sessions (`247-a`) get no bar, a sub-session of an older primary
+  (`246-a`) does, and a name with no number is never judged.
+- **It follows Send's target, never the screen.** The desktop reads the editor's validated target and the phone the selected
+  Manager, so a live or sleeping (reconnects on Send) older Manager on either backend gets it, even with a worker on screen. No
+  bar for an older Manager opened view-only (★ Show, the phone's Read ›), an ended Manager Send cannot reconnect, 📦 History,
+  Conductors, workers, seats and helpers, or the legacy CodeNomad surface. With Programs on 📦 History the desktop has no live
+  list: the warning stands on the last word, without the button.
+- **The one tap** (`moveToCurrentManager` in `app.js`, `phoneMoveToCurrent` in `m.js`) says what it will do, and adds no Send route,
+  journal or receipt. **Send to 247** with text in the box; **Send it to 247 too** with an empty box and a Send just delivered to
+  this Manager from this device (from the Send journals: its newest, under 30 minutes old, never carried across before, with
+  a line naming it); **Go to 247** with neither. It selects the current Manager by its row's own path (`openManagerRow`; the
+  phone's `selectManager`), then calls the ordinary Send. Just-sent text becomes a draft of its own first (`drafts.stage`, the
+  reply view's way), so a stopped Send keeps it on a chip; an unsent draft keeps its colour and clears on its own receipt.
+- **Nothing is offered while a Send, Refine, control or selection is on its way:** a Send's text stays in its draft until
+  its receipt, so moving it then would send it twice. A second tap is nothing (`state.managerMove`), and the desktop revokes
+  the older target at the tap, so a stray Send cannot land there during the selection's moment. Any stop keeps the words and says
+  so; text edited while moving is not sent.
+- **It undoes nothing:** the older Manager already has a just-sent message and may be acting on it; the line says it keeps it.
+- **Phone:** the bar sits in the composer, above the draft chips, so it shows under every view and above the maximized box.
+  Its button acts on the touch's lift (`LIFT_CONTROLS`, with the action row) and keeps the keyboard up. **Desktop:** in the
+  dictation column, above the draft chips; a column under 420 px uses the short numbers, and the button drops under the words.
+
+Code: `static/older-manager.js` (the decisions and the paint), `older-manager.css`, `olderManagerView`/`renderOlderManager`
+(`app.js`), `olderView`/`renderOlder` (`m.js`), `currentManager`/`openCurrentManager` (`sessions.js`). Activation: a page reload.
+Checks: `older-manager.test.cjs`, and the `older-manager` and `phone-older-manager` suites.
 
 ### Claude accounts: new-work default and separate full restart
 
@@ -2417,9 +2472,22 @@ program ★ and trimming: a starred item never keeps its program or conversation
   another scope or conversation starts at the list's top) and **★ Starred · 📝 Noted**, two switches: both lit is the stars
   then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list, newest note first;
   tapping the one lit switch hands over to the other. The scope and switches are remembered per device
-  (`pane_stars_list_v1`). A text filter, newest star first. Each entry: 🔧 tool ·
-  status or 💬 who, the excerpt, where and when, its note (whole, yellow, rendered as Markdown, just under the head and outside its button: its links open, its text
-  selects, a plain tap opens or closes the entry); collapsed, that is all it shows. A head or plain note tap keeps that
+  (`pane_stars_list_v1`). A text filter, newest star first. Each entry's top row, desktop and phone: **its conversation**,
+  **date and time** (today included), **(sent)** for a message or **(called)** for a tool call, then
+  **Show ↗** at the far right. This is the item's time in its conversation, in every list mode, not when it was starred
+  or its note changed; if that time was not recorded, the star's date/time says **(starred)** instead (neither known:
+  **— (time unknown)**). A past year is included; hover gives the full conversation, star and note-last-changed stamps.
+  A Manager's label is **💬 Manager-Session-237** (a sub-session its own **219-a**), from the star's saved `managerSession`,
+  even after a rename; Dan's message keeps **💬 You · Manager-Session-238**. Another conversation uses its saved title,
+  then role, then the old **Answer** / **You** wording; a call keeps **🔧 tool · status · conversation**. A worker's
+  launching Manager number is never mistaken for its conversation. No lookup, back-fill or store change.
+  Show is a sibling of the head button, never nested inside it: one tap shows the item without opening or closing the
+  entry, loading its saved copy or moving the list. On the phone **Session 237**, **You · 238**, and a numeric date with
+  24-hour time keep the row on one line at 375 and 390 px, in normal and glare mode; a Manager's number never elides,
+  a call's tool/status give way first, other long titles elide with the full name on hover. The desktop keeps the full
+  Manager-Session wording (a narrow column elides its prefix, never the number). The excerpt and place still use the full width below, then its note (whole,
+  yellow, rendered as Markdown, just under the head and outside its button: its links open, its text
+  selects, a plain tap opens or closes the entry). A head or plain note tap keeps that
   entry's top at the same place on screen, opening downward or closing in place, through the saved copy's later load too
   (`paintList`: a keyed head anchor captured before cached readers move, with native scroll anchoring off on the list).
   Scrolling while it loads keeps your new reading position, never an old tap offset. Closing at the end leaves just
@@ -2432,7 +2500,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   `#item-stars`, never squeezed into the column; Close, Escape or a press outside returns to the
   list; the rounds list's press-and-hold opens a whole message in this same reader, `readWhole`). The choices are the entry's while the list is mounted: a repaint keeps them and each reader's scroll, and waits for
   a text selection in the list to end. Below, one compact row on the iPhone (375 px and up): **Show ↗** (in conversation),
-  **Note**, **★ Unstar** (or **☆ Star**), **⋯**, then **▴**. Note opens the Edit Note window (`editNote`, below).
+  **Note**, **★ Unstar** (or **☆ Star**), **⋯**, then **▴**. Note opens the Edit Note window (`editNote`, below); **⋯** also holds a message's **↩ Reply**.
   **⋯ → Copy** (formerly **⧉ Manager**) copies a Markdown block for pasting into a Manager conversation: what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key and the
   excerpt; nothing is sent. A toast reports Copied or Copy failed after the menu closes. **Delete note**, in that same
@@ -2451,7 +2519,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
   `retainedNoted`, newest note first by its `noted` time, else its star's), in the same scope and text filter; it opens
   its saved copy as any entry, with Show ↗, Note, ☆ Star (restoring it exactly), ⋯ (Copy and Delete note) and ▴, never Unstar.
-  **Tap the entry's heading or plain note text first** to reach these buttons; deleting its note removes that unstarred
+  **Tap the entry's heading or plain note text first** for the saved copy and bottom buttons; its top-right Show is already there. Deleting its note removes that unstarred
   entry from the group at once. The count line says "N starred · M noted".
 - **Show in conversation is read-only.** It asks `/api/item-stars/resolve` where the conversation is now and shows it
   in the conversation pane, leaving the list where it is (a hidden conversation pane shows again, pressed and remembered,
@@ -2476,7 +2544,9 @@ or in its press-and-hold reader). It is created on the page's body when it
 opens and removed when it closes, so it is never left hidden over the page and no redraw of the Programs tree or the ★ list
 touches its text. **Phone:** the whole visible screen, on the same `--m-viewport-top` / `--m-viewport-height` that keep the
 large reader and the maximized text box above the keyboard; the Programs frame asks `/m` to open it (as it does for ★ Starred),
-and focus goes into the box at once so the keyboard comes up. **Desktop:** a large panel over the page. Notes are
+and focus goes into the box at once so the keyboard comes up. **Desktop:** a large panel over the page; an item's note opens in the
+page around the sessions frame (`item-stars.js` `noteEditor`), as the reply view does, so it has the whole window. A session's note keeps
+its single column in the frame. Notes are
 multi-line, up to 16,000 characters. **Save** closes it only once the note is saved (a failure keeps the text and says
 why); **Cancel** closes and drops unsaved text; **Escape** is heard first (before the large reader's own Escape) and closes it
 keeping unsaved text; Ctrl/⌘+Enter, F4 and Shift+F11 save, so no Send shortcut reaches the draft under the window, and Alt+R is the window's own Refine, never the page's. **Delete note** is a separate red button at the bottom, only when a saved note
@@ -2573,34 +2643,72 @@ there is no API-key fallback. It stops after 300 s, when the page goes away (its
 killing its whole process group, and a running call holds `start.sh restart` like a Send. Activation: the guarded pane
 restart (the route is new), then reload the desktop pane and `/m`.
 
+**The message in view** (`messageView` in `note-editor.js`, `.opc-msg` in `note-editor.css`, shared by this window and the reply view): a window on a
+starred or retained item, and every reply, shows the message it answers while he answers it, rendered as the conversation renders it (`opcMessageMarkdown`, GFM as
+written, not a note's line breaks), whole, in its own scroller. **Desktop:** the panel takes the page's whole size (up to 1560 × 1240), the message beside the working
+side at 55/45, or above it (30/70) on a window under 860 px; there is no divider, since the box needs less width than the reading does. Claude's block sheet lies
+over the working side alone (`work`), so he picks blocks with the message in sight. **Phone:** the view sits above the box and shares the room above the buttons with
+it, 4 to 5, the box never under about two lines; a very short screen squeezes the view first. With the keyboard up the labels give way: the where line, the Edit Note
+title (it holds no control), the status to one line (an error stays whole), Delete note to its 🗑. **⤢** (floating in the view's corner, so it costs no row) gives the
+view all but the box's last two lines, the action row, the reply's ✕ and ? and any pills, one tap there and back; the box stays, keeps its focus and scrolls to what is being said, so dictation
+carries on across it. The press is cancelled and the tap acts on the lift (`liftTaps`, the one owner of the phone's tap rule, used by both windows; in the Edit Note
+window for ⤢ alone, its other buttons keeping their click). A press in the view with the keyboard up is cancelled too, links excepted, so nothing there can blur the
+box, and scrolling is the browser's own pan; the view takes no text selection while the keyboard is up. On the desktop a press on its scrollbar keeps the focus and a
+plain click hands it back to the box, so Wispr's text never goes astray; a drag still selects, for Copy. Handles in it are plain text (`data-opc-no-handles`): a stray
+tap must not open View under the window. **The text** comes from whoever opens the window (the row's own, the ★ entry's saved copy), else from one read of its own:
+`note-context` with `subject=whole` and the 5 KiB budget, apart from Refine's context, so Refine's cache and status line never hear of it. A tool call's view is what
+the note's Refine reads, cut head and tail by the server (8 and 16 KiB), exact text and not Markdown, saying that ⤢ Expand on its ★ entry reads it whole, so a phone
+never fetches a huge output. An item that cannot be read (trimmed, gone, a failed read, no text kept) says so where the view would be, with its excerpt, and the window
+works on. A session's note has no one message and keeps its window. **Cost:** drawn once per window, at once up to 32 KiB and 40 ms after the tap beyond it, so the
+keyboard comes first; past 1 MiB its exact text; `contain: content` keeps its layout out of what he dictates beside it, and nothing he says touches it.
+
 ### ↩ Reply to an earlier turn (`static/reply.js`, `reply.css`)
 
 A **↩** on the head of every settled message that has an identity (`m.js` `makeRow`, `sessions.js` `makeRow`; desktop on hover; shown where
 the row has a stamped star, starred or not; never on a tool bar) opens one dedicated view in the page that holds the text box
 (`opcReply.open`; the sessions frame reaches it through `parent.opcReply`), so it covers that box and there are never two. A row with no
-identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. It uses the Edit Note window's layer:
+identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. A starred message's ↩ **Reply** is in its ★ entry's **⋯**
+(the saved copy in hand, no ref needed; gold while a reply waits; never on a tool call). It uses the Edit Note window's layer:
 the whole visible screen above the keyboard on the phone, a large panel on the desktop, and one textarea throughout, which stays editable
-and keeps the focus through all three phases, so nothing asks the keyboard to drop. With the phone's keyboard up a press on a control is
-cancelled to keep that focus, so every control acts as the finger lifts (`wireLift`, `m.js` `wireTapOnLift`'s rule): one activation whether or
+and keeps the focus through all three phases, so nothing asks the keyboard to drop. The message stays in view throughout (*The message in view*, above; it replaces the
+old excerpt). On the phone its scroller is the one reading area: on a pill the block's summary heads it in the pill's colour, a new pill reading from the top, and the
+pills share one row with the tick and Drop; on the desktop the card keeps the summary beside the message. With the phone's keyboard up a press on a control is
+cancelled to keep that focus, so every control acts as the finger lifts (`wireLift` on `note-editor.js` `liftTaps`, `m.js` `wireTapOnLift`'s rule): one activation whether or
 not a click follows, nothing for a finger that moved; with the keyboard down, and on the desktop, the native click stands. While the view is open it owns the screen: on the
 desktop every Send shortcut (`app.js` `wire`: Ctrl+Enter, F4, Shift+F11, Ctrl+Alt+Shift+Enter) is its go action and Alt+R its Refine
 (`opcReply.shortcut`), nothing in that handler reaches the main box, and a main-box Refine or legacy Send that ends underneath leaves the
 focus in the view. Closing it leaves the main draft and caret as they were and, on the desktop, gives the main box the focus back.
 
-1. **His instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
+1. **Phase 1, his instruction:** an empty box. Refine, After ---, selection and Undo are the **standard Refine** (`opcRefineCore.passage`,
    `buildRequest` with this browser's saved parts and the standard draft wrappers), with `replyContext`'s THE TURN, CHAT AFTER and REPLY MODE
-   (an instruction to the block writer). **RA&B** is Refine, then Blocks. Blank is allowed.
-2. **The blocks:** **✍️ Blocks** is the note writer's sealed call (`POST /api/note-writer`), built by `writerRequest` with `REPLY_WRITER_*`; his
+   (an instruction to the block writer, which may also say what he wants to ask; Refine keeps those words). **RA&B** is Refine, then Blocks.
+   Blank is allowed.
+2. **Phase 2, the blocks:** **✍️ Blocks** is the note writer's sealed call (`POST /api/note-writer`), built by `writerRequest` with `REPLY_WRITER_*`; his
    instruction goes as the existing text. Every block opens with a short `###` heading line, so he can choose by the headings without reading each
    block through (the reply's prompt only; `NOTE_WRITER_*` is unchanged). It is simply the block's first line: the sheet and the card render it, a
    pill's chip is named by it (`headingOf`), and a block without one (an old stored pill, or Claude left it out) works as ever. The box stays editable meanwhile: words said while Claude writes stay, on the instruction, and the
    pills wait above them. Several blocks come on a checkbox sheet, whose controls leave the box its focus while the phone's keyboard is up and
    whose OK or Cancel hand it back inside the tap; one block goes straight to its pill.
-3. **One pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
+   **His instruction does double duty.** Block by block, where it makes clear what he wants to ask or say about that topic, the writer also writes
+   a draft of his words after a line that is exactly `REPLY_DRAFT_MARK` (`<<<REPLY-DRAFT>>>`) inside the block; where it isn't clear the block has no
+   such line and that box stays empty, which is a correct answer. `REPLY_WRITER_SYSTEM_ADDITION` carries the rules: best effort; his own wording
+   verbatim where it is good, filled in a little where it reads thin and a little more for a tiny stub; never an invented question or opinion; first
+   person to the Manager; never repeating the summary or answering the question. Words that only steer the summary stay blank; a wish for more than
+   the turn says (*I'd like more detail*) is something to say, so it is drafted. `splitDraft` runs after `parseBlocks`, which notes share and which is
+   unchanged: the text before the first bare marker is the summary and the text after it the draft, so nothing after a marker can reach the quote,
+   wherever on a line the marker sits. A marker merely mentioned in backticks or quotes is text; no marker, or nothing after it, is a blank box; a
+   block left with no summary drops out. The sheet shows each draft quietly under its block, after a ✎.
+3. **Phase 3, one pill per block,** the draft chips' look: a tap shows its summary and its own text in the box, ringed in its colour. Each pill refines
    on its own (`jobs`, as the drafts'), so he can move on while one pulses; a result lands only if that text is unchanged, else the edits stay
    and it waits as **Use result**. As in the main box, a result in the middle of the text stays selected and one at the end leaves the caret
    there; each pill keeps its own selection and scroll while the box shows another. REPLY MODE then carries the summary, read-only. Words tick
-   a pill; its tick holds it back; **Drop** removes it; **＋** goes back to the instruction for more blocks.
+   a pill; its tick holds it back; **Drop** removes it; **＋** goes back to the instruction for more blocks. A draft is simply the pill's text, which
+   he can edit, Refine or clear; it opens at its head with the caret at its end. **A draft counts only once the box has shown it,** because he may
+   send from a phone without reading: it stays `unread`, with ✎ on its chip and outside `goes`, until `paint` puts it in the box, and then it ticks like his
+   own words. A lone block is shown at once, so Send stays one tap; with several he opens each, one tap each, and **Send · N** counts what he has
+   seen. `unread` is stored, so a close or a reload keeps a draft waiting, and opening it in another tab counts here too. A draft arrives already
+   clean (`refined` is its text), so RA&S sends it without a pointless Refine; any edit of his brings Refine back, and after a Refine, Undo returns to the
+   draft.
 
 **Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them; each section says it replies to an earlier
 message and not the latest one, names the turn (whose, when, this conversation or which other one, how it began, its item key), quotes the
@@ -2617,7 +2725,7 @@ in its pill or says so over the page, with Open.
 **Help says what each step really does.** `TIPS` is one table of plain words: `paint` sets each button's hover text with its label, so a tip always
 fits what the button does now (RA&B or RA&S, ✍️ Blocks, Stop Claude or Send, Cancel, Undo, Redo or Use result), and the block sheet's OK and Cancel have
 theirs. Send's names the selected Manager (`host.target`), else *the Manager*. The phone has no hover: a **?** beside ✕ (and at the left of the block
-sheet's buttons, since the sheet covers it) lays this step's help over the panel (`showHelp`), the step's main action first, reading each control's own
+sheet's buttons, since the sheet covers it) lays this step's help over the panel (`showHelp`), the step's main action first, ⤢ among them, reading each control's own
 label and tip live, so the two cannot differ. It sits in the title, whose text gives up the width, so no row grows. It follows the view's tap rule: the
 box keeps its focus and the keyboard stays up, a tap anywhere on it closes it, a finger that moved scrolls it; words reaching the box and a change of
 step close it too.
@@ -2919,13 +3027,13 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
 - **Layout (2026-11-01, one header row):** one row of controls at the very top, in every mode and width: ‹ · *the name of
   what is on screen* (n/N and its description dimmer under it) · › · 🕘 Recent roots (where the row has room: 600 px and
-  up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **⋯** · maximize (below, under *View history*).
+  up, so the iPad and the desktop column; a phone reaches it first in ⋯) · **★ Saved views** (the ★ button, phone too) · **⋯** · maximize (below, under *View history*).
   Everything else is one tap away in **⋯**, each item its own sheet or panel, never a fold inside a fold: 🕘 Recent roots,
-  ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
+  ★ Saved views, ⚓ Docks, 🧩 Slice groups, 📋 *Paste a handle or spec…*; then this view: *Where it lives*, 🔍 *Find*, Source ⇄ Rendered,
   Copy MD, Refresh, ⚙ *Options…* (and ☀ on the page opened on its own). A *★ Save this view* belongs first in that second
   part. Under the header row: the Find bar while it is open, the status lines (*Compact view* with **Full**, errors, the
   daemon's notices, the archives line, the catalog's errors, short notes such as *Copied*), the **Outline**, the document.
-  Nothing shown yet, there is no header row: the empty View offers Recent roots (with its count), Docks, Slice groups and
+  Nothing shown yet, there is no header row: the empty View offers Recent roots (with its count), Saved views, Docks, Slice groups and
   Paste, one tap each. Phone and desktop share this; the desktop is denser.
 - **Divider:** a horizontal grip (a hairline with an iOS-style pill, 26 px tall for a thumb) between the outline and the
   document. Drag it with a thumb or a mouse (pointer capture, `touch-action: none` on the grip), or focus it and press
@@ -3218,6 +3326,13 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
   (`pane_view_roots_show_v1:‹embed›`). A saved card shows its own frozen depth, *↳ at n/N* and when it was saved; picking
   it puts that trail back at its cursor (and makes it that root's Recent-roots place). **↻ Save again** (on the saved
   card of the root on screen, or ⋯ once saved) replaces the copy with where you are now.
+- **Straight to Saved:** the header's **★** button (phone too, including Maximized), **⋯ → Saved views** right after
+  Recent roots, and the empty View's **Saved views** open this same panel with **★ Saved** selected and its filter cleared.
+  This selects Saved for that opening only: Recent roots keeps its remembered All/Saved choice. The switch inside the
+  panel still remembers explicit choices as before. ★ switches an open Recent-roots list to Saved; pressed again while
+  Saved is open, it closes the panel. Only the header door for the displayed mode lights. These doors remain with no
+  saved views yet (the panel explains how to save one), and hide only while the saved kind is unavailable. A page reload
+  loads these browser-only controls; no restart.
 - **Notes detached:** a saved view has its own 📝 note, rendered as Markdown like the Recent-roots notes (`noteBody`,
   `renderNote`'s rule) and edited in the **Edit Note window** of the page around (`note-editor.js`, with its Refine; /m and
   the desktop sidebar page load it), else the card's note box. A ★ copies the card's note once; after that the two are
@@ -3229,9 +3344,10 @@ Later digging from the same root (a handle tapped from an earlier point cuts the
 **The header row** (2026-11-01; it replaced the three-row strip and the Controls bar) sits at the very top of View whenever
 there is a root, and never folds: ‹ · the name of the entry on screen (a root's real name, however it was opened; under it,
 dimmer, n/N while there is more than one entry, and its description, else its source) · › · 🕘 Recent roots (where the row
-has room) · **⋯** · **maximize**. A tap on the name opens the inner-history sheet; its root card opens the root's pop-up.
+has room) · **★ Saved views** (one icon, phone too) · **⋯** · **maximize**. A tap on the name opens the inner-history sheet; its root card opens the root's pop-up.
 **⋯** (`toggleMenu` in `glimpse.js`) drops a menu from its button (Layout, above); a tap outside, Escape or ⋯ again closes
-it; Up/Down move between items. 🕘 (or ⋯'s first item, or the empty View's button) drops Recent roots under the row. In a
+it; Up/Down move between items. 🕘 (or ⋯'s first item, or the empty View's button) drops Recent roots under the row;
+★ (or ⋯ → Saved views, or the empty View's Saved views) opens the same panel already on Saved. In a
 short frame (the phone's keyboard up) the row folds away, as the strip did.
 
 **Two modes:** View as it is (the header row, the outline, the status lines, the document) and **Maximized**: the maximize
@@ -4067,7 +4183,23 @@ that follows (the shell's own, each keyboard resize or pan, iOS scrolling the pa
 keyboard leaves). It measures the screen as `visualViewport.pageTop` less `window.scrollY`, right
 both where positions count from the visible screen (iOS WebKit) and where they count from the
 page's layout (Chrome). Your own touch, press or wheel lets the line go, and a conversation
-following its newest message keeps following. A
+following its newest message keeps following.
+**The page's own width changing keeps that line too** (a rotation, an iPad's window split or resized):
+the rows rewrap unannounced and, going wider, the browser clamps `scrollTop`, whose scroll event at the
+very end used to read as Following. So the line at the top is remembered as the conversation scrolls, and
+the change makes it the held line above, put back before paint and again after every later resize, with no
+timer and no orientation event (`widthChanged` in `wireThumbStrip`). The trigger is
+`document.documentElement.clientWidth` alone: never a height, which the keyboard changes, and never the
+conversation's own width, which the shell narrows while holding its own line; a change that moved nothing
+finds the line where it is and writes nothing. The top line rather than the desktop's middle, because it
+is the line every other phone hold keeps and going there and back returns to it exactly; going to
+landscape, what sat lower on the screen goes below the fold, one short scroll away. Not while your own
+scroll moves, nor within half a second of it (`WIDTH_STILL_MS`, wider than `STILL_MS` because a rotation
+can stall the page while iOS's fling goes on): nothing is written then, and the next rotation holds what
+you read since. Turned while Programs, ★, Context or View shows, or under the maximized text box, the line
+is put back as Chat returns. The restore is neither Dan's scroll to Following nor to paging. Desktop engines
+resize and do not rotate, so a real device still has to show a real rotation; `/m?thumbdebug=1` logs each
+hold as `width-hold`. A
 finger on one of the text box's buttons (Refine, After ---, ⋯ and RA&S and their menus' items, Send, maximize) or the
 top view buttons (Chat, Programs, ★, Context, View), the **Rounds** pill or its 📝 notes badge holds the
 frame still until that tap is done: the keyboard resizing or the box losing
@@ -4298,9 +4430,15 @@ reversed Manager row click on both backends, with its fold chip, role filters, H
 the offer agreeing with Programs' newest Manager, the same button surviving a real mouse press across
 repaints, Enter/Space, the normal selected bar and the offer returning. Both backends' clicks reach the
 actual parent editor's validated Send / Refine target; named screenshots accompany its CDP receipt.
+`new-session-buttons` runs the actual editor and sessions page with real frames and a real mouse, Programs hidden: ＋ and ↳ right of
+the ribbon through its repaints and with nothing selected, the real box under the row, the reading place and Following untouched,
+one box across both places and ⤢, a short window, a refusal, Launch and ↳ Send once through the existing route landing on the new
+session in the same pane with its first message sent once (the real `browse-session` message, which `about:srcdoc` needs the app's
+`'*'` fallback to carry), a failure after the box closed, Programs' own buttons unchanged, the hidden and disabled rule and `/sessions`
+on its own; named screenshots accompany its CDP receipt.
 `conversation-width` runs the actual editor, sessions page, toggles and `item-stars.js` in real time (a ResizeObserver needs real
 frames, which virtual time does not give) with a real mouse: Show in a squeezed conversation with ★ Starred then closed, and
-reopened, a divider drag at every step, the window resized, a row taller than the view, a tool bar deep in its row, a row
+reopened, a divider drag at every step, the window resized, the top row wrapping in a narrow column, a row taller than the view, a tool bar deep in its row, a row
 repainted under the reading position, Following pinned through all of it, a pause staying a pause and no page loaded just after
 a wheel, the browser's clamp arriving before the observer, the very top, the column hidden and shown at another width, and
 Show with the column hidden.
@@ -4353,7 +4491,7 @@ same note refused while its run is on its way, a failed Refine and a failed save
 the text back, Refine's own stops saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
 a failure, a failed save keeping the window; and the note's row status (pending already as afterSave runs, done then
 cleared, cleared by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
-dropped). `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection. `conversation-notes` adds the ↩ on the actual pages. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no button without a subject,
+dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px. `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection. `conversation-notes` adds the ↩ on the actual pages. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no button without a subject,
 the context read once per window, the exact request (the fixed system prompt, conversation · subject · what followed · the
 task, the existing text as its own block, a session's whole conversation as the subject), the window read-only with Stop
 Claude meanwhile, the blocks on the picker drawn as notes, OK replacing the note with the checked blocks and `---` breaks,
@@ -4642,8 +4780,10 @@ observable) with `item-stars.js` against inert readers whose rows carry stamped 
 item's key, ref and label, nothing moved; the bar's ☆ never opens the bar and the opened top row shows the same ★; a failed
 save rolls back with its note; with the keyboard up a ☆ press keeps the keyboard and holds the shell until its click; ⋯ →
 ★ Starred goes to the ★ tab at This conversation (every tab on the 390 px row, the composer under the list, maximize and
-back), All, the filter, a collapsed entry bare (no buttons, no
-saved copy), an opened one's short buttons in one row, its reader (a call's Input and Output regions exact, Copy of
+  back), All, the filter, a collapsed entry's head and sibling Show (no bottom buttons or
+  saved copy), its always-dated time and true parenthetical (sent/called, fallback starred, unknown), today's date,
+  starred and retained-noted rows on one line at 375/390 px in normal/glare, both Shows sharing the same callback without
+  toggling, loading or moving the list; an opened one's short bottom buttons in one row, its reader (a call's Input and Output regions exact, Copy of
 the exact saved copy, a message's Markdown rendered and Source exact, a JSON call prettified with its multi-line
 string a document block, Pretty and Raw, Wrap, the choice and a reader's scroll kept through a repaint, a text
 selection holding the repaint) and ⤢ Expand (full screen, the same choices, Escape and Close closing only it),
@@ -4777,6 +4917,17 @@ late compatibility mousedown/blur and fresh click hit-test. A trusted CDP mouse 
 browser's real focus default too. The row stays under the first tap; a second attempt is never needed.
 `?app=PATH` loads another `m.js`: the code before this rule fails it (on opening the
 line lands near the bottom, on closing it jumps about 2,000 px up, and a second untouched cycle carries the stale hold).
+`phone-rotation` (a device suite that also runs unchanged in Playwright WebKit, where it sizes the frame) loads the actual `/m`
+page with real frames and a real ResizeObserver, a 70-turn conversation and scroll anchoring off on the whole page (one
+scenario on: no double correction): 390×844 → 844×390 → back reading the middle, the line at the top within 8 px and the same
+turn, the word there within two lines, no creep over repeated turns; reading the later half, where the browser clamps and the
+clamp must not start Following; 250 px above the end; landscape just above the end turned to portrait, the put-back landing at
+the very end without starting Following; Following pinned; turned while Context shows, and a real press on Chat
+not losing it; a tab away and back with no width change writing nothing; the iPad Mini rotated and a window narrowed to 320
+px in steps and back; a width change mid-fling, and a page stalled 300 ms past its last scroll, writing nothing, then or
+after; the shell on, its held line and a line scrolled to with it up; a tap between turns; a width change just after a touch,
+near the loaded top, reading no page; and a row reached with Show still on screen. `?app=` loads another `m.js`: the code before this
+rule fails it, the row 7,885 px off on the first turn (turn 35 of 70 becomes turn 65), and lost for good in the later half.
 `phone-shell-lifetime` adds the first plain/red Latest tap after keyboard hide and while it is up (it
 opens the rounds sheet; one tap on the sheet's ↓ Latest then reaches the end), trusted touch/mouse input
 and a separate late-click replay, actual target bounds/click delivery through blur, a neutral-tap

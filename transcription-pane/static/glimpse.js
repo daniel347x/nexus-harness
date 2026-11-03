@@ -614,7 +614,7 @@ const glimpseView = (() => {
   function closePanels() { for (const name of PANELS) $(name).hidden = true; }
   // A new root chosen by hand (a picker row, a pasted handle, a spec): its panel closes and the document takes the room.
   function chosenHere(rendering) { closePanels(); return rendering; }
-  // Nothing shown yet (no document, none on its way): the empty View offers Recent roots, Docks, Slice groups and Paste.
+  // Nothing shown yet (no document, none on its way): the empty View offers Recent roots, Saved views, Docks, Slice groups and Paste.
   function paintEmpty() { $('empty').hidden = !!state.held || state.busy; }
   // The outline's default: folded to one line on a phone (a frame or screen under 600 px wide), open on the iPad and the
   // desktop; a tap on its line folds or opens it for the rest of the page's life.
@@ -658,7 +658,7 @@ const glimpseView = (() => {
   function shown() { maxed.shown = null; paintMax(); }
 
   // ---- ⋯ View's menu, on the header row beside maximize, so in every mode (Maximized too) every control is one tap
-  // away: where to go (Recent roots, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, Find,
+  // away: where to go (Recent roots, Saved views, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, Find,
   // Source, Copy MD, Refresh, Options). A switch (Source) and Copy MD keep the menu open to show what they did; the
   // others close it and open their own sheet or panel.
   const menuOpen = () => !$('menu').hidden;
@@ -677,7 +677,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseToggleMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's ⋯ menu, dropped from its button on the header row (the row a maximized View keeps), so every control is one tap away in every mode, each item its own sheet or panel: Recent roots, ⚓ Docks and Slice groups (the pickers' sheets), Paste a handle or spec… (openPanel paste); then this view: where it lives, Find (its bar), Source ⇄ Rendered and Copy MD (both keep the menu open to show what they did), Refresh, Options… (openPanel opts), and ☀ on the page opened on its own. A tap outside, Escape or ⋯ again closes it; Up/Down move between items.,
+  //   comment=View's ⋯ menu, dropped from the header row (kept in Maximized), each item its own sheet or panel: Recent roots, then ★ Saved views (the same panel on Saved for this opening, without changing Recent roots' remembered switch), ⚓ Docks, Slice groups and Paste a handle or spec…; then this view: ★ Save this view / ↻ Save again, where it lives, Find, Source ⇄ Rendered and Copy MD (both keep the menu open), Refresh, Options…, and ☀ on the page on its own. A tap outside, Escape or ⋯ again closes it; Up/Down move between available items.,
   // ]
   function toggleMenu(open = !menuOpen(), {focus = false} = {}) {
     if (open) {
@@ -698,6 +698,7 @@ const glimpseView = (() => {
   function menuAct(act) {
     const close = () => toggleMenu(false);
     if (act === 'roots') { close(); closePanels(); history?.openRoots(); }
+    else if (act === 'saved') { close(); closePanels(); history?.openRoots('saved'); }
     else if (act === 'docks' || act === 'groups') { close(); closePanels(); openSheet(act === 'docks' ? 'dock' : 'group'); }
     else if (act === 'paste') openPanel('paste');
     else if (act === 'options') openPanel('opts');
@@ -720,7 +721,7 @@ const glimpseView = (() => {
       if (item && !item.disabled) menuAct(item.id.slice('g-menu-'.length));
     });
     // The empty View's own buttons: the same places, one tap each
-    for (const act of ['roots', 'docks', 'groups', 'paste']) $('empty-' + act).addEventListener('click', () => menuAct(act));
+    for (const act of ['roots', 'saved', 'docks', 'groups', 'paste']) $('empty-' + act).addEventListener('click', () => menuAct(act));
     for (const name of PANELS) {
       $(name + '-close').addEventListener('click', closePanels);
       $(name).addEventListener('click', event => { if (event.target === $(name)) closePanels(); });

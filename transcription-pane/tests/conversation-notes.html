@@ -244,9 +244,12 @@
     check('phone: one tap on ☆ only stars it, and its 📝 is there at once (the star not yet saved), the ★ unmoved, no window, the reading line put '+JSON.stringify({moved:top(readRow)-y,star:star16.getBoundingClientRect().right-starRight}),
       star16.textContent==='★'&&w.opcItemStars.isStarred(K16)&&!PS.stars[K16]&&PS.posts.at(-1)?.starred===true&&shownAdd(headAdd(row16))&&headAdd(row16).nextElementSibling===star16&&
       Math.abs(star16.getBoundingClientRect().right-starRight)<=1&&!editor()&&Math.abs(top(readRow)-y)<=1&&!api.state.follow);
+    const contextReads=()=>PS.gets.filter(u=>u.includes('note-context')).length,reads16=contextReads();
     headAdd(row16).click();await sleep(30);
     check('phone: one tap on 📝 opens the Edit Note window, empty, titled as the ★ list\'s Note titles it; the reading line stays put '+JSON.stringify({title:editor()?.querySelector('.opc-note-title')?.textContent,moved:top(readRow)-y}),
-      !!editor()&&editor().parentNode===d.body&&editor().querySelector('.opc-note-title').textContent==='📝 Note · 💬 You'&&editor().querySelector('textarea').value===''&&Math.abs(top(readRow)-y)<=1);
+      !!editor()&&editor().parentNode===d.body&&editor().querySelector('.opc-note-title').textContent==='📝 Note · 💬 You · Manager A'&&editor().querySelector('textarea').value===''&&Math.abs(top(readRow)-y)<=1);
+    const shown16=editor().querySelector('.opc-msg-text')?.textContent || '',prose16=row16.querySelector('.m-prose').textContent.trim();
+    check('phone: the window shows that message from the row itself, whole, with no read of its own '+JSON.stringify({shown16:shown16.slice(0,80),reads:contextReads()-reads16}),shown16.includes(prose16)&&editor().querySelector('.opc-msg').dataset.state==='shown'&&contextReads()===reads16);
     const box16=editor().querySelector('textarea');box16.value=NOTE16;box16.dispatchEvent(new w.Event('input',{bubbles:true}));
     const posts16=PS.posts.length;editor().querySelector('.opc-note-save').click();await sleep(40);
     check('phone: Save while that star is still being saved waits for it: no note posted yet, the window still open',PS.posts.length===posts16&&!!editor());
@@ -267,7 +270,7 @@
     check('phone: a call starred from its closed bar shows 📝 just before the summary\'s ★; the bar stays closed',shownAdd(barAdd(nbar))&&barAdd(nbar).nextElementSibling===nstar&&!nbar.open&&ntoggles===0);
     barAdd(nbar).click();await sleep(30);
     check('phone: 📝 on a tool bar opens the Edit Note window for the call and never opens the bar '+JSON.stringify({title:editor()?.querySelector('.opc-note-title')?.textContent}),
-      !!editor()&&editor().querySelector('.opc-note-title').textContent==='📝 Note · 🔧 Bash · stored'&&!nbar.open&&ntoggles===0);
+      !!editor()&&editor().querySelector('.opc-note-title').textContent.startsWith('📝 Note · 🔧 Bash · stored')&&!nbar.open&&ntoggles===0);
     editor().querySelector('.opc-note-cancel').click();await sleep(30);
     check('phone: Cancel leaves the 📝 in place and the bar closed',!editor()&&shownAdd(barAdd(nbar))&&!nbar.open&&ntoggles===0);
 
@@ -350,7 +353,7 @@
     const rlayer=await openReply(),rtitle=rlayer.querySelector('.opc-note-title')?.textContent || '';
     check('phone: one tap on the ↩ opens the reply view in /m itself, over the text box, on that turn, and writes nothing to the store '+
       JSON.stringify({title:rtitle,posts:PS.posts.length-beforeReply}),
-      rlayer.parentNode===d.body&&rlayer.dataset.layout==='sheet'&&/^↩ Replying to your message/.test(rtitle)&&(rlayer.querySelector('.opc-reply-turn')?.textContent || '').includes('noted row')&&
+      rlayer.parentNode===d.body&&rlayer.dataset.layout==='sheet'&&/^↩ Replying to your message/.test(rtitle)&&(rlayer.querySelector('.opc-msg-text')?.textContent || '').includes('noted row')&&
       d.activeElement===rlayer.querySelector('textarea')&&w.getComputedStyle(rlayer).position==='fixed'&&PS.posts.length===beforeReply);
     rlayer.querySelector('.opc-reply-close').click();await sleep(30);
     check('phone: ✕ closes it, the row and its star as they were '+JSON.stringify({row:rowOf('noted row').outerHTML===rowHtml}),
@@ -498,14 +501,14 @@
       !deditor()&&!deskFixture.requests.slice(nreq).some(u=>/inspect/.test(u))&&!nc.node.classList.contains('accepted')&&Math.abs(top(dreading)-y)<=1);
     nc.addNote.click();await sleep(30);
     check('desktop: one click on 📝 opens the Edit Note window for the call, empty, titled as the ★ list\'s Note titles it '+JSON.stringify({title:deditor()?.querySelector('.opc-note-title')?.textContent}),
-      !!deditor()&&deditor().querySelector('.opc-note-title').textContent==='📝 Note · 🔧 Bash · stored'&&deditor().querySelector('textarea').value===''&&
+      !!deditor()&&deditor().querySelector('.opc-note-title').textContent.startsWith('📝 Note · 🔧 Bash · stored')&&deditor().querySelector('textarea').value===''&&
       !deskFixture.requests.slice(nreq).some(u=>/inspect/.test(u))&&Math.abs(top(dreading)-y)<=1);
     deditor().querySelector('textarea').value='one sentence';deditor().querySelector('textarea').dispatchEvent(new dw.Event('input',{bubbles:true}));
     deditor().querySelector('.opc-note-save').click();await until(()=>!deditor(),'desktop 📝 saved');await sleep(40);
     check('desktop: Save shows the note under the bar and the 📝 leaves; the reading line stays put',DS.posts.at(-1).key===DK.never&&DS.posts.at(-1).note==='one sentence'&&
       shownLine(nc.note)&&noteText(nc.note)==='one sentence'&&!dshown(nc.addNote)&&Math.abs(top(dreading)-y)<=1&&!dapi.state.follow);
     dadd(dnoted).click();await sleep(30);
-    check('desktop: 📝 on a message opens the window titled for it',!!deditor()&&deditor().querySelector('.opc-note-title').textContent==='📝 Note · 💬 You');
+    check('desktop: 📝 on a message opens the window titled for it',!!deditor()&&deditor().querySelector('.opc-note-title').textContent.startsWith('📝 Note · 💬 You'));
     deditor().querySelector('.opc-note-cancel').click();await sleep(20);
     nc.starNode.click();await until(()=>!dw.opcItemStars.isStarred(DK.never),'desktop unstarred');await sleep(30);
     check('desktop: a ★ click on a noted call only unstars it: no window, its note stays, no 📝',!deditor()&&nc.starNode.textContent==='☆'&&shownLine(nc.note)&&!dshown(nc.addNote));
@@ -586,11 +589,17 @@
       !!dreply(dnotedRow)&&!dreply(dnotedRow).hidden&&!!DS.stars[DK.noted]&&!!dreply(dplainRow)&&!dreply(dplainRow).hidden&&!DS.stars[C1.E[16].star.key]&&
       !!dreply(dcallOnly)&&dreply(dcallOnly).hidden);
     const dpostsReply=DS.posts.length,dlayer=()=>document.querySelector('.opc-reply'),drowHtml=drow('noted row').outerHTML,dWasStarred=dw.opcItemStars.isStarred(DK.noted);
+    // The Edit Note window goes where the reply view goes: the page around the frame has the whole window to lay out in.
+    const dnoteOpen=dreply(dnotedRow).parentNode.querySelector('.opc-item-note-add'),dEditor=()=>document.querySelector('.opc-note-editor');
+    dw.opcItemStars.editNote(DK.noted,null,null,{text:'The noted row, whole.'});await sleep(20);
+    check('desktop: with an editor in the page around the frame, an item\'s note opens there, showing its message',!!dEditor()&&!dd.querySelector('.opc-note-editor')&&dEditor().dataset.message==='true'&&dEditor().querySelector('.opc-msg-text')?.textContent.includes('The noted row, whole.')&&document.activeElement===dEditor().querySelector('textarea'));
+    dEditor().querySelector('.opc-note-cancel').click();await sleep(20);
+    check('desktop: Cancel closes it, and nothing is left over the page',!dEditor()&&!document.body.classList.contains('opc-note-open'));
     dreply(dnotedRow).click();await sleep(80);
     check('desktop: a click on the ↩ opens .opc-reply in the page around the frame, not in the viewer, on that turn, and writes nothing to the store '+
       JSON.stringify({parent:!!dlayer(),frame:!!dd.querySelector('.opc-reply'),open:!!DR?.isOpen(),posts:DS.posts.length-dpostsReply}),
       !!dlayer()&&!dd.querySelector('.opc-reply')&&!!DR?.isOpen()&&/^↩ Replying to/.test(dlayer().querySelector('.opc-note-title')?.textContent || '')&&
-      (dlayer().querySelector('.opc-reply-turn')?.textContent || '').includes('noted row')&&DS.posts.length===dpostsReply);
+      (dlayer().querySelector('.opc-msg-text')?.textContent || '').includes('noted row')&&DS.posts.length===dpostsReply);
     dlayer().querySelector('.opc-reply-close').click();await sleep(60);
     check('desktop: ✕ closes it, the row and its star as they were '+JSON.stringify({row:drow('noted row').outerHTML===drowHtml}),
       !dlayer()&&!DR.isOpen()&&!!dreply(dnotedRow)&&!dreply(dnotedRow).hidden&&dw.opcItemStars.isStarred(DK.noted)===dWasStarred&&
