@@ -112,8 +112,9 @@ def test_numeric_gate_scope_certification_and_interface_fixture_fields_keep_lexe
     gate = I.decode_record(gate_note, "gate_record")
     assert gate["covers"] == {"scope": "01234567", "rows": ["12345678"]}
     assert gate["accepted"]["decision"] == "01234567" and gate["sources"] == ["01234567"]
-    interface = I.decode_record("```yaml\nprogram_interface: {seed: {master_spec: {handle: 01234567}}, sessions: [{number: 1, briefs: [12345678]}]}\n```", "program_interface")
+    interface = I.decode_record("```yaml\nprogram_interface: {seed: {master_spec: {handle: 01234567}, skyview: null}, sessions: [{number: 1, briefs: [12345678]}]}\n```", "program_interface")
     assert interface["seed"]["master_spec"]["handle"] == "01234567"
+    assert interface["seed"]["skyview"] is None
     assert interface["sessions"][0] == {"number": 1, "briefs": ["12345678"]}
 
 

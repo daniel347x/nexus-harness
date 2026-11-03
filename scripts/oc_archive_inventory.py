@@ -137,7 +137,7 @@ def decode_record(note, key):
         if key == "program_interface":
             handle_field |= "seed" in path and any(p in ("skyview", "master_spec") for p in path)
             handle_field |= "sessions" in path and "briefs" in path
-        return lexical if handle_field and isinstance(lexical, str) else typed
+        return lexical if handle_field and isinstance(lexical, str) and typed is not None else typed
 
     return restore(block[key], raw) if raw is not None else block[key]
 
