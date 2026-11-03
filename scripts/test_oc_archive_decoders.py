@@ -115,3 +115,14 @@ def test_numeric_gate_scope_certification_and_interface_fixture_fields_keep_lexe
     interface = I.decode_record("```yaml\nprogram_interface: {seed: {master_spec: {handle: 01234567}}, sessions: [{number: 1, briefs: [12345678]}]}\n```", "program_interface")
     assert interface["seed"]["master_spec"]["handle"] == "01234567"
     assert interface["sessions"][0] == {"number": 1, "briefs": ["12345678"]}
+
+
+def test_space_separated_bare_handles_all_resolve_and_unknown_core_warns():
+    rows = [row("a", "ABC123", note="## Result\ndone", parent_id="root"),
+            row("b", "DEF456", note="## Result\ndone", parent_id="root"),
+            row("c", "MNEMONIC", note="## Result\ndone", parent_id="root")]
+    output = A.plan_cut({"uuid": "root"}, rows, {}, {"active_scopes": [], "keep_writable": {"written": 1, "nodes": ["abc123 def456 mnemonic UNKNOWN9 explanatory prose"]}})
+    assert output["program"] == []
+    tokens = {r["token"] for r in output["tokens_read"] if r["field"] == "keep_writable"}
+    assert tokens == {"abc123", "def456", "mnemonic", "UNKNOWN9"}
+    assert any("UNKNOWN9 not found" in w for w in output["warnings"])

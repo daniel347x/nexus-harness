@@ -117,12 +117,13 @@ def close_evidence(rows, index, members):
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans maximal nonoverlapping closed subtrees at any depth using live scope topology hard keeps history-only keep fallback and candidate-local FINAL or Result close lineages; reports every retained identity and diagnostic.,
+#   comment=Plans maximal nonoverlapping closed subtrees at any depth using every handle-valued target live scope topology hard keeps history-only keep fallback and candidate-local FINAL or Result close lineages; reports every retained identity and diagnostic.,
 # ]
 def plan_cut(root, rows, interface, state, finished=False):
     """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
 
-    No global written-date retention and no title-based scope closure. With
+    Multi-handle entries resolve every explicit or known bare target. There is
+    no global written-date retention and no title-based scope closure. With
     missing note/state evidence the affected candidate is retained and reported.
     --finished ignores frozen scope/writer rows, not fixtures or explicit keeps.
     """
@@ -171,7 +172,7 @@ def plan_cut(root, rows, interface, state, finished=False):
                 marks[ancestor].append(entry)
 
     def resolve_targets(value, context):
-        tokens = list(dict.fromkeys(handles(value)))
+        tokens = list(dict.fromkeys(handle_tokens(value, index.ap)))
         if not tokens:
             warnings.append(f"{context}: no handle in entry {value!r}")
         result = []
@@ -222,7 +223,7 @@ def plan_cut(root, rows, interface, state, finished=False):
     if not finished:
         primaries = []
         for entry in entries or []:
-            tokens = handles(entry)
+            tokens = handle_tokens(entry, index.ap)
             resolved = resolve_targets(entry, "active_scope")
             primary_ids = index.candidates(tokens[0]) if tokens else []
             primaries.extend(primary_ids)

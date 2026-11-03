@@ -28,20 +28,31 @@ def target_field(key):
         r"(?:(?:explicit|declared|write|target)_)*(?:target|region)s?(?:_(?:handles?|ids?|uuids?|nodes?|scopes?))?", key) is not None
 
 
-def handle_tokens(value):
+def handle_tokens(value, known_cores=()):
     """Tokens in a handle-valued field, never a whole state's arbitrary prose.
 
     Bare entry-leading atoms use the shared >=3-base36 grammar (case-insensitive).
-    Subsequent bracket/UUID references and comma-separated bare entries are also
-    accepted. Ordinary description words after an entry's handle are not handles.
+    Subsequent bracket/UUID references, exact known AP cores in any case/position,
+    and identifier-shaped bare continuations are accepted too. Ordinary unknown
+    description words after an entry's handle are not turned into keep targets.
     """
     if isinstance(value, dict):
-        return [h for k in ("handle", "handles", "node_handle", "node") if k in value for h in handle_tokens(value[k])]
+        return [h for k in ("handle", "handles", "node_handle", "node") if k in value for h in handle_tokens(value[k], known_cores)]
     if isinstance(value, (list, tuple)):
-        return [h for v in value for h in handle_tokens(v)]
+        return [h for v in value for h in handle_tokens(v, known_cores)]
     if not isinstance(value, str):
         return []  # source-aware YAML decoding restores numeric handle spellings
     found = [(m.start(), m.group()) for m in HANDLE_RE.finditer(value)]
+    for token in re.finditer(r"(?<![\w-])[a-z0-9]{3,}(?![\w-])", value, re.I):
+        if any(start <= token.start() and token.end() <= start + len(text) for start, text in found):
+            continue  # do not tokenize the interior of an explicit AP/UUID twice
+        # Multiple bare handles may share an entry without commas. Exact known
+        # AP cores work at every position/case; unknown hash-like bare cores are
+        # still returned for a warning, not silently lost. Natural description
+        # words are not turned into new keep targets by a broad word regex.
+        text = token.group()
+        if text.upper() in known_cores or len(text) >= 6 and re.search(r"[a-z]", text, re.I) and re.search(r"\d", text):
+            found.append((token.start(), text))
     for segment in re.finditer(r"(?:^|[,;])\s*(?:subtree\(\s*)?([a-z0-9]{3,})(?=$|[\s,)])", value, re.I):
         # A later prose clause ('; Purpose [ap:...]') is not a bare handle.
         # Canonical bare AP entries are uppercase; the entry-leading atom is
