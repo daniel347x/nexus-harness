@@ -152,12 +152,18 @@ QUICK_OVERRIDES = (
     (
         'native-workflowy-tools',
         "Read it first, in full: `node(verb='read', params={'node_handle': '[ap:SOCKET]'})`. If the "
-        "Workflowy tools (`node`, `anchor`, `glimpse`, `beacon` …) are not in your tool list, reply "
-        "in one line that they are unavailable and stop.",
+        "Workflowy tools (`node`, `anchor`, `glimpse`, `beacon` …) are not in your tool list "
+        "immediately after an OpenCode restart notice or configuration reload, do not stop: run one "
+        "short shell wait (`sleep 2`) and look again on the next step, then continue this job without "
+        "repeating completed work. Outside that transient restart/reload gap, if the Workflowy tools "
+        "are unavailable, reply in one line that they are unavailable and stop.",
         "Read it first, in full: `mcp__workflowy__node(verb='read', params={'node_handle': "
         "'[ap:SOCKET]'})`. If the native Workflowy tools (`mcp__workflowy__node`, "
         "`mcp__workflowy__anchor`, `mcp__workflowy__glimpse`, `mcp__workflowy__beacon` …) are not in "
-        "your tool list, reply in one line that they are unavailable and stop.",
+        "your tool list immediately after a restart notice or configuration reload, do not stop: run "
+        "one short Bash wait (`sleep 2`) and look again on the next step, then continue this job "
+        "without repeating completed work. Outside that transient restart/reload gap, if the native "
+        "Workflowy tools are unavailable, reply in one line that they are unavailable and stop.",
     ),
     (
         'native-grep-glob',
