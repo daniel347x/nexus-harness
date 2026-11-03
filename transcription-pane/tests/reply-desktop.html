@@ -38,7 +38,7 @@
     frame.srcdoc=html.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`).replace('</body>',()=>[mock,...libs,app].map(code=>'<script>'+safe(code)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,main=d.getElementById('transcript');
-    return {w,d,main,probe:w.probe,$:s=>d.querySelector('.opc-reply '+s),$$:s=>[...d.querySelectorAll('.opc-reply '+s)],
+    return {w,d,main,probe:w.probe,shortAddition:w.eval('NOTE_WRITER_SHORT_ADDITION'),$:s=>d.querySelector('.opc-reply '+s),$$:s=>[...d.querySelectorAll('.opc-reply '+s)],
       draft(text){main.value=text;main.dispatchEvent(new w.Event('input',{bubbles:true}));},
       key(init){(d.activeElement||d.body).dispatchEvent(new w.KeyboardEvent('keydown',{bubbles:true,cancelable:true,composed:true,...init}));},
       async settle(){for(let i=0;i<200&&w.page?.state.sending;i++)await sleep(5);await sleep(10);}};
@@ -67,7 +67,7 @@
     // ---- every Send shortcut is the view's go action, none reaches the hidden draft
     e=await editor();e.draft('UNSENT MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction, not ready.');
     e.key({key:'F4'});await sleep(20);
-    check('F4 with the view open is its ✍️ Short; the hidden draft goes nowhere',e.probe.writes.length===1&&e.probe.writes[0].system.endsWith(e.w.NOTE_WRITER_SHORT_ADDITION)&&e.probe.posts.length===0&&e.main.value==='UNSENT MAIN DRAFT'&&e.w.opcReply.isOpen()&&!!e.$('.opc-note-picker'));
+    check('F4 with the view open is its ✍️ Short; the hidden draft goes nowhere',e.probe.writes.length===1&&e.probe.writes[0].system.endsWith(e.shortAddition)&&e.probe.posts.length===0&&e.main.value==='UNSENT MAIN DRAFT'&&e.w.opcReply.isOpen()&&!!e.$('.opc-note-picker'));
     e.key({key:'F4'});await e.settle();
     check('with the sheet up the go action waits, and still nothing reaches the draft',e.probe.posts.length===0&&e.probe.writes.length===1);
     for(const tick of e.$$('.opc-note-block input'))tick.click();e.$('.opc-note-picker-ok').click();await sleep(5);
@@ -96,7 +96,7 @@
     check('desktop RA&B then posts exactly ✍️ Full’s request, without a Send',e.probe.writes.length===1&&full.system===expected.system&&full.user===expected.user&&!full.system.includes('SHORT SUMMARIES')&&e.probe.posts.length===0&&!!e.$('.opc-note-picker'));
     for(const init of [{key:'F4'},{key:'F11',shiftKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'Enter',ctrlKey:true},{key:'Enter',metaKey:true}]){
       e.$('.opc-note-picker-cancel').click();const n=e.probe.writes.length;e.key(init);await sleep(20);
-      check('after Full RA&B, '+JSON.stringify(init)+' still starts Short and never sends the hidden draft',e.probe.writes.length===n+1&&e.probe.writes.at(-1).system.endsWith(e.w.NOTE_WRITER_SHORT_ADDITION)&&e.probe.posts.length===0&&e.main.value==='HIDDEN MAIN DRAFT');
+      check('after Full RA&B, '+JSON.stringify(init)+' still starts Short and never sends the hidden draft',e.probe.writes.length===n+1&&e.probe.writes.at(-1).system.endsWith(e.shortAddition)&&e.probe.posts.length===0&&e.main.value==='HIDDEN MAIN DRAFT');
     }
     // ---- the Edit Note window on the page: F4 and Shift+F11 are its Save, none reaches the hidden draft (a saved view's note opens here)
     e=await editor();e.draft('HIDDEN MAIN DRAFT');

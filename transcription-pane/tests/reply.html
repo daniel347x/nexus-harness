@@ -411,7 +411,7 @@
         const chosen=$('.opc-reply-rab-'+passage+'-'+mode);
         check(name+': the choice’s tip names the passage and its existing writer',chosen.title.includes('Selection, else')&&chosen.title.includes('exactly as ✍️ '+(mode==='short'?'Short':'Full')+' does'));
         tap(chosen);await reach(models,n+1);
-        const q=R.request(),provider=models[n].body.messages.find(m=>m.role==='user').content;
+        const q=R.request(),content=models[n].body.messages.find(m=>m.role==='user').content,provider=typeof content==='string'?content:content.map(b=>b.text).join('');
         check(name+': the standard passage and its whole surroundings reach the actual Refine provider, never the writer yet',q.transcription===original.slice(from,to)&&q.draftBefore===original.slice(0,from)&&q.draftAfter===original.slice(to)&&q.user===provider&&q.user.includes('<replied-turn>')&&q.user.includes('his INSTRUCTION')&&writes.length===w&&$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').textContent==='Cancel');
         cleaned(n,'CLEANED');await reach(writes,w+1);
         const body=writes[w].body,expected=R.blocksRequest(K,{...ctx,key:K},refined,mode);

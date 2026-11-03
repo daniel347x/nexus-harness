@@ -17,6 +17,7 @@
 /* RA&B alone has four choices. On a short keyboard-up screen its menu scrolls above the unchanged one-line action row. */
 .opc-reply-rab-menu { box-sizing: border-box; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 .opc-reply-rab-menu .opc-note-button { flex: none; }
+.opc-reply .opc-note-ras-choice[hidden] { display: none; }
 .opc-reply-summary { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; color: #ffe3a3; font-size: 14.5px; line-height: 1.4; }
 /* The phone reads in one place: the block's summary heads the message's scroller in its pill's colour, and the pills share one row with the tick and Drop. */
 .opc-reply-strip { flex: none; display: flex; align-items: center; gap: 6px; min-width: 0; }
