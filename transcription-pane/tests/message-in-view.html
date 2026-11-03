@@ -15,8 +15,8 @@
   const MSG='## The retry fix\n\nThe **retry bug** is fixed in `oc_steer.py`.\n\n| Unit | State |\n|---|---|\n| Steer | fixed |\n\n```\nretry(1)\n```\n\n'+'Another sentence of the message to read while dictating. '.repeat(60)+'\n\nThe very end.';
   const M=NOTE_WRITER_BLOCK_MARK,WRITER=[M,'### Retry fix ships Friday','You said the **retry bug** is fixed.',M,'### Pricing stays open','You asked whether pricing is still open.'].join('\n');
   const KEY='item:opencode:ses_touch@msg_1',NOTE='item:opencode:ses_touch@msg_2',sent=[];
-  let holdWriter=false,finishWriter=null;const writerCalls=[];
-  window.fetch=async (url,init={})=>{const u=String(url),j=v=>new Response(JSON.stringify(v));if(u.startsWith('/api/item-stars/note-context'))return j({schemaVersion:1,kind:'message',item:'A message:\n'+MSG,history:'',after:''});if(u==='/api/note-writer'){writerCalls.push(JSON.parse(init.body));return holdWriter?new Promise(r=>{finishWriter=()=>r(j({schemaVersion:1,text:WRITER}));}):j({schemaVersion:1,text:WRITER});}throw new Error('no IO '+u);};
+  let holdWriter=false,finishWriter=null,writerText=WRITER;const writerCalls=[];
+  window.fetch=async (url,init={})=>{const u=String(url),j=v=>new Response(JSON.stringify(v));if(u.startsWith('/api/item-stars/note-context'))return j({schemaVersion:1,kind:'message',item:'A message:\n'+MSG,history:'',after:''});if(u==='/api/note-writer'){writerCalls.push(JSON.parse(init.body));return holdWriter?new Promise(r=>{finishWriter=()=>r(j({schemaVersion:1,text:writerText}));}):j({schemaVersion:1,text:writerText});}throw new Error('no IO '+u);};
   const R=globalThis.opcReply,E=globalThis.opcNoteEditor,$=s=>document.querySelector('.opc-note-editor '+s),box=()=>$('textarea'),view=()=>$('.opc-msg-body'),large=()=>$('.opc-note-panel').dataset.message==='large',rect=n=>n.getBoundingClientRect();
   const center=n=>{const b=rect(n);return {x:Math.round(b.left+b.width/2),y:Math.round(b.top+b.height/2)};};
   const tap=async n=>{window.tapped=false;window.tapAt={...center(n),kind:'touch'};await until(()=>window.tapped,'tap');await sleep(120);};
@@ -79,9 +79,40 @@
         R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);await sleep(20);
       }
       keyboard(430);R.open({star:{key:'item:opencode:ses_touch@rabcancel',ref:'r'},text:MSG});box().value='um words';box().dispatchEvent(new Event('input',{bubbles:true}));const n=calls.length,w=writerCalls.length;
-      await tap($('.opc-note-ras'));await tap($('.opc-reply-rab-whole-full'));await until(()=>calls.length===n+1,'RA&B pending');await tap($('.opc-note-ras'));await sleep(30);
-      check('RA&B: a trusted Cancel tap aborts immediately, no menu or blocks',calls[n].signal.aborted&&$('.opc-note-ras-menu').hidden&&writerCalls.length===w&&box().value==='um words'&&document.activeElement===box());
-      R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);globalThis.opcRefineCore=core;
+      await tap($('.opc-note-ras'));await tap($('.opc-reply-rab-whole-full'));await until(()=>calls.length===n+1,'RA&B pending');await tap($('.opc-reply-hold-stop'));await sleep(30);
+      check('RA&B: a trusted tap on the stub’s Cancel aborts immediately, no menu or blocks',calls[n].signal.aborted&&$('.opc-note-ras-menu').hidden&&writerCalls.length===w&&box().value==='um words'&&document.activeElement===box());
+      R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);
+      // RA&B's holding box in REAL touch at both keyboard-up heights: the stub and the box fit, the stub's Cancel and the pick act on a real tap,
+      // the focus never leaves the box, and words typed just after the tap land in the chosen pill.
+      const hold=()=>$('.opc-reply-hold'),inPanel=n=>{const p=rect($('.opc-note-panel')),r=rect(n);return r.height>0&&r.top>=p.top-1&&r.bottom<=p.bottom+1&&r.left>=p.left&&r.right<=p.right;},pills=()=>[...document.querySelectorAll('.opc-reply-pill')];
+      let holdSerial=0;
+      const startHold=async(height,text)=>{keyboard(height);const K='item:opencode:ses_touch@hold'+holdSerial++;R.open({star:{key:K,ref:'r'},text:MSG});const b=box();b.value=text;b.dispatchEvent(new Event('input',{bubbles:true}));b.focus();await sleep(30);
+        const n=calls.length;await tap($('.opc-note-ras'));await tap($('.opc-reply-rab-whole-short'));await until(()=>calls.length===n+1,'RA&B refine');return {K,n};};
+      const wipe=async()=>{R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);await sleep(20);};
+      for(const height of [430,360]){
+        let {K,n}=await startHold(height,'both topics please');
+        check('holding '+height+': a real RA&B tap gives the holding box, the instruction one line above it, both on screen, the box roomy and focused, no button row '+JSON.stringify([rect(hold()).height,rect(box()).height].map(Math.round)),
+          box().value===''&&box().dataset.holding==='true'&&document.activeElement===box()&&inPanel(hold())&&rect(hold()).height<=36&&inPanel(box())&&rect(box()).height>=(height>400?140:100)&&rect(hold()).bottom<=rect(box()).top&&!$('.opc-note-actions').offsetParent);
+        document.execCommand('insertText',false,'my answer');
+        await tap($('.opc-reply-hold-stop'));await sleep(30);
+        check('holding '+height+': a real tap on the stub’s Cancel stops the Refine at once, his words after the instruction, the focus kept',calls[n].signal.aborted&&box().value==='both topics please\n\n---\n\nmy answer'&&document.activeElement===box()&&!!$('.opc-note-actions').offsetParent);
+        await wipe();
+        ({K,n}=await startHold(height,'both topics please'));document.execCommand('insertText',false,'said while it ran');
+        const w=writerCalls.length;calls[n].resolve({text:'Both topics, please.'});await until(()=>$('.opc-note-picker'),'the sheet');
+        const sheet=$('.opc-note-picker');
+        check('holding '+height+': the sheet stands above the box, both on screen, the box still holding his words with the focus '+JSON.stringify([rect(sheet).height,rect(box()).height].map(Math.round)),
+          writerCalls.length===w+1&&inPanel(sheet)&&inPanel(box())&&rect(sheet).bottom<=rect(box()).top&&rect(box()).height>=60&&box().value==='said while it ran'&&document.activeElement===box());
+        for(const t of [...document.querySelectorAll('.opc-note-block input')]){t.scrollIntoView({block:'nearest'});await tap(t);}
+        await tap($('.opc-note-picker-ok'));
+        check('holding '+height+': real taps tick and OK, the focus kept; the two new pills pulse',pills().length===2&&pills().every(p=>p.dataset.pick==='true')&&document.activeElement===box()&&box().value==='said while it ran');
+        await tap(pills()[1]);document.execCommand('insertText',false,' and more');
+        check('holding '+height+': a real tap on a pill puts his words in its box, the focus kept, and the next words land there',R.reply(K).pills[1].text==='said while it ran and more'&&!R.reply(K).holding&&document.activeElement===box()&&pills()[1].getAttribute('aria-pressed')==='true');
+        await wipe();
+      }
+      writerText=[M,'### Only one','The one topic.'].join('\n');
+      const one=await startHold(430,'the one topic');document.execCommand('insertText',false,'straight in');calls[one.n].resolve({text:'The one topic.'});await until(()=>document.querySelector('.opc-reply-pill'),'the pill');
+      check('holding: one block takes his words with no tap, the box keeping its focus and the button row back',R.reply(one.K).pills[0].text==='straight in'&&box().value==='straight in'&&document.activeElement===box()&&!!$('.opc-note-actions').offsetParent);
+      writerText=WRITER;await wipe();globalThis.opcRefineCore=core;
     }
     // The tightest case: a pill, with something said in the status line.
     keyboard(430);R.open({star:{key:KEY,ref:'r'},who:'assistant',speaker:'Manager',time:1790000000,title:'M',text:MSG});box().focus();await sleep(30);
@@ -132,6 +163,11 @@
       check('phase 3 RA&S '+mode+': a trusted choice lift starts once with the selection intact and the box still focused',calls.length===n+1&&opcReply.request().transcription===selected&&document.activeElement===b&&$('.opc-note-ras-menu').hidden);
       await tap($('.opc-note-ras'));await sleep(50);check('phase 3 RA&S '+mode+': Cancel still acts at once and sends nothing',calls[n].signal.aborted&&sent.length===0);
     }
+    // ⌨ in RA&B's holding box (its Refine held open): the same shared component, the same behaviour; the stub's Cancel then keeps every word.
+    keyboard(844);R.open({star:{key:'item:opencode:ses_touch@holdkbd',ref:'r'},who:'assistant',text:MSG});box().value='keyboard instruction';box().dispatchEvent(new Event('input',{bubbles:true}));box().focus();
+    const held=calls.length;$('.opc-note-ras').click();$('.opc-reply-rab-whole-short').click();await until(()=>calls.length===held+1,'RA&B held');await probeKeyboard('reply holding box');
+    await tap($('.opc-reply-hold-stop'));await sleep(30);
+    check('holding ⌨: the stub’s Cancel after it keeps every word, after the instruction',calls[held].signal.aborted&&box().value.startsWith('keyboard instruction\n\n---\n\nDictation line 0')&&box().value.endsWith('Dictation line 79'));
     globalThis.opcRefineCore=realCore;R.close();
     keyboard(844);E.open({title:'Note',text:'',key:NOTE,context:{item:NOTE},message:{text:MSG},save:async()=>true});await probeKeyboard('Edit Note window');E.close();
   } catch(e){if(!checks.some(c=>!c.passed))record('threw: '+(e.stack||e.message),false);}

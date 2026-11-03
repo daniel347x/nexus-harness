@@ -121,7 +121,8 @@
       ['text that is not text',JSON.stringify({...entryOf(D+3,Date.now()),instruction:{text:5}})],
       ['an age that is not a number',JSON.stringify({...entryOf(D+4,Date.now()),at:'soon'})],
       ['another turn\'s key',JSON.stringify(entryOf(D+'other',Date.now()))],
-      ['not JSON','{ half a record: Words at the end'],['not an object','"a string"'],['null','null']];
+      ['not JSON','{ half a record: Words at the end'],['not an object','"a string"'],['null','null'],
+      ['a holding box whose words are not text',JSON.stringify({...entryOf(D+9,Date.now()),holding:{text:7,alt:null,refined:''}})]];
     damaged.forEach(([,raw],i)=>localStorage.setItem('pane_replies_v1:'+D+i,raw));localStorage.setItem('pane_replies_v1:'+good.key,JSON.stringify(good));
     let threw=null;try{R.configure({prefix:'pane_replies_v1:'});R.shelf(document.getElementById('row'));}catch(e){threw=e;}
     check('every kind of damaged record loads without a throw, each a reply of its own on a ↩ chip '+(threw?.message||''),!threw&&R.keys().length===damaged.length+1&&document.querySelectorAll('.opc-reply-chip').length===damaged.length+1);
@@ -390,9 +391,9 @@
     check('one short block goes straight to its pill, the status saying so: '+status(),/^One short block, in \d+ s/.test(status())&&$$('.opc-reply-pill').length===1);
     check('on a pill ✍️ Full gives way: the go button is Send, alone',$('.opc-reply-full').hidden&&/^Send/.test($('.opc-note-save').textContent));
     tap($('.dr-add'));type('pricing');const asksZ=models.length;chooseRab();await reach(models,asksZ+1);cleaned(asksZ,'Pricing.');await reach(writes,zAt+3);
-    check('RA&B’s Short choice refines, then writes short blocks, as ✍️ Short does',writes.at(-1).body.system.endsWith(NOTE_WRITER_SHORT_ADDITION)&&writes.at(-1).body.user.includes('<existing-note>\nPricing.\n</existing-note>')&&
-      $('.opc-note-save').textContent==='Stop Claude'&&$('.opc-reply-full').hidden);
-    tap($('.opc-note-save'));await sleep(10);
+    check('RA&B’s Short choice refines, then writes short blocks, as ✍️ Short does; its stub reads Stop Claude',writes.at(-1).body.system.endsWith(NOTE_WRITER_SHORT_ADDITION)&&writes.at(-1).body.user.includes('<existing-note>\nPricing.\n</existing-note>')&&
+      $('.opc-reply-hold').dataset.state==='writing'&&$('.opc-reply-hold-stop').textContent==='Stop Claude'&&$('.opc-reply-full').hidden);
+    tap($('.opc-reply-hold-stop'));await sleep(10);
     R.close();wipe();
     // ---- RA&B: the Cartesian product is explicit, no remembered mode; the standard passage rule then the SAME writer.
     {
@@ -412,7 +413,7 @@
         check(name+': the choice’s tip names the passage and its existing writer',chosen.title.includes('Selection, else')&&chosen.title.includes('exactly as ✍️ '+(mode==='short'?'Short':'Full')+' does'));
         tap(chosen);await reach(models,n+1);
         const q=R.request(),content=models[n].body.messages.find(m=>m.role==='user').content,provider=typeof content==='string'?content:content.map(b=>b.text).join('');
-        check(name+': the standard passage and its whole surroundings reach the actual Refine provider, never the writer yet',q.transcription===original.slice(from,to)&&q.draftBefore===original.slice(0,from)&&q.draftAfter===original.slice(to)&&q.user===provider&&q.user.includes('<replied-turn>')&&q.user.includes('his INSTRUCTION')&&writes.length===w&&$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').textContent==='Cancel');
+        check(name+': the standard passage and its whole surroundings reach the actual Refine provider, never the writer yet',q.transcription===original.slice(from,to)&&q.draftBefore===original.slice(0,from)&&q.draftAfter===original.slice(to)&&q.user===provider&&q.user.includes('<replied-turn>')&&q.user.includes('his INSTRUCTION')&&writes.length===w&&$('.opc-note-ras-menu').hidden&&$('.opc-reply-hold-stop').textContent==='Cancel');
         cleaned(n,'CLEANED');await reach(writes,w+1);
         const body=writes[w].body,expected=R.blocksRequest(K,{...ctx,key:K},refined,mode);
         check(name+': once applied, the complete refined instruction goes once to exactly the existing '+mode+' writer',writes.length===w+1&&JSON.stringify({system:body.system,user:body.user})===JSON.stringify(expected)&&body.user.includes('<existing-note>\n'+refined+'\n</existing-note>')&&body.system.endsWith(NOTE_WRITER_SHORT_ADDITION)===(mode==='short')&&sent.length===s);
@@ -420,15 +421,16 @@
         check(name+': its blocks land normally, the status names the mode, and RA&S still has only its two Send choices',$$('.opc-reply-pill').length===1&&status().startsWith('One '+mode+' block')&&$('.opc-reply-full').hidden&&(type('reply'),tap($('.opc-note-ras')),choices().length===2&&choices()[0].firstChild.textContent==='Refine, then Send'&&choices()[1].firstChild.textContent==='After ---, then Send'));
         R.close();if(sheet)delete visualViewport.height;wipe();
       }
-      for(const sheet of [false,true])for(const stop of ['Cancel','failure','edit','empty','empty tail']){
+      // An edit of the instruction can only come from another tab now (this one's box holds his words): its result is parked as ever.
+      for(const sheet of [false,true])for(const stop of ['Cancel','failure','edit elsewhere','empty','empty tail']){
         const K='item:opencode:'+SID+'@rabstop'+serial++,name='RA&B '+(sheet?'phone':'desktop')+' / '+stop;
         R.configure({sheet});if(sheet)up(innerHeight-300);context=()=>json(200,{...ctx,key:K});R.open({star:{key:K,ref:'r.rab'},text:'RA&B turn'});
         type(stop==='empty'?'':stop==='empty tail'?'PREFIX\n\n---\n\n':'um words');const n=models.length,w=writes.length;
         chooseRab('break','full');if(stop!=='empty'&&stop!=='empty tail')await reach(models,n+1);
-        if(stop==='Cancel'){tap($('.opc-note-ras'));await sleep(10);check(name+': Cancel stops immediately without opening a menu',$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').textContent==='RA&B'&&/Refine cancelled/.test(status()));}
+        if(stop==='Cancel'){tap($('.opc-reply-hold-stop'));await sleep(10);check(name+': the stub’s Cancel stops it immediately without opening a menu',$('.opc-note-ras-menu').hidden&&$('.opc-note-ras').textContent==='RA&B'&&/Refine cancelled/.test(status()));}
         if(stop==='failure'){models[n].resolve(json(400,{error:{message:'refine failed'}}));await sleep(10);}
-        if(stop==='edit'){type('EDITED');cleaned(n,'CLEANED');await sleep(10);}
-        check(name+': no writer call, no text lost',writes.length===w&&box().value===(stop==='edit'?'EDITED':stop==='empty'?'':stop==='empty tail'?'PREFIX\n\n---\n\n':'um words')&&models.length===n+(stop==='empty'||stop==='empty tail'?0:1));
+        if(stop==='edit elsewhere'){const there=JSON.parse(localStorage.getItem('pane_replies_v1:'+K));there.instruction.text='EDITED';localStorage.setItem('pane_replies_v1:'+K,JSON.stringify(there));dispatchEvent(new Event('pageshow'));await sleep(5);cleaned(n,'CLEANED');await sleep(10);}
+        check(name+': no writer call, no text lost',writes.length===w&&box().value===(stop==='edit elsewhere'?'EDITED':stop==='empty'?'':stop==='empty tail'?'PREFIX\n\n---\n\n':'um words')&&models.length===n+(stop==='empty'||stop==='empty tail'?0:1)&&!R.reply(K)?.holding);
         R.close();if(sheet)delete visualViewport.height;wipe();
       }
       R.configure({sheet:false});context=()=>json(200,ctx);R.open(turnZ);type('instruction');const n=models.length,w=writes.length;
@@ -436,8 +438,137 @@
       tap($('.opc-note-ras'));box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape closes just the RA&B menu',!!layer()&&$('.opc-note-ras-menu').hidden);
       tap($('.opc-note-ras'));box().dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));check('a press elsewhere closes just the RA&B menu',!!layer()&&$('.opc-note-ras-menu').hidden);
       // Full in the menu has no hidden effect on the next shortcut or the direct Short button.
-      chooseRab('whole','full');await reach(models,n+1);cleaned(n,'Instruction.');await reach(writes,w+1);tap($('.opc-note-save'));await sleep(10);ctrlEnter();await reach(writes,w+2);
+      chooseRab('whole','full');await reach(models,n+1);cleaned(n,'Instruction.');await reach(writes,w+1);tap($('.opc-reply-hold-stop'));await sleep(10);ctrlEnter();await reach(writes,w+2);
       check('Ctrl+Enter still starts Short after a Full RA&B choice',writes[w+1].body.system.endsWith(NOTE_WRITER_SHORT_ADDITION));tap($('.opc-note-save'));await sleep(10);R.close();wipe();
+    }
+    // ---- RA&B's holding box: from its Refine on, the box holds what he says about a block; the instruction waits above as a stub with Cancel
+    {
+      const HK='item:opencode:'+SID+'@hold',turnK={star:{key:HK,ref:'r.hold'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Hold turn.'},DM=REPLY_DRAFT_MARK;
+      const stub=()=>$('.opc-reply-hold'),stop=()=>$('.opc-reply-hold-stop'),held=()=>R.reply(HK)?.holding,shown=n=>!!n&&!n.hidden&&getComputedStyle(n).display!=='none',storedH=()=>JSON.parse(localStorage.getItem('pane_replies_v1:'+HK)||'null');
+      const startRab=async(text,passage='whole',mode='short')=>{R.open(turnK);type(text);const n=models.length;chooseRab(passage,mode);await reach(models,n+1);return n;};
+      const toWriter=async(n,cleanText)=>{const w=writes.length;cleaned(n,cleanText);await reach(writes,w+1);return w;};
+      context=()=>json(200,{...ctx,key:HK});target={session:'opencode:'+SID,name:'Manager-Session-244'};
+      let n=await startRab('the pricing bit');
+      check('RA&B: once its Refine starts the box is an empty holding box, focused, the instruction a one-line stub with Cancel just above it, no buttons under the box',
+        box().value===''&&document.activeElement===box()&&box().dataset.holding==='true'&&shown(stub())&&stub().nextElementSibling===box()&&stub().textContent.includes('📝 the pricing bit')&&stub().dataset.state==='refining'&&
+        shown(stop())&&stop().textContent==='Cancel'&&/^Stop RA&B/.test(stop().title)&&!shown($('.opc-note-actions'))&&R.reply(HK).instruction.text==='the pricing bit'&&held()?.text===''&&/say what you want to tell the Manager/.test(box().placeholder));
+      type('I think ten');
+      check('what he says meanwhile goes to the holding box, never the instruction, and is kept on this device',R.reply(HK).instruction.text==='the pricing bit'&&held().text==='I think ten'&&storedH().holding.text==='I think ten'&&R.waiting(HK));
+      let w=writes.length;ctrlEnter();document.activeElement.dispatchEvent(new KeyboardEvent('keydown',{key:'r',altKey:true,bubbles:true,cancelable:true}));R.shortcut('go');R.shortcut('refine');await sleep(5);
+      check('no shortcut acts while the holding box is up: Ctrl+Enter, Alt+R and the page’s Send and Refine keys do nothing',writes.length===w&&models.length===n+1&&shown(stop())&&held().text==='I think ten');
+      type('I think ten percent is right');w=await toWriter(n,'The pricing bit.');
+      check('the Refine applies despite the dictation and the writer gets the refined instruction alone; the stub now says Claude writes, its control Stop Claude',
+        writes[w].body.user.includes('<existing-note>\nThe pricing bit.\n</existing-note>')&&!writes[w].body.user.includes('ten percent')&&stub().dataset.state==='writing'&&stub().textContent.includes('📝 The pricing bit.')&&stop().textContent==='Stop Claude'&&/^Stop Claude writing/.test(stop().title)&&box().value==='I think ten percent is right');
+      type('I think ten percent is right, and');box().setSelectionRange(box().value.length,box().value.length);
+      blocks(M+'\n### Pricing\nPricing is open.');await sleep(10);
+      check('one block takes his words at once: the box on its pill with them, the caret where it was, the button row back, Send · 1: '+status(),
+        !shown(stub())&&box().value==='I think ten percent is right, and'&&box().dataset.holding==='false'&&box().dataset.ring==='true'&&R.reply(HK).pills[0].text==='I think ten percent is right, and'&&!held()&&
+        box().selectionStart===box().value.length&&shown($('.opc-note-actions'))&&$('.opc-note-save').textContent==='Send · 1'&&R.reply(HK).instruction.text===''&&/^One short block, in \d+ s: what you said is in its box; say more, Refine, then Send\./.test(status()));
+      document.execCommand('insertText',false,' firm.');
+      check('and the next words land in that block’s box',R.reply(HK).pills[0].text==='I think ten percent is right, and firm.'&&!storedH().holding);
+      R.close();wipe();
+      // A block with a draft keeps it: his words follow it after a --- line, so After --- cleans just what he said.
+      n=await startRab('pricing, and ask to hold it for Monday');type('and the margin');w=await toWriter(n,'Pricing; ask to hold it for Monday.');
+      blocks(M+'\n### Pricing\nPricing is open.\n'+DM+'\nCan we hold it for Monday?');await sleep(10);
+      check('a draft and his words: the draft first, a --- line, his words, the caret at their end, the draft read and ticked: '+status(),
+        box().value==='Can we hold it for Monday?\n\n---\n\nand the margin'&&box().selectionStart===box().value.length&&R.reply(HK).pills[0].refined==='Can we hold it for Monday?'&&!R.reply(HK).pills[0].unread&&
+        $('.opc-note-save').textContent==='Send · 1'&&/after the draft of your words \(a --- line between\)/.test(status()));
+      let a=models.length;chooseRas('break');await reach(models,a+1);
+      check('RA&S’s After --- then cleans only what he said; the draft above goes as context',R.request().transcription==='and the margin'&&R.request().draftBefore==='Can we hold it for Monday?\n\n---\n\n');
+      tap($('.opc-note-ras'));await sleep(10);R.close();wipe();
+      // Several blocks: the sheet stands above the holding box, which stays in sight; one checked block takes the words, several pulse for a tap.
+      n=await startRab('both topics');type('the first thing');w=await toWriter(n,'Both topics.');
+      blocks(M+'\n### One\nFirst.\n'+M+'\n### Two\nSecond.\n'+DM+'\nA drafted question?\n'+M+'\n### Three\nThird.');await sleep(10);
+      let sheetRect=$('.opc-note-picker').getBoundingClientRect(),boxRect=box().getBoundingClientRect();
+      check('several blocks: the sheet stands above the holding box, which keeps his words, its focus and its room; the stub gives way: '+status(),
+        $('.opc-note-picker').dataset.holding==='true'&&sheetRect.bottom<=boxRect.top&&boxRect.height>40&&box().value==='the first thing'&&document.activeElement===box()&&!shown(stub())&&
+        /Your words wait in the box below/.test($('.opc-note-picker-head').textContent)&&/What you say stays in the box below/.test(status())&&/one checked block/.test(tip('.opc-note-picker-ok'))&&/goes back into it/.test(tip('.opc-note-picker-cancel')));
+      const sheetPress=new PointerEvent('pointerdown',{bubbles:true,cancelable:true});$$('.opc-note-block')[0].dispatchEvent(sheetPress);
+      check('on the desktop too a press on the sheet leaves the box its focus, so no word lands on a checkbox',sheetPress.defaultPrevented&&document.activeElement===box());
+      type('the first thing, and more');
+      check('words keep reaching the holding box while he chooses',held().text==='the first thing, and more');
+      for(const t of $$('.opc-note-block input'))t.click();tap($('.opc-note-picker-ok'));await sleep(5);
+      check('OK with several: three pills, all pulsing, none pressed, the box still holding his words, the stub asking for the tap, still no buttons: '+status(),
+        $$('.opc-reply-pill').length===3&&$$('.opc-reply-pill').every(c=>c.dataset.pick==='true'&&c.getAttribute('aria-pressed')==='false')&&box().value==='the first thing, and more'&&box().dataset.holding==='true'&&
+        shown(stub())&&stub().dataset.state==='pick'&&/Tap the pill your words go to/.test(stub().textContent)&&!shown(stop())&&!shown($('.opc-note-actions'))&&R.reply(HK).instruction.text===''&&/tap the pill your words go to/.test(status())&&/Tap to put your words here/.test($$('.opc-reply-pill')[0].title));
+      w=writes.length;const sentBeforePick=sent.length;ctrlEnter();await sleep(5);
+      check('while they pulse nothing sends and nothing writes',writes.length===w&&sent.length===sentBeforePick&&held().text==='the first thing, and more');
+      R.close();R.open(turnK);
+      check('the pick waits through a close and a reopen, as through a reload (it is stored)',box().value==='the first thing, and more'&&$$('.opc-reply-pill').every(c=>c.dataset.pick==='true')&&storedH().holding.pick.length===3);
+      box().focus();box().setSelectionRange(9,9);tap($$('.opc-reply-pill')[1]);await sleep(2);
+      document.execCommand('insertText',false,'X');
+      check('a tap on a pill: his words follow its draft after a --- line, the caret keeps its place in them, so the next word lands there: '+status(),
+        R.reply(HK).pills[1].text==='A drafted question?\n\n---\n\nthe firstX thing, and more'&&!held()&&$$('.opc-reply-pill')[1].getAttribute('aria-pressed')==='true'&&$$('.opc-reply-pill').every(c=>c.dataset.pick==='false')&&
+        shown($('.opc-note-actions'))&&/^Your words are in this block’s box, after what was there/.test(status())&&$('.opc-note-save').textContent==='Send · 1'&&!R.reply(HK).pills[1].unread&&R.reply(HK).pills[2].text==='');
+      R.close();wipe();
+      n=await startRab('both');type('only this one');w=await toWriter(n,'Both.');blocks(M+'\n### One\nFirst.\n'+M+'\n### Two\nSecond.');await sleep(10);
+      $$('.opc-note-block input')[1].click();tap($('.opc-note-picker-ok'));await sleep(5);
+      check('one block checked at OK takes his words at once',$$('.opc-reply-pill').length===1&&R.reply(HK).pills[0].text==='only this one'&&box().value==='only this one'&&!held()&&/what you said is in its box/.test(status()));
+      R.close();wipe();
+      n=await startRab('both');w=await toWriter(n,'Both.');blocks(M+'\n### One\nFirst.\n'+M+'\n### Two\nSecond.');await sleep(10);for(const t of $$('.opc-note-block input'))t.click();tap($('.opc-note-picker-ok'));await sleep(5);
+      check('with nothing said meanwhile the blocks land as ever: the first pill in the box, no pulse',!held()&&$$('.opc-reply-pill')[0].getAttribute('aria-pressed')==='true'&&$$('.opc-reply-pill').every(c=>c.dataset.pick==='false')&&shown($('.opc-note-actions')));
+      R.close();wipe();
+      // Wherever no block can take them, his words go back into the instruction after a --- line, said; nothing is ever dropped.
+      for(const how of ['Cancel','Refine fails','Stop Claude','writer fails','no blocks','closed while refining','closed while writing','sheet Cancel','sheet Escape']){
+        n=await startRab('the instruction');type('SPOKEN WORDS');const wn=writes.length;
+        if(how==='Cancel')tap(stop());
+        else if(how==='Refine fails')models[n].resolve(json(400,{error:{message:'refine failed'}}));
+        else if(how==='closed while refining'){R.close();cleaned(n,'The instruction.');}
+        else{
+          await toWriter(n,'The instruction.');
+          if(how==='Stop Claude')tap(stop());
+          else if(how==='writer fails')writes[wn].resolve(json(409,{schemaVersion:1,error:'a Claude account switch is in progress'}));
+          else if(how==='no blocks')blocks(DM+'\nOnly a draft.');
+          else if(how==='closed while writing')R.close();
+          else{blocks(M+'\n### One\nFirst.\n'+M+'\n### Two\nSecond.');await sleep(10);if(how==='sheet Cancel')tap($('.opc-note-picker-cancel'));else box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));}
+        }
+        await sleep(15);
+        const want=(how==='Cancel'||how==='Refine fails'?'the instruction':'The instruction.')+'\n\n---\n\nSPOKEN WORDS';
+        if(how.startsWith('closed')){
+          check('RA&B '+how+': the view gone, his words are back in the stored instruction after a --- line, no holding box left',!layer()&&storedH()?.instruction.text===want&&!storedH().holding&&R.waiting(HK));
+          R.open(turnK);check('RA&B '+how+': reopened, they are in the box',box().value===want&&box().dataset.holding==='false');
+        }else check('RA&B '+how+': his words are back in the box after the instruction and a --- line, said, the button row back, no Claude call after it: '+status(),
+          box().value===want&&!held()&&box().dataset.holding==='false'&&shown($('.opc-note-actions'))&&!shown(stub())&&writes.length===wn+(['Cancel','Refine fails'].includes(how)?0:1)&&
+          (how.startsWith('sheet')?/^The blocks were closed; your words are kept: what you said meanwhile is in the box, after a --- line\.$/:/What you said meanwhile is in the box, after a --- line\.$/).test(status())&&
+          $('.opc-note-status').dataset.error===String(['Refine fails','writer fails','no blocks'].includes(how)));
+        if(how==='Stop Claude'){tap($('.opc-note-undo'));check('Undo of the Refine keeps his words too: they follow the text from before it',box().value==='the instruction\n\n---\n\nSPOKEN WORDS'&&$('.opc-note-undo').textContent==='Redo');}
+        R.close();wipe();
+      }
+      // A reload mid-RA&B: the stored holding box is a waiting reply, and opening it brings the words back into the instruction, said.
+      const saved={schemaVersion:1,key:HK,ref:'r.hold',turn:{who:'assistant',speaker:'Manager',time:1790000000,title:'M',session:'opencode:'+SID,excerpt:'Hold turn.'},instruction:{text:'my instruction',alt:null,refined:''},pills:[],active:null,holding:{text:'words from before the reload',alt:null,refined:''},at:Date.now()};
+      localStorage.setItem('pane_replies_v1:'+HK,JSON.stringify(saved));R.configure({prefix:'pane_replies_v1:'});
+      check('after a reload a holding box is a waiting reply on its ↩ chip',R.waiting(HK)&&[...document.querySelectorAll('.opc-reply-chip')].some(c=>c.textContent.includes('Hold turn.')));
+      R.open(turnK);
+      check('opened with no RA&B running, its words go back into the instruction after a --- line, said, the buttons back',box().value==='my instruction\n\n---\n\nwords from before the reload'&&!held()&&/^RA&B did not finish here/.test(status())&&shown($('.opc-note-actions'))&&storedH().instruction.text===box().value);
+      R.close();wipe();
+      // ✍️ Short and ✍️ Full keep the box on the instruction, as before.
+      R.open(turnK);type('plain');w=writes.length;tap($('.opc-note-save'));await reach(writes,w+1);type('plain, and more');
+      check('✍️ Short has no holding box: words said meanwhile stay on the instruction, the buttons stay',!held()&&box().dataset.holding==='false'&&!shown(stub())&&shown($('.opc-note-actions'))&&R.reply(HK).instruction.text==='plain, and more');
+      tap($('.opc-note-save'));await sleep(10);R.close();wipe();
+      // A tool call: always one block, so his words go straight into it.
+      const CK='item:opencode:'+SID+'@holdcall';context=()=>json(200,{...ctx,key:CK,kind:'call',item:'A tool call: Bash · ok\nSummary: command: ls\n\nInput:\n{"command":"ls"}\n\nOutput:\nfiles'});
+      R.open({star:{key:CK,ref:'r.holdcall'},who:'call',tool:'Bash',speaker:'Manager',time:1790000000,title:'M',text:'',excerpt:'command: ls'});type('what did it list');n=models.length;chooseRab('whole','short');await reach(models,n+1);
+      type('is that all of them?');w=await toWriter(n,'What did it list?');blocks(M+'\n### Listing\nIt listed files.\n'+M+'\n### More\nNothing else.');await sleep(10);
+      check('a tool call: the blocks join into one pill, and his words are in its box',$$('.opc-reply-pill').length===1&&box().value==='is that all of them?'&&!R.reply(CK).holding&&R.reply(CK).pills[0].text==='is that all of them?');
+      R.close();wipe();context=()=>json(200,{...ctx,key:HK});
+      // The phone: the view's tap rule on the stub and on a pulsing pill, the sheet in the message's place, the help for this step.
+      R.configure({sheet:true});up(innerHeight-300);
+      n=await startRab('phone instruction');type('phone words');
+      check('phone: the stub sits right above the box, below the message, the box keeping its focus',$('.opc-reply-hold').nextElementSibling===$('.opc-note-entry')&&$('.opc-msg').compareDocumentPosition($('.opc-reply-hold'))===Node.DOCUMENT_POSITION_FOLLOWING&&document.activeElement===box());
+      touch($('.opc-reply-help'));
+      check('phone ?: the holding step’s help says where the words go and lists only the stub’s Cancel, ⤢ and ✕',helpOpen().dataset.step==='holding'&&JSON.stringify(dts())===JSON.stringify(['Cancel','⤢','✕'])&&dd('Cancel')===stop().title&&/one block takes your words at once/.test(helpOpen().textContent)&&document.activeElement===box());
+      touch(helpOpen());touch(stop());$('.opc-reply-hold-stop').click();await sleep(10);
+      check('phone: the stub’s Cancel acts on the lift, once, the box keeping its focus; his words follow the instruction',/Refine cancelled/.test(status())&&box().value==='phone instruction\n\n---\n\nphone words'&&document.activeElement===box()&&!held());
+      type('phone instruction');n=models.length;chooseRab('whole','short');await reach(models,n+1);type('said on the phone');w=await toWriter(n,'Phone instruction.');
+      blocks(M+'\n### A\nOne.\n'+M+'\n### B\nTwo.');await sleep(10);
+      check('phone: the sheet takes the message’s place above the box, which stays in sight',getComputedStyle($('.opc-msg')).display==='none'&&$('.opc-note-picker').getBoundingClientRect().bottom<=box().getBoundingClientRect().top&&box().getBoundingClientRect().height>30&&document.activeElement===box());
+      for(const t of $$('.opc-note-block input'))touch(t);touch($('.opc-note-picker-ok'));await sleep(5);
+      check('phone: both pills pulse in the strip, the stub asking for the tap, the box still focused',$$('.opc-reply-pill').every(c=>c.dataset.pick==='true')&&stub().dataset.state==='pick'&&getComputedStyle($('.opc-msg')).display!=='none'&&document.activeElement===box());
+      touch($('.opc-reply-help'));
+      check('phone ?: while the pills pulse its help says to tap the one the words go to',helpOpen().dataset.step==='holding'&&/Tap the pill they go to/.test(helpOpen().textContent));
+      touch(helpOpen());touch($$('.opc-reply-pill')[1]);$$('.opc-reply-pill')[1].click();await sleep(2);
+      check('phone: a tap on a pulsing pill acts on the lift, once: his words in its box, the focus kept',R.reply(HK).pills[1].text==='said on the phone'&&!held()&&box().value==='said on the phone'&&document.activeElement===box()&&$('.opc-note-save').textContent==='Send · 1');
+      R.close();delete visualViewport.height;R.configure({sheet:false});wipe();context=()=>json(200,ctx);
     }
     // ---- a draft of his words, block by block: after a marker line, never in the summary; a blank box wherever his instruction wasn't clear
     const DM=REPLY_DRAFT_MARK,DK='item:opencode:'+SID+'@draft',turnD={star:{key:DK,ref:'r9'},who:'assistant',speaker:'Manager',time:1790000000,title:'Manager-Session-244',text:'Topics.'},pillsD=()=>R.reply(DK).pills;

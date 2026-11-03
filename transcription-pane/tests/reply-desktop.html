@@ -98,6 +98,19 @@
       e.$('.opc-note-picker-cancel').click();const n=e.probe.writes.length;e.key(init);await sleep(20);
       check('after Full RA&B, '+JSON.stringify(init)+' still starts Short and never sends the hidden draft',e.probe.writes.length===n+1&&e.probe.writes.at(-1).system.endsWith(e.shortAddition)&&e.probe.posts.length===0&&e.main.value==='HIDDEN MAIN DRAFT');
     }
+    // ---- RA&B's holding box on the actual page: every shortcut waits, nothing reaches the hidden draft, and the words go to the block.
+    e=await editor();e.draft('HIDDEN MAIN DRAFT');e.w.openTurn();e.w.typeReply('Instruction words');
+    e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short').click();await sleep(20);
+    e.w.typeReply('Said while it runs.');
+    for(const init of [{key:'F4'},{key:'F11',shiftKey:true},{key:'Enter',ctrlKey:true},{key:'Enter',ctrlKey:true,altKey:true,shiftKey:true},{key:'r',altKey:true}])e.key(init);
+    await sleep(20);
+    check('desktop holding box: F4, Shift+F11, Ctrl+Enter, the long chord and Alt+R all wait; nothing reaches the hidden draft, a model or the writer',e.probe.models.length===1&&e.probe.writes.length===0&&e.probe.posts.length===0&&
+      e.main.value==='HIDDEN MAIN DRAFT'&&e.w.opcReply.reply(KEY).holding.text==='Said while it runs.'&&!!e.$('.opc-reply-hold-stop')&&e.d.activeElement===e.$('textarea'));
+    e.probe.writer=`${M}\n### Only\nOne block.`;e.probe.models[0].resolve('Instruction words.');await sleep(40);
+    check('desktop: one block takes the words, the box on its pill keeping the focus, the main draft untouched',e.w.opcReply.text()==='Said while it runs.'&&e.w.opcReply.reply(KEY).pills[0].text==='Said while it runs.'&&
+      !e.w.opcReply.reply(KEY).holding&&e.probe.writes.length===1&&e.main.value==='HIDDEN MAIN DRAFT'&&e.probe.errors.length===0&&e.d.activeElement===e.$('textarea'));
+    e.key({key:'F4'});await e.settle();
+    check('desktop: with the words in place F4 is the pill’s Send again, journalled, the hidden draft staying',e.probe.posts.length===1&&e.probe.posts[0].submitted.includes('**User says:**\n\nSaid while it runs.')&&e.main.value==='HIDDEN MAIN DRAFT');
     // ---- the Edit Note window on the page: F4 and Shift+F11 are its Save, none reaches the hidden draft (a saved view's note opens here)
     e=await editor();e.draft('HIDDEN MAIN DRAFT');
     for(const init of [{key:'F4'},{key:'F11',shiftKey:true}]){
