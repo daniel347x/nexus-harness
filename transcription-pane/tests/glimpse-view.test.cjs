@@ -292,7 +292,9 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop has 
   assert.match(m,/<button id="m-view-glimpse" type="button" aria-pressed="false"[^>]*>View<\/button>/);
   const js=fs.readFileSync(path.join(root,'m.js'),'utf8');
   assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src='\/glimpse\.html';/);
-  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse'\) \{ await pollReceipts\(\); pollControls\(\); return; \}/);
+  // The phone's ★ Starred tab joined Programs and View in the pane polls (dce2f10), and the away boundary
+  // runs with them (51a7085): these views never start a conversation poll.
+  assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse' \|\| state\.view === 'starred'\) \{ await pollReceipts\(\); pollControls\(\); observeAway\(\); return; \}/);
   // The desktop: the header's 📄 View is the sixth (last) pane toggle, a button (no link, no new tab), starting hidden; OpenCode
   // mode's sheet and the View pane right of the conversation each hold one lazy, unsandboxed frame whose id keys View's
   // history as the desktop's.

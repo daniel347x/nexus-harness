@@ -4,8 +4,8 @@
 <script src="view-roots-fake.js"></script>
 <script>
 // The actual index.html (app.js) at 1400 px in Claude mode, its sessions frame holding the actual sessions.html
-// (sessions.js, handle-links.js) and, in that page's View pane right of the conversation, the actual glimpse.html (view-history.js,
-// glimpse.js, handle-links.js) in desktop-view-frame; then OpenCode mode's sheet over the editor page, the same View
+// (sessions.js, handle-links.js) and, in that page's View pane right of the conversation, the actual glimpse.html (marks.js,
+// view-history.js, glimpse.js, handle-links.js) in desktop-view-frame; then OpenCode mode's sheet over the editor page, the same View
 // page in its own desktop-view-frame. Only fetch, localStorage, the clipboard and the two View frames' navigation are
 // replaced (a frame given src gets the same page as srcdoc, its query inlined, as view-history.html does). Handles in
 // the conversation and the sidebar are pressed at their own on-screen boxes, through handle-links.js.
@@ -109,6 +109,9 @@
         if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
          if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[],groups:[],errors:[]});
          if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(options.method||'GET',options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
+         // The page's Recent roots go through the marks layer (marks.js, the view-roots kind); saved views stay off here (an older server's 404).
+         if(u.pathname==='/api/marks/view-roots'){const r=fx.roots.mark(options.method||'GET',u.searchParams,options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
+         if(u.pathname==='/api/marks/view-saved')return json(404,{schemaVersion:1,status:'missing',error:'no mark kind view-saved'});
         if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const v=body.value||{},h=v.node||v.subtree||v.dock||'spec';
           const markdown='# '+h+' 📋 The node called '+h+'\\n\\nBody of '+h+' links [ap:LINKA1].\\n';
           return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-23T09:00:00Z',request:body});}
@@ -119,7 +122,7 @@
       let out=glimpseHTML.replace('<script>',()=>'<script>'+safe(viewMock)+'<\/script>\n  <script>');
       if(search){const js=glimpseJS.replace("globalThis.location?.search || ''",()=>JSON.stringify(search));if(js===glimpseJS)throw new Error('glimpse.js no longer reads location.search');
         out=out.replace(/<script src="\/glimpse\.js"[^>]*><\/script>/,()=>'<script>'+safe(js)+'<\/script>');}
-      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      return out.replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     };
     // ---- the editor page in Claude mode, then the sidebar page in its frame
     const frame=document.getElementById('pane');
@@ -218,6 +221,18 @@
     api.setFollow(false,{byScroll:true});
     const viewport=he('history-viewport');viewport.scrollTop+=box(rowOf(131).node).top-box(viewport).top-200;await sleep(40);
     const leftAt=viewport.scrollTop;
+    // The line being read is the middle of the view: the row there and the innermost block in it (sessions.js readingPoint).
+    // A width change keeps that line (4eebbec); real CDP frames let ResizeObserver restore it before paint.
+    const READING_BLOCKS='p,li,pre,table,blockquote,h1,h2,h3,h4,h5,h6,summary,.event-label,.tool-bar';
+    const middleLine=()=>{const v=viewport,y=v.getBoundingClientRect().top+v.clientTop+v.clientHeight/2;
+      const row=[...he('history-events').children].find(n=>{const r=n.getBoundingClientRect();return r.height>0&&r.bottom>y;});
+      if(!row)return null;
+      let block=row;
+      for(const n of row.querySelectorAll(READING_BLOCKS)){const r=n.getBoundingClientRect();if(!r.height||r.bottom<=y)continue;if(r.top>y){if(block===row)block=n;break;}block=n;}
+      const at=n=>{const r=n.getBoundingClientRect();return Math.max(0,(y-r.top)/r.height);};
+      return {row,block,frac:at(block)};
+    };
+    const lineRead=middleLine();
     const at=(doc,el,token)=>{const walker=doc.createTreeWalker(el,doc.defaultView.NodeFilter.SHOW_TEXT);
       for(let n=walker.nextNode();n;n=walker.nextNode()){const i=n.data.indexOf(token);if(i<0)continue;const r=doc.createRange();r.setStart(n,i);r.setEnd(n,i+token.length);const b=r.getClientRects()[0];return {x:b.left+b.width/2,y:b.top+b.height/2};}
       throw new Error('no '+token+' on screen');};
@@ -272,9 +287,17 @@
     shot('view-open');
     g('menu-open').click();await sleep(20);
     // ---- View never covers the conversation: hiding View leaves it exactly as it was left; Following survives View too
+    // A width change (4eebbec) keeps the middle line, not numeric scrollTop. Wait on that real reading position,
+    // then check it to the same 2px bound as before; a tall block merely overlapping the view is not enough.
     viewToggle.click();await sleep(30);
-    check('📄 View toggled off: View goes (still loaded), the conversation exactly where it was left (scrollTop '+leftAt+'), still Paused, never inert',
-      !viewOn()&&viewToggle.getAttribute('aria-pressed')==='false'&&viewport.scrollTop===leftAt&&!api.state.follow&&!viewport.inert&&fx.viewSrcs.length===1);
+    const lineHeld=()=>{const after=middleLine();return !!lineRead&&!!after&&after.row===lineRead.row&&after.block===lineRead.block&&
+      Math.abs(after.frac-lineRead.frac)*after.block.getBoundingClientRect().height<=2;};
+    await until(lineHeld,'the middle reading line after View hides');
+    const rowIndex=lineRead?[...he('history-events').children].indexOf(lineRead.row)+1:0;
+    check('📄 View toggled off: View goes (still loaded), the middle reading line stays within 2px, still Paused and never inert (row '+rowIndex+
+      ', scrollTop '+leftAt+' → '+viewport.scrollTop+')',
+      !viewOn()&&viewToggle.getAttribute('aria-pressed')==='false'&&!api.state.follow&&!viewport.inert&&fx.viewSrcs.length===1&&
+      lineHeld());
     api.setFollow(true);await sleep(60);viewToggle.click();await sleep(30);
     api.reconcile([{recordRef:'live1',uuid:'uuid-live1',kind:'assistant',status:'stored',text:'a later reply while View was up',calls:[]}],'delta',t.fileEpoch);await sleep(30);
     viewToggle.click();await sleep(10);viewToggle.click();await sleep(30);
@@ -303,6 +326,9 @@
     await until(()=>think.classList.contains('reveal-flash')||rowOf(135).node.classList.contains('reveal-flash'),'the thinking turn shown');
     check('Show in conversation for a thinking turn opens its thinking again and flashes the turn; View stays',think.open&&inside(box(rowOf(135).node),box(viewport))&&viewOn());
     // ---- the sidebar: a session row's socket is a Programs root; a card's line is shown in the sidebar while View stays
+    // The quick worker lives in its own section, folded like every home section until opened; open it as Dan does.
+    await until(()=>hd.querySelector('#sessions-list h3[data-anchor="h:folder:quick-worker"]'),'the quick worker section');
+    hd.querySelector('#sessions-list h3[data-anchor="h:folder:quick-worker"]').click();
     await until(()=>hd.querySelector('#sessions-list')?.textContent.includes('[ap:SOCKQW]'),'the quick worker row');
     const qwRow=[...hd.querySelectorAll('#sessions-list .session-open')].find(b=>b.textContent.includes('[ap:SOCKQW]'));
     qwRow.scrollIntoView({block:'center'});await sleep(20);
@@ -321,7 +347,8 @@
     // Scroll the list away first, so the reveal has to bring the row back into view.
     he('sessions-scroll').scrollTop=he('sessions-scroll').scrollHeight;
     leaf.querySelector('.g-pos-name').click();
-    await until(()=>[...hd.querySelectorAll('#sessions-list .reveal-flash')].some(n=>n.textContent.includes('[ap:SOCKQW]')),'the sidebar flash');
+    try { await until(()=>[...hd.querySelectorAll('#sessions-list .reveal-flash')].some(n=>n.textContent.includes('[ap:SOCKQW]')),'the sidebar flash'); }
+    catch(e) { throw new Error(e.message+(hw.fixture.errors.length?' ['+hw.fixture.errors.slice(-1)[0]+']':'')); }
     const flashed=[...hd.querySelectorAll('#sessions-list .reveal-flash')].find(n=>n.textContent.includes('[ap:SOCKQW]'));
     check('Select in sidebar: View stays on screen (pop-ups closed), the row is scrolled into the list and flashes, no glance, no conversation change',
       viewOn()&&g('pos').hidden&&inside(box(flashed),box(he('sessions-scroll')))&&

@@ -16,6 +16,7 @@
       read('diff-view.js'),read('diff-view.css'),read('status-toast.css'),read('status-toast.js'),read('quota-halt.js'),
       read('account-switch.js'),read('account-switch.css'),read('teams-break.css'),read('glare.css'),read('opencode-manager.js'),read('teams-break.js'),read('handle-links.js'),read('manager-order.js')]);
     const safe=text=>text.replace(/<\/script/gi,'<\\/script');
+    const [draftsJS,draftsCSS]=await Promise.all(['drafts.js','drafts.css'].map(name=>read(name)));
     const SID_A='ses_'+'a'.repeat(12)+'A'.repeat(14), SID_B='ses_'+'b'.repeat(12)+'B'.repeat(14),
       SID_W='ses_'+'c'.repeat(12)+'C'.repeat(14), SID_LAUNCH='ses_'+'d'.repeat(12)+'D'.repeat(14);
     const WIT_A='a'.repeat(64), WIT_B='b'.repeat(64), WIT_L='d'.repeat(64);
@@ -228,12 +229,12 @@
     // The shared model list the iframe's mock needs, exposed on the fixture (a parent object cannot be built inside its own string).
     const models=[modelFlash,modelSol,{providerID:'openai',id:'gpt-6.1-sol-fast',name:'GPT-6.1 Sol Fast',variants:{low:{},medium:{},high:{},xhigh:{}},limit:{context:872000},enabled:true}];
     fx.models=models;
-    let w,d,api,box;
+    let w,d,api,box,withDrafts=false;
     const frame=document.getElementById('phone');
     const mount=async()=>{
-      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style></head>')
+      frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+'</style><style>'+accountsCSS+'</style><style>'+teamsCss+'</style><style>'+diffCss+'</style><style>'+statusToastCss+'</style><style>'+glareCss+'</style>'+(withDrafts?'<style>'+draftsCSS+'</style>':'')+'</head>')
         .replace(/  <script src="[^"]+"><\/script>/g,'')
-        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,accountsJS,teamsJs,handleLinks,app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
+        .replace(/<\/body>/,()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,seenLatest,quotaHalt,managerOrder,statusToast,managerJs,accountsJS,teamsJs,handleLinks,...(withDrafts?[draftsJS]:[]),app+'\nparent.phoneOcFixture.api=phoneManager;'].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
       await new Promise(r=>frame.onload=r);
       w=frame.contentWindow;d=w.document;api=phoneOcFixture.api;
       await until(()=>api&&!api.state.listBusy&&!api.state.pollBusy,'phone start');
@@ -532,6 +533,16 @@
       el('sub-form').hidden&&!el('new-form').hidden&&el('new-runtime').value==='opencode'&&el('new-agent').value==='manager-gpt');
     fx.claudeDown=false;
 
+    // Keep the earlier single-box recovery cases, then use today's real draft store for first-message hand-back.
+    // Without drafts.js a refused launch deliberately reopens ↳ to keep the unsent opening visible; production
+    // puts it on a separate chip instead (833ac1b), so the other form stays closed and its draft stays untouched.
+    withDrafts=true;await mount();box=el('draft');
+    await api.openNewManager();el('new-runtime').value='opencode';el('new-runtime').dispatchEvent(new w.Event('change'));
+    await until(()=>el('new-oc-model').options.length===3,'launch catalog with drafts');
+    el('new-agent').value='manager-gpt';el('new-agent').dispatchEvent(new w.Event('change'));
+    el('new-oc-model').value='2';el('new-oc-model').dispatchEvent(new w.Event('change'));
+    el('new-oc-variant').value='xhigh';el('new-oc-variant').dispatchEvent(new w.Event('change'));
+
     // Close on the accepted click, not a created/ready receipt, for both boxes and both runtimes.
     for(const runtime of ['claude','opencode'])for(const sub of [false,true])for(const outcome of (runtime==='claude'?['waiting','refused','no-reply']:['accepted','failed','conflict'])){
       api.state.launch=null;
@@ -554,17 +565,23 @@
         el('new-agent').value==='manager-gpt'&&el('new-oc-model').value==='2'&&el('new-oc-variant').value==='xhigh');
       check('launch status stays visible outside both phone boxes',status.textContent.length>0&&status.getBoundingClientRect().height>0&&
         !form.contains(status)&&!other.contains(status));
+      if(!waiting)check(runtime+' '+(sub?'↳':'＋')+': the unsent first message is a Sendable draft of its own; the original draft stays',
+        api.drafts().list().some(draft=>draft.text===(sub?text:'Hello, Manager-Session-950.'))&&box.value==='Phone crisis draft.');
       fx.launchGate=null;fx.launchOutcome=null;fx.nativeOutcome=null;
     }
     api.state.launch=null;
     for(const runtime of ['claude','opencode'])for(const sub of [false,true]){
       el('new-runtime').value=runtime;el('new-runtime').dispatchEvent(new w.Event('change'));
       if(sub)await api.openNewSub();else await api.openNewManager();
-      const crypto=w.crypto,text=el('sub-text').value,postsBefore=fx.launches.length;
+      const crypto=w.crypto,text=el('sub-text').value,name=el('new-name').value,postsBefore=fx.launches.length;
       Object.defineProperty(w,'crypto',{configurable:true,value:{}});
       await (sub?api.launchNewSub():api.launchManager());
-      check(runtime+' '+(sub?'↳':'＋')+': missing UUID allocation keeps the same box and draft',!el(sub?'sub-form':'new-form').hidden&&
-        el('sub-text').value===text&&fx.launches.length===postsBefore&&api.state.launch===null);
+      // Native launch allocates before reading an opening; OpenCode's journal allocates afterwards and returns that
+      // opening. With UUID allocation unavailable even the draft store cannot stage a chip, so the existing fallback
+      // retains it in ↳ instead (openingNotSent), without replacing the original draft or posting a launch.
+      const opening='Hello, Manager-Session-950.',kept=runtime==='opencode'&&!sub?(text&&text!==opening?text+'\n\n'+opening:opening):text;
+      check(runtime+' '+(sub?'↳':'＋')+': missing UUID allocation launches nothing; form, original draft and unsent opening stay',!el(sub?'sub-form':'new-form').hidden&&
+        el('new-name').value===name&&el('sub-text').value===kept&&box.value==='Phone crisis draft.'&&fx.launches.length===postsBefore&&api.state.launch===null);
       Object.defineProperty(w,'crypto',{configurable:true,value:crypto});
     }
 

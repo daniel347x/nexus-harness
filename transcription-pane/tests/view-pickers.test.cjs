@@ -10,11 +10,16 @@ const fs=require('node:fs'),os=require('node:os'),path=require('node:path'),vm=r
 const pickersSource=fs.readFileSync(path.join(__dirname,'../static/view-pickers.js'),'utf8');
 const ours=(()=>{const ctx={globalThis:null,document:null};ctx.globalThis=ctx;vm.createContext(ctx);vm.runInContext(pickersSource,ctx);return ctx.opcViewPickers;})();
 
-// The checkout: NEXUS_CHECKOUT, else the pane's own setting (pane-glimpse.json), else NEXUS main beside this repository.
+// The checkout: the pane's own test renderer convention (tests/run_browser_checks.py nexus_md_root) — NEXUS_MD_CHECKOUT,
+// else the pane's startup setting (pane-glimpse.json), else NEXUS main beside the main checkout. This repository is often a
+// linked worktree (__repos/oc-worktrees/<name>), where NEXUS main is one directory higher than the worktree's parent.
 function nexusCheckout(){
-  if(process.env.NEXUS_CHECKOUT)return process.env.NEXUS_CHECKOUT;
+  if(process.env.NEXUS_MD_CHECKOUT)return process.env.NEXUS_MD_CHECKOUT;
+  if(process.env.NEXUS_CHECKOUT)return process.env.NEXUS_CHECKOUT; // retained older test-only alias
   try{const c=JSON.parse(fs.readFileSync(path.join(os.homedir(),'.config/opencode-companion/pane-glimpse.json'),'utf8'));if(c.nexus_checkout)return c.nexus_checkout;}catch(_){/* default */}
-  return path.resolve(__dirname,'../../../workflowy-nexus-mcp-tools');
+  const beside=path.resolve(__dirname,'../../../workflowy-nexus-mcp-tools'),besideWorktree=path.resolve(__dirname,'../../../../workflowy-nexus-mcp-tools');
+  return fs.existsSync(path.join(beside,'workflowy-glimpse-cache','glimpse-cache-client.js'))?beside:
+    fs.existsSync(path.join(besideWorktree,'workflowy-glimpse-cache','glimpse-cache-client.js'))?besideWorktree:beside;
 }
 // One function's source, by brace matching from its declaration line (never a beacon's role= mention; these two hold
 // no braces in strings).

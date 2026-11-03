@@ -1622,7 +1622,7 @@
     await api.selectManager(A.executionId);phoneFixture.launchDefer=false;phoneFixture.launchRelease();
     await until(()=>phoneFixture.launched.length===2);await settleLaunch();
     check('an explicit high choice is posted unchanged',phoneFixture.launches.at(-1).effort==='high');
-    check('choosing another Manager during a launch wins: the new one is listed, not selected',api.state.selected===A.executionId&&!api.state.launch&&
+    check('choosing another Manager during a launch wins: the new one is listed, not selected ['+JSON.stringify({selected:api.state.selected,launch:api.state.launch,chips:[...el('managers').children].map(n=>n.textContent),status:el('new-status').textContent,start:el('new-start').textContent,disabled:el('new-start').disabled})+']',api.state.selected===A.executionId&&!api.state.launch&&
       [...el('managers').children].some(n=>n.textContent==='Manager-Session-187')&&el('new-status').textContent.includes('not selected because you chose another Manager')&&
       !el('new-start').disabled&&el('new-start').textContent==='Start');
     el('new-close').click();check('Close folds the form away',form.hidden&&plus.getAttribute('aria-expanded')==='false');

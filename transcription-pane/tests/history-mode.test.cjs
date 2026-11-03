@@ -95,6 +95,9 @@ test('📦 History: nothing before it is picked; picking it stops every live rea
 test('📦 History: the existing Show more foot loads the next page when the loaded units run out, each unit exactly once',async()=>{
   const f=fixture();f.answers.history=url=>url.includes('before=')?PAGE2:PAGE1;
   await f.api.setView('history');await f.flush();
+  // A page load starts Programs collapsed (3dabcd2): open the archive's home sections as a heading click does,
+  // so the existing Show more foot beneath them is the one being read.
+  for(let pass=0;pass<4;pass++){const shut=[...f.el('sessions-list').children].filter(g=>g.dataset.group && g.children.length===1 && String(g.children[0]?.textContent||'').startsWith('▸'));if(!shut.length)break;for(const g of shut)g.children[0].onclick();}
   const more=find(f.el('sessions-list'),'group-foot').flatMap(n=>n.children).find(b=>/from 📦 History/.test(b.textContent));
   assert.ok(more,'the foot offers the archive’s older units');
   more.onclick();await f.flush();await f.flush();

@@ -9,7 +9,7 @@ const end = app.indexOf('\n}', start) + 2;
 assert.ok(start >= 0 && end > start);
 
 function pane({ error, busy = false, confirm = () => true, mode = 'follow', source = 'codenomad', activeHook, sendHook } = {}) {
-  const box = { value: 'hello\n\nworld', focus() {} }, button = {};
+  const box = { value: 'hello\n\nworld', focuses: 0, focus() { this.focuses++; } }, button = {};
   const writes = [], confirmations = [], statuses = [], storage = {};
   const state = { draftRevision: 0, target: { id: 'ses_fixture', title: 'fixture', agent: 'manager' }, targetSource: source, watcher: { revision: 3 } };
   let draftClears = 0;
@@ -39,7 +39,7 @@ function pane({ error, busy = false, confirm = () => true, mode = 'follow', sour
   };
   // Lift the real persistence helpers too: the ordinary Send-time flush is not
   // a destructive clear, and clearSavedDraft must read the actual saved original.
-  const helpers = ['draftChanged','saveDraft','clearSavedDraft','draftText','draftWho','clearSentDraft','freezeRefineTarget'].map(name=>{
+  const helpers = ['windowOverBox','draftChanged','saveDraft','clearSavedDraft','draftText','draftWho','clearSentDraft','freezeRefineTarget'].map(name=>{
     const from = app.indexOf('function '+name+'(');
     assert.ok(from >= 0); return app.slice(from,app.indexOf('\n}',from)+2);
   }).join('\n');
@@ -97,4 +97,16 @@ test('duplicate hotkeys cannot send twice while awaiting active status', async (
 test('draft edited while Send is in flight is not erased', async () => {
   const p = pane({ sendHook: box => { box.value = 'new dictation'; } }); await p.ctx.send();
   assert.equal(p.box.value, 'new dictation'); assert.equal(p.clears(), 0);
+});
+test('Send hands the focus back to the box unless a reply view or an Edit Note window is over it', async () => {
+  const normal = pane(); await normal.ctx.send();
+  assert.equal(normal.box.focuses, 1, 'an ordinary Send returns the focus to the text box');
+  for (const owner of ['opcReply', 'opcNoteEditor']) {
+    const p = pane(); p.ctx[owner] = { isOpen: () => true }; await p.ctx.send();
+    assert.equal(p.box.focuses, 0, owner + ': the open window keeps its own focus');
+  }
+  const framed = pane(); framed.button.contentWindow = { opcNoteEditor: { isOpen: () => true } };
+  await framed.ctx.send(); assert.equal(framed.box.focuses, 0, 'the sessions frame\'s Edit Note window keeps the focus too');
+  const closed = pane(); closed.ctx.opcReply = { isOpen: () => false }; await closed.ctx.send();
+  assert.equal(closed.box.focuses, 1, 'a closed reply view is not over the box');
 });

@@ -50,6 +50,9 @@ function fixture(transport,{embedded=true,opencode,family,storage}={}) {
   vm.runInNewContext(shared+'\n'+core+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
   const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,ocRequests,familyRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
 }
+// A page starts with its program/home sections collapsed (3dabcd2); a case that inspects rows inside a
+// section opens it first, exactly as a heading click does.
+const openSections=f=>{for(let pass=0;pass<4;pass++){const shut=[...f.el('sessions-list').children].filter(g=>g.dataset.group && g.children.length===1 && String(g.children[0]?.textContent||'').startsWith('▸'));if(!shut.length)return;for(const g of shut)g.children[0].onclick();}};
 test('real page loads only shared pure helpers and one history owner, no scanner/editor/second inspector',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
   assert.match(html,/tool-record-text.js.*tool-preview-core.js.*sessions.js/s);assert.doesNotMatch(html,/tool-previews.js|app.js|tool-inspector.js/);
@@ -59,11 +62,15 @@ test('real page loads only shared pure helpers and one history owner, no scanner
   assert.deepEqual([...html.matchAll(/<textarea id="([^"]+)"/g)].map(m=>m[1]),['claude-first-manager','claude-first-sub','claude-new-sub-text']);
   assert.doesNotMatch(source,/function (preview|cropString)\(/);assert.match(source,/opcToolPreview.preview\(/);
 });
-test('T5.7: the one Reload chip is on the ribbon directly after Subagents, not inside more info',()=>{
+test('T5.7: the one Reload chip is on the ribbon after Subagents and the ★ Starred chip, not inside more info',()=>{
   const html=fs.readFileSync(path.join(__dirname,'../static/sessions.html'),'utf8');
   const ribbon=html.match(/<div id="history-ribbon"[^>]*>([\s\S]*?)<\/div>/)?.[1];assert.ok(ribbon);
   assert.equal((html.match(/id="history-reload"/g)||[]).length,1);
-  assert.match(ribbon,/<button id="ribbon-subagents"[^>]*>Subagents<\/button>\s*<button id="history-reload" class="chip" disabled title="Read this conversation again from the server and land on its newest turn, Following">Reload<\/button>/);
+  // The ★ Starred chip (the desktop pop-over's own ribbon control, c8b2551) sits between Subagents and
+  // Reload; Reload is still the next control after them and never moves into more info.
+  assert.deepEqual([...ribbon.matchAll(/id="(ribbon-subagents|ribbon-stars|history-reload)"/g)].map(m=>m[1]),
+    ['ribbon-subagents','ribbon-stars','history-reload']);
+  assert.match(ribbon,/<button id="history-reload" class="chip" disabled title="Read this conversation again from the server and land on its newest turn, Following">Reload<\/button>/);
   const more=html.slice(html.indexOf('<details id="history-more-info"'),html.indexOf('<div id="history-ribbon"'));
   assert.doesNotMatch(more,/id="history-reload"/);
 });
@@ -94,11 +101,12 @@ test('U7.1 CSS/markup: the sidebar alone wheel-scrolls; program boxes, ribbons a
   const scrollers=[...sidebar.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/\boverflow(?:-[xy])?\s*:\s*(?:auto|scroll)\b/.test(m[2]));
   assert.deepEqual(scrollers.map(m=>m[1].trim()),['#sessions-scroll','.sidebar-menu-panel','.program-cards-body'],'only the list and separate menu/card portals scroll');
   const allScrollers=[...css.replace(/\/\*[^]*?\*\//g,'').matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter(m=>/\boverflow(?:-[xy])?\s*:\s*(?:auto|scroll)\b/.test(m[2]));
-  assert.deepEqual(allScrollers.map(m=>m[1].trim()),['#sessions-scroll','.sidebar-menu-panel','.program-cards-body','#history-more-info[open]','#history-live','#history-viewport','#running-tools','#running-tools .running-tool-preview','#history-rounds-list','.event-prose pre','.event-prose table'],'no broad rule makes program descendants scrollable; portals (the rounds panel\'s list among them) remain separate');
+  assert.deepEqual(allScrollers.map(m=>m[1].trim()),['#sessions-scroll','.sidebar-menu-panel','.program-cards-body','#history-new-slot','#history-more-info[open]','#history-live','#history-viewport','#running-tools','#running-tools .running-tool-preview','#history-rounds-list','.event-prose pre','.event-prose table',':is(#item-stars,#stars-pane) .opc-stars-items',':is(#item-stars,#stars-pane) .opc-stars-reader',':is(#item-stars,#stars-pane) .inspector-md-rendered pre',':is(#item-stars,#stars-pane) .inspector-md-rendered table','#item-stars .opc-stars-expanded .opc-stars-regions','#item-stars .opc-stars-expanded .opc-whole-note'],'no broad rule makes program descendants scrollable; the ＋/↳ slot, the ★ Starred readers and portals (the rounds panel\'s list among them) remain separate');
   for(const m of sidebar.matchAll(/([^{}]+)\{([^{}]*)\}/g))if(/^(?:\.program|\.tree-children|\.tree-node|\.conductor-fold)$/.test(m[1].trim()))assert.doesNotMatch(m[2],/(?:^|;)\s*(?:max-)?height\s*:/,'program content containers grow with their contents, not an inner viewport');
   assert.match(css,/\.program > \.program-head \{ position:sticky; top:0; z-index:1; \}/,'the requested sticky header is not sacrificed');
   // The one frame is the View pane's, its own column right of the conversation (its document scrolls inside itself), never in the sidebar.
-  const viewFrame=/<div id="desktop-view"[^>]*><iframe id="desktop-view-frame"[^>]*><\/iframe><\/div>/;
+  // Every pane opens with its own title (7fe395c): View's title sits inside its column, above the frame.
+  const viewFrame=/<div id="desktop-view"[^>]*><div class="pane-title">View<\/div><iframe id="desktop-view-frame"[^>]*><\/iframe><\/div>/;
   assert.ok(html.indexOf('<section id="history"')>=0 && html.search(viewFrame)>html.indexOf('<div id="view-divider"') && html.indexOf('<div id="view-divider"')>html.indexOf('</section>',html.indexOf('<section id="history"')),
     'the View frame is its own column after the conversation column and its divider');
   // New Manager's launch fields (above the list, hidden until opened) are the one exception for text boxes.
@@ -410,10 +418,14 @@ test('Dan: fresh live Manager is first and one row selection targets real app.js
   const uuid='11111111-1111-4111-8111-111111111111',t=env({storeRef:'S'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),leafRef:'L'.repeat(32),fileEpoch:'E'.repeat(32),targetRef:'T'.repeat(32),scope:'main',uuid,leafUuid:null,title:'Manager-Session-new',source:'host',executionId:'cc-'+uuid,generation:1,role:'Manager',lifecycle:'live',cwd:'/private/workspace',capabilities:{nativeInput:true,controls:true}});
   const live={...t,state:'ready',scopes:[{label:'main',scopeRef:t.scopeRef}]},old={...live,sessionRef:'old',targetRef:null,uuid:'ended-uuid',executionId:'cc-ended',title:'Old Manager',state:'exited',lifecycle:'ended',capabilities:{nativeInput:false,controls:false}};
   const targetData=env({...t,status:'complete',events:[],branches:[],diagnostics:[],targetInfo:t});let release;
-  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[old,live],status:'complete',hasMore:false}):new Promise(r=>release=()=>r(targetData)));
+  // Only the conversation's first page is held open (the cold history this case proves); a now-drawn row's own
+  // turn facts answer normally, so they cannot take over the one release handle.
+  const f=fixture(url=>url.startsWith('/api/claude/sessions')?env({sessions:[old,live],status:'complete',hasMore:false}):
+    url.startsWith('/api/claude/turns')?env({uuid:new URLSearchParams(url.split('?')[1]).get('uuid'),turnFacts:null}):
+    new Promise(r=>release=()=>r(targetData)));
   const work=[],child={postMessage:data=>f.api.targetMessage(f.direct(data))};editor.ctx.location={origin:f.origin};editor.el('claude-sessions-frame').contentWindow=child;
   f.parent.postMessage=data=>work.push(editor.ctx.bridge.handleTargetMessage({data,source:child,origin:f.origin}));editor.ctx.fetch=async()=>({ok:true,text:async()=>JSON.stringify(targetData)});editor.box.value='dictation stays';
-  await f.api.list();const buttons=f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children.slice(1);assert.match(buttons[0].textContent,/Manager-Session-new.*live.*Send ready/);assert.doesNotMatch(buttons[0].textContent,/view-only/);
+  await f.api.list();openSections(f);const buttons=f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children.slice(1);assert.match(buttons[0].textContent,/Manager-Session-new.*live.*Send ready/);assert.doesNotMatch(buttons[0].textContent,/view-only/);
   const browsing=f.api.browse(live);await f.flush();assert.equal(f.api.state.loading,true);assert.ok(f.messages.some(m=>m.type==='hello'));
   await Promise.all(work);f.timers.get(f.api.state.targetAction.timer)();await f.flush();await Promise.all(work);
   assert.equal(editor.api.state.claudeTarget.executionId,live.executionId);assert.equal(editor.el('send-btn').disabled,false);assert.match(editor.el('status').textContent,/Ready: sending to Manager-Session-new/);
@@ -475,6 +487,7 @@ test('Dan: inventory follows fresh launches on its modest automatic cadence with
   assert.equal(f.familyRequests.length,2,'the unwindowed Manager summaries ride their own lane');
   // The fresh Manager is the remembered newest fallback, so it pins at the top and leaves a home stub.
   assert.equal(f.el('sessions-pinned').hidden,false);assert.match(f.el('sessions-pinned').textContent,/Fresh Manager/);assert.match(f.el('sessions-pinned').textContent,/live/);
+  openSections(f);
   assert.equal(f.el('sessions-list').children.find(g=>g.dataset.group==='managers').children[1].textContent,'↑ Fresh Manager · pinned at top');
   assert.equal(f.messages.length,0);
 });
@@ -495,6 +508,7 @@ test('one list read gathers the whole inventory (>100 rows over 17 server pages)
   const f=fixture(url=>{if(url.startsWith('/api/claude/events'))return page([event(1)]);const q=new URLSearchParams(url.split('?')[1]),n=Number((q.get('cursor')||'s0').slice(1));return env({sessions:Array.from({length:8},(_,i)=>({...session,sessionRef:'s'+(n*8+i),uuid:'id'+(n*8+i)})),status:n<16?'discovering':'complete',hasMore:n<16,nextCursor:n<16?'s'+(n+1):null});});
   await f.api.browse(session);const generation=f.api.state.generation,target=f.api.state.target;
   await f.api.list();assert.equal(f.api.state.inventory.length,136);assert.equal(f.requests.filter(([u])=>u.startsWith('/api/claude/sessions')).length,17);
+  openSections(f);
   const other=()=>f.el('sessions-list').children.find(g=>g.dataset.group==='other'),group=other();assert.match(group.children[0].textContent,/Other · 136/);
   assert.equal(group.children.length,1+30+1); // heading, the newest 30, the group's own foot
   const foot=group.children.at(-1);assert.match(foot.textContent,/Show 30 more of 106 older in this group/);foot.children[0].onclick();
@@ -574,7 +588,7 @@ test('ownership-unknown, worker and archived history rows gain no reconnect word
   const unknown={...session,source:'host',role:'Manager',state:'ownership_unknown',lifecycle:'pending',executionId:'cc-unknown',uuid:'unknown-uuid',title:'Unknown owner',capabilities:{nativeInput:false,controls:false,reconnect:false}};
   const worker={...session,source:'host',role:'worker',state:'exited',lifecycle:'ended',executionId:'cc-worker',uuid:'worker-uuid',title:'Worker row',capabilities:{nativeInput:false,controls:false,reconnect:false}};
   const history={...session,title:'Archived history',state:'unmanaged-history'};
-  const f=fixture(()=>env({sessions:[unknown,worker,history],status:'complete',hasMore:false}));await f.api.list();
+  const f=fixture(()=>env({sessions:[unknown,worker,history],status:'complete',hasMore:false}));await f.api.list();openSections(f);
   // The ownership-unknown row is a Manager: the remembered fallback pins it, so its row lives above the groups.
   const pinned=f.el('sessions-pinned').children.map(n=>n.textContent);
   const rows=[...pinned,...f.el('sessions-list').children.flatMap(group=>group.children.slice(1)).filter(n=>n.className==='session-item').map(n=>n.textContent)];

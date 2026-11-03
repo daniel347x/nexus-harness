@@ -96,6 +96,11 @@ function fixture({programs=[],managers={},claude=[],allPrograms=programs,allClau
     fire(id){const f=timers.get(id);assert.ok(f,'timer '+id+' is live');return f();}};
 }
 const find=(node,cls)=>{const out=[];const walk=n=>{if(n.classList?.contains(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(node);return out;};
+// A fresh page load starts Programs' home sections collapsed (sessions.js foldTree; README "start collapsed").
+// These list-level checks open the section they read, exactly as one click on its heading does; a pinned
+// Manager's family is a top-level tree too, so its desktop ▸ chip opens it the way a click does.
+const unfoldSections=f=>{for(const key of [...f.api.state.sections.collapsed]){const group=find(f.el('sessions-list'),'session-group').find(g=>g.dataset.group===key);const head=group?.children.find(c=>c.tag==='h3');if(head?.onclick)head.onclick();}};
+const unfoldPinned=f=>{const chip=find(f.el('sessions-pinned'),'session-children-fold')[0];if(chip?.onclick)chip.onclick();};
 const helloOf=f=>f.messages.filter(m=>m.type==='hello').at(-1);
 const applyPresence=(f,hello,editorId='editor-1',revision=7)=>f.api.targetMessage(f.direct({schemaVersion:1,type:'presence',clientId:hello.clientId,requestId:hello.requestId,editorId,targetRevision:revision}));
 
@@ -103,7 +108,7 @@ const applyPresence=(f,hello,editorId='editor-1',revision=7)=>f.api.targetMessag
 test('a listed root OpenCode Manager GET-validates by its full sid and auto-targets the parent editor; a worker stays view only',async()=>{
   const f=fixture({programs:[managerRow(SID),workerRow(WORKER)],managers:{
     [SID]:{page:()=>openCodePage(SID,{title:'Manager-Session-216'}), reply:()=>managerState(SID)}}});
-  await f.api.ocList();
+  await f.api.ocList();unfoldSections(f);
   // No Manager was chosen yet: the newest numbered Manager is the remembered fallback pin.
   assert.equal(f.el('sessions-pinned').hidden,false);
   const items=[...find(f.el('sessions-pinned'),'oc-item'),...find(f.el('sessions-list'),'oc-item')];
@@ -154,7 +159,7 @@ test('a listed root OpenCode Manager GET-validates by its full sid and auto-targ
 test('OpenCode Managers share the Manager Sessions home, pin when selected, and keep their subagents out of Quick workers',async()=>{
   const child={id:'ses_managerCHILD',kind:'subagent',parentId:SID,program:null,title:'Manager child',agent:'explore',createdAt:1792000000010,busy:false};
   const f=fixture({programs:[managerRow(SID),child,workerRow(WORKER)],managers:{[SID]:{page:()=>openCodePage(SID),reply:()=>managerState(SID)}}});
-  await f.api.ocList();
+  await f.api.ocList();unfoldSections(f);unfoldPinned(f);
   const groups=find(f.el('sessions-list'),'session-group'),managers=groups.find(g=>g.dataset.group==='managers'),quick=groups.find(g=>g.dataset.group==='folder:quick-worker');
   assert.ok(managers);
   // The highest numbered Manager is this page's fallback pin: it sits at the top with its listed subagent,
@@ -194,7 +199,7 @@ test('Manager Sessions lists by Manager-Session number, each primary before its 
     ocManager('168','Manager-Session-168 Anchor Dock instructions',1791727421),
   ];
   const f=fixture({programs,claude});
-  await f.api.list();await f.api.ocList();
+  await f.api.list();await f.api.ocList();unfoldSections(f);
   const managers=find(f.el('sessions-list'),'session-group').find(g=>g.dataset.group==='managers');assert.ok(managers);
   const describe=item=>[find(item,'name-text')[0].textContent,item.classList.contains('oc-item')?'oc':'cc',item.classList.contains('live')];
   // With no choice made, the newest numbered family is the reload fallback pin; the home group keeps stubs.
@@ -223,7 +228,7 @@ test('clicking any Manager sub-session pins the complete cross-backend family, p
   const f=fixture({programs:[a,impostor],allPrograms:[a,c,impostor],claude:[primary,other],allClaude:[primary,b,other,old],managers:{
     [SID]:{page:()=>openCodePage(SID,{title:a.title}),reply:()=>managerState(SID,{title:a.title})},
     [c.id]:{page:()=>openCodePage(c.id,{title:c.title}),reply:()=>managerState(c.id,{title:c.title})}}});
-  await f.api.list();await f.api.ocList();
+  await f.api.list();await f.api.ocList();unfoldSections(f);
   const names=()=>find(f.el('sessions-pinned'),'session-item').map(item=>find(item,'name-text')[0].textContent);
   // The newest Manager always leads the top section; the chosen family sits beneath it.
   const family=['Manager-Session-226','Manager-Session-226-a','Manager-Session-226-b','Manager-Session-226-c'],expected=['Manager-Session-227',...family];
@@ -458,7 +463,7 @@ test('the list cadence reads both unwindowed Manager summaries once and the fall
     ocWindowed:managerRow('ses_reload218x',{title:'Manager-Session-218',createdAt:1791000000}),
     ocOutside:managerRow('ses_reload220x',{title:'Manager-Session-220',createdAt:1789000000})};
   const f=fixture({claude:[rows.windowed],allClaude:[rows.windowed,rows.outside],programs:[rows.ocWindowed],allPrograms:[rows.ocWindowed,rows.ocOutside]});
-  await f.api.list();await f.api.ocList();await f.flush();
+  await f.api.list();await f.api.ocList();await f.flush();unfoldSections(f);
   assert.equal(f.requests.filter(r=>r.url.includes('role=Manager')).length,1,'one full Manager summary read on the list cadence');
   assert.equal(f.requests.filter(r=>r.url==='/api/opencode/programs').length,1,'the full OpenCode program inventory is read on the same cadence');
   assert.ok(f.requests.filter(r=>r.url.includes('view=')).every(r=>!r.url.includes('role=Manager')),'the windowed inventory never carries the unwindowed role=Manager read');

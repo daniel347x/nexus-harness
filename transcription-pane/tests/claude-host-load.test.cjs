@@ -38,6 +38,10 @@ function fixture(transport,{sidebarOnly=false}={}) {
     setAttribute(k,v){this.attributes[k]=v;}
     removeAttribute(k){delete this.attributes[k];}
     getAttribute(k){return Object.hasOwn(this.attributes,k)?this.attributes[k]:null;}
+    // useSource hides the 📌-only and seal-filter options in History through element querySelector (63d87cb);
+    // this inert fixture has no option children to hand back.
+    querySelector(){return null;}
+    querySelectorAll(){return [];}
     get scrollHeight(){return 100;}
     getBoundingClientRect(){return {top:0,bottom:100,left:0,right:100,width:100,height:100};}
     checkVisibility(){return !this.hidden;}
@@ -48,6 +52,7 @@ function fixture(transport,{sidebarOnly=false}={}) {
   const caption=new Node('p');caption.id=CAPTION;caption.hidden=true;sideTop.append(caption);nodes.set(CAPTION,caption);
   const doc={hidden:false,body:{dataset:{view:sidebarOnly?'programs':''}},getElementById:el,
     querySelector:sel=>String(sel).startsWith('#')?el(String(sel).slice(1)):null,
+    querySelectorAll:()=>[],
     createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),getSelection:()=>null,
     addEventListener:()=>{},defaultView:{localStorage:{getItem:()=>null,setItem(){},removeItem(){}}}};
   const context={Date,TextEncoder,TextDecoder,AbortController,URLSearchParams,Response,

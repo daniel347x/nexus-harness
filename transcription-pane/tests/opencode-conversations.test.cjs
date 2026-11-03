@@ -94,12 +94,15 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity}
     fireTimers:async()=>{for(const [k,f] of [...timers]){timers.delete(k);f();}await flush();}};
 }
 const find=(node,cls)=>{const out=[];const walk=n=>{if(n.classList?.contains(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(node);return out;};
+// A fresh page load starts Programs' home sections collapsed (sessions.js foldTree; README "start collapsed").
+// These list-level checks open the section they read, exactly as one click on its heading does.
+const unfoldSections=f=>{for(const key of [...f.api.state.sections.collapsed]){const group=find(f.el('sessions-list'),'session-group').find(g=>g.dataset.group===key);const head=group?.children.find(c=>c.tag==='h3');if(head?.onclick)head.onclick();}};
 const resident=f=>Array.from(f.api.state.order,k=>f.api.state.rows.get(k)); // a test-realm array (the factory runs in its own vm realm)
 const roleText=row=>row.node.children[0].children[0].textContent;
 const ocReads=f=>f.requests.filter(([u])=>u.startsWith('/api/opencode/events')).map(([u])=>Object.fromEntries(new URL(u,'http://p').searchParams));
 const claudeForbidden=(f,from=0)=>f.requests.slice(from).filter(([u])=>FORBIDDEN.test(u)).map(([u])=>u);
 async function openListed(f) {
-  await f.api.ocList();const item=find(f.el('sessions-list'),'oc-item')[0];
+  await f.api.ocList();unfoldSections(f);const item=find(f.el('sessions-list'),'oc-item')[0];
   find(item,'session-conversation')[0].onclick();await f.flush();return item;
 }
 
@@ -605,7 +608,7 @@ test('fast activity beats stale inventory, names every blocking helper and links
     {name:'shell',status:'pending-or-missing',time:96,command:`env -u TOKEN timeout 600 bash /work/oc.sh seat wait "${b}" --max 540`},
     {name:'shell',status:'pending-or-missing',time:96,command:`printf '%s' 'bash /work/oc_seat.sh wait ses_notawait1'; # oc.sh seat wait ses_comment1`}],active=[lead,a,b];
   const f=fixture({ocRows,oc:ocServer({[a]:fixturePage()}),activity:()=>({schemaVersion:1,backend:'opencode',status:'complete',observedAt:f.now()/1000,active,sessions:[{id:lead,runningCalls:calls,toolStatus:'complete'}]})});
-  await f.api.ocList();await f.api.pollOpenCodeActivity();
+  await f.api.ocList();await f.api.pollOpenCodeActivity();unfoldSections(f);
   const leadRow=()=>find(f.el('sessions-list'),'oc-item').find(n=>n.children[0].title.includes(lead));
   assert.equal(leadRow().classList.contains('active'),true,'fast active map wins over cached busy=false');
   const flag=find(leadRow(),'waiting-flag')[0];assert.equal(flag.textContent,'🔔 Waiting on helper');
@@ -625,7 +628,7 @@ test('activity failure and stale cache say unknown, never idle or a timeless spi
   const sid='ses_statuslead1';let response,fail=false;
   const f=fixture({ocRows:[ocRow(sid)],activity:()=>{if(fail)throw new Error('backend down');return response;}});
   response={schemaVersion:1,backend:'opencode',status:'complete',observedAt:f.now()/1000,active:[sid],sessions:[]};
-  await f.api.ocList();await f.api.pollOpenCodeActivity();
+  await f.api.ocList();await f.api.pollOpenCodeActivity();unfoldSections(f);
   assert.equal(f.api.ocEvidence({id:sid}).busy,true);
   f.advance(16000);f.api.inventory();assert.equal(f.api.ocEvidence({id:sid}).busy,null);
   let row=find(f.el('sessions-list'),'oc-item')[0];assert.match(row.textContent,/activity unknown/);assert.doesNotMatch(row.textContent,/ · idle/);
@@ -653,7 +656,9 @@ test('Refresh requests fast activity immediately and repeats a click during its 
 test('phone sidebar-only page: a row tap is still the glance, a tree row toggles its tree with the 💬 chip, and nothing opens a conversation, focus or target',async()=>{
   const lead=ocRow('ses_phonelead01',{program:'PPPPPP',kind:'conductor',conductorN:1,title:'[ap:PPPPPP]-001 ▸ Conductor'}),seat=ocRow('ses_phoneseat01',{program:'PPPPPP',kind:'seat',conductorN:1,parentSeat:null});
   const f=fixture({phone:true,ocRows:[lead,seat],oc:ocServer({ses_phoneseat01:fixturePage()})});
-  await f.api.ocList();f.api.state.lineageOpen.set('p:PPPPPP',true);f.api.inventory();
+  await f.api.ocList();unfoldSections(f);
+  const programHead=find(f.el('sessions-list'),'program-head')[0];assert.ok(programHead,'its program row is listed');
+  programHead.onclick();
   const items=()=>find(f.el('sessions-list'),'oc-item'),byId=id=>items().find(n=>n.children[0].title.includes(id));
   const leaf=byId('ses_phoneseat01');assert.equal(find(leaf,'oc-glance-chip').length,1,'a leaf keeps the same larger glance action as a tree row');
   leaf.children[0].onclick();await f.flush();

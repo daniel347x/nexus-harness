@@ -351,6 +351,9 @@
       const rowOf=title=>[...q.dd.querySelectorAll('#sessions-pinned .session-item, #sessions-list .session-item')].find(n=>n.querySelector('.name-text')?.textContent.includes(title));
       const countOf=title=>rowOf(title)?.querySelector('.unread-count')?.textContent ?? '';
       await until(()=>q.dapi.state.inventory?.length===2,'desktop inventory');
+      // Fresh Programs starts with its home sections folded (3dabcd2). Put the Conductor on screen as a user would,
+      // so "no count/no shard read" is checked on a real visible non-Manager row, not vacuously on an absent one.
+      for(const key of [...q.dapi.state.sections.collapsed])q.dd.querySelector('[data-group="'+key+'"] > h3')?.click();
       await until(()=>countOf('Manager-Session-1')==='2','the Manager row counted').catch(()=>{});
       check('desktop A: unopened, the Manager row counts its two unread rounds (Fourth, Fifth; the three from before since read) ['+countOf('Manager-Session-1')+'] by a peek of its shard ['+RR.peeks.join()+'] and its lean outline',
         countOf('Manager-Session-1')==='2'&&RR.peeks.includes(C.session)&&F.requests.some(u=>u.startsWith('/api/claude/events')&&/[?&]lean=1/.test(u)&&/[?&]sessionRef=s1/.test(u)));

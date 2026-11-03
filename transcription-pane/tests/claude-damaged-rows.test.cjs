@@ -171,6 +171,37 @@ test('U4.4 desktop · a conversation switch drops the note at once, and another 
 });
 
 // ---- phone: the real m.js in a Node VM, a minimal DOM whose elements are plain objects -------------------------
+// A minimal selector matcher for the phone DOM double: the page's own form (a class, #id; an attribute
+// test with or without a value). Real DOM would find the elements markManager and the chip strip
+// query for; returning null for everything made those real paths fail on the double, not the feature.
+function matchesSelector(node, selector) {
+  const sel = String(selector || '').trim();
+  if (!sel) return false;
+  if (sel.startsWith('.')) return String(node.className || '').split(/\s+/).includes(sel.slice(1));
+  if (sel.startsWith('#')) return node.id === sel.slice(1);
+  const attr = /^\[([^=\]]+)(?:="([^"]*)")?\]$/.exec(sel);
+  if (attr) {
+    const name = attr[1];
+    const value = name.startsWith('data-') ? node.dataset?.[name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase())] : node.attributes?.[name];
+    return attr[2] === undefined ? value !== undefined && value !== null : String(value) === attr[2];
+  }
+  return node.tagName === sel.toUpperCase() || node.tagName === sel;
+}
+function findFirst(node, selector) {
+  for (const child of node.children || []) {
+    if (matchesSelector(child, selector)) return child;
+    const hit = findFirst(child, selector);
+    if (hit) return hit;
+  }
+  return null;
+}
+function findAll(node, selector, out = []) {
+  for (const child of node.children || []) {
+    if (matchesSelector(child, selector)) out.push(child);
+    findAll(child, selector, out);
+  }
+  return out;
+}
 function phoneNode(tag,id) {
   const node={tagName:tag,id:id || '',children:[],parentNode:null,dataset:{},attributes:{},style:{setProperty(){},removeProperty(){}},
     hidden:false,textContent:'',innerHTML:'',value:'',checked:false,disabled:false,scrollTop:0,scrollHeight:100,clientHeight:100,childElementCount:0,
@@ -183,7 +214,7 @@ function phoneNode(tag,id) {
     remove(){const p=node.parentNode;if(p){const at=p.children.indexOf(node);if(at>=0)p.children.splice(at,1);p.childElementCount=p.children.length;node.parentNode=null;}},
     setAttribute(k,v){node.attributes[k]=String(v);},getAttribute(k){return node.attributes[k] ?? null;},removeAttribute(k){delete node.attributes[k];},
     addEventListener(){},removeEventListener(){},dispatchEvent(){},focus(){},blur(){},scrollIntoView(){},closest(){return null;},
-    querySelector(){return null;},querySelectorAll(){return [];},getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
+    querySelector(selector){return findFirst(node, selector);},querySelectorAll(selector){return findAll(node, selector);},getClientRects(){return [];},getBoundingClientRect(){return {top:0,bottom:0,height:0};}};
   Object.defineProperty(node,'firstChild',{get:()=>node.children[0] || null});
   Object.defineProperty(node,'lastChild',{get:()=>node.children[node.children.length-1] || null});
   Object.defineProperty(node,'nextSibling',{get:()=>{

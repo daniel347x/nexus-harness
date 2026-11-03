@@ -135,6 +135,10 @@
     toggle('input', true); readable('input', false); check('turning readable OFF restores unchanged Pretty JSON', input.textContent === ordinaryPretty && !el('inspector-readable-input').disabled);
     check('size captions remain raw-byte stable across both toggles without record reads', el('inspector-input-label').textContent === inputCaption && el('inspector-output-label').textContent === outputCaption && /stored \([0-9.]+ KiB\)/.test(inputCaption) && w.fixture.readCount === sizeReads);
     readable('input', true); readable('output', true); frame.style.width = '360px'; await sleep(30);
+    const paneButtons=[...el('pane-toggles').querySelectorAll('button')];
+    check('360px header keeps every pane toggle visible inside the page (wraps instead of widening it)',paneButtons.length===6&&paneButtons.every(button=>{
+      const r=button.getBoundingClientRect();return r.width>0&&r.left>=0&&r.right<=frame.clientWidth;
+    }));
     check(`narrow readable view wraps controls and stays inside its scroller (input ${input.clientHeight}, output ${output.clientHeight}, panel ${panel.clientHeight}, captions ${el('inspector-input-label').parentElement.clientHeight}/${el('inspector-output-label').parentElement.clientHeight})`, input.clientHeight >= 20 && output.clientHeight >= 20 && el('inspector-copy-output').getBoundingClientRect().right <= panel.getBoundingClientRect().right && getComputedStyle(input.querySelector('.inspector-document')).whiteSpace === 'pre-wrap');
     const heldRange = d.createRange(), docText = output.querySelector('.inspector-document').lastChild;
     output.focus(); w.getSelection().removeAllRanges();

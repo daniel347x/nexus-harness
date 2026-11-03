@@ -2022,7 +2022,8 @@
       if(!it && !p)return false;
       const home=it?it.home:p,ancestors=it?tree.ancestors.get(it.key) || []:[];
       r.keys=new Set([r.key,...ancestors]);
-      for(const g of [home.forest?forestSection(it).key:'programs:'+home.kind,'programs:running','programs:showcase',...(placeOf(home)==='favorite'?['programs:favorite']:[])])state.sections.collapsed.delete(g);
+      // A freestanding forest is a grouping, not a program entry; only a program home has a Favorite programs placement.
+      for(const g of [home.forest?forestSection(it).key:'programs:'+home.kind,'programs:running','programs:showcase',...(!home.forest && placeOf(home)==='favorite'?['programs:favorite']:[])])state.sections.collapsed.delete(g);
       storeSections();
       // A forest tree's own key is its top session's; a program's is the program row.
       const top=it?(home.forest?[...ancestors,it.key][0]:home.key):p.key;
@@ -2042,7 +2043,7 @@
     //   id=opc-pane@revealInList,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Shows one session or program for View: every-session filter, its home and actual Running now or Favorite programs section unfolded, ancestors opened and active-only/page limits bypassed, then scrolled and flashed without a glance or conversation change. Later inventory arrivals can complete the reveal within 20 s.,
+    //   comment=Shows one session or program for View: every-session filter, its own home (a freestanding forest is not a favorite-program entry) and actual Running now or Favorite programs section unfolded, ancestors opened and active-only/page limits bypassed, then scrolled and flashed without a glance or conversation change. Later inventory arrivals can complete the reveal within 20 s.,
     // ]
     function revealInList(key) {
       if(typeof key!=='string' || !/^[sp]:/.test(key))return false;

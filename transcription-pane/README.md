@@ -21,7 +21,8 @@ holding the width. The sessions dividers are unchanged. Six header toggles
 (**✎ Dictation · ⚙ Tool · ☰ Programs · 💬 Conversation · ★ Starred · 📄 View**, Claude mode, in their order on screen; in OpenCode
 mode all but 📄 View are disabled and 📄 View opens View's sheet over the pane) show or hide those panes in any combination, remembered in this
 browser: a hidden pane is hidden by CSS, never reloaded, its divider goes with it and the visible panes take its
-room (all off leaves only the header). **★ Starred** (☆ Starred items, below) and **📄 View** are panes of their own, in that
+room (all off leaves only the header). The six buttons wrap in a narrow split, all still available, without widening the page.
+**★ Starred** (☆ Starred items, below) and **📄 View** are panes of their own, in that
 order right of the conversation, each with its own divider, and start hidden (a layout saved before them keeps them hidden;
 one saved while View stood left of ★ Starred keeps its keys, choices and widths in the new order); a handle opened in View
 shows View, and View's Show in conversation shows a hidden conversation again. Every pane opens with its title,
@@ -106,7 +107,7 @@ lines and evidence sit under the tiny **more info & options** expander (a red do
 means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (five-hour), resets 14:50.* The host's five-hour `quota_recovery_check` adds one line: *Manager recovery check due at … / sent / delivery problem …*. The current Manager receives one labelled notice at the structured reset + 5 min and coordinates Conductors; no interrupted turn is replayed. Manual Send/account switching and resume remain available. Other windows have no automatic notice. The row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that text on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
 the **Following / Paused** toggle, **⤒ First** (the conversation's very first message), jumps
 between your messages and between final answers, a thinking open/close switch, Tools only, Subagents,
-**Reload** (just after Subagents; the same newest-turn reload) and, at its right end,
+**★ Starred**, then **Reload** (the same newest-turn reload) and, at its right end,
 **⟳ Reconnect** (round 9b, below).
 "Earlier" is one mechanism (round 6): scrolling to the top, ↑ past the oldest message on screen and
 **Load earlier messages** all load the page before the oldest one shown, above a stable reading
@@ -4972,7 +4973,7 @@ global ⋯ show the pane (entries bare until opened; an opened message rendered;
 ways in; ⤢ Expand a panel larger than the
 pane, Escape and a press outside closing only it), and Show in conversation opens the other Manager view only at exactly the starred row with
 no target action, the pane staying with its entry open, through its Reload too, until Use as Send / Refine target.
-`pane-toggles` loads the actual editor with the actual sessions frame and `item-stars.js`: all 64 combinations of hidden panes
+`pane-toggles` loads the actual editor with the actual sessions frame and `item-stars.js` in real-time headless CDP frames (width restores use ResizeObserver): all 64 combinations of hidden panes
 (the room the rest take, dividers, nothing crushed or overflowing, ★ Starred left of View, each shown pane's title whole at its
 top-left over its 1px rule, never doubled, the six rules in one line, Dictation's at its 72px floor kept inside it, none in OpenCode
 mode), both dividers beside each other, a layout saved in the old order carrying its keys and widths over, ★ Starred mounted on first show, its divider, a list
@@ -5154,7 +5155,7 @@ three modes (with `/m`'s whole screen); `test_view_roots.py` the store and its r
 the forest), where a tap came from, the reveal (filter reset, ancestors, in view, flash, no glance), and `/m` answering
 both through its Programs frame. `phone-viewer.html` also taps a handle in a Manager's message (its turn travels with
 it) and shows a turn again, on screen and in another session read from its position.
-`desktop-view.html` loads, at 1400 px, the actual editor page in Claude mode, the actual sidebar page in its frame and
+`desktop-view.html` loads, at 1400 px in real-time headless CDP frames, the actual editor page in Claude mode, the actual sidebar page in its frame and
 the actual View page in that page's `desktop-view-frame` (each View frame given `src` gets the same page as `srcdoc`, its
 query inlined), with an inert transport and a 140-row conversation. Real presses on handles cover:
 - **the pane:** Usage collapsed first; View hidden first and loaded only on first use; View a column right of the

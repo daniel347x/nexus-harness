@@ -28,10 +28,11 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
           'refine-and-send', 'rounds-pill', 'rounds-map', 'round-reads', 'rounds-list', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'item-stars-hold', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'message-in-view', 'conversation-notes', 'conversation-width',
           'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation')
-# Suites that need a real-time / trusted-event browser run through Windows Node + Chrome CDP: run_tap_browser.cjs.
+# Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
-CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes')
+# Pane width changes are restored by ResizeObserver before paint; virtual time supplies no reliable observer frame.
+CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles')
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw; a real divider drag
 # with real frames, which a ResizeObserver needs and virtual time does not give).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs'}
@@ -107,7 +108,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual-markup suites on ephemeral HTTP with external receipts and a finally-cleaned Chrome profile per suite; sweeps day-old crash leftovers.,
+#   comment=Runs actual-markup suites on ephemeral HTTP with external receipts and a finally-cleaned Chrome profile per suite; pane-width checks use real CDP frames for ResizeObserver and trusted-input suites keep their own drivers. Sweeps day-old crash leftovers.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

@@ -348,17 +348,22 @@
     check('the dock · then the keyboard: the dock open with ⌄ at home, the end in view, View\'s top line where it was',d.body.dataset.thumb==='on'&&shown(hide)&&!shown(kbd)&&
       atDraftEnd()&&Math.abs(rect(composer()).bottom-442)<=1&&gw.scrollY===topLine);
     box.blur();w.__keyboard(false);await sleep(150);
-    // View's short-frame fold: the actual glimpse.css in the frame, its history rows and Controls bar folding away when short.
-    gframe.srcdoc='<!doctype html><style>'+glimpseCss+'</style><main id="g-page"><section id="g-hist">history rows</section><section id="g-ctl"><button id="g-ctl-toggle">Controls</button></section>'+
+    // View's short-frame fold: the actual glimpse.css in the frame, its one header row (‹ name › ⋯ maximize) folding away
+    // when short, so the document keeps the room. The old Controls bar's separate fold is gone (7eded51 retired it into ⋯).
+    gframe.srcdoc='<!doctype html><style>'+glimpseCss+'</style><main id="g-page"><section id="g-hist"><div id="g-hist-nav"><button>‹</button><span>name</span><button>⋯</button><button>maximize</button></div></section>'+
       '<div id="g-scroll">'+viewDoc(60).replace(/^<!doctype html>/,'')+'</div></main>';
     await until(()=>gframe.contentDocument?.getElementById('g-hist')&&gframe.contentDocument.getElementById('l59'),'the fold document');
-    const fold=()=>{const g=gframe.contentDocument,cs=g.defaultView.getComputedStyle;return [cs(g.getElementById('g-hist')).display,cs(g.getElementById('g-ctl')).display].join('|');};
+    const fold=()=>{const gd=gframe.contentDocument,cs=gd.defaultView.getComputedStyle;
+      return [cs(gd.getElementById('g-hist')).display,Math.round(gd.getElementById('g-hist-nav').getBoundingClientRect().height),Math.round(gd.getElementById('g-scroll').getBoundingClientRect().height)];};
     const tallFold=fold(),tallHeight=rect(gframe).height;
     kbd.click();w.__keyboard(true);await sleep(240);
     const shortFold=fold(),shortHeight=rect(gframe).height;
     box.blur();w.__keyboard(false);await sleep(200);
-    check('View\'s short-frame fold: the history rows and Controls bar show in a tall frame, fold away in the dock\'s short frame and come back ['+[tallFold,Math.round(tallHeight),shortFold,Math.round(shortHeight),fold()].join(' / ')+']',
-      !tallFold.includes('none')&&tallHeight>300&&shortFold==='none|none'&&shortHeight<300&&!fold().includes('none'));
+    const backFold=fold();
+    check('View\'s short-frame fold: the one header row shows in a tall frame, folds away in the dock\'s short frame so the document keeps the room, and comes back ['+
+      [tallFold.join('|'),Math.round(tallHeight),shortFold.join('|'),Math.round(shortHeight),backFold.join('|')].join(' / ')+']',
+      tallFold[0]==='grid'&&tallFold[1]>0&&tallHeight>300&&shortFold[0]==='none'&&shortFold[1]===0&&shortHeight<300&&shortFold[2]>shortHeight-40&&
+      backFold[0]==='grid'&&backFold[1]>0);
     el('view-chat').click();await until(()=>!api.state.pollBusy,'back to Chat');await sleep(80);
     check('back in Chat: the composer as it was, the target chip hidden, ⌨ in the column',api.state.view==='chat'&&el('target').hidden&&shown(kbd)&&Math.abs(rect(box).height-shortH)<=1);
     // ---- rotation: 844×390 is still a phone layout (its smaller LAYOUT dimension is 390)
@@ -401,7 +406,7 @@
       Math.abs(rect(conversation()).height-convoAtRest)<=2);
     check('no real transport was attempted and the actual scripts had no uncaught errors',fixture.errors.length===0&&
       fixture.requests.every(([url])=>url.startsWith('/api/claude/')||url.startsWith('/api/usage')));
-  } catch(e) { checks.push({name:e.message,passed:false}); }
+  } catch(e) { if(!checks.some(c=>!c.passed)) checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
   document.body.dataset.testPassed=String(checks.length>0&&checks.every(x=>x.passed));
 })();

@@ -3950,7 +3950,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneLaunchManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phone native launch closes its New Manager or ↳ box synchronously and persists its UUID/opening before one POST; reload observes without repeating it. Refusal or replacement hands the edited opening back, waiting retains it through adoption/readiness for the one Send route. given = {name, opening, sub} from ↳.,
+  //   comment=Phone native launch closes its New Manager or ↳ box synchronously and persists its UUID/opening before one POST; reload observes without repeating it. Refusal or replacement hands the edited opening back, waiting retains it through adoption/readiness for the one Send route. A late reply names a choice made meanwhile rather than claiming the new Manager is being selected. given = {name, opening, sub} from ↳.,
   // ]
   async function phoneLaunchManager(given={}) {
     if (state.launch && state.launch.runtime !== 'opencode' && state.launch.phase === 'launching') return false;
@@ -3976,7 +3976,8 @@ const phoneManager = (() => {
       const data=await request('/api/claude/launch-manager',{schemaVersion:1,backend:'claude',nativeUuid:launch.uuid,name,model,effort},{budget:null});
       if (data.uuid !== launch.uuid || data.executionId !== 'cc-'+launch.uuid) throw new Error('the launch answered a different session; nothing selected');
       launch.phase='waiting';
-      newStatus(name+' started'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+' · selecting it…');
+      newStatus(name+' started'+(data.hostStarted ? ' (the Claude host was not running, so it was started first)' : '')+
+        (state.selectionRevision === launch.selectionRevision ? ' · selecting it…' : ' · not selected because you chose another Manager.'));
     } catch (e) {
       if (e.status === 502 || e.name === 'AbortError') {
         // The request may be with the host already; the browser UUID makes a repeat harmless.

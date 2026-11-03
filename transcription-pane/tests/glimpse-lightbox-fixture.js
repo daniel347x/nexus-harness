@@ -71,6 +71,10 @@
       const u=new URL(String(url),parent.location.href);fx.requests.push([u.pathname,options.method||'GET']);
       if(u.pathname.startsWith('/nexus-md/'))return realFetch(url,options);
       if(u.pathname==='/api/glimpse/catalog'){fx.catalogReads++;return json(200,{schemaVersion:1,docks:[],groups:[],errors:[],readAt:'2026-10-24T07:00:00Z'});}
+      // The page's Recent roots go through the marks layer (marks.js, the view-roots kind). Empty here: these suites never
+      // open Recent roots, and the page must not meet a transport it cannot answer. Saved views stay off, as an older server.
+      if(u.pathname==='/api/marks/view-roots')return json(200,{schemaVersion:1,kind:'view-roots',revision:'fixture-1',entries:{},limit:30,limits:[10,20,30,50,100],notedMax:100});
+      if(u.pathname.startsWith('/api/marks/'))return json(404,{schemaVersion:1,status:'missing',error:'no mark kind '+u.pathname.slice('/api/marks/'.length)});
       if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown=fx.markdown(body),rows=fx.rows(body);
         return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-24T07:42:10Z',request:body,...(rows?{rows}:{})});}
       if(u.pathname==='/api/files/list'){const body=JSON.parse(options.body);fx.lists.push(body);
@@ -90,11 +94,14 @@
     const base=new URL('../static/',location.href),html=await (await fetch(new URL('glimpse.html',base))).text();
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const page=()=>html.replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n  <script>')
-      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     const frame=document.querySelector('iframe');
     const load=async()=>{const loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page();await loaded;w=frame.contentWindow;d=w.document;
       api=w.opcGlimpseView;await until(()=>api&&fx.catalogReads>0&&api.state.catalog,'catalog');};
     const g=id=>d.getElementById('g-'+id);
+    // View's one header row keeps only ‹ name › ⋯ maximize on it; every other control is ⋯'s menu (glimpse.js toggleMenu).
+    // Open it and take one item: Source ⇄ Rendered keeps the menu open to show what it did, Refresh and the rest close it.
+    const menu=async id=>{if(g('menu').hidden)g('menu-open').click();await sleep(10);g('menu-'+id).click();await sleep(10);};
     const box=()=>api.state.lightbox,ps=()=>api.state.lightbox?.pswp;
     const opened=()=>until(()=>box()?.isOpen()&&ps().opener?.isOpen&&!ps().opener.isOpening,'lightbox open');
     const closed=()=>until(()=>!box()?.isOpen()&&!d.querySelector('.pswp'),'lightbox closed');
@@ -221,7 +228,7 @@
       w.history.back();await closed();
       // Refresh keeps the contact sheet; a document with images and prose never opens by itself
       const opensBefore=fx.immersive.length;
-      g('refresh').click();await until(()=>!api.state.busy,'refresh');await sleep(400);
+      await menu('refresh');await until(()=>!api.state.busy,'refresh');await sleep(400);
       check('Refresh of the gallery stays on its contact sheet',fx.immersive.length===opensBefore&&!d.querySelector('.pswp')&&fx.meta.length>=2);
       api.openHandle('[ap:MIXED1]','node',{from:'outside'});await until(()=>api.state.held?.label.includes('MIXED1')&&!api.state.busy,'mixed');await sleep(400);
       check('a document with prose and images does not open by itself; its chip does',!d.querySelector('.pswp')&&g('images-text').textContent==='3 images');
@@ -237,8 +244,12 @@
       inline.click();await opened();
       check('… at its own place',ps().currIndex===0&&caption()==='inline one');
       key('Escape');await closed();
-      check('Source shows no images and no chip; Rendered brings them back',(g('source').click(),g('images').hidden&&!g('doc').querySelector('img'))&&
-        (g('rendered').click(),!g('images').hidden));
+      await menu('source');
+      const sourceHasNoImages=g('images').hidden&&!g('doc').querySelector('img')&&g('menu-source').getAttribute('aria-checked')==='true';
+      await menu('source');
+      check('Source shows no images and no chip; Rendered brings them back',sourceHasNoImages&&!g('images').hidden&&!!g('doc').querySelector('img')&&
+        g('menu-source').getAttribute('aria-checked')==='false');
+      g('menu-open').click();
       // a pane server not yet restarted: no /api/files/meta (404) — the lightbox still opens, measuring each image itself
       fx.metaReply=()=>new Response(JSON.stringify({error:'not found'}),{status:404,headers:{'Content-Type':'application/json'}});
       api.state.imageMeta.clear();
@@ -342,7 +353,7 @@
       shot('live-sheet');
       // Refresh lists again: a folder an agent has just added to (the same files here: nothing moves, nothing reopens)
       const opens=fx.immersive.length;
-      g('refresh').click();await until(()=>!api.state.busy&&fx.lists.length===2,'relist');await sleep(300);
+      await menu('refresh');await until(()=>!api.state.busy&&fx.lists.length===2,'relist');await sleep(300);
       check('Refresh lists the live lines again and stays on the contact sheet',fx.immersive.length===opens&&!d.querySelector('.pswp')&&
         g('doc').querySelectorAll('.glimpse-lb-tile').length===10);
       // ================= a named estate of two galleries, tapped as a handle (recipe B)

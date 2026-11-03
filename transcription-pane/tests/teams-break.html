@@ -143,7 +143,9 @@
     touchDown('m-more'); pel('m-more').click();
     const kept1 = touchDown('m-teams'); pel('m-teams').click();
     const pdlg = pd.querySelector('dialog.teams-break'), pr = pdlg?.getBoundingClientRect();
-    check('phone ⋯ → Teams message break: range kept, menu closed, popover open inside the screen', kept1 && pel('m-more-menu').hidden && pdlg?.open &&
+    // Full-height viewport: no keyboard is up, so the phone deliberately leaves controls' focus default native.
+    // Cancellation belongs to the measured keyboard-up case; the range itself must still survive this route.
+    check('phone ⋯ → Teams message break: native full-height focus, range kept, menu closed, popover inside the screen', !kept1 && pbox.selectionStart===11 && pbox.selectionEnd===11 && pel('m-more-menu').hidden && pdlg?.open &&
       pr.left >= 0 && pr.right <= pw.innerWidth && pr.top >= 0 && pr.bottom <= pw.innerHeight);
     const pkey = new pw.KeyboardEvent('keydown', {key: 'Enter', bubbles: true, cancelable: true}); pd.activeElement.dispatchEvent(pkey);
     check('phone Enter inserts at the cursor and the phone draft is saved', !pdlg.open && pbox.value === 'Hi from Dan' + D('Dan', today) &&

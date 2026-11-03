@@ -203,7 +203,8 @@ body.claude-mode #claude-viewer { display: flex; min-width: 0; min-height: 600px
    remounting it, with its divider; the rest take its room. ☰ Programs, 💬 Conversation, ★ Starred and 📄 View are the
    sessions frame's columns, left to right in the toggles' order (sessions.css html.hide-*, stars-on, view-on); with all four
    off that frame goes, as does the editor with ✎ and ⚙ off. */
-.pane-toggles { display: inline-flex; gap: 3px; }
+/* All six stay available in a narrow CodeNomad split too: wrap the buttons, never widen the page or hide an action. */
+.pane-toggles { display: inline-flex; flex-wrap: wrap; max-width: 100%; gap: 3px; }
 /* Pane titles, Claude mode only: each desktop pane opens with one small, bright, bold title and a thin rule across the pane
    under it, Dictation's and Tool's here, the sessions frame's four the same in sessions.css (.pane-title). */
 .pane-title { display: none; }

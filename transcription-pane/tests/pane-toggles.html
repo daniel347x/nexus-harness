@@ -129,7 +129,19 @@
     await hw.fixture.api.browse(session);await waitFor(()=>he('history-events').children.length>=40);
     const box=el('transcript');box.value='unsaved dictation 😀\n'+'draft line\n'.repeat(200);box.scrollTop=300;
     const viewport=he('history-viewport');hw.fixture.api.setFollow(false,{byScroll:true});viewport.scrollTop=120;await sleep(40);
-    const boxTop=box.scrollTop,viewTop=viewport.scrollTop,viewerWindow=inner.contentWindow,rows=he('history-events').children.length;
+    // The conversation's reading line, exactly as sessions.js readingPoint holds it for a width change: the row crossing the
+    // middle of the view and the innermost block in it, with how far down it the middle falls. The middle line is what a
+    // pane shown or hidden keeps (4eebbec), not the numeric scrollTop this check used to compare.
+    const READING_BLOCKS='p,li,pre,table,blockquote,h1,h2,h3,h4,h5,h6,summary,.event-label,.tool-bar';
+    const readingLine=()=>{const v=viewport,y=v.getBoundingClientRect().top+v.clientTop+v.clientHeight/2;
+      const row=[...he('history-events').children].find(n=>{const r=n.getBoundingClientRect();return r.height>0&&r.bottom>y;});
+      if(!row)return null;
+      let block=row;
+      for(const n of row.querySelectorAll(READING_BLOCKS)){const r=n.getBoundingClientRect();if(!r.height||r.bottom<=y)continue;if(r.top>y){if(block===row)block=n;break;}block=n;}
+      const at=n=>{const r=n.getBoundingClientRect();return Math.max(0,(y-r.top)/r.height);};
+      return {row,block,frac:at(block)};
+    };
+    const boxTop=box.scrollTop,viewTop=viewport.scrollTop,viewerWindow=inner.contentWindow,rows=he('history-events').children.length,lineBefore=readingLine();
     check('fixture: the conversation is loaded and scrolled, the draft scrolled',rows>=40&&viewTop>50&&boxTop>50);
 
     // Every combination of hidden panes: the visible panes are exactly the pressed ones, the rest take the room, dividers follow.
@@ -198,7 +210,11 @@
     await setHidden(['view']);await sleep(80);
     check('all on again (View off): the same sessions page, the draft and its scroll position as they were',inner.contentWindow===viewerWindow&&he('history-events').children.length===rows&&
       box.value.startsWith('unsaved dictation 😀')&&Math.abs(box.scrollTop-boxTop)<=1);
-    check('the conversation keeps its reading position (not following) across hide and show ['+viewTop+' → '+viewport.scrollTop+(hw.fixture.api.state.follow?', following':'')+']',Math.abs(viewport.scrollTop-viewTop)<=2&&!hw.fixture.api.state.follow);
+    const lineAfter=readingLine();
+    const lineText=l=>(l?('block frac '+l.frac.toFixed(3)):'no line'),rowIndex=l=>(l?[...he('history-events').children].indexOf(l.row)+1:0);
+    check('the conversation keeps its reading line (not following) across hide and show [row '+rowIndex(lineBefore)+' at '+lineText(lineBefore)+' → row '+rowIndex(lineAfter)+' at '+lineText(lineAfter)+
+      ' · scrollTop '+viewTop+' → '+viewport.scrollTop+(hw.fixture.api.state.follow?', following':'')+']',
+      !!lineBefore&&!!lineAfter&&lineAfter.row===lineBefore.row&&lineAfter.block===lineBefore.block&&Math.abs(lineAfter.frac-lineBefore.frac)*lineAfter.block.getBoundingClientRect().height<=2&&!hw.fixture.api.state.follow);
     check('dividers keep working for what remains: the main divider still resizes',(()=>{const before=W(el('pane-editor'));el('main-divider').focus();
       el('main-divider').dispatchEvent(new w.KeyboardEvent('keydown',{key:'ArrowRight',bubbles:true,cancelable:true}));return W(el('pane-editor'))>before+4;})());
 
@@ -504,7 +520,7 @@
       d.documentElement.scrollWidth<=frame.clientWidth+1);
     frame.style.width='1400px';
     check('isolated actual markup initialized without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
-  }catch(e){checks.push(e.shot?{name:e.message,passed:true}:{name:e.message,passed:false,requests:(window.inert?.requests||[]).map(([u])=>u).slice(-40)});}
+  }catch(e){if(!checks.some(c=>!c.passed))checks.push(e.shot?{name:e.message,passed:true}:{name:e.message,passed:false,requests:(window.inert?.requests||[]).map(([u])=>u).slice(-40)});}
   window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks,narrowDictation:window.narrowDictation,outerDictation:window.outerDictation};document.body.dataset.testPassed=String(testResults.failed===0);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
 })();
 </script>

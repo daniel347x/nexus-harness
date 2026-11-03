@@ -200,13 +200,16 @@
     await boot(false);fixture.delay=400;
     {
       await drag(conv.scrollTop-700,6);await until(settled,'notice: settle');await sleep(300);
-      const row=readingRow(),y0=screenY(row),box0=conv.getBoundingClientRect().top;
-      conv.dispatchEvent(new w.Event('touchstart'));conv.scrollTop=300;conv.dispatchEvent(new w.Event('scroll'));conv.dispatchEvent(new w.Event('touchend'));
+      const row=readingRow(),y0=screenY(row),box0=conv.getBoundingClientRect().top,at0=conv.scrollTop;
+      // Each step of drag() rounds to a CSS pixel: it need not have landed at exactly 700. Subtract the actual
+      // deliberate scroll, not an assumed 400px, so the unchanged 2px bound measures only the page's movement.
+      conv.dispatchEvent(new w.Event('touchstart'));conv.scrollTop=300;const moved=at0-conv.scrollTop;
+      conv.dispatchEvent(new w.Event('scroll'));conv.dispatchEvent(new w.Event('touchend'));
       await until(()=>/Loading earlier/.test(el('read-status').textContent),'notice shown',80);
-      const during=screenY(row)-(y0+400),boxDuring=conv.getBoundingClientRect().top-box0;
+      const during=screenY(row)-(y0+moved),boxDuring=conv.getBoundingClientRect().top-box0;
       await until(settled,'notice: page');await sleep(300);
-      const after=screenY(row)-(y0+400),boxAfter=conv.getBoundingClientRect().top-box0;
-      info.notice={during:Math.round(during),boxDuring:Math.round(boxDuring),after:Math.round(after),boxAfter:Math.round(boxAfter)};
+      const after=screenY(row)-(y0+moved),boxAfter=conv.getBoundingClientRect().top-box0;
+      info.notice={from:at0,moved,during,boxDuring,after,boxAfter};
       record('the paging notice moves nothing on the screen: the row stays put while it shows ('+Math.round(during)+' px) and after the batch lands ('+Math.round(after)+' px)',
         Math.abs(during)<=HELD_PX&&Math.abs(after)<=HELD_PX);
     }

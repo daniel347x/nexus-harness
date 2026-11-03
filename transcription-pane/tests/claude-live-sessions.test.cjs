@@ -12,7 +12,10 @@ const descriptor=value=>({schemaVersion:1,status:'available',value:{kind:'string
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'stored',text,calls:[]});
 const tool=(n,status='streaming',value='partial 🌈')=>({...event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:descriptor(value),inputBytes:Buffer.byteLength(value),outputBytes:null}]});
 const page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',status:'complete',change:'snapshot',events,hasMore:false,deltaCursor:'delta',branches:[],...extra});
-function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,sidebarOnly=false,family,fresh=false}={}) {
+// The one best-effort waiting tooltip (31fd96d): a known-idle OpenCode ancestor is flagged from busy or waiting
+// work in its launch descendants, never presented as an explicit join.
+const OC_WAITING_TIP='Waiting (best effort): Its own turn is idle; this waiting state is a best guess from busy or waiting work in its launch descendants, not proof of an explicit join.';
+function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,notes,sidebarOnly=false,family,fresh=false,ocCold=false}={}) {
   const nodes=new Map(),requests=[],messages=[],listeners=new Map(),ocRequests=[],teleRequests=[],pinRequests=[],showcaseRequests=[],bookmarkRequests=[],noteRequests=[],familyRequests=[];let selection=null,clock=null,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read: its own lane, never counted as a conversation
   // page or a windowed inventory read. Its paired OpenCode programs read keeps the test's own rows.
@@ -62,7 +65,9 @@ function fixture(transport,{opencode,telemetry,storage,pins,showcase,bookmarks,n
   // Legacy inner-tree cases start in an already-browsing pane, not at its cold-load boundary.
   // Treat their directly supplied fixture keys as initialized; Programs return cases opt into
   // the actual fresh-load seed, also exercised end to end by programs-return.html.
-  if(!fresh){api.state.collapseSeeded.has=()=>true;api.state.treeCycle=undefined;api.state.oc.status='complete';
+  // ocCold keeps the cold page's own pre-read OpenCode state ('loading') for a case that reads it in flight,
+  // without also erasing the already-browsing fold bookkeeping these legacy cases start from.
+  if(!fresh){api.state.collapseSeeded.has=()=>true;api.state.treeCycle=undefined;if(!ocCold)api.state.oc.status='complete';
     el('sessions-cycle').textContent='Collapse';el('sessions-cycle').dataset.next='collapse';}
   return {api,doc,el,marks:context.opcMarks,requests,ocRequests,teleRequests,pinRequests,showcaseRequests,bookmarkRequests,noteRequests,familyRequests,messages,setNow:n=>{clock=n;},select:node=>{selection=node?{isCollapsed:false,rangeCount:1,anchorNode:node,focusNode:node,getRangeAt:()=>({intersectsNode:n=>{for(let at=node;at;at=at.parentNode)if(at===n)return true;return false;}})}:null;listeners.get('selectionchange')?.();},flush:()=>new Promise(r=>setImmediate(r))};
 }
@@ -1043,7 +1048,7 @@ for(const sidebarOnly of [false,true])test(`Favorite programs unpaged, section p
 
 test('Favorite programs empty section is available on cold live view; History stays in archive order',()=>{
   const f=fixture();f.api.inventory();assert.ok(f.el('sessions-list').children.some(g=>g.dataset.group==='programs:favorite'));
-  f.api.state.archive={};f.api.state.inventory=[cond(850,'FAVARC',1)];f.api.state.stars={'program:FAVARC':{pinned_at:1}};f.api.inventory();
+  f.api.state.archive={units:[]};f.api.state.inventory=[cond(850,'FAVARC',1)];f.api.state.stars={'program:FAVARC':{pinned_at:1}};f.api.inventory();
   assert.ok(!f.el('sessions-list').children.some(g=>g.dataset.group==='programs:favorite'));
   assert.equal(f.api.state.placed.get('p:FAVARC'),'home');
 });
@@ -1313,7 +1318,7 @@ test('an OpenCode row\'s 💬 chip opens a glance under it and never touches the
 });
 test('Claude rows never wait on OpenCode: a hung OpenCode read leaves the list complete; a failed one says "OpenCode unavailable" and keeps the last rows, marked',async()=>{
   const c=cond(1,'DDDDDD',1);let answer=new Promise(()=>{});
-  const f=fixture(sessionsOf(c),{opencode:()=>answer});
+  const f=fixture(sessionsOf(c),{opencode:()=>answer,ocCold:true});
   void f.api.ocList();await f.api.list();
   assert.equal(f.api.state.inventory.length,1);assert.equal(find(f.el('sessions-list'),'program').length,1);
   assert.equal(f.api.state.oc.status,'loading');
@@ -1484,7 +1489,7 @@ test('OpenCode waiting is best effort: an idle parent with a busy session under 
   await f.api.list();await f.api.ocList();
   const heads=f.el('sessions-list').children.map(g=>headingLabel(g.children[0]));assert.equal(heads[0],'Running now');
   const flag=find(f.el('sessions-list'),'waiting-flag');assert.equal(flag.length,1);
-  assert.match(flag[0].title,/best effort.*\/api\/session\/active.*best guess/s);
+  assert.match(flag[0].title,/^Waiting \(best effort\): .*best guess from busy or waiting work in its launch descendants, not proof of an explicit join\.$/);
 });
 // ---------------------------------------------------------------- U4: recorded-command waits, native title only
 const u4Task=(command,over={})=>({task_type:'local_bash',description:'native task description',
@@ -1542,7 +1547,7 @@ test('T4.10: the same mixed tree gives Claude its recorded Doorbell while OpenCo
   assert.equal(claude.textContent,'🔔 Doorbell');assert.match(claude.title,/waits on OC target · Lead seat · \[ap:CORE04\] · socket not recorded/);
   const oc=find(f.el('sessions-list'),'oc-item').flatMap(r=>find(r,'waiting-flag'));
   assert.equal(oc.length,1);assert.equal(oc[0].textContent,'waiting');
-  assert.equal(oc[0].title,'Waiting (best effort): idle, while a session started under it is busy. OpenCode reports only busy or idle (/api/session/active): a parent can read idle while its background subagents run, so this "waiting" is a best guess from a busy session started under it.');
+  assert.equal(oc[0].title,OC_WAITING_TIP);
   assert.doesNotMatch(oc[0].title,/Doorbell|Map refresh|oc_map_refresh\.sh|25a49a99/);
 });
 
@@ -2088,7 +2093,7 @@ test('T1.3: OpenCode waiting uses the same rollup as its flag; stale OpenCode ro
   const child=ocRow('u1child',{program:'U1OPEN',kind:'subagent',parentId:lead.id,busy:true,title:'OC child'});
   const f=fixture(sessionsOf(c),{opencode:()=>ocEnv([lead,child])});await f.api.list();await f.api.ocList();
   const flag=find(f.el('sessions-list'),'waiting-flag')[0];
-  assert.equal(flag.title,'Waiting (best effort): idle, while a session started under it is busy. OpenCode reports only busy or idle (/api/session/active): a parent can read idle while its background subagents run, so this "waiting" is a best guess from a busy session started under it.');
+  assert.equal(flag.title,OC_WAITING_TIP);
   assert.equal(find(f.el('sessions-list'),'oc-item')[1].classList.contains('active'),true);
   f.api.state.lineageOpen.set('s:'+c.executionId,false);f.api.inventory();
   const badge=find(sidebarItems(f)[0],'rollup-badge')[0];
@@ -2109,10 +2114,13 @@ test('T1.4: a non-watched Manager counts and spins its own native subagents from
     title:'Manager-Session-131 ▸ manager-quick-high · native job',scopes:[{scopeRef:'u1-child-scope',label:'agent:a1'}]};
   const f=fixture(url=>url.startsWith('/api/claude/subagents')?env({sessions:[child],status:'complete',hasMore:false}):sessionsOf(manager,other)(url));
   await f.api.list();await f.api.browse(other);
+  f.api.detailFlush();await f.flush();await f.flush(); // the drawn row's own child discovery, before its fold chip exists
   const row=()=>sidebarItems(f).find(n=>n.textContent.includes('Manager-Session-131'));
   assert.equal(find(row(),'rollup-badge')[0]?.textContent,'1 busy');
   assert.equal(row().classList.contains('active'),false);
-  find(row(),'session-open')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
+  // A Manager row's click opens its conversation (feb952e); its ▸/▾ chip is the fold control that expands
+  // the native subagents while another Manager stays the selected conversation.
+  find(row(),'session-children-fold')[0].onclick({stopPropagation(){}});await f.flush();await f.flush();
   const button=find(row(),'child-list')[0].children[0];
   assert.equal(button.classList.contains('active'),true);assert.match(button.title,/ · running now$/);
   assert.equal(find(row(),'rollup-badge').length,0,'expanded native list is no longer hidden');
@@ -2141,16 +2149,20 @@ test('U1 map entries have the stable keys and shape, count native agents once, a
   const history={...host,sessionRef:'u1-history',uuid:U(155),source:'native',role:'history',primary_turn_open:true};
   const child=id=>({...host,sessionRef:'u1-agent-'+id,source:'native',role:'subagent',parentUuid:lead.uuid,agentId:id,title:'agent '+id});
   const f=fixture(sessionsOf(c,lead,helper,manager,history,child('a1'),child('quiet')));await f.api.list();
-  const plain=value=>JSON.parse(JSON.stringify(value)),entry=(own,busy=0,waiting=0,agents=0)=>({own,kids:{busy,waiting},agents,any:own!=='quiet'||busy+waiting+agents>0});
+  const plain=value=>JSON.parse(JSON.stringify(value)),
+    shape=(own,busy=0,waiting=0,agents=0)=>({own,kids:{busy,waiting},agents,any:own!=='quiet'||busy+waiting+agents>0}),
+    // A drawn tree node also carries whether its waiting was inferred from launch descendants (31fd96d);
+    // program and root rows (map.set from shape) never do.
+    entry=(...args)=>({...shape(...args),inferred:false});
   const map=f.api.state.activity,key='a:'+f.api.identityOf(lead)+':';
-  assert.deepEqual(plain(map.get('p:U1SHAP')),entry('quiet',3,1));
+  assert.deepEqual(plain(map.get('p:U1SHAP')),shape('quiet',3,1));
   assert.deepEqual(plain(map.get('s:'+c.executionId)),entry('quiet',3,1));
   assert.deepEqual(plain(map.get('s:'+lead.executionId)),entry('waiting',1,0,2));
   assert.deepEqual(plain(map.get('s:'+helper.executionId)),entry('busy'));
-  assert.deepEqual(plain(map.get('r:'+f.api.identityOf(manager))),entry('waiting',0,0,1));
-  assert.deepEqual(plain(map.get('r:'+f.api.identityOf(history))),entry('quiet'),'no host record: quiet despite a native row field');
-  assert.deepEqual(plain(map.get(key+'a1')),entry('busy'));assert.deepEqual(plain(map.get(key+'a2')),entry('busy'));
-  assert.deepEqual(plain(map.get(key+'quiet')),entry('quiet'));assert.equal(map.has(key+'bash'),false);
+  assert.deepEqual(plain(map.get('r:'+f.api.identityOf(manager))),shape('waiting',0,0,1));
+  assert.deepEqual(plain(map.get('r:'+f.api.identityOf(history))),shape('quiet'),'no host record: quiet despite a native row field');
+  assert.deepEqual(plain(map.get(key+'a1')),shape('busy'));assert.deepEqual(plain(map.get(key+'a2')),shape('busy'));
+  assert.deepEqual(plain(map.get(key+'quiet')),shape('quiet'));assert.equal(map.has(key+'bash'),false);
   const leadRow=()=>sidebarItems(f).find(n=>find(n,'name-text')[0]?.textContent==='native lead');
   assert.equal(find(leadRow(),'rollup-badge').length,0,'desktop expansion shows both immediate launch children and native subagents');
   f.api.state.lineageOpen.set('s:'+lead.executionId,false);f.api.inventory();
@@ -2159,7 +2171,7 @@ test('U1 map entries have the stable keys and shape, count native agents once, a
   const conversation=f.api.state.subagentActivity,marker={key:'conversation-only',agent:'a1',ordinal:1};conversation.set(marker.key,marker);
   f.api.inventory();
   assert.notEqual(f.api.state.activity,map);assert.equal(map.get('p:U1SHAP').any,true,'the prior render is not mutated');
-  assert.deepEqual(plain(f.api.state.activity.get('p:U1SHAP')),entry('quiet'));
+  assert.deepEqual(plain(f.api.state.activity.get('p:U1SHAP')),shape('quiet'));
   assert.equal(find(f.el('sessions-list'),'rollup-badge').length,0);
   assert.equal(f.api.state.subagentActivity,conversation);assert.equal(conversation.get(marker.key),marker);
 });
