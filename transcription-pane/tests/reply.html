@@ -659,6 +659,18 @@
         cleaned(n,'ONE CLEAN');await sleep(2);check('multi-pill RA&S '+mode+': sends nothing until both have applied',sent.length===s);cleaned(n+1,'TWO CLEAN');await sleep(10);
         check('multi-pill RA&S '+mode+': sends exactly both ticked pills once',sent.length===s+1&&sent.at(-1).includes('ONE CLEAN')&&sent.at(-1).includes('TWO CLEAN'));R.close();wipe();
       }
+      // RA&S, then the view closed (✕ or Escape) while its Refines run: they carry on, and the ticked pills still go, once.
+      for(const sheet of [false,true])for(const how of ['✕','Escape']){
+        const K='item:opencode:'+SID+'@closed'+serial++,name='RA&S then '+how+' ('+(sheet?'phone':'desktop')+')';
+        context=()=>json(200,{...ctx,key:K});show(make(K,'assistant',[pill('pc1','um the first answer','SUMMARY ONE'),pill('pc2','um the second answer','SUMMARY TWO')]),sheet);if(sheet){up(innerHeight-300);visualViewport.dispatchEvent(new Event('resize'));}
+        const n=models.length,s=sent.length;chooseRas('whole');await reach(models,n+2);
+        if(how==='✕')tap($('.opc-reply-close'));else box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
+        check(name+': the view closes while both pills refine; nothing sent yet; the reply still waits on its chip',!layer()&&models.length===n+2&&sent.length===s&&R.waiting(K));
+        cleaned(n,'First answer.');await sleep(2);check(name+': one Refine landed, nothing sent yet',sent.length===s);
+        cleaned(n+1,'Second answer.');await sleep(15);
+        check(name+': both land and both pills go as one message with the view still closed; nothing left behind',sent.length===s+1&&sent.at(-1).includes('First answer.')&&sent.at(-1).includes('Second answer.')&&sent.at(-1).split(BREAKS).length===2&&!layer()&&!R.waiting(K));
+        if(sheet){delete visualViewport.height;visualViewport.dispatchEvent(new Event('resize'));}wipe();
+      }
       const K='item:opencode:'+SID+'@menu';context=()=>json(200,{...ctx,key:K});show(make(K,'assistant',[pill('pmenu','NEXUS words','Summary')]),false);
       const n=models.length;tap($('.opc-note-ras'));tap($('.opc-note-ras'));check('RA&S again closes only its menu',!!layer()&&$('.opc-note-ras-menu').hidden&&models.length===n);
       tap($('.opc-note-ras'));box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape closes only the RA&S menu',!!layer()&&$('.opc-note-ras-menu').hidden);
