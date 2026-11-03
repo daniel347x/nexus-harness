@@ -66,31 +66,34 @@ def record_time(row):
 
 def own_record(note, key):
     """Read an actual record, not a dispatch mapping or a labeled quoted sample."""
-    if not isinstance(note,str):
+    if not isinstance(note,str) or key not in note:
         return None
-    fences = list(re.finditer(r"^```(?:yaml|yml)?[ \t]*\n(.*?)^```[ \t]*$",note,re.M|re.S))
+    fences = list(re.finditer(r"^(`{3,})([^\n]*)\n(.*?)^\1[ \t]*$",note,re.M|re.S))
     found = False
     for fence in fences:
-        if not re.search(rf"^\s*{re.escape(key)}\s*:",fence[1],re.M):
+        if fence[2].strip().lower() not in ("","yaml","yml"):
+            continue
+        if not re.search(rf"^\s*{re.escape(key)}\s*:",fence[3],re.M):
             continue
         found = True
         prefix = note[:fence.start()].rstrip().splitlines()
         previous = prefix[-1].strip() if prefix else ""
         if re.match(r"^(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b",previous,re.I):
             continue
-        record = decode_record(fence.group(),key)
+        record = decode_record("```yaml\n"+fence[3]+"```",key)
         if record is not None:
             return record
     if found:
         return None
     # Shared reader handles genuinely bare record blocks. Blockquote prefixes
     # are not removed: they must never promote a quoted key into authority.
-    bare = re.search(rf"^{re.escape(key)}\s*:",note,re.M)
+    bare_note = re.sub(r"^(`{3,})[^\n]*\n.*?^\1[ \t]*$","",note,flags=re.M|re.S)
+    bare = re.search(rf"^{re.escape(key)}\s*:",bare_note,re.M)
     if bare:
-        prefix = note[:bare.start()].rstrip().splitlines()
+        prefix = bare_note[:bare.start()].rstrip().splitlines()
         if prefix and re.match(r"^(?:#+\s*)?(?:for\s+)?(?:example|template|sample|schema)\b",prefix[-1].strip(),re.I):
             return None
-    return decode_record(note,key)
+    return decode_record(bare_note,key)
 
 
 # @beacon[
@@ -393,6 +396,7 @@ def plan_from_snapshot(snapshot, program, dock_tags):
     state = decode_record(state_rows[0]["note"], "conductor_state") if state_rows else None
     output = plan_cut(root, rows, interface, state)
     output["warnings"] = list(dict.fromkeys(inventory["warnings"] + output["warnings"]))
+    output["warnings"] = list(dict.fromkeys(snapshot.get("read_warnings",[]) + output["warnings"]))
     output["snapshot_timestamp"] = inventory["snapshot_timestamp"]
     output["state_records"] = [{"id": r["id"], "name": r["name"]} for r in state_rows]
     return output
@@ -517,7 +521,7 @@ def created_id(ack):
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resumes the earlier-record Dock and sequential governed moves; rereads and replans current keep scope and writer evidence immediately before each move with confirmed-move interruption accounting.,
+#   comment=Resumes the earlier-record Dock and sequential governed moves; current full-inventory reader and planner recheck keep scope writer and local-close evidence immediately before each move with confirmed-move interruption accounting.,
 # ]
 async def apply_cut(wf, root, parent, plan):
     """Sequential confirmed moves, each rechecked against current program evidence."""
@@ -608,6 +612,8 @@ async def run(args):
     if getattr(args, "snapshot", None):
         snapshot = json.loads(Path(args.snapshot).read_text(encoding="utf-8"))
         plan = plan_from_snapshot(snapshot, args.program, args.dock_tags or DOCK_TAGS)
+        if getattr(args,"plan_out",None):
+            Path(args.plan_out).write_text(json.dumps(plan_manifest(plan),ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
         print_plan(plan, args.list)
         print("OFFLINE DRY RUN: snapshot only; nothing written.")
         return 0
@@ -630,7 +636,7 @@ async def run(args):
                            "reader_seconds":root.get("_read_seconds")}
         print("TIMING: " + json.dumps(plan["timings"]),flush=True)
         if getattr(args,"inventory_out",None):
-            frozen = {"snapshot_timestamp":datetime.now(timezone.utc).isoformat(),"inventory_complete":True,
+            frozen = {"snapshot_timestamp":datetime.now(timezone.utc).isoformat(),"inventory_complete":True,"read_warnings":root.get("_read_warnings",[]),
                       "nodes_export":{"nodes":root["_snapshot_records"]}}
             Path(args.inventory_out).write_text(json.dumps(frozen,ensure_ascii=False),encoding="utf-8")
         if getattr(args,"plan_out",None):
@@ -663,7 +669,7 @@ def plan_manifest(plan):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews closed-piece cuts from uncapped validated tab-free scry or offline rows; optional frozen inventory and compact plan evidence share the same planner; --apply rechecks governed moves without exporting deleting or editing state.,
+#   comment=Previews closed-piece and C1 typed-root cuts from validated tab-free file scry or offline rows; frozen inventory and compact plan evidence use one planner; --apply rechecks governed moves without exporting deleting or editing state.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)

@@ -48,7 +48,9 @@ def test_later_non_lineage_edit_inside_audit_dock_keeps_it():
 
 @pytest.mark.parametrize("note",["authorization granted","steer this","old brief","plain note",
     "```yaml\ndispatch: {artifact: Decision}\n```","> ```yaml\n> gate_record: {artifact: Decision}\n> ```",
-    "Example:\n```yaml\ngate_record: {artifact: Decision}\n```", "Example:\ngate_record:\n  artifact: Decision\n"])
+    "Example:\n```yaml\ngate_record: {artifact: Decision}\n```", "Example:\ngate_record:\n  artifact: Decision\n",
+    pytest.param("```markdown\ngate_record:\n  artifact: Decision\n```",id="markdown-quote"),
+    pytest.param("````markdown\n```yaml\ngate_record: {artifact: Decision}\n```\n````",id="nested-quote")])
 def test_untyped_dispatch_and_quoted_examples_keep_no_close_evidence_with_bytes(note):
     row = node("record",name="[ap:RECORD] DECISION GO closed",note=note)
     output = plan([row])
@@ -72,3 +74,8 @@ def test_c1_is_root_level_only_and_note_role_state_is_a_subtree_fixture():
     state = node("state",name="[ap:STATE] arbitrary",note="```yaml\nconductor_state: {version: 1}\n```")
     output = plan([state,node("child",parent="state",note="## Result\ndone")])
     assert moved(output) == set() and "fixture" in kept(output)["state"]["reasons"]
+
+
+def test_multitick_actual_yaml_record_is_not_a_markdown_example():
+    output = plan([node("record",note="````yaml\ngate_record: {artifact: Decision}\n````")])
+    assert moved(output) == {"record"}

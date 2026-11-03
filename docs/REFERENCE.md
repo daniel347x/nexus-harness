@@ -228,6 +228,13 @@ and a program bell does not follow a successor Conductor. No restart required.
 ## Archive cut at a wave boundary
 
 `bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews an earlier-record cut; `--apply` moves it.
+The live reader needs no Workflowy tab: it uses `node.scry` and markers-off ancestry, never recursive peeks or
+extension-config discovery. File transport is the default; `--read-route inband` is the explicit uncapped
+in-memory alternative. File terrain/Markdown/original/keystone files are the scry verb's normal side effects.
+`--scry-dir` (or `OC_ARCHIVE_CUT_SCRY_DIR`) chooses its Windows-accessible scratch directory; this installation
+defaults to `oc-scratch/archive-implementation/u6/live/`. Supplied Dock bases are `wfy-ns` and `mealplan-docks`,
+with local/favorite identity and no deprecated-only identity. Missing notes, truncation stamps, duplicate IDs
+or count mismatches report `inventory_incomplete` and produce no plan. Root-wrapper metadata stays unknown.
 The current valid `keep_writable` wins; if it was pruned, referenced ConductorState history supplies only the
 newest written/version keep-list, never historical scopes or writers. Missing/malformed evidence is reported.
 Fixtures, explicit writable targets, unresolved in-flight targets/write regions and terminal open units stay
@@ -246,12 +253,19 @@ and their child subtrees; only later non-lineage edits retain a finished candida
 blanket keep of finished descendants. The planner selects maximal nonoverlapping closed subtrees at any depth,
 including finished units inside an open wave, while keeping the connective paths to live work.
 The report partitions eligible/kept UTF-8 name+note bytes by reason (decimal MB), and names every retained identity's
-reason, source and extent. Flat records without FINAL/Result evidence remain reported as lacking close evidence.
+reason, source and extent. A flat direct root child additionally closes on its own typed gate record
+(`Decision`, `Verdict`, `Result`, `Consolidation`, `Handoff`), `conductor_report` or `program_seal` block;
+its lineage includes its child subtrees. A root audit Dock needs one child with a settled `gate_record.verdict`
+(`GO`, `AMEND`, `NO-GO`, `REVISE`, `UPHOLD`); only that verdict and its child subtrees are lineage. Two or no
+verdict children is not close proof. Untyped authorizations, steers, old Briefs and plain notes remain reported
+as lacking close evidence. Dispatch/template/quoted blocks never supply it, and hard keeps/scopes still win.
 `--list` expands the Working-notes move list. An interrupted cut resumes into the same named sibling Dock.
 Each sequential move first rereads the program and replans current keep/scope/in-flight evidence; a newly kept
 or already-moved target is reported and skipped without moving it. Confirmed-move interruption accounting remains.
 For an offline copy: `bash scripts/oc.sh archive_cut "[ap:PROG]" --snapshot /absolute/snapshot.json` (no daemon
-connection or writes). `--dock-tags '#custom'` overrides the offline Dock base vocabulary; live reads use config.
+connection or writes). `--dock-tags '#custom'` overrides the offline Dock base vocabulary; live reads use the
+explicit installation vocabulary. `--inventory-out FILE --plan-out FILE` freezes the exact live input and a
+compact JSON plan without duplicating note bodies; first-read/full-plan timings are printed separately.
 
 The script never edits the program root/state, exports or deletes. After `--apply`, the Manager adds the root's
 earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits

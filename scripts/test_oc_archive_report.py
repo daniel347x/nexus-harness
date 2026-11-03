@@ -39,8 +39,9 @@ def test_offline_snapshot_entrypoint_does_not_construct_live_client(tmp_path):
     path = tmp_path / "snapshot.json"
     path.write_text(json.dumps(snapshot), encoding="utf-8")
     with patch.object(A, "Workflowy", side_effect=AssertionError("no live connection")), contextlib.redirect_stdout(io.StringIO()) as out:
-        assert A.main(["[ap:ROOT]", "--snapshot", str(path)]) == 0
+        assert A.main(["[ap:ROOT]", "--snapshot", str(path), "--plan-out", str(tmp_path/"plan.json")]) == 0
     assert "OFFLINE DRY RUN" in out.getvalue()
+    assert json.loads((tmp_path/"plan.json").read_text())["summary"]["eligible"]["nodes"] == 2
     assert A.plan_from_snapshot(snapshot, "[ap:ROOT]", ["#wfy-ns"])["state_records"][0]["id"] == "s"
 
 
