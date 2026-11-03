@@ -2500,7 +2500,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   `#item-stars`, never squeezed into the column; Close, Escape or a press outside returns to the
   list; the rounds list's press-and-hold opens a whole message in this same reader, `readWhole`). The choices are the entry's while the list is mounted: a repaint keeps them and each reader's scroll, and waits for
   a text selection in the list to end. Below, one compact row on the iPhone (375 px and up): **Show ↗** (in conversation),
-  **Note**, **★ Unstar** (or **☆ Star**), **⋯**, then **▴**. Note opens the Edit Note window (`editNote`, below); **⋯** also holds a message's **↩ Reply**.
+  **Note**, **★ Unstar** (or **☆ Star**), **⋯**, then **▴**. Note opens the Edit Note window (`editNote`, below); **⋯** also holds a message's or a tool call's **↩ Reply**.
   **⋯ → Copy** (formerly **⧉ Manager**) copies a Markdown block for pasting into a Manager conversation: what,
   where with its session id and program, when, the note (a multi-line note indented under its bullet), the key and the
   excerpt; nothing is sent. A toast reports Copied or Copy failed after the menu closes. **Delete note**, in that same
@@ -2635,7 +2635,14 @@ beside the other Refine prompts (framing · conversation · the subject · what 
 mode is that prompt plus one addition, never a copy (`writerRequest` with `mode: 'short'`): `NOTE_WRITER_SHORT_ADDITION` ends the
 system prompt and `NOTE_WRITER_SHORT_REMINDER` follows the task as one last part; it changes only how much a block holds, and Dan's
 own words asking for a *full summary* still win. Full mode sends the request byte for byte as before short mode existed
-(`tests/note-writer.test.cjs` holds its golden, `tests/fixtures/note-writer-golden.json`, recorded from main). The
+(`tests/note-writer.test.cjs` holds its golden, `tests/fixtures/note-writer-golden.json`, recorded from main). **What the
+subject is** (`subjectKind`, from the context it reads: the server's `kind` and its head line) changes only what is said about it,
+in both modes: an assistant's message is that golden, byte for byte; **Dan's own message** adds one section
+(`NOTE_WRITER_USER_ADDITION`: each block says what Dan said, never as the assistant's words); a **tool call** adds its own
+(`NOTE_WRITER_CALL_ADDITION`) and sends its **input where the conversation before goes and its output where what followed
+goes**, around the call's name and status (`callParts` reads them from the item's fixed layout, which `test_note_context.py`
+pins; no conversation goes, and the status line says *with the call's input and output*), and asks for **exactly one block**
+(`NOTE_WRITER_CALL_REMINDER` after the task); should several come back, the sheet still holds one, joined in order. The
 page splits the reply on lines that are exactly `<<<NOTE-BLOCK>>>` (`parseBlocks`); a reply without one is one block, never an
 error.
 
@@ -2673,10 +2680,11 @@ keyboard comes first; past 1 MiB its exact text; `contain: content` keeps its la
 ### ↩ Reply to an earlier turn (`static/reply.js`, `reply.css`)
 
 A **↩** on the head of every settled message that has an identity (`m.js` `makeRow`, `sessions.js` `makeRow`; desktop on hover; shown where
-the row has a stamped star, starred or not; never on a tool bar) opens one dedicated view in the page that holds the text box
+the row has a stamped star, starred or not), and on every tool call whose input is final (desktop: on its bar's line, after the bar and before
+its 📝 and ☆, on hover; phone: in the opened bar's top row beside its ☆, so the closed bar keeps its one line; `paintCallReply`), opens one dedicated view in the page that holds the text box
 (`opcReply.open`; the sessions frame reaches it through `parent.opcReply`), so it covers that box and there are never two. A row with no
-identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. A starred message's ↩ **Reply** is in its ★ entry's **⋯**
-(the saved copy in hand, no ref needed; gold while a reply waits; never on a tool call). It uses the Edit Note window's layer:
+identity has no ↩: old 📦 History turns without native ids and host-embedded non-main agent scopes. A starred message's or tool call's ↩ **Reply** is in its ★ entry's **⋯**
+(the saved copy in hand, no ref needed; gold while a reply waits). It uses the Edit Note window's layer:
 the whole visible screen above the keyboard on the phone, a large panel on the desktop, and one textarea throughout, which stays editable
 and keeps the focus through all three phases, so nothing asks the keyboard to drop. The message stays in view throughout (*The message in view*, above; it replaces the
 old excerpt). On the phone its scroller is the one reading area: on a pill the block's summary heads it in the pill's colour, a new pill reading from the top, and the
@@ -2695,7 +2703,11 @@ focus in the view. Closing it leaves the main draft and caret as they were and, 
    `REPLY_WRITER_*`); his instruction goes as the existing text. **✍️ Short**, the go button at the right end (green, where Send stands in phase 3;
    RA&B and Ctrl/⌘+Enter start it too), asks for short summaries: the reply's prompt plus the same short addition as the notes'
    (`NOTE_WRITER_SHORT_*`), the topic and the one fact that places it, about a quarter of what it summarizes; his words asking for a *full summary*
-   still win. **✍️ Full**, outlined beside it, sends the reply's prompt as it always was, byte for byte (`tests/note-writer.test.cjs`). While
+   still win. **✍️ Full**, outlined beside it, sends the reply's prompt as it always was, byte for byte (`tests/note-writer.test.cjs`). The
+   turn's kind adds its `REPLY_WRITER_KINDS` form: on **Dan's own message** each block says what Dan said there, as a follow-up of his; a
+   **tool call** is exactly one block (its ### heading, its draft where his instruction makes one clear), written from its input and output in
+   the places of the conversation before and after (the shared `NOTE_WRITER_CALL_*` wrappers; no conversation), several coming back joined
+   into one pill (summaries, then drafts, in order); the phase 1 and 3 Refine read a call's turn as a call (`REPLY_TURN_CALL_PREAMBLE`). While
    either writes, the go button reads Stop Claude (Ctrl/⌘+Enter too) and ✍️ Full gives way, so the phone's row is no wider than it was then;
    the status line names the mode (*short blocks*, *full blocks*). ✍️ Full gives way on a pill too, where the go button is Send. On a 390 px
    phone the row stays one line, except while Undo also shows after a Refine of the instruction, when its right-hand group takes a second
@@ -2727,7 +2739,9 @@ focus in the view. Closing it leaves the main draft and caret as they were and, 
 
 **Send** (`send`, `section`) joins the ticked pills into one message, `---` lines between them; each section says it replies to an earlier
 message and not the latest one, names the turn (whose, when, this conversation or which other one, how it began, its item key), quotes the
-block and heads his words *User says:*. The block's heading stays inside the quote (`> ### …`): it renders as a heading in the quote on both
+block and heads his words *User says:*. On Dan's own message it *follows up on my message* and quotes *what I am following up on*; a
+tool call's is a **↩ REPLY TO AN EARLIER TOOL CALL** naming its tool (*your `Bash` tool call*, or *the `Bash` tool call from …* in
+another conversation) and how its input began. The block's heading stays inside the quote (`> ### …`): it renders as a heading in the quote on both
 conversation views and reads plainly as raw text for the Manager. It goes as **one ordinary draft through the page's ordinary Send** (`host.send`: `drafts.stage`, then
 `phoneSend(true, id)` or `send(id)`), so the journal, receipt, reconnect and steer are unchanged and there is no second route. The sent pills vanish
 at once; a refused Send leaves the whole message on its own draft chip with the reason in the page's status, the chip carrying its `!` where
@@ -4506,7 +4520,7 @@ same note refused while its run is on its way, a failed Refine and a failed save
 the text back, Refine's own stops saving nothing, and the in-window run (no key, or storage refusing the copy): Cancel,
 a failure, a failed save keeping the window; and the note's row status (pending already as afterSave runs, done then
 cleared, cleared by a failed Refine or save, two notes independent, none for the in-window run, a throwing listener
-dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px, ✍️ Short and ✍️ Full on one line with the rest of their row in both windows. `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection, and the two modes (✍️ Full posting the reply's request as it always was, ✍️ Short, RA&B and Ctrl/⌘+Enter the short one, Stop Claude on the button tapped, Ctrl/⌘+Enter stopping either, the mode said in the status, ✍️ Full giving way on a pill). `note-writer.test.cjs` (Node, no page) composes both writers' requests from `fixtures/note-writer-cases.json`: full mode against `fixtures/note-writer-golden.json`, recorded from main before short mode existed, byte for byte; short mode as exactly that request plus `NOTE_WRITER_SHORT_ADDITION` and `NOTE_WRITER_SHORT_REMINDER`; only an intentional change of the full prompts rewrites the golden (`GOLDEN=write`). `conversation-notes` adds the ↩ on the actual pages. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no buttons without a subject,
+dropped). `message-in-view` drives both windows at 390×844 in real touch on a simulated keyboard (`run_phone_device_browser.cjs`): a finger scrolling the view, a real tap on ⤢, a finger that starts on ⤢ and moves, the room each row leaves at 430 and 360 px, ✍️ Short and ✍️ Full on one line with the rest of their row in both windows. `reply` checks the reply view with the real prompts, Refine core and note-editor engine (fetch and the page's host stubbed): the three phases, the exact Refine and block-writer requests, a pill refining in the background, an edit meanwhile, ticks, a refused Send, the message's exact format, this conversation and another, RA&S, ＋, the sheet skipped for one block, failures, the store and its collection, and the two modes (✍️ Full posting the reply's request as it always was, ✍️ Short, RA&B and Ctrl/⌘+Enter the short one, Stop Claude on the button tapped, Ctrl/⌘+Enter stopping either, the mode said in the status, ✍️ Full giving way on a pill). `note-writer.test.cjs` (Node, no page) composes both writers' requests from `fixtures/note-writer-cases.json`: full mode against `fixtures/note-writer-golden.json`, recorded from main before short mode existed, byte for byte; short mode as exactly that request plus `NOTE_WRITER_SHORT_ADDITION` and `NOTE_WRITER_SHORT_REMINDER`; only an intentional change of the full prompts rewrites the golden (`GOLDEN=write`); the subject's kinds as the writers now read them: an assistant's message still that golden, Dan's own message that request plus its one section, a tool call's input and output in the places of the conversation before and after it (no conversation) with one block asked, `callParts` on the server's layout. `conversation-notes` adds the ↩ on the actual pages, a tool bar's too (the desktop's bar line, the phone's opened top row). `reply` also replies to a tool call (its title, the Refine's call turn, its one-block request, two blocks joined into one pill, its Send) and to Dan's own message (its request, its follow-up Send); `note-writer` a tool call's note (one block on the sheet) and Dan's own message's; `item-stars` ↩ Reply in a tool call's ⋯. `test_note_context.py` holds a turn never starred read through its `ref`. `note-writer` checks ✍️ Claude writes it in the same window (the server call stubbed): no buttons without a subject,
 the context read once per window, the exact request (the fixed system prompt, conversation · subject · what followed · the
 task, the existing text as its own block, a session's whole conversation as the subject; ✍️ Short with the short addition and
 reminder, ✍️ Full as it always was), the window read-only with Stop Claude on the button tapped and the mode named meanwhile,

@@ -21,7 +21,9 @@
  * (POST /api/note-writer, one sealed Claude Code call), to write the note itself from the same context Refine reads, as
  * one or more blocks by meaning (the prompt is fixed in refine-defaults.js, NOTE_WRITER_*); two buttons start it, ✍️ Short
  * (the prompt plus NOTE_WRITER_SHORT_*: each block about a quarter of what it summarizes) and ✍️ Full (the prompt alone,
- * as it always was). The window stays open, and the blocks come back on a picker, one checkbox each: OK replaces the note
+ * as it always was). Dan's own message adds one section (NOTE_WRITER_USER_ADDITION); a tool call sends its input and output in the
+ * places of the conversation before and after it and comes back as exactly one block (NOTE_WRITER_CALL_*). The window stays open, and
+ * the blocks come back on a picker, one checkbox each: OK replaces the note
  * with the checked blocks separated by --- lines (Undo puts the text from before back), Cancel changes nothing.
  * The message in view (messageView, shared with the reply view): a window on an item shows that message, rendered, whole and scrollable,
  * beside the box on the desktop and between the buttons and the box on the phone, with a toggle to a larger view that leaves the box its
@@ -357,21 +359,51 @@
   function fill(template, values) {
     return template.replace(/\{\{(\w+)\}\}/g, (whole, name) => Object.hasOwn(values, name) ? values[name] : whole);
   }
+  // What the subject is, from the note context the writer reads (noteConversation's data): 'call' for a tool call, 'user' for Dan's own
+  // message (the server's head line names him: note_context.item_text), else 'assistant'; fallback when no item was read (a reply on
+  // the row's own text).
+  const USER_HEAD = /^A message from the user[\s:·]/;
+  function subjectKind(data, fallback = 'assistant') {
+    const item = typeof data?.item === 'string' ? data.item : '';
+    return !item ? fallback : data.kind === 'call' ? 'call' : USER_HEAD.test(item) ? 'user' : 'assistant';
+  }
+  // A tool call's three parts from the note context's item, in its fixed layout (note_context.item_text): the head lines (name and
+  // status, a short summary, what was kept), then an Input and an Output section, each after a blank line and either one may be
+  // missing. The head holds no blank line, so the first section ends it; a tool's input is JSON, which holds no blank line, so the first
+  // Output section after it ends the input.
+  function callParts(item) {
+    const text = String(item || ''), IN = '\n\nInput:\n', OUT = '\n\nOutput:\n', inAt = text.indexOf(IN), outAt = text.indexOf(OUT, inAt < 0 ? 0 : inAt + IN.length);
+    const headEnd = inAt >= 0 ? inAt : outAt >= 0 ? outAt : text.length;
+    return { head: text.slice(0, headEnd), input: inAt >= 0 ? text.slice(inAt + IN.length, outAt >= 0 ? outAt : text.length) : '', output: outAt >= 0 ? text.slice(outAt + OUT.length) : '' };
+  }
+  // What went with a tool call's writer request, for the status line: its input and its output, never its conversation.
+  function callSaid(data) {
+    const { input, output } = callParts(data?.item), kept = [input.trim() && 'input', output.trim() && 'output'].filter(Boolean);
+    return kept.length ? 'with the call’s ' + kept.join(' and ') : 'with the call alone (its input and output were not kept)';
+  }
   // The call's two texts from the note's context (noteConversation's data) and the text already in the box: the system
   // prompt, then the conversation before the subject · THE SUBJECT (the item, or the session's whole conversation) · what
   // followed it · the existing note text (only when there is some) · the task; empty parts are left out. words: the reply's
-  // own system addition, subject preamble, task and rules, and the mode ('short' adds the short summaries' two texts).
+  // own system addition, subject preamble, task and rules, the mode ('short' adds the short summaries' two texts) and the
+  // subject's kind ('user' or 'call' adds that kind's texts, the reply's own from words.kinds; a tool call's input and output take
+  // the places of the conversation before and what followed, around the call itself).
   // @beacon[
   //   id=opc-pane@noteEditorWriterRequest,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one request composer of both writers (✍️ Short and ✍️ Full in the Edit Note window; the reply view's blocks through reply.js blocksRequest): the fixed system prompt (NOTE_WRITER_SYSTEM_PROMPT plus a reply's own addition), then the user parts in reading order: the conversation before the subject · THE SUBJECT (the item, a reply's whole turn, or a session's whole conversation) · what followed it · the existing text (only when there is some) · the task with the block marker; empty parts are left out. words.mode 'short' adds exactly two texts and nothing else: NOTE_WRITER_SHORT_ADDITION at the end of the system prompt and NOTE_WRITER_SHORT_REMINDER as one last part after the task. Any other mode (full) is the request byte for byte as both writers sent it before short mode existed (tests/note-writer.test.cjs holds that golden).,
+  //   comment=The one request composer of both writers (✍️ Short and ✍️ Full in the Edit Note window; the reply view's blocks through reply.js blocksRequest): the fixed system prompt (NOTE_WRITER_SYSTEM_PROMPT plus a reply's own addition), then the user parts in reading order: the conversation before the subject · THE SUBJECT (the item, a reply's whole turn, or a session's whole conversation) · what followed it · the existing text (only when there is some) · the task with the block marker; empty parts are left out. words.kind (subjectKind) changes only what it names: 'user' (Dan's own message) adds its kind's one section to the system prompt; 'call' (a tool call) adds its own section, puts the call's INPUT where the conversation before goes and its OUTPUT where what followed goes, around the call's head as THE SUBJECT (callParts; no conversation), and NOTE_WRITER_CALL_REMINDER (exactly one block) after the task; the notes' forms are NOTE_WRITER_KINDS, the reply's words.kinds. words.mode 'short' adds exactly two texts and nothing else: NOTE_WRITER_SHORT_ADDITION at the end of the system prompt and NOTE_WRITER_SHORT_REMINDER as one last part after the task. An assistant's message (any other kind, or none) in any mode but short is the request byte for byte as both writers sent it before short mode existed (tests/note-writer.test.cjs holds that golden).,
   // ]
   function writerRequest(open, data, existing, words = {}) {
     const values = extra => ({ block_mark: NOTE_WRITER_BLOCK_MARK, ...extra }), parts = [], own = String(existing || '').trim(), short = words.mode === 'short';
+    const kind = !open.context?.session && (words.kind === 'user' || words.kind === 'call') ? (words.kinds || NOTE_WRITER_KINDS)[words.kind] : null, call = !!kind && words.kind === 'call';
     if (open.context?.session) {
       const title = String(open.context.title || '').trim();
       parts.push(fill(NOTE_WRITER_SESSION_PREAMBLE, values({ session_name: title ? ' “' + title + '”' : '', subject: data.history })));
+    } else if (call) {
+      const { head, input, output } = callParts(data.item);
+      if (input.trim()) parts.push(fill(NOTE_WRITER_CALL_INPUT_PREAMBLE, values({ input })));
+      parts.push(fill(kind.item, values({ subject: head })));
+      if (output.trim()) parts.push(fill(NOTE_WRITER_CALL_OUTPUT_PREAMBLE, values({ output })));
     } else {
       if (data.history?.trim()) parts.push(fill(NOTE_WRITER_CONVERSATION_PREAMBLE, values({ context: data.history })));
       parts.push(fill(words.item || NOTE_WRITER_ITEM_PREAMBLE, values({ subject: data.item })));
@@ -379,8 +411,9 @@
     }
     if (own) parts.push(fill(NOTE_WRITER_EXISTING_PREAMBLE, values({ existing: own })));
     parts.push(fill(words.task || NOTE_WRITER_TASK, values({ existing_rule: (words.rules || NOTE_WRITER_EXISTING_RULES)[own ? 'given' : 'empty'] })));
+    if (call) parts.push(fill(NOTE_WRITER_CALL_REMINDER, values({})));
     if (short) parts.push(NOTE_WRITER_SHORT_REMINDER);
-    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT + (words.addition || '') + (short ? NOTE_WRITER_SHORT_ADDITION : ''), values({})), user: parts.join('\n\n') };
+    return { system: fill(NOTE_WRITER_SYSTEM_PROMPT + (words.addition || '') + (kind?.addition || '') + (short ? NOTE_WRITER_SHORT_ADDITION : ''), values({})), user: parts.join('\n\n') };
   }
   // The reply's blocks, deterministically: split on the lines that are exactly NOTE_WRITER_BLOCK_MARK (spaces around it
   // allowed); text before the first marker is a block of its own; empty blocks drop out; a reply wrapped whole in one
@@ -406,7 +439,7 @@
   //   id=opc-pane@noteEditorWriteNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=✍️ Claude writes it, the Edit Note window's two buttons for a note with a subject (context.item or context.session; none otherwise): ✍️ Short (mode short, the first: each block about a quarter of what it summarizes, the topic and the one fact that places it) and ✍️ Full (mode full: the prompt as it always was). The window stays open, read-only, the tapped button reading Stop Claude and the other waiting (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*, plus NOTE_WRITER_SHORT_* in short mode: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line names the mode first (a short note, a full note), then what it is doing, how much context went and when it is done; the phone's screen is held awake meanwhile (configure awake). The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker, its heading naming the mode); a failure says why and leaves the note unchanged.,
+  //   comment=✍️ Claude writes it, the Edit Note window's two buttons for a note with a subject (context.item or context.session; none otherwise): ✍️ Short (mode short, the first: each block about a quarter of what it summarizes, the topic and the one fact that places it) and ✍️ Full (mode full: the prompt as it always was). The window stays open, read-only, the tapped button reading Stop Claude and the other waiting (a tap, Escape or closing aborts the request, and the server stops the call). It reads the same context as the window's Refine (noteConversation: the item and its own conversation before and a little after, or a session's whole conversation; refused, nothing sent, when the item or the session's conversation cannot be read), builds the fixed prompt (writerRequest from refine-defaults.js NOTE_WRITER_*, plus NOTE_WRITER_SHORT_* in short mode: framing, conversation, subject, what followed, the existing note text as Dan's hint, instruction or words, the task with the block marker) for the subject's kind (subjectKind: an assistant's message as always; Dan's own message with its one section; a tool call with its input and output around it in place of the conversation, which then does not go, and exactly one block, the reply joined into one should several come back) and posts it with this device's model and thinking (writerSettings, Opus 5.5 · medium by default) to POST /api/note-writer, one sealed Claude Code call on Dan's subscription. The status line names the mode first (a short note, a full note), then what it is doing, what went (how much of its conversation; for a call its input and output) and when it is done; the phone's screen is held awake meanwhile (configure awake). The reply is split by parseBlocks (no marker: one block) and shown on the picker (showPicker, its heading naming the mode); a failure says why and leaves the note unchanged.,
   // ]
   async function writeNote(open, mode = 'short') {
     if (open.writing) { open.writing.controller.abort(); return 'cancelled'; }
@@ -430,8 +463,9 @@
         show('Claude can’t write this note: ' + what + (detail ? ' (' + detail + ')' : '') + '. Nothing was sent; your note is unchanged.', true);
         return 'refused';
       }
-      const request = writerRequest(open, data, existing, { mode }), sent = sizeSaid(utf8Size(request.system) + utf8Size(request.user));
-      const said = contextSaid(open, data) + (existing.trim() ? ' and your note’s text' : '');
+      const kind = open.context.session ? null : subjectKind(data);
+      const request = writerRequest(open, data, existing, { mode, kind }), sent = sizeSaid(utf8Size(request.system) + utf8Size(request.user));
+      const said = (kind === 'call' ? callSaid(data) : contextSaid(open, data)) + (existing.trim() ? ' and your note’s text' : '');
       open.lastWrite = request;  // for checks: exactly what went
       show('Claude is writing a ' + mode + ' note (' + label + ') ' + said + ', ' + sent + ' in all… it usually takes under a minute.');
       const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal,
@@ -443,8 +477,9 @@
         throw new Error(reply?.error || (response.status === 404 ? 'this pane server is older (restart it with start.sh restart)' : 'HTTP ' + response.status));
       }
       if (current !== open) return 'closed';
-      const blocks = parseBlocks(reply.text);
+      let blocks = parseBlocks(reply.text);
       if (!blocks.length) throw new Error('Claude answered with no text');
+      if (kind === 'call' && blocks.length > 1) blocks = [blocks.join('\n\n')];  // a tool call is one block, whatever came back
       const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
       const done = 'Claude wrote ' + (blocks.length === 1 ? 'one ' + mode + ' block' : blocks.length + ' ' + mode + ' blocks') + ' in ' + seconds + ' s (' + label + ', ' + said + ')';
       open.writing = null;
@@ -653,13 +688,14 @@
   //   id=opc-pane@opcNoteEditor.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-   //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, then (only when it has such a subject) ✍️ Claude writes it as two buttons, ✍️ Short and ✍️ Full, with its model and thinking chip (writeNote, its settings kept on this device), a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, a separate destructive Delete note (only for saved text), Cancel · RA&S (its menu: Refine, then Save · After ---, then Save; refineAndSave) · Save; focus goes into the box at once so the phone's keyboard comes up. Delete note uses the ★ list's same browser confirm, then save('') through the caller's save path: success clears the device draft, runs afterSave and closes as Save does; decline changes nothing, failure keeps the window and its text with the reason. Delete waits while Save, Refine, RA&S or Claude runs. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. A note on an item shows that message (messageView: message.text when the caller holds it, message.ref for a star still being saved, message.excerpt for an unreadable item): beside the box in a panel as large as the page allows on the desktop, above the box on the phone with ⤢ for a larger view; a session's note and a note with no subject keep the single column. Escape is heard first (window capture, before the page's own Escape) and closes Claude's block picker, else RA&S's menu, else the window keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success (the caller's afterSave runs on success; RA&S's background close runs it at once). A note whose Refine & Save is still running in the background does not open: a note over the page says so. Removed on close; never hidden over the page.,
+   //   comment=Opens the one Edit Note window on document.body (any open one closes first, its unsaved text kept), context.item (a starred item's key, a message's or a tool call's; context.call true names a call in the ✍️ buttons' words) giving its Refine the item's own conversation, context.session (a session's key, with context.title its row name) that session's whole conversation: title and where, then (only when it has such a subject) ✍️ Claude writes it as two buttons, ✍️ Short and ✍️ Full, with its model and thinking chip (writeNote, its settings kept on this device), a multi-line box with the note (or this device's unsaved text for that key, said so), Refine · After --- · Undo, a separate destructive Delete note (only for saved text), Cancel · RA&S (its menu: Refine, then Save · After ---, then Save; refineAndSave) · Save; focus goes into the box at once so the phone's keyboard comes up. Delete note uses the ★ list's same browser confirm, then save('') through the caller's save path: success clears the device draft, runs afterSave and closes as Save does; decline changes nothing, failure keeps the window and its text with the reason. Delete waits while Save, Refine, RA&S or Claude runs. Phone (configure sheet): the whole visible screen above the keyboard; desktop: a large panel. A note on an item shows that message (messageView: message.text when the caller holds it, message.ref for a star still being saved, message.excerpt for an unreadable item): beside the box in a panel as large as the page allows on the desktop, above the box on the phone with ⤢ for a larger view; a session's note and a note with no subject keep the single column. Escape is heard first (window capture, before the page's own Escape) and closes Claude's block picker, else RA&S's menu, else the window keeping unsaved text; Cancel drops it; Save calls save(text) and closes only on success (the caller's afterSave runs on success; RA&S's background close runs it at once). A note whose Refine & Save is still running in the background does not open: a note over the page says so. Removed on close; never hidden over the page.,
   // ]
   function open(args = {}) {
     const { title = 'Note', subtitle = '', text = '', key = null, context = null, message = null, save: saver, afterSave = null } = args || {};
     if (typeof saver !== 'function' || !document.body) return false;
-    // context.item: a starred item's key; context.session: a session's key (and context.title, its name on the row).
-    const noteContext = typeof context?.item === 'string' && context.item.startsWith('item:') ? { item: context.item }
+    // context.item: a starred item's key (context.call: true when the caller knows it is a tool call, for the buttons' words); context.session:
+    // a session's key (and context.title, its name on the row).
+    const noteContext = typeof context?.item === 'string' && context.item.startsWith('item:') ? { item: context.item, ...(context.call === true ? { call: true } : {}) }
       : typeof context?.session === 'string' && context.session.startsWith('session:')
         ? { session: context.session, title: typeof context.title === 'string' ? context.title : '' } : null;
     // How a note over the page names it: the window's title, and for an item where it is (a session's title already names it).
@@ -685,8 +721,9 @@
       const row = el('div', 'opc-note-writer'), chosen = writerSettings();
       const writer = (mode, cls, how) => {
         const b = el('button', 'opc-note-button ' + cls, WRITER_MODES[mode]); b.type = 'button';
-        b.title = 'Claude writes this note for you, on your Claude subscription, as ' + how + ' It reads ' + (noteContext.item ? 'the item and its conversation' : 'this session’s conversation') +
-          ' and answers with one or more blocks by topic, and you check the ones to keep. Text already in the note is read as a hint, an instruction or your own words.';
+        b.title = 'Claude writes this note for you, on your Claude subscription, as ' + how + ' It reads ' + (noteContext.call ? 'the tool call, its input and its output, and answers with one block, which you keep with OK.'
+          : (noteContext.item ? 'the item and its conversation' : 'this session’s conversation') + ' and answers with one or more blocks by topic, and you check the ones to keep.') +
+          ' Text already in the note is read as a hint, an instruction or your own words.';
         return b;
       };
       writeButton = writer('short', 'opc-note-write', 'SHORT blocks: each one the topic and the one fact that places it, about a quarter of what it summarizes (✍️ Full keeps the detail).');
@@ -835,10 +872,10 @@
       return () => { watchers.delete(fn); };
     },
     // The pieces the reply view (reply.js) shares with this window, so neither keeps a copy: this browser's Refine settings,
-    // prompts and dictionary, a turn's context read, Claude's model, request and reply parser, a block's drawing, the note over the page,
-    // the message in view and the phone's tap rule.
+    // prompts and dictionary, a turn's context read, Claude's model, request and reply parser, what kind of subject a context holds and a
+    // call's parts and words, a block's drawing, the note over the page, the message in view and the phone's tap rule.
     engine: Object.freeze({ refineSettings, refineParts, dictionary, noteConversation, contextSaid, writerSettings, writerLabel, writerRequest, parseBlocks,
-      sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, keyboardUp, liftTaps }),
+      subjectKind, callParts, callSaid, sizeSaid, utf8Size, drawBlock, notify, holdAwake, messageView, keyboardUp, liftTaps }),
     // For checks: what the open window holds.
     text: () => current?.box.value ?? null,
     request: () => current?.lastRequest ?? null,

@@ -425,15 +425,15 @@
   //   id=opc-pane@opcItemStars.editNote,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context); Save waits for every earlier write of that key from this page (a star still being saved: a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply (settle: an older reply arriving last never repaints over it). It subscribes to the window's row status (watchEditor), so a background RA&S outlines this item's rows. Only then does the optional afterSave run, the window's own afterSave (the inline list's Note folds just its entry; readWhole's own 📝/✎ close just that full view); a Refine & Save that closes the window at once to refine and save in the background runs it at that close, as though saved. Other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. message ({text, ref}) gives the window what the caller already holds of the message it shows (the row's own text, the ★ entry's saved copy, a star still being saved's ref); the entry's excerpt names it if it cannot be read. The window opens in the page around a frame (noteEditor), so on the desktop it has the whole page. False where the page has no editor or no item store.,
+  //   comment=Opens the Edit Note window (note-editor.js, the same window as session notes) on one starred or unstarred (retained) item's note, a message's or a tool call's alike, from the ★ list's Note, a conversation note line's ✎ or a starred item's 📝 (noteButton): the current note, multi-line, with the item's key as its Refine context (context.item: the window reads the item and its own conversation through /api/item-stars/note-context; context.call for a tool call, so its ✍️ buttons say they write one block from the call's input and output); Save waits for every earlier write of that key from this page (a star still being saved: a note needs its entry), then posts it (saveNote; empty clears) and the list, the note lines, the 📝 and every subscriber repaint from the store's reply (settle: an older reply arriving last never repaints over it). It subscribes to the window's row status (watchEditor), so a background RA&S outlines this item's rows. Only then does the optional afterSave run, the window's own afterSave (the inline list's Note folds just its entry; readWhole's own 📝/✎ close just that full view); a Refine & Save that closes the window at once to refine and save in the background runs it at that close, as though saved. Other callers are unchanged. Cancel, Escape and a failed save never run it; a failure keeps the window open with the text and says why. message ({text, ref}) gives the window what the caller already holds of the message it shows (the row's own text, the ★ entry's saved copy, a star still being saved's ref); the entry's excerpt names it if it cannot be read. The window opens in the page around a frame (noteEditor), so on the desktop it has the whole page. False where the page has no editor or no item store.,
   // ]
   function editNote(key, entry = null, afterSave = null, message = null) {
     const editor = noteEditor();
     if (!editor || !api.available || typeof key !== 'string' || !key.startsWith('item:')) return false;
     const e = entry || stars.get(key) || {};
     watchEditor(editor);
-    return editor.open({title: '📝 Note · ' + what(e), subtitle: place(e), text: noteOf(key, e.note), key, context: {item: key}, message: {excerpt: e.excerpt, ...message},
-      save: text => saveNote(key, text), afterSave});
+    return editor.open({title: '📝 Note · ' + what(e), subtitle: place(e), text: noteOf(key, e.note), key, context: {item: key, ...(e.kind === 'call' ? {call: true} : {})},
+      message: {excerpt: e.excerpt, ...message}, save: text => saveNote(key, text), afterSave});
   }
   function body(key) { return call(ROUTE + '?' + new URLSearchParams({key})); }
   function resolve(key, reader = null) {
@@ -865,7 +865,7 @@
   //   id=opc-pane@opcItemStars.entryMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An opened entry's ⋯ uses a native auto popover in the top layer: ↩ Reply on a saved message, Copy and only with a note Delete note. Kept inside its row so removing that row on a repaint closes it without changing the list's lifecycle; outside taps and Escape dismiss natively. Opens and measures synchronously to fit above or below its button before paint; arrow keys navigate its actions.,
+  //   comment=An opened entry's ⋯ uses a native auto popover in the top layer: ↩ Reply on a saved message or tool call, Copy and only with a note Delete note. Kept inside its row so removing that row on a repaint closes it without changing the list's lifecycle; outside taps and Escape dismiss natively. Opens and measures synchronously to fit above or below its button before paint; arrow keys navigate its actions.,
   // ]
   function entryMenu(button, controls, doc) {
     const panel = maker(doc)('div', undefined, 'opc-stars-menu');
@@ -909,7 +909,7 @@
   //   id=opc-pane@opcItemStars.listItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One starred or 📝 retained entry: its top row names its saved conversation (Manager-Session-N; phone Session N with the number never elided, You kept on Dan's messages), the conversation date/time (sent or called; missing there, starred), then Show ↗ as a sibling of the head button, never nested or toggling the entry. Head/plain-note taps and the cached saved reader are unchanged. The bottom row retains its own identical Show, Note, ★ Unstar or ☆ Star, ⋯ (↩ Reply on a message: reply.js with the saved copy in hand; Copy and confirmed Delete note) and ▴ (collapse from the bottom with its head near the list's top). No lookup, store, order, mounting or repaint policy change.,
+  //   comment=One starred or 📝 retained entry: its top row names its saved conversation (Manager-Session-N; phone Session N with the number never elided, You kept on Dan's messages), the conversation date/time (sent or called; missing there, starred), then Show ↗ as a sibling of the head button, never nested or toggling the entry. Head/plain-note taps and the cached saved reader are unchanged. The bottom row retains its own identical Show, Note, ★ Unstar or ☆ Star, ⋯ (↩ Reply on a message or a tool call: reply.js with the saved copy in hand, a call named by its tool; Copy and confirmed Delete note) and ▴ (collapse from the bottom with its head near the list's top). No lookup, store, order, mounting or repaint policy change.,
   // ]
   function listItem(key, entry, el, doc, noted = false) {
     const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
@@ -975,17 +975,18 @@
       if (off) void set({key}, true).then(ok => { if (ok && list) { list.gone.delete(key); paintList(); } });
       else { list.gone.set(key, entry); void set({key}, false); }
     }, off ? 'Star it again: its saved copy and note come back exactly' : 'Unstar: it stays here until you leave this pane, and its saved copy is kept');
-    // ↩ Reply on a saved message, never on a tool call, as on the conversation's heads, in ⋯ so the phone's row stays one line; gold while it has a reply waiting.
-    const replies = entry.kind === 'call' ? null : replyView();
+    // ↩ Reply on a saved message or tool call, as on the conversation's heads and tool bars, in ⋯ so the phone's row stays one line; gold while it has a reply waiting.
+    const replies = replyView(), call = entry.kind === 'call';
     const more = act('⋯', 'opc-stars-more', null, 'More entry actions: ' + (replies ? 'Reply, ' : '') + 'Copy' + (note ? ' and Delete note' : ''));
     const copy = act('Copy', 'opc-stars-copy', async () => {
       const ok = await copyText(forManager(key, entry), doc); showNote(ok ? '✓ Copied for a Manager' : 'Copy failed', !ok);
     }, 'Copy a Markdown block for pasting into a Manager: what, where, when, the note, key and excerpt; nothing is sent', null);
     const controls = [copy];
     if (replies) {
-      const label = entry.label || {}, index = managerIndex(entry), reply = act('↩ Reply', 'opc-stars-reply', () => replies.open({star: {key}, who: entry.role === 'user' ? 'user' : 'assistant',
-        speaker: index ? 'Manager-Session-' + index : label.title || label.role || '', time: entry.time, title: label.title || '', text: kept, excerpt: entry.excerpt}),
-      'Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn', null);
+      const label = entry.label || {}, index = managerIndex(entry), reply = act('↩ Reply', 'opc-stars-reply', () => replies.open({star: {key}, who: call ? 'call' : entry.role === 'user' ? 'user' : 'assistant',
+        speaker: index ? 'Manager-Session-' + index : label.title || label.role || '', time: entry.time, title: label.title || '', text: kept, excerpt: entry.excerpt, ...(call ? {tool: entry.tool || ''} : {})}),
+      call ? 'Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call'
+        : 'Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn', null);
       reply.dataset.waiting = String(!!replies.waiting(key)); controls.unshift(reply);
     }
     if (note) controls.push(act('Delete note', 'opc-stars-note-delete', async event => {
@@ -1018,7 +1019,7 @@
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one ★ Starred list, mounted once in the desktop's #stars-pane or phone's #m-starred and left mounted while hidden. Remembered conversation/program/all scope and ★ Starred/📝 Noted switches, text filter, stars then retained noted items (noted-only: every note newest first). Head/plain-note taps keep the head in place through saved-copy loads and repaints; bottom ▴ places it near the top before collapsing. savedReader keeps each reader and its choices/scroll, with Expand over the page. The bottom row: Show ↗ read-only, Note (successful Save folds this entry; RA&S at once), ★ Unstar/☆ Star, ⋯ (↩ Reply on a message, Copy for a Manager with toast feedback, Delete note with the existing confirm), ▴. Notes stay whole Markdown; links open and text selects. Unstarred entries stay dimmed until the pane is left; retained notes remain listed. Repaints wait under a press/selection or while hidden; menu popovers belong to the rebuilt row and close with it. corner sits at the head's right end.,
+  //   comment=The one ★ Starred list, mounted once in the desktop's #stars-pane or phone's #m-starred and left mounted while hidden. Remembered conversation/program/all scope and ★ Starred/📝 Noted switches, text filter, stars then retained noted items (noted-only: every note newest first). Head/plain-note taps keep the head in place through saved-copy loads and repaints; bottom ▴ places it near the top before collapsing. savedReader keeps each reader and its choices/scroll, with Expand over the page. The bottom row: Show ↗ read-only, Note (successful Save folds this entry; RA&S at once), ★ Unstar/☆ Star, ⋯ (↩ Reply on a message or tool call, Copy for a Manager with toast feedback, Delete note with the existing confirm), ▴. Notes stay whole Markdown; links open and text selects. Unstarred entries stay dimmed until the pane is left; retained notes remain listed. Repaints wait under a press/selection or while hidden; menu popovers belong to the rebuilt row and close with it. corner sits at the head's right end.,
   // ]
   function openList({host, overlay = null, corner = null, scope = null, here = null, show = null} = {}) {
     if (!host) return false;

@@ -1240,7 +1240,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneToolNode,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One phone tool bar: a details whose summary (name, flag, time and sizes, preview, the call's 📝 and ☆, then the call's note line) opens it onto its top row (status, ☆, Wrap, Refresh), the recorded diff and input/output. Both ☆ are the same call's stamped star (item-stars.js button: its tap is preventDefault + stopPropagation, so it never opens or closes the bar); the 📝 just before the summary's ☆ (item-stars.js noteButton: only while the call is starred with no note yet, one tap to the Edit Note window) and the note line (item-stars.js noteLine: a starred or retained call's note, shown while the bar is closed, ✎ to edit) swallow their own taps the same way, so reading, selecting or tapping them never toggles the bar; an archived bar never opens.,
+  //   comment=One phone tool bar: a details whose summary (name, flag, time and sizes, preview, the call's 📝 and ☆, then the call's note line) opens it onto its top row (status, ☆, ↩ reply to this call: phoneReply, shown while the call has a stamped star, gold while a reply waits, kept out of the closed bar so it stays one line; Wrap, Refresh), the recorded diff and input/output. Both ☆ are the same call's stamped star (item-stars.js button: its tap is preventDefault + stopPropagation, so it never opens or closes the bar); the 📝 just before the summary's ☆ (item-stars.js noteButton: only while the call is starred with no note yet, one tap to the Edit Note window) and the note line (item-stars.js noteLine: a starred or retained call's note, shown while the bar is closed, ✎ to edit) swallow their own taps the same way, so reading, selecting or tapping them never toggles the bar; an archived bar never opens.,
   // ]
   function toolNode(chat, call) {
     const node=element('details',undefined,'m-tool'), summary=element('summary'), line=element('span',undefined,'m-tool-line');
@@ -1261,8 +1261,14 @@ const phoneManager = (() => {
     const wrap=element('button','Wrap','m-small m-wrap'); wrap.type='button'; wrap.setAttribute('aria-pressed',String(state.wrap));
     wrap.title='Wrap long lines in every tool view. Off keeps each line whole and scrolls sideways; Copy is unchanged.';
     wrap.addEventListener('click',()=>setToolWrap(!state.wrap));
-    const refresh=element('button','Refresh','m-small'); refresh.type='button'; top.append(status,...stars.slice(1),wrap,refresh); body.append(top);
-    call.stars=stars; call.note=note; call.addNote=addNote;
+    const refresh=element('button','Refresh','m-small'); refresh.type='button';
+    // ↩ reply to this call (reply.js): in the opened bar's top row beside its ☆, so the closed bar keeps its one line; no star needed, gold
+    // while it has a reply waiting (paintCallReply).
+    const reply=globalThis.opcReply ? element('button','↩','m-reply m-tool-reply') : null;
+    if (reply) { reply.type='button'; reply.hidden=true; reply.title='Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call';
+      reply.setAttribute('aria-label','Reply to this tool call'); reply.addEventListener('click',event=>{ event.preventDefault(); event.stopPropagation(); phoneReply(chat,null,call); }); }
+    top.append(status,...stars.slice(1),...(reply ? [reply] : []),wrap,refresh); body.append(top);
+    call.stars=stars; call.note=note; call.addNote=addNote; call.reply=reply;
     // The recorded diff's place, above Input and Output: paintDiff mounts the shared reader here once a snapshot carries one.
     const diffHost=element('div',undefined,'m-diff'); diffHost.hidden=true; body.append(diffHost);
     const io={};
@@ -1423,6 +1429,7 @@ const phoneManager = (() => {
       for (const star of call.stars || []) opcItemStars.paint(star,data.star);
       if (call.note) opcItemStars.paintNote(call.note);
       if (call.addNote) opcItemStars.paintNote(call.addNote);
+      paintCallReply(call);
       call.startMs=Number.isFinite(data.time) && data.time > 0 ? data.time*1000 : null;
       call.endMs=Number.isFinite(data.resultTime) ? data.resultTime*1000 : null;
       text(call.name,data.name || 'Tool');
@@ -1731,18 +1738,28 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneReply,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=A message head's ↩ on the phone: reply.js's view on that turn, from its stamped star (key and ref; the store is not involved), in any conversation Chat shows, the Manager's own, a viewed session's or 📦 History; the reply always goes to the selected Manager, and reply.js names the turn's conversation when it is another. The view covers the text box.,
+  //   comment=A message head's ↩ on the phone, or an opened tool bar's (call): reply.js's view on that turn, from its stamped star (key and ref; the store is not involved), in any conversation Chat shows, the Manager's own, a viewed session's or 📦 History; a tool call goes as who call with its tool's name and its bar's preview. The reply always goes to the selected Manager, and reply.js names the turn's conversation when it is another. The view covers the text box.,
   // ]
-  function phoneReply(chat, event) {
-    if (!event?.star) return;
-    globalThis.opcReply?.open({star:event.star,who:event.kind === 'user' ? 'user' : 'assistant',speaker:chat.label || 'Manager',time:event.time,
-      title:state.viewing?.title || state.target?.title || '',text:typeof event.text === 'string' ? event.text : ''});
+  function phoneReply(chat, event, call = null) {
+    const star=call ? call.data?.star : event?.star, title=state.viewing?.title || state.target?.title || '';
+    if (!star) return;
+    if (call) globalThis.opcReply?.open({star,who:'call',tool:call.data?.name || '',speaker:chat.label || 'Manager',time:call.data?.time ?? null,title,text:'',
+      excerpt:call.preview?.textContent || ''});
+    else globalThis.opcReply?.open({star,who:event.kind === 'user' ? 'user' : 'assistant',speaker:chat.label || 'Manager',time:event.time,
+      title,text:typeof event.text === 'string' ? event.text : ''});
   }
-  // ↩ shows on a settled message (it has a stamped star, as ☆), gold while that turn has a reply waiting.
+  // ↩ shows on a settled message (it has a stamped star, as ☆), gold while that turn has a reply waiting; and on each of its tool bars.
   function paintReply(row) {
     if (!row?.reply) return;
     const key=row.event?.star?.key, on=row.head && !!key;
     row.reply.hidden=!on; row.reply.dataset.waiting=String(!!on && opcReply.waiting(key));
+    for (const call of row.calls?.values() || []) paintCallReply(call);
+  }
+  // A tool bar's ↩ shows while the call has a stamped star (its input is final, as its ☆), gold while it has a reply waiting.
+  function paintCallReply(call) {
+    if (!call?.reply) return;
+    const key=call.data?.star?.key;
+    call.reply.hidden=!key; call.reply.dataset.waiting=String(!!key && opcReply.waiting(key));
   }
   function speakable(event) { return !!globalThis.opcReadAloud && prose(event) && !event.partial && /^[A-Za-z0-9_.:-]{1,200}$/.test(event.uuid || ''); }
   // @beacon[

@@ -560,6 +560,54 @@
       check('phone: with the keyboard down the press in the view keeps its native default',!pressView(shown()));
       delete visualViewport.height;R.configure({sheet:false});wipeV();
     }
+
+    // ---- a reply to a tool call (who call) and to Dan's own message (who user)
+    {
+      const CK='item:opencode:'+SID+'@msg_9/call_2',CI='A tool call: Bash · error\nSummary: command: pytest -q\n\nInput:\n{"command":"pytest -q"}\n\nOutput:\n2 failed, 10 passed';
+      const cctx={schemaVersion:1,key:CK,kind:'call',item:CI,history:'[USER]\nRun the tests.',historyBoundaries:[{id:'u',end:20}],historyBytes:20480,after:'[ASSISTANT]\nTwo failed.',afterBytes:2048,unavailable:null};
+      const realContext=context,wipeC=()=>{R.close();for(const k of R.keys())localStorage.removeItem('pane_replies_v1:'+k);};
+      context=()=>json(200,cctx);target={session:'opencode:'+SID,name:'Manager-Session-250'};
+      R.open({star:{key:CK,ref:'r.call'},who:'call',tool:'Bash',speaker:'Manager',time:1790000000,title:'Manager-Session-250',text:'',excerpt:'command: pytest -q'});await sleep(15);
+      check('a tool call\'s reply: titled by its tool, the call in view as exact text, the instruction box asking about the call',$('.opc-note-title').textContent.startsWith('↩ Replying to the Bash tool call')&&
+        $('.opc-msg-text').dataset.rendering==='call'&&$('.opc-msg-text').textContent.includes('2 failed, 10 passed')&&/about this call/.test(box().placeholder)&&/exactly one for a tool call/.test(tip('.opc-note-save')));
+      type('is this flaky?');const mc=models.length;tap($('.opc-note-refine'));await reach(models,mc+1);
+      const cref=JSON.stringify(models[mc].body.messages);
+      check('its Refine reads the turn as a tool call, with its conversation as ever',cref.includes('THE TOOL CALL BEING REPLIED TO')&&!cref.includes('THE TURN BEING REPLIED TO')&&cref.includes('<replied-turn>\\nA tool call: Bash · error')&&cref.includes('<chat-history>'));
+      cleaned(mc,'Is this flaky?');await sleep(10);
+      const wc=writes.length;tap($('.opc-note-save'));await reach(writes,wc+1);
+      const cw=writes[wc].body;
+      check('✍️ Short on a call: exactly its request, its input and output around the call, no conversation, one block asked; the status says so: '+status(),
+        JSON.stringify({system:cw.system,user:cw.user})===JSON.stringify(R.blocksRequest(CK,cctx,'Is this flaky?','short','call'))&&cw.system.includes('THIS TIME THE TURN IS A TOOL CALL')&&
+        cw.user.startsWith('===== THE TOOL CALL\'S INPUT')&&!cw.user.includes('Run the tests.')&&!cw.user.includes('Two failed.')&&cw.user.includes('===== THIS TIME: ONE BLOCK')&&
+        /^Claude is writing a short block \(Opus 5\.5 · medium\) with the call’s input and output, /.test(status()));
+      blocks(M+'\n### Two tests failed\nThe `pytest -q` run failed 2 of 12.\n'+DM+'\nIs this flaky?\n'+M+'\n### The rest\n10 passed.');await sleep(10);
+      check('two blocks back for a call: no sheet, ONE pill, the summaries joined in order, his draft kept apart in the box: '+status(),!$('.opc-note-picker')&&$$('.opc-reply-pill').length===1&&
+        R.reply(CK).pills[0].summary==='### Two tests failed\nThe `pytest -q` run failed 2 of 12.\n\n### The rest\n10 passed.'&&box().value==='Is this flaky?'&&/^One short block/.test(status()));
+      tap($('.opc-note-save'));
+      const cm=sent.at(-1);
+      check('its Send names the tool call and quotes the one block: '+JSON.stringify(cm.slice(0,150)),cm.startsWith('**↩ REPLY TO AN EARLIER TOOL CALL.** This answers your `Bash` tool call of ')&&
+        cm.includes('in this conversation, not your latest message.')&&cm.includes('Its input began: “command: pytest -q”')&&cm.includes('Turn id: `'+CK+'`')&&
+        cm.includes('**Summary of what I am replying to:**\n\n> ### Two tests failed\n> The `pytest -q` run failed 2 of 12.\n>\n> ### The rest\n> 10 passed.\n\n**User says:**\n\nIs this flaky?')&&!layer());
+      // Another conversation's call names who made it.
+      R.open({star:{key:CK,ref:'r.call'},who:'call',tool:'Bash',speaker:'Quick worker',time:1790000000,title:'Worker',text:'',excerpt:''});type('w');
+      check('a call from another conversation is the tool call from whoever made it',R.section(R.reply(CK),{summary:'S',text:'W'},{session:'claude:cc-other',name:'M'}).startsWith('**↩ REPLY TO AN EARLIER TOOL CALL.** This answers the `Bash` tool call from Quick worker of '));
+      wipeC();
+      // Dan's own message: his follow-up; the blocks say what Dan said.
+      const UK='item:opencode:'+SID+'@msg_u',uctx={...ctx,key:UK,item:'A message from the user:\nShould we ship Friday?'};context=()=>json(200,uctx);
+      R.open({star:{key:UK,ref:'r.user'},who:'user',speaker:'You',time:1790000000,title:'Manager-Session-250',text:'Should we ship Friday?'});
+      check('his own message: titled as his, the instruction box as a message\'s',$('.opc-note-title').textContent.startsWith('↩ Replying to your message')&&/one block per topic/.test(box().placeholder));
+      const wu=writes.length;tap($('.opc-note-save'));await reach(writes,wu+1);
+      const uw=writes[wu].body;
+      check('✍️ Short on his own message: the reply\'s request plus its one section, the conversation as ever: '+status(),
+        JSON.stringify({system:uw.system,user:uw.user})===JSON.stringify(R.blocksRequest(UK,uctx,'','short','user'))&&uw.system.includes('THIS TIME THE TURN IS DAN\'S OWN MESSAGE')&&
+        uw.user.includes('<conversation>')&&/^Claude is writing short blocks/.test(status()));
+      blocks(M+'\n### Shipping Friday\nDan asked whether to ship on Friday.');await sleep(10);
+      type('Yes, Friday.');tap($('.opc-note-save'));
+      const um=sent.at(-1);
+      check('its Send follows up on his own message: '+JSON.stringify(um.slice(0,140)),um.startsWith('**↩ REPLY TO AN EARLIER MESSAGE.** This follows up on my message of ')&&um.includes('It began: “Should we ship Friday?”')&&
+        um.includes('**Summary of what I am following up on:**\n\n> ### Shipping Friday\n> Dan asked whether to ship on Friday.\n\n**User says:**\n\nYes, Friday.'));
+      context=realContext;wipeC();
+    }
   } catch(e){checks.push({name:'threw: '+e.message,passed:false});}
   const failed=checks.filter(c=>!c.passed).length;
   document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks},null,1);

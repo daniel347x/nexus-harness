@@ -5420,10 +5420,15 @@
           const made={node:button,time,star:null};call=made;
           // ☆ beside the bar, never inside it: the whole bar is the Inspect target, so bar and ☆ share one line
           // (call.line); without item-stars.js the bar stands alone, as it always did.
-          // 📝 between the bar and its ☆ while the call is starred with no note yet (item-stars.js noteButton).
+          // 📝 between the bar and its ☆ while the call is starred with no note yet (item-stars.js noteButton); before them ↩, a reply to this
+          // call (reply.js, in the editor page around this frame), on hover as the ☆ is, gold while it has a reply waiting, no star needed (paintCallReply).
           const starNode=globalThis.opcItemStars?.button?.(()=>made.star,'opc-star tool-star'),noteHint=()=>({kind:'call',tool:made.name,status:made.status});
           if(starNode){made.starNode=starNode;made.addNote=globalThis.opcItemStars?.noteButton?.(()=>made.star,noteHint,'opc-item-note-add tool-note-add') || null;
-            made.line=element('div',undefined,'tool-line');made.line.append(button,...(made.addNote?[made.addNote]:[]),starNode);}
+            made.reply=replyView()?element('span','↩','tool-reply'):null;
+            if(made.reply){made.reply.title='Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call';made.reply.setAttribute('aria-label','Reply to this tool call');
+              made.reply.hidden=true;pressable(made.reply,()=>{if(made.star)replyView()?.open({star:made.star,who:'call',tool:made.name || '',speaker:row.role.textContent,
+                time:made.startMs?made.startMs/1000:row.speakEvent?.time ?? null,title:state.session?.title || '',text:'',excerpt:button.children[1]?.textContent || ''});});}
+            made.line=element('div',undefined,'tool-line');made.line.append(button,...(made.reply?[made.reply]:[]),...(made.addNote?[made.addNote]:[]),starNode);}
           // The call's note on its own line under the bar, outside the Inspect target (a starred or retained call's).
           made.note=globalThis.opcItemStars?.noteLine?.(()=>made.star,noteHint,'tool-note') || null;
         }
@@ -5432,6 +5437,7 @@
         if(call.starNode)globalThis.opcItemStars?.paint?.(call.starNode,call.star);
         if(call.note)globalThis.opcItemStars?.paintNote?.(call.note);
         if(call.addNote)globalThis.opcItemStars?.paintNote?.(call.addNote);
+        paintCallReply(call);
         const status=callStatus(c.status);
         button.setAttribute('aria-label','Inspect '+c.name+' · '+status);
         text(button.children[0],`${c.name} · ${status}`);
@@ -5602,13 +5608,15 @@
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
+    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it, and gives each tool bar a line of its own: the bar, ↩ (a reply to that call, who call with its tool's name and the bar's preview; shown on hover while the call has a stamped star, gold while a reply waits: paintCallReply), its 📝 and its ☆. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
     // ]
     // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
     function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
     function paintReply(row){if(!row.reply)return;const on=!!row.starData;row.reply.hidden=!on;row.reply.dataset.waiting=String(on && !!replyView()?.waiting(row.starData.key));}
+    // A tool bar's ↩ (its line, beside the ☆): shown while the call has a stamped star (its input is final), gold while that call has a reply waiting.
+    function paintCallReply(call){if(!call.reply)return;const on=!!call.star?.key;call.reply.hidden=!on;call.reply.dataset.waiting=String(on && !!replyView()?.waiting(call.star.key));}
     let replyWatch=null;
-    function watchReplies(){if(replyWatch)return;const view=replyView();if(!view)return;replyWatch=view.subscribe(()=>{for(const row of state.rows.values())paintReply(row);});globalThis.addEventListener('pagehide',()=>replyWatch?.());}
+    function watchReplies(){if(replyWatch)return;const view=replyView();if(!view)return;replyWatch=view.subscribe(()=>{for(const row of state.rows.values()){paintReply(row);for(const call of row.calls || [])paintCallReply(call);}});globalThis.addEventListener('pagehide',()=>replyWatch?.());}
     function makeRow(event,epoch) {
       watchReplies();
       const row={node:element('article',undefined,'history-event'),label:element('div',undefined,'event-label'),prose:element('div',undefined,'event-prose'),thinking:[],calls:[],size:0,starData:null};

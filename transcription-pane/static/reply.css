@@ -43,8 +43,9 @@
 .opc-reply-help-list dd { margin: 0 0 8px; }
 /* A reply left open: its ↩ chip at the end of the draft row. */
 .opc-reply-chip { --dr: #8a6fd1; border-style: dashed; }
-/* The ↩ on a message head: lit while that turn has a reply waiting. */
+/* The ↩ on a message head, and in an opened tool bar's top row beside its ☆ (sized as that ☆): lit while that turn has a reply waiting. */
 .m-reply { padding: 4px 8px; font-size: 17px; line-height: 1.25; border-color: transparent; background: transparent; color: var(--faint, #8b93a1); }
 .m-head .m-reply { margin: -5px -6px -5px 0; }
+.m-tool-top .m-reply { padding: 3px 10px; font-size: 16px; }
 .m-reply[hidden] { display: none; }
 .m-reply[data-waiting="true"] { color: #ffd75e; }

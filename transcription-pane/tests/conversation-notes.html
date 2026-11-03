@@ -358,6 +358,15 @@
     rlayer.querySelector('.opc-reply-close').click();await sleep(30);
     check('phone: ✕ closes it, the row and its star as they were '+JSON.stringify({row:rowOf('noted row').outerHTML===rowHtml}),
       !d.querySelector('.opc-reply')&&shownLine(replyOf(rowOf('noted row')))&&w.opcItemStars.isStarred(PK.noted)===wasStarred&&PS.posts.length===beforeReply&&rowOf('noted row').outerHTML===rowHtml);
+    // The ↩ on a tool call: in its opened bar's top row beside the ☆, so the closed bar keeps its line; shown while the call has a stamped star.
+    const rbarCall=barOf(PK.never),callReply=rbarCall?.querySelector('.m-tool-top > .m-reply');
+    check('phone: a tool call\'s ↩ is in its opened bar\'s top row just after its ☆, never in the closed bar '+JSON.stringify({top:!!callReply,shown:!!callReply&&!callReply.hidden,summary:!!rbarCall?.querySelector('summary .m-reply')}),
+      !!callReply&&!callReply.hidden&&!!callReply.previousElementSibling?.classList.contains('m-star')&&!rbarCall.querySelector('summary .m-reply')&&callReply.dataset.waiting==='false');
+    callReply.click();await until(()=>d.querySelector('.opc-reply'),'the call\'s reply view');await sleep(30);
+    const crl=d.querySelector('.opc-reply');
+    check('phone: a tap opens the reply view on that call, named by its tool, over the text box; nothing stored '+JSON.stringify({title:crl.querySelector('.opc-note-title')?.textContent}),
+      /^↩ Replying to the Bash tool call/.test(crl.querySelector('.opc-note-title')?.textContent || '')&&d.activeElement===crl.querySelector('textarea')&&!w.opcReply.waiting(PK.never)&&PS.posts.length===beforeReply);
+    crl.querySelector('.opc-reply-close').click();await sleep(30);
     // ✍️ Short answers with one block (the page's own writer call), the pill takes words, and Send hands the one message to
     // the page's ordinary Send: a durable journal, then exactly one POST to /api/claude/send.
     const damagedChip=d.querySelector('.opc-reply-chip');
@@ -604,6 +613,15 @@
     check('desktop: ✕ closes it, the row and its star as they were '+JSON.stringify({row:drow('noted row').outerHTML===drowHtml}),
       !dlayer()&&!DR.isOpen()&&!!dreply(dnotedRow)&&!dreply(dnotedRow).hidden&&dw.opcItemStars.isStarred(DK.noted)===dWasStarred&&
       DS.posts.length===dpostsReply&&drow('noted row').outerHTML===drowHtml);
+    // The ↩ on a tool bar: on its line after the bar, before its 📝 and ☆, shown while the call has a stamped star; a click opens the reply view on that call.
+    const callD=dcall(DK.never);
+    check('desktop: a tool call\'s ↩ is on its bar\'s line, after the bar and before its ☆, shown while the call has a stamped star '+JSON.stringify({line:!!callD?.line,reply:!!callD?.reply,shown:!!callD?.reply&&!callD.reply.hidden}),
+      !!callD?.reply&&!callD.reply.hidden&&callD.line.firstElementChild===callD.node&&callD.reply.previousElementSibling===callD.node&&callD.line.lastElementChild===callD.starNode&&
+      callD.reply.dataset.waiting==='false'&&!callD.node.contains(callD.reply));
+    callD.reply.click();await sleep(80);
+    check('desktop: a click on it opens the reply view in the page around the frame, on that call, named by its tool; nothing stored '+JSON.stringify({title:dlayer()?.querySelector('.opc-note-title')?.textContent}),
+      !!dlayer()&&!dd.querySelector('.opc-reply')&&/^↩ Replying to the Bash tool call/.test(dlayer().querySelector('.opc-note-title')?.textContent || '')&&DS.posts.length===dpostsReply&&!DR.waiting(DK.never));
+    dlayer().querySelector('.opc-reply-close').click();await sleep(60);
     const deskSeen=inRow(dw,dplain.querySelector('.event-prose'),replyMessage);
     check('desktop: in a real user row the block\'s heading renders as a heading inside the quote '+JSON.stringify(deskSeen),
       deskSeen.heading==='The retry fix'&&deskSeen.first&&deskSeen.larger&&deskSeen.bold&&deskSeen.gap<=8);

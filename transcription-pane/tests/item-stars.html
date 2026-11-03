@@ -212,12 +212,18 @@
      try{
        await api.saveNote(message,'Delete the starred note');await api.saveNote(call,'Delete the retained note');await api.set({key:call},false);
        api.closeList();api.openList({host,scope:'all'});await open(message);await open(call);await open(peer);
-        // ↩ on a saved message, where the page has the reply view (here a stand-in, as this fixture has no reply.js): never on a tool call.
+        // ↩ on a saved message or tool call, where the page has the reply view (here a stand-in, as this fixture has no reply.js).
         const replied=[];w.opcReply={open:spec=>{replied.push(spec);return true;},waiting:key=>key===message};api.closeList();api.openList({host,scope:'all'});await open(message);await open(call);
         const replyOf=key=>menu(key).querySelector('.opc-stars-reply');
-        check(prefix+': a saved message has ↩ Reply in its ⋯, gold while a reply waits, and a tool call has none',!!replyOf(message)&&replyOf(message).dataset.waiting==='true'&&menu(message).firstElementChild===replyOf(message)&&!replyOf(call)&&!item(message).querySelector('.opc-stars-actions > .opc-stars-reply'));
+        check(prefix+': a saved message and a saved tool call each have ↩ Reply first in their ⋯, gold while a reply waits, never beside Note',
+          !!replyOf(message)&&replyOf(message).dataset.waiting==='true'&&menu(message).firstElementChild===replyOf(message)&&!item(message).querySelector('.opc-stars-actions > .opc-stars-reply')&&
+          !!replyOf(call)&&replyOf(call).dataset.waiting==='false'&&menu(call).firstElementChild===replyOf(call)&&/Reply to this tool call/.test(replyOf(call).title)&&/Reply to this message/.test(replyOf(message).title));
         replyOf(message).click();
-        check(prefix+': ↩ opens the reply view on that item with its saved copy in hand '+JSON.stringify({who:replied[0]?.who,speaker:replied[0]?.speaker}),replied.length===1&&replied[0].star.key===message&&!replied[0].star.ref&&typeof replied[0].text==='string'&&replied[0].text.length>0&&typeof replied[0].excerpt==='string');
+        check(prefix+': ↩ opens the reply view on that item with its saved copy in hand '+JSON.stringify({who:replied[0]?.who,speaker:replied[0]?.speaker}),replied.length===1&&replied[0].star.key===message&&!replied[0].star.ref&&typeof replied[0].text==='string'&&replied[0].text.length>0&&typeof replied[0].excerpt==='string'&&replied[0].who!=='call');
+        if(!item(call)?.querySelector('.opc-stars-reply')){api.closeList();api.openList({host,scope:'all'});await open(call);}
+        replyOf(call).click();
+        check(prefix+': on a tool call ↩ opens the reply view on that call: who call, its tool named, its input\'s start as the excerpt, no message text '+JSON.stringify({who:replied[1]?.who,tool:replied[1]?.tool}),
+          replied.length===2&&replied[1].star.key===call&&replied[1].who==='call'&&replied[1].tool==='Read'&&replied[1].text===''&&typeof replied[1].excerpt==='string');
         delete w.opcReply;api.closeList();api.openList({host,scope:'all'});await open(message);await open(call);await open(peer);
         check(prefix+': Delete note is in ⋯ on starred and 📝 entries, never beside Note or on an entry without a note',
           [message,call].every(key=>menu(key).querySelector('.opc-stars-note-delete')&&!item(key).querySelector('.opc-stars-actions > .opc-stars-note-delete')&&

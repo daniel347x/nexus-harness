@@ -895,6 +895,12 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .tool-line { display:flex; align-items:flex-start; gap:2px; }
 .tool-line > .tool-bar { flex:1 1 auto; min-width:0; }
 .tool-star { margin-top:6px; }
+/* ↩ reply to this tool call (reply.js): on its bar's line before the 📝 and ☆, on hover as the ☆ is, a lit one (a reply waiting) always. */
+.tool-reply { flex:none; margin-top:6px; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
+.tool-reply[hidden] { display:none; }
+.tool-line:hover > .tool-reply,.tool-reply:focus-visible,.tool-reply[data-waiting=true] { opacity:1; }
+.tool-reply:hover { background:var(--surface-3); }
+.tool-reply[data-waiting=true] { color:#e8bd58; }
 /* 📝 add a note (item-stars.js noteButton): just before the ★ of a starred message or call with no note yet, so the ★
    column never moves; quiet until hovered, one click opens the Edit Note window. [hidden] must keep hiding it. */
 .opc-item-note-add { flex:none; margin:0; padding:1px 3px; background:none; border:0; border-radius:3px; cursor:pointer; user-select:none; font:inherit; font-size:var(--copy-fs); line-height:1; opacity:.6; }

@@ -205,6 +205,46 @@
     E.open({title:'t',text:'',key:sessionKey,context:{session:sessionKey,title:''},save:saver});const n=writes.length;tap($('.opc-note-write'));await sleep(30);
     check('a session with no messages yet: nothing sent, said so',writes.length===n&&/its conversation has no messages yet/.test(status()));
     E.close();E.configure({sheet:false});
+    // ---- a tool call's note: its input and its output around it in place of the conversation, one block whatever comes back
+    const callKey='item:opencode:ses_w1@msg_3/call_9',callCtx={schemaVersion:1,key:callKey,kind:'call',
+      item:'A tool call: Bash · completed\nSummary: command: pytest -q\n\nInput:\n{"command":"pytest -q"}\n\nOutput:\n12 passed',
+      history:'[USER]\nRun the tests.',historyBoundaries:[],historyBytes:20480,after:'[ASSISTANT]\nAll green.',afterBytes:2048,unavailable:null};
+    context=()=>json(200,callCtx);localStorage.removeItem('opc_note_draft_v1:'+callKey);
+    E.open({title:'📝 Note · 🔧 Bash · completed',text:'',key:callKey,context:{item:callKey,call:true},save:saver});
+    check('a tool call\'s note: ✍️ Short and ✍️ Full, saying they write one block from the call\'s input and output',
+      $('.opc-note-write')?.textContent==='✍️ Short'&&$('.opc-note-write-full')?.textContent==='✍️ Full'&&/the tool call, its input and its output, and answers with one block/.test($('.opc-note-write').title)&&
+      /SHORT blocks/.test($('.opc-note-write').title)&&/FULL blocks/.test($('.opc-note-write-full').title));
+    const c0=writes.length;tap($('.opc-note-write'));await writesReach(c0+1);
+    const cw=writes.at(-1).body;
+    check('✍️ Short on a call posts the call\'s request: its input before it, its output after it, no conversation, exactly one block asked, then short',
+      JSON.stringify({system:cw.system,user:cw.user})===JSON.stringify(E.engine.writerRequest({context:{item:callKey}},callCtx,'',{mode:'short',kind:'call'}))&&
+      cw.system.includes('THIS TIME THE SUBJECT IS A TOOL CALL')&&cw.user.startsWith('===== THE TOOL CALL\'S INPUT')&&cw.user.includes('<output>\n12 passed\n</output>')&&
+      !cw.user.includes('Run the tests.')&&!cw.user.includes('All green.')&&cw.user.includes('===== THIS TIME: ONE BLOCK')&&cw.user.endsWith(NOTE_WRITER_SHORT_REMINDER));
+    check('the status says what went, the call\'s input and output, never a conversation: '+status(),/^Claude is writing a short note \(Opus 5\.5 · medium\) with the call’s input and output, \d+ (KB|bytes) in all/.test(status()));
+    reply(M+'\nRan `pytest -q`: 12 passed.\n'+M+'\nNothing failed.');await sleep(20);
+    check('two blocks back for a call: the sheet holds ONE block, both texts in order, already checked: '+status(),$$('.opc-note-block').length===1&&$$('.opc-note-block input')[0].checked&&
+      $$('.opc-note-block')[0].textContent.includes('12 passed')&&$$('.opc-note-block')[0].textContent.includes('Nothing failed.')&&$('.opc-note-picker-ok').textContent==='OK · 1 of 1'&&
+      /^Claude wrote one short block in \d+ s \(Opus 5\.5 · medium, with the call’s input and output\)/.test(status()));
+    tap($('.opc-note-picker-ok'));
+    check('…OK makes it the note, one block with no --- inside it',box().value==='Ran `pytest -q`: 12 passed.\n\nNothing failed.'&&/The note is now Claude’s short block\./.test(status()));
+    E.close();localStorage.removeItem('opc_note_draft_v1:'+callKey);
+    // The kind comes from the context Claude reads, not the caller's hint: a call's note opened without it writes the call's request too.
+    E.open({title:'t',text:'',key:callKey,context:{item:callKey},save:saver});
+    check('without the hint the buttons say what a message\'s say',!!$('.opc-note-write')&&/the item and its conversation/.test($('.opc-note-write').title));
+    const c1=writes.length;tap($('.opc-note-write-full'));await writesReach(c1+1);
+    check('✍️ Full on a call: the same call request, without the short texts',
+      JSON.stringify({system:writes.at(-1).body.system,user:writes.at(-1).body.user})===JSON.stringify(E.engine.writerRequest({context:{item:callKey}},callCtx,'',{mode:'full',kind:'call'}))&&
+      !writes.at(-1).body.system.includes('SHORT SUMMARIES')&&/^Claude is writing a full note/.test(status()));
+    reply(M+'\nOne.');await sleep(20);tap($('.opc-note-picker-cancel'));E.close();localStorage.removeItem('opc_note_draft_v1:'+callKey);
+    // ---- Dan's own message: the message's request plus its one section, its conversation as ever
+    const userCtx={...ctx,item:'A message from the user:\nShould we ship Friday?'};context=()=>json(200,userCtx);
+    openItem('');const c2=writes.length;tap($('.opc-note-write'));await writesReach(c2+1);
+    check('a note on Dan\'s own message: the message\'s request plus its one section, with its conversation: '+status(),
+      JSON.stringify({system:writes.at(-1).body.system,user:writes.at(-1).body.user})===JSON.stringify(E.engine.writerRequest({context:{item:itemKey}},userCtx,'',{mode:'short',kind:'user'}))&&
+      writes.at(-1).body.system.includes('THIS TIME THE SUBJECT IS DAN\'S OWN MESSAGE')&&writes.at(-1).body.user.includes('<conversation>')&&/with 32 KB of its conversation/.test(status()));
+    reply(M+'\nDan asked whether Friday is too soon.\n'+M+'\nSecond.');await sleep(20);
+    check('…and its blocks come back as a message\'s do, several on the sheet',$$('.opc-note-block').length===2);
+    tap($('.opc-note-picker-cancel'));E.close();context=()=>json(200,ctx);
     globalThis.fetch=realFetch;localStorage.clear();
     check('nothing is left in the page after closing',!document.querySelector('.opc-note-editor')&&!document.body.classList.contains('opc-note-open'));
   } catch(e) { checks.push({name:'exception: '+(e.stack || e.message),passed:false}); }

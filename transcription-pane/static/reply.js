@@ -1,5 +1,7 @@
-/* Reply to an earlier turn: one dedicated view over the whole screen, opened by the ↩ on a message head (m.js, sessions.js through
- * its parent), in the page that holds the text box, so it covers that box and there are never two. Three phases in one window,
+/* Reply to an earlier turn: one dedicated view over the whole screen, opened by the ↩ on a message head or a tool call (m.js, sessions.js
+ * through its parent; a ★ entry's ⋯), in the page that holds the text box, so it covers that box and there are never two. A turn is an
+ * assistant's reply, Dan's own message (one he follows up on: the blocks say what Dan said) or a tool call (exactly one block, written from
+ * its input and output; REPLY_WRITER_KINDS). Three phases in one window,
  * around ONE textarea (the phone's keyboard never drops between them):
  *   1. His instruction: an empty box; the standard Refine (selection, After ---, Undo) with the turn's own conversation as context.
  *   2. The blocks: Claude's sealed note-writer call with the reply prompt, each block opening with a ### heading, short (✍️ Short, the go
@@ -210,7 +212,9 @@
     if (signal.aborted) throw Object.assign(new Error('cancelled'), { userCanceled: true });
     // What could not come is said where he reads it, never cropped silently: why the conversation is missing, a turn over the reader's limit.
     const part = data?.availability === 'oversize' ? ' · only part of this turn could be read: it is over the reader’s limit' : '';
+    // kind: what the turn is (subjectKind: a tool call, Dan's own message or an assistant's), by the row when nothing was read.
     return { history: data?.history || '', historyBoundaries: data?.historyBoundaries, after: data?.after || '', item: data?.item || texts.get(r.key) || '', why,
+      kind: engine().subjectKind(data, r.turn.who === 'call' || r.turn.who === 'user' ? r.turn.who : 'assistant'),
       said: engine().contextSaid(contextOf(r), data) + (why ? ' · ' + why : '') + part };
   }
 
@@ -220,9 +224,12 @@
     else if (error) engine().notify('Reply · ' + turnName(r) + ': ' + text, { error: true, reopen: () => show(r) });
   }
   function turnName(r) {
-    const t = r.turn, who = t.who === 'user' ? 'your message' : (t.speaker || 'the assistant') + '’s reply', when = clock(t.time);
+    const t = r.turn, when = clock(t.time);
+    const who = t.who === 'user' ? 'your message' : t.who === 'call' ? 'the ' + (toolOf(t) ? toolOf(t) + ' ' : '') + 'tool call' : (t.speaker || 'the assistant') + '’s reply';
     return who + (when ? ' · ' + when : '');
   }
+  // A tool call's tool name as stored with its turn ('' for a message, or an older or damaged record).
+  const toolOf = t => typeof t.tool === 'string' ? t.tool : '';
 
   // @beacon[
   //   id=opc-pane@replyRefine,
@@ -244,7 +251,7 @@
     jobs.set(id, { controller, mode }); paint();
     try {
       say(r, 'Refining… reading the turn’s conversation');
-      const turn = await readTurn(r, settings, signal), block = core.replyContext({ turn: turn.item, after: turn.after, summary: target.summary || '' });
+      const turn = await readTurn(r, settings, signal), block = core.replyContext({ turn: turn.item, after: turn.after, summary: target.summary || '', call: turn.kind === 'call' });
       say(r, 'Refining… ' + turn.said);
       const request = core.buildRequest({ transcription, parts: E.refineParts(), history: turn.history, historyBoundaries: turn.historyBoundaries, dictionaryTerms: E.dictionary(),
         draftBefore: usingSelection ? original.slice(0, start) : '', draftAfter: usingSelection ? original.slice(end) : '', between: block.between });
@@ -284,14 +291,15 @@
   }
 
   // The blocks' request: the note writer's one composer in the reply's words, the whole turn as the subject, his instruction as the
-  // existing text, short or full (mode; full is the reply's request as it always was).
-  const blocksRequest = (key, turn, asked, mode) => engine().writerRequest({ context: { item: key } }, turn, asked,
-    { addition: REPLY_WRITER_SYSTEM_ADDITION, item: REPLY_WRITER_ITEM_PREAMBLE, task: REPLY_WRITER_TASK, rules: REPLY_WRITER_RULES, mode });
+  // existing text, short or full (mode; full is the reply's request as it always was), for the turn's kind (Dan's own message, or a
+  // tool call: REPLY_WRITER_KINDS; an assistant's reply, or none, as always).
+  const blocksRequest = (key, turn, asked, mode, kind) => engine().writerRequest({ context: { item: key } }, turn, asked,
+    { addition: REPLY_WRITER_SYSTEM_ADDITION, item: REPLY_WRITER_ITEM_PREAMBLE, task: REPLY_WRITER_TASK, rules: REPLY_WRITER_RULES, mode, kind, kinds: REPLY_WRITER_KINDS });
   // @beacon[
   //   id=opc-pane@replyWriteBlocks,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Phase 2: Claude writes the blocks, short (✍️ Short, the go button, which RA&B and Ctrl/⌘+Enter also start: each block's summary about a quarter of what it summarizes, the topic and the one fact that places it) or full (✍️ Full beside it: the reply's prompt as it always was), the note writer's sealed subscription call (POST /api/note-writer, no server change) with its request built by blocksRequest, note-editor.js writerRequest in the reply's words (REPLY_WRITER_SYSTEM_ADDITION, REPLY_WRITER_TASK, REPLY_WRITER_RULES, which ask for a ### heading on the first line of every block and, block by block, a draft of his own words after a REPLY_DRAFT_MARK line wherever his instruction makes clear what he wants to ask; short mode adds NOTE_WRITER_SHORT_* and nothing else): the turn's conversation, the whole turn (REPLY_WRITER_ITEM_PREAMBLE: never the note's crop), what followed, his instruction as the existing text (blank: one block per topic, no drafts), this device's model and thinking. parseBlocks splits the blocks, then splitDraft each summary from its draft, so a draft never reaches the quote; a block left with no summary drops out. The go button reads Stop Claude meanwhile, whichever mode was tapped (✍️ Full gives way, so the phone's row is no wider than before; Ctrl/⌘+Enter stops it too), the status line names the mode, and the box stays editable, so the keyboard stays up: words said meanwhile are kept (addPills, against the instruction that went); closing the view stops it. One block goes straight to its pill, several to the checkbox sheet (showPicker, with each draft quietly under its block). A failure says why, plainly at a size limit, and keeps his instruction.,
+  //   comment=Phase 2: Claude writes the blocks, short (✍️ Short, the go button, which RA&B and Ctrl/⌘+Enter also start: each block's summary about a quarter of what it summarizes, the topic and the one fact that places it) or full (✍️ Full beside it: the reply's prompt as it always was), the note writer's sealed subscription call (POST /api/note-writer, no server change) with its request built by blocksRequest, note-editor.js writerRequest in the reply's words (REPLY_WRITER_SYSTEM_ADDITION, REPLY_WRITER_TASK, REPLY_WRITER_RULES, which ask for a ### heading on the first line of every block and, block by block, a draft of his own words after a REPLY_DRAFT_MARK line wherever his instruction makes clear what he wants to ask; short mode adds NOTE_WRITER_SHORT_* and nothing else): the turn's conversation, the whole turn (REPLY_WRITER_ITEM_PREAMBLE: never the note's crop), what followed, his instruction as the existing text (blank: one block per topic, no drafts), this device's model and thinking. The turn's kind (readTurn's, from the context read) adds its REPLY_WRITER_KINDS form: Dan following up on his own message (the blocks say what Dan said); a tool call as exactly one block, its input and output in the places of the conversation before and after (no conversation goes, and the status line says so), several blocks coming back joined into one (summaries, then drafts, each in order). parseBlocks splits the blocks, then splitDraft each summary from its draft, so a draft never reaches the quote; a block left with no summary drops out. The go button reads Stop Claude meanwhile, whichever mode was tapped (✍️ Full gives way, so the phone's row is no wider than before; Ctrl/⌘+Enter stops it too), the status line names the mode, and the box stays editable, so the keyboard stays up: words said meanwhile are kept (addPills, against the instruction that went); closing the view stops it. One block goes straight to its pill, several to the checkbox sheet (showPicker, with each draft quietly under its block). A failure says why, plainly at a size limit, and keeps his instruction.,
   // ]
   async function writeBlocks(r, mode = 'short') {
     if (view.writing) { view.writing.abort(); return 'cancelled'; }
@@ -300,21 +308,26 @@
     mode = mode === 'full' ? 'full' : 'short';
     const E = engine(), settings = E.writerSettings(), label = E.writerLabel(settings), controller = new AbortController(), { signal } = controller, started = Date.now(), release = E.holdAwake();
     view.writing = controller; save(r); paint();
+    // A tool call is one block, written from its input and output alone (the status line says so); anything else as ever.
+    const what = () => mode + (r.turn.who === 'call' ? ' block' : ' blocks');
     try {
-      say(r, 'Claude is writing ' + mode + ' blocks (' + label + ')… reading the turn’s conversation');
+      say(r, 'Claude is writing ' + (r.turn.who === 'call' ? 'a ' + what() + ' (' + label + ')… reading the call' : what() + ' (' + label + ')… reading the turn’s conversation'));
       const turn = await readTurn(r, E.refineSettings(), signal);
       if (!turn.item.trim()) { say(r, 'Claude can’t write the blocks: the turn could not be read' + (turn.why ? ' (' + turn.why + ')' : '') + '. Nothing was sent; your words are kept.', true); return 'refused'; }
-      const asked = r.instruction.text, request = blocksRequest(r.key, turn, asked, mode);
+      const asked = r.instruction.text, call = turn.kind === 'call', request = blocksRequest(r.key, turn, asked, mode, turn.kind);
       view.lastWrite = request;  // for checks: exactly what went
-      say(r, 'Claude is writing ' + mode + ' blocks (' + label + ') ' + turn.said + ', ' + E.sizeSaid(E.utf8Size(request.system) + E.utf8Size(request.user)) + ' in all… it usually takes under a minute.');
+      say(r, 'Claude is writing ' + (call ? 'a ' + mode + ' block (' + label + ') ' + E.callSaid(turn) : mode + ' blocks (' + label + ') ' + turn.said) + ', ' +
+        E.sizeSaid(E.utf8Size(request.system) + E.utf8Size(request.user)) + ' in all… it usually takes under a minute.');
       const body = JSON.stringify({ schemaVersion: 1, system: request.system, user: request.user, model: settings.model, effort: settings.thinking });
       if (E.utf8Size(body) > WRITER_LIMIT) throw new Error('the turn and its conversation come to ' + E.sizeSaid(E.utf8Size(body)) + ', over the 8 MiB one call can take; choose Budgeted history in the Refine settings');
       const response = await fetch('/api/note-writer', { method: 'POST', cache: 'no-store', credentials: 'same-origin', signal, headers: { 'Content-Type': 'application/json' }, body });
       let reply = null;
       try { reply = await response.json(); } catch (_) { reply = null; }
       if (!response.ok || reply?.schemaVersion !== 1 || typeof reply.text !== 'string') throw new Error(reply?.error || (response.status === 404 ? 'this pane server is older (restart it with start.sh restart)' : 'HTTP ' + response.status));
-      const blocks = E.parseBlocks(reply.text).map(splitDraft).filter(b => b.summary.trim());
+      let blocks = E.parseBlocks(reply.text).map(splitDraft).filter(b => b.summary.trim());
       if (!blocks.length) throw new Error('Claude answered with no text');
+      // A tool call is one block, whatever came back: the summaries in order, and any drafts of his words in order (never a summary in a draft).
+      if (call && blocks.length > 1) blocks = [{ summary: blocks.map(b => b.summary).join('\n\n'), draft: blocks.map(b => b.draft).filter(Boolean).join('\n\n') }];
       const seconds = Math.max(1, Math.round((Date.now() - started) / 1000));
       if (view?.reply !== r) return 'closed';
       view.writing = null;
@@ -376,15 +389,16 @@
   //   id=opc-pane@replySection,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One pill as the Manager reads it: a universal header saying this replies to an earlier message and not the latest one, naming the turn (whose, when, in this conversation or which other one, how it began, its permanent item key), the block quoted as the summary of what is being replied to, its ### heading line inside the quote (a heading in a blockquote renders on both conversation views and reads plainly raw; a block with none is quoted as it stands), then a User says heading with his words. Sections are joined by --- lines into one message. The selected Manager decides this conversation or another (host.target's session against the turn's own).,
+  //   comment=One pill as the Manager reads it: a universal header saying this replies to an earlier message (a tool call: an earlier tool call) and not the latest one, naming the turn (whose, when, in this conversation or which other one, how it began, its permanent item key; Dan's own message is one he follows up on, a tool call is named with its tool), the block quoted as the summary of what is being replied to (for Dan's own message, what he is following up on), its ### heading line inside the quote (a heading in a blockquote renders on both conversation views and reads plainly raw; a block with none is quoted as it stands), then a User says heading with his words. Sections are joined by --- lines into one message. The selected Manager decides this conversation or another (host.target's session against the turn's own).,
   // ]
   function section(r, pill, target) {
-    const t = r.turn, own = !!target?.session && t.session === target.session, when = clock(t.time);
-    const who = t.who === 'user' ? 'my message' : own ? 'your reply' : 'the reply from ' + (t.speaker || 'the assistant');
+    const t = r.turn, own = !!target?.session && t.session === target.session, when = clock(t.time), call = t.who === 'call', mine = t.who === 'user';
+    const tool = toolOf(t) ? '`' + toolOf(t) + '` ' : '', from = t.speaker || 'the assistant';
+    const who = mine ? 'my message' : call ? (own ? 'your ' + tool + 'tool call' : 'the ' + tool + 'tool call from ' + from) : own ? 'your reply' : 'the reply from ' + from;
     const where = own ? 'in this conversation' : 'in another conversation' + (t.title ? ', “' + t.title + '”' : '') + ' (session `' + t.session.replace(/^(claude|opencode):/, '') + '`)';
-    const lines = ['**↩ REPLY TO AN EARLIER MESSAGE.** This answers ' + who + (when ? ' of ' + when : '') + ' ' + where + ', not your latest message.'];
-    if (t.excerpt) lines.push('It began: “' + t.excerpt + '”');
-    lines.push('Turn id: `' + r.key + '`', '', '**Summary of what I am replying to:**', '', quoted(pill.summary), '', '**User says:**', '', pill.text.trim());
+    const lines = ['**↩ REPLY TO AN EARLIER ' + (call ? 'TOOL CALL' : 'MESSAGE') + '.** This ' + (mine ? 'follows up on ' : 'answers ') + who + (when ? ' of ' + when : '') + ' ' + where + ', not your latest message.'];
+    if (t.excerpt) lines.push((call ? 'Its input began: “' : 'It began: “') + t.excerpt + '”');
+    lines.push('Turn id: `' + r.key + '`', '', '**Summary of what I am ' + (mine ? 'following up on' : 'replying to') + ':**', '', quoted(pill.summary), '', '**User says:**', '', pill.text.trim());
     return lines.join('\n');
   }
   // @beacon[
@@ -460,11 +474,11 @@
   const TIPS = {
     instruction: {
       title: 'Asking for summary blocks',
-      lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from, short (✍️ Short) or full (✍️ Full). If you also say what you want to ask, Claude drafts your words for the block they belong to.',
+      lead: 'Say what you are replying to in this turn, or leave the box empty. Claude then writes summary blocks for you to choose from, short (✍️ Short) or full (✍️ Full); a tool call gets exactly one. If you also say what you want to ask, Claude drafts your words for the block they belong to.',
       refine: 'Clean up the instruction you will give Claude, the agent that writes the summary blocks: a hint about which topics to summarize, any other direction, and what you want to ask if you say it here. This only tidies your words; nothing goes to that agent until ✍️ Short or ✍️ Full. It cleans up the selection, or the whole text, with your Refine settings; the turn and its conversation go as context.',
       after: 'Clean up only the part of your instruction after the last --- line (or the selection); the text above it stays as it is. Nothing goes to the agent that writes the blocks until ✍️ Short or ✍️ Full.',
       chain: 'Refine and Blocks in one tap: cleans up your instruction as After --- does, then asks Claude for short blocks, as ✍️ Short does (for full ones say “full summary” in your instruction, or Refine, then ✍️ Full). With an empty box there is nothing to clean up: use ✍️ Short or ✍️ Full.',
-      go: () => 'Ask Claude to write one or more SHORT summary blocks of this turn, for you to choose from and reply to: each one the topic and the one fact that places it, about a quarter of what it summarizes (✍️ Full keeps the detail). Leave the box empty for one block per topic, or give a hint about which topics you want, or other instructions. Where you also say what you want to ask, Claude drafts your words for that block, for you to read and edit; where that isn’t clear, its box stays empty. Claude reads the turn and writes the blocks, on your subscription.',
+      go: () => 'Ask Claude to write one or more SHORT summary blocks of this turn (exactly one for a tool call), for you to choose from and reply to: each one the topic and the one fact that places it, about a quarter of what it summarizes (✍️ Full keeps the detail). Leave the box empty for one block per topic, or give a hint about which topics you want, or other instructions. Where you also say what you want to ask, Claude drafts your words for that block, for you to read and edit; where that isn’t clear, its box stays empty. Claude reads the turn and writes the blocks, on your subscription.',
       full: 'The same as ✍️ Short, with FULL summary blocks: each one keeps the detail, names, numbers and next steps, as long as its topic needs. Leave the box empty for one block per topic, or give a hint or other instructions; your words are drafted as ✍️ Short drafts them. On your subscription.',
     },
     pill: {
@@ -543,7 +557,8 @@
     if (view.strip) { view.strip.hidden = !r.pills.length; view.message.lead.hidden = !pill; }
     if (view.shown !== target) {
       view.shown = target; view.box.value = target.text;
-      view.box.placeholder = pill ? 'What do you want to say about this?' : 'What are you replying to, and what do you want to ask? A few words, or leave it blank for one block per topic.';
+      view.box.placeholder = pill ? 'What do you want to say about this?' : r.turn.who === 'call' ? 'What do you want to ask about this call? A few words, or leave it blank: it is one block either way.'
+        : 'What are you replying to, and what do you want to ask? A few words, or leave it blank for one block per topic.';
       place(target);
       if (pill) engine().drawBlock(view.summary, pill.summary);
       if (config.sheet) view.message.top();  // the phone reads the block first, then the message under it
@@ -578,14 +593,15 @@
   //   id=opc-pane@opcReply.open,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box, and the message he is answering stays in view (note-editor.js messageView: the row's own text, or one read of its own after a reload): beside the box on the desktop, above it on the phone, with ⤢ for a larger view and the block's summary at the head of the same scroller. text: the message; excerpt: what names a turn with no text in hand (a ★ entry still loading). The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is ✍️ Short (Stop Claude while either mode writes) or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
+  //   comment=Opens the reply view on one turn ({star:{key,ref}, who, speaker, time, title, text}, the row's stamped star: no star needed in the store, none left; who is user, assistant or call, a tool call naming its tool, its excerpt the bar's preview or its input's start): that turn's reply with its pills, else an empty one, so a turn can be replied to as often as he likes. The whole visible screen on the phone (configure sheet: the Edit Note window's layout, above the keyboard), a large panel over the whole editor page on the desktop; either way it covers the text box, and the message he is answering stays in view (note-editor.js messageView: the row's own text, or one read of its own after a reload): beside the box on the desktop, above it on the phone, with ⤢ for a larger view and the block's summary at the head of the same scroller. text: the message; excerpt: what names a turn with no text in hand (a ★ entry still loading). The box takes focus inside the tap. ✕ or Escape close it keeping what is there (an empty reply leaves nothing behind), and the desktop's main box gets the focus back with its draft and caret as they were; Ctrl/⌘+Enter is ✍️ Short (Stop Claude while either mode writes) or Send, Alt+R Refine, and while the view is open the page's other Send shortcuts are its go action too (opcReply.shortcut, app.js wire).,
   // ]
-  function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '' } = {}) {
+  function open({ star, who = 'assistant', speaker = '', time = null, title = '', text = '', excerpt = '', tool = '' } = {}) {
     if (typeof star?.key !== 'string' || !star.key.startsWith('item:') || !document.body || !globalThis.opcNoteEditor?.engine) return false;
     load(); sync();
     const session = star.key.slice(5, star.key.lastIndexOf('@'));
     let r = replies.get(star.key);
-    if (!r) r = { schemaVersion: 1, key: star.key, ref: star.ref || null, turn: { who, speaker, time, title, session, excerpt: String(text || excerpt).replace(/\s+/g, ' ').trim().slice(0, EXCERPT) }, instruction: blank(), pills: [], active: null, at: Date.now() };
+    if (!r) r = { schemaVersion: 1, key: star.key, ref: star.ref || null, turn: { who, speaker, time, title, session, excerpt: String(text || excerpt).replace(/\s+/g, ' ').trim().slice(0, EXCERPT),
+      ...(who === 'call' && typeof tool === 'string' && tool ? { tool } : {}) }, instruction: blank(), pills: [], active: null, at: Date.now() };
     if (star.ref) r.ref = star.ref;
     if (typeof text === 'string' && text) texts.set(star.key, text);
     return show(r);

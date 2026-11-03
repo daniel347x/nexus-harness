@@ -150,12 +150,12 @@
   //   id=opc-pane@replyRefineContext,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The reply view's request blocks for buildRequest, the STANDARD Refine with the standard draft wrappers (no `wrappers`): `between` = THE TURN (stable, cached with the history before it), CHAT AFTER IT, then REPLY MODE: with no summary (Phase 1) the text is an instruction to the block writer; with a summary (Phase 3) it is what Dan says about that block, the summary read-only in its own tags. Fixed wrappers from refine-defaults.js, so saved prompt overrides keep working.,
+  //   comment=The reply view's request blocks for buildRequest, the STANDARD Refine with the standard draft wrappers (no `wrappers`): `between` = THE TURN (stable, cached with the history before it; call: a tool call's form, REPLY_TURN_CALL_PREAMBLE, which says it holds a name, status, input and output), CHAT AFTER IT, then REPLY MODE: with no summary (Phase 1) the text is an instruction to the block writer; with a summary (Phase 3) it is what Dan says about that block, the summary read-only in its own tags. Fixed wrappers from refine-defaults.js, so saved prompt overrides keep working.,
   // ]
-  function replyContext({ turn = '', after = '', summary = '' } = {}) {
+  function replyContext({ turn = '', after = '', summary = '', call = false } = {}) {
     turn = String(turn || ''); after = String(after || ''); summary = String(summary || '');
     const between = [];
-    if (turn.trim()) between.push({ text: substitute(REPLY_TURN_PREAMBLE, { '{{turn}}': turn }), stable: true });
+    if (turn.trim()) between.push({ text: substitute(call === true ? REPLY_TURN_CALL_PREAMBLE : REPLY_TURN_PREAMBLE, { '{{turn}}': turn }), stable: true });
     if (after.trim()) between.push({ text: substitute(REPLY_AFTER_TURN_PREAMBLE, { '{{chat_after}}': after }) });
     between.push({ text: summary.trim() ? substitute(REPLY_MODE_MESSAGE, { '{{summary}}': summary }) : REPLY_MODE_INSTRUCTION });
     return { between };
