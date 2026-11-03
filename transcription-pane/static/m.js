@@ -1766,9 +1766,11 @@ const phoneManager = (() => {
   function paintReply(row) {
     if (!row?.reply) return;
     const key=row.event?.star?.key, on=!!(row.head && key), waiting=String(on && opcReply.waiting(key)), end=on && row.event?.kind === 'assistant';
+    const was=row.replyEnd ? !row.replyEnd.hidden : false;
     row.reply.hidden=!on; row.reply.dataset.waiting=waiting;
-    if (row.replyEnd) { row.replyEnd.hidden=!end; row.replyEnd.dataset.waiting=waiting; }
-    placeReadEnd(row);
+    if (row.replyEnd) { row.replyEnd.hidden=!end; if (row.replyEnd.dataset.waiting !== waiting) row.replyEnd.dataset.waiting=waiting; }
+    // The room moves only when this control's own state changed (or a re-render dropped it): never on every poll.
+    if (row.replyEnd && (was !== end || !row.readRoom?.isConnected)) placeReadEnd(row);
     for (const call of row.calls?.values() || []) paintCallReply(call);
   }
   // A tool bar's ↩ shows while the call has a stamped star (its input is final, as its ☆), gold while it has a reply waiting.

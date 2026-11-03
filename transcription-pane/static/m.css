@@ -242,7 +242,7 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
    glyphs stay inside the line, so no line moves and the reply is no taller. 48 px wide targets, a line and 12 px tall, the
    lower 12 px lent by the row's padding. */
 .m-read-room { display: inline-block; width: 38px; height: 0; -webkit-user-select: none; user-select: none; }
-.m-read-room[data-reply="true"][data-read="true"]:not(.m-read-block) { width: 58px; }
+.m-read-room[data-reply="true"]:not(.m-read-block) { width: 58px; }
 .m-read-room.m-read-block { display: block; width: auto; height: 1.45em; }
 .m-prose > :has(+ .m-read-room:last-child) { margin-bottom: 0; }
 :is(.m-prose, .m-prose *):has(> .m-read-room) { position: relative; }

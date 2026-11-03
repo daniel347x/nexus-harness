@@ -924,7 +924,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
    too): their glyph boxes are taller than the line, but the visible glyphs stay inside the line, so no line moves and the
    reply is no taller. Shown, hidden and hovered as the ●. */
 .event-read-room { display:inline-block; width:30px; height:0; user-select:none; }
-.event-read-room[data-reply=true][data-read=true]:not(.event-read-block) { width:42px; }
+.event-read-room[data-reply=true]:not(.event-read-block) { width:42px; }
 .event-read-room.event-read-block { display:block; width:auto; height:1.45em; }
 .event-prose > :has(+ .event-read-room:last-child),.event-prose > .code-wrap:has(+ .event-read-room:last-child) > pre { margin-bottom:0; }
 :is(.event-prose,.event-prose *):has(> .event-read-room) { position:relative; }

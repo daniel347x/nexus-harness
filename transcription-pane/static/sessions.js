@@ -5617,9 +5617,11 @@
     // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
     function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
     function paintReply(row){if(!row.reply)return;const on=!!row.starData,waiting=String(on && !!replyView()?.waiting(row.starData.key));
+      const end=on && row.speakEvent?.kind==='assistant',was=row.replyEnd?!row.replyEnd.hidden:false;
       row.reply.hidden=!on;row.reply.dataset.waiting=waiting;
-      if(row.replyEnd){row.replyEnd.hidden=!(on && row.speakEvent?.kind==='assistant');row.replyEnd.dataset.waiting=waiting;}
-      placeReadEnd(row);}
+      if(row.replyEnd){row.replyEnd.hidden=!end;if(row.replyEnd.dataset.waiting!==waiting)row.replyEnd.dataset.waiting=waiting;}
+      // The room moves only when this control's own visibility changed (or a re-render replaced it), never on every poll.
+      if(row.replyEnd && (was!==end || !row.readRoom?.isConnected))placeReadEnd(row);}
     // The head's ↩ and its twin at the reply's end open the view on the same stamped turn: one path for both.
     function openRowReply(row){const e=row.speakEvent;if(!row.starData)return;replyView()?.open({star:row.starData,who:e?.kind==='user'?'user':'assistant',speaker:row.role.textContent,time:e?.time,title:state.session?.title || '',text:row.copySource || ''});}
     // A tool bar's ↩ (its line, beside the ☆): shown while the call has a stamped star (its input is final), gold while that call has a reply waiting.
