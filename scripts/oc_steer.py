@@ -725,12 +725,14 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 #   role=record_steer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Record an already delivered steer under the worker socket or program; the Workflowy client recovers only this capture under its invocation key and never resends the steer.,
+#   comment=Record an already delivered steer under the worker socket or program; name/body overrides carry oc_ask's 💬 Q&A record. The Workflowy client recovers only this capture under its invocation key and never resends the steer.,
 # ]
 async def record_steer(program: str, short: str, row: dict | None, sid: str, message: str, status: str,
-                       delivered: str, *, worker_socket: str | None = None, is_worker: bool = False) -> str:
+                       delivered: str, *, worker_socket: str | None = None, is_worker: bool = False,
+                       name: str | None = None, body: str | None = None) -> str:
     """Capture the steer as an AP. Conductor steer → program root, `for -NNN`.
     Worker steer → beside the worker's socket when known (`for worker [ap:X]`), else the root (`for worker ‹sid›`).
+    `name`/`body` replace the composed title and note (oc_ask's `💬 Q&A · …`, question and answer).
     Returns the tool's reply text (JSON). Delivery is outside this record-only recovery path."""
     if is_worker:
         for_whom = f"for worker {worker_socket}" if worker_socket else f"for worker {sid[:12]}"
@@ -740,8 +742,8 @@ async def record_steer(program: str, short: str, row: dict | None, sid: str, mes
         for_whom = f"for -{int(row.get('number') or 0):03d}" if row else f"for {sid[:12]}"
         parent = program
         kind = "steer to the Conductor"
-    name = f"📨 Steer · {short} · {for_whom} · {today()}"
-    body = (
+    name = name or f"📨 Steer · {short} · {for_whom} · {today()}"
+    body = body or (
         f"# {name}\n\n"
         f"*Relayed by oc_steer.py · {kind} · session `{sid}` · status at send: **{status}** · {delivered}*\n\n"
         f"{message}\n"
