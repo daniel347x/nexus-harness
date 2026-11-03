@@ -193,11 +193,15 @@ protocol question, never a fixture edit; the fixture is never regenerated.
 | Witness alive, identity holds | **Adopted:** the same PID, UUID, generation, account, binding and snapshots. The record stays as committed; `owner` returns to `host` and `state` is restored. Never `launch` or `resume_snapshot`. |
 | Witness gone, UUID lock free | The same session object with exit already known: the normal loop parses to end of file and exit runs the normal path into the classifier. The code is `exit_code: null, exit_code_unknown: true`. A reused PID counts as gone and is never touched. |
 | No `channels` (pipes, or from before channels) | Today's reconstruction, then the classifier once exit is proved. Reported as pipe, interrupted, never adopted. A Manager on pipes gets no automatic continue. |
-| Unknown `channels`, identity mismatch or an exception, witness alive | `ownership_unknown` and one `adoption_failed` escalation naming the reason and PID. **Nothing else is written:** no gap row, receipt change or cleared marker, no signal, no second writer. The host always starts. |
-| Session row is invalid UTF-8/JSON, or JSON but not an object | Its bytes stay untouched and the row is omitted from inventories. The host starts and names the UUID once in an escalation to Dan and `health.warm.uncertain`; exact lookup and launch on that UUID still raise. Repairing the row lets a compatible host adopt its live child. No substitute session record is saved. |
+| Unknown `channels`, identity mismatch or an exception, witness alive | `ownership_unknown` and one `adoption_failed` escalation naming the reason and PID. **Nothing else is written:** no gap row, receipt change or cleared marker, no signal, no second writer. This adoption failure is isolated from other sessions. |
+| Session row is invalid UTF-8/JSON, or JSON but not an object | Its bytes stay untouched and the row is omitted from inventories. Reconstruction names the UUID once in an escalation to Dan and `health.warm.uncertain`; exact lookup and launch on that UUID still raise. Repairing the row lets a compatible host adopt its live child. No substitute session record is saved. |
 | Witness gone, UUID lock held | The same, until the orphan recheck finds the lock free and takes the ended path. |
 | Witness gone, lock free, raw missing or shorter than its stream end, or a protocol this host cannot read | `protocol_attention` and the reconcile route: escalated, never an empty-history genesis, never a blind replay. |
 | Frozen by an observer retirement (`observation_transition` set, `/proc` state `T`) | Stays out of `host.sessions` for `recover_frozen_retirements`, then the ended path once it exits. Set but not frozen: the transition is cleared, its rows stay as evidence, and it is adopted. |
+
+An undecodable row is not isolated from every later consumer: retained observer-retirement state for
+that UUID can still stop startup, a lagging derived-row set can stop backfill, and the guarded
+restart's native-absence proof cannot see its omitted child.
 
 **By hand.** A process no host can read does not end by itself: a FIFO child never gets EOF, so an
 idle one sits, a busy one runs to its next hook (one hour, then a tool error) or permission (no
@@ -242,8 +246,9 @@ route, never `/proc`. Nothing here sends user input, an interrupt, `end_session`
 host changed: an adopted Manager keeps its process, turn, account, flags, subagents and context helper,
 its running tool carries on, and an open Manager turn never holds a restart.
 
-Health `warm` is `{adopted, ended, pipe, uncertain}`, lists of `cc-` IDs for this start, each generation
-in one list and moved if it later ends.
+Health `warm` is `{adopted, ended, pipe, uncertain}`, lists of `cc-` IDs found at reconstruction for
+this start. It is not a live exit inventory: a process that later exits can remain in `adopted`.
+Use its exact `state` and process witness for current ownership and exit facts.
 
 ## Exact local client contract (protocol version 1)
 
