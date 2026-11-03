@@ -1,8 +1,8 @@
-"""Thin durable intent receipts around native Credential.activate, NOT an account selector.
+"""Durable caller receipts around the shared native ChatGPT switch-and-prove operation.
 
 Only GET /api/integration supplies current selection truth. One caller ID attempts at most
-one fixed OpenAI activation. Reads/reloads/repeated POSTs never replay it. Native has no CAS:
-external CLI changes can race an activation and are disclosed by fresh public readback.
+one switch-and-prove attempt (including its verified switch-back on failure). Reads/reloads/
+repeated POSTs never replay it. Native has no CAS: external native changes remain non-atomic.
 """
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import time
 from urllib.parse import quote
 
 import chatgpt_accounts
+from chatgpt_readiness import ChatGptReadiness
 from claude_reader import ReaderError
 
 PENDING = ('pending', 'attempting')
@@ -34,17 +35,18 @@ def _activate(credential_id):
 #   id=opc-pane@ChatGptSwitch,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Journals immutable GPT switch intents before one native Credential.activate; exact saved OpenAI preflight and public active readback with read-only recovery after lost replies or pane restart. No host restart fleet halt quota gate or automatic replay; external CLI races are not atomically excluded.,
+#   comment=Journals immutable GPT switch intents around shared catalog/exact-model readiness and verified switch-back; confirmed means OK not selection-only. Lost replies/restarts read receipts without replay; no host restart fleet halt or quota gate and native external races remain non-atomic.,
 # ]
 class ChatGptSwitch:
-    """Native OpenAI selection adapter; SQLite holds historical receipts, never active truth."""
+    """Native switch-and-prove adapter; SQLite holds historical receipts, never active truth."""
 
     def __init__(self, *, state_path=None, get=None, activate=None, inventory=None,
-                 clock=time.time, start=None):
+                 clock=time.time, start=None, verify=None):
         self.state_path = Path(state_path) if state_path else (
             chatgpt_accounts.state_dir() / 'transcription-pane/chatgpt-switch.sqlite3')
         self.get, self.activate, self.inventory = get, activate or _activate, inventory
         self.clock = clock
+        self.verify = verify
         self.start = start or (lambda work: threading.Thread(target=work, name='gpt-selection', daemon=True).start())
 
     def _inventory(self):
@@ -170,40 +172,20 @@ class ChatGptSwitch:
 
     def _execute(self, receipt, fd):
         try:
-            native = self._inventory()  # fresh saved-provider resolution immediately before mutation
-            active = native['active']
-            row = next((r for r in native['accounts'] if r['id'] == receipt['credentialId']), None)
-            if not native['available'] or row is None:
-                self._finish(receipt, 'failed', native.get('error') or 'That credential is no longer a saved OpenAI connection; nothing was selected.', active)
-                return
-            receipt['label'] = row['label']
-            if active['known'] and active['credential_id'] == receipt['credentialId']:
-                self._finish(receipt, 'confirmed', 'The requested saved login is already active; no activation was needed.', active)
-                return
-            expected = receipt['expectedActiveCredentialId']
-            if expected is not None and active['known'] and active['credential_id'] != expected:
-                self._finish(receipt, 'conflict', 'The active OpenAI login changed since this view. No activation was attempted; review the current login and deliberately Switch again.', active)
-                return
-            receipt.update(phase='attempting', attempted=True, fromCredentialId=active.get('credential_id'),
-                           updatedAt=self.clock(), detail='Native selection attempted; checking the actual active login…')
-            with self._db() as db:
-                self._save(db, receipt)  # durable BEFORE the one native mutation
-            problem = None
-            try:
-                self.activate(receipt['credentialId'])
-            except Exception as error:
-                # Do not publish arbitrary transport bodies/headers (which can contain secrets).
-                problem = 'Native OpenAI activation failed (' + chatgpt_accounts._error_name(error) + ')'
+            def attempting(previous, label):
+                receipt.update(phase='attempting', attempted=True, label=label,
+                               fromCredentialId=previous['credential_id'], updatedAt=self.clock(),
+                               detail='Selecting the login, waiting for catalogs and its exact-model OK…')
+                with self._db() as db:
+                    self._save(db, receipt)  # durable BEFORE the native mutation, not just its receipt
+
+            checker = ChatGptReadiness(inventory=self._inventory if self.inventory or self.get else None,
+                                       activate=self.activate, verify=self.verify)
+            result = checker.use(receipt['credentialId'], expected_active_id=receipt['expectedActiveCredentialId'],
+                                 before_activate=attempting)
             after = self._inventory()['active']
-            if after['known'] and after['credential_id'] == receipt['credentialId']:
-                self._finish(receipt, 'confirmed', 'Public OpenCode readback confirmed this login. New requests use it; captured in-flight requests keep their old login.', after,
-                             nativeProblem=problem)
-            elif after['known']:
-                self._finish(receipt, 'failed' if problem else 'changed',
-                             (problem + '. ' if problem else '') + 'Public readback shows a different active login; the selection was not confirmed. An external CLI selection can race this operation.', after)
-            else:
-                self._finish(receipt, 'uncertain', (problem + '. ' if problem else '') +
-                             'Active readback unavailable: ' + after['detail'] + '. Nothing will be replayed; read the current login before a new deliberate Switch.', after)
+            self._finish(receipt, result['phase'], result['detail'], after,
+                         **{k: v for k, v in result.items() if k not in ('phase', 'detail', 'activeAtFinish')})
         except Exception as error:
             self._finish(receipt, 'uncertain' if receipt.get('attempted') else 'failed',
                          'Native selection could not be reconciled (' + chatgpt_accounts._error_name(error) + '); no automatic replay.')

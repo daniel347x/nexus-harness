@@ -99,11 +99,17 @@ class Rig:
         self.native = Native(self.registry)
         self.now = 1000.0
         self.jobs = []
+        self.proofs = []
         self.switch = self.new()
+
+    def verify(self, key):
+        self.proofs.append(key)
+        return {'credential_id': key, 'locations': ['/tmp'], 'probed': True, 'answer': 'OK'}
 
     def new(self, **overrides):
         fields = dict(state_path=self.path, get=self.native.get, activate=self.native.activate,
-                      inventory=self.native.inventory, clock=lambda: self.now, start=self.jobs.append)
+                      inventory=self.native.inventory, clock=lambda: self.now, start=self.jobs.append,
+                      verify=self.verify)
         fields.update(overrides)
         return cs.ChatGptSwitch(**fields)
 
@@ -161,7 +167,8 @@ def test_pending_and_attempting_are_durable_before_the_one_native_activation(rig
     assert observed == [('attempting', True, 'cred_a')]
     assert done['phase'] == 'confirmed' and done['activeAtFinish']['credential_id'] == 'cred_b'
     assert done['finishedAt'] == 1001.0 and rig.native.activations == ['cred_b']
-    assert 'in-flight' in done['detail'] and 'New requests' in done['detail']
+    assert 'answered OK' in done['detail'] and 'not an atomic fleet switch' in done['detail']
+    assert rig.proofs == ['cred_b']
 
 
 def test_lost_reply_repeat_and_reload_never_replay_a_native_activation(rig):
@@ -218,13 +225,13 @@ def test_optional_quota_enrollment_cannot_block_a_saved_native_switch(rig, mappi
     assert rig.native.activations == ['cred_b']
 
 
-def test_unknown_active_is_not_a_new_switch_refusal(rig):
+def test_unknown_active_cannot_remember_a_switch_back_so_nothing_is_attempted(rig):
     rig.native.selected = None
     rig.switch.switch('cred_b', 'unknown-active', 'cred_a')
     rig.finish()
     done = rig.switch.status('unknown-active')['operation']
-    assert done['phase'] == 'confirmed' and done['fromCredentialId'] is None
-    assert rig.native.activations == ['cred_b']
+    assert done['phase'] == 'failed' and not done['attempted']
+    assert 'switch-back' in done['detail'] and rig.native.activations == []
 
 
 def test_already_active_is_confirmed_without_a_native_post(rig):
@@ -232,7 +239,8 @@ def test_already_active_is_confirmed_without_a_native_post(rig):
     rig.finish()
     done = rig.switch.status('already-active')['operation']
     assert done['phase'] == 'confirmed' and done['attempted'] is False
-    assert 'already active' in done['detail'] and rig.native.activations == []
+    assert 'answered OK' in done['detail'] and rig.native.activations == []
+    assert rig.proofs == ['cred_a']
 
 
 def test_inventory_is_rechecked_immediately_before_activation(rig):
@@ -283,7 +291,8 @@ def _child_switch(state_path, registry, pipe):
     """A second OS process holds the real execution lock, using only inert native IO."""
     native, jobs = Native(registry), []
     switch = cs.ChatGptSwitch(state_path=state_path, get=native.get, activate=native.activate,
-                             inventory=native.inventory, clock=lambda: 1000.0, start=jobs.append)
+                             inventory=native.inventory, clock=lambda: 1000.0, start=jobs.append,
+                             verify=lambda key: {'locations': ['/tmp'], 'answer': 'OK', 'probed': True})
     try:
         body, code = switch.switch('cred_b', 'child-owner', 'cred_a')
         pipe.send((code, body['operation']['phase']))
