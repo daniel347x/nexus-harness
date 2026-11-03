@@ -51,7 +51,7 @@
     // ---- Phase 2: the blocks
     type('pricing and the retry');tap($('.opc-note-save'));await reach(writes,1);
     const w=writes[0].body;
-    check('✍️ Short: the sealed call with the reply prompt and the short addition; his instruction as the existing text; the box stays his; Stop Claude, ✍️ Full waits',w.system.includes('THIS TIME THE BLOCKS ARE FOR A REPLY')&&w.system.includes(M)&&w.user.includes('<existing-note>\npricing and the retry\n</existing-note>')&&
+    check('✍️ Short: the sealed call with the reply prompt and the short addition; his instruction as the existing text; the holding box stays his; Stop Claude on the stub',w.system.includes('THIS TIME THE BLOCKS ARE FOR A REPLY')&&w.system.includes(M)&&w.user.includes('<existing-note>\npricing and the retry\n</existing-note>')&&
       w.user.includes('following Dan\'s instruction')&&w.user.includes('<subject>\nA message from the assistant:')&&!box().readOnly&&$('.opc-note-save').textContent==='Stop Claude'&&reads.length===1&&
       w.system.endsWith(REPLY_WRITER_SYSTEM_ADDITION+NOTE_WRITER_SHORT_ADDITION)&&w.user.endsWith('\n\n'+NOTE_WRITER_SHORT_REMINDER)&&$('.opc-reply-full').hidden&&/^Claude is writing short blocks/.test(status())&&
       JSON.stringify({system:w.system,user:w.user})===JSON.stringify(R.blocksRequest(key,ctx,'pricing and the retry','short')));
@@ -237,7 +237,7 @@
     R.configure({sheet:true});up(innerHeight-300);
     const opened={star:{key:F,ref:'r6'},who:'assistant',speaker:'Manager',text:'Focus.'};R.open(opened);tap($('.opc-note-save'));await reach(writes,writes.length+1);
     type('and the deadline');
-    check('Phase 2 leaves the box editable, so the keyboard has no reason to go; what he says meanwhile lands in it',!box().readOnly&&R.reply(F).instruction.text==='and the deadline');
+    check('Phase 2 leaves the holding box editable, so the keyboard has no reason to go; what he says meanwhile lands in it',!box().readOnly&&R.reply(F).holding.text==='and the deadline'&&R.reply(F).instruction.text==='');
     blocks(M+'\nA\n'+M+'\nB');await sleep(10);
     const ticksF=$$('.opc-note-block input');
     check('with the keyboard up, a press on a checkbox, its row or the sheet leaves the box its focus',press(ticksF[0])&&press($('.opc-note-block'))&&press($('.opc-note-picker'))&&document.activeElement===box());
@@ -247,7 +247,7 @@
     check('(a checkbox that did take the focus, as a browser may)',document.activeElement===ticksF[0]);
     $('.opc-note-picker-ok').click();await sleep(5);
     check('OK hands the box its focus back inside the tap',document.activeElement===box()&&$$('.opc-reply-pill').length===2);
-    check('words said while Claude wrote are kept, on the instruction, with the box still on them',R.reply(F).instruction.text==='and the deadline'&&box().value==='and the deadline'&&/what you said while Claude wrote stays here/.test(status()));
+    check('words said while Claude wrote wait for a pill, with the box still on them',R.reply(F).holding.text==='and the deadline'&&R.reply(F).instruction.text===''&&box().value==='and the deadline'&&/tap the pill your words go to/.test(status()));
     tap($$('.opc-reply-pill')[0]);await sleep(2);type('words');$('.opc-reply-tick').dispatchEvent(new PointerEvent('pointerdown',{bubbles:true,cancelable:true}));
     check('the pill\'s own tick leaves the box its focus too',press($('.opc-reply-tick'))&&document.activeElement===box());
     R.close();delete visualViewport.height;R.configure({sheet:false});wipe();
@@ -326,9 +326,9 @@
     cleaned(asksH,'The pricing bit.');await sleep(10);
     check('Undo\'s tip goes with its label, both ways',$('.opc-note-undo').textContent==='Undo'&&/from before the last Refine/.test(tip('.opc-note-undo'))&&(tap($('.opc-note-undo')),$('.opc-note-undo').textContent==='Redo'&&/refined text back/.test(tip('.opc-note-undo'))));
     tap($('.opc-note-undo'));tap($('.opc-note-save'));await reach(writes,writes.length+1);
-    check('✍️ Short reading Stop Claude says so',$('.opc-note-save').textContent==='Stop Claude'&&/^Stop Claude writing/.test(tip('.opc-note-save')));
+    check('✍️ Short has Stop Claude on its stub, with an accurate tip',$('.opc-reply-hold-stop').textContent==='Stop Claude'&&/^Stop Claude writing/.test(tip('.opc-reply-hold-stop'))&&!/refined instruction/.test(tip('.opc-reply-hold-stop')));
     blocks(M+'\n### A\nOne.\n'+M+'\n### B\nTwo.');await sleep(10);
-    check('the sheet\'s OK and Cancel say what they do',/Make a pill for each checked block/.test(tip('.opc-note-picker-ok'))&&/your instruction stays in the box/.test(tip('.opc-note-picker-cancel')));
+    check('the sheet\'s OK and Cancel say what they do',/Make a pill for each checked block/.test(tip('.opc-note-picker-ok'))&&/your instruction stays/.test(tip('.opc-note-picker-cancel'))&&/what you said meanwhile goes back into it/.test(tip('.opc-note-picker-cancel')));
     for(const t of $$('.opc-note-block input'))t.click();tap($('.opc-note-picker-ok'));await sleep(5);
     check('on a pill the same two buttons have changed meaning, and their tips with them',/Choose Refine, then Send/.test(tip('.opc-note-ras'))&&/EVERY checked pill/.test(tip('.opc-note-ras'))&&/every pill with a check mark goes to Manager-Session-247 as one message/.test(tip('.opc-note-save'))&&/Nothing is sent yet/.test(tip('.opc-note-refine'))&&/Nothing is sent yet/.test(tip('.opc-note-after')));
     check('the tick says what a check means',/goes with Send/.test(tip('.opc-reply-tick')));
@@ -378,10 +378,12 @@
     check('✍️ Full posts the reply\'s request as it always was (writeBlocks\'s call before short mode): no short addition, no reminder',z.system===zToday.system&&z.user===zToday.user&&
       !z.system.includes('SHORT SUMMARIES')&&!z.user.includes('SHORT SUMMARIES')&&JSON.stringify({system:z.system,user:z.user})===JSON.stringify(R.blocksRequest(Z,ctx,'the retry fix','full')));
     const row=()=>$$('.opc-note-actions .opc-note-button').filter(b=>!b.closest('[hidden]')).map(b=>b.textContent);
-    check('while it writes the row is the one it always was then: the go button reads Stop Claude, ✍️ Full gives way; the status says full blocks: '+JSON.stringify(row())+' '+status(),
-      JSON.stringify(row())===JSON.stringify(['Refine','After ---','RA&B','Stop Claude'])&&$('.opc-reply-full').hidden&&!$('.opc-note-save').disabled&&/^Stop Claude writing/.test(tip('.opc-note-save'))&&/^Claude is writing full blocks/.test(status()));
+    check('while Full writes no row sits under the holding box; Stop Claude is on the stub and the status says full blocks: '+JSON.stringify(row())+' '+status(),
+      row().length===0&&$('.opc-reply-full').hidden&&$('.opc-note-save').disabled&&/^Stop Claude writing/.test(tip('.opc-reply-hold-stop'))&&/^Claude is writing full blocks/.test(status()));
     const zAt=writes.length;ctrlEnter();await sleep(10);
-    check('Ctrl+Enter is Stop Claude whichever mode writes; both buttons are back: '+status(),writes.length===zAt&&$('.opc-reply-full').textContent==='✍️ Full'&&!$('.opc-reply-full').hidden&&!$('.opc-reply-full').disabled&&
+    check('Ctrl+Enter waits while Full holds his words',writes.length===zAt&&!!R.reply(Z).holding&&$('.opc-note-actions').hidden);
+    tap($('.opc-reply-hold-stop'));await sleep(10);
+    check('the stub stops Full; both buttons are back: '+status(),writes.length===zAt&&$('.opc-reply-full').textContent==='✍️ Full'&&!$('.opc-reply-full').hidden&&!$('.opc-reply-full').disabled&&
       $('.opc-note-save').textContent==='✍️ Short'&&!$('.opc-note-save').disabled&&/^Stopped; your words are kept/.test(status()));
     tap($('.opc-reply-full'));await reach(writes,zAt+1);blocks(M+'\n### A\nOne.\n'+M+'\n### B\nTwo.');await sleep(10);
     check('after it the status says full blocks: '+status(),/^Claude wrote 2 full blocks in \d+ s/.test(status())&&!!$('.opc-note-picker'));
@@ -439,7 +441,7 @@
       tap($('.opc-note-ras'));box().dispatchEvent(new PointerEvent('pointerdown',{bubbles:true}));check('a press elsewhere closes just the RA&B menu',!!layer()&&$('.opc-note-ras-menu').hidden);
       // Full in the menu has no hidden effect on the next shortcut or the direct Short button.
       chooseRab('whole','full');await reach(models,n+1);cleaned(n,'Instruction.');await reach(writes,w+1);tap($('.opc-reply-hold-stop'));await sleep(10);ctrlEnter();await reach(writes,w+2);
-      check('Ctrl+Enter still starts Short after a Full RA&B choice',writes[w+1].body.system.endsWith(NOTE_WRITER_SHORT_ADDITION));tap($('.opc-note-save'));await sleep(10);R.close();wipe();
+      check('Ctrl+Enter still starts Short after a Full RA&B choice',writes[w+1].body.system.endsWith(NOTE_WRITER_SHORT_ADDITION));tap($('.opc-reply-hold-stop'));await sleep(10);R.close();wipe();
     }
     // ---- RA&B's holding box: from its Refine on, the box holds what he says about a block; the instruction waits above as a stub with Cancel
     {
@@ -541,10 +543,58 @@
       R.open(turnK);
       check('opened with no RA&B running, its words go back into the instruction after a --- line, said, the buttons back',box().value==='my instruction\n\n---\n\nwords from before the reload'&&!held()&&/^RA&B did not finish here/.test(status())&&shown($('.opc-note-actions'))&&storedH().instruction.text===box().value);
       R.close();wipe();
-      // ✍️ Short and ✍️ Full keep the box on the instruction, as before.
-      R.open(turnK);type('plain');w=writes.length;tap($('.opc-note-save'));await reach(writes,w+1);type('plain, and more');
-      check('✍️ Short has no holding box: words said meanwhile stay on the instruction, the buttons stay',!held()&&box().dataset.holding==='false'&&!shown(stub())&&shown($('.opc-note-actions'))&&R.reply(HK).instruction.text==='plain, and more');
-      tap($('.opc-note-save'));await sleep(10);R.close();wipe();
+      // Direct ✍️ reuses exactly this hold, from the tap (even while the context read waits), in either layout and mode.
+      for(const sheet of [false,true])for(const mode of ['short','full']){
+        R.configure({sheet});if(sheet)up(innerHeight-300);
+        const name='✍️ '+mode+' / '+(sheet?'phone':'desktop'),mc=models.length,wc=writes.length,original='the instruction';
+        let releaseRead;context=()=>new Promise(resolve=>{releaseRead=resolve;});
+        R.open(turnK);type(original);tap($(mode==='full'?'.opc-reply-full':'.opc-note-save'));
+        check(name+': holds immediately before context returns, focused, stub Writing… / Stop Claude, no actions or phase controls',held()?.writeOnly===true&&held().text===''&&R.reply(HK).instruction.text===original&&
+          box().value===''&&box().dataset.holding==='true'&&!box().readOnly&&document.activeElement===box()&&stub().dataset.state==='writing'&&shown(stop())&&stop().textContent==='Stop Claude'&&!shown($('.opc-note-actions')));
+        type('SPOKEN WORDS');ctrlEnter();R.shortcut('go');R.shortcut('refine');
+        releaseRead(json(200,{...ctx,key:HK}));await reach(writes,wc+1);
+        check(name+': the writer gets the instruction alone; words stay in its stored holding target and no Refine or Send ran',writes.length===wc+1&&models.length===mc&&writes[wc].body.user.includes('<existing-note>\n'+original+'\n</existing-note>')&&
+          !writes[wc].body.user.includes('SPOKEN WORDS')&&storedH().holding.text==='SPOKEN WORDS'&&storedH().holding.writeOnly===true&&storedH().instruction.text===original);
+        box().setSelectionRange(6,6);blocks(M+'\n### One\nFirst.\n'+DM+'\nDRAFT');await sleep(10);
+        check(name+': one block joins draft then --- then words at the same caret, returns the actions, and stays focused',!held()&&box().value==='DRAFT\n\n---\n\nSPOKEN WORDS'&&box().selectionStart===18&&
+          document.activeElement===box()&&shown($('.opc-note-actions'))&&$('.opc-note-save').textContent==='Send · 1'&&R.reply(HK).pills[0].text===box().value);
+        document.execCommand('insertText',false,'X');
+        check(name+': the next dictated word lands in that block at the held caret',box().value==='DRAFT\n\n---\n\nSPOKENX WORDS'&&R.reply(HK).pills[0].text===box().value);
+        // ＋ itself starts no writer; the instruction's next writer gets the same hold, preserving the old pill.
+        tap($('.dr-add'));type('another topic');const next=writes.length;tap($(mode==='full'?'.opc-reply-full':'.opc-note-save'));await reach(writes,next+1);type('another answer');
+        check(name+': after ＋ the next Phase 1 → 2 wait holds too, without moving the earlier response',!!held()&&R.reply(HK).pills.length===1&&R.reply(HK).pills[0].text==='DRAFT\n\n---\n\nSPOKENX WORDS'&&R.reply(HK).instruction.text==='another topic');
+        blocks(M+'\n### Two\nSecond.\n'+M+'\n### Three\nThird.');await sleep(10);
+        check(name+': several blocks share the same above-box sheet with the box still focused',$('.opc-note-picker').dataset.holding==='true'&&$('.opc-note-picker').getBoundingClientRect().bottom<=box().getBoundingClientRect().top&&document.activeElement===box());
+        for(const t of $$('.opc-note-block input'))t.click();tap($('.opc-note-picker-ok'));await sleep(5);
+        check(name+': after several checks, only new pills pulse; words still wait, no actions below',held().pick.length===2&&$$('.opc-reply-pill').filter(c=>c.dataset.pick==='true').length===2&&!shown($('.opc-note-actions'))&&box().value==='another answer');
+        tap($$('.opc-reply-pill')[2]);await sleep(2);
+        check(name+': the tapped new pill takes them, earlier pill untouched',!held()&&R.reply(HK).pills[2].text==='another answer'&&R.reply(HK).pills[0].text==='DRAFT\n\n---\n\nSPOKENX WORDS'&&document.activeElement===box());
+        R.close();if(sheet)delete visualViewport.height;wipe();context=()=>json(200,{...ctx,key:HK});
+      }
+      R.configure({sheet:false});
+      for(const mode of ['short','full'])for(const original of ['the instruction',''])for(const how of ['Stop Claude','writer fails','no blocks','closed','sheet Cancel','sheet Escape']){
+        const wc=writes.length;R.open(turnK);type(original);tap($(mode==='full'?'.opc-reply-full':'.opc-note-save'));await reach(writes,wc+1);type('SPOKEN WORDS');
+        if(!original)check('blank '+mode+': the stub describes the whole turn, not an imaginary instruction',stub().querySelector('.opc-reply-hold-text').textContent==='📝 Whole turn · one block per topic'&&R.reply(HK).instruction.text==='');
+        if(how==='Stop Claude')tap(stop());
+        else if(how==='writer fails')writes[wc].resolve(json(409,{schemaVersion:1,error:'writer failed'}));
+        else if(how==='no blocks')blocks(DM+'\nOnly a draft.');
+        else if(how==='closed')R.close();
+        else{blocks(M+'\n### One\nFirst.\n'+M+'\n### Two\nSecond.');await sleep(10);if(how==='sheet Cancel')tap($('.opc-note-picker-cancel'));else box().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));}
+        await sleep(15);const want=(original?original+'\n\n---\n\n':'')+'SPOKEN WORDS';
+        check('direct '+mode+' / '+(original?'instruction':'blank')+' / '+how+': words return to the stored instruction, no holding target left',storedH().instruction.text===want&&!storedH().holding&&R.waiting(HK));
+        if(how==='closed')R.open(turnK);
+        else check('direct '+mode+' / '+how+': status says where the words went',/what you said meanwhile is in the box, after a --- line\./i.test(status()));
+        check('direct '+mode+' / '+how+': visible words, normal actions restored',box().value===want&&!held()&&shown($('.opc-note-actions')));
+        R.close();wipe();
+      }
+      // Direct-write reload recovery names the writer, not a Refine chain; a completed multi-pill pick stays pending across reload.
+      for(const pick of [false,true]){
+        const raw={...saved,holding:{...saved.holding,writeOnly:true,...(pick?{pick:['preload','preload2']}: {})},pills:pick?[{id:'preload',summary:'One',color:0,text:'',alt:null,refined:''},{id:'preload2',summary:'Two',color:1,text:'',alt:null,refined:''}]:[]};
+        localStorage.setItem('pane_replies_v1:'+HK,JSON.stringify(raw));R.configure({prefix:'pane_replies_v1:'});R.open(turnK);
+        check('direct reload '+(pick?'after pills':'mid-writer')+': words remain visible in the right target',pick?held()?.writeOnly&&box().value==='words from before the reload'&&$$('.opc-reply-pill').every(c=>c.dataset.pick==='true'):
+          !held()&&box().value==='my instruction\n\n---\n\nwords from before the reload'&&/^The block writer did not finish here/.test(status()));
+        R.close();wipe();
+      }
       // A tool call: always one block, so his words go straight into it.
       const CK='item:opencode:'+SID+'@holdcall';context=()=>json(200,{...ctx,key:CK,kind:'call',item:'A tool call: Bash · ok\nSummary: command: ls\n\nInput:\n{"command":"ls"}\n\nOutput:\nfiles'});
       R.open({star:{key:CK,ref:'r.holdcall'},who:'call',tool:'Bash',speaker:'Manager',time:1790000000,title:'M',text:'',excerpt:'command: ls'});type('what did it list');n=models.length;chooseRab('whole','short');await reach(models,n+1);
@@ -649,11 +699,11 @@
     R.open(turnD);type('my instruction');tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(DM+'\nOnly a draft.');await sleep(10);
     check('nothing but a draft is treated as no text at all: it says so and keeps his instruction',/couldn’t write the blocks: Claude answered with no text/.test(status())&&box().value==='my instruction'&&!pillsD().length);
     R.close();wipe();
-    // ---- words said while Claude wrote: the instruction stays on screen, so no draft has been shown
+    // ---- words said while Claude wrote: one block joins its draft with the holding words, and shows both immediately
     R.open(turnD);tap($('.opc-note-save'));await reach(writes,writes.length+1);type('and the deadline');blocks(M+'\n### One\nFirst.\n'+DM+'\nDrafted words.');await sleep(10);
-    check('words said meanwhile keep the box, so the pill\'s draft stays unread until he opens it',box().value==='and the deadline'&&mark(0)==='✎'&&R.reply(DK).pills[0].unread===true);
+    check('one block takes the holding words after its draft, so the draft is shown and ticked',box().value==='Drafted words.\n\n---\n\nand the deadline'&&mark(0)==='✓'&&!R.reply(DK).pills[0].unread);
     tap(chip(0));await sleep(2);
-    check('and opening it shows it',box().value==='Drafted words.'&&mark(0)==='✓'&&$('.opc-note-save').textContent==='Send · 1');
+    check('opening it again keeps both texts',box().value==='Drafted words.\n\n---\n\nand the deadline'&&mark(0)==='✓'&&$('.opc-note-save').textContent==='Send · 1');
     R.close();wipe();
     // ---- a long draft opens at its head with the caret at its end; the phone's tap rule and help hold
     const longDraft=Array.from({length:40},(_,i)=>'Line '+i+' of a long draft.').join('\n');
@@ -689,7 +739,7 @@
       check('it is drawn once, and nothing he says redraws it',draws===1);
       tap($('.opc-note-save'));await reach(writes,writes.length+1);blocks(M+'\n### One\nFirst.\n'+M+'\n### Two\nSecond.');await sleep(10);
       const pick=$('.opc-note-picker'),inMessage=document.elementFromPoint(rect(view()).left+40,rect(view()).top+40);
-      check('desktop: the block sheet lies over the working side alone, the message in sight beside it',pick.parentNode===$('.opc-note-work')&&view().contains(inMessage)&&pick.contains(document.elementFromPoint(rect(box()).left+40,rect(box()).top+40)));
+      check('desktop: the block sheet stays on the working side above the holding box, the message in sight beside it',pick.parentNode===$('.opc-note-work')&&view().contains(inMessage)&&pick.dataset.holding==='true'&&rect(pick).bottom<=rect(box()).top);
       $$('.opc-note-block input')[0].click();$$('.opc-note-block input')[1].click();tap($('.opc-note-picker-ok'));await sleep(5);
       check('desktop: on a pill the card keeps its summary beside the message, as ever',$('.opc-reply-card').contains($('.opc-reply-summary'))&&!$('.opc-reply-card').hidden&&!view().contains($('.opc-reply-summary'))&&shown().textContent.includes('The very end.'));
       wipeV();draws=0;
