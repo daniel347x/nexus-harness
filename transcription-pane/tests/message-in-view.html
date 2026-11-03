@@ -102,7 +102,7 @@
     for(const mode of ['refine','break']){
       const b=box();b.focus();b.setSelectionRange(4,13);b.dispatchEvent(new Event('select'));const selected=b.value.slice(4,13),n=calls.length;
       await tap($('.opc-note-ras'));const menu=$('.opc-note-ras-menu'),r=rect(menu);
-      check('phase 3 RA&S '+mode+': a trusted lift opens both choices once, above the buttons and on screen, keeping focus and selection',!menu.hidden&&r.top>=0&&r.bottom<=rect($('.opc-note-ras')).top&&r.left>=0&&r.right<=innerWidth&&document.activeElement===b&&b.selectionStart===4&&b.selectionEnd===13);
+      check('phase 3 RA&S '+mode+': a trusted lift opens both choices once, above the buttons and on screen, keeping focus and selection '+JSON.stringify({hidden:menu.hidden,rect:[r.left,r.top,r.right,r.bottom],buttonTop:rect($('.opc-note-ras')).top,focused:document.activeElement===b,selection:[b.selectionStart,b.selectionEnd]}),!menu.hidden&&r.top>=0&&r.bottom<=rect($('.opc-note-ras')).top&&r.left>=0&&r.right<=innerWidth&&document.activeElement===b&&b.selectionStart===4&&b.selectionEnd===13);
       await tap($('.opc-note-ras-'+mode));await until(()=>calls.length===n+1,'RA&S choice');
       check('phase 3 RA&S '+mode+': a trusted choice lift starts once with the selection intact and the box still focused',calls.length===n+1&&opcReply.request().transcription===selected&&document.activeElement===b&&$('.opc-note-ras-menu').hidden);
       await tap($('.opc-note-ras'));await sleep(50);check('phase 3 RA&S '+mode+': Cancel still acts at once and sends nothing',calls[n].signal.aborted&&sent.length===0);

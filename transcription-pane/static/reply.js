@@ -640,7 +640,15 @@
     if (strip) { strip.append(pills, card); panel.append(top, strip, message.node, entry.node, status, actions); } else { work.append(top, pills, card, entry.node, status, actions); panel.append(message.node, work); }
     layer.append(panel);
     view = { reply: r, layer, panel, work, box, entry, status, message, strip, pills, more, card, summary, tick, tickRow, drop, shut, refine: refineButton, after: afterButton, undo: undoButton, chainButton, full, go, shown: null, selection: null, writing: null, picker: null, chain: null, help: null,
-      menu(show) { rasMenu.hidden = !show; chainButton.setAttribute('aria-expanded', String(!!show)); }, rasMenu };
+      menu(show) {
+        rasMenu.hidden = !show; chainButton.setAttribute('aria-expanded', String(!!show)); rasMenu.style.transform = '';
+        if (show) {
+          // RA&S is left of Send rather than at the page edge: keep the shared popup inside the visible screen too.
+          const rect = rasMenu.getBoundingClientRect(), left = globalThis.visualViewport?.offsetLeft || 0, width = globalThis.visualViewport?.width || globalThis.innerWidth;
+          const shift = Math.max(left + 8 - rect.left, Math.min(0, left + width - 8 - rect.right));
+          if (shift) rasMenu.style.transform = 'translateX(' + shift + 'px)';
+        }
+      }, rasMenu };
     view.menu(false);
     const state = view, remember = () => { if (document.activeElement === box) state.selection = { start: box.selectionStart, end: box.selectionEnd }; };
     refineButton.addEventListener('click', () => void refine(r, shownTarget(r), 'whole'));
