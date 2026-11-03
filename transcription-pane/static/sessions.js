@@ -2588,13 +2588,14 @@
     // ]
     function foldTree(collapse,mirror,{render=true,unseen=null}={}) {
       const tree=state.tree;if(!tree)return;
+      const firstSeed=unseen && unseen.size===0;
       let changed=false;
       const take=key=>{if(!unseen)return true;if(unseen.has(key))return false;unseen.add(key);changed=true;return true;};
       const closeSection=key=>{if(take('section:'+key))state.sections.collapsed.add(key);};
       // A freestanding node's entry follows its top's placement (Running now or its section), as reveal() does.
       const forestEntry=it=>{const place=state.placed.get(tree.ancestors.get(it.key)?.[0] || it.key);return mirror?{...tree.forest,groupKey:forestSection(it).key}:{groupKey:['running','showcase'].includes(place)?'programs:'+place:forestSection(it).key};};
       const stored=[],overlaid=[],open=collapse?false:minimalOpen;
-      const route=(keys,entry)=>{if(!keys.length)return;const overlay=activeOverlay(entry);if(mirror || !overlay)stored.push(...keys);if(overlay)overlaid.push([keys,entry]);};
+      const route=(keys,entry)=>{if(!keys.length)return;const overlay=activeOverlay(entry);if(mirror || !overlay || unseen)stored.push(...keys);if(overlay)overlaid.push([keys,entry]);};
       const routeForest=members=>{const by=new Map();for(const it of members){const entry=forestEntry(it);if(!by.has(entry.groupKey))by.set(entry.groupKey,[[],entry]);by.get(entry.groupKey)[0].push(it.key);}for(const [keys,entry] of by.values())route(keys,entry);};
       if(collapse) {
         for(const p of tree.programs)if(take('root:'+p.key))route([p.key],p);
@@ -2620,7 +2621,7 @@
       // Exact page-local root choices also cover a load larger than the saved-preference bound.
       if(stored.length)setLineageOpen(stored,open,!!unseen);
       for(const [keys,entry] of overlaid)setViewOpen(keys,open,entry);
-      state.sections.collapsed.delete('programs:running');state.sections.collapsed.delete('programs:showcase');storeSections();
+      if(!unseen || firstSeed){state.sections.collapsed.delete('programs:running');state.sections.collapsed.delete('programs:showcase');}storeSections();
       if(render)inventory();
     }
     // @beacon[
@@ -2653,7 +2654,7 @@
       for(const key of [...state.autoSeen.keys()])if(!state.auto.has(key))state.autoSeen.delete(key);
       const unsure=it=>it.backend==='opencode'?ocEvidence(it.row).busy==null:!!hostActivityFailure(it.row);
       for(const p of tree.programs) {
-        if(!state.auto.has(p.key) || state.listPartial || p.members.some(unsure))continue;
+        if(!state.auto.has(p.key) || state.listPartial || state.oc.status==='loading' || p.members.some(unsure))continue;
         // What auto watches: each expander's "busy or waiting beneath" (minimalOpen), each session's own "anything active".
         const seen=new Map([[p.key,minimalOpen(p.key)]]);
         for(const it of p.members){seen.set(it.key,activityOf(it.key).any);if(it.children.length)seen.set('under:'+it.key,minimalOpen(it.key));}

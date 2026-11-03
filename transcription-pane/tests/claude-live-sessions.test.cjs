@@ -749,6 +749,20 @@ test('Programs return: auto ignores hidden transitions and first return baseline
   assert.ok(s.auto.has('p:AUTO01'));assert.equal(s.foldOpen.get('p:AUTO01'),false,'busy baseline cannot undo reset');
 });
 
+test('Programs return: late OpenCode inventory is still the first auto baseline, and new roots do not reopen hand-folded sections',()=>{
+  const c=cond(995,'LOAD01',1,{state:'ready',lifecycle:'live',liveState:{primary_turn_open:false}}),
+    worker=ocRow('loadingautoworker',{program:'LOAD01',kind:'seat',conductorN:1,busy:true});
+  const f=fixture(),s=f.api.state;f.setNow(6000000);s.inventory=[c];s.inventoryAt=6000000;s.auto.add('p:LOAD01');f.api.inventory(true);
+  assert.equal(s.autoSeen.size,0,'host list alone cannot baseline the still-loading mixed-backend tree');
+  s.oc={rows:[worker],status:'complete',observedAt:6000000};f.api.inventory(true);
+  assert.equal(s.foldOpen.get('p:LOAD01'),false,'initial OpenCode busy arrivals cannot undo fresh collapse');assert.ok(s.autoSeen.has('p:LOAD01'));
+  s.sections.collapsed.add('programs:running');s.sections.collapsed.add('programs:showcase');
+  s.inventory.push(cond(996,'NEW001',1));f.api.inventory(true);
+  assert.ok(s.sections.collapsed.has('programs:running'));assert.ok(s.sections.collapsed.has('programs:showcase'));
+  s.sections.activeOnly.add('programs:quick');s.inventory.push(cond(997,'IDLE01',1));f.api.inventory(true);
+  assert.equal(s.foldOpen.get('p:IDLE01'),false,'a reset also replaces saved top-level bits behind active-only');
+});
+
 for(const sidebarOnly of [false,true])test('session favorites: minimal mixed-backend leaves, quiet bars, independent running and collapse on '+(sidebarOnly?'phone':'desktop'),async()=>{
   const c1=cond(940,'FAV001',1),c2=cond(941,'FAV001',2),c3=cond(942,'OTHER1',1);
   const lead=seat(943,{program:'FAV001',kind:'seat',conductorN:1,title:'favorite lead'}),quiet=seat(944,{program:'FAV001',kind:'seat',conductorN:1,title:'quiet sibling'});

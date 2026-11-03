@@ -83,7 +83,7 @@
       topToggle().click();check(label+': busy baseline did not disable auto or the minimal-set toggle',head('AWAY01').getAttribute('aria-expanded')==='true'&&api().state.auto.has('p:AWAY01'));
       // A BFCache return is not a full page load: short pagehide/pageshow keeps the view, a long one resets it.
       const opened=snapshot();sw.dispatchEvent(new sw.Event('pagehide'));fx.now+=30000;sw.dispatchEvent(new sw.Event('pageshow'));draw();check(label+': short back/forward-cache absence keeps folds',snapshot()===opened);
-      sw.dispatchEvent(new sw.Event('pagehide'));fx.now+=600000;sw.dispatchEvent(new sw.Event('pageshow'));draw();check(label+': long back/forward-cache absence collapses',head('AWAY01').getAttribute('aria-expanded')==='false');
+      sw.dispatchEvent(new sw.Event('pagehide'));fx.now+=600000;sw.dispatchEvent(new sw.Event('pageshow'));draw();check(label+': long back/forward-cache absence collapses · '+JSON.stringify({visible:api().state.programsVisible,hidden:api().state.programsPageHidden,away:api().state.programsAwayAt,root:api().state.foldOpen.get('p:AWAY01'),shown:head('AWAY01').getAttribute('aria-expanded')}),head('AWAY01').getAttribute('aria-expanded')==='false');
       topToggle().click();await mount();sw=sf.contentWindow;sd=sw.document;show(true);draw();
       check(label+': immediate full reload always starts collapsed rather than restoring the open view',head('AWAY01').getAttribute('aria-expanded')==='false');
       check(label+': real pages used only inert read requests with no browser errors · '+JSON.stringify(fx.errors),fx.errors.length===0&&fx.calls.every(([,method])=>method==='GET'));

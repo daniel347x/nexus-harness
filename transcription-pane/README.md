@@ -848,9 +848,14 @@ not reset age or brighten the name. The pane reads health once per fresh host in
 program or continuation; an older/unavailable health reply disables fading without blocking rows.
 No browser request, timer or cache is added. Activate with a pane-server restart and page reload.
 
-Open/closed choices per program, Conductor and seat are remembered in this browser
-(`pane_lineage_open`, keyed by AP core and session id); a program is open while it runs and closed
-once it has ended, unless Dan chose otherwise; selecting a session opens its ancestors. The **Show role**
+Open/closed choices per program, Conductor and seat use this browser's existing fold store
+(`pane_lineage_open`, keyed by AP core and session id). **A page load starts collapsed**, as the top
+Collapse toggle does: top-level trees and home sections closed, Pinned and Running now open, inner
+folds retained. Returning after **ten continuous minutes off screen** does the same; a shorter trip
+(Programs → View for 30 seconds, for example) keeps the exact folds. Hidden panes and browser
+background time count together, on desktop and phone; time with Programs visible does not reset it.
+Newly arriving roots also start collapsed, without reclosing roots already opened during a paged load.
+One top-toggle tap still opens the minimal busy/waiting paths. Selecting a session opens its ancestors. The **Show role**
 choices flatten the programs into one list with a one-line breadcrumb (`[ap:CORE] ▸ -001 ▸ Lead seat
 …`) under each match; a program group's "Show more" counts programs (12 at a time). **Live programs
 first** (round 8): within a home group unstarred live programs lead, then newest;
@@ -921,7 +926,8 @@ and bar without a cap or confirmation, paging native lists through the existing 
 remain exact beyond the unchanged 1,000-key remembered-preference store.
 **auto** is off by default, remembered per program and lit yellow while on. Turning it on is one ◉;
 subsequent activity changes alone open new busy/waiting paths, close paths whose last work went quiet and
-refold quiet runs. Hand folds/⊞ stand until their own next activity change. Nothing auto-closes under the
+refold quiet runs. Auto pauses off screen and takes a new baseline on load/return, so it cannot undo
+a fresh collapse or a quick flip; its remembered per-program choice stays on. Hand folds/⊞ stand until their own next activity change. Nothing auto-closes under the
 pointer or over the selected conversation; loading/stale/failed activity moves nothing.
 At every tree level, two or more consecutive quiet children fold into one bright bar: **▸ Conductors
 -001 – -025** (blocks of 25) or **▸ 6 inactive quick workers** (*agents* for a mix). Bars sit one level
@@ -4017,8 +4023,9 @@ keeps watching the list for that launch.
 **Programs** switches to the desktop's actual sidebar renderer, phone-sized and read-only for conversations:
 Running now, Favorite programs (the same program ★ and stub rules as the desktop), program → Conductors → workers → helpers, freestanding quick-worker trees, section and role
 filters, fold/expand, busy/waiting states, native-subagent expanders and glances (both backends).
-The sidebar loads only on the first tap and stays mounted when you return to **Chat**; switching
-views never changes your Manager or draft. It reads `/api/claude/{sessions,subagents,glance,turns}`
+The sidebar loads on first use and stays mounted when you return to **Chat**; switching
+views never changes your Manager or draft. Its fresh-load and ten-minute-away collapsed default,
+and exact fold retention on shorter trips, are the desktop's rule above. It reads `/api/claude/{sessions,subagents,glance,turns}`
 and `/api/opencode/{programs,glance,turns}` routes, already covered by
 the phone's origin policy. The small `/m-programs.html` shell uses `sessions.js` in sidebar-only
 mode, not a copied program renderer: no targeting, rename, launch or CodeNomad focus actions are
@@ -4480,6 +4487,10 @@ at phone/tablet widths, plus a wide table's own horizontal scroll, in chat, tool
 
 `sidebar-pinned` exercises actual desktop and phone markup: 📌 round trips, the section order,
 home/favorite stubs (also in Pinned only), empty guidance, keyboard toggles and untouched stars.
+`programs-return` loads the actual desktop and phone pages with their shared sidebar: saved-open
+reloads starting collapsed, one-tap minimal running paths, 30-second and just-under-ten-minute trips,
+combined hidden-pane/browser-background time, auto baselines and short/long back-forward-cache returns.
+The focused `Programs return:` Node cases also cover late inventory pages without reclosing hand choices.
 `sidebar-manager-rows` checks the newest Manager's family holding the top section (a closed newest included) and the
 reversed Manager row click on both backends, with its fold chip, role filters, History and the unchanged phone.
 `empty-manager-offer` checks the integrated desktop with Programs hidden: unloaded/empty/pending lists,

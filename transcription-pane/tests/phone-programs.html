@@ -572,6 +572,8 @@
       fold().textContent==='◉'&&!!itemOf('a nested worker')&&!!itemOf('waits on its Conductor')&&!!ocHelperRow()&&!!itemOf('quiet leaf under the quiet branch'));
 
     if($('sessions-cycle').textContent==='Show running')$('sessions-cycle').click(); // choose the running phase before testing its Collapse/Show-running cycle
+    if(groupOf('Manager Sessions').querySelector('.section-toggle').getAttribute('aria-expanded')==='false')groupOf('Manager Sessions').querySelector('h3').click();
+    if(!itemOf('quiet leaf under the quiet branch'))rowOf('quiet branch that folds away').click(); // retain the hand-open inner fold this collapse is about to preserve
     const cycle=$('sessions-cycle'),section=text=>groupOf(text).querySelector('h3 .section-toggle').getAttribute('aria-expanded');
     check('the phone has one two-tap control in place of ⊟ ⊞, offering Collapse first',
       !$('sessions-collapse')&&!$('sessions-expand')&&cycle.textContent==='Collapse'&&cycle.dataset.next==='collapse');
