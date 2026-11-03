@@ -192,3 +192,20 @@ def test_role_search_pages_to_end_and_rejects_missing_footer():
     assert wf.offsets==[0,200]
     with pytest.raises(A.InventoryIncomplete,match="role-search report"):
         asyncio.run(A.state_role_matches(Pages(True),IDS["root"]))
+
+
+def test_complete_projected_candidates_reuse_root_read_but_keep_root_timestamp_edit(tmp_path):
+    async def run():
+        wf=Fake()
+        for key in ("one","two"):
+            wf.rows[IDS[key]]["parent_id"]=IDS["root"]
+        root,_,plan=await planned(wf,tmp_path/"initial")
+        entry=next(e for e in plan["program"] if e["row"]["id"]==IDS["two"])
+        for edited in (False,True):
+            if edited:change(wf,"root_edit")
+            start=len(wf.calls)
+            proof=await A.read_move_evidence(wf,root,entry,scry_dir=tmp_path/"narrow")
+            assert proof["eligible"] is not edited
+            scries=[p for _,v,p in wf.calls[start:] if v=="scry"]
+            assert len(scries)==1 and scries[0]["root_handle"]==IDS["root"] and scries[0]["depth"]==2
+    asyncio.run(run())

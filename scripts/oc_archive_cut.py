@@ -469,10 +469,11 @@ async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=No
 
 
 def shallow_scry_rows(reply, terrain):
-    """Validate a complete immediate-child SET, not a complete inventory/plan.
+    """Validate a depth projection, not a complete inventory/plan.
 
-    Depth-limited descendants are deliberately not passed to the inventory
-    adapter or planner. Their own full notes and timestamps are still evidence.
+    The root child set is complete. Deeper truncation stamps are retained;
+    only an individually proven complete candidate enters the adapter below.
+    Available records' own full notes and timestamps are still evidence.
     """
     if terrain is not None:
         root = {"id":terrain.get("export_root_id"),"name":terrain.get("export_root_name"),"note":terrain.get("export_root_note")}
@@ -481,12 +482,32 @@ def shallow_scry_rows(reply, terrain):
         root, children, status = reply.get("root"), reply.get("children"), reply.get("export_root_children_status")
     if not isinstance(root,dict) or not root.get("id") or status != "complete" or not isinstance(children,list):
         raise InventoryIncomplete("inventory_incomplete: recheck immediate-child set")
-    rows = [root,*children]
-    if len({r.get("id") for r in rows}) != len(rows) or any(not r.get("id") or not isinstance(r.get("note"),str) for r in rows):
-        raise InventoryIncomplete("inventory_incomplete: recheck identities/notes")
-    if any(r.get("parent_id") != root["id"] for r in children):
-        raise InventoryIncomplete("inventory_incomplete: recheck immediate parent")
+    rows, stack, seen = [], [(root,None,children)], set()
+    while stack:
+        row,parent,kids = stack.pop()
+        if not isinstance(row,dict) or not row.get("id") or row["id"] in seen or not isinstance(row.get("note"),str) or not isinstance(kids,list):
+            raise InventoryIncomplete("inventory_incomplete: recheck identities/notes/children")
+        if parent is not None and row.get("parent_id") != parent:
+            raise InventoryIncomplete("inventory_incomplete: recheck immediate parent")
+        seen.add(row["id"])
+        rows.append(row)
+        stack.extend((r,row["id"],r.get("children") if isinstance(r,dict) else None) for r in reversed(kids))
     return [inventory_row(r,n,DOCK_TAGS) for n,r in enumerate(rows)]
+
+
+def projected_candidate(row):
+    """Reuse a candidate only if EVERY nested child-set stamp proves complete."""
+    if row is None:
+        return None
+    count, stack = 0, [row]
+    while stack:
+        child = stack.pop()
+        if child.get("children_status") != "complete" or not isinstance(child.get("children"),list):
+            return None
+        count += 1
+        stack.extend(child["children"])
+    return inventory_from_scry({"root":row,"children":row["children"],"node_count":count,
+                                "export_root_children_status":"complete"},DOCK_TAGS)
 
 
 async def state_role_matches(wf, program):
@@ -563,14 +584,17 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None):
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves a planned candidate unchanged using complete candidate scry and its parent child-row timestamps; shallow program role-state current Q3 histories and markers-off ancestry conservatively recheck hard keeps scopes and writers without replanning a partial inventory.,
+#   comment=Proves a frozen move unchanged from depth-two program facts and a complete candidate subtree; reuses fully visible candidates and Q3 notes while preserving parent-row root timestamps current role-state ancestry hard keeps scopes and writers without planning on partial projections.,
 # ]
 async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
     """A conservative proof for ONE already-planned move, never a second planner.
 
     Every candidate record must equal its frozen witness, including timestamps
     on the candidate ROOT (sourced from its parent's shallow scry, not the
-    timestamp-less candidate wrapper). New/removed/lineage edits also keep it.
+    timestamp-less candidate wrapper). A depth-two program projection often
+    already contains complete small candidates and the referenced keep history;
+    only truncated candidates or absent history notes need additional scry.
+    New/removed/lineage edits also keep it.
     Current state/keep history is discovered by note role. All hard references
     touching the complete candidate or its current ancestors block the move.
     An ancestor primary is treated as subtree unless its connective extent is
@@ -605,10 +629,10 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
             return kept("recheck_witness_missing_or_external_lineage")
         if path[-1].get("parent_id") != witnesses[identifier].get("parent_id"):
             return kept("candidate parent changed since plan")
-        top = shallow_scry_rows(*(await source(program,1)))
+        top = shallow_scry_rows(*(await source(program,2)))
         if top[0]["id"] != program:
             return kept("recheck program identity missing")
-        state_row = next((r for r in top[1:] if decode_record(r["note"],"conductor_state") is not None),None)
+        state_row = next((r for r in top[1:] if r.get("parent_id") == program and decode_record(r["note"],"conductor_state") is not None),None)
         state = decode_record(state_row["note"],"conductor_state") if state_row else None
         history_rows = []
         decoded = decode_cut_state(state,history_rows,finished=finished)
@@ -633,11 +657,13 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
                     continue
                 if record_id not in matches.rows and handle not in locators:
                     continue
-                try:
-                    reply,terrain = await source(record_id,1)
-                except (ValueError,RuntimeError,KeyError) as error:
-                    return kept(f"history_reference_unavailable: {handle}: {error}")
-                record = shallow_scry_rows(reply,terrain)[0]
+                record = next((r for r in top if r["id"] == record_id),None)
+                if record is None:
+                    try:
+                        reply,terrain = await source(record_id,1)
+                    except (ValueError,RuntimeError,KeyError) as error:
+                        return kept(f"history_reference_unavailable: {handle}: {error}")
+                    record = shallow_scry_rows(reply,terrain)[0]
                 if record["id"] != record_id:
                     return kept("history identity changed")
                 history_rows.append(record)
@@ -647,14 +673,18 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
         if keep is None:
             return kept("keep_writable_unavailable: " + "; ".join(decoded["warnings"]))
 
-        reply,terrain = await source(identifier)
-        current = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
+        own = next((r for r in top[1:] if r["id"] == identifier),None)
+        current = projected_candidate(own)
+        if current is None:
+            reply,terrain = await source(identifier)
+            current = inventory_from_scry(reply,DOCK_TAGS,terrain=terrain)
         rows = current["rows"]
         if current["root"]["id"] != identifier or {r["id"] for r in rows} != ids:
             return kept("candidate membership changed since plan")
         parent_id = path[-1]["parent_id"]
-        parent_rows = top if parent_id == program else shallow_scry_rows(*(await source(parent_id,1)))
-        own = next((r for r in parent_rows[1:] if r["id"] == identifier),None)
+        if own is None:
+            parent_rows = shallow_scry_rows(*(await source(parent_id,1)))
+            own = next((r for r in parent_rows[1:] if r["id"] == identifier),None)
         if own is None or record_time(own) is None:
             return kept("candidate root timestamps unavailable")
         if (own["name"],own["note"]) != (rows[0]["name"],rows[0]["note"]):
