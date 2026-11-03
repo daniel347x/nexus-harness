@@ -105,3 +105,13 @@ def test_keep_ambiguity_never_takes_first_and_null_entry_is_reported():
     assert output["program"] == []
     assert any("ambiguous" in w for w in output["warnings"])
     assert any("no handle in entry None" in w for w in output["warnings"])
+
+
+def test_numeric_gate_scope_certification_and_interface_fixture_fields_keep_lexemes():
+    gate_note = "```yaml\ngate_record: {artifact: Consolidation, kind: FINAL, status: accepted, covers: {scope: 01234567, rows: [12345678]}, accepted: {decision: 01234567}, sources: [01234567]}\n```"
+    gate = I.decode_record(gate_note, "gate_record")
+    assert gate["covers"] == {"scope": "01234567", "rows": ["12345678"]}
+    assert gate["accepted"]["decision"] == "01234567" and gate["sources"] == ["01234567"]
+    interface = I.decode_record("```yaml\nprogram_interface: {seed: {master_spec: {handle: 01234567}}, sessions: [{number: 1, briefs: [12345678]}]}\n```", "program_interface")
+    assert interface["seed"]["master_spec"]["handle"] == "01234567"
+    assert interface["sessions"][0] == {"number": 1, "briefs": ["12345678"]}

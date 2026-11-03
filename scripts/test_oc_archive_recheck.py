@@ -15,7 +15,7 @@ def test_rechecks_each_move_new_keeps_writers_scopes_and_resume(change):
     parent = {"id": "parent", "name": "Session"}
     rows = [{"uuid": i, "name": f"[ap:{i.upper()}] completed socket", "parent_id": "root", "note": "## Result\ndone", "modified_at": 1} for i in ("one", "two")]
     state = {"active_scopes": [], "keep_writable": {"written": 1, "nodes": []}}
-    original = A.plan_cut(root, rows, {}, state)
+    original = {"number": 0, "closed": "previous wave", "program": [{"row": r} for r in rows], "working": []}
     calls, reads = [], []
 
     class WF:

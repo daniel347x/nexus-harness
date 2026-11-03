@@ -195,3 +195,11 @@ def test_root_fixture_tags_do_not_make_closed_wave_purpose_a_standing_fixture():
     assert "SkyView" in kept(output)["sky"]["reasons"]
     output = plan(rows, keep_writable={"written": 2, "nodes": ["[ap:PURPOSE]"]})
     assert moved(output) == set() and "keep_writable" in kept(output)["purpose"]["reasons"]
+
+
+def test_explicit_target_region_field_variants_not_version_or_prose():
+    rows = [node(i, note="## Result\ndone") for i in ("target", "region", "prose")]
+    output = plan(rows, in_flight=[{"target_regions": "[ap:TARGET]", "region_handle": "[ap:REGION]",
+                                 "target_version": "[ap:PROSE]", "region_note": "[ap:PROSE]", "what": "[ap:PROSE]"}])
+    assert moved(output) == {"prose"}
+    assert output["in_flight_rows"][0]["targets"] == ["target", "region"]

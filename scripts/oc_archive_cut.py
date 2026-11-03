@@ -14,9 +14,10 @@ import tempfile
 
 import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
-from oc_archive_inventory import (HANDLE_RE, TARGET_FIELDS, HandleIndex, decode_cut_state, decode_record,
-                                  handle_tokens, inventory_row, parent_cycles, subtree_ids)
+from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, decode_record,
+                                  handle_tokens, inventory_row, parent_cycles, subtree_ids, target_field)
 from oc_archive_inventory import inventory_from_snapshot
+from oc_archive_inventory import unix_time as timestamp
 
 
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
@@ -33,13 +34,6 @@ def title(row):
 def handles(value):
     """Normalize only handle-valued fields; ordinary prose is not a keep-list."""
     return handle_tokens(value)
-
-
-def timestamp(value):
-    if isinstance(value, (int, float)):
-        return float(value)
-    dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-    return dt.replace(tzinfo=timezone.utc).timestamp() if dt.tzinfo is None else dt.timestamp()
 
 
 def resolved_in_flight(row):
@@ -261,7 +255,7 @@ def plan_cut(root, rows, interface, state, finished=False):
             resolved, targets = resolved_in_flight(raw), []
             if not resolved and isinstance(raw, dict):
                 for key in raw:
-                    if key in TARGET_FIELDS:
+                    if target_field(key):
                         targets.extend(resolve_targets(raw[key], f"in_flight[{n}].{key}"))
             if not resolved:
                 if not targets:

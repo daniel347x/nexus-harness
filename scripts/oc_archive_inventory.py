@@ -22,6 +22,12 @@ TARGET_FIELDS = {"socket", "target", "targets", "target_handle", "target_handles
                  "write_region", "write_regions", "declared_write_region", "declared_write_regions"}
 
 
+def target_field(key):
+    """Explicit spatial target fields, not role/what/on_return or target_version."""
+    return key in TARGET_FIELDS or isinstance(key, str) and re.fullmatch(
+        r"(?:(?:explicit|declared|write|target)_)*(?:target|region)s?(?:_(?:handles?|ids?|uuids?|nodes?|scopes?))?", key) is not None
+
+
 def handle_tokens(value):
     """Tokens in a handle-valued field, never a whole state's arbitrary prose.
 
@@ -114,7 +120,12 @@ def decode_record(note, key):
             return [restore(v, lexical[i], path) for i, v in enumerate(typed)]
         handle_field = any(re.fullmatch(r"active_scopes(?:_\d+)?", p) for p in path) or "stage_configuration" in path
         handle_field |= "nodes" in path and any(re.fullmatch(r"keep_writable(?:_\d+)?", p) for p in path)
-        handle_field |= "in_flight" in path and any(p in TARGET_FIELDS for p in path)
+        handle_field |= "in_flight" in path and any(target_field(p) for p in path)
+        if key == "gate_record":
+            handle_field |= any(p in ("scope", "rows", "sources", "evidence", "decision") for p in path)
+        if key == "program_interface":
+            handle_field |= "seed" in path and any(p in ("skyview", "master_spec") for p in path)
+            handle_field |= "sessions" in path and "briefs" in path
         return lexical if handle_field and isinstance(lexical, str) else typed
 
     return restore(block[key], raw) if raw is not None else block[key]
