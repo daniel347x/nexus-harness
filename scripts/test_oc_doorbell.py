@@ -137,7 +137,8 @@ def test_both_wait_loops_exit_9_with_the_handed_over_line(tmp_path, monkeypatch)
     monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("running", [], ""))
     monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
     code, out = run(oc_seat.do_wait, "ses_T", 60, superseded=lambda: "🔕 handed")
-    assert code == 9 and out.strip() == "🔕 handed"
+    assert code == 9 and out.splitlines()[0] == "🔕 handed"
+    assert "proxy observation unavailable" in out  # observation is printed even on the unchanged handover return
 
 
 def test_opencode_wait_says_unknown_never_still_running_and_gone_is_an_error(monkeypatch):
