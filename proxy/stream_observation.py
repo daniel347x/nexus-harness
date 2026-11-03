@@ -867,6 +867,7 @@ class ObservationStore:
             self._health_error("persistence_writer_error")
 
     def _prune(self):
+        """Retain (c)'s cross-epoch execution witness while any row for its session remains."""
         now = self.clock()
         removed = set()
         for key, cell in list(self.transport.items()):
@@ -881,9 +882,12 @@ class ObservationStore:
         for eid in removed - exchanges:
             self.requests.pop(eid, None)
         held_sessions = {(c.get("native_epoch"), c["session_id"]) for c in list(self.transport.values()) + list(self.retained.values())}
+        execution_sessions = {sid for _, sid in held_sessions}
         old_events = [key for key, event in self.native_events.items() if
-                      (event["native_epoch"], event["session_id"]) not in held_sessions and
-                      (None, event["session_id"]) not in held_sessions and event.get("created", now) < now - 3600_000]
+                       (event["native_epoch"], event["session_id"]) not in held_sessions and
+                       (None, event["session_id"]) not in held_sessions and
+                       not (event["type"] in EXECUTION_ENDS and event["session_id"] in execution_sessions) and
+                       event.get("created", now) < now - 3600_000]
         for key in old_events:
             self.native_events.pop(key, None)
         if old_events:
