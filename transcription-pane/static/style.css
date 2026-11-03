@@ -1,6 +1,9 @@
 :root {
   --bg: #15171c; --panel: #1d2027; --line: #2c313b; --text: #e6e8ec; --dim: #8a919e;
   --green: #4cd964; --amber: #ffb347; --red: #ff6b6b; --blue: #4da3ff;
+  /* pane titles (.pane-title below; the same in sessions.css): a bright amber that names a pane and nothing else, yellower
+     than --amber (the target pill), deeper than the notes' yellow */
+  --pane-title: #ffbb00; --pane-title-rule: rgba(255,187,0,.45);
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
@@ -197,10 +200,19 @@ body.column-dragging { cursor: col-resize; user-select: none; }
 body.claude-mode #claude-viewer { display: flex; min-width: 0; min-height: 600px; }
 #claude-sessions-frame { display: block; width: 100%; height: 100%; min-height: 600px; border: 0; background: var(--bg); }
 /* The header's pane toggles (app.js paneToggles), Claude mode only: body.hide-‹pane› hides that pane by CSS, never
-   remounting it, with its divider; the rest take its room. ☰ Programs, 💬 Conversation, 📄 View and ★ Starred are the
-   sessions frame's columns (sessions.css html.hide-*, view-on, stars-on); with all four off that frame goes, as does the
-   editor with ✎ and ⚙ off. */
+   remounting it, with its divider; the rest take its room. ☰ Programs, 💬 Conversation, ★ Starred and 📄 View are the
+   sessions frame's columns, left to right in the toggles' order (sessions.css html.hide-*, stars-on, view-on); with all four
+   off that frame goes, as does the editor with ✎ and ⚙ off. */
 .pane-toggles { display: inline-flex; gap: 3px; }
+/* Pane titles, Claude mode only: each desktop pane opens with one small, bright, bold title and a thin rule across the pane
+   under it, Dictation's and Tool's here, the sessions frame's four the same in sessions.css (.pane-title). */
+.pane-title { display: none; }
+body.claude-mode .pane-title { display: block; flex: none; min-width: 0; margin: 0; padding: 4px 0 2px; border-bottom: 1px solid var(--pane-title-rule);
+  color: var(--pane-title); font: 800 11px/14px system-ui, -apple-system, "Segoe UI", sans-serif; letter-spacing: .09em; text-transform: uppercase;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: none; }
+/* Dictation's rows stand 6px apart (4px under its title); in Tool's bordered box it spans the box under the top border. */
+body.claude-mode #editor-main > .pane-title { margin-bottom: -2px; }
+body.claude-mode #tool-inspector > .pane-title { margin: -6px -8px 0; padding: 3px 8px 2px; }
 .pane-toggles button[aria-pressed="true"], #usage-toggle[aria-pressed="true"] { background: #24354c; color: #e3eeff; border-color: #3d5a80; }
 .pane-toggles button[aria-pressed="false"], #usage-toggle[aria-pressed="false"] { color: var(--dim); }
 body.claude-mode.hide-dictation #editor-main, body.claude-mode.hide-dictation #tool-divider,

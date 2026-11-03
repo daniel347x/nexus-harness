@@ -2241,14 +2241,14 @@
     //   id=opc-pane@desktopStarsPane,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The desktop ★ Starred pane, a column of its own at the right, shown while this page's root carries stars-on (the editor's ★ Starred pane toggle, app.js paneToggles, or on a page on its own its own button): called whenever that may have changed, it mounts the shared list (item-stars.js openList) on first show, in #stars-pane with #item-stars as the large reader's overlay, and otherwise tells it the pane left or came back (listShown). Hidden, it is only hidden, never remounted. This conversation and This program are the conversation on screen (ribbon repaints the list as that changes); Show in conversation is showStar.,
+    //   comment=The desktop ★ Starred pane, a column of its own right of the conversation and left of View, shown while this page's root carries stars-on (the editor's ★ Starred pane toggle, app.js paneToggles, or on a page on its own its own button): called whenever that may have changed, it mounts the shared list (item-stars.js openList) on first show, in #stars-list under the pane's title (#stars-pane) with #item-stars as the large reader's overlay, and otherwise tells it the pane left or came back (listShown). Hidden, it is only hidden, never remounted. This conversation and This program are the conversation on screen (ribbon repaints the list as that changes); Show in conversation is showStar.,
     // ]
     function starsChanged() {
       const on=starsShown(),was=!!state.starsOn,stars=globalThis.opcItemStars;
       $('pane-stars')?.setAttribute('aria-pressed',String(on));
-      if(on && $('stars-pane') && stars?.available && stars.openList && !stars.listOpen()) {
+      if(on && $('stars-list') && stars?.available && stars.openList && !stars.listOpen()) {
         state.starsOn=on;
-        return void stars.openList({host:$('stars-pane'),overlay:$('item-stars'),here:()=>({session:conversationKey(),program:sessionProgram()}),show:(key,entry)=>showStar(key,entry)});
+        return void stars.openList({host:$('stars-list'),overlay:$('item-stars'),here:()=>({session:conversationKey(),program:sessionProgram()}),show:(key,entry)=>showStar(key,entry)});
       }
       if(on===was)return;
       state.starsOn=on;stars?.listShown?.(on);

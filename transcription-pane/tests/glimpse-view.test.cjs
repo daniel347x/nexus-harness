@@ -293,7 +293,7 @@ test('/m View is the whole page in one lazy, unsandboxed frame; the desktop has 
   const js=fs.readFileSync(path.join(root,'m.js'),'utf8');
   assert.match(js,/if \(!frame\.getAttribute\('src'\)\) frame\.src='\/glimpse\.html';/);
   assert.match(js,/state\.view === 'programs' \|\| state\.view === 'glimpse'\) \{ await pollReceipts\(\); pollControls\(\); return; \}/);
-  // The desktop: the header's 📄 View is the fifth pane toggle, a button (no link, no new tab), starting hidden; OpenCode
+  // The desktop: the header's 📄 View is the sixth (last) pane toggle, a button (no link, no new tab), starting hidden; OpenCode
   // mode's sheet and the View pane right of the conversation each hold one lazy, unsandboxed frame whose id keys View's
   // history as the desktop's.
   const index=fs.readFileSync(path.join(root,'index.html'),'utf8'),toggle=index.match(/<[a-z]+ [^>]*data-pane-toggle="view"[^>]*>/)?.[0];

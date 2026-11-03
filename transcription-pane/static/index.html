@@ -24,8 +24,8 @@
       <button type="button" class="mini" data-pane-toggle="tool" aria-pressed="true" title="Show or hide the tool column (the selected call stays held)">⚙ Tool</button>
       <button type="button" class="mini" data-pane-toggle="sidebar" aria-pressed="true" title="Show or hide the Programs pane: programs and Manager sessions">☰ Programs</button>
       <button type="button" class="mini" data-pane-toggle="conversation" aria-pressed="true" title="Show or hide the conversation column">💬 Conversation</button>
-      <button type="button" class="mini" data-pane-toggle="view" aria-pressed="false" title="Show or hide View, right of the conversation: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. A handle clicked anywhere in the Manager App opens it">📄 View</button>
-      <button type="button" class="mini" data-pane-toggle="stars" aria-pressed="false" title="Show or hide ★ Starred, at the right: the messages and tool calls you starred or noted (This conversation · This program · All). Hidden, it keeps its place">★ Starred</button>
+      <button type="button" class="mini" data-pane-toggle="stars" aria-pressed="false" title="Show or hide ★ Starred, right of the conversation: the messages and tool calls you starred or noted (This conversation · This program · All). Hidden, it keeps its place">★ Starred</button>
+      <button type="button" class="mini" data-pane-toggle="view" aria-pressed="false" title="Show or hide View, at the right: a NEXUS Dock, slice group or node, rendered as the Workflowy extension's dock renders it, with its history. A handle clicked anywhere in the Manager App opens it">📄 View</button>
     </span>
     <div id="status" class="status">starting…</div>
     <button id="status-history" type="button" class="mini" title="Full Send, Refine and other status messages from this page">Status</button>
@@ -74,6 +74,8 @@
   <div id="pane-layout">
   <div id="pane-editor">
   <div id="editor-main">
+  <!-- Each pane opens with its title in Claude mode (style.css .pane-title; the sessions frame's four in sessions.css). -->
+  <div class="pane-title">Dictation</div>
   <section id="target-row" class="row">
     <label for="backend-select">surface</label>
     <select id="backend-select" aria-label="Conversation surface"><option value="opencode">OpenCode / CodeNomad (legacy)</option><option value="claude">Managers · Claude / OpenCode</option></select>
@@ -164,6 +166,7 @@
   </section>
   <div id="inspector-outer-divider" class="inspector-divider" role="separator" tabindex="0" aria-label="Resize dictation and tool inspector" aria-orientation="horizontal" hidden></div>
   <section id="tool-inspector" aria-label="Selected tool call">
+    <div class="pane-title">Tool</div>
     <div class="row small inspector-head">
       <details id="inspector-details">
         <summary title="Source details and read status of the selected call"><span id="inspector-title">No tool call selected · click a tool in the conversation</span> <span id="inspector-time" class="dim"></span></summary>

@@ -991,7 +991,7 @@
     check('desktop: a deliberate open of a live Manager targets it (the editor hears hello) ['+hellos.length+']',hellos.length>=1);
     check('desktop: the ribbon shows ★ Starred and the global ⋯ its ★ entry once the server has item stars',!de('ribbon-stars').hidden&&
       !!dd.querySelector('.global-menu .item-stars-open')&&!dd.querySelector('.global-menu .item-stars-open').hidden);
-    check('desktop: before any way in, no column and no list: the page is as it was',!rect(pop).width&&!pop.children.length&&!dd.documentElement.classList.contains('stars-on'));
+    check('desktop: before any way in, no column and no list: the page is as it was',!rect(pop).width&&!pop.querySelector('.opc-stars-panel')&&!de('stars-list').children.length&&!dd.documentElement.classList.contains('stars-on'));
     de('ribbon-stars').click();await sleep(40);
     check('desktop: the ribbon\'s ★ shows the pane, a column right of the conversation, at This conversation ['+ditems().join(' | ')+']',rect(pop).width>200&&rect(pop).left>=rect(de('history')).right&&dd.documentElement.classList.contains('stars-on')&&
       dbigHost.hidden&&dscope('conversation').getAttribute('aria-checked')==='true'&&ditems().join()===d1Key&&dscope('program').hidden&&de('pane-stars').getAttribute('aria-pressed')==='true');
@@ -1033,9 +1033,11 @@
       ditem(d2Key).querySelector('.opc-stars-expand').click();await sleep(20);dbigHost.querySelector('.opc-stars-expanded').click();await sleep(20);
       record('desktop: a press outside the Expand panel closes it alone',!dbigHost.querySelector('.opc-stars-expanded')&&dbigHost.hidden&&rect(pop).width>200);
     }else record('desktop: Escape and a press outside (no Expand view to close)',false);
-    await reviewNotes(dw,pop,DS,'desktop');
-    await reviewTopRows(dw,pop,DS,'desktop');
-    await scrollEntries(dw,pop,DS,'desktop');
+    // These remount the list themselves: in the list's own host under the pane's title, as the page mounts it.
+    await reviewNotes(dw,de('stars-list'),DS,'desktop');
+    await reviewTopRows(dw,de('stars-list'),DS,'desktop');
+    await scrollEntries(dw,de('stars-list'),DS,'desktop');
+    record('desktop: the pane keeps its one title over the list',pop.querySelector(':scope > .pane-title')?.textContent==='Starred'&&pop.querySelectorAll('.pane-title').length===1);
     dd.querySelector('.global-menu .item-stars-open').click();await sleep(20);
     check('desktop: the destination check starts from a collapsed entry',!!ditem(d2Key)&&!ditem(d2Key).dataset.open);
     hellos.length=0;

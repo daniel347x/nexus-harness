@@ -8,6 +8,11 @@
   --link:#a9c9ff; --focus:#a9c9ff; --error-text:#ffb3b3;
   --font:system-ui,sans-serif; --mono:ui-monospace,SFMono-Regular,Consolas,monospace;
   --fs-base:14px; --fs-prose:14.5px; --fs-small:12.5px; --fs-tiny:11px; --fs-micro:10.5px;
+  /* pane titles (.pane-title, the same in style.css): a bright amber that names a pane and nothing else, the orange-yellow
+     between the editor's orange target pill (#ffb347) and the notes' yellow, more vivid than the stars' gold and the pale
+     running/waiting amber, yellower than the gauge's orange and the reds */
+  --pane-title:#ffbb00; --pane-title-rule:rgba(255,187,0,.45); --pane-title-fs:11px;
+  --pane-title-room:25px; /* an open pane's title and the space under it: 4px + 14px line + 2px + the 1px rule + 4px */
 
   /* top: status ribbon (always visible) */
   --activity-bg:#252d3b; --activity-border:#8392aa; --activity-fs:14px;
@@ -117,19 +122,23 @@ main { display:grid; grid-template-columns:clamp(200px,var(--side-width,34%),75%
 .side-divider:hover,.side-divider.dragging { background:var(--side-divider-hover); }
 body.side-dragging { cursor:col-resize; user-select:none; }
 body:not(.embedded) main { height:calc(100vh - 110px); }
+/* Inside the editor the columns start at the frame's top, so their titles line up with Dictation's and Tool's beside them
+   (the narrow stacked layout keeps its padding and its auto height). */
+@media(min-width:641px) { body.embedded { padding-top:0; } body.embedded main { height:calc(100vh - 12px); } }
 /* The editor page's ☰ Programs / 💬 Conversation toggles (app.js paneToggles) mark this embedded page's root: the hidden
    column and the divider go (CSS only, nothing remounts), and the other column takes the full width. */
 html.hide-sidebar main > aside,html.hide-sidebar main > .side-divider,html.hide-conversation main > .side-divider,html.hide-conversation main > #history { display:none; }
 html.hide-sidebar main,html.hide-conversation main { grid-template-columns:minmax(0,1fr); }
-/* 📄 View: a column of its own right of the conversation, with its own divider, shown only while the root carries view-on
-   (the editor's 📄 View toggle, or this page's own button), so without it the page is exactly as before. With the
-   conversation hidden, View takes its place beside the list, sized by the list's own divider. */
+/* Left to right: the list, the conversation, ★ Starred, 📄 View (sessions.html order; the editor's toggles in the same order).
+   📄 View: a column of its own at the right, with its own divider, shown only while the root carries view-on (the editor's
+   📄 View toggle, or this page's own button), so without it the page is exactly as before. With nothing but the list left
+   of it, View takes the conversation's place beside the list, sized by the list's own divider. */
 #view-divider,#desktop-view { display:none; }
 html.view-on main > #desktop-view { display:flex; }
-/* ★ Starred: a column of its own at the right, with its own divider, shown only while the root carries stars-on, so
-   without it the page is exactly as before. Beside it the other columns give way evenly down to the room they need; a
-   conversation (or View in its place) keeps 150px. With nothing left of it but the list, it takes the conversation's place
-   as View does, and alone it takes the page. */
+/* ★ Starred: a column of its own right of the conversation, left of View, with its own divider, shown only while the root
+   carries stars-on, so without it the page is exactly as before. Beside it the other columns give way evenly down to the
+   room they need; a conversation (or ★ Starred in its place) keeps 150px. With nothing left of it but the list, it takes the
+   conversation's place as View does (View, when shown, keeping its own width at the right), and alone it takes the page. */
 #stars-divider,#stars-pane { display:none; }
 html.stars-on main > #stars-pane { display:flex; }
 @media(min-width:641px) {
@@ -139,14 +148,16 @@ html.stars-on main > #stars-pane { display:flex; }
   html.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
   html.view-on:not(.hide-conversation) main > #view-divider { display:block; }
   html.view-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
-  html.stars-on main,html.stars-on.view-on.hide-conversation main { --list:minmax(0,clamp(200px,var(--side-width,34%),75%)); --stars:minmax(0,clamp(200px,var(--stars-width,34%),75%));
-    grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars); }
-  html.stars-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px minmax(0,clamp(200px,var(--view-width,40%),75%)) 8px var(--stars); }
-  html.stars-on.hide-sidebar main,html.stars-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--stars); }
-  html.stars-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px minmax(0,clamp(200px,var(--view-width,40%),75%)) 8px var(--stars); }
+  html.stars-on main { --list:minmax(0,clamp(200px,var(--side-width,34%),75%)); --stars:minmax(0,clamp(200px,var(--stars-width,34%),75%));
+    --view:minmax(0,clamp(200px,var(--view-width,40%),75%)); grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars); }
+  html.stars-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
+  html.stars-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--stars); }
+  html.stars-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
   html.stars-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(0,1fr); }
+  html.stars-on.view-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--view); }
   html.stars-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
-  html.stars-on:not(.hide-conversation) main > #stars-divider,html.stars-on.view-on main > #stars-divider { display:block; }
+  html.stars-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--view); }
+  html.stars-on:not(.hide-conversation) main > #stars-divider,html.stars-on.view-on main > #view-divider { display:block; }
   html.stars-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
 }
 aside,section { min-width:0; }
@@ -155,6 +166,13 @@ button,select { font:inherit; background:var(--surface-3); color:inherit; border
 button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
 .controls { display:flex; flex-wrap:wrap; align-items:center; gap:7px; margin:4px 0; }
 [role=status] { overflow-wrap:anywhere; } [role=status][data-error=true] { color:var(--error-text); }
+/* Pane titles (sessions.html: Programs, Conversation, ★ Starred, View; the editor's Dictation and Tool in style.css, the same
+   look): each desktop pane opens with one small, bright, bold title and a thin rule across the pane under it. */
+.pane-title { flex:none; min-width:0; margin:0 0 4px; padding:4px 0 2px; border-bottom:1px solid var(--pane-title-rule); color:var(--pane-title);
+  font:800 var(--pane-title-fs)/14px var(--font); letter-spacing:.09em; text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; user-select:none; }
+/* In a bordered pane it spans the box under its top border, its text at the box's inset; every title's text and rule stand
+   at the same height, here and in the editor beside this frame. */
+:is(#desktop-view,#stars-pane) > .pane-title { margin:0; padding:3px 8px 2px; }
 
 /* ------------------------------------------------------------------ sidebar */
 /* overflow-anchor:none: the list keeps its own reading position across redraws (sessions.js listAnchor); iOS WebKit has no native one. */
@@ -646,9 +664,9 @@ button.link { background:none; border:0; padding:0; color:var(--link); font-size
 .pane-switch button:hover { background:var(--surface-3); }
 .pane-switch button[aria-pressed=true] { background:var(--surface-hi); color:var(--text); font-weight:650; }
 body.embedded #history-switch { display:none; }
-/* 📄 View's column (sessions.html #desktop-view, shown by html.view-on above): glimpse.html fills it. */
-.desktop-view { min-width:0; min-height:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
-#desktop-view-frame { flex:1; display:block; width:100%; height:100%; border:0; background:var(--bg); }
+/* 📄 View's column (sessions.html #desktop-view, shown by html.view-on above): glimpse.html fills it under its title. */
+.desktop-view { flex-direction:column; min-width:0; min-height:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
+#desktop-view-frame { flex:1; display:block; width:100%; height:100%; min-height:0; border:0; background:var(--bg); }
 body.side-dragging #desktop-view-frame { pointer-events:none; }
 /* The status topbar is one row: the context pie, the conversation's name immediately beside it, then the
    activity banner (whose own state dot stays inside it). The name alone may shrink; the pie never does. */
@@ -690,8 +708,8 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-new > button:hover:not(:disabled) { background:var(--surface-3); color:var(--text); }
 /* The one New Manager box, moved here when opened from this row (app.js placeNewBox). It lies over the conversation, so
    opening it changes no height: Following and the reading place never notice. It hangs from the row whatever the row wraps
-   to, and fits the frame: on this absolute box 100% is the row's own height. It shows only while it holds something. */
-#history-new-slot { display:none; position:absolute; top:calc(100% + 3px); right:0; width:min(460px,100%); max-height:calc(100vh - 27px - 100%); overflow:auto; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface); box-shadow:0 8px 28px #0008; }
+   to, and fits the frame under the pane's title: on this absolute box 100% is the row's own height. It shows only while it holds something. */
+#history-new-slot { display:none; position:absolute; top:calc(100% + 3px); right:0; width:min(460px,100%); max-height:calc(100vh - 15px - var(--pane-title-room) - 100%); overflow:auto; border:1px solid var(--line-strong); border-radius:6px; background:var(--surface); box-shadow:0 8px 28px #0008; }
 #history-new-slot:has(#claude-new-manager-form:not([hidden]),#claude-new-sub-form:not([hidden]),#claude-new-status:not(:empty)) { display:block; }
 #history-new-slot :is(#claude-new-manager-form,#claude-new-sub-form) { margin-top:0; border:0; }
 /* Box closed, launch under way: this line alone stays, and ✕ (a click on it) dismisses it. */
@@ -778,7 +796,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
    conversation pane at full size down to just above the pill, however many rows it has; a press in the margin left round it
    closes it. A reply row's left bar: red unread, dim read, amber under way; each of your messages is its own row above, on
    your messages' green. An unread round is marked below as one unit. */
-#history-rounds { position:absolute; z-index:6; inset:14px 14px 60px; container-type:inline-size;
+#history-rounds { position:absolute; z-index:6; inset:var(--pane-title-room) 14px 60px; container-type:inline-size;
   display:flex; flex-direction:column; gap:8px; padding:10px 12px 12px; border:1px solid var(--line-strong); border-radius:10px;
   background:var(--surface); box-shadow:0 8px 28px rgba(0,0,0,.55); }
 #history-rounds[hidden] { display:none; }
@@ -1097,7 +1115,11 @@ body.embedded > header { display: none; }
 #item-stars { position:fixed; inset:0; z-index:85; display:flex; align-items:flex-start; justify-content:center; padding:6vh 20px 20px; background:rgba(0,0,0,.45); }
 #item-stars[hidden] { display:none; }
 #stars-pane { flex-direction:column; min-width:0; min-height:0; border:1px solid var(--line); border-radius:6px; background:var(--bg); overflow:hidden; }
-#stars-pane .opc-stars-panel { flex:1 1 auto; display:flex; flex-direction:column; gap:8px; min-height:0; padding:8px 10px 10px; }
+/* The list mounts under the pane's title (sessions.html #stars-list), whose title it is: the list's own ★ Starred heading
+   (the phone's) does not show twice. */
+#stars-list { flex:1 1 auto; display:flex; flex-direction:column; min-width:0; min-height:0; }
+#stars-pane .opc-stars-title { display:none; }
+#stars-pane .opc-stars-panel { flex:1 1 auto; display:flex; flex-direction:column; gap:8px; min-height:0; padding:5px 10px 10px; }
 :is(#item-stars,#stars-pane) .opc-stars-top { flex:none; display:flex; flex-wrap:wrap; align-items:center; gap:6px 10px; }
 :is(#item-stars,#stars-pane) .opc-stars-title { font-size:16px; }
 :is(#item-stars,#stars-pane) .opc-stars-count { flex:1 0 auto; font-size:var(--fs-small,12px); color:var(--text-dim); }

@@ -18,12 +18,16 @@ limit to a pixel floor: 86 CSS px with Tool hidden, 230px with Dictation + Tool 
 old saved widths remain draggable and new narrower widths survive reload. The inner divider can give Tool up
 to 85% of their combined width, subject to those pixel floors; Dictation's controls and help wrap rather than
 holding the width. The sessions dividers are unchanged. Six header toggles
-(**✎ Dictation · ⚙ Tool · ☰ Programs · 💬 Conversation · 📄 View · ★ Starred**, Claude mode; in OpenCode mode the first four and ★ Starred are
-disabled and 📄 View opens View's sheet over the pane) show or hide those panes in any combination, remembered in this
+(**✎ Dictation · ⚙ Tool · ☰ Programs · 💬 Conversation · ★ Starred · 📄 View**, Claude mode, in their order on screen; in OpenCode
+mode all but 📄 View are disabled and 📄 View opens View's sheet over the pane) show or hide those panes in any combination, remembered in this
 browser: a hidden pane is hidden by CSS, never reloaded, its divider goes with it and the visible panes take its
-room (all off leaves only the header). **📄 View** is a pane of its own right of the conversation, with its own divider,
-and starts hidden (a layout saved before it keeps it hidden); a handle opened in View shows it, and View's Show in
-conversation shows a hidden conversation again. **★ Starred** is the same again, at the right (☆ Starred items, below).
+room (all off leaves only the header). **★ Starred** (☆ Starred items, below) and **📄 View** are panes of their own, in that
+order right of the conversation, each with its own divider, and start hidden (a layout saved before them keeps them hidden;
+one saved while View stood left of ★ Starred keeps its keys, choices and widths in the new order); a handle opened in View
+shows View, and View's Show in conversation shows a hidden conversation again. Every pane opens with its title,
+**DICTATION · TOOL · PROGRAMS · CONVERSATION · STARRED · VIEW**: small bold capitals in one bright amber (`#ffbb00`, a colour
+nothing else uses) over a thin rule across the pane, all six in one line (`.pane-title`, the same in `style.css` and
+`sessions.css`; the sessions frame starts at its top for it; ★ Starred's list keeps its own heading off there).
 **Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
 Claude switch in progress marks the button (**· switching…**). The tool inspector lives in
@@ -2461,9 +2465,9 @@ program ★ and trimming: a starred item never keeps its program or conversation
   index under its locks (`item_stars.py` `_change`), so writes to different keys never clobber each other. Session notes
   keep their own rule (`loadSessionNotes`: a read is adopted only when no save was in flight as it was sent or landed).
 - **★ Starred pane.** The list of what you starred or noted has a place of its own, one renderer on both devices
-  (`item-stars.js` `openList`), mounted on first show and left mounted. **Desktop:** the title bar's sixth pane toggle
-  **★ Starred** shows a column at the right of the sessions frame (`#stars-pane`, its own divider `--stars-width`,
-  `pane_stars_width_v1`; `app.js` `paneToggles` marks the frame `stars-on`, the shown state under its own key
+  (`item-stars.js` `openList`), mounted on first show and left mounted. **Desktop:** the title bar's fifth pane toggle
+  **★ Starred** shows a column right of the conversation, left of 📄 View (`#stars-pane`, the list in its `#stars-list` under
+  the pane's title; its own divider `--stars-width`, `pane_stars_width_v1`; `app.js` `paneToggles` marks the frame `stars-on`, the shown state under its own key
   `pane_stars_pane_v1`, hidden unless it says `shown`, so a layout saved before it is unchanged). It behaves as the other
   panes do: pressed = shown, hidden is only hidden (no repaint; its place, opened entries and choices wait for it), the
   others take its room, and beside it the columns give way evenly down to 150 px for the conversation. **Phone:** a **★**
@@ -3131,8 +3135,8 @@ extension's Markdown dock does, by the same code: `static/glimpse.html` loads th
 around the document). `glimpse.js` holds only the request, the returned Markdown with the daemon's
 rows and render spec, and the view/find state; it reads only the bridge routes above. No key, setup
 or model call.
-On the desktop it opens in place, never in a new tab: in Claude mode as the **📄 View** pane right of the conversation (the
-header's fifth pane toggle), in OpenCode mode as a sheet over the pane with **Close** (the same header button; both
+On the desktop it opens in place, never in a new tab: in Claude mode as the **📄 View** pane at the right (the
+header's sixth pane toggle), in OpenCode mode as a sheet over the pane with **Close** (the same header button; both
 below, under *View history*); dictation stays put. `http://127.0.0.1:9911/glimpse.html` still
 opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 
@@ -3520,8 +3524,8 @@ secondary lines keep the description then source):
 **Every tree row shows its own handle at its left:** its socket, or `[ap:CORE]-NNN` on a Conductor, where the scripts'
 title did not already show it.
 
-**The desktop View pane** (Claude mode): a column of its own in the sidebar page, right of the conversation, with its own
-divider (`--view-width`, `pane_view_width_v1`), shown and hidden by the header's fifth pane toggle **📄 View** (`sessions.html`
+**The desktop View pane** (Claude mode): a column of its own at the right of the sidebar page (right of the conversation and
+of ★ Starred), with its own divider (`--view-width`, `pane_view_width_v1`), shown and hidden by the header's sixth pane toggle **📄 View** (`sessions.html`
 `#desktop-view`; `showPane`, `viewChanged`, `revealPane` in `sessions.js`; `paneToggles` in `app.js` marks the page's root
 `view-on`, the shown state under its own key `pane_view_pane_v1`, hidden unless it says `shown`).
 - **📄 View** is `glimpse.html` in `desktop-view-frame`, loaded on first showing, denser than on the phone (13 px reading
@@ -4944,7 +4948,9 @@ ways in; ⤢ Expand a panel larger than the
 pane, Escape and a press outside closing only it), and Show in conversation opens the other Manager view only at exactly the starred row with
 no target action, the pane staying with its entry open, through its Reload too, until Use as Send / Refine target.
 `pane-toggles` loads the actual editor with the actual sessions frame and `item-stars.js`: all 64 combinations of hidden panes
-(the room the rest take, dividers, nothing crushed or overflowing), ★ Starred mounted on first show, its divider, a list
+(the room the rest take, dividers, nothing crushed or overflowing, ★ Starred left of View, each shown pane's title whole at its
+top-left over its 1px rule, never doubled, the six rules in one line, Dictation's at its 72px floor kept inside it, none in OpenCode
+mode), both dividers beside each other, a layout saved in the old order carrying its keys and widths over, ★ Starred mounted on first show, its divider, a list
 scrolled with an entry open through hide and show, a mark from another device painting nothing while hidden and arriving
 on show, the ribbon's ★, the global ⋯ and the 📝 badge each showing the hidden pane (pressed, remembered) at its scope, a
 way in with nothing to change keeping the place, This conversation following the conversation, Show in conversation with ★

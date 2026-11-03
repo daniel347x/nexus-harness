@@ -7,6 +7,8 @@
 <p>In the integrated pane, selecting a validated OpenCode Manager or live/reconnectable Claude Manager targets Send/Refine automatically. Workers and subagents stay read-only. Browsing never launches/resumes a process; Inspect never changes the target.</p></header>
 <main>
 <aside aria-label="Session inventory">
+<!-- Each desktop pane opens with its title (sessions.css .pane-title; the editor's two in style.css). -->
+<div class="pane-title">Programs</div>
 <div class="side-top">
 <section id="claude-new-manager-row" class="new-manager" aria-label="Start a new Manager" hidden>
 <div class="new-manager-buttons"><button id="claude-new-manager" title="Start a fresh, named Manager conversation and select it for Send; its default first message goes out as soon as it is ready. The current Manager keeps running untouched.">＋ New Manager</button><button id="claude-new-sub" title="New sub-session of the newest Manager-Session (the next letter): its first message, with room for the reason, then Send starts it">↳ Sub-session</button></div>
@@ -67,10 +69,11 @@
 </aside>
 <div id="sessions-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Session list width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow the session list; remembered in this browser"></div>
 <section id="history" aria-label="Stored conversation">
-<!-- Only on this page on its own (no editor around it, whose header has the 📄 View and ★ Starred pane toggles): show or hide them. -->
+<div class="pane-title">Conversation</div>
+<!-- Only on this page on its own (no editor around it, whose header has the ★ Starred and 📄 View pane toggles): show or hide them. -->
 <div id="history-switch" class="pane-switch">
-<button id="pane-view" type="button" aria-pressed="false" title="Show or hide View: NEXUS documents and their history, right of the conversation. A handle clicked on this page opens there">📄 View</button>
-<button id="pane-stars" type="button" aria-pressed="false" title="Show or hide ★ Starred, at the right: the messages and tool calls you starred or noted">★ Starred</button>
+<button id="pane-stars" type="button" aria-pressed="false" title="Show or hide ★ Starred, right of the conversation: the messages and tool calls you starred or noted">★ Starred</button>
+<button id="pane-view" type="button" aria-pressed="false" title="Show or hide View: NEXUS documents and their history, at the right. A handle clicked on this page opens there">📄 View</button>
 </div>
 <div id="history-topbar"><span id="context-gauge" class="context-gauge" data-known="false" role="img" aria-label="Context gauge: unknown" title="Context: no figure known yet"></span>
 <span id="history-session-name" hidden></span>
@@ -120,14 +123,15 @@
 <div class="rounds-foot"><button id="history-rounds-seen" type="button" hidden title="Mark every unread round of this conversation read (Undo for 10 seconds)">Mark all read</button><button id="history-rounds-latest" type="button" title="The newest turn, Following">↓ Latest</button></div>
 </div>
 </section>
-<!-- 📄 View: its own column right of the conversation (glimpse.html, loaded on first use), shown only while this page's root
-     carries view-on: the editor around this frame sets it from its 📄 View pane toggle, a page on its own from 📄 View above. -->
-<div id="view-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="View width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow View; remembered in this browser"></div>
-<div id="desktop-view" class="desktop-view" aria-label="View"><iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe></div>
-<!-- ★ Starred: its own column at the right, the ★ list (item-stars.js openList, mounted on first show), shown only while this page's
-     root carries stars-on: the editor around this frame sets it from its ★ Starred pane toggle, a page on its own from ★ Starred above. -->
+<!-- ★ Starred: its own column right of the conversation, left of View: under its title the ★ list (item-stars.js openList, mounted in
+     #stars-list on first show), shown only while this page's root carries stars-on: the editor around this frame sets it from its
+     ★ Starred pane toggle, a page on its own from ★ Starred above. -->
 <div id="stars-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="★ Starred width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow ★ Starred; remembered in this browser"></div>
-<section id="stars-pane" class="opc-stars-host" aria-label="Starred messages and tool calls"></section>
+<section id="stars-pane" class="opc-stars-host" aria-label="Starred messages and tool calls"><div class="pane-title">Starred</div><div id="stars-list"></div></section>
+<!-- 📄 View: its own column at the right (glimpse.html, loaded on first use), shown only while this page's root carries view-on:
+     the editor around this frame sets it from its 📄 View pane toggle, a page on its own from 📄 View above. -->
+<div id="view-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="View width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow View; remembered in this browser"></div>
+<div id="desktop-view" class="desktop-view" aria-label="View"><div class="pane-title">View</div><iframe id="desktop-view-frame" title="View: NEXUS documents" allow="fullscreen"></iframe></div>
 </main>
 <!-- The large reader over this page (item-stars.js openBig): an entry's ⤢ Expand, a rounds row's whole message; a click outside or Escape closes it. -->
 <div id="item-stars" class="opc-stars-host" role="dialog" aria-modal="true" aria-label="The large reader" hidden></div>
