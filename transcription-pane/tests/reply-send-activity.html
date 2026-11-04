@@ -99,7 +99,7 @@
       const status=()=>d.getElementById(isPhone?'m-status':'status')?.textContent;
       const snapshot=()=>({sent:fx.posts.filter(p=>p.body.submitted?.includes('**User says:**')).map(p=>({target:p.body.executionId||p.body.target?.sessionId,text:p.body.submitted})),status:status(),
         replyChip:[...d.querySelectorAll('.opc-reply-chip')].map(n=>({text:n.textContent,title:n.title,mark:n.dataset.mark})),
-        draftChips:[...d.querySelectorAll('.dr-chip')].map(n=>({text:n.textContent,mark:n.dataset.mark,id:n.dataset.id})),drafts:store.list().map(x=>({id:x.id,text:x.text,live:store.live(x.id)})),
+        draftChips:[...d.querySelectorAll('.dr-chip')].map(n=>({text:n.textContent,mark:n.dataset.mark,id:n.dataset.id})),drafts:store.list().map(x=>({id:x.id,text:x.text,mark:x.mark,note:x.note,live:store.live(x.id)})),
         holding:w.opcReply.reply(KEY)?.holding?.text,focus:d.activeElement?.id||d.activeElement?.className,errors:fx.errors,unknown:fx.unknown});
       return {w,d,fx,store,box,$,edit,select,start,writer,land,send,status,snapshot,isPhone,viewOnly};
     }
@@ -162,12 +162,19 @@
           await until(()=>!w.page.state.sending,'earlier work settled');await sleep(150);const after=e.snapshot();scenarios.at(-1).after=after;
           check(name+' · automatic reply follows the earlier Send exactly once (edited/deleted words are not sent)',activity==='queued-edit'||activity==='queued-delete'?fx.posts.length===1:fx.posts.length===2&&after.sent.length===(activity==='second-chain'?2:1),after);
           if(activity==='queued-edit')check(name+' · edited words kept on their own chip',box.value==='EDITED WAITING REPLY'&&store.get(fx.stages[0].id)?.text===box.value,after);
+          if(!activity.startsWith('queued-')&&after.sent.length===(activity==='second-chain'?1:0)){
+            const staged=fx.stages.find(s=>s.text.includes('Yes, reply 1.')),n=fx.posts.length;
+            d.querySelector('.dr-chip[data-id="'+staged.id+'"]')?.click();const loaded=box.value===staged.text,note=store.get(staged.id)?.note;
+            e.send();await until(()=>fx.posts.length===n+1,'manual recovery');scenarios.at(-1).manual={loaded,note,sent:e.snapshot().sent.length,status:e.status()};
+          }
         }
         if(activity==='retarget')check(name+' · documents existing late binding: reply reaches B, NOT starting Manager A',before.sent[0]?.target===fx.managers[1].executionId,before);
         if(activity==='view-only')check(name+' · read-only Chat changes no Send target: reply still reaches A',before.sent[0]?.target===fx.managers[0].executionId,before);
         if(activity.startsWith('main-'))check(name+' · main input never reaches holding, changes no staged reply or witness',box.value==='Other thread: dictating while Reply runs. Still dictating as the blocks land.'&&fx.holdingAtLand===''&&fx.stages.length===1&&!fx.stages[0].text.includes('Other thread')&&before.sent.length===1,before);
         if(stopped){const chip=d.querySelector('.opc-reply-chip');chip?.click();scenarios.at(-1).tap={reopened:w.opcReply.isOpen(),status:e.$('.opc-note-status')?.textContent,text:e.$('textarea')?.value};
-          check(name+' · deliberate stop still keeps words and the ↩ chip reopens Reply',w.opcReply.isOpen()&&fx.stages.length===0&&(activity==='missing-draft'||e.$('textarea')?.value.includes('MORE WORDS')),e.snapshot());}
+          check(name+' · deliberate stop still keeps words and the ↩ chip reopens Reply',w.opcReply.isOpen()&&fx.stages.length===0&&(activity==='missing-draft'||e.$('textarea')?.value.includes('MORE WORDS')),e.snapshot());
+          if(activity==='missing-draft')e.edit(e.$('textarea'),'Filled the missing reply.');e.$('.opc-note-save').click();await until(()=>fx.posts.length===1,'manual pill Send');
+          scenarios.at(-1).manual={loaded:true,filledGap:activity==='missing-draft',sent:e.snapshot().sent.length,status:e.status()};}
         if(activity==='hidden'){Object.defineProperty(d,'hidden',{configurable:true,value:false});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(30);check(name+' · visible again, same single Send and no cancelled writer',fx.posts.length===1&&fx.providers.length===1&&fx.writers.length===1,e.snapshot());}
         if(activity==='hidden-post'){Object.defineProperty(d,'hidden',{configurable:true,value:true});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pagehide',{persisted:true}));fx.posts[0].release();await until(()=>!w.page.state.sending,'Send settles while hidden');Object.defineProperty(d,'hidden',{configurable:true,value:false});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(25);check(name+' · hiding during the real host handoff neither cancels nor repeats it',fx.posts.length===1,e.snapshot());}
         check(name+' · clean inert transport',fx.errors.length===0&&fx.unknown.length===0,{errors:fx.errors,unknown:fx.unknown});
