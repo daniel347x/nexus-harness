@@ -760,7 +760,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves one frozen move unchanged using current ancestry shared planner fixture rules locator-only history hard keeps scopes and writers; placement stays connective and one run owner cleans every raw read and exact keystone.,
+#   comment=Proves one frozen move unchanged using shared fixture and handle rules locator-only history hard keeps scopes and writers; unresolved new identifiers warn without becoming keeps and one run owner cleans each raw read and exact keystone.,
 # ]
 @with_scry_artifacts
 async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False):
@@ -782,11 +782,13 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
     All projections share the run's cleanup owner, including failed reads.
     Current ancestors use the planner's same subtree fixture predicate; placement
     fixtures alone never keep their descendants.
+    Handle diagnostics may use frozen identities outside the factual projection,
+    never as current keep evidence; unresolved new tokens warn, not invent keeps.
     """
     started, artifacts = time.perf_counter(), _SCRY_ARTIFACTS.get()
     initial_bytes = artifacts.scry_bytes
     identifier, program = entry["row"]["uuid"], root["uuid"]
-    result = {"eligible":False,"reasons":[],"read_seconds":0,"artifact_bytes":0}
+    result = {"eligible":False,"reasons":[],"warnings":[],"read_seconds":0,"artifact_bytes":0}
 
     async def source(handle, depth=None):
         reply, terrain, _ = await scry_source(wf,handle,scry_dir=scry_dir,depth=depth)
@@ -882,13 +884,23 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
         # erase a root fixture's role note (or its newly designated name/tags).
         local = {r["id"]:inventory_row(r,dock_tags=DOCK_TAGS) for r in [*path,*top,*rows]}
         index = HandleIndex(list(local.values()))
+        diagnostic_index = HandleIndex([*witnesses.values(), *local.values()])
         ancestors = {r["id"] for r in path[:-1]}
         path_ids = [r["id"] for r in path]
         for current_id in path_ids[path_ids.index(program):]:
             if any(extent == "subtree" for _, extent in fixture_marks(local[current_id], program)):
                 return kept("fixture")
         def targets(value):
-            return {i for h in handle_tokens(value,index.ap) for i in index.candidates(h)}
+            targets = set()
+            for token in handle_tokens(value, diagnostic_index.ap):
+                warnings = []
+                diagnostic_index.resolve(token, warnings, "recheck handle (frozen/current projection)")
+                for warning in warnings:
+                    if warning not in result["warnings"]:
+                        result["warnings"].append(warning)
+                        print("WARN: " + warning, flush=True)
+                targets.update(index.candidates(token))
+            return targets
         def blocks(value):
             return bool(targets(value) & (ids|ancestors))
         for value in keep.get("nodes",[]):

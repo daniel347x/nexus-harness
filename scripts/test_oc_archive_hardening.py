@@ -154,3 +154,19 @@ def test_current_ancestor_fixture_is_a_full_keep_and_a_narrow_keep(designation, 
             proof = await A.read_move_evidence(wf, root, entry, scry_dir=tmp_path / "placement")
             assert proof["eligible"]
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("field", ["keep", "scope"])
+def test_recheck_names_unknown_mnemonic_without_turning_it_into_a_keep(field, tmp_path, capsys):
+    async def run():
+        wf = Fake()
+        root, _, output = await planned(wf, tmp_path / "initial")
+        entry = next(e for e in output["program"] if e["row"]["id"] == IDS["two"])
+        change = ({"keep_writable": {"written": 2, "nodes": ["ONE QQQQQQ"]}} if field == "keep" else
+                  {"active_scopes": ["subtree(ONE QQQQQQ)"]})
+        wf.rows[IDS["state"]]["note"] = state_note(**change)
+        proof = await A.read_move_evidence(wf, root, entry, scry_dir=tmp_path / "narrow")
+        assert proof["eligible"]
+        assert any("QQQQQQ not found" in w for w in proof["warnings"])
+    asyncio.run(run())
+    assert "WARN: recheck handle (frozen/current projection): QQQQQQ not found" in capsys.readouterr().out
