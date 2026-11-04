@@ -41,10 +41,11 @@
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
   const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
-  // The page's column dividers (sideDivider): the session list's width, and View's and ★ Starred's, measured from the right.
+  // The page's column dividers (sideDivider): the session list's width, and Rounds/Starred/View measured from the right.
   const COLUMNS = Object.freeze({side: {divider: 'sessions-divider', property: '--side-width', key: SIDE_WIDTH, initial: SIDE_DEFAULT, min: SIDE_MIN, max: SIDE_MAX, state: 'sideWidth'},
     view: {divider: 'view-divider', property: '--view-width', key: 'pane_view_width_v1', initial: 40, min: 16, max: 70, state: 'viewWidth', fromRight: true},
-    stars: {divider: 'stars-divider', property: '--stars-width', key: 'pane_stars_width_v1', initial: 34, min: 16, max: 70, state: 'starsWidth', fromRight: true}});
+    stars: {divider: 'stars-divider', property: '--stars-width', key: 'pane_stars_width_v1', initial: 34, min: 16, max: 70, state: 'starsWidth', fromRight: true},
+    rounds: {divider: 'rounds-divider', property: '--rounds-width', key: 'pane_rounds_width_v1', initial: 34, min: 16, max: 70, state: 'roundsWidth', fromRight: true}});
   // This tab's last accepted Inspect and the conversation it was clicked in (sessionStorage: survives a reload, not the tab).
   const HELD_CALL = 'pane_tool_held';
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
@@ -76,7 +77,7 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-  //   comment=Shared viewer/sidebar owner: fresh loads and ten-minute returns start Programs collapsed through foldTree; short trips keep folds. History shares canonical stars notes and bookmarks while guarding live-work writes and placement; menus and independent detail lanes stay shared on desktop and phone.,
+    //   comment=Shared viewer/sidebar owner: fresh loads and ten-minute returns start Programs collapsed through foldTree; short trips keep folds. History shares canonical stars notes and bookmarks while guarding live-work writes and placement; the desktop rounds list re-hosts between pop-up and pane without a second feeder or painter.,
   // ]
   function createClaudeHistory(doc = document) {
     const $ = name => doc.getElementById(name), clientId = id();
@@ -5101,7 +5102,7 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating Rounds pill at the bottom right of the conversation (the phone's, on the desktop), per ROUND (seen-latest.js rounds over state.roundItems, recounted at every repaint and scroll): always shown while a conversation has rows, wherever the reader is (the way into the rounds list), grey "Rounds" with nothing to count; in a Manager conversation its label counts unread completed rounds ↑N above, ●N on screen and ↓N below (Dan's explicit marks, roundReads) and ⋯ while a round streams in; red while any completed round is unread, the accent amber while only the streaming round's rows below are new; pulsing on each arrival and on turning red; the same counts feed the Paused label. Beside it, the yellow notes badge (any conversation with an item-stars store; hidden at none): the entries carrying a note ↑ above, ● on screen and ↓ below (seen-latest.js noted over the same window and outline, paintNotes); its click opens ★ Starred at This conversation (openStars). Each recount also repaints the ● beside each finished reply's ☆ (paintReads). The pill's click opens the rounds panel (roundsPanel), repainted here while open,
+    //   comment=The floating Rounds pill counts the conversation's unread completed rounds and under-way arrivals through the shared ledger; notes badge counts its noted items and paintReads updates reply dots. Repaints the one showing rounds list and reconciles its host by roundsHost. The pill opens the pop-up when undocked; docked it places the first unread else readingPlace in the existing pane.,
     // ]
     function latestBadge() {
       const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
@@ -5121,17 +5122,46 @@
       if(notes && globalThis.opcSeenLatest?.paintNotes)opcSeenLatest.paintNotes(notes,badge.hidden?null:seen().noted?.(state.roundItems || [],
         {epoch:state.epoch,outline:state.outlines?.get(roundsKey())?.view,notes:globalThis.opcItemStars}));
       if(state.roundsShown)paintRoundsPanel();
+      roundsHost();
+    }
+    // @beacon[
+    //   id=opc-pane@roundsHost,
+    //   slice_labels=opc-rounds,opc-pane,
+    //   kind=ast,
+    //   comment=Re-hosts the one desktop rounds element only on a toggle. Settles the existing width anchor and starts the existing outline when a new conversation's first rows arrive (History and non-Managers included); aims by the pop-up rule as outline/read state arrive until touched. Same-conversation resets and jumps keep nodes and scroll. Uses the existing changed bridge and rounds updates; no phone host or second feeder.,
+    // ]
+    function roundsHost() {
+      const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
+      const on=!!parentEditor && !sidebarOnly && !!doc.documentElement?.classList?.contains('rounds-on');
+      const key=state.session?roundsKey():null,changed=on!==!!state.roundsDocked,switched=on && key!==state.roundsHostKey;
+      if(!changed && !switched) {
+        // A conversation chosen before its first rows arrive lands once they do. A same-conversation reset never arms this.
+        if(on && state.roundsOpening && state.roundItems?.length) {
+          state.roundsOpening=false;state.roundsPlace=readingPlace();
+          void historyOutline(); // the pane may have opened before any rows existed, including a History/non-Manager view
+          globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();
+        }
+        // A newly selected conversation's read state can arrive after its outline. The existing repaint opportunity
+        // completes the opening's aim too; after a touch or jump aimRounds is inert, so neither scroll follows the other.
+        if(on)aimRounds();
+        return;
+      }
+      state.roundsDocked=on;state.roundsHostKey=key;
+      if(changed){(on?pane:$('history')).append(panel);panel.setAttribute('role',on?'region':'dialog');
+        if(on)readingResized();} // the toggle changed the column width: use its settled reading place, not pre-observer geometry
+      roundsPanel(on,false,on); // only a toggle re-hosts; only a new host/conversation starts the list afresh
     }
     // @beacon[
     //   id=opc-pane@historyRoundsPanel,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The Rounds pill's click on the desktop, always (even for one round, or none): the rounds panel just above the pill (seen-latest.js paintRounds over state.rounds, the phone's sheet as a panel): every round of the conversation the ledger knows (the rounds not on the page as their outline arrives: historyOutline), oldest first, each of your messages its own row in your messages' green, then the round's reply row, and the one under way, every row previewing its message's start and end; in a Manager conversation each finished reply row's read dot in a left gutter (● unread, ○ read, one click toggling it), an unread round marked as one unit (ringed red on a deep red ground) and the head counting the list itself (roundsHead: ↑N ●N ↓N unread rounds above, in and below the list's view, recounted as it scrolls; red while any round is unread), a click on it (or Enter) bringing the first unread round into view; the round last jumped to marked ↩; opened at the earliest unread round while any is unread, else where you are in the conversation (seen-latest.js placeOpening: placeRounds at 'first', else at readingPlace), else at its newest with ↓ Latest focused, the placed row focused; a ★ tap places it again by the same rule, and until you touch the list (state.roundsAim) an earlier unread round the outline brings is placed again (aimRounds). A row jumps to its message or round (jumpRound through showTurn; no read state changes); with an item-stars store each row has its own ☆ and the head a ★-only filter (only individually starred rows, plus every unread round's rows: open threads), repainted on the stores' notices; ↓ Latest is the old jump to the newest, Following (⟳ Reconnect on a view that stopped updating); Mark all read (with a store, once the outline is in) marks every unread round read with a 10 s Undo toast; ✕, Escape or a press outside only close it. Closed by any reset (another conversation, a reconnect),
+    //   comment=Opens the one desktop rounds list in its current host: every message and round with stars notes menus read dots filter whole reader and Mark all read with Undo, painted by seen-latest.js. Opens at the earliest unread else readingPlace else newest and aims until touched. The pop-up alone closes on Escape outside press or reset and focuses its row; the docked pane closes only at the header toggle and never steals focus. A new host or conversation starts the list afresh; same-conversation resets retain its nodes and scroll.,
     // ]
-    function roundsPanel(open,back=false) {
-      const panel=$('history-rounds');if(!panel?.setAttribute || open===!!state.roundsShown)return;
+    function roundsPanel(open,back=false,reopen=false) {
+      const panel=$('history-rounds');if(!panel?.setAttribute || !open && state.roundsDocked || open===!!state.roundsShown && !reopen)return;
       state.roundsPlace=open?readingPlace():null;  // where you are in the conversation: the list opens there
       panel.hidden=!open;state.roundsShown=open?new Set():null;
+      state.roundsOpening=open && !!state.roundsDocked && !state.roundItems?.length;
       const list=$('history-rounds-list');if(open)list.replaceChildren();
       // A ☆ set anywhere (here, on the message, a rollback) repaints the open list (opcItemStars, when there is one).
       state.roundsUnsubscribe?.();state.roundsUnsubscribe=open?globalThis.opcItemStars?.subscribe?.(()=>{if(state.roundsShown)paintRoundsPanel();}) || null:null;
@@ -5142,9 +5172,10 @@
         // place (the row nearest at or above it, else the first below), that row focused; no place known, the newest and
         // ↓ Latest focused. Until you touch the list, an earlier unread round its outline brings is placed again (aimRounds).
         const placed=globalThis.opcSeenLatest?.placeOpening?.(list,state.roundsPlace);roundsHead();state.roundsAim=true;
-        (placed?.querySelector('.round-jump') || $('history-rounds-latest')).focus?.({preventScroll:true});
+        if(!state.roundsDocked)(placed?.querySelector('.round-jump') || $('history-rounds-latest')).focus?.({preventScroll:true});
       }
       else if(back && !$('history-latest-badge').hidden)$('history-latest-badge').focus?.({preventScroll:true});
+      return true;
     }
     // The outline's rounds read in above the open panel: while you have not touched the list since it was placed (a press,
     // the wheel, a key, a touch: state.roundsAim), the earliest unread round they bring is placed as the opening would
@@ -5229,6 +5260,8 @@
       text(head,said.text);if(typeof head.setAttribute==='function'){if(said.label)head.setAttribute('aria-label',said.label);else head.removeAttribute('aria-label');}
     }
     function paintRoundsPanel() {
+      // fromStart/reset temporarily clears the resident rows, not this host's list. Do not paint an empty window over it.
+      if(state.roundsDocked && !state.roundItems && state.roundsShown?.size)return;
       const s=state.rounds || NO_ROUNDS,lib=globalThis.opcSeenLatest,stale=!!state.session && (state.blocked || !!state.resyncWarn);
       const store=globalThis.opcItemStars?.available?globalThis.opcItemStars:null,only=!!store && !!state.roundsStarred;
       const reads=roundReads(),opened=state.roundsOpened?.key===roundsKey()?state.roundsOpened.id:null;
@@ -5244,7 +5277,7 @@
       const filter=$('history-rounds-starred');if(filter?.setAttribute){filter.hidden=!store;filter.setAttribute('aria-pressed',String(only));}
       text($('history-rounds-latest'),stale?'⟳ Reconnect':'↓ Latest');
     }
-    // A round clicked in the panel: it closes and showTurn shows the round's row (its final reply; without one its last
+    // A round clicked in the list: the pop-up closes (the pane stays) and showTurn shows the round's row (its final reply; without one its last
     // row; the round under way: its first reply row), or, for one of your message rows (message: {seq, uuid}), that
     // message: an instant scroll; no round's read state changes; a row no longer loaded is read again around its
     // position (fromStart).
@@ -5253,6 +5286,7 @@
       const node=(id==='live'?s.live?.node:entry?.node) || null;
       if(id!=='live')state.roundsOpened={key:roundsKey(),id};  // the list's ↩ last opened (page memory, this conversation)
       roundsPanel(false);
+      if(state.roundsShown){state.roundsAim=false;paintRoundsPanel();} // ↩ in place, with no rebuild, re-placement or focus change
       if(!state.session || !at)return;
       const any=node?.isConnected?node:state.order.map(key=>state.rows.get(key)?.node).find(n=>n?.isConnected),turn=any && turnAt(any);
       if(turn)void showTurn({...turn,seq:at.seq,uuid:at.uuid || null,call:null});
@@ -6579,7 +6613,7 @@
     //   id=opc-pane@sideDivider,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The page's draggable column dividers (pointer capture, Left/Right arrows, Home/End), the round-5 column-divider pattern: the session list's width beside the conversation (--side-width) and View's from the right (--view-width), each one percent of main in a CSS variable, clamped and remembered in this browser.,
+    //   comment=The page's column widths for sideDivider (pointer capture Left/Right Home/End): Programs from the left and Rounds Starred View from the right, each a percent of main in its own CSS variable, clamped and remembered in this browser.,
     // ]
     function setSideWidth(value,save=false,column=COLUMNS.side) {
       const c=column,main=$(c.divider)?.parentNode,width=Math.max(c.min,Math.min(c.max,Number.isFinite(value)?value:c.initial));
@@ -6709,7 +6743,7 @@
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       if($('sessions-favorites')){$('sessions-favorites').onclick=()=>foldFavorites();favoritesLabel();}
       if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
-      sideDivider();sideDivider(COLUMNS.view);sideDivider(COLUMNS.stars);
+      sideDivider();sideDivider(COLUMNS.view);sideDivider(COLUMNS.stars);sideDivider(COLUMNS.rounds);
       // Choosing a live seal filter reads the latest status scan once (loadSealScan); a change drops an open Seal all preview.
       $('sessions-role').onchange=()=>{state.seals.preview=null;if(!state.archive && ['seal:unfinished','seal:finished','seal:sealed'].includes($('sessions-role').value))void loadSealScan();inventory();};
       if($('sessions-view')){$('sessions-view').value=setView();$('sessions-view').onchange=()=>void setView($('sessions-view').value);}
@@ -6728,9 +6762,14 @@
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();
-      // The Rounds pill always opens the rounds panel (roundsPanel); the panel's own ↓ Latest is the old jump (⟳ Reconnect
-      // on a view that stopped updating); ✕, Escape or a press outside the panel and the pill only close it.
-      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>roundsPanel(!state.roundsShown);
+      // The summary and the docked pill share this one first-unread action. With no unread, the pill uses the opening rule.
+      const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total){globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');roundsHead();}};
+      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>{
+        if(!state.roundsDocked)return roundsPanel(!state.roundsShown);
+        state.roundsAim=false;
+        if(state.rounds?.total)firstUnseen();
+        else{state.roundsPlace=readingPlace();globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();}
+      };
       // The yellow notes badge beside it: the ★ Starred pane at This conversation with 📝 lit, where every entry it counts is listed, its note whole.
       if($('history-notes-badge'))$('history-notes-badge').onclick=()=>{roundsPanel(false);openStars('conversation','noted');};
       if($('history-rounds')){
@@ -6748,7 +6787,6 @@
         // never moves the list from where you took it (aimRounds).
         for(const kind of ['pointerdown','wheel','keydown','touchstart'])$('history-rounds').addEventListener?.(kind,()=>{state.roundsAim=false;},{passive:true,capture:true});
         // The head's red "N unseen": a click (or Enter / Space on it) brings the first unseen round into the list's view.
-        const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total){globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');roundsHead();}};
         // The head counts the list itself, so it follows the list's own scroll.
         $('history-rounds-list').addEventListener?.('scroll',()=>{if(state.roundsShown)roundsHead();},{passive:true});
         if($('history-rounds-summary')){$('history-rounds-summary').onclick=firstUnseen;
@@ -6757,7 +6795,7 @@
         // it is not outside: the panel stays as it was under them.
         doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target) &&
           !(globalThis.opcItemStars?.readerOpen?.() && $('item-stars')?.contains(event.target)) && !event.target?.closest?.('.opc-note-editor'))roundsPanel(false);},true);
-        doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape'){event.preventDefault?.();roundsPanel(false,true);}});
+        doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape' && roundsPanel(false,true))event.preventDefault?.();});
       }
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
       // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
@@ -6838,7 +6876,7 @@
     wire();return {list,browse,page,latest,inspect,poll,pollDelay,useTarget,targetMessage,state,controls,reconcile,flushRepaints,activity,children,setFollow,enforceFollow,selectionChanged,leftConversation,classify,jump,renderActivity,setActivityHidden,clock,fullTime,tickCallTimers,
       inventory,selectManagerFamily,loadManagerFamily,detailFlush,sidebarFreshness,startRename,setView,historyPage,starKey,starButton,loadStars,toggleStar,loadShowcase,toggleShowcase,loadBookmarks,toggleBookmark,bookmarkButton,loadSessionNotes,saveSessionNote,openSessionNote,atStart,loadOlder,loadNewer,fromStart,navigate,jumpLoading,toFirst,lineageTree,ocList,pollOpenCodeActivity,ocEvidence,blockingWaits,waitDescription,toggleGlance,pollGlances,openInCodeNomad,focusPoll,shortTitle,setSideWidth,
       reconnect,resync,edge,identityOf,isSelected,waitingNow,setAllPrograms,cyclePhoneTree,setSidebarHover,foldFavorites,favoritePaths,openOpenCode,openCodeSession,address,mailbox,header,
-      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,
+      programPosition,positionWhenReady,revealInList,originOf,openInView,handleKey,haltOf,haltBanner,turnAt,callTurn,callStar,showPane,openView,showTurn,viewChanged,starsChanged,roundsHost,
       compactHeader,programsShown,loadProgramCards,openProgramCards,closeProgramCards,paintProgramCards,changeProgramCards,openStars,showStar,conversationKey,currentManager,openCurrentManager};
   }
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
@@ -6861,7 +6899,7 @@
       globalThis.opcShowTurn=turn=>history.showTurn(turn);
       globalThis.opcCurrentManager=Object.freeze({read:history.currentManager,open:history.openCurrentManager});
       globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
-        changed:()=>{history.viewChanged();history.starsChanged();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef)});
+        changed:()=>{history.viewChanged();history.starsChanged();history.roundsHost();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef)});
     }
   }
 })();

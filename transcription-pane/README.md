@@ -17,18 +17,18 @@ limit to a pixel floor: 86 CSS px with Tool hidden, 230px with Dictation + Tool 
 144px Tool), or 144px for Tool alone, even on a wide desktop. Its 40% default and 80% maximum are unchanged;
 old saved widths remain draggable and new narrower widths survive reload. The inner divider can give Tool up
 to 85% of their combined width, subject to those pixel floors; Dictation's controls and help wrap rather than
-holding the width. The sessions dividers are unchanged. Six header toggles
-(**✎ Dictation · ⚙ Tool · ☰ Programs · 💬 Conversation · ★ Starred · 📄 View**, Claude mode, in their order on screen; in OpenCode
+holding the width. Seven header toggles
+(**✎ Dictation · ⚙ Tool · ☰ Programs · 💬 Conversation · 🔔 Rounds · ★ Starred · 📄 View**, Claude mode, in their order on screen; in OpenCode
 mode all but 📄 View are disabled and 📄 View opens View's sheet over the pane) show or hide those panes in any combination, remembered in this
 browser: a hidden pane is hidden by CSS, never reloaded, its divider goes with it and the visible panes take its
-room (all off leaves only the header). The six buttons wrap in a narrow split, all still available, without widening the page.
-**★ Starred** (☆ Starred items, below) and **📄 View** are panes of their own, in that
+room (all off leaves only the header). The seven buttons wrap in a narrow split, all still available, without widening the page.
+**🔔 Rounds**, **★ Starred** (☆ Starred items, below) and **📄 View** are panes of their own, in that
 order right of the conversation, each with its own divider, and start hidden (a layout saved before them keeps them hidden;
 one saved while View stood left of ★ Starred keeps its keys, choices and widths in the new order); a handle opened in View
 shows View, and View's Show in conversation shows a hidden conversation again. Every pane opens with its title,
-**DICTATION · TOOL · PROGRAMS · CONVERSATION · STARRED · VIEW**: small bold capitals in one bright amber (`#ffbb00`, a colour
-nothing else uses) over a thin rule across the pane, all six in one line (`.pane-title`, the same in `style.css` and
-`sessions.css`; the sessions frame starts at its top for it; ★ Starred's list keeps its own heading off there).
+**DICTATION · TOOL · PROGRAMS · CONVERSATION · ROUNDS · STARRED · VIEW**: small bold capitals in one bright amber (`#ffbb00`, a colour
+nothing else uses) over a thin rule across the pane, all seven in one line (`.pane-title`, the same in `style.css` and
+`sessions.css`; the sessions frame starts at its top for it; Rounds and ★ Starred's lists keep their own headings off there).
 **Usage**, right of the header's **Status**, shows or hides the Claude
 and GPT account widgets as a group: collapsed by default and remembered; hidden, they keep polling and switching, and a
 Claude switch in progress marks the button (**· switching…**). The tool inspector lives in
@@ -195,7 +195,7 @@ scrolling up by hand pauses it, and scrolling back to the
 bottom resumes it. Paused never moves the reading position and counts new turns.
 A floating **Rounds** pill sits at the bottom right of the conversation at all times (grey "Rounds" while
 nothing is new; the conversation ends in room for it, so at the newest turn it covers nothing), as on
-the phone (the same rounds, read/unread rule and states, and the same yellow **📝 notes badge** left of it, below). Clicking it always opens the rounds panel
+the phone (the same rounds, read/unread rule and states, and the same yellow **📝 notes badge** left of it, below). With **🔔 Rounds** hidden, clicking it opens the rounds panel
 filling the conversation pane down to just above it, the phone's rounds sheet as a panel (`roundsPanel` in `sessions.js`: every round of the
 conversation, each of your messages its own row above its round's reply row and every row previewing its
 message's start and end, the rounds above the loaded rows read from its lean outline (in a Manager conversation in
@@ -211,7 +211,19 @@ phone): a row jumps straight to its message or round (`showTurn`, an instant scr
 its preview included; a **press-and-hold or right-click** on a row opens that whole message in the ★ list's large reader
 over the viewer (`roundWhole`, as on the phone, below), the panel left open under it; its **↓ Latest** does what the toggle does (the newest turn, Following; ⟳ Reconnect on a view that
 stopped updating); **Mark all read** (a Manager conversation, once its outline is in) marks every unread round read,
-with **Undo** in a toast for about 10 s; ✕, Escape or a click outside only close it. The Paused label carries the same
+with **Undo** in a toast for about 10 s; ✕, Escape or a click outside only close it.
+**🔔 Rounds** in the desktop header re-hosts this very same list beside the conversation (`roundsHost`), not a second list:
+the pane has the same stars, notes, ⋯ menus, ★ filter, dots, whole-message reader, Mark all read / Undo and Latest / Reconnect.
+A round tapped leaves it open, keeps its list scroll and rows, and moves ↩ last opened without writing a read mark;
+even a jump that must read a window around an older round keeps the pane's place. Neither scroll follows the other.
+The pill stays: while the pane shows, it brings the first unread round into view there; with nothing unread, it places the
+list at the conversation's reading place by the ordinary opening rule. Toggle-on, another conversation and a page/frame reload
+use that same rule (earliest unread, else reading place, else newest), aiming at an earlier unread outline arrival until
+the list is touched. Only the header toggle hides the pane: no ✕, and Escape/outside press, Latest, Mark all read, the notes
+badge and a same-conversation reset leave it open. Its toggle and width divider are remembered in this browser, off by default;
+no new polling, store or frame message. It is only in the editor's desktop sessions frame, never `/m`, phone Programs or a
+standalone sessions page. 📦 History uses the same host and its ordinary archived pages, read-only as before.
+The Paused label carries the same
 counts (*Paused · ↑1 ↓2*). In a Manager conversation a finished reply also carries its round's **●** just before its
 📝/☆ (`paintRead`: red while unread, always shown; ○ on hover while read; a click toggles it), so the ★ column at the
 far right never moves; the same ● sits again at the reply's bottom right, in the free space at the end of its last line
@@ -5028,15 +5040,21 @@ global ⋯ show the pane (entries bare until opened; an opened message rendered;
 ways in; ⤢ Expand a panel larger than the
 pane, Escape and a press outside closing only it), and Show in conversation opens the other Manager view only at exactly the starred row with
 no target action, the pane staying with its entry open, through its Reload too, until Use as Send / Refine target.
-`pane-toggles` loads the actual editor with the actual sessions frame and `item-stars.js` in real-time headless CDP frames (width restores use ResizeObserver): all 64 combinations of hidden panes
+`pane-toggles` loads the actual editor with the actual sessions frame and `item-stars.js` in real-time headless CDP frames (width restores use ResizeObserver): all 128 combinations of hidden panes
 (the room the rest take, dividers, nothing crushed or overflowing, ★ Starred left of View, each shown pane's title whole at its
-top-left over its 1px rule, never doubled, the six rules in one line, Dictation's at its 72px floor kept inside it, none in OpenCode
+top-left over its 1px rule, never doubled, the amber rules in one line, Dictation's at its 72px floor kept inside it, none in OpenCode
 mode), both dividers beside each other, a layout saved in the old order carrying its keys and widths over, ★ Starred mounted on first show, its divider, a list
 scrolled with an entry open through hide and show, a mark from another device painting nothing while hidden and arriving
 on show, the ribbon's ★, the global ⋯ and the 📝 badge each showing the hidden pane (pressed, remembered) at its scope, a
 way in with nothing to change keeping the place, This conversation following the conversation, Show in conversation with ★
 Starred alone on screen landing in the conversation pane, a Show that cannot land saying so with Programs hidden, ⤢ Expand
 over the whole page, Escape leaving the pane, and a reload.
+`rounds-pane` uses real CDP frames and the actual editor, sessions page, rounds painter, stars, note editor and marks client:
+one element between hosts, resident and read-required jumps retaining list nodes/scroll/placement without mark writes,
+independent scrolls, both pill modes, the original controls and close rules, conversation/frame changes, a real width-divider
+drag with persistence, History and the standalone-page exclusion. Its 660-row / 120-prose-message fixture records five taps
+per jump case (pop-up and pane, resident and read-required) plus pop-up open/paint/place, raw times, median and max in `timings`.
+The fixture transport has no network latency; real position reads and sequential lean outline reads add server time.
 `?app=` loads another `m.js` for a before/after comparison. `phone-caret.html` taps the actual `/m` text box for
 real at the end of a long draft scrolled to its end: the caret lands in the last paragraph, and nothing under the finger
 ever changes (iOS places the caret after the focus event, possibly later still; Chrome resolves the click earlier and cannot

@@ -1,0 +1,211 @@
+<!doctype html><meta charset="utf-8"><title>Desktop Rounds pane: one list, two hosts, real-frame jump measurements</title>
+<style>body{margin:0}#pane{width:1400px;height:950px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane" title="Actual Manager App, inert transport"></iframe><pre id="results">running…</pre>
+<script>
+// The existing pane-toggles suite owns all 128 layouts. This suite owns the second rounds host, its controls and K1–K7.
+// Measurement uses rounds-map's 60 x 11-row conversation (660 rows / 120 prose messages), actual documents and CDP frames.
+(async()=>{
+  const checks=[],timings={},check=(name,passed)=>{checks.push({name,passed:!!passed});if(!passed)throw Error(name);};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms)),frames=async(n=2)=>{for(let i=0;i<n;i++)await new Promise(requestAnimationFrame);};
+  const until=async(fn,what)=>{for(const end=Date.now()+5000;Date.now()<end;await sleep(5))if(fn())return;throw Error(what+' did not settle');};
+  try{
+    const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const names=['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','sessions.html','sessions.js','sessions.css',
+      'vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','marks.js','seen-latest.js','item-stars.js','note-editor.js',
+      '../../chrome-extension/codenomad-session-watcher/tool-record-text.js','../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'];
+    const [html,app,defaults,core,refineView,hhtml,hjs,hcss,marked,purify,markdown,marks,seen,stars,note,records,previews]=await Promise.all(names.map(read));
+    const uuid='33333333-3333-4333-8333-333333333333',SK='claude:cc-'+uuid;
+    const A={sessionRef:'s1',uuid,executionId:'cc-'+uuid,source:'host',role:'Manager',realRole:'manager',generation:1,title:'Rounds fixture',lifecycle:'live',
+      capabilities:{history:true,nativeInput:false,controls:false,subagents:false},scopes:[{scopeRef:'scope-1',label:'main'}]};
+    const B={...A,sessionRef:'s2',uuid:'44444444-4444-4444-8444-444444444444',executionId:'cc-44444444-4444-4444-8444-444444444444',title:'Other conversation',scopes:[{scopeRef:'scope-2',label:'main'}]};
+    // Same whole() structure as rounds-map: message, four tools/result carriers, reply and receipt, sixty times.
+    const build=(label,session)=>{const E=[],R={};
+      const add=(kind,extra={})=>{const seq=E.length,e={seq,uuid:label+'-u'+seq,recordRef:label+'-r'+seq,scope:'main',kind,status:'stored',text:'',calls:[],partial:false,time:1761000000+seq*10,...extra};
+        if((kind==='user'||kind==='assistant')&&extra.text)e.star={key:'item:'+session+'@'+e.uuid,ref:'ref-'+e.uuid};E.push(e);return e;};
+      for(let i=1;i<=60;i++){const word=label+String(i).padStart(2,'0'),you=add('user',{text:'# '+word+'\nDan asks about '+word+'.'});
+        for(let j=0;j<4;j++){const k=E.length;add('assistant',{calls:[{block:0,id:'c'+k,name:'Bash',callRef:'cr'+k,inputBytes:10,outputBytes:10,status:'stored',previewData:null}]});add('user');}
+        const reply=add('assistant',{text:word+' answer. '+'Words that give this reply some height on a phone screen. '.repeat(6)});
+        add('result',{text:reply.text,receipt:{subtype:'success',is_error:false}});R[i]={you,reply};}
+      return {E,R};};
+    const C=build('R',SK),D=build('B','claude:'+B.executionId);
+    window.inert={requests:[],posts:[],errors:[],stores:{editor:new Map(),viewer:new Map()},channels:[],rr:{},rrRev:0,stars:{},retained:{},starRev:0,starPosts:[],hold:null};
+    const entry=e=>({kind:'message',role:e.kind,session:SK,seq:e.seq,time:e.time,label:{title:A.title},excerpt:e.text,pinned_at:e.time});
+    inert.stars[C.R[55].reply.star.key]={...entry(C.R[55].reply),note:'**A saved note**'};
+    inert.stars[C.R[55].you.star.key]=entry(C.R[55].you);
+    const env=(backend,x)=>({schemaVersion:1,backend,...x}),response=d=>new Response(JSON.stringify(d));
+    const retainedNotes=()=>Object.fromEntries(Object.entries(inert.retained).filter(([,e])=>e.note).map(([k,e])=>[k,e.note]));
+    const starReply=k=>({schemaVersion:1,revision:String(inert.starRev),key:k,entry:inert.stars[k]||inert.retained[k]||null,stars:inert.stars,retainedNotes:retainedNotes()});
+    inert.transport=async(url,init)=>{
+      url=String(url);inert.requests.push(url);const q=Object.fromEntries(new URL(url,location.href).searchParams);
+      if(url.startsWith('/api/marks/round-reads')){
+        const session=q.session||(q.of||'').slice(5,(q.of||'').lastIndexOf('@'))||SK;
+        if(init?.method==='POST'){const b=JSON.parse(init.body);inert.posts.push(b);for(const[k,v]of Object.entries(b.set)){if(v===null)delete inert.rr[k];else inert.rr[k]={read:v,at:Date.now()/1000};}inert.rrRev++;}
+        return response({schemaVersion:1,kind:'round-reads',session,since:1760500000,revision:String(inert.rrRev),reads:inert.rr});
+      }
+      if(url.startsWith('/api/item-stars')){
+        if(init?.method==='POST'){const b=JSON.parse(init.body);inert.starPosts.push(b);
+          if(typeof b.starred==='boolean'){if(b.starred){inert.stars[b.key]=inert.retained[b.key]||entry(C.E.find(e=>e.star?.key===b.key));delete inert.retained[b.key];}
+            else{inert.retained[b.key]=inert.stars[b.key];delete inert.stars[b.key];}}
+          if('note'in b){const e=inert.stars[b.key]||inert.retained[b.key];if(b.note)e.note=b.note;else delete e.note;}
+          inert.starRev++;return response(starReply(b.key));}
+        if(q.key)return response({...starReply(q.key),body:{kind:'message',text:C.E.find(e=>e.star?.key===q.key)?.text||''}});
+        return response({schemaVersion:1,revision:String(inert.starRev),stars:inert.stars,retainedNotes:retainedNotes()});
+      }
+      if(url.startsWith('/api/claude/sessions'))return response(env('claude',{sessions:[A,B],status:'complete',hasMore:false}));
+      if(url.startsWith('/api/claude/events')){
+        if(q.lean&&inert.hold)await inert.hold;
+        const E=q.sessionRef==='s2'?D.E:C.E,cur=q.cursor||'',at=cur?Number(cur.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):E.length-100;
+        const end=cur.startsWith('delta-')?E.length:Math.min(E.length,at+100),more=end<E.length,n=q.sessionRef==='s2'?2:1;
+        return response(env('claude',{sessionRef:q.sessionRef,scopeRef:'scope-'+n,fileEpoch:'epoch-'+n,leafRef:'leaf',events:E.slice(at,end).map(e=>q.lean?{...e,calls:e.calls.map(c=>({id:c.id,block:c.block,name:c.name}))}:{...e}),
+          status:'complete',change:'append',hasMore:more,rowsAhead:more,nextCursor:more?'forward-'+end:null,deltaCursor:'delta-'+end,branches:[],traces:[],diagnostics:[],...(q.lean?{lean:true}:{})}));
+      }
+      if(url.startsWith('/api/history/events')){
+        const E=C.E.filter(e=>e.kind!=='result').map((e,seq)=>({...e,seq})),at=q.fromSeq!==undefined?Number(q.fromSeq):E.length-100,end=Math.min(E.length,at+100),more=end<E.length;
+        return response(env('history',{source:'history',sessionRef:'hs-1',scopeRef:'hsc-1',fileEpoch:'h_e1',events:E.slice(at,end),hasMore:more,rowsAhead:more,nextCursor:more?'history-'+end:null,deltaCursor:null,status:'complete',change:'snapshot'}));
+      }
+      if(url==='/api/pins')return response({schemaVersion:1,pins:{}});
+      if(url==='/api/tool-selection')return response({epoch:'mail',revision:0,selection:null});
+      if(url==='/api/claude/launch-defaults')return response(env('claude',{name:'Manager-Session-185',model:'claude-opus-5-5',effort:'xhigh'}));
+      if(url==='/api/claude/first-messages')return response(env('claude',{manager:'Hello {N}',subSession:'Hello {letter}'}));
+      throw Error('No live route permitted: '+url);
+    };
+    const mock=owner=>`window.fixture={errors:[]};addEventListener('error',e=>fixture.errors.push(e.message));addEventListener('unhandledrejection',e=>fixture.errors.push(String(e.reason?.stack||e.reason)));
+      const inert=top.inert,store=inert.stores.${owner};window.fetch=(...a)=>inert.transport(...a);
+      Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      window.BroadcastChannel=class{constructor(){inert.channels.push(this);}postMessage(data){for(const c of inert.channels)if(c!==this)queueMicrotask(()=>c.onmessage?.({data}));}close(){}};`;
+    const scripts=xs=>xs.map(x=>'<script>'+safe(x)+'<\/script>').join('');
+    const editor=html.replace('<head>',`<head><base href="${base.href}">`).replace(/  <script src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>scripts([mock('editor'),defaults,core,refineView,app.replace(/main\(\);\s*$/,'')+'\nfixture.api={state,setBackend,paneToggles,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
+    const viewer=hhtml.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+hcss+'</style><link rel="stylesheet" href="'+new URL('note-editor.css',base)+'"></head>')
+      .replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>scripts([mock('viewer'),records,previews,marked,purify,markdown,note,marks,stars,seen,hjs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
+    const frame=document.getElementById('pane');let w,d,inner,hw,hd,api;
+    const el=id=>d.getElementById(id),he=id=>hd.getElementById(id),button=p=>d.querySelector(`[data-pane-toggle="${p}"]`);
+    const loadViewer=async()=>{inner=el('claude-sessions-frame');inner.srcdoc=viewer;await new Promise(r=>inner.onload=r);hw=inner.contentWindow;hd=hw.document;api=hw.fixture.api;await frames();};
+    const load=async()=>{frame.srcdoc=editor;await new Promise(r=>frame.onload=r);w=frame.contentWindow;d=w.document;w.fixture.api.setBackend('claude');await loadViewer();};
+    await load();
+    check('new Rounds toggle exists immediately right of Conversation',!!button('rounds')&&button('conversation').nextElementSibling===button('rounds'));
+    const shown=n=>!!n?.getClientRects().length,near=(a,b)=>Math.abs(a-b)<=1;
+    check('off on first load, no pane divider; one hidden pop-up list',button('rounds').getAttribute('aria-pressed')==='false'&&!shown(he('rounds-pane'))&&!shown(he('rounds-divider'))&&hd.querySelectorAll('#history-rounds-list').length===1);
+    for(const p of ['tool','sidebar'])button(p).click();await frames();
+    timings.outline_opens=[];
+    const open=async(s=A)=>{const begin=performance.now(),before=inert.requests.length;api.state.follow=true;api.state.followPaused=false;api.state.scrollIntent=0;await api.browse(s);await until(()=>!api.state.loading&&api.state.rows.size===100,'newest page');await until(()=>api.state.rounds?.rounds.length===60,'whole outline');await frames();
+      timings.outline_opens.push({session:s.sessionRef,elapsed_ms:+(performance.now()-begin).toFixed(2),lean_pages:inert.requests.slice(before).filter(u=>u.includes('lean=1')).length});};
+    await open();
+    let list=he('history-rounds-list'),panel=he('history-rounds'),viewport=he('history-viewport'),pill=he('history-latest-badge');
+    const row=n=>[...he('history-events').children].find(e=>e.querySelector('.event-prose')?.textContent.startsWith('R'+String(n).padStart(2,'0')+' answer'));
+    const li=n=>[...list.children].find(e=>e.dataset.wake!=='you'&&e.querySelector('.round-line')?.textContent.startsWith('R'+String(n).padStart(2,'0')+' answer'));
+    const mine=n=>[...list.children].find(e=>e.dataset.wake==='you'&&e.querySelector('.round-line')?.textContent.startsWith('R'+String(n).padStart(2,'0')+'\n'));
+    const centred=n=>{const r=n?.getBoundingClientRect(),v=viewport.getBoundingClientRect();return !!r&&Math.abs(r.top+r.height/2-(v.top+viewport.clientHeight/2))<=2;};
+    const nearTop=n=>{const r=n?.getBoundingClientRect(),l=list.getBoundingClientRect();return !!r&&r.top>=l.top-1&&r.top-l.top<40;};
+    const show=n=>{list.scrollTop+=n.getBoundingClientRect().top-list.getBoundingClientRect().top-40;};
+    const measure=(key,samples)=>{const sorted=[...samples].sort((a,b)=>a-b);timings[key]={samples_ms:samples.map(n=>+n.toFixed(2)),median_ms:+sorted[2].toFixed(2),max_ms:+Math.max(...samples).toFixed(2)};};
+    const openSamples=[],popup=[],pane=[],cold=[],popupCold=[],coldReads=[];
+    // The hidden pane is precisely today's pop-up. Each open rebuilds and places; row landing itself stays separate.
+    for(let i=0;i<5;i++){
+      const t=performance.now();pill.click();await frames(1);openSamples.push(performance.now()-t);
+      check('pop-up '+i+': all 120 rows painted, earliest unread placed',list.children.length===120&&nearTop(mine(1))&&panel.parentElement===he('history'));
+      const t1=performance.now();li(55).querySelector('.round-jump').click();popup.push(performance.now()-t1);await frames();
+      check('pop-up '+i+': resident tap centred/flashed, pop-up closed',panel.hidden&&centred(row(55))&&row(55).classList.contains('reveal-flash'));
+    }
+    button('rounds').click();await frames();
+    check('side by side: same element/list, one amber ROUNDS title, no duplicate heading or close button',panel.parentElement===he('rounds-pane')&&he('history-rounds-list')===list&&shown(panel)&&
+      he('history').getBoundingClientRect().right<=he('rounds-pane').getBoundingClientRect().left&&!shown(he('history-rounds-title'))&&!shown(he('history-rounds-close'))&&
+      hw.getComputedStyle(he('rounds-pane').firstElementChild).color==='rgb(255, 187, 0)'&&nearTop(mine(1))&&inert.stores.editor.get('pane_rounds_pane_v1')==='shown');
+    const nodes=[...list.children],placementTrace=[];let builds=0,placements=0;
+    const replace=list.replaceChildren.bind(list),placeOpening=hw.opcSeenLatest.placeOpening,placeRounds=hw.opcSeenLatest.placeRounds;
+    list.replaceChildren=(...args)=>{builds++;return replace(...args);};
+    hw.opcSeenLatest={...hw.opcSeenLatest,placeOpening:(...args)=>{placements++;const hit=placeOpening(...args);placementTrace.push({session:api.state.session?.sessionRef,first:!!list.querySelector('[data-state="first"]'),top:list.scrollTop,hit:hit?.at});return hit;},placeRounds:(...args)=>{placements++;return placeRounds(...args);}};
+    const postCount=inert.posts.length;
+    for(let i=0;i<5;i++){
+      show(li(54+i%3));await frames();const top=list.scrollTop,focus=el('transcript');focus.focus();const p0=placements;
+      const t=performance.now();li(54+i%3).querySelector('.round-jump').click();pane.push(performance.now()-t);await frames();
+      check('pane resident '+i+': centred/flashed, ↩ moved, no rebuild/place/mark/focus steal; list scroll and nodes retained',centred(row(54+i%3))&&row(54+i%3).classList.contains('reveal-flash')&&
+        li(54+i%3).dataset.opened==='true'&&shown(panel)&&near(list.scrollTop,top)&&!builds&&placements===p0&&inert.posts.length===postCount&&nodes.every((n,j)=>list.children[j]===n)&&d.activeElement===focus);
+    }
+    // K2: neither scroll follows the other. These are deliberate scrolls, not a placement helper.
+    const top=list.scrollTop;api.state.scrollIntent=Date.now();viewport.scrollTop-=100;viewport.dispatchEvent(new hw.Event('scroll'));await frames();
+    check('K2 conversation scroll never moves the rounds list',near(list.scrollTop,top));
+    const ctop=viewport.scrollTop;list.scrollTop-=120;list.dispatchEvent(new hw.Event('scroll'));await frames();check('K2 list scroll never moves conversation',near(viewport.scrollTop,ctop));
+    hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));he('history').dispatchEvent(new hw.PointerEvent('pointerdown',{bubbles:true}));
+    check('K6 Escape/outside press never close the pane',shown(panel)&&button('rounds').getAttribute('aria-pressed')==='true');
+    // K4: the pill reuses the list's first-unread command, never a second pop-up.
+    list.scrollTop=list.scrollHeight;pill.click();await frames();check('K4 pill places first unread in the one docked list',nearTop(mine(1))&&panel.parentElement===he('rounds-pane')&&hd.querySelectorAll('#history-rounds-list').length===1);
+    // A new tail-only open before EACH cold sample, proving that its row truly needs a read.
+    for(let i=0;i<5;i++){
+      await open();show(li(5+i));await frames();const scroll=list.scrollTop,snapshot=[...list.children],before=inert.requests.length,p0=placements,b0=builds;
+      check('cold '+i+': only newest 100 rows resident; target absent',api.state.rows.size===100&&!row(5+i));
+      const t=performance.now();li(5+i).querySelector('.round-jump').click();await until(()=>row(5+i)?.classList.contains('reveal-flash'),'cold flash');const ms=performance.now()-t;cold.push(ms);await frames();
+      const reads=inert.requests.slice(before).filter(u=>u.startsWith('/api/claude/events'));coldReads.push(reads);
+      check('cold '+i+': same-conversation reset keeps list nodes/scroll/place, ↩, and pane; exact row centred without a mark',centred(row(5+i))&&shown(panel)&&near(list.scrollTop,scroll)&&
+        builds===b0&&placements===p0&&snapshot.every((n,j)=>list.children[j]===n)&&li(5+i).dataset.opened==='true'&&inert.posts.length===postCount&&reads.some(u=>u.includes('fromSeq=')&&!u.includes('lean=1')));
+    }
+    // Same cold read through the unchanged pop-up as a like-for-like baseline.
+    button('rounds').click();await frames();
+    for(let i=0;i<5;i++){await open();pill.click();const t=performance.now();li(5+i).querySelector('.round-jump').click();await until(()=>row(5+i)?.classList.contains('reveal-flash'),'popup cold');popupCold.push(performance.now()-t);await frames();check('pop-up cold '+i+': correct row and closed host',panel.hidden&&centred(row(5+i)));}
+    button('rounds').click();await frames();
+    // K7 / parity: actual item-stars.js, note editor, marks.js, menu and whole reader in the re-hosted list.
+    await open();const saved=li(55),own=mine(55),starPosts=inert.starPosts.length;
+    check('notes and 📝 stay on their own rows, with ✎ and ⋯ siblings of the jump',saved.querySelector('.round-note .opc-item-note-edit')&&saved.querySelector('.round-note').textContent.includes('A saved note')&&
+      !own.querySelector('.round-note-add').hidden&&saved.querySelector('.round-more')?.parentElement===saved);
+    show(li(54));await frames();li(54).querySelector('.round-star').click();await until(()=>inert.starPosts.length===starPosts+1,'star');
+    check('☆ writes only that item and remains in the pane',inert.starPosts.at(-1).key===C.R[54].reply.star.key&&li(54).querySelector('.round-star').textContent==='★'&&shown(panel));
+    own.querySelector('.round-note-add').click();await until(()=>hd.querySelector('.opc-note-editor'),'note editor');
+    const editorBox=hd.querySelector('.opc-note-editor textarea');editorBox.value='Pane **note**';editorBox.dispatchEvent(new hw.Event('input',{bubbles:true}));hd.querySelector('.opc-note-save').click();
+    await until(()=>!hd.querySelector('.opc-note-editor'),'saved note');check('📝 Save uses existing note path and repaints without closing pane',mine(55).querySelector('.round-note').textContent.includes('Pane note')&&shown(panel));
+    he('history-rounds-starred').click();await frames();check('★ filter never hides unread rounds',list.children.length===120&&he('history-rounds-starred').getAttribute('aria-pressed')==='true');he('history-rounds-starred').click();
+    const dot=li(55).querySelector('button.round-read');dot.click();await until(()=>inert.posts.length===postCount+1,'dot write');
+    check('read dot toggles exactly its round through existing store',inert.posts.at(-1).set[C.R[55].reply.star.key]===true&&li(55).querySelector('button.round-read').textContent==='○');
+    show(li(55));await frames();li(55).querySelector('.round-more').click();await frames();
+    check('⋯ opens the existing menu without a jump',!!hd.querySelector('.opc-stars-menu:popover-open')&&shown(panel));
+    hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape closes only row menu',!hd.querySelector('.opc-stars-menu:popover-open')&&shown(panel));
+    li(55).querySelector('.round-jump').dispatchEvent(new hw.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));await until(()=>he('item-stars').querySelector('.opc-stars-expanded'),'whole reader');
+    check('hold/context-menu reads whole message over the pane',he('item-stars').querySelector('.opc-stars-reader')&&shown(panel));
+    hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await frames();check('Escape returns from whole reader to pane',he('item-stars').hidden&&shown(panel));
+    const beforeAll=inert.posts.length;he('history-rounds-seen').click();await until(()=>inert.posts.length>beforeAll&&api.state.rounds.total===0,'mark all');
+    check('Mark all read leaves pane open and offers existing Undo',shown(panel)&&!!hd.querySelector('.rounds-toast-undo'));
+    hd.querySelector('.rounds-toast-undo').click();await until(()=>api.state.rounds.total===59,'Undo');check('Undo restores prior read values',shown(panel)&&api.state.rounds.total===59);
+    // Clear unread state explicitly, then K3/K4 use the conversation reading place rather than ↩ as a landing rule.
+    await hw.opcMarks.kind('round-reads').setMany(Object.fromEntries(C.E.filter(e=>e.kind==='assistant'&&e.star).map(e=>[e.star.key,true])));await frames();
+    li(55).querySelector('.round-jump').click();await frames();list.scrollTop=0;pill.click();await frames();check('K4 nothing unread re-places by readingPlace, not newest or ↩ policy',nearTop(li(55)));
+    button('rounds').click();await frames();pill.click();check('pane hidden restores original dialog host and ✕',panel.parentElement===he('history')&&panel.getAttribute('role')==='dialog'&&shown(he('history-rounds-close')));
+    he('history-rounds-close').click();pill.click();hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape still closes pop-up',panel.hidden);
+    button('rounds').click();await frames();check('K3 toggle-on lands at conversation reading place with no unread ['+JSON.stringify(api.state.roundsPlace)+']',nearTop(li(55)));
+    // New conversation clears old list immediately, opens its one list, and keeps all sixty rounds (no cap).
+    await open(B);check('K3 another conversation gets only its own complete list ['+JSON.stringify({rows:list.children.length,first:api.state.rounds.first,aim:api.state.roundsAim,top:list.scrollTop,at:list.firstElementChild?.at,trace:placementTrace.slice(-5)})+']',list.children.length===120&&list.textContent.includes('B01')&&!list.textContent.includes('R01')&&nearTop(list.firstElementChild));
+    await open();check('back to A restores A, never B',list.children.length===120&&list.textContent.includes('R01')&&!list.textContent.includes('B01'));
+    he('history-rounds-latest').click();await frames();check('↓ Latest keeps the pane and follows conversation',shown(panel)&&api.state.follow);
+    he('history-notes-badge').click();await frames();check('📝 badge opens Starred, never hides rounds pane',shown(panel)&&hd.documentElement.classList.contains('stars-on'));
+    button('stars').click();await frames();
+    // Divider through the suite's existing trusted-input driver. No special production input path.
+    let serial=0;const mouse=async(action,x,y)=>{const token=++serial;window.mouseRequest={action,x,y,token};await until(()=>window.mouseApplied===token,'mouse');};
+    const a=frame.getBoundingClientRect(),b=inner.getBoundingClientRect(),r=he('rounds-divider').getBoundingClientRect(),x=a.left+b.left+r.left+4,y=a.top+b.top+r.top+60;
+    const width=he('rounds-pane').getBoundingClientRect().width;await mouse('move',x,y);await mouse('press',x,y);await mouse('drag',x-60,y);await mouse('release',x-60,y);await frames();
+    const widthKey=inert.stores.viewer.get('pane_rounds_width_v1');check('real divider drag widens Rounds and persists its own width',he('rounds-pane').getBoundingClientRect().width>width+40&&Number(widthKey)>34);
+    await loadViewer();list=he('history-rounds-list');panel=he('history-rounds');viewport=he('history-viewport');pill=he('history-latest-badge');await open();
+    check('frame reload keeps shown preference and width, re-hosts exactly one list at K3',shown(panel)&&panel.parentElement===he('rounds-pane')&&inert.stores.viewer.get('pane_rounds_width_v1')===widthKey&&hd.querySelectorAll('#history-rounds-list').length===1);
+    let release;inert.hold=new Promise(r=>release=r);await api.browse(B);await until(()=>!api.state.loading&&list.textContent.includes('B60'),'window before outline');
+    const beforeAim=list.firstElementChild;
+    check('K3 new conversation initially places an unread round in its resident window',!!beforeAim&&beforeAim.at.seq>=560&&api.state.roundsAim);
+    inert.hold=null;release();await until(()=>api.state.rounds.rounds.length===60&&list.textContent.includes('B01'),'late outline');await frames();
+    check('K3 untouched pane aims at an earlier unread round from the existing outline',nearTop(list.firstElementChild)&&list.firstElementChild.at.seq===0);
+    panel.dispatchEvent(new hw.PointerEvent('pointerdown',{bubbles:true}));list.scrollTop=400;await frames();const freshTop=list.scrollTop,freshNodes=[...list.children],freshPosts=inert.posts.length;
+    D.E.push(...D.E.slice(0,11).map((e,i)=>({...e,seq:660+i,uuid:'arrival-'+i,recordRef:'arrival-r'+i,time:e.time+10000,text:e.text.replaceAll('B01','B61'),
+      ...(e.star?{star:{key:'item:claude:'+B.executionId+'@arrival-'+i,ref:'arrival-ref'+i}}:{})})));
+    await until(()=>api.state.rounds.rounds.length===61,'existing rounds cadence arrival');await frames();
+    check('K7 existing update cadence adds the new round in place, keeping touched list scroll and all old rows; no mark',list.children.length===122&&near(list.scrollTop,freshTop)&&freshNodes.every((n,i)=>list.children[i]===n)&&inert.posts.length===freshPosts&&!api.state.roundsAim);
+    // History stays ordinary/read-only; the same host and controls, with no live lean route.
+    const beforeHistory=inert.requests.length;await api.browse({backend:'history',storeRef:'history',key:SK,source:'history',role:'Manager',host:{role:'manager'},title:'Archived rounds',sessionRef:'hs-1',scopes:[{scopeRef:'hsc-1',label:'main'}]});
+    await until(()=>!api.state.loading&&api.state.rounds?.rounds.length===60,'History rounds');await frames();
+    check('📦 History uses pane with all rounds and ordinary archive reads only',shown(panel)&&list.children.length===120&&!api.state.rounds.live&&inert.requests.slice(beforeHistory).filter(u=>u.startsWith('/api/history/events')).every(u=>!u.includes('lean=')));
+    // A standalone sessions document has no editor and cannot acquire this host, even with the saved editor preference.
+    const solo=hd.createElement('iframe');hd.body.append(solo);solo.srcdoc=viewer;await new Promise(r=>solo.onload=r);await frames();
+    check('standalone sessions page never shows Rounds pane',!shown(solo.contentDocument.getElementById('rounds-pane'))&&!solo.contentDocument.documentElement.classList.contains('rounds-on'));solo.remove();
+    measure('popup_open_painted_placed',openSamples);measure('popup_resident_jump',popup);measure('pane_resident_jump',pane);measure('pane_read_jump',cold);measure('popup_read_jump',popupCold);
+    timings.fixture={rows:660,prose_messages:120,rounds:60,samples_per_case:5,clock:'performance.now; real CDP frames, no virtual time',transport:'in-memory readers, zero network latency',coldReads,
+      server_adds:'ordinary position read and server serialization for a nonresident jump; sequential lean outline reads on an opened conversation'};
+    check('speed: both pane jump medians below phone half-second goal in zero-latency fixture',timings.pane_resident_jump.median_ms<500&&timings.pane_read_jump.median_ms<500);
+    check('actual editor and viewer initialized with no errors ['+[...w.fixture.errors,...hw.fixture.errors].join(' | ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length);
+  }catch(e){checks.push({name:e.stack||String(e),passed:false,requests:window.inert?.requests.slice(-15)});}
+  window.testResults={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings};document.body.dataset.testPassed=String(!testResults.failed);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
+})();
+</script>

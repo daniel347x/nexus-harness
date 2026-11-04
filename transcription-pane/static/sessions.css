@@ -141,6 +141,8 @@ html.view-on main > #desktop-view { display:flex; }
    conversation's place as View does (View, when shown, keeping its own width at the right), and alone it takes the page. */
 #stars-divider,#stars-pane { display:none; }
 html.stars-on main > #stars-pane { display:flex; }
+#rounds-divider,#rounds-pane { display:none; }
+html.rounds-on body.embedded main > #rounds-pane { display:flex; }
 @media(min-width:641px) {
   html.view-on main { grid-template-columns:clamp(200px,var(--side-width,34%),75%) 8px minmax(0,1fr) 8px clamp(200px,var(--view-width,40%),75%); }
   html.view-on.hide-sidebar main { grid-template-columns:minmax(0,1fr) 8px clamp(200px,var(--view-width,40%),75%); }
@@ -159,6 +161,29 @@ html.stars-on main > #stars-pane { display:flex; }
   html.stars-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--view); }
   html.stars-on:not(.hide-conversation) main > #stars-divider,html.stars-on.view-on main > #view-divider { display:block; }
   html.stars-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
+  /* The third optional right column. The first visible right-hand pane takes the conversation's flexible place when
+     Conversation is hidden; only dividers between visible columns show. Existing layouts with Rounds off are unchanged. */
+  html.rounds-on main { --list:minmax(0,clamp(200px,var(--side-width,34%),75%)); --rounds:minmax(0,clamp(200px,var(--rounds-width,34%),75%));
+    --stars:minmax(0,clamp(200px,var(--stars-width,34%),75%)); --view:minmax(0,clamp(200px,var(--view-width,40%),75%));
+    grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds); }
+  html.rounds-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds); }
+  html.rounds-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(0,1fr); }
+  html.rounds-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
+  html.rounds-on.stars-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds) 8px var(--stars); }
+  html.rounds-on.stars-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds) 8px var(--stars); }
+  html.rounds-on.stars-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars); }
+  html.rounds-on.stars-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--stars); }
+  html.rounds-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds) 8px var(--view); }
+  html.rounds-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds) 8px var(--view); }
+  html.rounds-on.view-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--view); }
+  html.rounds-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--view); }
+  html.rounds-on.stars-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds) 8px var(--stars) 8px var(--view); }
+  html.rounds-on.stars-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds) 8px var(--stars) 8px var(--view); }
+  html.rounds-on.stars-on.view-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
+  html.rounds-on.stars-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
+  html.rounds-on:not(.hide-conversation) main > #rounds-divider,
+  html.rounds-on.stars-on main > #stars-divider,html.rounds-on.view-on main > #view-divider,
+  html.rounds-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
 }
 aside,section { min-width:0; }
 aside { display:flex; flex-direction:column; overflow:hidden; font-size:var(--side-fs); padding-right:2px; }
@@ -172,7 +197,7 @@ button { cursor:pointer; } button:disabled { opacity:.5; cursor:default; } :focu
   font:800 var(--pane-title-fs)/14px var(--font); letter-spacing:.09em; text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; user-select:none; }
 /* In a bordered pane it spans the box under its top border, its text at the box's inset; every title's text and rule stand
    at the same height, here and in the editor beside this frame. */
-:is(#desktop-view,#stars-pane) > .pane-title { margin:0; padding:3px 8px 2px; }
+:is(#desktop-view,#stars-pane,#rounds-pane) > .pane-title { margin:0; padding:3px 8px 2px; }
 
 /* ------------------------------------------------------------------ sidebar */
 /* overflow-anchor:none: the list keeps its own reading position across redraws (sessions.js listAnchor); iOS WebKit has no native one. */
@@ -800,6 +825,11 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
   display:flex; flex-direction:column; gap:8px; padding:10px 12px 12px; border:1px solid var(--line-strong); border-radius:10px;
   background:var(--surface); box-shadow:0 8px 28px rgba(0,0,0,.55); }
 #history-rounds[hidden] { display:none; }
+/* Docked: the very same element and controls under the pane title, not a dialog or an overlay. Only the header toggle
+   hides it; the pop-up's heading and close button give way to the pane's title and toggle. */
+#rounds-pane { flex-direction:column; min-height:0; overflow:hidden; border:1px solid var(--line); border-radius:6px; background:var(--bg); }
+#rounds-pane > #history-rounds { position:static; inset:auto; z-index:auto; flex:1; min-height:0; border:0; border-radius:0; box-shadow:none; padding:5px 10px 10px; }
+#rounds-pane :is(#history-rounds-title,#history-rounds-close) { display:none; }
 #history-rounds .rounds-head { flex:none; display:flex; align-items:baseline; gap:10px; }
 #history-rounds-summary { flex:1; min-width:0; font-size:var(--fs-small); color:var(--text-dim); }
 /* Red while any round is unread, and then a click target: it brings the first unread round into the list's view. */
@@ -1104,7 +1134,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .tool-size[data-tier=huge] { font-size:calc(var(--size-huge-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:750; background:var(--size-huge-bg); padding:0 5px; border-radius:3px; }
 
 .tools-only .event-prose,.tools-only .event-thinking { display:none; } .tools-only .history-event:not(.has-tools) { display:none; }
-@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } #desktop-view,#stars-pane { height:70vh; } }
+@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } #desktop-view,#stars-pane,#rounds-pane { height:70vh; } }
 @media(forced-colors:active) { .tool-size { color:CanvasText; } .tool-bar.accepted { border-left-color:Highlight; } }
 /* The same component embedded in the Claude pane needs no second-tab chrome. */
 body.embedded > header { display: none; }

@@ -123,6 +123,9 @@
 <div class="rounds-foot"><button id="history-rounds-seen" type="button" hidden title="Mark every unread round of this conversation read (Undo for 10 seconds)">Mark all read</button><button id="history-rounds-latest" type="button" title="The newest turn, Following">↓ Latest</button></div>
 </div>
 </section>
+<!-- The second desktop host of the ONE #history-rounds element; sessions.js roundsHost moves it here only on a toggle. -->
+<div id="rounds-divider" class="side-divider" role="separator" aria-orientation="vertical" tabindex="0" aria-label="Rounds width" title="Drag (or focus and use Left/Right, Home/End) to widen or narrow Rounds; remembered in this browser"></div>
+<section id="rounds-pane" aria-label="Rounds"><div class="pane-title">Rounds</div></section>
 <!-- ★ Starred: its own column right of the conversation, left of View: under its title the ★ list (item-stars.js openList, mounted in
      #stars-list on first show), shown only while this page's root carries stars-on: the editor around this frame sets it from its
      ★ Starred pane toggle, a page on its own from ★ Starred above. -->

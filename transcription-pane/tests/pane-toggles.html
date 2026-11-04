@@ -2,7 +2,7 @@
 <style>body{margin:0}#pane{width:1400px;height:1000px;border:0}pre{white-space:pre-wrap}</style>
 <iframe id="pane" title="Actual pane markup, inert transport"></iframe><pre id="results">running…</pre>
 <script>
-// The header's six pane toggles (app.js paneToggles): every combination of hidden panes, the room the rest take, dividers,
+// The header's seven pane toggles (app.js paneToggles): every combination of hidden panes, the room the rest take, dividers,
 // each shown pane's own title (its name top-left, a 1px rule across the pane, never cut off or doubled), ★ Starred left of
 // 📄 View in the toggles and on screen, nothing remounted, View loaded once on first use and shown by a handle, the conversation by View's Show in conversation,
 // ★ Starred with the actual item-stars.js (mounted on first show, its ways in, its place kept, Show in conversation with it
@@ -77,14 +77,14 @@
     };
     await load();
     const W=n=>n?n.getBoundingClientRect().width:0,shown=n=>!!n&&n.getClientRects().length>0&&n.getBoundingClientRect().width>0,near=(a,b)=>Math.abs(a-b)<=3;
-    const button=pane=>d.querySelector(`[data-pane-toggle="${pane}"]`),PANES=['dictation','tool','sidebar','conversation','stars','view'];
+    const button=pane=>d.querySelector(`[data-pane-toggle="${pane}"]`),PANES=['dictation','tool','sidebar','conversation','rounds','stars','view'];
     const pressed=()=>PANES.filter(p=>button(p).getAttribute('aria-pressed')==='true');
     const visible=()=>({dictation:shown(el('editor-main')),tool:shown(el('tool-column')),sidebar:shown(inner)&&shown(aside()),conversation:shown(inner)&&shown(he('history')),
-      view:shown(inner)&&shown(he('desktop-view')),stars:shown(inner)&&shown(he('stars-pane'))});
+      rounds:shown(inner)&&shown(he('rounds-pane')),view:shown(inner)&&shown(he('desktop-view')),stars:shown(inner)&&shown(he('stars-pane'))});
     // Every pane opens with its own title: its name, top-left, bold capitals in the one title amber, a 1px rule across the
     // pane under it, short, never cut off, never a second title in the pane (★ Starred's list keeps its heading off).
-    const TITLES={dictation:'Dictation',tool:'Tool',sidebar:'Programs',conversation:'Conversation',stars:'Starred',view:'View'};
-    const paneBox=p=>({dictation:el('editor-main'),tool:el('tool-inspector'),sidebar:aside(),conversation:he('history'),stars:he('stars-pane'),view:he('desktop-view')}[p]);
+    const TITLES={dictation:'Dictation',tool:'Tool',sidebar:'Programs',conversation:'Conversation',rounds:'Rounds',stars:'Starred',view:'View'};
+    const paneBox=p=>({dictation:el('editor-main'),tool:el('tool-inspector'),sidebar:aside(),conversation:he('history'),rounds:he('rounds-pane'),stars:he('stars-pane'),view:he('desktop-view')}[p]);
     const titleIssues=p=>{
       const box=paneBox(p),title=box?.querySelector(':scope > .pane-title'),why=[];
       if(!shown(title))return [p+' title missing'];
@@ -94,21 +94,21 @@
       if(t.height>21.5||parseFloat(css.fontSize)<10.5||parseFloat(css.fontSize)>12)why.push(p+' title size');
       if(css.borderBottomWidth!=='1px'||css.borderBottomStyle!=='solid')why.push(p+' title rule');
       if(title.scrollWidth>title.clientWidth+1)why.push(p+' title cut off');
-      if(box.querySelectorAll('.pane-title').length!==1||[...box.querySelectorAll('.opc-stars-title')].some(shown))why.push(p+' title doubled');
+      if(box.querySelectorAll('.pane-title').length!==1||[...box.querySelectorAll('.opc-stars-title, #history-rounds-title')].some(shown))why.push(p+' title doubled');
       return why;
     };
     // ★ Starred is hidden, like every layout saved before it, unless the caller asks for it (stars true: hidden is the whole list).
-    const offs=(hidden,stars)=>stars?hidden:[...new Set([...hidden,'stars'])];
-    const setHidden=async(hidden,stars=false)=>{const off=offs(hidden,stars);for(const p of PANES)if((button(p).getAttribute('aria-pressed')==='false')!==off.includes(p))button(p).click();await sleep(40);};
+    const offs=(hidden,stars,rounds=false)=>[...new Set([...hidden,...(stars?[]:['stars']),...(rounds?[]:['rounds'])])];
+    const setHidden=async(hidden,stars=false,rounds=false)=>{const off=offs(hidden,stars,rounds);for(const p of PANES)if((button(p).getAttribute('aria-pressed')==='false')!==off.includes(p))button(p).click();await sleep(40);};
     const viewLoads=owner=>inert.viewSrcs.filter(([o])=>o===owner).map(([,src])=>src);
 
     // The header: six compact toggles right of the title, ☰ Programs (the sidebar's toggle, renamed), ★ Starred and 📄 View last, in their
     // on-screen order; no separate View button.
     const group=el('pane-toggles');
-    check('the six toggles sit right of the title, before the status; ☰ Programs, ★ Starred fifth, 📄 View sixth; the four panes shown, ★ Starred and View hidden by default',
+    check('the seven toggles sit right of the title, before status; 🔔 Rounds immediately right of Conversation; the original four shown, Rounds/Starred/View hidden by default',
       group.previousElementSibling===d.querySelector('header .title')&&group.nextElementSibling===el('status')&&!el('glimpse-link')&&
       PANES.every((p,i)=>group.children[i]===button(p)&&!button(p).disabled&&button(p).classList.contains('mini'))&&pressed().join()==='dictation,tool,sidebar,conversation'&&
-      button('sidebar').textContent==='☰ Programs'&&/Programs pane/.test(button('sidebar').title)&&button('view').textContent==='📄 View'&&button('stars').textContent==='★ Starred'&&!/View/.test(button('conversation').title));
+       button('sidebar').textContent==='☰ Programs'&&/Programs pane/.test(button('sidebar').title)&&button('rounds').textContent==='🔔 Rounds'&&button('view').textContent==='📄 View'&&button('stars').textContent==='★ Starred'&&!/View/.test(button('conversation').title));
     const v0=visible();
     check('default Claude layout is today\'s: the four panes and three dividers shown; View, ★ Starred, their dividers and View\'s page not there, the ★ list not mounted',v0.dictation&&v0.tool&&v0.sidebar&&v0.conversation&&!v0.view&&!v0.stars&&
       shown(el('tool-divider'))&&shown(el('main-divider'))&&shown(he('sessions-divider'))&&!shown(he('view-divider'))&&!shown(he('stars-divider'))&&!hd.documentElement.classList.contains('view-on')&&
@@ -145,43 +145,45 @@
     check('fixture: the conversation is loaded and scrolled, the draft scrolled',rows>=40&&viewTop>50&&boxTop>50);
 
     // Every combination of hidden panes: the visible panes are exactly the pressed ones, the rest take the room, dividers follow.
-    const layoutOf=(given,stars=false)=>{
-      const hidden=offs(given,stars),on=p=>!hidden.includes(p),vis=visible(),layout=W(el('pane-layout')),editor=on('dictation')||on('tool'),viewer=on('sidebar')||on('conversation')||on('view')||on('stars'),why=[];
+    const layoutOf=(given,stars=false,rounds=false)=>{
+      const hidden=offs(given,stars,rounds),on=p=>!hidden.includes(p),vis=visible(),layout=W(el('pane-layout')),editor=on('dictation')||on('tool'),viewer=on('sidebar')||on('conversation')||on('rounds')||on('view')||on('stars'),why=[];
       for(const p of PANES)if(vis[p]!==on(p))why.push(p+(vis[p]?' visible':' hidden'));
       if(shown(el('tool-divider'))!==(on('dictation')&&on('tool')))why.push('tool divider');
       if(shown(el('main-divider'))!==(editor&&viewer))why.push('main divider');
       // The list's divider stands between the list and what is right of it (the conversation, else ★ Starred, else View); ★ Starred's
       // own between the conversation and ★ Starred; View's between View and the conversation or ★ Starred.
-      if(shown(he('sessions-divider'))!==(on('sidebar')&&(on('conversation')||on('view')||on('stars'))))why.push('side divider');
-      if(shown(he('view-divider'))!==(on('view')&&(on('conversation')||on('stars'))))why.push('view divider');
-      if(shown(he('stars-divider'))!==(on('stars')&&on('conversation')))why.push('stars divider');
+      if(shown(he('sessions-divider'))!==(on('sidebar')&&(on('conversation')||on('rounds')||on('view')||on('stars'))))why.push('side divider');
+      if(shown(he('view-divider'))!==(on('view')&&(on('conversation')||on('rounds')||on('stars'))))why.push('view divider');
+      if(shown(he('stars-divider'))!==(on('stars')&&(on('conversation')||on('rounds'))))why.push('stars divider');
+      if(shown(he('rounds-divider'))!==(on('rounds')&&on('conversation')))why.push('rounds divider');
       if(editor&&!viewer&&!near(W(el('pane-editor')),layout))why.push('editor not full width');
       if(viewer&&!editor&&!near(W(inner),layout))why.push('sessions page not full width');
       if(on('dictation')&&!on('tool')&&!near(W(el('editor-main')),W(el('pane-editor'))))why.push('dictation not its pair\'s width');
       if(on('tool')&&!on('dictation')&&!near(W(el('tool-column')),W(el('pane-editor'))))why.push('tool not its pair\'s width');
-      const alone=['sidebar','conversation','view','stars'].filter(on);
-      if(alone.length===1&&!near(W({sidebar:aside(),conversation:he('history'),view:he('desktop-view'),stars:he('stars-pane')}[alone[0]]),W(hmain())))why.push(alone[0]+' alone not the sessions page\'s width');
+      const alone=['sidebar','conversation','rounds','view','stars'].filter(on);
+      if(alone.length===1&&!near(W(paneBox(alone[0])),W(hmain())))why.push(alone[0]+' alone not the sessions page\'s width');
       // Left to right: the list, the conversation, ★ Starred, View, never overlapping, together as wide as the sessions page.
-      const cols=[aside(),he('sessions-divider'),he('history'),he('stars-divider'),he('stars-pane'),he('view-divider'),he('desktop-view')].filter(shown),rect=n=>n.getBoundingClientRect();
+      const cols=[aside(),he('sessions-divider'),he('history'),he('rounds-divider'),he('rounds-pane'),he('stars-divider'),he('stars-pane'),he('view-divider'),he('desktop-view')].filter(shown),rect=n=>n.getBoundingClientRect();
       for(let i=1;i<cols.length;i++)if(rect(cols[i]).left<rect(cols[i-1]).right-1)why.push('sessions columns overlap or out of order');
       if(cols.length&&!near(rect(cols.at(-1)).right-rect(cols[0]).left,W(hmain())))why.push('sessions columns do not fill the page');
-      if((on('view')||on('stars'))&&on('conversation')&&W(he('history'))<150)why.push('conversation crushed beside View or ★ Starred');
-      if(on('stars')&&W(he('stars-pane'))<150)why.push('★ Starred crushed');
+      if((on('view')||on('stars')||on('rounds'))&&on('conversation')&&W(he('history'))<150)why.push('conversation crushed beside its panes');
+      if(on('stars')&&W(he('stars-pane'))<(on('rounds')?100:150))why.push('★ Starred crushed');
+      if(on('rounds')&&W(he('rounds-pane'))<100)why.push('Rounds crushed');
       for(const p of PANES)if(on(p))why.push(...titleIssues(p));
       if(d.documentElement.scrollWidth>frame.clientWidth+1)why.push('horizontal overflow');
       if(viewer&&hd.documentElement.scrollWidth>hd.documentElement.clientWidth+1)why.push('sessions page horizontal overflow');
       return why;
     };
-    for(let mask=0;mask<64;mask++){
-      const hidden=PANES.filter((_,i)=>mask&(1<<i));await setHidden(hidden,true);
-      const why=layoutOf(hidden,true);
-      check('hidden: '+(hidden.join(' + ')||'none')+' → '+(why.join(', ')||'the visible panes take the room')+' · buttons '+(pressed().join(' ')||'none'),!why.length&&pressed().length===6-hidden.length);
+    for(let mask=0;mask<128;mask++){
+      const hidden=PANES.filter((_,i)=>mask&(1<<i));await setHidden(hidden,true,true);
+      const why=layoutOf(hidden,true,true);
+      check('hidden: '+(hidden.join(' + ')||'none')+' → '+(why.join(', ')||'the visible panes take the room')+' · buttons '+(pressed().join(' ')||'none'),!why.length&&pressed().length===7-hidden.length);
     }
     check('all off: an empty window under the header (no editor, no sessions page, no divider)',
       !shown(el('pane-editor'))&&!shown(el('claude-viewer'))&&!shown(el('main-divider'))&&shown(group)&&pressed().length===0);
     check('the hidden set is remembered in this browser: the four panes in their list, View and ★ Starred under their own keys',
       JSON.stringify(JSON.parse(inert.stores.editor.get('pane_hidden_panes_v1')).sort())===JSON.stringify(['conversation','dictation','sidebar','tool'])&&
-      inert.stores.editor.get('pane_view_pane_v1')==='hidden'&&inert.stores.editor.get('pane_stars_pane_v1')==='hidden');
+       inert.stores.editor.get('pane_view_pane_v1')==='hidden'&&inert.stores.editor.get('pane_stars_pane_v1')==='hidden'&&inert.stores.editor.get('pane_rounds_pane_v1')==='hidden');
     check('View was loaded once, by the handle, and never again however often it was hidden and shown',viewLoads('viewer').length===1);
 
     // Named cases from the brief, each from all-off: only sidebar; sidebar+conversation; transcription only; tool only; View's.
@@ -265,12 +267,12 @@
     check('Programs + ★ Starred + View with the conversation hidden: ★ Starred takes its place beside the list, View keeps its own width at the right; the list\'s divider and View\'s',
       shown(he('sessions-divider'))&&!shown(he('stars-divider'))&&shown(he('view-divider'))&&leftOf(he('sessions-divider'),he('stars-pane'))&&leftOf(he('stars-pane'),he('view-divider'))&&
       Math.abs(W(he('desktop-view'))/W(hmain())-0.42)<0.02&&W(he('stars-pane'))>=150);
-    await setHidden([],true);
+    await setHidden(['rounds'],true);
     // The six titles read as one band: each rule at the same height on screen, in the editor and in the sessions frame beside it.
     const ruleAt=p=>{const box=paneBox(p),off=box.ownerDocument===hd?inner.getBoundingClientRect().top:0;return Math.round((box.querySelector(':scope > .pane-title').getBoundingClientRect().bottom+off)*10)/10;};
-    const rules=PANES.map(ruleAt);
+    const rules=PANES.filter(p=>p!=='rounds').map(ruleAt);
     check('all six on in a 1400px window: nothing crushed, nothing overflows, every title whole ['+[aside(),he('history'),he('stars-pane'),he('desktop-view')].map(n=>Math.round(W(n))).join(' · ')+'], their rules in one line ['+rules.join(' · ')+']',
-      !layoutOf([],true).length&&W(aside())>=150&&W(he('desktop-view'))>=150&&Math.max(...rules)-Math.min(...rules)<=1);
+       !layoutOf(['rounds'],true).length&&W(aside())>=150&&W(he('desktop-view'))>=150&&Math.max(...rules)-Math.min(...rules)<=1);
     if(SHOT){w.scrollTo(0,0);scrollTo(0,0);}shot('all');
     hw.fixture.api.setFollow(false,{byScroll:true});
     await setHidden(['dictation','tool','view'],true);if(SHOT){w.scrollTo(0,0);scrollTo(0,0);}shot('stars');
@@ -368,7 +370,7 @@
     // OpenCode mode has no conversation column: four toggles are disabled and say why; 📄 View opens View's sheet over the pane.
     w.fixture.api.setBackend('opencode');await sleep(60);
     check('OpenCode mode: the five pane toggles are disabled with a tooltip naming the Managers (Claude) surface; 📄 View stays live, unpressed, saying it opens over this pane; no pane titles',
-      [...PANES.slice(0,4),'stars'].every(p=>button(p).disabled&&/Managers \(Claude\)/.test(button(p).title))&&!button('view').disabled&&/over this pane/.test(button('view').title)&&
+       PANES.filter(p=>p!=='view').every(p=>button(p).disabled&&/Managers \(Claude\)/.test(button(p).title))&&!button('view').disabled&&/over this pane/.test(button('view').title)&&
       button('view').getAttribute('aria-pressed')==='false'&&shown(el('transcript'))&&el('claude-viewer').hidden&&![...d.querySelectorAll('.pane-title')].some(shown));
     button('view').click();await sleep(40);
     check('OpenCode mode: 📄 View opens View\'s sheet over the pane (loaded on first use, with the stored desktop history), the Claude layout untouched',
@@ -517,7 +519,10 @@
       inner.getBoundingClientRect().top>=el('tool-column').getBoundingClientRect().bottom-1&&!shown(he('view-divider')));
     await setHidden(['view']);
     check('narrow stacked layout with the four panes on (View off) is today\'s stack',visible().dictation&&visible().tool&&visible().sidebar&&visible().conversation&&!visible().view&&
-      d.documentElement.scrollWidth<=frame.clientWidth+1);
+       d.documentElement.scrollWidth<=frame.clientWidth+1);
+    button('rounds').click();await sleep(40);
+    check('narrow desktop stack includes Rounds with its own height and title, no divider or horizontal overflow',visible().rounds&&he('rounds-pane').getBoundingClientRect().height>300&&
+      !shown(he('rounds-divider'))&&!titleIssues('rounds').length&&hd.documentElement.scrollWidth<=hd.documentElement.clientWidth+1);
     frame.style.width='1400px';
     check('isolated actual markup initialized without errors',w.fixture.errors.length===0&&hw.fixture.errors.length===0);
   }catch(e){if(!checks.some(c=>!c.passed))checks.push(e.shot?{name:e.message,passed:true}:{name:e.message,passed:false,requests:(window.inert?.requests||[]).map(([u])=>u).slice(-40)});}
