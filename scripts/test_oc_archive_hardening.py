@@ -1,7 +1,5 @@
 """Stage-1b grammar/history regressions ported from the audit's isolated probes."""
 import asyncio
-from copy import deepcopy
-
 import pytest
 import yaml
 
@@ -128,3 +126,31 @@ def test_tilde_markdown_gate_is_not_authority_but_yaml_gate_still_is():
     candidate = node("decision", note=note)
     assert "decision" not in moved(plan([candidate]))
     assert "decision" in moved(plan([{**candidate, "note": note.replace("~~~markdown", "~~~yaml")}]))
+
+
+@pytest.mark.parametrize("designation", ["#prog-skyview", "#prog-ledger--expand", "#prog-card",
+    "⚙️ ConductorState", "📒 Ledger", "Program Seal", "standing Brief", "state-note"])
+def test_current_ancestor_fixture_is_a_full_keep_and_a_narrow_keep(designation, tmp_path):
+    async def run():
+        wf = Fake()
+        root, _, original = await planned(wf, tmp_path / "initial")
+        entry = next(e for e in original["program"] if e["row"]["id"] == IDS["two"])
+        ancestor = wf.rows[IDS["wave"]]
+        if designation.startswith("#"):
+            ancestor["name"] += " " + designation
+        elif designation == "state-note":
+            ancestor["note"] = state_note()
+        else:
+            ancestor["name"] = "[ap:WAVE] " + designation
+        proof = await A.read_move_evidence(wf, root, entry, scry_dir=tmp_path / "narrow")
+        current, _, rows, interface, state = await A.read_program(wf, IDS["root"], scry_dir=tmp_path / "full")
+        assert IDS["two"] not in moved(A.plan_cut(current, rows, interface, state))
+        assert not proof["eligible"] and "fixture" in proof["reasons"]
+
+        # The same current predicate must not turn connective placement into a
+        # subtree keep; the finished descendant still moves without extra reads.
+        for placement in (A.WORKING, "📚 Doctrine pointers"):
+            wf.rows[IDS["wave"]] = {**ancestor, "name": "[ap:WAVE] " + placement, "note": ""}
+            proof = await A.read_move_evidence(wf, root, entry, scry_dir=tmp_path / "placement")
+            assert proof["eligible"]
+    asyncio.run(run())

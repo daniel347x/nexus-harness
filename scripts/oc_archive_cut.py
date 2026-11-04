@@ -30,6 +30,31 @@ _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
 
 
 # @beacon[
+#   id=oc-archive-cut@fixture_marks,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The planner and narrow recheck's shared row-local fixture rules; root control records keep subtrees while Doctrine-pointers and Working-notes placement stays connective and standing Briefs keep at any depth.,
+# ]
+def fixture_marks(row, root_id):
+    """Return the existing fixture reasons/extents without planning descendants."""
+    marks, tags = [], row["tags"]
+    if row.get("parent_id") == root_id:
+        if (decode_record(row["note"], "conductor_state") is not None or
+                title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or
+                re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags):
+            marks.append(("fixture", "subtree"))
+        if title(row).startswith("📚 Doctrine pointers") or title(row) == WORKING:
+            marks.append(("placement_fixture", "connective"))
+        if any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
+            marks.append(("fixture", "subtree"))
+        if any(t.lstrip("#").split("--")[0] == "prog-skyview" for t in tags):
+            marks.append(("SkyView", "subtree"))
+    if "Brief" in title(row) and re.search(r"\bstanding\b", title(row), re.I):
+        marks.append(("Brief", "subtree"))
+    return marks
+
+
+# @beacon[
 #   id=oc-archive-cut@ScryArtifacts,
 #   slice_labels=opc-basic,
 #   kind=ast,
@@ -320,7 +345,7 @@ def close_evidence(rows, index, members, root_id=None):
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans maximal closed subtrees using shared handle and wrapper diagnostics live scope topology hard keeps history-only fallback and local close lineages; unknown history versions warn rather than stopping the plan.,
+#   comment=Plans maximal closed subtrees using the shared row-local fixture rules handle and wrapper diagnostics live scope topology hard keeps locator-only history and local close lineages; placement fixtures stay connective.,
 # ]
 def plan_cut(root, rows, interface, state, finished=False):
     """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
@@ -330,6 +355,7 @@ def plan_cut(root, rows, interface, state, finished=False):
     no global written-date retention and no title-based scope closure. With
     missing note/state evidence the affected candidate is retained and reported.
     --finished ignores frozen scope/writer rows, not fixtures or explicit keeps.
+    Fixture reasons/extents are shared unchanged with the current-ancestry recheck.
     """
     root = inventory_row(root)
     all_rows = [inventory_row(r, i) for i, r in enumerate(rows)]
@@ -404,20 +430,11 @@ def plan_cut(root, rows, interface, state, finished=False):
         if value:
             hard_targets(value, reason)
     for row in program.values():
-        identifier, tags = row["id"], row["tags"]
+        identifier = row["id"]
         if row["note"] is None and identifier != root_id:
             mark(identifier, "note_not_read")
-        if row.get("parent_id") == root_id:
-            if decode_record(row["note"],"conductor_state") is not None or title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags:
-                mark(identifier, "fixture")
-            if title(row).startswith("📚 Doctrine pointers") or title(row) == WORKING:
-                mark(identifier, "placement_fixture", "connective")
-        if row.get("parent_id") == root_id and any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
-            mark(identifier, "fixture")
-        if row.get("parent_id") == root_id and any(t.lstrip("#").split("--")[0] == "prog-skyview" for t in tags):
-            mark(identifier, "SkyView")
-        if "Brief" in title(row) and re.search(r"\bstanding\b", title(row), re.I):
-            mark(identifier, "Brief")
+        for reason, extent in fixture_marks(row, root_id):
+            mark(identifier, reason, extent)
 
     scope_key, scope_value, entries = selected_scopes(state)
     missing_scopes = entries is None and not finished
@@ -743,7 +760,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves one frozen move unchanged from depth-two facts complete candidates locator-only Q3 history ancestry hard keeps scopes and writers; one run owner cleans all raw reads and exact keystones even on failure.,
+#   comment=Proves one frozen move unchanged using current ancestry shared planner fixture rules locator-only history hard keeps scopes and writers; placement stays connective and one run owner cleans every raw read and exact keystone.,
 # ]
 @with_scry_artifacts
 async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False):
@@ -763,6 +780,8 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
     Missing witnesses keep more; they never authorize a move. Partial factual
     projections are NOT complete inventories and never enter plan_cut.
     All projections share the run's cleanup owner, including failed reads.
+    Current ancestors use the planner's same subtree fixture predicate; placement
+    fixtures alone never keep their descendants.
     """
     started, artifacts = time.perf_counter(), _SCRY_ARTIFACTS.get()
     initial_bytes = artifacts.scry_bytes
@@ -859,9 +878,15 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
             if record_time(row) is None or record_time(before) is None or any(row.get(k) != before.get(k) for k in ("name","note","parent_id","created_at","modified_at","completed")):
                 return kept("changed since plan: " + row["id"])
 
-        local = {r["id"]:inventory_row(r,dock_tags=DOCK_TAGS) for r in [*top,*path,*rows]}
+        # Ancestry carries no note. Prefer the later depth-two rows so it cannot
+        # erase a root fixture's role note (or its newly designated name/tags).
+        local = {r["id"]:inventory_row(r,dock_tags=DOCK_TAGS) for r in [*path,*top,*rows]}
         index = HandleIndex(list(local.values()))
         ancestors = {r["id"] for r in path[:-1]}
+        path_ids = [r["id"] for r in path]
+        for current_id in path_ids[path_ids.index(program):]:
+            if any(extent == "subtree" for _, extent in fixture_marks(local[current_id], program)):
+                return kept("fixture")
         def targets(value):
             return {i for h in handle_tokens(value,index.ap) for i in index.candidates(h)}
         def blocks(value):
