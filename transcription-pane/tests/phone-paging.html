@@ -107,10 +107,20 @@
     check('a new row from the live tail while reading at the top is appended, the earlier pages kept, the pill says something new is below (amber)',
       resident()[0]===0&&el('latest').dataset.unseen==='true'&&!el('latest').hidden&&conv.scrollTop<50);
 
-    // ↓ Latest: back at the newest; the earlier pages may go again (the 80-turn window), and scrolling up reloads them.
-    el('latest').click();el('rounds-latest').click();await until(()=>resident()[0]>300&&settled(),'trim after Latest');
-    check('↓ Latest follows the newest again and lets the earlier pages go: the window is the newest 80 turns again',
-      api.state.follow&&chat().keep===null&&resident()[0]>300&&resident().at(-1)===450&&chat().top===resident()[0]);
+    // ↓ Latest: back at the newest, Following; what Dan loaded stays while the conversation is open (the polls trim nothing).
+    el('latest').click();el('rounds-latest').click();await until(()=>api.state.follow&&settled(),'Latest');
+    const polled=reads().length;for(let i=0;i<600&&reads().length<polled+2;i++)await sleep(5);await until(settled,'two polls');
+    check('↓ Latest follows the newest again and keeps the earlier pages: two polls later every row 0–450 is still on screen ['+
+      JSON.stringify({polls:reads().length-polled,keep:chat().keep,top:chat().top})+']',
+      api.state.follow&&reads().length>=polled+2&&chat().keep===0&&same(resident(),visible(0,450))&&conv.scrollHeight-conv.clientHeight-conv.scrollTop<2);
+    // ⤒ First with the first row loaded: the top in place, as the desktop's toFirst; a re-read would throw it all away.
+    before=reads().length;let was=chat();el('first').click();await sleep(40);await until(settled);
+    check('⤒ First with the first row loaded scrolls to the top in place: the same chat, no position read, every row kept, not Following',
+      chat()===was&&!reads().slice(before).some(u=>u.includes('fromSeq'))&&same(resident(),visible(0,450))&&conv.scrollTop===0&&!api.state.follow&&
+      el('messages').firstElementChild.textContent.includes('ROW 0 from Dan')&&el('first').getAttribute('aria-pressed')==='false');
+    // The conversation chosen again (its chip) is a fresh chat: its newest page, the tail's trim as before.
+    el('managers').children[0].click();await until(()=>chat()!==was&&chat().loaded&&settled(),'chosen again');await sleep(40);
+    check('the conversation chosen again starts afresh at its newest page (351–450), Following',same(resident(),visible(351,450))&&api.state.follow&&chat().keep===null);
     const trimmedTop=chat().top;await touchTo(0);
     check('scrolling up after that reloads the rows above the window by position',chat().top<trimmedTop&&resident()[0]===chat().top);
 
@@ -122,9 +132,9 @@
     phoneFixture.limit=100;
 
     // ⤒ First, then scrolling down: the next pages after it, through the middle to the end, where it becomes the live tail.
-    el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&resident()[0]===0,'First');
-    check('⤒ First opens at the first message with one page (0–99), held at the top',same(resident(),visible(0,99))&&conv.scrollTop===0&&
-      el('first').getAttribute('aria-pressed')==='true');
+    before=reads().length;el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&resident()[0]===0,'First');
+    check('⤒ First with the first row not loaded reads it: it opens at the first message with one page (0–99, fromSeq 0), held at the top',
+      reads().slice(before).some(u=>/fromSeq=0\b/.test(u))&&same(resident(),visible(0,99))&&conv.scrollTop===0&&el('first').getAttribute('aria-pressed')==='true');
     before=reads().length;await touchTo(conv.scrollHeight);
     check('scrolling down past ⤒ First’s page reads the page after it by position (fromSeq 100), placed below without moving the view',
       reads().slice(before).some(u=>/fromSeq=100\b/.test(u))&&same(resident(),visible(0,199))&&chat().start);
@@ -134,14 +144,25 @@
     phoneFixture.total=453;before=reads().length;await until(()=>resident().at(-1)===452&&settled(),'joined delta');
     check('the joined view reads on by its delta: new rows arrive at the end',reads().slice(before).some(u=>u.includes('cursor=delta%3A451')));
 
-    // A turn opened from View (its window from 20 rows before it) pages both ways too.
-    el('latest').click();el('rounds-latest').click();await until(()=>resident()[0]>300&&settled(),'trim before the turn');
+    // A turn opened from View whose row is loaded (the whole conversation, read down from ⤒ First): scrolled to in place.
+    before=reads().length;was=chat();
+    await api.showTurn({session:{kind:'manager',executionId:A.executionId},seq:230,uuid:'event-230'});await until(settled);
+    check('a turn shown from View whose row is loaded is scrolled to in place: the same chat, no position read, every row 0–452 kept',
+      chat()===was&&!reads().slice(before).some(u=>u.includes('fromSeq'))&&same(resident(),visible(0,452))&&!api.state.follow);
+    // Not loaded (the conversation chosen again: its newest page): its window from 20 rows before it, paging both ways.
+    el('managers').children[0].click();await until(()=>chat()!==was&&chat().loaded&&settled()&&resident()[0]>300,'chosen again before the turn');
     await api.showTurn({session:{kind:'manager',executionId:A.executionId},seq:230,uuid:'event-230'});await until(settled);
     check('a turn shown from View opens its window from 20 rows before it (210–309)',same(resident(),visible(210,309))&&chat().start&&chat().from===210);
     await touchTo(0);
     check('scrolling up from it reads the rows above (110–209)',same(resident(),visible(110,309)));
     await touchTo(conv.scrollHeight);
     check('and scrolling down the rows after it (310–409)',same(resident(),visible(110,409))&&chat().start);
+    // A tail Dan never scrolled away from keeps its newest 80 prose messages: rows arriving while he follows push the oldest out.
+    el('latest').click();el('rounds-latest').click();  // from the turn's window: a fresh live tail
+    await until(()=>!chat().start&&chat().loaded&&settled()&&api.state.follow&&resident()[0]>300,'a fresh tail');const freshTop=resident()[0];
+    phoneFixture.total=473;await until(()=>resident().at(-1)===472&&settled(),'rows while following');
+    check('a tail never scrolled away from keeps its newest 80 prose messages: the rows arriving push the oldest out ['+freshTop+' → '+resident()[0]+']',
+      api.state.follow&&chat().keep===null&&resident()[0]>freshTop&&resident().filter(n=>n%10!==4).length===80&&resident().at(-1)===472);
     check('all transports stayed inert and the actual scripts had no uncaught errors ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

@@ -3,7 +3,11 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
+// The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole. These cases drive eviction over
+// its bound at the 200 rows they were written for; a "shipped window" case runs the bytes exactly as shipped.
+const shipped=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
+assert.match(shipped,/\bWINDOW_EVENTS = \d+/,'sessions.js names its window bound');
+const source=shipped.replace(/\bWINDOW_EVENTS = \d+/,'WINDOW_EVENTS = 200');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const reading=fs.readFileSync(path.join(__dirname,'../static/tool-reading.js'),'utf8');
@@ -50,7 +54,7 @@ function ocServer(sessions) {
 const fixturePage=()=>({rows:clone(PAGE.events),epoch:EPOCH,busy:true,updates:[],title:PAGE.sessionInfo.title,agent:'quick-worker',model:'recorded-session-model',directory:'/fixture/workspace',parentId:'ses_parent00001'});
 const ocRow=(id,extra={})=>({id,program:null,kind:'seat',quick:true,title:'⚡ quick worker · '+id,busy:true,model:'openrouter/deepseek/deepseek-v4.1-flash',cost:0.01,agent:'quick-worker',directory:'/fixture/workspace',createdAt:1000,...extra});
 
-function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity}={}) {
+function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,script=source}={}) {
   const elements=new Map(),requests=[],messages=[],timers=new Map();let time=100000,timerId=0;
   class Node {
     constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v,removeProperty:k=>delete this.attributes[k]};
@@ -87,7 +91,7 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity}
         else if(url.startsWith('/api/opencode/turns'))data={schemaVersion:1,backend:'opencode',status:'unavailable',id:'x',error:'offline'};
         else throw new Error('unexpected offline request '+url);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
-  vm.runInNewContext(shared+'\n'+core+'\n'+reading+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  vm.runInNewContext(shared+'\n'+core+'\n'+reading+'\n'+script.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   return {api,ctx,el,requests,messages,timers,parent,origin,box:value=>box=value,advance:(ms=3001)=>time+=ms,now:()=>time,flush,
@@ -207,6 +211,19 @@ test('a 737-row (430-message shape) session: tail, First, then ↓ through 100-r
   assert.equal(resident(f).at(-1).seq,N-1);
   // ↑ from the end reads back through positions too (the window evicted the start).
   const top=resident(f)[0].seq;await f.api.loadOlder();await f.flush();assert.ok(resident(f)[0].seq<top,'older rows above remain reachable');assert.ok(contiguous());
+});
+
+test('shipped window (2,000 rows): the same 737-row session read from ⤒ First down to its end keeps every row, and ⤒ First then lands in place, nothing read',async()=>{
+  const N=737,srv=ocServer({[SID]:{...fixturePage(),rows:rows(N),busy:false}}),f=fixture({oc:srv,script:shipped});
+  await f.api.openOpenCode(SID);await f.flush();await f.api.toFirst();await f.flush();
+  for(let i=0;i<20 && f.api.state.next;i++) {
+    f.el('history-viewport').scrollTop=(f.api.state.order.length-1)*100; // Dan reads down to the last row on screen
+    await f.api.loadNewer();await f.flush();
+  }
+  assert.deepEqual(resident(f).map(r=>r.seq),[...Array(N).keys()],'every row from the first to the newest stays loaded, one run');
+  const before=ocReads(f).length;await f.api.toFirst();await f.flush();
+  assert.equal(ocReads(f).length,before,'⤒ First with the first row loaded reads nothing');
+  assert.equal(resident(f).length,N);assert.equal(f.api.atStart(),true);assert.equal(f.api.state.follow,false);
 });
 
 test('an empty session has a delta cursor and grows by the poll; following stays pinned',async()=>{

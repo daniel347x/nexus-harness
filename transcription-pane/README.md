@@ -113,8 +113,8 @@ between your messages and between final answers, a thinking open/close switch, T
 **Load earlier messages** all load the page before the oldest one shown, above a stable reading
 position, and ↑ keeps loading until it finds the previous message or reaches the session's start;
 the same holds forward (scrolling to the bottom, ↓, **Load later messages**). ↑/↓ clicks queue:
-five quick clicks are five moves, in order. ⤒ First reopens the conversation at its first page
-(paused) and lands on its first message; Following resumes only at the true newest turn. **Following lit always means pinned to
+five quick clicks are five moves, in order. ⤒ First lands on the conversation's first message (paused): in place when
+its first row is still loaded, nothing read again, else it reopens the conversation at its first page; Following resumes only at the true newest turn. **Following lit always means pinned to
 the last pixel**: every growth path pins, and a one-second check re-pins anything else.
 **A change of the conversation column's width keeps what was being read:** a pane closed or opened, a divider dragged, the window
 resized and the column shown again are one event. Not Following, the line in the middle of the view stays in the middle
@@ -125,7 +125,9 @@ down it the middle falls, so a row taller than the view keeps its line. The very
 The restore is the viewer's own scroll: it never pauses or resumes Following and never loads a page. Following is untouched.
 **One contiguous run, never a silent gap (round 9b).** Every page row carries its position (`seq`) and
 the viewer keeps exactly one contiguous run of rows: a row is mounted only where it extends either end,
-and over the 200-event bound rows leave from an end only (following: the oldest; paused: the oldest above
+and what has been loaded stays while the conversation is open (so a round tapped in the rounds panel, or ⤒ First, scrolls
+to it in place). The bound, 2,000 events / 16 MiB, only stops a runaway (Manager conversations measured 531–1,290 rows,
+≤2.2 MiB); over it rows leave from an end only (following: the oldest; paused: the oldest above
 the reading position, else the newest, and the view is then *behind*). It used to keep the row being read
 as an island above the live tail, which is how Dan read a 16:18 message directly above 17:47 with nothing
 marked between. A line under the newest message says what is pending: *Loading older messages above …*
@@ -1005,7 +1007,7 @@ event/pixel anchor, and the start is always page one); a unique append while scr
 unique append may update earlier tool status/counts through reader-owned
 `summaryUpdates` metadata only — no body/snapshot fetch to update a bar.
 
-Viewport limits: 200 whole events / 16 MiB view accounting, 256 page checkpoints,
+Viewport limits: 2,000 whole events / 16 MiB view accounting (a runaway stop; a whole conversation stays loaded), 256 page checkpoints,
 pages ≤8 MiB/100 events, 12 s read deadline, no overlapping reads, 3–15 s transient backoff.
 When host health advertises `raw_frames`, page bodies, changed/late-label rows, child activity,
 Refine context and selected tool snapshots prefetch whole raw frames in byte-bounded batches
@@ -4026,7 +4028,8 @@ as a small pill over the editor's top right corner beside the thumb margin, coun
 **2 unread** (red) for unread finished rounds, **⋯** while one is under way (amber while its rows are
 new), a grey **Rounds** otherwise (it is always there); it pulses as material arrives, and its tap opens the same sheet, keyboard and caret kept. Only a
 window that reaches the conversation's end has a round under way (after ⤒ First or a round read around
-its position, the last rows' receipt lies beyond it). **⤒ First** (just left of ⋯) is the desktop's ⤒ First: it reads the
+its position, the last rows' receipt lies beyond it). **⤒ First** (just left of ⋯) is the desktop's ⤒ First: with the
+conversation's first row already loaded it scrolls to the top in place, nothing read and nothing dropped; otherwise it reads the
 conversation's opening page (`/api/claude/events` with `fromSeq=0`, one bounded page) and holds it
 still at the top, so the startup prompt can be copied with its ⧉; **↓ Latest** reopens the live
 newest window. **Scrolling past either end of what is loaded reads the next batch that way**, as
@@ -4041,9 +4044,10 @@ the conversation, batch after batch. Near
 the bottom of ⤒ First's window (or of a turn opened from View): the rows after the newest loaded;
 at the conversation's last row the view becomes the live tail again (⤒ First released, new rows
 arriving below). Only your own scrolling pages (a touch, the wheel, keys, the thumb strip), never
-the page's own scroll writes. The live tail keeps its newest 80 prose turns while it follows; while
-you read above the newest nothing above is trimmed, and the earlier pages you loaded stay until
-you are back at the newest (then they may go, and scrolling up reads them again). Rows loaded this
+the page's own scroll writes. The live tail keeps its newest 80 prose turns while it follows, as long as you have
+never read above the newest; once you do, or page earlier rows in, nothing is trimmed: what you loaded stays while the
+conversation is open, back at the newest and Following included, so a round tapped in the sheet or ⤒ First scrolls to it in
+place (another conversation, the same one chosen again or a reload starts afresh). Rows loaded this
 way count as seen. Opened views keep their state while polling. Neither tool bodies nor
 thinking enter Refine context. Task/result carrier rows are not duplicate replies.
 
@@ -4805,9 +4809,12 @@ Thinking row folding a long block to the top, the saved choice after reload, and
 flipping ↕ with it still open and closing it from the conversation (Escape too). `phone-paging.html` loads the actual `/m` page against a positional reader (a 450-row conversation, ≤100-row pages, deltas):
 the cold tail; a scroll the page made itself reading nothing; a touch near the top reading the 100 rows above, the row being
 read kept in place; pushing on to the very first message with every row on screen and nothing read past it; a live row
-arriving meanwhile (earlier pages kept, the badge new); ↓ Latest letting them go and scrolling up reading them again; a
-byte-bounded page stepping on without a gap; ⤒ First paging down through the middle to the end and joining the live tail
-(its delta read next); and a turn opened from View paging both ways. `phone-paging-fling` (a device suite) loads the actual
+arriving meanwhile (earlier pages kept, the badge new); ↓ Latest keeping them (every row still there two polls later);
+⤒ First with the first row loaded scrolling to the top in place, nothing read; the conversation chosen again starting at its
+newest page, scrolling up reading the rows above again; a byte-bounded page stepping on without a gap; ⤒ First with its
+first row not loaded reading it, paging down through the middle to the end and joining the live tail (its delta read next);
+a turn opened from View scrolled to in place when its row is loaded, else its window paging both ways; and a fresh tail
+never scrolled away from keeping its newest 80 prose messages as rows arrive. `phone-paging-fling` (a device suite) loads the actual
 `/m` page at 428×751 with scroll anchoring off against a 1,500-row positional reader whose earlier page lands mid-fling, and
 checks at every frame that the row being read moves only by the fling itself, that the batch then appears above, and that one
 fling reads one batch, never cascading toward the start: under a momentum that carries on from the page's writes (Chrome's
@@ -4827,7 +4834,7 @@ whose rounds each end in their receipt and an in-memory `/api/marks/round-reads`
 ones unread): finished rounds below while scrolled up read red ↓N (pulsing, said aloud, no layout shift); a wake-up
 round's tools never turn the unread reply before it orange; a round under way is amber ⋯ ↓ until its receipt; nothing but
 Dan's marks changes a round: reading a reply to its end, ↓ Latest, Follow on, the maximized text box, a hidden page or 💬,
-⤒ First then ↓ Latest and a jump all leave it unread, and an unread round on screen keeps the pill red as ●N (↑N ●N ↓N); a
+⤒ First then ↓ Latest (in place: the first row is loaded), the conversation read again and a jump all leave it unread, and an unread round on screen keeps the pill red as ●N (↑N ●N ↓N); a
 round with no reply has no read key (never unread, no dot). The ● after a reply's ☆ (phone) and a reply row's dot in the
 list (both devices) toggle a round both ways, one exact write each. The pill's tap opens the rounds sheet (phone) or panel
 (desktop): every round, the first unread ringed, exactly the rounds the pill counts with a red ●, placed at the earliest
@@ -4873,7 +4880,11 @@ before the outline grows to fit the starred rows the outline brings in above (up
 OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordinary outline pages with no `lean`,
 nothing unread and no dot in a copy that is not a Manager's, a Manager's own copy showing the same read state as live by
 the same keys, none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
-and unrelated/concurrent marks retained. 
+and unrelated/concurrent marks retained. Dan's rounds jump on both devices: a 660-row conversation (120 prose messages, past
+the phone tail's 80 and the old 200-row window) read from ⤒ First down to its newest keeps every row; a round tapped in the
+list (a reply, then, back at the newest, one of Dan's messages) scrolls there in place with no position read, every row still
+loaded, centred and flashed; ⤒ First then scrolls to the top in place. On the desktop the 16 MiB byte cap still stops a
+runaway (30 rows of about 340 KB: 24 kept, one run up to the newest).
 `round-reads` uses real-time headless CDP frames for its before/after mark-repaint position checks (the same strict pixel bounds), and loads the actual `/m` page and the actual desktop viewer with the actual `marks.js` against one in-memory
 round-reads store kept in the fixture's parent, so a reload and the other device talk to the same server: R1 Following at
 the bottom while three rounds arrive leaves all three unread (the pill red "↑2 ●1", and "●1" with only the one on screen
@@ -5290,6 +5301,9 @@ ACK highlighting/Close, absent editor/target ACK and420px layout. Node/actual ep
 HTTP also connect production history → Handler → one mailbox → reader → existing
 inspector with exact raw Copy/counts, plus actual sender/receiver channel owners.
 Named wrong-adapter/guard mutations must fail real assertions, not just import errors.
+The viewer's Node suites (`claude-sessions`, `claude-live-sessions`, `claude-history-gap`, `opencode-conversations`) drive
+eviction over the window's bound at a 200-row test window, the size their fixtures were written for (the shipped 2,000 never
+binds a real conversation); their *shipped window* cases run `sessions.js` exactly as shipped.
 Use the runners' unique disposable profiles under `oc-scratch/opencode-companion/profiles/`, never Dan's profile/live9911/9899.
 
 Live-mode checks additionally use `tests/test_claude_live.py`,

@@ -1,7 +1,11 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const source=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
+// The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole; bounded eviction is driven over its
+// bound at the 200 rows these cases were written for.
+const shipped=fs.readFileSync(path.join(__dirname,'../static/sessions.js'),'utf8');
+assert.match(shipped,/\bWINDOW_EVENTS = \d+/,'sessions.js names its window bound');
+const source=shipped.replace(/\bWINDOW_EVENTS = \d+/,'WINDOW_EVENTS = 200');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const marksSource=fs.readFileSync(path.join(__dirname,'../static/marks.js'),'utf8');

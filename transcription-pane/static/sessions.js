@@ -1,7 +1,9 @@
 /* Read-only live/history viewer. One editor/target receiver and one server mailbox remain authoritative. */
 (() => {
   'use strict';
-  const PAGE_BYTES = 8 * 1024 * 1024, WINDOW_BYTES = 16 * 1024 * 1024, WINDOW_EVENTS = 200, BOOKMARKS = 256;
+  // The conversation window: what is loaded stays loaded while the conversation is open. WINDOW_EVENTS rows or
+  // WINDOW_BYTES of view accounting only stop a runaway (real Manager conversations: about 500–1,300 rows, ≤2.2 MiB).
+  const PAGE_BYTES = 8 * 1024 * 1024, WINDOW_BYTES = 16 * 1024 * 1024, WINDOW_EVENTS = 2000, BOOKMARKS = 256;
   // Sidebar: host summaries are paged independently of on-demand native history. Each group lists
   // GROUP_PAGE sessions at a time behind its own "show more"; optional row details are viewport-only.
   const GROUP_PAGE = 30;
@@ -5989,7 +5991,7 @@
     //   id=opc-pane@trimHistoryWindow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Keeps the resident window one contiguous run: over its bound rows leave from an END only, never from the middle (which kept the reading anchor as an island above a silent gap). Growing at the bottom the oldest go (paused: only those above the reading position), else the newest go and the window is behind; growing at the top the newest go.,
+    //   comment=Keeps the resident window one contiguous run. Under its bound (WINDOW_EVENTS 2,000 rows / WINDOW_BYTES 16 MiB, a runaway stop that holds every measured conversation whole) nothing goes, so what Dan loaded (⤒ First read down to the newest) stays for the rounds jump and ⤒ First to scroll to in place. Over it rows leave from an END only, never from the middle (which kept the reading anchor as an island above a silent gap): growing at the bottom the oldest go (paused: only those above the reading position), else the newest go and the window is behind; growing at the top the newest go.,
     // ]
     function trim(saved,grew) {
       const over=()=>state.order.length>WINDOW_EVENTS || state.used>WINDOW_BYTES;

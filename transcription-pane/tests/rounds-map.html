@@ -172,8 +172,12 @@
         ...(i===2?{answer:'R02 answer. '+'Long words that fill the outline row well past its cut. '.repeat(45)+'R02 closing words.'}:{}),
         ...(i===4?{ask:'# R04\nDan asks about R04 at great length. '+'More of his long dictated question goes here. '.repeat(50)+'R04 closing words.'}:{})});return L;};
     const LB=long(),LC=long(),LF=long(),LG=long();
+    // J: Dan's whole conversation for the rounds jump, 60 rounds of 11 rows (his message, four tool calls with their result
+    // carriers, the final reply, the receipt): 660 rows, 120 prose messages, past the phone tail's 80 and the desktop's old 200.
+    const whole=()=>{const L=conversation();for(let i=1;i<=60;i++)L.round('R'+String(i).padStart(2,'0'),{calls:4});return L;};
+    const J=manager(3,'Whole Manager'),LJ=whole();
     // hold: a Manager's lean outline pages wait for it (holdRef), so a sheet can open before the outline arrives.
-    window.phoneFixture={A,E:P.E,archives,hkey,requests:[],errors:[],tasks:{},managers:[A,B,C,F,G],convs:{[A.sessionRef]:P.E,[B.sessionRef]:LB.E,[C.sessionRef]:LC.E,[F.sessionRef]:LF.E,[G.sessionRef]:LG.E},oldServer:new Set([C.sessionRef]),hold:null,holdRef:null};
+    window.phoneFixture={A,E:P.E,archives,hkey,requests:[],errors:[],tasks:{},managers:[A,B,C,F,G,J],convs:{[A.sessionRef]:P.E,[B.sessionRef]:LB.E,[C.sessionRef]:LC.E,[F.sessionRef]:LF.E,[G.sessionRef]:LG.E,[J.sessionRef]:LJ.E},oldServer:new Set([C.sessionRef]),hold:null,holdRef:null};
     const mock=`
       const fixture=parent.phoneFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -252,7 +256,7 @@
     // The conversation scrolled by Dan so that a round's final reply lies across the middle of what he reads.
     const readAt=async label=>{const n=rowOf(label+' answer'),c=conv.getBoundingClientRect();await touchTo(Math.round(conv.scrollTop+n.getBoundingClientRect().top-c.top-conv.clientHeight/2+20));};
 
-    await until(()=>api&&el('managers').children.length===5,'Managers');
+    await until(()=>api&&el('managers').children.length===6,'Managers');
     (el('managers').querySelector('[data-execution-id="'+A.executionId+'"]') || el('managers').children[0]).click();
     await until(()=>chat()?.loaded&&settled()&&has('Fourth answer'),'cold read');
     await until(()=>w.opcMarks.kind('round-reads').available,'the round-reads store');await sleep(60);
@@ -626,6 +630,34 @@
     for(const [key,E,last] of [[hkey,H.E,'Recovery'],[ockey,O.E,'OClast']])await historyStars({device:'phone',w,key,E,
       open:()=>api.openSession({type:'open-session',schemaVersion:1,session:{backend:'history',key,sessionRef:'hs-1',scopeRef:'hsc-1',title:'Archived '+key}}),
       ready:()=>chat()?.key===key&&chat().loaded&&settled()&&has(last+' answer'),pill,list,panel:sheet,filter:el('rounds-starred'),close:el('rounds-close'),scroll:conv,rounds,empty:el('rounds-empty')});
+    // ---- Dan's rounds jump (Manager-Session-251): ⤒ First, read down to the newest, open the rounds list, tap a round; back
+    // to the newest and the same again. What he loaded stays loaded, so each tap scrolls in place and nothing is read.
+    await api.selectManager(J.executionId);
+    await until(()=>!api.state.viewing&&api.state.chat?.executionId===J.executionId&&chat().loaded&&settled()&&has('R60 answer'),'the whole Manager');
+    const jRows=()=>[...chat().rows.values()].map(r=>r.event.seq).sort((a,b)=>a-b),jShown=LJ.E.filter(e=>e.kind!=='result'&&(e.text||e.calls.length)).length;
+    const jReads=()=>phoneFixture.requests.filter(u=>u.startsWith('/api/claude/events')&&u.includes(J.sessionRef)&&!u.includes('lean='));
+    const jPolls=async n=>{const at=jReads().length;for(let i=0;i<600&&jReads().length<at+n;i++)await sleep(5);await until(settled,'polls');};
+    const jCentred=node=>{const r=node.getBoundingClientRect(),c=conv.getBoundingClientRect();return Math.round((r.top+Math.min(r.height,c.height)/2)-(c.top+c.height/2));};
+    const jJump=async(row,lit)=>{const jWas=chat(),jBefore=jReads().length;
+      pill.click();await until(()=>replies().length===60,'the whole rounds list');await sleep(40);
+      row().querySelector('.round-jump').click();await sleep(40);await until(()=>settled()&&lit(),'the jump');await sleep(60);
+      return {same:chat()===jWas,reads:jReads().slice(jBefore).filter(u=>u.includes('fromSeq')).length,rows:jRows().length,first:jRows()[0],
+        centredBy:jCentred(lit()),flashed:lit().classList.contains('m-flash'),closed:sheet.hidden,follow:api.state.follow};};
+    el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&jRows()[0]===0,'⤒ First');
+    for(let i=0;i<20&&chat().start;i++)await touchTo(conv.scrollHeight);
+    await touchTo(conv.scrollHeight);await jPolls(2);
+    check('phone ⤒: ⤒ First, then read down to the newest: two polls later every row of the conversation is still loaded '+
+      JSON.stringify({rows:jRows().length,of:jShown,keep:chat().keep,follow:api.state.follow}),!chat().start&&jRows().length===jShown&&jRows()[0]===0&&api.state.follow);
+    const j1=await jJump(()=>li('R05'),()=>rowOf('R05 answer'));
+    check('phone ⤒: the rounds list, a tap on R05\'s reply scrolls there in place: the same chat, no position read, every row still loaded, centred and flashed '+JSON.stringify(j1),
+      j1.same&&j1.reads===0&&j1.rows===jShown&&j1.first===0&&Math.abs(j1.centredBy)<=2&&j1.flashed&&j1.closed&&!j1.follow);
+    await touchTo(conv.scrollHeight);await jPolls(2);
+    const j2=await jJump(()=>mine('R10'),()=>youRow('R10'));
+    check('phone ⤒: back at the newest and the same again (R10, Dan\'s message): in place again, every row still loaded, centred and flashed '+JSON.stringify(j2),
+      j2.same&&j2.reads===0&&j2.rows===jShown&&j2.first===0&&Math.abs(j2.centredBy)<=2&&j2.flashed&&j2.closed&&!j2.follow);
+    const jTop=jReads().length,jChat=chat();el('first').click();await sleep(40);await until(settled);
+    check('phone ⤒: ⤒ First with the whole conversation loaded scrolls to the top in place: the same chat, nothing read, every row kept',
+      chat()===jChat&&!jReads().slice(jTop).some(u=>u.includes('fromSeq'))&&conv.scrollTop===0&&jRows().length===jShown&&!api.state.follow);
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
 
     // ---------------------------------------------------------------- the desktop viewer
@@ -639,7 +671,12 @@
     for(let i=1;i<=30;i++){const label='D'+String(i).padStart(2,'0');DL.round(label,{by:i%3===0?'run-bell':'you',...longD(i)});DO.round(label);DN.round(label,longD(i));}
     // 📦 the desktop Manager's own conversation archived (the same rows and stamped keys), opened as a Manager's copy.
     const dkey='claude:cc-11111111-1111-4111-8111-111111111111';
-    window.deskFixture={E:D.E,archives:{...archives},hkey,errors:[],requests:[],convs:{s1:D.E,s2:DL.E,s3:DO.E,s4:DN.E}};
+    // s5: Dan's whole conversation (the same 660 rows as the phone's J); s6: a runaway, 30 rows of about 350 KB each, more
+    // than the 16 MiB of view accounting together. Both are read by position and page on by cursor (paged: rows per page,
+    // s6's few enough to stay under the 8 MiB page bound).
+    const DR=Array.from({length:30},(_,n)=>({uuid:'big-'+n,recordRef:'rbig-'+n,scope:'main',seq:n,kind:n%2?'assistant':'user',status:'stored',
+      text:'Runaway row '+n+'. '+'Runaway words that fill this row. '.repeat(10000),calls:[],partial:false,time:T0+n*10}));
+    window.deskFixture={E:D.E,archives:{...archives},hkey,errors:[],requests:[],convs:{s1:D.E,s2:DL.E,s3:DO.E,s4:DN.E,s5:whole().E,s6:DR},paged:{s5:100,s6:20}};
     const dmock=`
       window.fixture=parent.deskFixture;
       addEventListener('error',e=>fixture.errors.push(e.message));
@@ -650,19 +687,22 @@
       const more=(n,title)=>({...s,sessionRef:'s'+n,uuid:'u'+n,title,sessionLabel:title,executionId:'cc-u'+n,createdAt:1000-n,scopes:[{scopeRef:'scope-'+n,label:'main'}]});
       window.fetch=async(url,init)=>{let data;fixture.requests.push(url);const q=Object.fromEntries(new URL(url,parent.location.href).searchParams);
         if(url.startsWith('/api/marks/')){const r=parent.roundReads(url,init);return new Response(JSON.stringify(r.data),{status:r.status});}
-        if(url.startsWith('/api/claude/sessions'))data=envelope('claude',{sessions:[s,more(2,'Long conversation'),more(3,'Old-server conversation'),more(4,'Older-lean conversation')],hasMore:false,status:'complete'});
+        if(url.startsWith('/api/claude/sessions'))data=envelope('claude',{sessions:[s,more(2,'Long conversation'),more(3,'Old-server conversation'),more(4,'Older-lean conversation'),
+          more(5,'Whole conversation'),more(6,'Runaway conversation')],hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/events')){
-          const E=fixture.convs[q.sessionRef],n=q.sessionRef.slice(1);
+          const E=fixture.convs[q.sessionRef],n=q.sessionRef.slice(1),per=fixture.paged[q.sessionRef],cur=q.cursor||'';
           if(q.lean!==undefined&&q.sessionRef==='s3')return new Response(JSON.stringify(envelope('claude',{status:'schema',error:'invalid Claude query schema'})),{status:400});
-          const at=q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-90),end=q.fromSeq!==undefined?Math.min(E.length,at+100):E.length,later=end<E.length;
+          // paged (s5, s6): the newest page with no position, a page from fromSeq or a forward cursor, the rows after a delta cursor.
+          const at=per&&cur?Number(cur.split('-')[1]):q.fromSeq!==undefined?Number(q.fromSeq):Math.max(0,E.length-(per||90));
+          const end=per?(cur.startsWith('delta-')?E.length:Math.min(E.length,at+per)):q.fromSeq!==undefined?Math.min(E.length,at+100):E.length,later=end<E.length;
           // s4: a pane server from before textEnd (its lean rows cut a long text with no end beside it).
           const lean=e=>({seq:e.seq,uuid:e.uuid,recordRef:e.recordRef,kind:e.kind,scope:e.scope,status:e.status,time:e.time,partial:e.partial,
             text:typeof e.text==='string'?e.text.slice(0,2000):e.text,...(typeof e.text==='string'&&e.text.length>2000&&q.sessionRef!=='s4'?{textEnd:e.text.slice(-600)}:{}),
             calls:(e.calls||[]).map(c=>({id:c.id,block:c.block,name:c.name})),...(e.receipt?{receipt:e.receipt}:{}),...(e.star?{star:e.star}:{})});
           data=envelope('claude',{sessionRef:q.sessionRef,scopeRef:'scope-'+n,fileEpoch:'epoch-'+n,leafRef:'leaf',targetRef:'target-s'+n,
             events:E.slice(at,end).map(e=>q.lean?lean(e):{...e}),branches:[],traces:[],diagnostics:[],status:'complete',change:'append',
-            hasMore:later,rowsAhead:later,nextCursor:later?'forward-'+end:null,deltaCursor:'delta',...(q.lean?{lean:true}:{})});
+            hasMore:later,rowsAhead:later,nextCursor:later?'forward-'+end:null,deltaCursor:per?'delta-'+end:'delta',...(q.lean?{lean:true}:{})});
         }
         else if(url.startsWith('/api/history/events')){
           if(q.lean!==undefined)return new Response(JSON.stringify(envelope('history',{status:'bad-request',error:'unknown History parameter lean'})),{status:400});
@@ -864,6 +904,41 @@
       open:()=>dapi.browse({storeRef:'history',backend:'history',key,archivedBackend:key.startsWith('opencode:')?'opencode':'claude',sessionRef:'hs-1',scopes:[{label:'main',scopeRef:'hsc-1'}],fileEpoch:'h_e1',
         title:'Archived '+key,source:'host',lifecycle:'ended',targetRef:null,manager:null,capabilities:{history:true,live:false,nativeInput:false,controls:false,subagents:false}}),
       ready:()=>dapi.state.session?.key===key&&!dapi.state.loading&&drow(last+' answer'),pill:badge,list:dlist,panel:dpanel,filter:de('history-rounds-starred'),close:de('history-rounds-close'),scroll:v,rounds:drounds,empty:de('history-rounds-empty')});
+    // ---- Dan's rounds jump on the desktop: ⤒ First, read down to the newest (660 rows, past the old 200-row window), the
+    // rounds panel, a round clicked; back to the newest and the same again. Every row stays, and each click scrolls in place.
+    const dRows=()=>dapi.state.order.map(k=>dapi.state.rows.get(k)?.seq).filter(Number.isSafeInteger).sort((a,b)=>a-b);
+    const dReads=()=>deskFixture.requests.filter(u=>u.startsWith('/api/claude/events')&&u.includes('sessionRef=s5&')&&!u.includes('lean=1'));
+    const dPage=async top=>{await dscroll(top);await until(()=>!dapi.state.loading&&!dapi.state.edgeBusy,'desktop paging');};
+    const dCentred=node=>{const r=node.getBoundingClientRect(),c=v.getBoundingClientRect();return Math.round((r.top+Math.min(r.height,c.height)/2)-(c.top+c.height/2));};
+    const dAskRow=word=>[...de('history-events').children].find(n=>n.classList.contains('turn-user')&&n.textContent.includes('Dan asks about '+word+'.'));
+    const deskJump=async(row,lit)=>{const before=dReads().length;
+      badge.click();await until(()=>dreplies().length===60,'the whole rounds panel');await sleep(40);
+      row().querySelector('.round-jump').click();await sleep(40);await until(()=>!dapi.state.loading&&lit(),'the desktop jump');await sleep(80);
+      return {reads:dReads().slice(before).filter(u=>u.includes('fromSeq')).length,rows:dRows().length,first:dRows()[0],
+        centredBy:dCentred(lit()),flashed:lit().classList.contains('reveal-flash'),closed:dpanel.hidden};};
+    await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s5'));
+    await until(()=>dapi.state.session?.sessionRef==='s5'&&!dapi.state.loading&&drow('R60 answer'),'desktop whole conversation');
+    de('nav-start').click();await until(()=>dapi.atStart()&&!dapi.state.loading&&!!drow('R01 answer'),'desktop ⤒ First');await sleep(60);
+    for(let i=0;i<20&&dapi.state.next;i++)await dPage(v.scrollHeight);
+    await dPage(v.scrollHeight);await sleep(1200);
+    check('desktop ⤒: ⤒ First, then read down to the newest: past the old 200-row window, all 660 rows still loaded '+
+      JSON.stringify({rows:dRows().length,first:dRows()[0],last:dRows().at(-1),next:dapi.state.next,used:dapi.state.used}),dRows().length===660&&dRows()[0]===0&&dRows().at(-1)===659&&!dapi.state.next);
+    const dj1=await deskJump(()=>dli('R05'),()=>drow('R05 answer'));
+    check('desktop ⤒: the rounds panel, a click on R05\'s reply scrolls there in place: no position read, all 660 rows kept, centred and flashed '+JSON.stringify(dj1),
+      dj1.reads===0&&dj1.rows===660&&dj1.first===0&&Math.abs(dj1.centredBy)<=2&&dj1.flashed&&dj1.closed);
+    await dPage(v.scrollHeight);await sleep(1200);
+    const dj2=await deskJump(()=>dmine('R10'),()=>dAskRow('R10'));
+    check('desktop ⤒: back at the newest and the same again (R10, Dan\'s message): in place again, all 660 rows kept, centred and flashed '+JSON.stringify(dj2),
+      dj2.reads===0&&dj2.rows===660&&dj2.first===0&&Math.abs(dj2.centredBy)<=2&&dj2.flashed&&dj2.closed);
+    // A runaway is still stopped: 30 rows of about 340 KB, read from ⤒ First down to the newest, pass the 16 MiB of view
+    // accounting, so the oldest leave from the top and one contiguous run up to the newest stays.
+    await dapi.browse(dapi.state.inventory.find(r=>r.sessionRef==='s6'));
+    await until(()=>dapi.state.session?.sessionRef==='s6'&&!dapi.state.loading&&dRows().at(-1)===29,'desktop runaway conversation');
+    de('nav-start').click();await until(()=>dapi.atStart()&&!dapi.state.loading,'desktop runaway ⤒ First');await sleep(60);
+    for(let i=0;i<10&&dapi.state.next;i++)await dPage(v.scrollHeight);
+    const capBytes=dw.opcClaudeHistory.limits.WINDOW_BYTES,runaway=dRows();
+    check('desktop: the 16 MiB byte cap still stops a runaway: '+runaway.length+' of 30 large rows kept ('+dapi.state.used+' of '+capBytes+' bytes accounted), one run from row '+runaway[0]+' to the newest',
+      runaway.length>10&&runaway.length<30&&dapi.state.used<=capBytes&&runaway.at(-1)===29&&runaway.every((s,i)=>i===0||s===runaway[i-1]+1)&&!dapi.atStart()&&!dapi.state.next);
     check('desktop: no uncaught errors ['+deskFixture.errors.join('; ')+']',deskFixture.errors.length===0);
   } catch(e) { checks.push({name:e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

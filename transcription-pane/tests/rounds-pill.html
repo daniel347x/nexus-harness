@@ -292,10 +292,12 @@
     await touchTo(0);
     await arrive(()=>{P.round('Twelfth');P.round('Thirteenth');},'Thirteenth answer');
     check('phone: two more unread below "↓2" '+say(),pill.textContent==='↓2');
-    el('first').click();await until(()=>chat().start&&chat().loaded&&settled(),'First');
-    api.latest();await until(()=>!chat().start&&chat().loaded&&settled()&&has('Thirteenth answer'),'Latest again');await sleep(80);
+    // ⤒ First with the first row loaded moves in place, nothing read; the conversation chosen again (its chip) reads it afresh.
+    const loadedChat=chat();el('first').click();await until(()=>conv.scrollTop===0&&settled(),'First in place');
+    api.latest();await until(()=>chat()===loadedChat&&settled()&&has('Thirteenth answer'),'Latest again');await sleep(80);
+    el('managers').children[0].click();await until(()=>chat()!==loadedChat&&chat().loaded&&settled()&&has('Thirteenth answer'),'read again');await sleep(80);
     conv.dispatchEvent(new w.Event('scroll'));await sleep(40);
-    check('phone: ⤒ First then ↓ Latest (the conversation read again): both still unread, the one passed over above, the newest on screen: "↑1 ●1" '+say(),
+    check('phone: ⤒ First then ↓ Latest, then the conversation read again (its chip): both still unread, the one passed over above, the newest on screen: "↑1 ●1" '+say(),
       rounds().total===2&&rounds().above===1&&pill.textContent==='↑1 ●1');
     // The list's dot toggles a round both ways: Thirteenth ○ read, ● unread again, ○ read.
     pill.click();await sleep(20);
@@ -365,8 +367,10 @@
       sheet.hidden&&rounds().total===0&&!pill.hidden&&!pill.dataset.unseen&&pill.textContent==='Rounds'&&!api.state.follow&&
       JSON.stringify(RR.posts.at(-1).set)===JSON.stringify({[P.keyOf('Fifteenth')]:true,[P.keyOf('Sixteenth')]:true}));toast()?.remove();
 
-    // A round no longer loaded (⤒ First's opening page stops before it): the jump reads the window around it.
+    // A round no longer loaded (⤒ First's opening page stops before it): the jump reads the window around it. The
+    // conversation chosen again holds only its newest page, so ⤒ First reads its opening page afresh.
     const sixteenth=P.E.find(e=>e.kind==='assistant'&&String(e.text).startsWith('Sixteenth answer'));
+    el('managers').children[0].click();await until(()=>chat().loaded&&settled()&&chat().top>0&&has('Sixteenth answer'),'chosen again, its newest page');
     el('first').click();await until(()=>chat().start&&chat().loaded&&settled()&&!has('Sixteenth answer'),'First without the newest round');
     pill.click();await sleep(40);
     check('phone: after ⤒ First the sheet still lists every round, the newest included, read or not ['+items()+']',

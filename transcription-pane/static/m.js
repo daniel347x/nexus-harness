@@ -1938,7 +1938,8 @@ const phoneManager = (() => {
     const ordered=[...chat.rows.values()].sort((a,b)=>a.event.seq-b.event.seq);
     // The live tail keeps its recent-prose window, including the tools between its turns; a tool-only
     // tail must not evict the latest readable exchange. Nothing at or after keep goes (earlier pages Dan
-    // loaded, or the window he is reading above the newest), and ⤒ First's pages keep everything read.
+    // loaded, or the window he is reading above the newest), and ⤒ First's pages keep everything read:
+    // what he loaded stays while this conversation is open (only a fresh chat starts the trim again).
     const proseRows=ordered.filter(row=>prose(row.event));
     let cutoff=chat.start ? undefined : proseRows.at(-80)?.event.seq;
     if (cutoff !== undefined && chat.keep !== null) cutoff=Math.min(cutoff,chat.keep);
@@ -1958,9 +1959,11 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneFirst,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=⤒ First: the desktop's fromStart on the phone. Rebinds the conversation on screen (the Manager, or a viewed session) with a fresh chat that reads ONE page from fromSeq 0 (bounded like any page) and holds still, scrolled to the top, so the opening prompt can be copied; scrolling down past its end loads the next pages (phonePage) until the newest, where it becomes the live tail; ↓ Latest (phoneLatest) rebinds the ordinary live tail at once.,
+  //   comment=⤒ First: the desktop's toFirst on the phone. With the conversation's first row already loaded (⤒ First read down to the newest, or paged up to it) it scrolls to the top in place: nothing read, every loaded row kept. Otherwise it rebinds the conversation on screen (the Manager, or a viewed session) with a fresh chat that reads ONE page from fromSeq 0 (bounded like any page) and holds still, scrolled to the top, so the opening prompt can be copied; scrolling down past its end loads the next pages (phonePage) until the newest, where it becomes the live tail with everything loaded kept; ↓ Latest (phoneLatest) from inside that window rebinds the ordinary live tail at once.,
   // ]
   async function phoneFirst() {
+    const loaded=shown();
+    if (loaded?.top === 0) { $('conversation').scrollTop=0; followCheck(); thumbStrip?.reading(); return; }  // in place: a re-read would drop it all
     if (!rebindShown()) return;
     const chat=shown(); chat.start=true; chat.seek=false; state.follow=false;
     $('first').setAttribute('aria-pressed','true');
@@ -1984,15 +1987,15 @@ const phoneManager = (() => {
   function followCheck() {
     // Near the end counts as following, except while the thumb strip drives the conversation: there only the very end
     // does (within the pixel a scroller may snap), so the poll's follow never pulls a drag back as it leaves the newest message.
+    // Following again releases nothing: what Dan loaded stays while this conversation is open (applyEvents' keep).
     const n=$('conversation'), chat=shown(); state.follow=!chat?.start && n.scrollHeight-n.clientHeight-n.scrollTop<(state.stripDriving ? 2 : 32);
-    if (state.follow && chat) chat.keep=null; // back at the newest: the earlier pages loaded above may go again
     offerLatest(chat);
   }
   // @beacon[
   //   id=opc-pane@phonePage,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Scrolling past either end of what is loaded reads the next batch that way, so no stretch of a long conversation is out of reach (the desktop's loadOlder/loadNewer on the phone; edgePage is the trigger). Up: the rows just above the oldest one on screen, by position (fromSeq, stepping on until they meet it), read at once but placed above only when Dan's own scroll is still (scrollStill: mid-drag or mid-fling iOS owns the position and the anchoring write was lost, throwing him up the conversation), with the reading position anchored; the live tail then keeps them (chat.keep) until Dan follows the newest again. Down, after ⤒ First or a turn opened from View: the rows after the newest loaded, by position; past the conversation's last row the view becomes the live tail (that page's delta cursor), everything loaded kept. One read at a time, serialized with the poll's; rows it loads count as seen; a failed read says so and the next scroll retries.,
+  //   comment=Scrolling past either end of what is loaded reads the next batch that way, so no stretch of a long conversation is out of reach (the desktop's loadOlder/loadNewer on the phone; edgePage is the trigger). Up: the rows just above the oldest one on screen, by position (fromSeq, stepping on until they meet it), read at once but placed above only when Dan's own scroll is still (scrollStill: mid-drag or mid-fling iOS owns the position and the anchoring write was lost, throwing him up the conversation), with the reading position anchored; the live tail then keeps them (chat.keep) while the conversation stays open, Following again included. Down, after ⤒ First or a turn opened from View: the rows after the newest loaded, by position; past the conversation's last row the view becomes the live tail (that page's delta cursor), everything loaded kept. One read at a time, serialized with the poll's; rows it loads count as seen; a failed read says so and the next scroll retries.,
   // ]
   async function phonePage(direction) {
     const chat=shown();
@@ -2069,8 +2072,8 @@ const phoneManager = (() => {
     const touched=applyEvents(chat,events);
     keepAnchor(anchor); trackRows(touched,false);
     if (data.status !== 'indexing' && data.deltaCursor && (!events.length || (data.rowsAhead ?? data.hasMore) === false)) {
-      // The newest row is on screen: from here this is the live tail, read on by its delta, every loaded row kept until
-      // Dan follows the newest. The rows that arrive later while he reads above are new to him.
+      // The newest row is on screen: from here this is the live tail, read on by its delta, every loaded row kept while
+      // the conversation stays open. The rows that arrive later while he reads above are new to him.
       Object.assign(chat,{start:false,from:undefined,delta:data.deltaCursor,next:null,seek:false,keep:chat.top});
       $('first').setAttribute('aria-pressed','false');
       followCheck();
@@ -2477,7 +2480,7 @@ const phoneManager = (() => {
       const scroll=$('conversation'), top=scroll.scrollTop, anchor=!state.follow && !chat.start ? readingAnchor(true) : null;
       const events=earlier.length ? [...earlier,...data.events] : data.events, positions=events.map(e=>e.seq).filter(Number.isSafeInteger);
       if (positions.length) { chat.top=Math.min(chat.top ?? Infinity,...positions); chat.hi=Math.max(chat.hi ?? -1,...positions); }
-      // Read above the newest, the window holds still: the tail's trim waits until Dan follows it again (followCheck).
+      // Read above the newest, the window holds still, and what it holds stays while the conversation is open.
       if (!state.follow && !chat.start && chat.keep === null && chat.top !== null) chat.keep=chat.top;
       const touched=applyEvents(chat,[...events,...(data.eventUpdates || [])],data.summaryUpdates || []);
       const previousLo=chat.lo;

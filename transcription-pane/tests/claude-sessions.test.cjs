@@ -1,7 +1,11 @@
 const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const source=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
+// The window as shipped (WINDOW_EVENTS 2,000 rows) holds any real conversation whole. These cases drive eviction over
+// its bound at the 200 rows they were written for; a "shipped window" case runs the bytes exactly as shipped.
+const shipped=fs.readFileSync(process.env.HISTORY_TEST_SOURCE || path.join(__dirname,'../static/sessions.js'),'utf8');
+assert.match(shipped,/\bWINDOW_EVENTS = \d+/,'sessions.js names its window bound');
+const source=shipped.replace(/\bWINDOW_EVENTS = \d+/,'WINDOW_EVENTS = 200');
 const core=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-preview-core.js'),'utf8');
 const shared=fs.readFileSync(path.join(__dirname,'../../chrome-extension/codenomad-session-watcher/tool-record-text.js'),'utf8');
 const env=(fields={})=>({schemaVersion:1,backend:'claude',...fields});
@@ -9,7 +13,7 @@ const session={sessionRef:'session',uuid:'native-uuid',title:'Test',cwd:'unknown
 const event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:'assistant',status:'stored',text,calls:[]});
 const callEvent=n=>({...event(n),calls:[{callRef:'call'+n,block:0,id:'id'+n,name:'mcp__workflowy__system',status:'pending-or-missing',inputBytes:0,outputBytes:null,previewData:env({status:'unavailable',reason:'test'})}]});
 const page=(events,extra={})=>env({sessionRef:'session',scopeRef:'scope',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,branches:[{leafRef:'leaf',uuid:'leaf-uuid'}],traces:['agent:a'],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',...extra});
-function fixture(transport,{embedded=true,opencode,family,storage}={}) {
+function fixture(transport,{embedded=true,opencode,family,storage,script=source}={}) {
   const elements=new Map(),requests=[],messages=[],timers=new Map(),ocRequests=[],familyRequests=[];let time=100000,timerId=0,familyPending=false;
   // loadManagerFamily's unwindowed Manager summary read (role=Manager) is its own lane, never counted as a
   // conversation page or a windowed inventory read. Its paired OpenCode programs read keeps the test's rows.
@@ -47,7 +51,7 @@ function fixture(transport,{embedded=true,opencode,family,storage}={}) {
       requests.push([url,options]);
       let data=await transport?.(url,options);if(data===undefined){if(url==='/api/tool-selection')data=box;else if(url.startsWith('/api/claude/sessions'))data=env({sessions:[session],hasMore:false,status:'complete'});else data=page([event(1)]);}
       return data instanceof Response?data:new Response(JSON.stringify(data));}};
-  vm.runInNewContext(shared+'\n'+core+'\n'+source.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
+  vm.runInNewContext(shared+'\n'+core+'\n'+script.replace("if(typeof document!=='undefined'", "if(false && typeof document!=='undefined'"),ctx);
   const api=ctx.opcClaudeHistory.create(doc);return {api,ctx,el,requests,ocRequests,familyRequests,messages,timers,parent,origin,direct:data=>({data,source:parent,origin}),box:value=>box=value,advance:()=>time+=3001,flush:()=>new Promise(r=>setImmediate(r))};
 }
 // A page starts with its program/home sections collapsed (3dabcd2); a case that inspects rows inside a
@@ -669,11 +673,21 @@ test('native task observations are one-line flags, never full conversation rows'
 
 // ---------------------------------------------------------------- round 6: reach the first message
 // Five pages of 100 records; each page opens with one of Dan's messages (r0 is the session's first).
-const longSession=()=>fixture(url=>{
+const longSession=options=>fixture(url=>{
   if(!url.startsWith('/api/claude/events'))return undefined;
   const q=new URLSearchParams(url.split('?')[1]),k=q.get('cursor')?Number(q.get('cursor').slice(1)):0;
   const events=Array.from({length:100},(_,i)=>{const n=k*100+i;return {...(i===0?{...event(n,'you '+n),kind:'user'}:event(n)),seq:n};});
   return page(events,{hasMore:k<4,nextCursor:k<4?'c'+(k+1):null});
+},options);
+test('shipped window (2,000 rows): a 500-row conversation read to its newest stays whole; ↑ on You and ⤒ First then move in place, nothing read',async()=>{
+  const f=longSession({script:shipped});await f.api.browse(session);await f.api.latest();
+  assert.equal(f.api.state.order.length,500,'every row loaded stays');assert.equal(f.api.state.order[0],'r0');assert.equal(f.api.atStart(),true);
+  const reads=f.requests.length,landed=[];
+  for(let i=0;i<5;i++){assert.equal(await f.api.jumpLoading('turn-user',-1),true);landed.push(f.api.state.lastJump.key);}
+  assert.deepEqual(landed,['r400','r300','r200','r100','r0']);
+  await f.api.latest();await f.api.toFirst();
+  assert.equal(f.requests.length,reads,'↑ on You and ⤒ First move through rows already loaded: nothing read');
+  assert.equal(f.api.state.lastJump.key,'r0');assert.equal(f.api.state.order.length,500);assert.equal(f.api.state.follow,false);
 });
 const firstUser=f=>f.api.state.order.find(key=>f.api.state.rows.get(key).node.classList.contains('turn-user'));
 test('↑ on You walks back across pages it loads on demand until Dan\'s first message, then stops at the session start',async()=>{
