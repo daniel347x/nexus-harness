@@ -4862,7 +4862,7 @@ OpenCode's exact `turnEnd` boundaries (including an invisible ending), five ordi
 nothing unread and no dot in a copy that is not a Manager's, a Manager's own copy showing the same read state as live by
 the same keys, none under way, task/notice wake labels, positional jumps, full-text preview ends, and native-key ☆/★ filtering with rollback
 and unrelated/concurrent marks retained. 
-`round-reads` loads the actual `/m` page and the actual desktop viewer with the actual `marks.js` against one in-memory
+`round-reads` uses real-time headless CDP frames for its before/after mark-repaint position checks (the same strict pixel bounds), and loads the actual `/m` page and the actual desktop viewer with the actual `marks.js` against one in-memory
 round-reads store kept in the fixture's parent, so a reload and the other device talk to the same server: R1 Following at
 the bottom while three rounds arrive leaves all three unread (the pill red "↑2 ●1", and "●1" with only the one on screen
 unread); R2 a jump to an unread round, reading to its end and scrolling past it leave it unread; R3 the marks made by the

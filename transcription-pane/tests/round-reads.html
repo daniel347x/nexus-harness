@@ -412,7 +412,7 @@
       await scenario(name+' toggle',async()=>{
         const para=d.rowOf('Para'),top=of(para,d.top),end=of(para,d.end),y=para.getBoundingClientRect().top;let bubbled=0;para.addEventListener('click',()=>bubbled++);
         end.click();await sleep(80);
-        check(name+': a tap on the bottom ● marks its round read: both ○, one write of exactly that round, no other gesture, nothing moved '+JSON.stringify(RR.posts.map(b=>b.set)),
+        check(name+': a tap on the bottom ● marks its round read: both ○, one write of exactly that round, no other gesture, nothing moved '+JSON.stringify({writes:RR.posts.map(b=>b.set),read:d.state('Para'),top:top.textContent,end:end.textContent,endRead:end.dataset.read,bubbled,quiet:d.quiet(),yBefore:y,yAfter:para.getBoundingClientRect().top}),
           d.state('Para')===true&&top.textContent==='○'&&end.textContent==='○'&&end.dataset.read==='true'&&RR.posts.length===1&&
           JSON.stringify(RR.posts[0].set)===JSON.stringify({[d.C.keyOf('Para')]:true})&&bubbled===0&&d.quiet()&&Math.abs(para.getBoundingClientRect().top-y)<1);
         top.click();await sleep(80);
