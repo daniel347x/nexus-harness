@@ -67,6 +67,7 @@ class Files(Fake):
 def isolated_default(tmp_path, monkeypatch):
     monkeypatch.setattr(A, "SCRY_DIR", tmp_path / "runs")
     monkeypatch.delenv("OC_ARCHIVE_CUT_SCRY_DIR", raising=False)
+    monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(tmp_path / "nexus_backups"))
 
 
 def assert_clean(wf):
@@ -194,7 +195,7 @@ def test_unavailable_keystone_cleanup_warns_without_failing_the_run(key, tmp_pat
     assert "WARN:" in out
     assert not list(A.SCRY_DIR.iterdir())
     if key == "missing":
-        assert "keystone_backup_path missing; no keystone deleted" in out
+        assert "keystone identification: 0 new byte-identical matches; nothing deleted" in out
     else:
         assert wf.backup_files[0].exists()
         assert ("outside nexus_backups" if key == "outside" else "keystone cleanup failed") in out

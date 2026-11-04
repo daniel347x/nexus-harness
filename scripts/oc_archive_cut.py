@@ -9,11 +9,13 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from functools import wraps
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -58,10 +60,14 @@ def fixture_marks(row, root_id):
 #   id=oc-archive-cut@ScryArtifacts,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Owns one Windows-reachable temporary run directory and only the exact keystones returned by its reads; removes both on every exit unless explicitly kept and reports cleanup failures without masking work.,
+#   comment=Owns one temporary run directory and each read's exact returned keystone or unique new size-and-SHA256-identical copy; removes only those on every exit unless kept and reports identification or cleanup failures without masking work.,
 # ]
 class ScryArtifacts:
-    """One run's file lifecycle, shared by the existing main and recheck readers."""
+    """One lifecycle for main/recheck files and reply- or fingerprint-owned copies.
+
+    A reply path wins. Otherwise only one new name with the terrain's exact size
+    and SHA-256 is owned; pre-existing names and nonmatching bytes are never ours.
+    """
 
     def __init__(self, directory=None, keep=False):
         self.base = Path(directory or os.environ.get("OC_ARCHIVE_CUT_SCRY_DIR") or SCRY_DIR)
@@ -69,6 +75,7 @@ class ScryArtifacts:
         self.directory = None
         self.directories, self.keystones = set(), set()
         self.scry_bytes = self.removed_scry_bytes = self.removed_keystone_bytes = 0
+        self.backup_directory = None
 
     def output(self):
         if self.directory is None:
@@ -78,17 +85,103 @@ class ScryArtifacts:
         self.directories.add(directory)  # own it before the daemon can write or fail
         return directory / "inventory.terrain.json"
 
-    def keystone(self, reply):
-        value = reply.get("keystone_backup_path")
-        if not value:
-            print("WARN: scry keystone_backup_path missing; no keystone deleted", flush=True)
-            return None
+    @staticmethod
+    def local_path(value):
+        """Translate a daemon drive path without resolving its leaf symlink."""
         windows = PureWindowsPath(str(value))
         path = (Path("/mnt", windows.drive[0].lower(), *windows.parts[1:])
                 if re.fullmatch(r"[a-zA-Z]:", windows.drive) else Path(str(value)))
         # Normalize '..' for the named-directory rule, but do not resolve the
         # leaf symlink into a different file: only the returned path is ours.
-        path = Path(os.path.abspath(path))
+        return Path(os.path.abspath(path))
+
+    def keystone_directory(self):
+        """Resolve the Windows daemon's NEXUS runtime root, without creating it.
+
+        The explicit cut override names nexus_backups itself. Otherwise query
+        the Windows environment, not WSL HOME: NEXUS uses its test-runtime
+        override, then LOCALAPPDATA / APPDATA / home-AppData-Local, in that order.
+        Cache the resolved path for this run, not its per-read names listing.
+        """
+        if self.backup_directory is None:
+            explicit = os.environ.get("OC_ARCHIVE_CUT_KEYSTONE_DIR")
+            if explicit:
+                self.backup_directory = self.local_path(explicit)
+            else:
+                command = (
+                    "$ErrorActionPreference='Stop';"
+                    "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
+                    "$runtime=$env:WORKFLOWY_MCP_TEST_RUNTIME_DIR;"
+                    "if($runtime){$runtime=[Environment]::ExpandEnvironmentVariables($runtime);"
+                    "if($runtime -eq '~'){$runtime=$env:USERPROFILE}"
+                    "elseif($runtime -match '^~[\\\\/]'){$runtime=Join-Path $env:USERPROFILE $runtime.Substring(2)}};"
+                    "@{runtime=$runtime;local=$env:LOCALAPPDATA;roaming=$env:APPDATA;home=$env:USERPROFILE}"
+                    "|ConvertTo-Json -Compress"
+                )
+                reply = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                                       check=True, capture_output=True, text=True, encoding="utf-8")
+                env = json.loads(reply.stdout.lstrip("\ufeff"))
+                if not isinstance(env, dict):
+                    raise ValueError("Windows runtime environment is not a mapping")
+                if env.get("runtime"):
+                    base = PureWindowsPath(env["runtime"])
+                else:
+                    appdata = env.get("local") or env.get("roaming")
+                    if not appdata:
+                        appdata = str(PureWindowsPath(env["home"]) / "AppData" / "Local")
+                    base = PureWindowsPath(appdata) / "workflowy-mcp"
+                self.backup_directory = self.local_path(base / "nexus_backups")
+        return self.backup_directory
+
+    def before_scry(self):
+        """Names only, immediately before one call; defer errors for reply priority."""
+        try:
+            directory = self.keystone_directory()
+            return directory, set(os.listdir(directory)), None
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            return None, None, str(error)
+
+    @staticmethod
+    def fingerprint(path):
+        """Count bytes and hash in one streamed pass, without a whole-file copy."""
+        digest, size = hashlib.sha256(), 0
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+                size += len(block)
+        return size, digest.hexdigest()
+
+    def identify_keystone(self, output, before):
+        """Own only the unique new byte-identical copy; never sweep earlier reads."""
+        directory, names, error = before
+        if error is not None:
+            print(f"WARN: keystone identification unavailable: {error}; nothing deleted", flush=True)
+            return None
+        try:
+            new_names = set(os.listdir(directory)) - names
+            size, digest = self.fingerprint(output)
+            matches = []
+            for name in sorted(new_names):
+                path = directory / name
+                if path.is_file() and path.stat().st_size == size and self.fingerprint(path) == (size, digest):
+                    matches.append(path)
+        except OSError as error:
+            print(f"WARN: keystone identification unavailable: {error}; nothing deleted", flush=True)
+            return None
+        if len(matches) != 1:
+            print(f"WARN: keystone identification: {len(matches)} new byte-identical matches; nothing deleted", flush=True)
+            return None
+        path = matches[0]
+        self.keystones.add(path)
+        print(f"KEYSTONE: {path} (identified: new, {size} B, sha256 {digest})", flush=True)
+        return path
+
+    def keystone(self, reply):
+        """Preferred authority: only the exact path in this call's own reply."""
+        value = reply.get("keystone_backup_path")
+        if not value:
+            return None
+        path = self.local_path(value)
         print(f"KEYSTONE: {path} (reply: {value})", flush=True)
         if "nexus_backups" not in path.parts[:-1]:
             print(f"WARN: keystone outside nexus_backups; not deleted: {path}", flush=True)
@@ -149,7 +242,7 @@ class ScryArtifacts:
         if self.directory is None:
             return
         if self.keep:
-            print(f"KEPT SCRY: {self.directory} (including returned keystones)", flush=True)
+            print(f"KEPT SCRY: {self.directory} (including owned keystones)", flush=True)
             return
         # Retry this run's failed removals, independently; never sweep another run.
         for directory in list(self.directories):
@@ -617,7 +710,7 @@ async def peek(wf, handle, recursive=False):
 
 @with_scry_artifacts
 async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=None, keep_scry=False):
-    """Shared scry transport; consume and clean its four files and exact keystone."""
+    """Consume one scry and clean its files plus its returned or proven own copy."""
     params = {"root_handle":program,"allow_anchor_dock":True,"size_limit":0}
     terrain, output = None, None
     if depth is not None:
@@ -626,11 +719,14 @@ async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=No
         artifacts = _SCRY_ARTIFACTS.get()
         output = artifacts.output()
         params.update({"size_limit":sys.maxsize,"output_file":str(output)})
+        before = artifacts.before_scry()
     keystone, received = None, False
     def returned(reply):
         nonlocal keystone, received
         received = True
         keystone = artifacts.keystone(reply)
+        if not reply.get("keystone_backup_path"):
+            keystone = artifacts.identify_keystone(output, before)
     try:
         reply = await jcall(wf,"node","scry",params,on_reply=returned if output is not None else None)
         if output is not None:
@@ -639,7 +735,7 @@ async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=No
     finally:
         if output is not None:
             if not received:
-                print("WARN: scry reply unavailable; no exact keystone path to delete", flush=True)
+                keystone = artifacts.identify_keystone(output, before)
             artifacts.consumed(output, keystone)
 
 
@@ -708,14 +804,14 @@ async def state_role_matches(wf, program):
 #   id=oc-archive-cut@read_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads validated complete tab-free scry with Q3 note-role history and frozen recheck witnesses; the shared run owner removes raw files and exact returned keystones on every exit unless explicitly kept.,
+#   comment=Reads validated complete tab-free scry with Q3 note-role history and frozen witnesses; the run owner removes raw files and exact returned or unique new byte-identical keystones on every exit unless kept.,
 # ]
 @with_scry_artifacts
 async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_scry=False):
     """One complete cached scry, file transport by default; no tab/preview use.
 
-    The shared run owner cleans raw files and exact returned keystones on success
-    and failure. Only an explicit keep request leaves a read-artifact path.
+    The shared run owner cleans raw files and returned or uniquely fingerprinted
+    keystones on success and failure. Only explicit keep leaves a read-artifact path.
     """
     started = time.perf_counter()
     reply, terrain, output = await scry_source(wf,program,read_route=read_route,scry_dir=scry_dir)
@@ -953,7 +1049,7 @@ def created_id(ack):
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resumes the earlier-record Dock and sequential governed moves with conservative per-move proofs and confirmed-move accounting; narrow and legacy full rechecks share the run cleanup owner for raw files and exact returned keystones.,
+#   comment=Resumes the earlier-record Dock and sequential governed moves with conservative proofs and confirmed-move accounting; narrow and legacy rechecks share cleanup for raw files and returned or uniquely fingerprinted keystones.,
 # ]
 @with_scry_artifacts
 async def apply_cut(wf, root, parent, plan):
@@ -1122,7 +1218,7 @@ def main(argv=None):
     parser.add_argument("--plan-out",metavar="FILE",help="save compact dry-run plan evidence without note bodies")
     parser.add_argument("--read-route",choices=("file","inband"),default="file",help="live scry transport (default file; inband is an explicit diagnostic alternative)")
     parser.add_argument("--scry-dir",help="Windows-accessible temporary root (or OC_ARCHIVE_CUT_SCRY_DIR; default /mnt/c/tmp); cleaned unless --keep-scry")
-    parser.add_argument("--keep-scry",action="store_true",help="keep this run's raw scry files and returned keystones for inspection")
+    parser.add_argument("--keep-scry",action="store_true",help="keep this run's raw scry files and owned keystone copies for inspection")
     parser.add_argument("--list", action="store_true", help="list every Working-notes title to move")
     parser.add_argument("--move-root-to", metavar="HANDLE",
                         help="after the cut, move the slimmed program root under this node (e.g. the current Manager "

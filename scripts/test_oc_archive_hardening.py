@@ -9,6 +9,11 @@ from test_oc_archive_scopes import node, plan, moved
 from test_oc_archive_narrow import Fake, IDS, planned, state_note
 
 
+@pytest.fixture(autouse=True)
+def isolated_keystones(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(tmp_path / "nexus_backups"))
+
+
 def history(identifier, version, written=2):
     state = {"version": version, "keep_writable": {"written": written, "nodes": ["OPEN00"]}}
     return node(identifier, note="```yaml\n" + yaml.safe_dump({"conductor_state": state}) + "```", modified=1)

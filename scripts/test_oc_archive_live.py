@@ -9,6 +9,11 @@ import oc_archive_cut as A
 import oc_archive_inventory as I
 
 
+@pytest.fixture(autouse=True)
+def isolated_keystones(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(tmp_path / "nexus_backups"))
+
+
 def child(identifier, name, note="", priority=0, completed=False):
     return {"id":identifier,"parent_id":"root","name":name,"note":note,"priority":priority,
             "createdAt":1,"modifiedAt":2,"completed":completed,"children":[],"children_status":"complete"}
