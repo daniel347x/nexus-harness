@@ -253,10 +253,14 @@ and a program bell does not follow a successor Conductor. No restart required.
 `bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews an earlier-record cut; `--apply` moves it.
 The live reader needs no Workflowy tab: it uses `node.scry` and markers-off ancestry, never recursive peeks or
 extension-config discovery. File transport is the default; `--read-route inband` is the explicit uncapped
-in-memory alternative. Each run uses a Windows-accessible temporary directory under `/mnt/c/tmp/oc-archive-cut-*`.
+in-memory alternative. By default, each run uses a Windows-accessible temporary directory under `/mnt/c/tmp/oc-archive-cut-*`.
 `--scry-dir` (or `OC_ARCHIVE_CUT_SCRY_DIR`) chooses its temporary root, not retention. Raw terrain/Markdown/original
-files and only the exact returned `nexus_backups` keystones are removed after use, on success and failure, for the
-main read and every recheck. `--keep-scry` keeps both for inspection. Cleanup failures warn without failing the cut;
+files are removed after use, on success and failure, for the main read and every recheck. For keystones, the exact
+returned `nexus_backups` path wins. If absent, only the unique new filename (not present just before this read) whose
+size and streamed SHA-256 match this read's terrain JSON is removed. The backup directory follows NEXUS's Windows
+runtime precedence; `OC_ARCHIVE_CUT_KEYSTONE_DIR` explicitly overrides that directory (Windows or WSL path).
+Zero/several matches or an unavailable directory warn and delete no keystone; older names and different bytes stay.
+`--keep-scry` keeps raw files and the identified copy for inspection. Cleanup failures warn without failing the cut;
 removed bytes are printed. Explicit `--inventory-out` / `--plan-out` outputs remain, as does the zero-byte apply
 lock (removing a flock inode would let waiters overlap). Supplied Dock bases are `wfy-ns` and `mealplan-docks`,
 with local/favorite identity and no deprecated-only identity. Missing notes, truncation stamps, duplicate IDs
@@ -298,7 +302,7 @@ candidate wrapper. Every candidate record must match the frozen plan, including 
 already-moved or insufficiently proved targets stay. Current ancestors use the planner's same root-fixture rules;
 placement fixtures stay connective, not blanket keeps. An ancestor scope is conservatively covering unless current
 root/Dock identity or an unchanged FINAL inside the candidate proves it connective. These factual projections never
-become partial plans. Recheck time/bytes are logged per target; all owned raw reads and exact returned keystones
+become partial plans. Recheck time/bytes are logged per target; all owned raw reads and returned or uniquely identified keystones
 are cleaned by default, including the main read and failed reads. Confirmed-move interruption accounting remains.
 Dock-placement peeks during apply still require a connected Workflowy tab; dry runs and rechecks do not.
 For an offline copy: `bash scripts/oc.sh archive_cut "[ap:PROG]" --snapshot /absolute/snapshot.json` (no daemon
