@@ -53,6 +53,7 @@ def test_sweep_removes_only_disposable_entries_and_is_silent(cache, capsys):
     untouched.write_text("valuable")
     temp = T.CACHE_DIR / ".tmp_inflight.gz"
     temp.write_bytes(b"unfinished")
+    os.utime(temp, (NOW, NOW))
     result = T.cache_sweep(now=NOW)
     assert result["removed"] == len(remove)
     assert all(path.exists() for path in keep)
