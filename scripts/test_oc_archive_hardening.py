@@ -175,3 +175,22 @@ def test_recheck_names_unknown_mnemonic_without_turning_it_into_a_keep(field, tm
         assert any("QQQQQQ not found" in w for w in proof["warnings"])
     asyncio.run(run())
     assert "WARN: recheck handle (frozen/current projection): QQQQQQ not found" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+@pytest.mark.parametrize("prefix", ["   ", "\t", "inline "])
+def test_indented_or_inline_fenced_result_is_not_completion_and_yaml_own_records_survive(fence, prefix):
+    note = f"{prefix}{fence}markdown\n## Result\nexample\n{prefix}{fence}\n"
+    assert "socket" not in moved(plan([node("socket", note=note)]))
+    # YAML own records still count before the shared bare-fallback stripper;
+    # only actual line-leading whitespace, not an inline prose label, is a fence.
+    indent = prefix if not prefix.strip() else ""
+    yaml_note = f"{indent}{fence}yaml\ngate_record:\n  artifact: Decision\n{indent}{fence}\n"
+    assert "decision" in moved(plan([node("decision", note=yaml_note)]))
+
+
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+@pytest.mark.parametrize("prefix", ["   ", "\t", "inline "])
+def test_indented_or_inline_fenced_partial_cannot_cancel_the_actual_result(fence, prefix):
+    note = f"## Result\nDelivered.\n{prefix}{fence}markdown\n## PARTIAL\nexample\n{prefix}{fence}\n"
+    assert "socket" in moved(plan([node("socket", note=note)]))

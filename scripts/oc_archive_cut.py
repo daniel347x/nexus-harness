@@ -287,7 +287,8 @@ def with_scry_artifacts(function):
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
 WORKING = "📁 Working notes"
 EARLIER_WORKING = WORKING + " · earlier"
-FENCE_RE = re.compile(r"^(`{3,}|~{3,})([^\n]*)\n(.*?)^\1[ \t]*$", re.M | re.S)
+FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
+STRIP_FENCE_RE = re.compile(r"(```|~~~)[^\n]*\n.*?\1", re.S)
 
 
 def title(row):
@@ -315,12 +316,16 @@ def selected_scopes(state):
 
 
 def strip_fences(note):
-    """Remove backtick and tilde fenced blocks by the same Markdown grammar."""
-    return FENCE_RE.sub("", note or "")
+    """Preserve legacy unanchored backtick stripping and extend it to tildes.
+
+    Own-record parsing classifies genuine YAML fences before using this one
+    stripper for its bare fallback, including indented genuine YAML fences.
+    """
+    return STRIP_FENCE_RE.sub("", note or "")
 
 
 def completed_result(note):
-    """A real Result section, not an example in either Markdown fence style."""
+    """A real Result section; legacy indented/inline fence stripping stays intact."""
     prose = strip_fences(note)
     sections = list(re.finditer(r"^##[ \t]+(Result|PARTIAL)\b", prose, re.M | re.I))
     return bool(sections and sections[-1][1].lower() == "result")
@@ -331,7 +336,7 @@ def record_time(row):
 
 
 def own_record(note, key):
-    """Read an own record; YAML fences count, Markdown/example fences do not."""
+    """Read an own record; genuine YAML fences (also indented) still count."""
     if not isinstance(note,str) or key not in note:
         return None
     fences = list(FENCE_RE.finditer(note))
