@@ -1,0 +1,266 @@
+"""Cut-owned artifact lifecycle, with four-file scry and exact keystone fakes."""
+import asyncio
+import json
+from pathlib import Path
+import shutil
+
+import pytest
+
+import oc_archive_cut as A
+from test_oc_archive_narrow import Fake, IDS, planned
+
+
+class ReadAborted(BaseException):
+    pass
+
+
+class Files(Fake):
+    def __init__(self, directory):
+        super().__init__()
+        self.backups = directory / "nexus_backups"
+        self.backups.mkdir()
+        self.outputs, self.backup_files = [], []
+        self.damage = None
+        self.key = "normal"
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def call(self, family, verb, params):
+        reply = await super().call(family, verb, params)
+        if verb != "scry":
+            return reply
+        output = Path(params["output_file"])
+        self.outputs.append(output)
+        raw = output.read_bytes()
+        for suffix in (".original.json", ".md", ".original.md"):
+            output.with_suffix(suffix).write_bytes(raw)
+        if self.damage == "transport":
+            raise RuntimeError("injected transport failure")  # no reply/path exists
+        if self.damage == "aborted":
+            raise ReadAborted("injected BaseException")
+        key = self.backups / f"owned-{len(self.outputs)}.json"
+        if self.key == "outside":
+            key = self.backups.parent / "outside.json"
+        key.write_bytes(raw)
+        self.backup_files.append(key)
+        ack = json.loads(reply)
+        if self.key != "missing":
+            ack["keystone_backup_path"] = str(key)
+        else:
+            key.unlink()  # the old daemon's missing-key reply provides no owned path
+        if self.damage == "inventory":
+            terrain = json.loads(raw)
+            terrain["export_root_children_status"] = "truncated_by_depth"
+            output.write_text(json.dumps(terrain))
+        elif self.damage == "json":
+            output.write_text("not terrain JSON")
+        elif self.damage == "jcall":
+            ack.update(success=False, error="injected jcall failure")
+        return json.dumps(ack)
+
+
+@pytest.fixture(autouse=True)
+def isolated_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(A, "SCRY_DIR", tmp_path / "runs")
+    monkeypatch.delenv("OC_ARCHIVE_CUT_SCRY_DIR", raising=False)
+
+
+def assert_clean(wf):
+    assert wf.outputs
+    assert not list(A.SCRY_DIR.iterdir())
+    assert all(not path.parent.exists() for path in wf.outputs)
+    assert all(not path.exists() for path in wf.backup_files)
+
+
+async def prepare(wf, mode):
+    if mode == "main":
+        return None
+    root, parent, plan = await planned(wf, A.SCRY_DIR)
+    if mode == "legacy":
+        root.pop("_snapshot_records")
+    entry = next(e for e in plan["program"] if e["row"]["id"] == IDS["two"])
+    return root, parent, plan, entry
+
+
+async def invoke(wf, mode, prepared=None):
+    if mode == "main":
+        return await A.read_program(wf, IDS["root"])
+    root, parent, plan, entry = prepared
+    if mode == "narrow":
+        return await A.read_move_evidence(wf, root, entry)
+    return await A.apply_cut(wf, root, parent, plan)
+
+
+@pytest.mark.parametrize("mode", ["main", "narrow", "legacy"])
+def test_all_read_paths_remove_four_files_and_their_exact_keystones(mode, tmp_path, capsys):
+    wf = Files(tmp_path)
+    foreign = wf.backups / "another-call.json"
+    foreign.write_text("not ours")
+    async def run():
+        result = await invoke(wf, mode, await prepare(wf, mode))
+        if mode == "main":
+            assert result[0]["_read_artifact"] is None
+        elif mode == "narrow":
+            assert result["eligible"] and result["artifact_bytes"] > 0
+    asyncio.run(run())
+    assert_clean(wf)
+    assert foreign.read_text() == "not ours"
+    out = capsys.readouterr().out
+    assert "CLEANUP: removed " in out and "keystones 0 B" not in out
+
+
+@pytest.mark.parametrize("mode", ["main", "narrow", "legacy"])
+@pytest.mark.parametrize("damage,exception", [
+    ("inventory", A.InventoryIncomplete), ("json", json.JSONDecodeError),
+    ("jcall", RuntimeError), ("transport", RuntimeError), ("aborted", ReadAborted),
+])
+def test_failed_reads_clean_before_propagating_the_original_error(mode, damage, exception, tmp_path):
+    wf = Files(tmp_path)
+    async def run():
+        prepared = await prepare(wf, mode)
+        wf.damage = damage
+        with pytest.raises(exception):
+            await invoke(wf, mode, prepared)
+    asyncio.run(run())
+    assert_clean(wf)
+
+
+@pytest.mark.parametrize("mode", ["main", "narrow", "legacy"])
+def test_rmtree_failure_is_warned_retried_and_does_not_skip_other_reads(mode, tmp_path, monkeypatch, capsys):
+    wf = Files(tmp_path)
+    real = shutil.rmtree
+    failed = []
+    def transient(path, *args, **kwargs):
+        if Path(path).name.startswith("scry-") and not failed:
+            failed.append(path)
+            raise OSError("injected rmtree failure")
+        return real(path, *args, **kwargs)
+    async def run():
+        prepared = await prepare(wf, mode)
+        monkeypatch.setattr(shutil, "rmtree", transient)
+        await invoke(wf, mode, prepared)
+    asyncio.run(run())
+    assert failed
+    assert_clean(wf)
+    assert "WARN: scry cleanup failed" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("fault", ["stat", "rmtree"])
+def test_cleanup_fault_never_masks_bad_terrain(fault, tmp_path, monkeypatch, capsys):
+    wf = Files(tmp_path)
+    wf.damage = "json"
+    failed = []
+    if fault == "stat":
+        real = Path.stat
+        def transient(path, *args, **kwargs):
+            if path.name == "inventory.terrain.json" and not failed:
+                failed.append(path)
+                raise OSError("injected stat failure")
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "stat", transient)
+    else:
+        real = shutil.rmtree
+        def transient(path, *args, **kwargs):
+            if not failed:
+                failed.append(path)
+                raise OSError("injected rmtree failure")
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(shutil, "rmtree", transient)
+    with pytest.raises(json.JSONDecodeError):
+        asyncio.run(A.read_program(wf, IDS["root"]))
+    assert failed
+    assert_clean(wf)
+    assert "WARN:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("key", ["missing", "outside", "failed_delete"])
+def test_unavailable_keystone_cleanup_warns_without_failing_the_run(key, tmp_path, monkeypatch, capsys):
+    wf = Files(tmp_path)
+    wf.key = key
+    monkeypatch.setattr(A, "Workflowy", lambda: wf)
+    if key == "failed_delete":
+        real = Path.unlink
+        def denied(path, *args, **kwargs):
+            if path.parent == wf.backups:
+                raise PermissionError("injected keystone delete failure")
+            return real(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "unlink", denied)
+    assert A.main([IDS["root"]]) == 0
+    out = capsys.readouterr().out
+    assert "WARN:" in out
+    assert not list(A.SCRY_DIR.iterdir())
+    if key == "missing":
+        assert "keystone_backup_path missing; no keystone deleted" in out
+    else:
+        assert wf.backup_files[0].exists()
+        assert ("outside nexus_backups" if key == "outside" else "keystone cleanup failed") in out
+
+
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize("keep", [False, True])
+def test_cli_owns_one_run_directory_and_retains_only_requested_outputs(apply, keep, tmp_path, monkeypatch):
+    wf = Files(tmp_path)
+    monkeypatch.setattr(A, "Workflowy", lambda: wf)
+    monkeypatch.setattr(A.tempfile, "gettempdir", lambda: str(tmp_path))
+    plan_path, inventory_path = tmp_path / "plan.json", tmp_path / "inventory.json"
+    args = [IDS["root"], "--plan-out", str(plan_path), "--inventory-out", str(inventory_path)]
+    if apply:
+        args.append("--apply")
+    if keep:
+        args.append("--keep-scry")
+    assert A.main(args) == 0
+    assert len({p.parent.parent for p in wf.outputs}) == 1
+    assert inventory_path.exists()
+    plan = json.loads(plan_path.read_text())
+    if keep:
+        assert Path(plan["read_artifact"]).exists()
+        assert all(len(list(p.parent.iterdir())) == 4 for p in wf.outputs)
+        assert all(p.exists() for p in wf.backup_files)
+    else:
+        assert plan["read_artifact"] is None
+        assert_clean(wf)
+    if apply:
+        assert (tmp_path / "oc_archive_cut.lock").exists()  # flock inode stays stable
+
+
+@pytest.mark.parametrize("setting", ["flag", "environment"])
+def test_explicit_scry_root_selects_location_but_not_retention(setting, tmp_path, monkeypatch):
+    wf = Files(tmp_path)
+    monkeypatch.setattr(A, "Workflowy", lambda: wf)
+    chosen = tmp_path / "chosen-root"
+    args = [IDS["root"]]
+    if setting == "flag":
+        args += ["--scry-dir", str(chosen)]
+    else:
+        monkeypatch.setenv("OC_ARCHIVE_CUT_SCRY_DIR", str(chosen))
+    assert A.main(args) == 0
+    assert all(p.parent.parent.parent == chosen for p in wf.outputs)
+    assert not list(chosen.iterdir())
+    assert not A.SCRY_DIR.exists()
+
+
+def test_windows_keystone_translation_targets_only_the_returned_file(monkeypatch):
+    owner = A.ScryArtifacts()
+    path = owner.keystone({"keystone_backup_path": r"Z:\Runtime\nexus_backups\this-read.json"})
+    assert str(path) == "/mnt/z/Runtime/nexus_backups/this-read.json"
+    removed = []
+    monkeypatch.setattr(Path, "unlink", lambda path: removed.append(path))
+    owner.remove_keystone(path)
+    assert removed == [path]
+
+
+def test_keystone_leaf_symlink_does_not_authorize_deleting_its_target(tmp_path):
+    backups = tmp_path / "nexus_backups"
+    backups.mkdir()
+    target = backups / "another-call.json"
+    target.write_text("another caller's file")
+    link = backups / "this-read.json"
+    link.symlink_to(target)
+    owner = A.ScryArtifacts()
+    owner.remove_keystone(owner.keystone({"keystone_backup_path": str(link)}))
+    assert not link.exists()
+    assert target.read_text() == "another caller's file"

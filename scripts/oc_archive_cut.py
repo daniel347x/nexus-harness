@@ -5,11 +5,15 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import wraps
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -22,7 +26,142 @@ from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
 from oc_archive_inventory import history_references
 from oc_archive_inventory import unix_time as timestamp
-SCRY_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/archive-implementation/u6/live")
+SCRY_DIR = Path("/mnt/c/tmp")
+_SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
+
+
+# @beacon[
+#   id=oc-archive-cut@ScryArtifacts,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Owns one Windows-reachable temporary run directory and only the exact keystones returned by its reads; removes both on every exit unless explicitly kept and reports cleanup failures without masking work.,
+# ]
+class ScryArtifacts:
+    """One run's file lifecycle, shared by the existing main and recheck readers."""
+
+    def __init__(self, directory=None, keep=False):
+        self.base = Path(directory or os.environ.get("OC_ARCHIVE_CUT_SCRY_DIR") or SCRY_DIR)
+        self.keep = keep
+        self.directory = None
+        self.directories, self.keystones = set(), set()
+        self.scry_bytes = self.removed_scry_bytes = self.removed_keystone_bytes = 0
+
+    def output(self):
+        if self.directory is None:
+            self.base.mkdir(parents=True, exist_ok=True)
+            self.directory = Path(tempfile.mkdtemp(prefix="oc-archive-cut-", dir=self.base))
+        directory = Path(tempfile.mkdtemp(prefix="scry-", dir=self.directory))
+        self.directories.add(directory)  # own it before the daemon can write or fail
+        return directory / "inventory.terrain.json"
+
+    def keystone(self, reply):
+        value = reply.get("keystone_backup_path")
+        if not value:
+            print("WARN: scry keystone_backup_path missing; no keystone deleted", flush=True)
+            return None
+        windows = PureWindowsPath(str(value))
+        path = (Path("/mnt", windows.drive[0].lower(), *windows.parts[1:])
+                if re.fullmatch(r"[a-zA-Z]:", windows.drive) else Path(str(value)))
+        # Normalize '..' for the named-directory rule, but do not resolve the
+        # leaf symlink into a different file: only the returned path is ours.
+        path = Path(os.path.abspath(path))
+        print(f"KEYSTONE: {path} (reply: {value})", flush=True)
+        if "nexus_backups" not in path.parts[:-1]:
+            print(f"WARN: keystone outside nexus_backups; not deleted: {path}", flush=True)
+            return None
+        self.keystones.add(path)
+        return path
+
+    def size(self, path):
+        try:
+            return path.stat().st_size
+        except FileNotFoundError:
+            return 0
+        except OSError as error:
+            print(f"WARN: cleanup size unavailable: {path}: {error}", flush=True)
+            return 0
+
+    def directory_bytes(self, directory):
+        total = 0
+        def unreadable(error):
+            print(f"WARN: cleanup listing unavailable: {error}", flush=True)
+        for parent, _, files in os.walk(directory, onerror=unreadable):
+            total += sum(self.size(Path(parent) / name) for name in files)
+        return total
+
+    def remove_directory(self, directory):
+        before = self.directory_bytes(directory)
+        try:
+            shutil.rmtree(directory)
+        except FileNotFoundError:
+            self.directories.discard(directory)
+        except OSError as error:
+            print(f"WARN: scry cleanup failed: {directory}: {error}", flush=True)
+        else:
+            self.directories.discard(directory)
+        after = self.directory_bytes(directory)
+        self.removed_scry_bytes += max(0, before - after)
+
+    def remove_keystone(self, path):
+        size = self.size(path)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            self.keystones.discard(path)
+        except OSError as error:
+            print(f"WARN: keystone cleanup failed: {path}: {error}", flush=True)
+        else:
+            self.removed_keystone_bytes += size
+            self.keystones.discard(path)
+
+    def consumed(self, output, keystone):
+        self.scry_bytes += self.directory_bytes(output.parent)
+        if not self.keep:
+            self.remove_directory(output.parent)
+            if keystone is not None:
+                self.remove_keystone(keystone)
+
+    def close(self):
+        if self.directory is None:
+            return
+        if self.keep:
+            print(f"KEPT SCRY: {self.directory} (including returned keystones)", flush=True)
+            return
+        # Retry this run's failed removals, independently; never sweep another run.
+        for directory in list(self.directories):
+            self.remove_directory(directory)
+        for path in list(self.keystones):
+            self.remove_keystone(path)
+        self.remove_directory(self.directory)
+        print(f"CLEANUP: removed {self.removed_scry_bytes + self.removed_keystone_bytes} B "
+              f"(scry {self.removed_scry_bytes} B; keystones {self.removed_keystone_bytes} B)", flush=True)
+
+
+@contextmanager
+def scry_artifacts(directory=None, keep=False):
+    """Reuse the run owner, or give an imported reader its own finally cleanup."""
+    existing = _SCRY_ARTIFACTS.get()
+    if existing is not None:
+        yield existing
+        return
+    owner = ScryArtifacts(directory, keep)
+    token = _SCRY_ARTIFACTS.set(owner)
+    try:
+        yield owner
+    finally:
+        try:
+            owner.close()
+        finally:
+            _SCRY_ARTIFACTS.reset(token)
+
+
+def with_scry_artifacts(function):
+    """Keep standalone API calls on the same lifecycle as a full CLI run."""
+    @wraps(function)
+    async def wrapped(*args, **kwargs):
+        with scry_artifacts(kwargs.get("scry_dir"), kwargs.get("keep_scry", False)):
+            return await function(*args, **kwargs)
+    return wrapped
 
 
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
@@ -438,9 +577,11 @@ def print_plan(plan, list_all=False):
         print("WARN: " + warning)
 
 
-async def jcall(wf, family, verb, params):
+async def jcall(wf, family, verb, params, *, on_reply=None):
     text = await wf.call(family, verb, params)
     data = json.loads(text)
+    if isinstance(data, dict) and on_reply is not None:
+        on_reply(data)
     if not isinstance(data, dict) or data.get("error") or data.get("success") is not True:
         raise RuntimeError(f"{family}.{verb}: {text[:400]}")
     return data
@@ -451,21 +592,32 @@ async def peek(wf, handle, recursive=False):
                        "recursive": recursive, "descend_policy": "all", "include_completed": True})
 
 
-async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=None):
-    """The existing scry transport, shared by complete and factual narrow reads."""
+@with_scry_artifacts
+async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=None, keep_scry=False):
+    """Shared scry transport; consume and clean its four files and exact keystone."""
     params = {"root_handle":program,"allow_anchor_dock":True,"size_limit":0}
     terrain, output = None, None
     if depth is not None:
         params["depth"] = depth
     if read_route == "file":
-        directory = Path(scry_dir or os.environ.get("OC_ARCHIVE_CUT_SCRY_DIR") or SCRY_DIR)
-        directory.mkdir(parents=True,exist_ok=True)
-        output = Path(tempfile.mkdtemp(prefix="scry-",dir=directory))/"inventory.terrain.json"
+        artifacts = _SCRY_ARTIFACTS.get()
+        output = artifacts.output()
         params.update({"size_limit":sys.maxsize,"output_file":str(output)})
-    reply = await jcall(wf,"node","scry",params)
-    if output is not None:
-        terrain = json.loads(output.read_text(encoding="utf-8"))
-    return reply, terrain, output
+    keystone, received = None, False
+    def returned(reply):
+        nonlocal keystone, received
+        received = True
+        keystone = artifacts.keystone(reply)
+    try:
+        reply = await jcall(wf,"node","scry",params,on_reply=returned if output is not None else None)
+        if output is not None:
+            terrain = json.loads(output.read_text(encoding="utf-8"))
+        return reply, terrain, output if output is not None and artifacts.keep else None
+    finally:
+        if output is not None:
+            if not received:
+                print("WARN: scry reply unavailable; no exact keystone path to delete", flush=True)
+            artifacts.consumed(output, keystone)
 
 
 def shallow_scry_rows(reply, terrain):
@@ -533,13 +685,14 @@ async def state_role_matches(wf, program):
 #   id=oc-archive-cut@read_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads a validated complete scry terrain through the shared transport or an explicit uncapped in-band body; supplied Dock vocabulary and markers-off ancestry keep the whole reader tab-free with Q3 note-role history and frozen recheck witnesses.,
+#   comment=Reads validated complete tab-free scry with Q3 note-role history and frozen recheck witnesses; the shared run owner removes raw files and exact returned keystones on every exit unless explicitly kept.,
 # ]
-async def read_program(wf, program, *, read_route="file", scry_dir=None):
+@with_scry_artifacts
+async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_scry=False):
     """One complete cached scry, file transport by default; no tab/preview use.
 
-    File scry's terrain/original/Markdown/keystone artifacts are that existing
-    verb's ordinary side effects, not a new archive or backup protocol.
+    The shared run owner cleans raw files and exact returned keystones on success
+    and failure. Only an explicit keep request leaves a read-artifact path.
     """
     started = time.perf_counter()
     reply, terrain, output = await scry_source(wf,program,read_route=read_route,scry_dir=scry_dir)
@@ -575,7 +728,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None):
     root["_read_warnings"] = warnings
     root["_read_seconds"] = time.perf_counter()-started
     root["_read_route"] = read_route
-    root["_read_artifact"] = str(output) if read_route == "file" else None
+    root["_read_artifact"] = str(output) if output is not None else None
     root["_state_records"] = [{"id":state_row["id"],"name":state_row["name"]}] if state_row else []
     return root, parent, rows, interface, state
 
@@ -584,9 +737,10 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None):
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves a frozen move unchanged from depth-two program facts and a complete candidate subtree; reuses fully visible candidates and Q3 notes while preserving parent-row root timestamps current role-state ancestry hard keeps scopes and writers without planning on partial projections.,
+#   comment=Proves one frozen move unchanged from depth-two facts complete candidates Q3 notes ancestry hard keeps scopes and writers; the shared run owner cleans all raw reads and exact keystones even when a read or cleanup fails.,
 # ]
-async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
+@with_scry_artifacts
+async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False):
     """A conservative proof for ONE already-planned move, never a second planner.
 
     Every candidate record must equal its frozen witness, including timestamps
@@ -601,15 +755,15 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
     proved by Dock/root identity or an unchanged FINAL anchor in this candidate.
     Missing witnesses keep more; they never authorize a move. Partial factual
     projections are NOT complete inventories and never enter plan_cut.
+    All projections share the run's cleanup owner, including failed reads.
     """
-    started, artifacts = time.perf_counter(), []
+    started, artifacts = time.perf_counter(), _SCRY_ARTIFACTS.get()
+    initial_bytes = artifacts.scry_bytes
     identifier, program = entry["row"]["uuid"], root["uuid"]
     result = {"eligible":False,"reasons":[],"read_seconds":0,"artifact_bytes":0}
 
     async def source(handle, depth=None):
-        reply, terrain, output = await scry_source(wf,handle,scry_dir=scry_dir,depth=depth)
-        if output is not None:
-            artifacts.append(output.parent)
+        reply, terrain, _ = await scry_source(wf,handle,scry_dir=scry_dir,depth=depth)
         return reply,terrain
 
     async def ancestry(handle):
@@ -745,11 +899,8 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
         result["eligible"] = True
         return result
     finally:
-        import shutil
         result["read_seconds"] = time.perf_counter()-started
-        for directory in artifacts:
-            result["artifact_bytes"] += sum(p.stat().st_size for p in directory.iterdir() if p.is_file())
-            shutil.rmtree(directory)  # only this call's exact, newly created scratch
+        result["artifact_bytes"] = artifacts.scry_bytes - initial_bytes
 
 
 def created_id(ack):
@@ -761,10 +912,11 @@ def created_id(ack):
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resumes the earlier-record Dock and sequential governed moves; narrow current-state history ancestry and unchanged-candidate proof rechecks each frozen move conservatively with root timestamps and confirmed-move interruption accounting; legacy callers without frozen witnesses retain the full recheck.,
+#   comment=Resumes the earlier-record Dock and sequential governed moves with conservative per-move proofs and confirmed-move accounting; narrow and legacy full rechecks share the run cleanup owner for raw files and exact returned keystones.,
 # ]
+@with_scry_artifacts
 async def apply_cut(wf, root, parent, plan):
-    """Sequential confirmed moves, each rechecked against current program evidence."""
+    """Sequential confirmed moves with current evidence and run-owned read cleanup."""
     name = f"{title(root).split(' — ', 1)[0]} · earlier record, cut at -{plan['number']:03d}"
     siblings = (await peek(wf, parent["id"]))["rows"]
     dock = next((r for r in siblings if title(r) == name), None)
@@ -864,41 +1016,42 @@ async def run(args):
         print("OFFLINE DRY RUN: snapshot only; nothing written.")
         return 0
     started = time.perf_counter()
-    async with Workflowy() as wf:
-        read_options = {}
-        if getattr(args,"read_route","file") != "file":
-            read_options["read_route"] = args.read_route
-        if getattr(args,"scry_dir",None):
-            read_options["scry_dir"] = args.scry_dir
-        print(f"READ: node.scry ({getattr(args,'read_route','file')}), complete notes, supplied Dock vocabulary; no tab required",flush=True)
-        root, parent, rows, interface, state = await read_program(wf, args.program,**read_options)
-        first_read = time.perf_counter()-started
-        plan = plan_cut(root, rows, interface, state, finished=args.finished)
-        plan["warnings"] = root.get("_read_warnings",[])+plan["warnings"]
-        plan["state_records"] = root.get("_state_records",[])
-        plan["read_route"] = root.get("_read_route","file")
-        plan["read_artifact"] = root.get("_read_artifact")
-        plan["timings"] = {"first_read_seconds":first_read,"full_plan_seconds":time.perf_counter()-started,
-                           "reader_seconds":root.get("_read_seconds")}
-        print("TIMING: " + json.dumps(plan["timings"]),flush=True)
-        if getattr(args,"inventory_out",None):
-            frozen = {"snapshot_timestamp":datetime.now(timezone.utc).isoformat(),"inventory_complete":True,"read_warnings":root.get("_read_warnings",[]),
-                      "nodes_export":{"nodes":root["_snapshot_records"]}}
-            Path(args.inventory_out).write_text(json.dumps(frozen,ensure_ascii=False),encoding="utf-8")
-        if getattr(args,"plan_out",None):
-            Path(args.plan_out).write_text(json.dumps(plan_manifest(plan),ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
-        print_plan(plan, args.list)
-        if args.move_root_to:
-            print(f"THEN: move the slimmed root {label(root)} from {title(parent)} to the bottom of {args.move_root_to}; "
-                  "the earlier-record Dock stays where the root was.")
-        if args.apply:
-            await apply_cut(wf, root, parent, plan)
+    with scry_artifacts(getattr(args,"scry_dir",None), getattr(args,"keep_scry",False)):
+        async with Workflowy() as wf:
+            read_options = {}
+            if getattr(args,"read_route","file") != "file":
+                read_options["read_route"] = args.read_route
+            if getattr(args,"scry_dir",None):
+                read_options["scry_dir"] = args.scry_dir
+            print(f"READ: node.scry ({getattr(args,'read_route','file')}), complete notes, supplied Dock vocabulary; no tab required",flush=True)
+            root, parent, rows, interface, state = await read_program(wf, args.program,**read_options)
+            first_read = time.perf_counter()-started
+            plan = plan_cut(root, rows, interface, state, finished=args.finished)
+            plan["warnings"] = root.get("_read_warnings",[])+plan["warnings"]
+            plan["state_records"] = root.get("_state_records",[])
+            plan["read_route"] = root.get("_read_route","file")
+            plan["read_artifact"] = root.get("_read_artifact")
+            plan["timings"] = {"first_read_seconds":first_read,"full_plan_seconds":time.perf_counter()-started,
+                               "reader_seconds":root.get("_read_seconds")}
+            print("TIMING: " + json.dumps(plan["timings"]),flush=True)
+            if getattr(args,"inventory_out",None):
+                frozen = {"snapshot_timestamp":datetime.now(timezone.utc).isoformat(),"inventory_complete":True,"read_warnings":root.get("_read_warnings",[]),
+                          "nodes_export":{"nodes":root["_snapshot_records"]}}
+                Path(args.inventory_out).write_text(json.dumps(frozen,ensure_ascii=False),encoding="utf-8")
+            if getattr(args,"plan_out",None):
+                Path(args.plan_out).write_text(json.dumps(plan_manifest(plan),ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
+            print_plan(plan, args.list)
             if args.move_root_to:
-                await jcall(wf, "node", "move", {"node_handle": root["uuid"], "parent_handle": args.move_root_to,
-                                                 "position": "bottom"})
-                print(f"MOVED ROOT: {label(root)} → {args.move_root_to}", flush=True)
-        else:
-            print("DRY RUN: nothing written. Use --apply to move.")
+                print(f"THEN: move the slimmed root {label(root)} from {title(parent)} to the bottom of {args.move_root_to}; "
+                      "the earlier-record Dock stays where the root was.")
+            if args.apply:
+                await apply_cut(wf, root, parent, plan)
+                if args.move_root_to:
+                    await jcall(wf, "node", "move", {"node_handle": root["uuid"], "parent_handle": args.move_root_to,
+                                                     "position": "bottom"})
+                    print(f"MOVED ROOT: {label(root)} → {args.move_root_to}", flush=True)
+            else:
+                print("DRY RUN: nothing written. Use --apply to move.")
     return 0
 
 
@@ -915,7 +1068,7 @@ def plan_manifest(plan):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews closed-piece and C1 typed-root cuts from validated tab-free file scry or offline rows; frozen inventory and compact plan evidence use one planner; --apply rechecks governed moves without exporting deleting or editing state.,
+#   comment=Previews closed-piece cuts from tab-free scry or offline rows and optionally applies rechecked moves; raw reads and exact keystones are cleaned by default with explicit keep-scry retention and no new prompt or gate.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -927,7 +1080,8 @@ def main(argv=None):
     parser.add_argument("--inventory-out",metavar="FILE",help="save the exact complete live inventory as an offline snapshot")
     parser.add_argument("--plan-out",metavar="FILE",help="save compact dry-run plan evidence without note bodies")
     parser.add_argument("--read-route",choices=("file","inband"),default="file",help="live scry transport (default file; inband is an explicit diagnostic alternative)")
-    parser.add_argument("--scry-dir",help="live file transport artifacts; default OC_ARCHIVE_CUT_SCRY_DIR or this installation's scratch directory")
+    parser.add_argument("--scry-dir",help="Windows-accessible temporary root (or OC_ARCHIVE_CUT_SCRY_DIR; default /mnt/c/tmp); cleaned unless --keep-scry")
+    parser.add_argument("--keep-scry",action="store_true",help="keep this run's raw scry files and returned keystones for inspection")
     parser.add_argument("--list", action="store_true", help="list every Working-notes title to move")
     parser.add_argument("--move-root-to", metavar="HANDLE",
                         help="after the cut, move the slimmed program root under this node (e.g. the current Manager "
