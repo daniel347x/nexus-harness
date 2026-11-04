@@ -697,6 +697,22 @@ class RuntimeAdmission(unittest.TestCase):
 
     def test_quick_start_waits_for_the_mcp_then_sends_the_prompt_once(self):
         order = []
+        actual_wait = oc_seat.wait_quick_mcp
+        states = iter(["failed", "connected", "connected"])
+        requests = []
+
+        def request(method, path, body=None):
+            requests.append((method, path, body))
+            return ((204, None) if method == "POST" else
+                    (200, [{"name": "workflowy", "status": {"status": next(states)}}]))
+
+        def wait():
+            order.append("wait")
+            with patch.object(oc_seat, "oc_request", side_effect=request), \
+                 patch.object(oc_seat.time, "time", return_value=1000), \
+                 patch.object(oc_seat.time, "sleep") as settle:
+                actual_wait()
+            settle.assert_called_once_with(5.0)
 
         def created(**kwargs):
             order.append("create")
@@ -707,12 +723,13 @@ class RuntimeAdmission(unittest.TestCase):
              patch.object(oc_seat, "title_prefix", return_value="test"), \
              patch.object(oc_seat, "socket_title", return_value="fixture"), \
              patch.object(oc_seat, "manager_session", return_value="213"), \
-             patch.object(oc_seat, "wait_quick_mcp", side_effect=lambda: order.append("wait")), \
+              patch.object(oc_seat, "wait_quick_mcp", side_effect=wait), \
              patch.object(oc_seat, "oc_create_session", side_effect=created), \
              patch.object(oc_seat, "send", side_effect=lambda *a: order.append("send")) as send, \
              contextlib.redirect_stdout(io.StringIO()):
             oc_seat.start_quick(agent="quick-sol61-fast-xhigh", socket="[ap:S]", lookup_conductor=False)
         self.assertEqual(order, ["wait", "create", "send"], "the wait owns the one prompt, sent after it settles")
+        self.assertEqual([method for method, _, _ in requests], ["GET", "POST", "GET", "GET"])
         send.assert_called_once()
 
 
