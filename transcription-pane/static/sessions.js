@@ -347,13 +347,13 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop conversation ribbon names the viewed session beside its context pie, with event/read age and context/as-of but no activity words or background count. With nothing selected it offers newestManagerRow (Programs' own order) through the deliberate Manager-row open path (openManagerRow); its native button stays mounted through repaints. Selected status and warnings are unchanged; phone Chat stays separate.,
+    //   comment=Desktop conversation ribbon names the viewed session beside its context pie; a Manager's name opens its Programs family through openManagerRow with no pane change. Event/read age and context/as-of omit activity words and background count. With nothing selected it offers newestManagerRow through the same deliberate open path; press/focus targets stay mounted through repaints. Selected warnings are unchanged; phone Chat stays separate.,
     // ]
     function activity(now=Date.now()) {
       haltBanner(now);
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
-      const name=$('history-session-name');if(name){const label=row?sessionName(row):'';text(name,label);name.title=label;name.hidden=!label;}
+      const name=$('history-session-name');if(name){const label=row?sessionName(row):'';text(name,label);name.title=label;name.hidden=!label;paintManagerFamily(name,row);}
       const offered=!row && !sidebarOnly?newestManagerRow():null;
       banner.dataset.offer=String(!!offered);
       if(offered) {
@@ -1517,14 +1517,19 @@
     function isManagerRow(row) {
       return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent');
     }
+    function managerRows() {
+      return [...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])];
+    }
+    function compareManagerRows(a,b) {
+      const key=r=>({names:managerNames(r),created:r.createdAt,id:identityOf(r)}),compare=globalThis.opcManagerOrder?.compare;
+      return compare?compare(key(a),key(b)):(b.createdAt || 0)-(a.createdAt || 0);
+    }
     // The newest Manager by the one Manager order, chosen once per render (inventory clears it): every new
     // inventory can improve it.
     function newestManagerRow() {
       if(state.archive)return null;
       if(state.fallbackManager)return state.fallbackManager;
-      const rows=[...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])].filter(isManagerRow);
-      const key=r=>({names:managerNames(r),created:r.createdAt,id:identityOf(r)}),compare=globalThis.opcManagerOrder?.compare;
-      rows.sort((a,b)=>compare?compare(key(a),key(b)):(b.createdAt || 0)-(a.createdAt || 0));
+      const rows=managerRows().filter(isManagerRow).sort(compareManagerRows);
       return state.fallbackManager=rows[0] || null;
     }
     // One Manager's conversation opened and selected, as a deliberate click on its row does: the validated Send / Refine path.
@@ -1538,7 +1543,7 @@
     function currentManager(target) {
       const row=newestManagerRow();if(!row)return null;
       const same=r=>isOpenCode(r)?r.id===target?.sessionId:!!target?.executionId && r.executionId===target.executionId;
-      const listed=[...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])].find(same);
+      const listed=managerRows().find(same);
       return {id:isOpenCode(row)?row.id:row.executionId,backend:isOpenCode(row)?'opencode':'claude',names:managerNames(row),
         sendable:isOpenCode(row) || row.source==='host' && (!ended(row) || reconnectable(row)),targetNames:listed?managerNames(listed):null};
     }
@@ -1560,6 +1565,65 @@
       if(!selected)return false;
       const parse=globalThis.opcManagerOrder?.parse,a=parse?.(...managerNames(row)),b=parse?.(...managerNames(selected));
       return a && b?a.index===b.index:identityOf(row)===identityOf(selected);
+    }
+    function inventoryCreated(row) { return typeof row.createdAt==='number' && Number.isFinite(row.createdAt)?row.createdAt:0; }
+    function compareClaudeInventoryRows(a,b) { return Number(writable(b))-Number(writable(a)) || inventoryCreated(b)-inventoryCreated(a); }
+    // In Programs' inventory order, the first non-host primary sharing a host UUID is its native transcript.
+    function hostTranscriptTwins(primaries) {
+      const hostUuids=new Set(primaries.filter(r=>r.source==='host' && r.uuid).map(r=>r.uuid)),twins=new Map();
+      for(const row of primaries)if(row.source!=='host' && row.uuid && hostUuids.has(row.uuid) && !twins.has(row.uuid))twins.set(row.uuid,row);
+      return twins;
+    }
+    let managerFamilyPressOpen=false;
+    // @beacon[
+    //   id=opc-pane@paintManagerFamily,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Desktop name drop-down for the viewed Manager: Programs' sameManagerFamily with an explicit viewed row, inventory-first identity precedence over summaries and the viewed fallback, and Programs' shared host-UUID native-twin exclusion in inventory order; members use opcManagerOrder. A mounted popover changes entries only when identities or names change; the checked entry only closes the menu, other choices call openManagerRow. No reads, pane changes or phone control.,
+    // ]
+    function paintManagerFamily(name,row) {
+      const menu=$('history-manager-family');if(!menu)return;
+      if(sidebarOnly || !isManagerRow(row)) {
+        menu.ontoggle=null;menu.hidePopover();
+        for(const attr of ['role','tabindex','aria-haspopup','aria-expanded','aria-controls'])name.removeAttribute(attr);
+        name.onclick=null;name.onkeydown=null;name.onpointerdown=null;name.onpointercancel=null;managerFamilyPressOpen=false;return;
+      }
+      const known=new Map();
+      for(const candidate of [...managerRows(),row])if(!known.has(identityOf(candidate)))known.set(identityOf(candidate),candidate);
+      const candidates=[...known.values()],twins=hostTranscriptTwins(candidates.filter(r=>!isOpenCode(r) && role(r)!=='subagent').sort(compareClaudeInventoryRows));
+      const rows=candidates.filter(r=>isManagerRow(r) && sameManagerFamily(r,row) && twins.get(r.uuid)!==r).sort(compareManagerRows);
+      const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));
+      if(menu.dataset.signature!==signature) {
+        menu.replaceChildren(...rows.map(r=>{const button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');return button;}));
+        menu.dataset.signature=signature;
+      }
+      for(const [i,button] of [...menu.children].entries()) {
+        const checked=identityOf(rows[i])===identityOf(row);
+        button.setAttribute('aria-checked',String(checked));
+        button.onclick=()=>{menu.hidePopover();name.focus();if(!checked)openManagerRow(rows[i]);};
+      }
+      name.setAttribute('role','button');name.setAttribute('tabindex','0');name.setAttribute('aria-haspopup','menu');name.setAttribute('aria-controls',menu.id);
+      name.setAttribute('aria-expanded',String(menu.matches(':popover-open')));
+      menu.ontoggle=()=>name.setAttribute('aria-expanded',String(menu.matches(':popover-open')));
+      // Native auto-popover light-dismiss can close it on pointerup, before this same name's click.
+      // Remember pointerdown across clock repaints so that click closes, rather than reopening it.
+      name.onpointerdown=()=>{managerFamilyPressOpen=menu.matches(':popover-open');};
+      name.onpointercancel=()=>{managerFamilyPressOpen=false;};
+      name.onclick=()=>{
+        const close=managerFamilyPressOpen || menu.matches(':popover-open');managerFamilyPressOpen=false;
+        if(close){menu.hidePopover();return;}
+        const box=name.getBoundingClientRect();menu.style.left=box.left+'px';menu.style.top=box.bottom+4+'px';
+        menu.style.maxHeight=Math.max(80,doc.documentElement.clientHeight-box.bottom-12)+'px';
+        menu.showPopover({source:name});
+        menu.style.left=Math.max(4,Math.min(box.left,doc.documentElement.clientWidth-menu.offsetWidth-4))+'px';
+        menu.querySelector('[aria-checked="true"]')?.focus();
+      };
+      name.onkeydown=event=>{if(['Enter',' ','ArrowDown','ArrowUp'].includes(event.key)){event.preventDefault();managerFamilyPressOpen=false;name.onclick();if(event.key==='ArrowUp')menu.lastElementChild?.focus();}};
+      menu.onkeydown=event=>{
+        if(!['ArrowDown','ArrowUp','Home','End'].includes(event.key))return;
+        event.preventDefault();const buttons=[...menu.children],at=buttons.indexOf(doc.activeElement);
+        buttons[event.key==='Home'?0:event.key==='End'?buttons.length-1:(at+(event.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length]?.focus();
+      };
     }
     // @beacon[
     //   id=opc-pane@inTopSection,
@@ -3582,7 +3646,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees: seed arriving roots/sections with foldTree's collapsed fresh-view default before explicit reveal or auto; repaint the empty conversation's newest-Manager offer. History retains read-only cards and live overlap markers while hiding live-work actions. Filters menus marks reading anchors and independent detail lanes stay shared.,
+    //   comment=Rebuild shared sidebar trees: seed arriving roots/sections with foldTree's collapsed fresh-view default before explicit reveal or auto; repaint the empty conversation's newest-Manager offer. Programs' inventory order and host-UUID native-twin rule are shared with the desktop family menu without changing sidebar output. History retains read-only cards and live overlap markers while hiding live-work actions. Filters menus marks reading anchors and independent detail lanes stay shared.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -3594,15 +3658,14 @@
       const whole=wholeFilter(filter),section=sectionKey(filter),narrowed=whole && filter!=='all',sealView=Object.hasOwn(SEAL_FILTERS,filter)?filter:null;
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
-      const created=row=>typeof row.createdAt==='number' && Number.isFinite(row.createdAt) ? row.createdAt : 0;
+      const created=inventoryCreated;
       const extra=state.archive?[]:familyRows(state.managerFamilyRows?.claude),known=new Set(state.inventory.map(identityOf));
-      const rows=[...state.inventory,...extra.filter(row=>!known.has(identityOf(row)))].sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a)),primaries=rows.filter(r=>role(r)!=='subagent');
+      const rows=[...state.inventory,...extra.filter(row=>!known.has(identityOf(row)))].sort(compareClaudeInventoryRows),primaries=rows.filter(r=>role(r)!=='subagent');
       const parentOf=child=>primaries.find(p=>p.uuid===child.parentUuid),nested=new Map();
       if(whole || sealView)for(const row of rows)if(role(row)==='subagent'){const p=parentOf(row);if(p){if(!nested.has(p.sessionRef))nested.set(p.sessionRef,[]);nested.get(p.sessionRef).push(row);}}
       // A host session's own native transcript ("Native history boundary") is the same
       // conversation: it is offered under its host row, never listed as a second session.
-      const hostUuids=new Set(primaries.filter(r=>r.source==='host' && r.uuid).map(r=>r.uuid)),twins=new Map();
-      for(const row of primaries)if(row.source!=='host' && row.uuid && hostUuids.has(row.uuid) && !twins.has(row.uuid))twins.set(row.uuid,row);
+      const twins=hostTranscriptTwins(primaries);
       // By handle, else by UUID: a pane-server restart re-issues every handle, and a watched parent
       // matched by neither shows its children twice (nested AND in the detached block).
       const watched=state.childParent,watchedRow=!watched?null:role(watched)==='subagent'?parentOf(watched):

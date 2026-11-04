@@ -698,6 +698,13 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-topbar { flex:none; position:sticky; top:0; z-index:1; display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
 #history-session-name { order:1; flex:0 1 auto; min-width:0; max-width:min(35%,28ch); color:var(--link); font-size:var(--fs-base); font-weight:650; line-height:1.35; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 #history-session-name:empty { display:none; }
+#history-session-name[role=button] { cursor:pointer; }
+#history-session-name[role=button]:focus-visible { outline:1px solid var(--link); outline-offset:2px; }
+/* Outside the name (its text remains only the name), in the top layer: no flex space or pane resize. */
+#history-manager-family { position:fixed; inset:auto; margin:0; padding:4px; max-width:calc(100vw - 8px); overflow:auto; border:1px solid var(--line); border-radius:6px; background:var(--surface); color:var(--text); box-shadow:0 6px 20px #0006; }
+#history-manager-family > button { display:block; width:100%; padding:5px 9px; border:0; border-radius:3px; background:transparent; color:var(--link); font:inherit; text-align:left; white-space:nowrap; }
+#history-manager-family > button[aria-checked=true] { font-weight:650; background:var(--surface-hi); }
+#history-manager-family > button:hover,#history-manager-family > button:focus-visible { background:var(--surface-3); outline:1px solid var(--link); outline-offset:-1px; }
 .context-gauge { order:0; flex:none; position:relative; z-index:auto; left:auto; top:auto; width:var(--gauge-size); height:var(--gauge-size); border-radius:50%; cursor:help;
   box-shadow:0 0 0 1px var(--gauge-ring);
   --gauge-color:color-mix(in oklch, var(--gauge-red) calc(clamp(0, (var(--gauge-fill, 0) - var(--gauge-orange-at)) / (var(--gauge-red-at) - var(--gauge-orange-at)), 1) * 100%),
