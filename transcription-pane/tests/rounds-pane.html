@@ -169,7 +169,7 @@
     li(55).querySelector('.round-jump').click();await frames();list.scrollTop=0;pill.click();await frames();check('K4 nothing unread re-places by readingPlace, not newest or ↩ policy',nearTop(li(55)));
     button('rounds').click();await frames();pill.click();check('pane hidden restores original dialog host and ✕',panel.parentElement===he('history')&&panel.getAttribute('role')==='dialog'&&shown(he('history-rounds-close')));
     he('history-rounds-close').click();pill.click();hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape still closes pop-up',panel.hidden);
-    button('rounds').click();await frames();check('K3 toggle-on lands at conversation reading place with no unread',nearTop(li(55)));
+    button('rounds').click();await frames();check('K3 toggle-on lands at conversation reading place with no unread ['+JSON.stringify(api.state.roundsPlace)+']',nearTop(li(55)));
     // New conversation clears old list immediately, opens its one list, and keeps all sixty rounds (no cap).
     await open(B);check('K3 another conversation gets only its own complete list',list.children.length===120&&list.textContent.includes('B01')&&!list.textContent.includes('R01')&&nearTop(list.firstElementChild));
     await open();check('back to A restores A, never B',list.children.length===120&&list.textContent.includes('R01')&&!list.textContent.includes('B01'));

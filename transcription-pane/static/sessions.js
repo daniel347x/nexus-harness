@@ -5128,7 +5128,7 @@
     //   id=opc-pane@roundsHost,
     //   slice_labels=opc-rounds,opc-pane,
     //   kind=ast,
-    //   comment=Re-hosts the one desktop rounds element between its pop-up and the editor's docked pane only on a toggle. A new conversation opens by the pop-up's placement rule; same-conversation resets and jumps keep the list and its scroll. Uses the existing desktop changed bridge and rounds updates; no phone host or new feeder.,
+    //   comment=Re-hosts the one desktop rounds element only on a toggle. Settles the conversation's existing width anchor before opening by the pop-up's placement rule; a new conversation opens likewise. Same-conversation resets and jumps keep list nodes and scroll. Uses the existing desktop changed bridge and rounds updates; no phone host or new feeder.,
     // ]
     function roundsHost() {
       const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
@@ -5143,7 +5143,8 @@
         return;
       }
       state.roundsDocked=on;state.roundsHostKey=key;
-      if(changed){(on?pane:$('history')).append(panel);panel.setAttribute('role',on?'region':'dialog');}
+      if(changed){(on?pane:$('history')).append(panel);panel.setAttribute('role',on?'region':'dialog');
+        if(on)readingResized();} // the toggle changed the column width: use its settled reading place, not pre-observer geometry
       roundsPanel(on,false,on); // only a toggle re-hosts; only a new host/conversation starts the list afresh
     }
     // @beacon[
