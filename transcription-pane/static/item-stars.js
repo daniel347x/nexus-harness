@@ -5,7 +5,8 @@
 // (an older pane server) hides every ☆ for good. One tap, no confirmation; a failed save rolls the ★ back and says why.
 // It also draws the ★ Starred list (openList) in both pages' ★ Starred pane, an unstarred item that still carries a note
 // included (its 📝 group), every entry with its ⋯ menu (the phone: press and hold); each page supplies its own read-only
-// reveal and says which conversation is on screen. A note
+// reveal and says which conversation is on screen. The same ⋯ menu (entryMenu, menuControls, the actions' one handler
+// each) is on every conversation entry and rounds-list row (itemMenu), for that row's item. A note
 // (noteOf) belongs to a starred or an unstarred (retained) item alike, and is edited in the Edit Note window (editNote);
 // noteLine shows it on the item's own row or tool bar in the conversation, and noteButton's 📝 beside a starred item's ★
 // opens the window while it has none yet, both under the page's reading guard (holdReading). Every note shown whole renders
@@ -16,6 +17,7 @@
   const stars = new Map(), retainedNotes = new Map(), listeners = new Set(), buttons = new Set(), lines = new Set(), queues = new Map();
   const retainedNoted = new Map();  // unstarred entries that carry a note, whole (the reply's retainedNoted): the ★ list's 📝 group
   const lineOf = new WeakMap(), noteRenders = new Map();  // noteRenders: a note's text → its rendered nodes (renderNote)
+  const menuOf = new WeakSet();  // the ⋯ of a conversation entry or rounds row (itemMenu), painted by paint as its ☆ is
   let revision = null, loaded = false, gone = false, timer = null, contextOf = null, noteNode = null, noteTimer = null, ready = null, guard = null;
   // Reply ordering (settle): a logical clock of sends and arrivals, the last whole adoption's arrival, writes in flight,
   // writes sent so far, and whether a reply was held back since the last whole adoption.
@@ -181,9 +183,11 @@
     return Object.keys(out).length ? out : null;
   }
   // ---- A's own: the ☆ painter, the ★ list's reads and the note
+  // A row's ☆, or its ⋯ (itemMenu: shown while the row has a settled stamped star, as the ☆; its menu is built as it opens).
   function paint(node, star) {
     const ok = api.available && validStar(star), on = ok && isStarred(star.key);
     node.hidden = !ok;
+    if (menuOf.has(node)) return;
     const glyph = on ? '★' : '☆';
     if (node.textContent !== glyph) node.textContent = glyph;
     node.setAttribute('aria-pressed', String(on));
@@ -284,11 +288,15 @@
     const star = entry.star(), held = validStar(star) ? stars.get(star.key) : null;
     if (validStar(star)) editNote(star.key, held && !held.pending ? held : describe(entry), entry.afterSave, {ref: star.ref, text: entry.hint?.()?.text});
   }
-  // What titles the Edit Note window for an item the index does not hold (a retained call): the row's own hint, with
-  // this conversation's display hints.
+  // An item the index does not hold (never starred, a star still being saved, a retained call): the row's own hint
+  // ({kind, role, text, time} for a message, {kind, tool, status, time, excerpt} for a call) with this conversation's
+  // display hints, its conversation (the key's session part) and the start of its text: what titles the Edit Note window,
+  // and what the ⋯ menu's Copy and ↩ Reply say of it (itemControls).
   function describe(entry) {
-    const hint = entry.hint?.() || {}, label = hint.label || (contextOf ? safeLabel(contextOf()) : null);
-    return {...hint, ...(label ? {label} : {})};
+    const hint = entry.hint?.() || {}, label = hint.label || (contextOf ? safeLabel(contextOf()) : null), key = entry.star?.()?.key;
+    const said = String(hint.excerpt ?? hint.text ?? '').replace(/\s+/g, ' ').trim();
+    return {...hint, ...(label ? {label} : {}), ...(typeof key === 'string' ? {session: key.slice(5, key.indexOf('@'))} : {}),
+      ...(said ? {excerpt: said.length > 240 ? said.slice(0, 239) + '…' : said} : {})};
   }
   // Every registered line or 📝 whose state changed, all at once under the page's reading guard; one whose row left the
   // page drops out of the registry here, as the ☆ buttons do.
@@ -519,13 +527,15 @@
     return [l.title, l.role && l.role !== l.title ? l.role : null, l.program ? '[ap:' + l.program + ']' : null].filter(Boolean).join(' · ') || entry.session;
   }
   // ⋯ → Copy (formerly ⧉ Manager): what was flagged, where (its session id, program), when, the note (a multi-line note indented under
-  // its bullet), the key and the excerpt.
+  // its bullet), the key and the excerpt. An item never starred (a conversation entry's or rounds row's ⋯, describe's
+  // record) is a plain Message or Tool call, with no star time.
   function forManager(key, entry) {
-    const l = entry.label || {}, sid = String(entry.session || '').replace(/^(claude|opencode):/, '');
-    const lines = [entry.kind === 'call' ? '**★ Starred tool call** · ' + (entry.tool || 'tool') + (entry.status ? ' · ' + entry.status : '') :
-      '**★ Starred message** · ' + (entry.role === 'user' ? "Dan's" : (l.role || 'the answer')),
+    const l = entry.label || {}, sid = String(entry.session || '').replace(/^(claude|opencode):/, ''), saved = Number.isFinite(entry.pinned_at);
+    const head = noun => '**' + (saved ? '★ Starred ' + noun : noun[0].toUpperCase() + noun.slice(1)) + '** · ';
+    const lines = [entry.kind === 'call' ? head('tool call') + (entry.tool || 'tool') + (entry.status ? ' · ' + entry.status : '') :
+      head('message') + (entry.role === 'user' ? "Dan's" : (l.role || 'the answer')),
       '- Where: ' + [l.title, l.role && l.role !== l.title ? l.role : null, 'session `' + sid + '`', l.program ? 'program [ap:' + l.program + ']' : null].filter(Boolean).join(' · '),
-      '- When: ' + (clock(entry.time) || 'time not recorded') + ' (starred ' + clock(entry.pinned_at) + ')'];
+      '- When: ' + (clock(entry.time) || 'time not recorded') + (saved ? ' (starred ' + clock(entry.pinned_at) + ')' : '')];
     const note = noteOf(key, entry.note);
     if (note) lines.push('- Note: ' + note.split('\n').join('\n  '));
     lines.push('- Key: `' + key + '`');
@@ -895,32 +905,88 @@
       (excerpt ? '\n“' + (excerpt.length > 90 ? excerpt.slice(0, 89) + '…' : excerpt) + '”' : '') +
       '\n\nIt stays here, dimmed, until you leave ★ Starred: ☆ Star again restores it.');
   }
+  // ---- an item's actions, ONE handler each, for every ⋯ that offers them (menuControls): a ★ list entry's two menus, a
+  // conversation entry's and a rounds-list row's (itemMenu). entry is the item's record: the index's entry, else
+  // describe's (an item never starred).
+  const MENU_TITLES = {copy: 'Copy a Markdown block for pasting into a Manager: what, where, when, the note, key and excerpt; nothing is sent',
+    reply: call => call ? 'Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call'
+      : 'Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn',
+    remove: 'Delete this note after confirmation; its star and saved copy stay as they are', again: 'Star it again: its saved copy and note come back exactly',
+    star: 'Star this: one tap saves it whole in the ★ Starred list', unstar: 'Remove the star: the saved copy stays in the ★ list’s history, and ☆ Star brings it back'};
+  async function copyItem(key, entry, doc) { const ok = await copyText(forManager(key, entry), doc); showNote(ok ? '✓ Copied for a Manager' : 'Copy failed', !ok); }
+  // Delete note: always asked (Delete this note?), then the note's own empty-text save; a failure keeps the note and says why.
+  async function deleteItemNote(key, event) {
+    if (!globalThis.confirm('Delete this note?')) return;
+    const button = event?.currentTarget; if (button) button.disabled = true;
+    try { await saveNote(key, ''); }
+    catch (e) { showNote('Note not deleted: ' + (e.message || 'unknown error'), true); }
+    finally { if (button) button.disabled = false; }
+  }
+  // ↩ Reply from an item's record (reply.js, the page's or the page around it): star {key[, ref]}; text, when the caller
+  // holds the message whole, else reply.js reads it.
+  function replyTo(star, entry, text = '') {
+    const replies = replyView(), label = entry.label || {}, index = managerIndex(entry), call = entry.kind === 'call';
+    return !!replies?.open({star, who: call ? 'call' : entry.role === 'user' ? 'user' : 'assistant', speaker: index ? 'Manager-Session-' + index : label.title || label.role || '',
+      time: entry.time ?? null, title: label.title || '', text, excerpt: entry.excerpt || '', ...(call ? {tool: entry.tool || ''} : {})});
+  }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.menuControls,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=The ⋯ menu's actions for one item, in one order wherever the menu is (a ★ list entry's top row, a conversation entry, a rounds-list row): Edit note (Add note), Remove star (☆ Star, ☆ Star again in the ★ list), ↩ Reply (gold while a reply waits), Copy, ⤢ Large view, then Delete note only with a note. Each is the caller's ONE handler for it, the same its row's own button calls; a handler not given leaves its action out (no editor, no reply view, nothing to show large). titles overrides an action's hover text where it stands.,
+  // ]
+  function menuControls(el, {note = '', starred = true, again = false, call = false, edit = null, star = null, reply = null, waiting = false, copy = null, large = null, remove = null, titles = {}} = {}) {
+    const act = (label, cls, fn, title) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; b.addEventListener('click', fn); return b; };
+    const out = [];
+    if (edit) out.push(act(note ? 'Edit note' : 'Add note', 'opc-stars-menu-note', edit, (note ? 'Edit your note' : 'Add a note') + ' in the Edit Note window'));
+    if (star) out.push(act(starred ? 'Remove star' : again ? '☆ Star again' : '☆ Star', 'opc-stars-menu-star', star,
+      titles.star || (starred ? MENU_TITLES.unstar : again ? MENU_TITLES.again : MENU_TITLES.star)));
+    if (reply) { const b = act('↩ Reply', 'opc-stars-menu-reply', reply, MENU_TITLES.reply(call)); b.dataset.waiting = String(!!waiting); out.push(b); }
+    if (copy) out.push(act('Copy', 'opc-stars-menu-copy', copy, MENU_TITLES.copy));
+    if (large) out.push(act('⤢ Large view', 'opc-stars-menu-large', large, titles.large || 'Read it in the large reader; Close or Escape comes back here'));
+    if (remove && note) out.push(act('Delete note', 'opc-stars-menu-delete', remove, MENU_TITLES.remove));
+    return out;
+  }
   let menuSerial = 0;
   // @beacon[
   //   id=opc-pane@opcItemStars.entryMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=An entry's ⋯ menu, a native auto popover in the top layer, for both of listItem's ⋯ (the top row's: every action valid on a closed entry; an opened entry's bottom row: ↩ Reply on a saved message or tool call, Copy and only with a note Delete note). Kept inside its row so removing that row on a repaint closes it without changing the list's lifecycle; outside taps and Escape dismiss natively. Opens and measures synchronously to fit above or below its button before paint (panel.showFrom(anchor): the same menu opened at another element, the phone's press-and-hold); arrow keys navigate its actions.,
+  //   comment=The one ⋯ menu, a native auto popover in the top layer, for both of listItem's ⋯ (the top row's: every action valid on a closed entry; an opened entry's bottom row: ↩ Reply on a saved message or tool call, Copy and only with a note Delete note) and every itemMenu (a conversation entry, a rounds-list row). controls: its buttons, or a function building them afresh at each opening (an item's note and star as they are then). Kept inside its row (mount puts it there at its first opening) so removing that row closes it without changing the list's lifecycle; outside taps dismiss natively, and Escape is heard first while it is open, closing only the menu (a rounds panel or sheet under it stays). Opens and measures synchronously to fit above or below its button before paint (panel.showFrom(anchor): the same menu opened at another element, the phone's press-and-hold); arrow keys navigate its actions.,
   // ]
-  function entryMenu(button, controls, doc) {
-    const panel = maker(doc)('div', undefined, 'opc-stars-menu');
+  function entryMenu(button, controls, doc, {mount = null} = {}) {
+    const panel = maker(doc)('div', undefined, 'opc-stars-menu'), win = doc.defaultView;
     panel.id = 'opc-stars-menu-' + ++menuSerial;
     panel.setAttribute('popover', 'auto'); panel.setAttribute('role', 'menu'); panel.setAttribute('aria-label', 'Entry actions');
     button.setAttribute('popovertarget', panel.id); button.setAttribute('aria-controls', panel.id);
     button.setAttribute('aria-haspopup', 'menu'); button.setAttribute('aria-expanded', 'false'); button.setAttribute('aria-label', 'More entry actions');
-    for (const control of controls) { control.setAttribute('role', 'menuitem'); panel.append(control); }
+    let items = [];
+    const fill = list => { items = list; for (const control of items) control.setAttribute('role', 'menuitem'); panel.replaceChildren(...items); };
+    if (typeof controls !== 'function') fill(controls);
+    // Escape while it is open closes just the menu, before any of the page's own Escape handlers hears it (window
+    // capture); the listener goes once the menu is closed or gone with its row.
+    const onKey = event => {
+      if (!panel.isConnected || !panel.matches(':popover-open')) { win?.removeEventListener('keydown', onKey, true); return; }
+      if (event.key !== 'Escape') return;
+      event.preventDefault(); event.stopPropagation(); panel.hidePopover(); button.focus({preventScroll: true});
+    };
+    panel.addEventListener('toggle', event => { if (event.newState !== 'open') win?.removeEventListener('keydown', onKey, true); });
     panel.addEventListener('beforetoggle', event => button.setAttribute('aria-expanded', String(event.newState === 'open')));
     const show = (anchor = button) => {
+      if (typeof controls === 'function') fill(controls());
+      if (!panel.isConnected) mount?.(panel);
+      if (!panel.isConnected || !items.length) return;
       // showPopover returns with layout available. A beforetoggle microtask can run BEFORE native invocation opens it.
-      panel.showPopover({source: anchor});
-      const r = anchor.getBoundingClientRect(), p = panel.getBoundingClientRect(), win = doc.defaultView;
+      panel.showPopover({source: anchor}); win?.addEventListener('keydown', onKey, true);
+      const r = anchor.getBoundingClientRect(), p = panel.getBoundingClientRect();
       const viewport = win.visualViewport, left = viewport?.offsetLeft || 0, top = viewport?.offsetTop || 0;
       const width = viewport?.width || doc.documentElement.clientWidth, height = viewport?.height || win.innerHeight;
       panel.style.left = Math.max(left + 8, Math.min(r.right - p.width, left + width - p.width - 8)) + 'px';
       const below = r.bottom + 4, above = r.top - p.height - 4;
       panel.style.top = Math.max(top + 8, Math.min(below + p.height <= top + height - 8 ? below : above, top + height - p.height - 8)) + 'px';
     };
-    panel.showFrom = anchor => { if (panel.isConnected && !panel.matches(':popover-open')) show(anchor || button); };
+    // A menu whose row a repaint removed opens nothing (show mounts only through mount).
+    panel.showFrom = anchor => { if (!panel.matches(':popover-open')) show(anchor || button); };
     button.addEventListener('click', event => {
       event.preventDefault();  // this synchronous open/place owns invocation; native light-dismiss remains intact
       if (panel.matches(':popover-open')) panel.hidePopover(); else show();
@@ -928,24 +994,50 @@
     panel.addEventListener('click', () => panel.hidePopover(), true);
     button.addEventListener('keydown', event => {
       if (event.key !== 'ArrowDown') return;
-      event.preventDefault(); show(); controls[0]?.focus({preventScroll: true});
+      event.preventDefault(); show(); items[0]?.focus({preventScroll: true});
     });
     panel.addEventListener('keydown', event => {
-      if (event.key === 'Escape') {
-        event.preventDefault(); event.stopPropagation(); panel.hidePopover(); button.focus({preventScroll: true});
-      } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
-        event.preventDefault(); event.stopPropagation();
-        const items = controls.filter(b => !b.disabled), at = items.indexOf(doc.activeElement);
-        items[event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1 : (at + (event.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length]?.focus({preventScroll: true});
-      }
+      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+      event.preventDefault(); event.stopPropagation();
+      const live = items.filter(b => !b.disabled), at = live.indexOf(doc.activeElement);
+      live[event.key === 'Home' ? 0 : event.key === 'End' ? live.length - 1 : (at + (event.key === 'ArrowUp' ? -1 : 1) + live.length) % live.length]?.focus({preventScroll: true});
     });
     return panel;
+  }
+  // @beacon[
+  //   id=opc-pane@opcItemStars.itemMenu,
+  //   slice_labels=opc-pane,opc-rounds,
+  //   kind=ast,
+  //   comment=The ⋯ of one conversation entry (a message's head, a tool bar) or rounds-list row: the ★ list's own entry menu (entryMenu) for that row's item, by its stamped star (star(): {key, ref}; hidden while the row has none, painted by paint as its ☆ is). Built as it opens (itemControls), from the item as it is then: Edit note (Add note only where a note can be saved: starred, a star still being saved, or an item keeping its note), Remove star or ☆ Star (the row's ☆ toggle itself: set with the row's ref, never asked, the conversation and its rounds list being one conversation's view), ↩ Reply (the page's own handler for that row when it gives one, the same its ↩ calls; else replyTo from the item's record), Copy (the ★ list's block; an item never starred from describe's record), ⤢ Large view (only where the page gives one: the rounds list's own press-and-hold reader) and, only with a note, Delete note (always asked). hint(): the row's own facts for an item the index does not hold (describe). Its panel mounts in the row (the nearest article or li, never inside a tool bar's summary), so the page's tap rules there hold for it and it goes with the row; its tap never reaches what it sits in.,
+  // ]
+  function itemMenu(star, hint = null, {className = '', reply = null, large = null} = {}) {
+    const node = document.createElement('button'), entry = {node, star, hint, reply, large, seen: false};
+    node.type = 'button'; node.className = 'opc-item-more' + (className ? ' ' + className : ''); node.hidden = true; node.textContent = '⋯';
+    node.title = 'This entry’s actions: its note, its star, ↩ Reply, Copy';
+    const panel = entryMenu(node, () => itemControls(entry), node.ownerDocument, {mount: menu => (node.closest('article, li') || node.parentElement)?.append(menu)});
+    panel.classList.add('opc-item-menu');
+    node.addEventListener('click', event => event.stopPropagation());  // a phone tool bar never opens or closes, a row never jumps
+    menuOf.add(node); buttons.add(entry); paint(node, star());
+    return node;
+  }
+  // One item's menu as it opens: its record (the index's entry; describe's for an item it does not hold) and what it can
+  // do where it stands; each action is the handler its own row's control calls (menuControls).
+  function itemControls(entry) {
+    const star = entry.star(); if (!api.available || !validStar(star)) return [];
+    const key = star.key, held = stars.get(key) || retainedNoted.get(key), record = held && !held.pending ? held : describe(entry);
+    const note = noteOf(key), starred = isStarred(key), replies = replyView(), doc = entry.node.ownerDocument, text = entry.hint?.()?.text || '';
+    return menuControls(maker(doc), {note, starred, call: record.kind === 'call',
+      edit: noteEditor() && (starred || !!note) ? () => editFrom(entry) : null,
+      star: () => { const now = entry.star(); if (validStar(now)) void set(now, !isStarred(now.key)); },
+      reply: entry.reply || (replies ? () => replyTo(star, record, text) : null), waiting: !!replies?.waiting?.(key),
+      copy: () => void copyItem(key, record, doc), large: entry.large, remove: event => void deleteItemNote(key, event),
+      titles: {large: 'Read the whole message in the large reader over the list (as a press and hold on the row does)'}});
   }
   // @beacon[
   //   id=opc-pane@opcItemStars.listItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One starred or 📝 retained entry: its top row names its saved conversation (Manager-Session-N; phone Session N with the number never elided, You kept on Dan's messages), the conversation date/time (sent or called; missing there, starred), then Show ↗ and ⋯, siblings of the head button, never nested or toggling the entry. That ⋯ (desktop; the phone's top row has no room, so a press-and-hold on the head opens the same menu: holdEntries, li.openMenu) is on every entry, opened or not, with what is valid without opening it: Edit note (Add note), Remove star (☆ Star again on an unstarred entry), ↩ Reply, Copy, ⤢ Large view (expandSaved, reading the saved copy first) and, only with a note, Delete note. Each action has ONE handler, shared with the bottom row and its ⋯: Edit note is Note (editNote; a successful Save folds an opened entry), Remove star is ★ Unstar (kept listed, dimmed, through list.gone until the pane is left; ☆ Star restores it) but asks first (unstarAsked) unless the list shows This conversation, and Delete note always asks Delete this note? before its empty-text save. Head/plain-note taps and the cached saved reader are unchanged. An opened entry's bottom row keeps its Show, Note, ★ Unstar or ☆ Star (never asked), ⋯ (↩ Reply on a message or a tool call: reply.js with the saved copy in hand, a call named by its tool; Copy and confirmed Delete note) and ▴ (collapse from the bottom with its head near the list's top). The top menu's popover is the row's last child, so a repaint that removes the row closes it. No lookup, store, order, mounting or repaint policy change.,
+  //   comment=One starred or 📝 retained entry: its top row names its saved conversation (Manager-Session-N; phone Session N with the number never elided, You kept on Dan's messages), the conversation date/time (sent or called; missing there, starred), then Show ↗ and ⋯, siblings of the head button, never nested or toggling the entry. That ⋯ (desktop; the phone's top row has no room, so a press-and-hold on the head opens the same menu: holdEntries, li.openMenu) is on every entry, opened or not, with what is valid without opening it: Edit note (Add note), Remove star (☆ Star again on an unstarred entry), ↩ Reply, Copy, ⤢ Large view (expandSaved, reading the saved copy first) and, only with a note, Delete note, built by menuControls, the conversation's and the rounds list's ⋯ (itemMenu) too. Each action has ONE handler, shared with the bottom row and its ⋯ (Copy, ↩ Reply and Delete note are copyItem, replyTo and deleteItemNote, every ⋯'s): Edit note is Note (editNote; a successful Save folds an opened entry), Remove star is ★ Unstar (kept listed, dimmed, through list.gone until the pane is left; ☆ Star restores it) but asks first (unstarAsked) unless the list shows This conversation, and Delete note always asks Delete this note? before its empty-text save. Head/plain-note taps and the cached saved reader are unchanged. An opened entry's bottom row keeps its Show, Note, ★ Unstar or ☆ Star (never asked), ⋯ (↩ Reply on a message or a tool call: reply.js with the saved copy in hand, a call named by its tool; Copy and confirmed Delete note) and ▴ (collapse from the bottom with its head near the list's top). The top menu's popover is the row's last child, so a repaint that removes the row closes it. No lookup, store, order, mounting or repaint policy change.,
   // ]
   function listItem(key, entry, el, doc, noted = false) {
     const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
@@ -987,30 +1079,15 @@
       if (ask && !unstarAsked(entry)) return;
       list.gone.set(key, entry); void set({key}, false);
     };
-    const copyIt = async () => { const ok = await copyText(forManager(key, entry), doc); showNote(ok ? '✓ Copied for a Manager' : 'Copy failed', !ok); };
-    const label = entry.label || {}, index = managerIndex(entry);
-    const replyIt = () => replies.open({star: {key}, who: call ? 'call' : entry.role === 'user' ? 'user' : 'assistant',
-      speaker: index ? 'Manager-Session-' + index : label.title || label.role || '', time: entry.time, title: label.title || '', text: kept, excerpt: entry.excerpt, ...(call ? {tool: entry.tool || ''} : {})});
-    const deleteIt = async event => {
-      if (!globalThis.confirm('Delete this note?')) return;
-      const button = event.currentTarget; button.disabled = true;
-      try { await saveNote(key, ''); }
-      catch (e) { showNote('Note not deleted: ' + (e.message || 'unknown error'), true); }
-      finally { button.disabled = false; }
-    };
-    const titles = {copy: 'Copy a Markdown block for pasting into a Manager: what, where, when, the note, key and excerpt; nothing is sent',
-      reply: call ? 'Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call'
-        : 'Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn',
-      remove: 'Delete this note after confirmation; its star and saved copy stay as they are', again: 'Star it again: its saved copy and note come back exactly'};
-    // ↩ Reply in either ⋯, gold while it has a reply waiting.
-    const reply = cls => { const b = act('↩ Reply', cls, replyIt, titles.reply, null); b.dataset.waiting = String(!!replies.waiting(key)); return b; };
+    // Copy, ↩ Reply and Delete note are every ⋯'s own (copyItem, replyTo, deleteItemNote).
+    const copyIt = () => void copyItem(key, entry, doc), replyIt = () => replyTo({key}, entry, kept), deleteIt = event => void deleteItemNote(key, event);
+    // ↩ Reply in the bottom row's ⋯, gold while it has a reply waiting.
+    const reply = cls => { const b = act('↩ Reply', cls, replyIt, MENU_TITLES.reply(call), null); b.dataset.waiting = String(!!replies.waiting(key)); return b; };
     // The top row's ⋯ (desktop; the phone opens it by press-and-hold): every action valid without opening the entry.
-    const top = [...(editor ? [act(note ? 'Edit note' : 'Add note', 'opc-stars-menu-note', editIt, (note ? 'Edit your note' : 'Add a note') + ' in the Edit Note window', null)] : []),
-      act(off ? '☆ Star again' : 'Remove star', 'opc-stars-menu-star', () => starIt(true), off ? titles.again :
-        'Remove the star (asked first unless the list shows This conversation): it stays here, dimmed, until you leave ★ Starred, and ☆ Star again restores it', null),
-      ...(replies ? [reply('opc-stars-menu-reply')] : []), act('Copy', 'opc-stars-menu-copy', copyIt, titles.copy, null),
-      act('⤢ Large view', 'opc-stars-menu-large', event => expandSaved(key, entry, event.detail === 0), 'Read its saved copy in a large view over the list; Close or Escape comes back here', null),
-      ...(note ? [act('Delete note', 'opc-stars-menu-delete', deleteIt, titles.remove, null)] : [])];
+    const top = menuControls(el, {note, starred: !off, again: true, call, edit: editor ? editIt : null, star: () => starIt(true),
+      reply: replies ? replyIt : null, waiting: !!replies?.waiting(key), copy: copyIt, large: event => expandSaved(key, entry, event.detail === 0), remove: deleteIt,
+      titles: {star: off ? MENU_TITLES.again : 'Remove the star (asked first unless the list shows This conversation): it stays here, dimmed, until you leave ★ Starred, and ☆ Star again restores it',
+        large: 'Read its saved copy in a large view over the list; Close or Escape comes back here'}});
     const topMore = act('⋯', 'opc-stars-entry-more', null, 'This entry\'s actions: ' + top.map(b => b.textContent).join(', '), heading);
     const topMenu = entryMenu(topMore, top, doc); topMenu.classList.add('opc-stars-entry-menu');
     // Opened at the top row's right end: its ⋯, or Show where the ⋯ is hidden (the phone's press-and-hold).
@@ -1041,11 +1118,11 @@
     show(actions);
     if (editor) act('Note', 'opc-stars-note-edit', editIt,
       (note ? 'Edit your note' : 'Add a note') + ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
-    act(off ? '☆ Star' : '★ Unstar', 'opc-stars-toggle', () => starIt(), off ? titles.again : 'Unstar: it stays here until you leave this pane, and its saved copy is kept');
+    act(off ? '☆ Star' : '★ Unstar', 'opc-stars-toggle', () => starIt(), off ? MENU_TITLES.again : 'Unstar: it stays here until you leave this pane, and its saved copy is kept');
     // ↩ Reply on a saved message or tool call, as on the conversation's heads and tool bars, in ⋯ so the phone's row stays one line.
     const more = act('⋯', 'opc-stars-more', null, 'More entry actions: ' + (replies ? 'Reply, ' : '') + 'Copy' + (note ? ' and Delete note' : ''));
-    const controls = [...(replies ? [reply('opc-stars-reply')] : []), act('Copy', 'opc-stars-copy', copyIt, titles.copy, null),
-      ...(note ? [act('Delete note', 'opc-stars-note-delete', deleteIt, titles.remove, null)] : [])];
+    const controls = [...(replies ? [reply('opc-stars-reply')] : []), act('Copy', 'opc-stars-copy', copyIt, MENU_TITLES.copy, null),
+      ...(note ? [act('Delete note', 'opc-stars-note-delete', deleteIt, MENU_TITLES.remove, null)] : [])];
     actions.append(entryMenu(more, controls, doc));
     const collapse = act('▴', 'opc-stars-collapse', event => {
       // From a long entry's bottom its head is off screen. Bring it to the top BEFORE the existing toggle takes its
@@ -1227,7 +1304,7 @@
     // A's own members (not the A ↔ B interface): the painter, the ★ list and its reads. ready settles with `available`
     // once the store first answers (true) or an older server's 404 (false).
     button, paint, entries, entry: key => stars.get(key) || null, body, note, saveNote, noteOf, noted, editNote, renderNote, resolve, showNote, ready: readyOnce,
-    noteLine, noteButton, paintNote, holdReading, noteLines: () => [...lines].filter(entry => !entry.add).map(entry => entry.node),
+    noteLine, noteButton, itemMenu, paintNote, holdReading, noteLines: () => [...lines].filter(entry => !entry.add).map(entry => entry.node),
     noteButtons: () => [...lines].filter(entry => entry.add).map(entry => entry.node),
     openList, closeList, aimList, listShown, repaintList: () => { if (list) paintList(); }, listOpen: () => !!list, readWhole, readerOpen: () => !!bigView, closeReader: () => closeExpanded(),
     setContext(fn) { contextOf = typeof fn === 'function' ? fn : null; }};

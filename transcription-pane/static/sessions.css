@@ -822,7 +822,13 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 #history-rounds-list > li[data-wake=you] + li { margin-top:-3px; } /* your message's row close above its round's reply */
 #history-rounds-list .round-jump { display:block; flex:1 1 0; min-width:0; width:100%; padding:5px 10px 6px; text-align:left; border:0; border-left:4px solid var(--line); border-radius:0 8px 8px 0; background:var(--surface-2); cursor:pointer; }
 #history-rounds-list .round-jump:hover { filter:brightness(1.2); }
-#history-rounds-list .round-head { display:flex; align-items:baseline; gap:8px; min-width:0; }
+#history-rounds-list .round-head { display:flex; align-items:baseline; gap:8px; min-width:0; padding-right:16px; }
+/* The row's ⋯ (item-stars.js itemMenu: the ★ list's own entry menu for its item), over the jump's top right: a sibling,
+   never inside it (a press on it is never the row's hold or jump), in the room its head keeps (padding-right), so the
+   preview, the dot and the ☆ never move. */
+#history-rounds-list > li > .round-more { grid-column:2; grid-row:1; justify-self:end; align-self:start; z-index:1; width:26px; height:24px; margin:0; padding:0;
+  border:0; border-radius:0 8px 0 6px; background:transparent; color:var(--text-dim); font-size:15px; line-height:1; cursor:pointer; user-select:none; }
+#history-rounds-list > li > .round-more:is(:hover,:focus-visible,[aria-expanded=true]) { background:var(--surface-3); color:var(--text); }
 #history-rounds-list .round-wake { flex:1; min-width:0; font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 #history-rounds-list .round-meta { flex:none; font-size:var(--fs-small); color:var(--text-dim); font-variant-numeric:tabular-nums; }
 /* A row's preview (seen-latest.js fill): a short message whole (six lines at most), else its first three lines, a very
@@ -910,9 +916,16 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 :is(.event-star,.tool-star):hover { color:var(--text); background:var(--surface-3); }
 :is(.event-star,.tool-star).opc-starred,:is(.event-star,.tool-star).opc-starred:hover { color:#e8bd58; }
 :is(.event-star,.tool-star):is(.opc-starred,:focus-visible),.history-event:hover > .event-label > .event-star,.tool-line:hover > .tool-star { opacity:1; }
+/* ⋯ an entry's actions (item-stars.js itemMenu: the ★ list's own menu), just after its ☆ at the label's or tool line's
+   right end, 24 px, transparent until hover as the ☆ is (one column down the conversation), and while its menu is open. */
+:is(.event-more,.tool-more) { flex:none; min-width:24px; margin:0; padding:1px 3px; background:none; border:0; border-radius:3px; cursor:pointer; user-select:none; font:inherit; font-size:calc(var(--copy-fs) + 3px); line-height:1; color:var(--copy-color); opacity:0; }
+:is(.event-more,.tool-more)[hidden] { display:none; }
+:is(.event-more,.tool-more):hover { color:var(--text); background:var(--surface-3); }
+:is(.event-more,.tool-more):is(:focus-visible,[aria-expanded=true]),.history-event:hover > .event-label > .event-more,.tool-line:hover > .tool-more { opacity:1; }
+.event-more { margin-left:-6px; }  /* the label's 8 px gap less 6: the tool line's 2 px, so both ☆ stay in one column */
 .tool-line { display:flex; align-items:flex-start; gap:2px; }
 .tool-line > .tool-bar { flex:1 1 auto; min-width:0; }
-.tool-star { margin-top:6px; }
+.tool-star,.tool-more { margin-top:6px; }
 /* ↩ reply to this tool call (reply.js): on its bar's line before the 📝 and ☆, on hover as the ☆ is, a lit one (a reply waiting) always. */
 .tool-reply { flex:none; margin-top:6px; cursor:pointer; user-select:none; font-size:var(--copy-fs); line-height:1; padding:1px 3px; border-radius:3px; color:var(--copy-color); opacity:0; }
 .tool-reply[hidden] { display:none; }
@@ -1175,13 +1188,15 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .opc-stars-actions > button { flex:none; white-space:nowrap; padding-inline:8px; }
 :is(#item-stars,#stars-pane) .opc-stars-actions > :is(.opc-stars-more,.opc-stars-collapse) { min-width:28px; padding-inline:4px; }
 :is(#item-stars,#stars-pane) .opc-stars-outgoing { font-size:.85em; }
-/* The row's own native popover paints above the scroller, and leaves with the row on a repaint. */
-:is(#item-stars,#stars-pane) .opc-stars-menu { position:fixed; inset:auto; margin:0; min-width:150px; max-width:calc(100vw - 16px); padding:4px;
+/* The row's own native popover paints above the scroller, and leaves with the row on a repaint. A conversation entry's or
+   rounds row's ⋯ menu (item-stars.js itemMenu, .opc-item-menu) is the same menu, looking the same in the row it mounts in. */
+:is(#item-stars,#stars-pane) .opc-stars-menu,.opc-item-menu { position:fixed; inset:auto; margin:0; min-width:150px; max-width:calc(100vw - 16px); padding:4px;
   border:1px solid var(--line-strong); border-radius:8px; background:var(--surface-3); color:var(--text); box-shadow:0 6px 24px #0009; }
-:is(#item-stars,#stars-pane) .opc-stars-menu:popover-open { display:flex; flex-direction:column; gap:3px; }
-:is(#item-stars,#stars-pane) .opc-stars-menu button { padding:7px 12px; border:0; background:transparent; text-align:left; }
-:is(#item-stars,#stars-pane) .opc-stars-menu button:is(:hover,:focus-visible) { background:var(--surface-hi); }
-:is(#item-stars,#stars-pane) .opc-stars-menu :is(.opc-stars-note-delete,.opc-stars-menu-delete) { color:#ffbdad; }
+.opc-item-menu { font:400 var(--fs-base)/1.45 var(--font); letter-spacing:normal; overflow-wrap:normal; text-align:left; cursor:default; }
+:is(#item-stars,#stars-pane) .opc-stars-menu:popover-open,.opc-item-menu:popover-open { display:flex; flex-direction:column; gap:3px; }
+:is(#item-stars,#stars-pane) .opc-stars-menu button,.opc-item-menu button { padding:7px 12px; border:0; background:transparent; text-align:left; }
+:is(#item-stars,#stars-pane) .opc-stars-menu button:is(:hover,:focus-visible),.opc-item-menu button:is(:hover,:focus-visible) { background:var(--surface-hi); }
+:is(#item-stars,#stars-pane) .opc-stars-menu :is(.opc-stars-note-delete,.opc-stars-menu-delete),.opc-item-menu .opc-stars-menu-delete { color:#ffbdad; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, through the tool inspector's tool-reading.js), the
    toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
 :is(#item-stars,#stars-pane) .opc-stars-reading { display:flex; flex-direction:column; gap:5px; min-width:0; margin-top:6px; }

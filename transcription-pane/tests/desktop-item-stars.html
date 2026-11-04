@@ -116,10 +116,12 @@
     const s0=a0.querySelector('.event-label > .event-star'),s1=a1.querySelector('.event-label > .event-star'),s3=a3.querySelector('.event-label > .event-star');
     // (Between the date and the ☆ only the 📝 of a starred item with no note, hidden on an unstarred one.)
     const shownBefore=node=>{let n=node.previousElementSibling;while(n&&n.hidden)n=n.previousElementSibling;return n;};
-    check('☆ on a settled user and assistant message head, after the date at the far right',
-      s0&&!s0.hidden&&s1&&!s1.hidden&&s0.tagName==='BUTTON'&&shownBefore(s0)?.classList.contains('event-meta')&&s0===s0.parentNode.lastElementChild&&s0.textContent==='☆');
-    check('no ☆ on a row still streaming (no settled id yet)',s3&&s3.hidden);
-    check('an unstarred ☆ waits for hover: transparent until then',hw.getComputedStyle(s1).opacity==='0');
+    // (After the ☆ only the entry's ⋯, item-stars.js itemMenu, shown with it.)
+    const m0=a0.querySelector('.event-label > .event-more'),m1=a1.querySelector('.event-label > .event-more'),m3=a3.querySelector('.event-label > .event-more');
+    check('☆ on a settled user and assistant message head, after the date at the far right, followed only by the entry\'s ⋯',
+      s0&&!s0.hidden&&s1&&!s1.hidden&&s0.tagName==='BUTTON'&&shownBefore(s0)?.classList.contains('event-meta')&&s0.nextElementSibling===m0&&m0===s0.parentNode.lastElementChild&&s0.textContent==='☆');
+    check('no ☆ on a row still streaming (no settled id yet), nor its ⋯',s3&&s3.hidden&&m3&&m3.hidden);
+    check('an unstarred ☆ waits for hover: transparent until then, and its ⋯ with it',hw.getComputedStyle(s1).opacity==='0'&&!m1.hidden&&hw.getComputedStyle(m1).opacity==='0'&&m1.tagName==='BUTTON');
 
     // Tool bars: the ☆ is the bar's sibling in one line, outside the Inspect target.
     const bar1=a1.querySelector('.tool-bar'),line1=bar1.parentNode,t1=line1.querySelector(':scope > .tool-star');
@@ -129,6 +131,11 @@
     check('a call whose input is not final has no ☆ and its bar keeps the whole line',
       t2&&t2.hidden&&Math.abs(bar2.getBoundingClientRect().right-bar2.parentNode.getBoundingClientRect().right)<=1);
     check('message ☆ and tool ☆ stand in one column at the right',Math.abs(s1.getBoundingClientRect().right-t1.getBoundingClientRect().right)<=2);
+    const tm1=line1.querySelector(':scope > .tool-more');
+    check('each ⋯ follows its ☆, last in its label or line, 24 px wide, message ⋯ and tool ⋯ in one column at the right edge '+
+      JSON.stringify({message:Math.round(m1.getBoundingClientRect().right),tool:Math.round(tm1?.getBoundingClientRect().right),width:Math.round(m1.getBoundingClientRect().width)}),
+      !!tm1&&!tm1.hidden&&t1.nextElementSibling===tm1&&line1.lastElementChild===tm1&&!bar1.contains(tm1)&&m1.getBoundingClientRect().width>=24&&
+      Math.abs(m1.getBoundingClientRect().right-tm1.getBoundingClientRect().right)<=2&&m1.getBoundingClientRect().left>=s1.getBoundingClientRect().right-1);
 
     // One tap stars a message: no confirmation, nothing moves, nothing else happens (read off the bottom, Paused).
     const viewport=he('history-viewport');api.setFollow(false,{byScroll:true});viewport.scrollTop=Math.max(0,viewport.scrollTop-60);await sleep(250);

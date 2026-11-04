@@ -9,6 +9,7 @@
 // C · a press-and-hold (desktop: also a right-click) opens that whole message in the ★ list's reader (readWhole): full
 // screen on the phone, a large panel on the desktop, Rendered · Source, Wrap, Copy, the item's ☆, 📝 and note; read by
 // position when its row is above the loaded window; Close, Escape or a press outside return to the list as it was.
+// G · each row's ⋯ (item-stars.js itemMenu), the ★ list's own entry menu for the row's item (reviewRowMenus, below).
 (async()=>{
   const checks=[],progress=()=>{document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,running:true,checks},null,2);},record=(name,ok)=>{checks.push({name,passed:!!ok});progress();},check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -175,12 +176,115 @@
       finally{w.opcRefineCore=realCore;w.localStorage.removeItem('refine_anthropic_api_key');w.localStorage.removeItem('refine_provider');}
     }finally{api.readWhole=realRead;S.holdNote=null;editor()?.querySelector('.opc-note-cancel').click();api.closeReader();}
   };
+  // G · each row's ⋯ (item-stars.js itemMenu: the ★ list's own entry menu for the row's item), over the jump's top right, a
+  // sibling of it: nothing moves (the ☆, the row's height and its preview stay as without it; the time clear of it), it is
+  // what a press there hits, at 390 and 375 px and in ☀ glare (phone). Its tap opens the menu and never jumps; a hold on it is
+  // never the row's hold. Per kind the actions valid where the row stands, ⤢ Large view being the row's own hold reader;
+  // Remove star and ☆ Star are the row's ☆ toggle, never asked (one conversation's view), an unstarred row kept listed under
+  // the ★ filter until it is toggled; Delete note always asks; Copy is the ★ list's block; Escape closes only the menu.
+  const reviewRowMenus=async({w,frameEl=null,S,R,list,panel,host,filter,reply,mine,copied,prefix,desktop=false,tap,fire,flashes})=>{
+    const d=w.document,api=w.opcItemStars,editor=()=>d.querySelector('.opc-note-editor'),big=()=>host.querySelector('.opc-stars-expanded');
+    const more=row=>row?.querySelector(':scope > .round-more'),panelOf=b=>b&&d.getElementById(b.getAttribute('popovertarget')),isOpen=b=>!!panelOf(b)?.matches(':popover-open');
+    const labels=b=>[...(panelOf(b)?.children || [])].map(x=>x.textContent).join('|'),centre=n=>{const r=n.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};};
+    const open=async row=>{show(list,row);await sleep(30);const b=more(row);if(!isOpen(b))tap(centre(b),desktop?'mouse':'touch');await sleep(30);return isOpen(b);};
+    const pick=async(row,label)=>{await open(row);const item=[...(panelOf(more(row))?.children || [])].find(x=>x.textContent===label);item?.click();await sleep(40);return !!item;};
+    const closeMenus=()=>{for(const p of d.querySelectorAll('.opc-item-menu:popover-open'))p.hidePopover();};
+    const noteShown=row=>{const line=row.querySelector(':scope > .round-note');return !!line&&!line.hidden&&line.getBoundingClientRect().height>0;};
+    const asked=[],realConfirm=w.confirm;let answer=false;w.confirm=text=>{asked.push(text);return answer;};
+    const step=async(name,fn)=>{try{await fn();}catch(e){record(prefix+' G '+name+': '+(e.message || e),false);}finally{closeMenus();editor()?.querySelector('.opc-note-cancel')?.click();if(big())api.closeReader();await sleep(20);}};
+    const word=n=>(desktop?'D':'P')+String(n).padStart(2,'0');
+    try{
+      await step('placement',async()=>{
+        const scrollbar=frameEl?390-d.documentElement.clientWidth:0,seen=[];
+        for(const glare of frameEl?[false,true]:[false])for(const px of frameEl?[390,375]:[0]){
+          if(glare)d.documentElement.dataset.glare='on';else delete d.documentElement.dataset.glare;
+          if(frameEl){frameEl.style.width=(px+scrollbar)+'px';await sleep(60);}
+          for(const row of [reply(39),mine(39),reply(33),mine(33)]){
+            show(list,row);await sleep(20);
+            const b=more(row),jump=row.querySelector(':scope > .round-jump'),star=row.querySelector(':scope > .round-star'),line=jump.querySelector('.round-line'),meta=jump.querySelector('.round-meta');
+            const r=b.getBoundingClientRect(),j=jump.getBoundingClientRect(),before=[star.getBoundingClientRect(),row.getBoundingClientRect(),line.getBoundingClientRect()].map(x=>[x.left,x.top,x.width,x.height].map(Math.round).join());
+            const hit=d.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+            b.hidden=true;const after=[star.getBoundingClientRect(),row.getBoundingClientRect(),line.getBoundingClientRect()].map(x=>[x.left,x.top,x.width,x.height].map(Math.round).join());b.hidden=false;
+            seen.push({px,glare,row:row.dataset.key.slice(0,12),ok:!b.hidden&&b.tagName==='BUTTON'&&b.textContent==='⋯'&&b.parentNode===row&&!jump.contains(b)&&Math.abs(r.right-j.right)<=1&&Math.abs(r.top-j.top)<=1&&
+              r.bottom<=line.getBoundingClientRect().top+1&&meta.getBoundingClientRect().right<=r.left+1&&hit===b&&before.join('|')===after.join('|')&&(desktop || r.width>=40&&r.height>=28),
+              size:[Math.round(r.width),Math.round(r.height)],metaGap:Math.round(r.left-meta.getBoundingClientRect().right)});
+          }
+        }
+        if(frameEl){delete d.documentElement.dataset.glare;frameEl.style.width='';await sleep(60);}
+        check(prefix+' G: each row\'s ⋯ sits over its jump\'s top right, a sibling of it, the press there its own; its time clear of it; the ☆, the row and its preview exactly as without it'+
+          (frameEl?' (390 and 375 px, ☀ glare off and on)':'')+' '+JSON.stringify(seen.filter(s=>!s.ok).concat(seen.slice(0,1))),seen.length>0&&seen.every(s=>s.ok));
+      });
+      await step('tap and hold',async()=>{
+        const row=reply(38),b=more(row);show(list,row);await sleep(150);
+        const p=centre(b);fire(p,'pointerdown',desktop?'mouse':'touch');await sleep(560);fire(p,'pointerup',desktop?'mouse':'touch');await sleep(30);
+        const held=!big()&&host.hidden&&!panel.hidden&&flashes()===0;
+        await sleep(520);tap(p,desktop?'mouse':'touch');await sleep(30);
+        check(prefix+' G: a hold on the ⋯ is never the row\'s hold (no whole reader, no jump); a tap opens its menu, the list open under it, nothing jumped',
+          held&&isOpen(b)&&!panel.hidden&&flashes()===0&&!big()&&b.getAttribute('aria-expanded')==='true'&&row.contains(panelOf(b)));
+      });
+      await step('actions per kind',async()=>{
+        const kinds=desktop?[['a starred reply with a note',reply(39),'Edit note|Remove star|Copy|⤢ Large view|Delete note'],['a starred message with no note',mine(39),'Add note|Remove star|Copy|⤢ Large view'],
+            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy|⤢ Large view']]:
+          [['a starred reply with a note',reply(39),'Edit note|Remove star|Copy|⤢ Large view|Delete note'],['a starred reply with no note',reply(36),'Add note|Remove star|Copy|⤢ Large view'],
+            ['an unstarred message keeping its note',mine(37),'Edit note|☆ Star|Copy|⤢ Large view|Delete note'],['a reply never starred',reply(33),'☆ Star|Copy|⤢ Large view']];
+        for(const [name,row,want] of kinds){
+          await open(row);const seen=labels(more(row)),p=panelOf(more(row)),menu=p.getBoundingClientRect(),view=w.innerWidth,heights=[...p.children].map(x=>Math.round(x.getBoundingClientRect().height));closeMenus();await sleep(10);
+          check(prefix+' G '+name+': '+want+' (the ★ list\'s own popover, inside the screen) '+JSON.stringify({seen,left:Math.round(menu.left),right:Math.round(menu.right),view,heights}),
+            seen===want&&p.classList.contains('opc-stars-menu')&&p.classList.contains('opc-item-menu')&&menu.left>=0&&menu.right<=view+0.5&&(desktop || heights.every(h=>h>=44)));
+        }
+      });
+      await step('Remove star and ☆ Star',async()=>{
+        const n=desktop?39:36,row=()=>(desktop?mine:reply)(n),item=(desktop?R[n].you:R[n].reply).star,posts=S.posts.length;
+        if(filter.getAttribute('aria-pressed')!=='true'){filter.click();await sleep(40);}
+        await pick(row(),'Remove star');await until(()=>!S.stars[item.key],prefix+' unstarred from the menu');await sleep(30);
+        const kept=!!row()&&row().querySelector('.round-star').textContent==='☆';
+        filter.click();await sleep(30);filter.click();await sleep(40);const dropped=!row();
+        filter.click();await sleep(40);
+        check(prefix+' G Remove star: no question (one conversation\'s view), the ☆\'s own unstar; under the ★ filter the row stays listed until the filter is toggled '+JSON.stringify({asked,kept,dropped}),
+          asked.length===0&&S.posts.length===posts+1&&S.posts.at(-1).key===item.key&&S.posts.at(-1).starred===false&&kept&&dropped);
+        await pick(row(),'☆ Star');await until(()=>S.stars[item.key],prefix+' starred again from the menu');await sleep(30);
+        check(prefix+' G ☆ Star: no question; the ☆\'s own star with the row\'s ref',asked.length===0&&S.posts.at(-1).starred===true&&S.posts.at(-1).ref===item.ref&&row().querySelector('.round-star').textContent==='★');
+      });
+      await step('Edit note and Add note',async()=>{
+        await pick(reply(39),'Edit note');
+        check(prefix+' G Edit note: the Edit Note window at once, on that note, over the list, no question',!!editor()&&editor().querySelector('textarea').value===api.noteOf(R[39].reply.star.key)&&!!api.noteOf(R[39].reply.star.key)&&!panel.hidden&&asked.length===0);
+        editor().querySelector('.opc-note-cancel').click();await sleep(20);
+        const row=desktop?mine(39):reply(36);await pick(row,'Add note');
+        check(prefix+' G Add note: the Edit Note window, empty, titled for that message, the list open under it',!!editor()&&editor().querySelector('textarea').value===''&&/^📝 Note · 💬/.test(editor().querySelector('.opc-note-title').textContent)&&!panel.hidden);
+      });
+      await step('Delete note',async()=>{
+        const row=()=>mine(37),key=R[37].you.star.key,posts=S.posts.length;answer=false;await pick(row(),'Delete note');
+        const declined=asked.at(-1)==='Delete this note?'&&S.posts.length===posts&&noteShown(row());
+        answer=true;await pick(row(),'Delete note');await until(()=>S.posts.length===posts+1,prefix+' the empty-text save');await sleep(40);
+        check(prefix+' G Delete note: always asked (Delete this note?); declined changes nothing, accepted saves empty text once and the row\'s note goes',
+          declined&&S.posts.at(-1).key===key&&S.posts.at(-1).note===''&&!noteShown(row())&&!panel.hidden);
+        answer=false;
+      });
+      await step('⤢ Large view',async()=>{
+        const at=list.scrollTop;await pick(reply(38),'⤢ Large view');await until(()=>big()?.querySelector('.opc-stars-reader'),prefix+' the large reader');
+        const shownWhole=big().querySelector('.opc-stars-reader').textContent.includes('answer names QHUADA')&&!host.hidden&&!panel.hidden&&flashes()===0;
+        big().querySelector('.opc-stars-expanded-close').click();await sleep(30);
+        check(prefix+' G ⤢ Large view: the row\'s own press-and-hold reader, the whole message over the list; Close returns to it as it was',shownWhole&&!big()&&host.hidden&&!panel.hidden);
+      });
+      await step('Copy',async()=>{
+        const before=copied.length;await pick(reply(33),'Copy');await until(()=>copied.length===before+1,prefix+' copied');
+        const plain=copied.at(-1);await pick(reply(39),'Copy');await until(()=>copied.length===before+2,prefix+' copied twice');const starred=copied.at(-1);
+        check(prefix+' G Copy: the ★ list\'s block for a Manager; a reply never starred a plain Message, a starred one ★ Starred, each with its key '+JSON.stringify({plain:plain.split('\n')[0],starred:starred.split('\n')[0]}),
+          plain.startsWith('**Message** · ')&&plain.includes('- Key: `'+R[33].reply.star.key+'`')&&!plain.includes('(starred')&&plain.includes('> '+word(33)+' answer.')&&
+          starred.startsWith('**★ Starred message** · ')&&starred.includes('- Key: `'+R[39].reply.star.key+'`'));
+      });
+      await step('Escape',async()=>{
+        const row=reply(33);await open(row);d.body.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await sleep(30);
+        check(prefix+' G: Escape closes only the menu (the list still open), the focus back on its ⋯',!isOpen(more(row))&&!panel.hidden&&d.activeElement===more(row));
+      });
+    }finally{w.confirm=realConfirm;}
+  };
   try {
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS,handleLinks]=await Promise.all([
+    const [html,css,marked,purify,markdown,defaults,core,app,reading,refineView,previews,records,seenLatest,highlighter,diffView,itemStars,noteEditor,noteCSS,handleLinks,glareCSS]=await Promise.all([
       'm.html','m.css','vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','refine-defaults.js','refine-core.js','m.js','tool-reading.js','refine-view.js',
       '../../chrome-extension/codenomad-session-watcher/tool-preview-core.js','../../chrome-extension/codenomad-session-watcher/tool-record-text.js','seen-latest.js',
-      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css','handle-links.js'].map(read));
+      'vendor/highlight.min.js','diff-view.js','item-stars.js','note-editor.js','note-editor.css','handle-links.js','glare.css'].map(read));
     // ================================================================ the phone (/m)
     const PS=store(),ua='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const A={source:'host',role:'Manager',uuid:ua,executionId:'cc-'+ua,generation:1,targetRef:'target-'+ua,sessionRef:'session-'+ua,
@@ -221,7 +325,7 @@
       };
     `;
     const frame=document.getElementById('phone');
-    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+'</style></head>')
+    frame.srcdoc=html.replace(/<link[^>]+>/g,'').replace('</head>',()=>'<style>'+css+noteCSS+glareCSS+'</style></head>')
       .replace(/  <script src="[^"]+"><\/script>/g,'').replace('</body>',()=>[mock,marked,purify,markdown,records,previews,reading,highlighter,diffView,defaults,core,refineView,noteEditor,itemStars,seenLatest,app+'\nfixture.api=phoneManager;',handleLinks].map(x=>'<script>'+safe(x)+'<\/script>').join('')+'</body>');
     await new Promise(r=>frame.onload=r);
     const w=frame.contentWindow,d=w.document,api=phoneFixture.api,el=id=>d.getElementById('m-'+id),conv=el('conversation'),pill=el('latest'),sheet=el('rounds'),list=el('rounds-list');
@@ -394,6 +498,14 @@
     show(list,li('P34'));await sleep(150);const pm=pointOf(li('P34'));fire(pm,'pointerdown','touch');fire({x:pm.x,y:pm.y+20},'pointermove','touch');await sleep(520);fire({x:pm.x,y:pm.y+20},'pointerup','touch');await sleep(20);
     check('phone C: a finger that moves past 10 px (a scroll) opens nothing',!big()&&el('stars').hidden&&!sheet.hidden);
     });
+    await piece('phone G',async()=>{
+      for(const n of el('messages').querySelectorAll('.m-flash'))n.classList.remove('m-flash');
+      d.querySelector('.opc-note-editor .opc-note-cancel')?.click();if(w.opcItemStars.readerOpen())w.opcItemStars.closeReader();
+      if(sheet.hidden)pill.click();await until(()=>!sheet.hidden&&li('P38')&&replies().length===40,'the sheet for G');await sleep(40);
+      const pad=n=>String(n).padStart(2,'0');
+      await reviewRowMenus({w,frameEl:frame,S:PS,R:PR,list,panel:sheet,host:el('stars'),filter:el('rounds-starred'),reply:n=>li('P'+pad(n)),mine:n=>mine('P'+pad(n)),
+        copied:phoneFixture.copied,prefix:'phone',tap,fire,flashes});
+    });
     await piece('phone D',()=>reviewWholeNotes({w,S:PS,R:PR,list,panel:sheet,host:el('stars'),filter:el('rounds-starred'),row:()=>li('P34'),conversationRow:()=>rowOf('P34 answer'),prefix:'phone'}));
     if(!sheet.hidden)el('rounds-close').click();await sleep(30);
     check('phone: no uncaught errors, inert transports ['+phoneFixture.errors.join('; ')+']',phoneFixture.errors.length===0);
@@ -531,6 +643,14 @@
       dnoteText(dbig().querySelector('.opc-whole-note'))==='early note'&&dbig().querySelector('.opc-whole-star').textContent==='★');
     dbig().querySelector('.opc-stars-expanded-close').click();await sleep(20);
     check('desktop C: Close returns to the rounds panel as it was',!dbig()&&de('item-stars').hidden&&!dpanel.hidden);
+    });
+    await piece('desktop G',async()=>{
+      for(const n of de('history-events').querySelectorAll('.reveal-flash'))n.classList.remove('reveal-flash');
+      dd.querySelector('.opc-note-editor .opc-note-cancel')?.click();if(dw.opcItemStars.readerOpen())dw.opcItemStars.closeReader();
+      if(dpanel.hidden)badge.click();await until(()=>!dpanel.hidden&&dli('D38')&&dreplies().length===40,'the desktop panel for G');await sleep(40);
+      const pad=n=>String(n).padStart(2,'0');
+      await reviewRowMenus({w:dw,S:DS,R:DR,list:dlist,panel:dpanel,host:de('item-stars'),filter:de('history-rounds-starred'),reply:n=>dli('D'+pad(n)),mine:n=>dmine('D'+pad(n)),
+        copied:deskFixture.copied,prefix:'desktop',desktop:true,tap:dp.tap,fire:dp.fire,flashes:()=>de('history-events').querySelectorAll('.reveal-flash').length});
     });
     await piece('desktop D',()=>reviewWholeNotes({w:dw,S:DS,R:DR,list:dlist,panel:dpanel,host:de('item-stars'),filter:de('history-rounds-starred'),row:()=>dli('D34'),conversationRow:()=>drow('D34 answer'),prefix:'desktop',desktop:true}));
     // F: the panel is sized by the pane, not a fixed box: at a very wide column and at the 190 px a dragged column reaches it fills

@@ -2441,6 +2441,14 @@ program ★ and trimming: a starred item never keeps its program or conversation
   bar) and in an opened tool's top row beside Wrap and Refresh. A row still streaming, thinking, notices and an old pane
   server show none. Gold ★ once starred; a second tap unstars. With the keyboard up a ☆ tap keeps the keyboard and the
   keyboard shell's press hold, like the composer's buttons. The desktop ☆ placements are documented with the viewer.
+  **The entry's ⋯** (`item-stars.js` `itemMenu`), desktop only, shown with the ☆: just after it at the right end of a
+  message's label and of each tool line (24 px, on hover as the ☆, one column). The phone's message head has no room for it
+  (with a dated time, 📝 ☆ ● ↩ 🔊 ⧉ already about fill 390 px), so `/m`'s conversation has none yet. It opens the ★ list's own menu (`entryMenu`, `menuControls`,
+  the same handlers) for that item: **Edit note** (**Add note** where a note can be saved: starred, or keeping its note),
+  **Remove star** or **☆ Star** (the ☆'s own toggle, never asked: one conversation's view), **↩ Reply** (the row's own ↩),
+  **Copy** (the ★ list's block; an item never starred is a plain *Message* or *Tool call*) and, with a note, **Delete note**
+  (always asked). No ⤢ Large view: the entry is on screen whole. Nothing moves (no head, bar or label grows); its tap never
+  opens a bar, Inspects or selects text; Escape closes only it. The same ⋯ is on every rounds-list row (below).
 - **A note where the item is.** A starred or unstarred (retained) item's note also shows on its own row in the
   conversation, desktop and `/m`, live and 📦 History (`item-stars.js` `noteLine`): under a message's head, and on a tool
   bar (under the desktop bar, outside its Inspect target; last in the phone bar's summary, so it shows while the bar is
@@ -2495,7 +2503,8 @@ program ★ and trimming: a starred item never keeps its program or conversation
   and its text selection are not part of it) holds what needs no opening: **Edit note** (or **Add note**: the Edit Note
   window at once), **Remove star** (**☆ Star again** on an unstarred entry), **↩ Reply**, **Copy**, **⤢ Large view**
   (the saved copy in the large reader, read first if need be; the entry stays closed) and, with a note, **Delete note**.
-  They are the bottom row's own actions (one handler each). Remove star asks first unless the list shows This
+  They are the bottom row's own actions (one handler each), and the same menu is every conversation entry's and rounds-list
+  row's ⋯ (`itemMenu`, above and below). Remove star asks first unless the list shows This
   conversation (This program and All ask, naming the entry; `unstarAsked`), then behaves as ★ Unstar; Delete note always
   asks **Delete this note?**. The bottom row's ★ Unstar still never asks. This is the item's time in its conversation, in every list mode, not when it was starred
   or its note changed; if that time was not recorded, the star's date/time says **(starred)** instead (neither known:
@@ -3979,7 +3988,10 @@ the conversation): your message's row stars your message, a reply row the round'
 sheet's head a **★** filter listing only individually starred rows, never their unstarred question or reply,
 except that an unread round always stays listed (open threads: the filter, remembered until the page reloads, never
 hides what the pill counts); a row unstarred while it is open stays listed until the filter is toggled or the sheet reopened; with no store,
-neither shows. In History these are the same native-id item stars and
+neither shows. Each row with a ☆ also has its **⋯** (`item-stars.js` `itemMenu`, both devices) over its jump's top right, in
+room its head keeps (nothing moves): a sibling of the jump, so its tap never jumps and a hold on it is never the row's hold.
+It opens the ★ list's own menu for that row's item, as a conversation entry's ⋯ (☆ Star / Remove star its ☆'s toggle, never
+asked; Delete note asked), with **⤢ Large view** being this row's own press-and-hold reader; Escape closes only the menu. In History these are the same native-id item stars and
 the same `/api/item-stars` store as the messages' own ☆, with no new round key or migration. **Notes:** each row with a
 starrable item shows that item's note under it exactly as the conversation shows it under the item (`item-stars.js`
 `noteLine`: yellow, whole, Markdown, a link opening in a new tab; a retained note on an unstarred item too) with its
@@ -4912,7 +4924,12 @@ unchanged; the desktop row focused). Every piece fails on the code before it (A:
 `data-opc-no-handles`; B and C: A's code). E (each device): the yellow 📝 notes badge left of the grey "Rounds" pill on
 its line, in the notes' yellow, the pill at least 15 px: on a middle round "📝 ↑1 ↓2" (a reply above the loaded rows, a
 message and a reply below), the reply on screen counted ● with the rest by where their rows are, a note saved on a message
-counted at once and gone with it (phone), and a tap showing the ★ Starred pane or tab at This conversation.
+counted at once and gone with it (phone), and a tap showing the ★ Starred pane or tab at This conversation. G (each
+device): each row's ⋯ over its jump's top right, hit there, the ☆, row and preview as without it, the time clear of it (390
+and 375 px, ☀ glare); a hold on it never the row's hold; its actions per kind; Remove star and ☆ Star unasked, kept listed
+under the ★ filter until it is toggled; Delete note asked; ⤢ Large view the row's hold reader; Copy; Escape closing only it.
+`conversation-notes` and `desktop-item-stars` check the desktop conversation's ⋯ the same way (after the ☆, one column,
+no label or line taller, per kind, ↩ Reply the label's own, a tool line's never Inspecting).
 `marks.test.cjs` (node, offline) checks the marks client and the rounds engine's read state, `peek` by session key (the
 watched rule, `rev`, a server without `session=`), and that `unread` counts exactly the pill's total for the same rows and
 marks, live and History; the notes badge's counts (`noted`: rows above, across, on and below the screen, a message spread

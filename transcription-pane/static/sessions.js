@@ -5413,6 +5413,7 @@
       // ☆ the row's own server-stamped star (none while it streams, on a receipt, a flag or thinking alone): repainted
       // here because a row gains its star, and fresh refs, in place.
       row.starData=!result && event.star?event.star:null;if(row.star)globalThis.opcItemStars?.paint?.(row.star,row.starData);
+      if(row.more)globalThis.opcItemStars?.paint?.(row.more,row.starData);
       if(row.note)globalThis.opcItemStars?.paintNote?.(row.note);
       if(row.addNote)globalThis.opcItemStars?.paintNote?.(row.addNote);
       paintReply(row);
@@ -5466,19 +5467,25 @@
           // (call.line); without item-stars.js the bar stands alone, as it always did.
           // 📝 between the bar and its ☆ while the call is starred with no note yet (item-stars.js noteButton); before them ↩, a reply to this
           // call (reply.js, in the editor page around this frame), on hover as the ☆ is, gold while it has a reply waiting, no star needed (paintCallReply).
-          const starNode=globalThis.opcItemStars?.button?.(()=>made.star,'opc-star tool-star'),noteHint=()=>({kind:'call',tool:made.name,status:made.status});
+          const starNode=globalThis.opcItemStars?.button?.(()=>made.star,'opc-star tool-star');
+          const noteHint=()=>({kind:'call',tool:made.name,status:made.status,time:made.startMs?made.startMs/1000:row.speakEvent?.time ?? null,excerpt:button.children[1]?.textContent || ''});
           if(starNode){made.starNode=starNode;made.addNote=globalThis.opcItemStars?.noteButton?.(()=>made.star,noteHint,'opc-item-note-add tool-note-add') || null;
             made.reply=replyView()?element('span','↩','tool-reply'):null;
+            // ↩ to this call: the bar line's ↩ and its ⋯'s ↩ Reply, one handler.
+            const replyToCall=()=>{if(made.star)replyView()?.open({star:made.star,who:'call',tool:made.name || '',speaker:row.role.textContent,
+              time:made.startMs?made.startMs/1000:row.speakEvent?.time ?? null,title:state.session?.title || '',text:'',excerpt:button.children[1]?.textContent || ''});};
             if(made.reply){made.reply.title='Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call';made.reply.setAttribute('aria-label','Reply to this tool call');
-              made.reply.hidden=true;pressable(made.reply,()=>{if(made.star)replyView()?.open({star:made.star,who:'call',tool:made.name || '',speaker:row.role.textContent,
-                time:made.startMs?made.startMs/1000:row.speakEvent?.time ?? null,title:state.session?.title || '',text:'',excerpt:button.children[1]?.textContent || ''});});}
-            made.line=element('div',undefined,'tool-line');made.line.append(button,...(made.reply?[made.reply]:[]),...(made.addNote?[made.addNote]:[]),starNode);}
+              made.reply.hidden=true;pressable(made.reply,replyToCall);}
+            // ⋯ this call's actions (item-stars.js itemMenu: the ★ list's own menu), after its ☆ at the line's right end, on hover as the ☆.
+            made.more=globalThis.opcItemStars?.itemMenu?.(()=>made.star,noteHint,{className:'tool-more',reply:made.reply?replyToCall:null}) || null;
+            made.line=element('div',undefined,'tool-line');made.line.append(button,...(made.reply?[made.reply]:[]),...(made.addNote?[made.addNote]:[]),starNode,...(made.more?[made.more]:[]));}
           // The call's note on its own line under the bar, outside the Inspect target (a starred or retained call's).
           made.note=globalThis.opcItemStars?.noteLine?.(()=>made.star,noteHint,'tool-note') || null;
         }
         const button=call.node;Object.assign(call,{key,id:c.id,block:c.block,callRef:c.callRef,name:c.name,status:c.status,
           startMs:Number.isFinite(c.time)&&c.time>0?c.time*1000:null,endMs:Number.isFinite(c.resultTime)?c.resultTime*1000:null,star:c.star || null});
         if(call.starNode)globalThis.opcItemStars?.paint?.(call.starNode,call.star);
+        if(call.more)globalThis.opcItemStars?.paint?.(call.more,call.star);
         if(call.note)globalThis.opcItemStars?.paintNote?.(call.note);
         if(call.addNote)globalThis.opcItemStars?.paintNote?.(call.addNote);
         paintCallReply(call);
@@ -5652,7 +5659,7 @@
     //   id=opc-pane@desktopMakeRow,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd); that ↩ has a twin there too, an assistant message's ↩ at the end of the reply just left of the ● or alone where that round has no circle, opening the same view (openRowReply) and gold while a reply waits (paintReply)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it, and gives each tool bar a line of its own: the bar, ↩ (a reply to that call, who call with its tool's name and the bar's preview; shown on hover while the call has a stamped star, gold while a reply waits: paintCallReply), its 📝 and its ☆. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
+    //   comment=One conversation block's shell: its label row (role, model, ↩ reply on hover where the page around this frame has reply.js, 🔊, ⧉, date, then the ☆ at the far right, item-stars.js's own toggle for the row's server-stamped star; hidden while the row has none, shown on hover, a lit ★ always; after it the entry's ⋯, item-stars.js itemMenu (the ★ list's own menu for the item, shown with the ☆ and on hover as it, its ↩ Reply this label's openRowReply), as each tool bar's line ends in its own ⋯ after its ☆ (↩ Reply the line's replyToCall); just before it the 📝 of item-stars.js noteButton, shown only while the message is starred with no note yet, one click to the Edit Note window; before that, on a Manager conversation's finished reply, its round's read dot: ● red while unread, ○ on hover while read, one click toggling it (paintRead), its twin made here for the reply's bottom right (placeReadEnd); that ↩ has a twin there too, an assistant message's ↩ at the end of the reply just left of the ● or alone where that round has no circle, opening the same view (openRowReply) and gold while a reply waits (paintReply)), the message's note line under it (item-stars.js noteLine: shown only while that star has a note, starred or retained; ✎ edits it), its prose; updateRow fills and repaints it, and gives each tool bar a line of its own: the bar, ↩ (a reply to that call, who call with its tool's name and the bar's preview; shown on hover while the call has a stamped star, gold while a reply waits: paintCallReply), its 📝 and its ☆. No ☆, 📝 or note line when item-stars.js is absent; no dot without marks.js.,
     // ]
     // The reply view lives in the page around this frame, beside the text box it covers; none there, no ↩.
     function replyView(){try{return globalThis.parent!==globalThis && globalThis.parent?.opcReply?.open?globalThis.parent.opcReply:null;}catch(_){return null;}}
@@ -5683,7 +5690,7 @@
       row.label.append(row.role,row.model,...(row.reply?[row.reply]:[]),row.speak,row.copy,row.meta);
       // ☆ after the date, at the far right where every tool bar's ☆ also sits: one column of stars down the conversation;
       // 📝 just before it while the message is starred with no note yet, so the ★ never moves.
-      const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant',text:row.copySource || ''});
+      const noteHint=()=>({kind:'message',role:row.speakEvent?.kind==='user'?'user':'assistant',text:row.copySource || '',time:row.speakEvent?.time ?? null});
       row.star=globalThis.opcItemStars?.button?.(()=>row.starData,'opc-star event-star') || null;
       row.addNote=row.star && globalThis.opcItemStars?.noteButton?.(()=>row.starData,noteHint,'opc-item-note-add event-note-add') || null;
       // ● read/unread on a Manager's finished reply (paintRead), just before 📝/☆ so the ★ column never moves; its twin at
@@ -5701,7 +5708,10 @@
       // One room ends the reply's last line of text, holding both bottom controls: ↩ left, ● right.
       row.readRoom=(row.readEnd || row.replyEnd)?element('span',undefined,'event-read-room'):null;
       if(row.readRoom)row.readRoom.append(...(row.replyEnd?[row.replyEnd]:[]),...(row.readEnd?[row.readEnd]:[]));
-      if(row.star)row.label.append(...(row.read?[row.read]:[]),...(row.addNote?[row.addNote]:[]),row.star);
+      // ⋯ this message's actions (item-stars.js itemMenu: the ★ list's own menu), after the ☆ at the label's upper right, on
+      // hover as the ☆; its ↩ Reply is the label's own (openRowReply).
+      row.more=row.star && globalThis.opcItemStars?.itemMenu?.(()=>row.starData,noteHint,{className:'event-more',reply:row.reply?()=>openRowReply(row):null}) || null;
+      if(row.star)row.label.append(...(row.read?[row.read]:[]),...(row.addNote?[row.addNote]:[]),row.star,...(row.more?[row.more]:[]));
       // The message's note, under its label (thinking blocks go in before the prose, so after it).
       row.note=globalThis.opcItemStars?.noteLine?.(()=>row.starData,noteHint,'event-note') || null;
       row.node.append(row.label,...(row.note?[row.note]:[]),row.prose);updateRow(row,event,epoch);return row;

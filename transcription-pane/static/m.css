@@ -220,8 +220,7 @@ body[data-maximized="draft"] #m-composer.m-maximized-panel #m-rounds-pill { disp
 .m-star.opc-starred { color: #ffd75e; }
 .m-head .m-star { margin: -5px -8px -5px 0; }
 .m-tool-sizes .m-star { align-self: center; margin: -7px -6px -7px 0; padding: 3px 9px; font-size: 16px; }
-.m-tool-top .m-star { padding: 3px 10px; font-size: 16px; }
-/* 📝 add a note (item-stars.js noteButton): just before the ☆ of a starred message or call with no note yet, so the ☆
+.m-tool-top .m-star { padding: 3px 10px; font-size: 16px; }/* 📝 add a note (item-stars.js noteButton): just before the ☆ of a starred message or call with no note yet, so the ☆
    never moves under the thumb; thumb-sized and lent its height like the ☆; one tap opens the Edit Note window. */
 .m-note-add { padding: 4px 8px; font-size: 16px; line-height: 1.25; border-color: transparent; background: transparent; opacity: .8; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .m-head .m-note-add { margin: -5px -6px -5px 0; }
@@ -683,13 +682,19 @@ body.m-tune-open { overflow: hidden; }
 #m-rounds-list > li > .round-star { grid-column: 3; grid-row: 1; margin-left: 4px; }
 #m-rounds-list > li > .round-note { grid-column: 2 / span 2; grid-row: 2; margin: 3px 0 1px 8px; }
 #m-rounds-list > li > .round-note-add { grid-column: 3; grid-row: 2; margin: 2px 0 0 4px; min-height: 34px; padding: 0; font-size: 17px; border: 0; border-radius: 10px; background: #151a24; }
+/* The row's ⋯ (item-stars.js itemMenu: the ★ list's own entry menu for its item), over the jump's top right: a sibling,
+   never inside it (a press on it is never the row's hold or jump), in the room its head keeps (padding-right), so the
+   preview, the dot and the ☆ never move; 40 × 28 px, the head's line tall, over no preview text. */
+#m-rounds-list > li > .round-more { grid-column: 2; grid-row: 1; justify-self: end; align-self: start; z-index: 1; width: 40px; height: 28px; margin: 0; padding: 2px 0 0;
+  border: 0; border-radius: 0 10px 0 10px; background: transparent; color: var(--dim); font-size: 20px; line-height: 1; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+#m-rounds-list > li > .round-more:is(:active, [aria-expanded="true"]) { background: rgba(255,255,255,.1); color: #e4e8ef; }
 /* A press-and-hold on a row (seen-latest.js wireHold) turns off text selection and the iOS callout on it for that press only. */
 #m-rounds-list .round-jump[data-round-press] { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 /* Your message's row sits close above the reply row of its round. */
 #m-rounds-list > li[data-wake="you"] + li { margin-top: -3px; }
 #m-rounds-list .round-jump { display: block; flex: 1 1 0; min-width: 0; width: 100%; min-height: 48px; padding: 7px 10px 8px; text-align: left; font-size: 15px;
   border: 0; border-left: 4px solid var(--line); border-radius: 0 10px 10px 0; background: #151a24; }
-#m-rounds-list .round-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+#m-rounds-list .round-head { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding-right: 30px; }
 #m-rounds-list .round-wake { flex: 1; min-width: 0; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #m-rounds-list .round-meta { flex: none; font-size: 12.5px; color: var(--dim); font-variant-numeric: tabular-nums; }
 /* A row's preview (seen-latest.js fill): a short message whole (six lines at most), else its first three lines, a very
@@ -811,13 +816,17 @@ body.m-tune-open { overflow: hidden; }
 :is(#m-stars, #m-starred) .opc-stars-actions > button { flex: none; min-height: 44px; padding-inline: 8px; white-space: nowrap; }
 :is(#m-stars, #m-starred) .opc-stars-actions > :is(.opc-stars-more, .opc-stars-collapse) { min-width: 44px; padding-inline: 4px; font-size: 18px; }
 :is(#m-stars, #m-starred) .opc-stars-outgoing { font-size: .85em; }
-/* A native popover stays in its row but paints in the top layer, outside the scroller's clip. */
-:is(#m-stars, #m-starred) .opc-stars-menu { position: fixed; inset: auto; margin: 0; min-width: 160px; max-width: calc(100vw - 16px); padding: 4px;
+/* A native popover stays in its row but paints in the top layer, outside the scroller's clip. A conversation entry's or
+   rounds row's ⋯ menu (item-stars.js itemMenu, .opc-item-menu) is the same menu, looking the same in the row it mounts in. */
+:is(#m-stars, #m-starred) .opc-stars-menu, .opc-item-menu { position: fixed; inset: auto; margin: 0; min-width: 160px; max-width: calc(100vw - 16px); padding: 4px;
   border: 1px solid var(--control-border); border-radius: 10px; background: var(--control); color: inherit; box-shadow: 0 6px 24px #0009; }
-:is(#m-stars, #m-starred) .opc-stars-menu:popover-open { display: flex; flex-direction: column; gap: 4px; }
-:is(#m-stars, #m-starred) .opc-stars-menu button { min-height: 44px; padding: 8px 12px; border: 0; background: transparent; text-align: left; }
-:is(#m-stars, #m-starred) .opc-stars-menu button:active { background: #2d3a4f; }
-:is(#m-stars, #m-starred) .opc-stars-menu :is(.opc-stars-note-delete, .opc-stars-menu-delete) { color: #ffbdad; }
+.opc-item-menu { font: 400 16px/1.45 system-ui, -apple-system, sans-serif; letter-spacing: normal; overflow-wrap: normal; text-align: left; color: #e4e8ef;
+  -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+.opc-item-menu .opc-stars-action { font-size: 14px; border-radius: 8px; }
+:is(#m-stars, #m-starred) .opc-stars-menu:popover-open, .opc-item-menu:popover-open { display: flex; flex-direction: column; gap: 4px; }
+:is(#m-stars, #m-starred) .opc-stars-menu button, .opc-item-menu button { min-height: 44px; padding: 8px 12px; border: 0; background: transparent; text-align: left; }
+:is(#m-stars, #m-starred) .opc-stars-menu button:active, .opc-item-menu button:active { background: #2d3a4f; }
+:is(#m-stars, #m-starred) .opc-stars-menu :is(.opc-stars-note-delete, .opc-stars-menu-delete), .opc-item-menu .opc-stars-menu-delete { color: #ffbdad; }
 /* An opened entry: its saved copy's reader (item-stars.js savedReader, with the tool view's reading blocks above), the
    toggles on top (Readable · Pretty · Raw or Rendered · Source, Wrap, Copy, ⤢ Expand), then the entry's own buttons. */
 :is(#m-stars, #m-starred) .opc-stars-reading { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-top: 8px; }

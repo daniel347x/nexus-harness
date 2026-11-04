@@ -75,7 +75,7 @@
 :root[data-glare="on"] :is(#m-latest, #m-rounds-pill):not([data-unseen]) { color: #fff; border-color: #a3afc2; }
 :root[data-glare="on"] #m-notes { color: #fff4cf; border-color: #ffe27a; }
 :root[data-glare="on"] .m-viewer-role { font-size: 13px; }
-:root[data-glare="on"] .m-star:not(.opc-starred) { color: #e3e8ef; }
+:root[data-glare="on"] :is(.m-star:not(.opc-starred), #m-rounds-list .round-more) { color: #e3e8ef; }
 :root[data-glare="on"] :is(#m-stars, #m-starred) :is(.opc-stars-count, .opc-stars-when, .opc-stars-where, .opc-stars-saved-note) { font-size: 14.5px; color: #e3e8ef; }
 :root[data-glare="on"] :is(#m-stars, #m-starred) .opc-stars-heading .opc-stars-what { font-size: 14.5px; }
 :root[data-glare="on"] #m-starred .opc-stars-scope-name { font-size: 11.5px; color: #e3e8ef; }
