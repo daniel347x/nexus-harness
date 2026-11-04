@@ -1,4 +1,4 @@
-# Run with -Install once to register and start the per-user logon task.
+# Run with -Install once to register/start the per-user logon and minute-retry task.
 [CmdletBinding()]
 param([switch]$Install)
 
@@ -10,15 +10,21 @@ if ($Install) {
     $action = New-ScheduledTaskAction -Execute $powershell -Argument (
         '-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File "{0}"' -f $PSCommandPath
     )
-    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    # RestartOnFailure alone can leave an interrupted supervisor in Ready forever.
+    # Retrigger independently of its exit status; IgnoreNew leaves a live one alone.
+    $triggers = @(
+        New-ScheduledTaskTrigger -AtLogOn -User $user
+        New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+            -RepetitionInterval (New-TimeSpan -Minutes 1)
+    )
     $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
     $settings = New-ScheduledTaskSettingsSet -Hidden -StartWhenAvailable `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
         -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 999
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $triggers `
         -Principal $principal -Settings $settings -Description (
-            'Keeps the mealplan dashboard SSH forwards (8501/8503) connected while Dan is logged on.'
+            'Keeps the mealplan dashboard SSH forwards (8501/8503) connected while Dan is logged on; checks for a stopped supervisor every minute.'
         ) -Force -ErrorAction Stop | Out-Null
     Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
     Write-Output "Registered and started $taskName for $user."
@@ -44,7 +50,7 @@ function Write-TunnelLog([string]$Message) {
 #   id=opc@Start-MealplanTunnel,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Supervises both dashboard forwards with three-second retries and rotating logs; waits for occupied ports and owns its child SSH lifetime.,
+#   comment=Supervises both forwards with three-second SSH retries and rotating logs; owns its child lifetime; the installed task retriggers a stopped supervisor every minute.,
 # ]
 function Start-MealplanTunnel {
     <# Retry the dashboard tunnel; stopping this task also stops only its own SSH child. #>
