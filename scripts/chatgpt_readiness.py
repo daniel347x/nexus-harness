@@ -179,7 +179,9 @@ class ChatGptReadiness:
             session = self.call("POST", "/api/session", {
                 "id": sid, "title": "ChatGPT account readiness probe", "agent": "build",
                 "model": MODEL, "location": {"directory": self.directory},
-                "permissions": [{"permission": "*", "pattern": "*", "action": "deny"}],
+                # OpenCode 2's session rule shape is {action, resource, effect}; the 1.x
+                # {permission, pattern, action} shape is refused with HTTP 400.
+                "permissions": [{"action": "*", "resource": "*", "effect": "deny"}],
             }, timeout=self._remaining(deadline, stage))
             if not isinstance(session, dict) or session.get("id") != sid:
                 raise ReadinessError("OpenCode did not confirm the named probe session")
