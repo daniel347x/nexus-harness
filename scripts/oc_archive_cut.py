@@ -315,12 +315,13 @@ def close_evidence(rows, index, members, root_id=None):
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans maximal nonoverlapping closed subtrees at any depth using every handle-valued target live scope topology hard keeps history-only keep fallback and candidate-local FINAL or Result close lineages; reports every retained identity and diagnostic.,
+#   comment=Plans maximal closed subtrees using shared handle and wrapper diagnostics live scope topology hard keeps history-only fallback and local close lineages; unknown history versions warn rather than stopping the plan.,
 # ]
 def plan_cut(root, rows, interface, state, finished=False):
     """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
 
-    Multi-handle entries resolve every explicit or known bare target. There is
+    Multi-handle entries resolve or diagnose every identifier-shaped target,
+    including mnemonic continuations and explicit subtree wrappers. There is
     no global written-date retention and no title-based scope closure. With
     missing note/state evidence the affected candidate is retained and reported.
     --finished ignores frozen scope/writer rows, not fixtures or explicit keeps.
@@ -428,7 +429,7 @@ def plan_cut(root, rows, interface, state, finished=False):
             explicit = set()
             if isinstance(entry, str):
                 for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", entry):
-                    for token in handles(wrapper[1]):
+                    for token in handle_tokens(wrapper[1], index.ap):
                         explicit.update(index.candidates(token))
             scope_rows.append({"raw": entry, "primary_ids": primary_ids, "ids": resolved, "explicit_subtree_ids": sorted(explicit), "classifications": []})
         anchors = set(primaries) | set(finals)

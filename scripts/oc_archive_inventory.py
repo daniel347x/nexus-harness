@@ -37,9 +37,11 @@ def handle_tokens(value, known_cores=()):
     """Tokens in a handle-valued field, never a whole state's arbitrary prose.
 
     Bare entry-leading atoms use the shared >=3-base36 grammar (case-insensitive).
-    Subsequent bracket/UUID references, exact known AP cores in any case/position,
-    and identifier-shaped bare continuations are accepted too. Ordinary unknown
-    description words after an entry's handle are not turned into keep targets.
+    Subsequent bracket/UUID references and exact known AP cores in any case or
+    position are accepted too. Unknown mixed-alphanumeric or uppercase mnemonic
+    continuations are returned for diagnostics, not silently dropped. A compact
+    uppercase handle list also admits short cores; ordinary description words
+    after a handle are not mined into new targets. Wrappers use this same grammar.
     """
     if isinstance(value, dict):
         return [h for k in ("handle", "handles", "node_handle", "node") if k in value for h in handle_tokens(value[k], known_cores)]
@@ -48,15 +50,19 @@ def handle_tokens(value, known_cores=()):
     if not isinstance(value, str):
         return []  # source-aware YAML decoding restores numeric handle spellings
     found = [(m.start(), m.group()) for m in HANDLE_RE.finditer(value)]
+    compact = re.fullmatch(r"\s*[A-Z0-9]{3,}(?:[\s,;]+[A-Z0-9]{3,})*\s*", value) is not None
     for token in re.finditer(r"(?<![\w-])[a-z0-9]{3,}(?![\w-])", value, re.I):
         if any(start <= token.start() and token.end() <= start + len(text) for start, text in found):
             continue  # do not tokenize the interior of an explicit AP/UUID twice
         # Multiple bare handles may share an entry without commas. Exact known
-        # AP cores work at every position/case; unknown hash-like bare cores are
-        # still returned for a warning, not silently lost. Natural description
-        # words are not turned into new keep targets by a broad word regex.
+        # AP cores work at every position/case. Unknown canonical uppercase
+        # mnemonic cores are identifiers too, even with no digit. Description
+        # words ("Ledger", "explanatory prose", "U35 OPEN, Implementation") are
+        # not identifiers; a wholly compact uppercase list can name short cores.
         text = token.group()
-        if text.upper() in known_cores or len(text) >= 6 and re.search(r"[a-z]", text, re.I) and re.search(r"\d", text):
+        if (text.upper() in known_cores or
+                len(text) >= 6 and re.search(r"[a-z]", text, re.I) and (text.isupper() or re.search(r"\d", text)) or
+                compact and text.isupper()):
             found.append((token.start(), text))
     for segment in re.finditer(r"(?:^|[,;])\s*(?:subtree\(\s*)?([a-z0-9]{3,})(?=$|[\s,)])", value, re.I):
         # A later prose clause ('; Purpose [ap:...]') is not a bare handle.
@@ -64,6 +70,10 @@ def handle_tokens(value, known_cores=()):
         # case-insensitive just like the shared normalizer.
         if segment.start() == 0 or segment[1] == segment[1].upper():
             found.append((segment.start(1), segment[1]))
+    for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", value):
+        # Recurse only into the designated handle-valued wrapper, not prose.
+        for token in handle_tokens(wrapper[1], known_cores):
+            found.append((wrapper.start(1) + wrapper[1].index(token), token))
     return [h for _, h in sorted(set(found))]
 
 
@@ -162,10 +172,14 @@ def keep_history_records(note):
 #   id=oc-archive-cut@decode_cut_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Decodes live state and source-spelled handles; current valid keep-list wins otherwise Q3 referenced note-role history supplies only the newest written/version keep-list with diagnostics.,
+#   comment=Decodes live state and source-spelled handles; live keep-list wins otherwise referenced history supplies the newest written/version list; unparseable history versions warn and rank as unknown without stopping the run.,
 # ]
 def decode_cut_state(state, rows, state_note=None, finished=False):
-    """Return live state plus selected keep-list, never importing historical scopes."""
+    """Select a keep-list without historical scopes; unknown versions warn, not raise.
+
+    Written time ranks first. On a written-time tie an unknown version ranks below
+    every known integer; the stable origin string breaks remaining ties.
+    """
     warnings = []
     if state_note is not None:
         state = decode_record(state_note, "conductor_state")
@@ -202,10 +216,14 @@ def decode_cut_state(state, rows, state_note=None, finished=False):
                     origin = f"{record.get('id') or record['uuid']}:{record_key}:{key}"
                     candidate = valid_keep(value, origin)
                     if candidate is not None:
-                        suffix = int(key.rsplit("_", 1)[1]) if re.search(r"_\d+$", key) else int(historical.get("version") or 0)
-                        histories.append((unix_time(candidate["written"]), suffix, origin, candidate))
+                        try:
+                            suffix = int(key.rsplit("_", 1)[1]) if re.search(r"_\d+$", key) else int(historical.get("version") or 0)
+                        except (ValueError, TypeError, OverflowError):
+                            suffix = None
+                            warnings.append(f"keep_writable_malformed: {origin}: unknown version {historical.get('version')!r}")
+                        histories.append((unix_time(candidate["written"]), suffix is not None, suffix or 0, origin, candidate))
         if histories:
-            _, _, source, keep = max(histories, key=lambda r: r[:3])
+            _, _, _, source, keep = max(histories, key=lambda r: r[:4])
         else:
             warnings.append("keep_writable_missing: no valid live or referenced ConductorState history list")
     if keep is None and finished:
