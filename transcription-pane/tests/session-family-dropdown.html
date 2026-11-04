@@ -3,7 +3,7 @@
 <iframe id="pane"></iframe><pre id="results">running…</pre>
 <script>
 (async()=>{
-  const checks=[],timings=[],record=(name,ok,detail)=>{checks.push({name,passed:!!ok,...(detail?{detail}:{})});return !!ok;};
+  const checks=[],timings=[],observations={},record=(name,ok,detail)=>{checks.push({name,passed:!!ok,...(detail?{detail}:{})});return !!ok;};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms)),frames=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>requestAnimationFrame(r));};
   const until=async(test,what)=>{for(const end=Date.now()+4000;Date.now()<end;await sleep(15))if(test())return;throw Error(what+' did not settle');};
   let serial=0;
@@ -25,17 +25,18 @@
     const oa=oc('ses_manager227a','Manager-Session-227-a'),older=oc('ses_manager225a','Manager-Session-225-a');
     const worker=cc(4,'Lead seat · independent work','d',{role:'worker',displayRole:'worker',capabilities:{}}),conductor=cc(5,'Conductor · program','e',{role:'Conductor',displayRole:'conductor',capabilities:{}});
     const solo=cc(6,'A named Manager','f'),claude=[a,b,worker,conductor,solo],openCode=[oa,older];
+    let remediation=null;
     window.inert={requests:[],opens:[],channels:[],stores:{editor:new Map(),viewer:new Map()},errors:[],familyRelease:null};
     // 660 stored rows, a realistic Manager-sized transcript, with the same newest 80-row first page on every switch.
     const events=r=>Array.from({length:660},(_,n)=>({seq:n,recordRef:'r'+n,uuid:'uuid-'+n,kind:n%3===0?'user':'assistant',status:'stored',text:'conversation '+(r.id||r.uuid)+' · row '+n+'\n\n'+'A line of conversation. '.repeat(15),calls:[]})).slice(-80);
     inert.transport=async(url,opts={})=>{
-      const u=new URL(url,'http://inert'),q=u.searchParams,path=u.pathname;inert.requests.push({path,method:opts.method||'GET'});let d;
+      const u=new URL(url,'http://inert'),q=u.searchParams,path=u.pathname;inert.requests.push({path,query:u.search,method:opts.method||'GET'});let d;
       if(path==='/api/claude/sessions'){
-        if(q.get('role')==='Manager')await new Promise(r=>inert.familyRelease=r);
-        d=env({sessions:q.get('role')==='Manager'?[a,b,old,solo]:claude,status:'complete',hasMore:false});
+        if(q.get('role')==='Manager'&&!remediation)await new Promise(r=>inert.familyRelease=r);
+        d=env({sessions:q.get('role')==='Manager'?(remediation?.family||[a,b,old,solo]):[...claude,...(q.get('native')==='0'?[]:remediation?.native||[])],status:'complete',hasMore:false});
       }else if(path==='/api/opencode/programs')d={schemaVersion:1,backend:'opencode',status:'complete',sessions:openCode,observedAt:now};
       else if(path==='/api/claude/events'||path==='/api/claude/target'){
-        const r=[...claude,old].find(r=>r.targetRef===q.get('targetRef')||r.sessionRef===q.get('sessionRef'))||a;
+        const r=[...claude,old,...(remediation?.native||[])].find(r=>r.targetRef===q.get('targetRef')||r.sessionRef===q.get('sessionRef'))||a;
         if(path.endsWith('/events'))await sleep(20);
         d=env({...r,events:events(r),branches:[],traces:[],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('z'),target:r,targetInfo:r});
       }else if(path==='/api/opencode/events'){
@@ -75,8 +76,9 @@
     const inner=d.getElementById('claude-sessions-frame');
     inner.srcdoc=historyHTML.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+css+'</style></head>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>scripts([mock('viewer',true),shared,preview,order,historyJS
-        .replace('function openManagerRow(row) {','function openManagerRow(row) { top.inert.opens.push(row.id||row.uuid);')
-        .replace('function activity(now=Date.now()) {','function activity(now=Date.now()) { fixture.ticks++;')
+         .replace('function openManagerRow(row) {','function openManagerRow(row) { top.inert.opens.push(row.id||row.uuid);')
+         .replace('function activity(now=Date.now()) {','function activity(now=Date.now()) { fixture.ticks++;')
+         .replace('const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));','fixture.familyIdentities=rows.map(identityOf);const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));')
         .replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
     await new Promise(r=>inner.onload=r);
     const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api,state=api.state;
@@ -147,9 +149,55 @@
     await api.browse(solo);await frames();
     record('an unnumbered single-member Manager uses the same identity fallback',hasControl()&&labels()===solo.title&&entries().length===1);
     record('all transport is read-only; no source errors',inert.requests.every(r=>r.method==='GET')&&inert.errors.length===0,inert.errors);
+    // Remediation phase only: none of the preceding 25 records sees native rows or stale summaries.
+    const twin={...a,source:'wsl-history',role:'history',displayRole:'manager',roleSource:'host-twin',hostTwin:true,
+      title:'Native history boundary · '+a.title,sessionLabel:a.sessionLabel,sessionRef:ref('t'),
+      capabilities:{history:true,nativeInput:false,controls:false,reconnect:false}};
+    for(const key of ['executionId','targetRef','generation'])delete twin[key];
+    remediation={native:[twin],family:[a,b,old,solo]};
+    await api.list(true);await api.browse(state.inventory.find(r=>r.executionId===b.executionId));await frames();
+    // Read Programs' rendered identities/labels/order, not a second copy of its projection.
+    const programsFamily=()=>[...hd.querySelectorAll('#sessions-pinned .session-item')].flatMap(item=>{
+      const label=item.querySelector('.name-text')?.textContent;if(![a.title,oa.title,b.title].includes(label))return [];
+      const key=item.querySelector('.session-open').dataset.anchor;
+      return [{identity:key.startsWith('s:')?(item.classList.contains('oc-item')?'opencode:':'host:')+key.slice(2):key.slice(2),label}];
+    });
+    const menuFamily=()=>entries().map((node,i)=>({identity:hw.fixture.familyIdentities[i],label:node.textContent}));
+    const hostItem=[...hd.querySelectorAll('#sessions-pinned .session-item')].find(item=>item.querySelector('.name-text')?.textContent===a.title);
+    const twinLink=hostItem?.querySelector('.session-twin');
+    twinLink?.click();await until(()=>state.session?.sessionRef===twin.sessionRef,'Programs native-transcript link');await frames();
+    observations.nativeView={source:state.session.source,checked:entries().filter(n=>n.getAttribute('aria-checked')==='true').length,entries:menuFamily()};
+    await api.browse(state.inventory.find(r=>r.executionId===b.executionId));await frames();
+    observations.loadedTwin={menu:menuFamily(),programs:programsFamily(),nativeLinks:hd.querySelectorAll('#sessions-pinned .session-twin').length};
+    record('loaded native twin: menu identities, labels and order equal Programs; native transcript is only a link',
+      !!twinLink&&state.nativeHistoryLoaded&&state.inventory.some(r=>r.hostTwin)&&JSON.stringify(menuFamily())===JSON.stringify(programsFamily())&&
+      observations.nativeView.checked===0&&observations.nativeView.entries.every(r=>!r.identity.startsWith('native:')),observations.loadedTwin);
+    // At the unfixed base there are two primary-labelled entries. Exercise BOTH without letting the first failure skip the second.
+    const copies=entries().filter(n=>n.textContent===a.title).length,choices=[];
+    for(let i=0;i<copies;i++){
+      await api.browse(state.inventory.find(r=>r.executionId===b.executionId));await until(()=>editor.state.claudeTarget?.uuid===b.uuid,'starting target 227-b');await frames();
+      await press(name);await frames();await press(entries().filter(n=>n.textContent===a.title)[i]);
+      await until(()=>state.session?.uuid===a.uuid&&!state.loading,'chosen primary page');await sleep(1700);await frames();
+      choices.push({source:state.session.source,executionId:state.session.executionId,target:editor.state.claudeTarget?.executionId,targetUuid:editor.state.claudeTarget?.uuid});
+    }
+    observations.primaryChoices=choices;
+    record('loaded native twin: every primary-labelled choice from 227-b opens the host and targets 227',copies>0&&choices.every(c=>c.source==='host'&&c.executionId===a.executionId&&c.target===a.executionId&&c.targetUuid===a.uuid),choices);
+    // Let the existing ten-second cache expire, then trigger its real list cadence. No direct cache/state invalidation.
+    const stale={...a,sessionRef:a.sessionRef,targetRef:a.targetRef,generation:a.generation};
+    Object.assign(a,{sessionRef:ref('j'),targetRef:ref('J'),generation:2});
+    remediation.family=[stale,b,old,solo];
+    await until(()=>!state.familyLoad,'prior family read');await sleep(Math.max(0,10020-(Date.now()-(state.familyRead?.at||0))));
+    await api.list();await until(()=>!state.familyLoad&&state.managerFamilyRows.claude.some(r=>r.executionId===a.executionId&&r.sessionRef===stale.sessionRef),'stale family summary');
+    const fresh=state.inventory.find(r=>r.executionId===a.executionId);
+    await api.browse(state.inventory.find(r=>r.executionId===b.executionId));await frames();
+    const firstRequest=inert.requests.length;await press(name);await frames();await press(entries().find(n=>n.textContent===a.title));
+    const opened=state.session,firstEvents=inert.requests.slice(firstRequest).find(r=>r.path==='/api/claude/events');
+    observations.staleSummary={inventoryRef:fresh.sessionRef,summaryRef:state.managerFamilyRows.claude.find(r=>r.executionId===a.executionId).sessionRef,openedRef:opened.sessionRef,firstQuery:firstEvents?.query};
+    record('stale summary: the choice opens Programs inventory object and its first event read uses the fresh handles',
+      fresh.sessionRef!==stale.sessionRef&&opened===fresh&&new URLSearchParams(firstEvents?.query).get('sessionRef')===fresh.sessionRef&&opened.targetRef===fresh.targetRef&&opened.generation===fresh.generation,observations.staleSummary);
     window.fixtureTimings=timings;
   }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});}
-  const result={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings};
+  const result={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings,observations};
   document.getElementById('results').textContent=JSON.stringify(result,null,2);document.body.dataset.testPassed=String(result.failed===0);
 })();
 </script>

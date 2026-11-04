@@ -1566,12 +1566,20 @@
       const parse=globalThis.opcManagerOrder?.parse,a=parse?.(...managerNames(row)),b=parse?.(...managerNames(selected));
       return a && b?a.index===b.index:identityOf(row)===identityOf(selected);
     }
+    function inventoryCreated(row) { return typeof row.createdAt==='number' && Number.isFinite(row.createdAt)?row.createdAt:0; }
+    function compareClaudeInventoryRows(a,b) { return Number(writable(b))-Number(writable(a)) || inventoryCreated(b)-inventoryCreated(a); }
+    // In Programs' inventory order, the first non-host primary sharing a host UUID is its native transcript.
+    function hostTranscriptTwins(primaries) {
+      const hostUuids=new Set(primaries.filter(r=>r.source==='host' && r.uuid).map(r=>r.uuid)),twins=new Map();
+      for(const row of primaries)if(row.source!=='host' && row.uuid && hostUuids.has(row.uuid) && !twins.has(row.uuid))twins.set(row.uuid,row);
+      return twins;
+    }
     let managerFamilyPressOpen=false;
     // @beacon[
     //   id=opc-pane@paintManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop name drop-down for the viewed Manager: Programs' sameManagerFamily with an explicit viewed row, its existing summary union deduped by identityOf and ordered by opcManagerOrder. A mounted popover changes entries only when identities or names change; every choice calls openManagerRow. No reads, pane changes or phone control.,
+    //   comment=Desktop name drop-down for the viewed Manager: Programs' sameManagerFamily with an explicit viewed row, inventory-first identity precedence over summaries and the viewed fallback, and Programs' shared host-UUID native-twin exclusion in inventory order; members use opcManagerOrder. A mounted popover changes entries only when identities or names change; every choice calls openManagerRow. No reads, pane changes or phone control.,
     // ]
     function paintManagerFamily(name,row) {
       const menu=$('history-manager-family');if(!menu)return;
@@ -1580,7 +1588,10 @@
         for(const attr of ['role','tabindex','aria-haspopup','aria-expanded','aria-controls'])name.removeAttribute(attr);
         name.onclick=null;name.onkeydown=null;name.onpointerdown=null;name.onpointercancel=null;managerFamilyPressOpen=false;return;
       }
-      const rows=[...new Map([...managerRows(),row].filter(r=>isManagerRow(r) && sameManagerFamily(r,row)).map(r=>[identityOf(r),r])).values()].sort(compareManagerRows);
+      const known=new Map();
+      for(const candidate of [...managerRows(),row])if(!known.has(identityOf(candidate)))known.set(identityOf(candidate),candidate);
+      const candidates=[...known.values()],twins=hostTranscriptTwins(candidates.filter(r=>!isOpenCode(r) && role(r)!=='subagent').sort(compareClaudeInventoryRows));
+      const rows=candidates.filter(r=>isManagerRow(r) && sameManagerFamily(r,row) && twins.get(r.uuid)!==r).sort(compareManagerRows);
       const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));
       if(menu.dataset.signature!==signature) {
         menu.replaceChildren(...rows.map(r=>{const button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');return button;}));
@@ -3634,7 +3645,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees: seed arriving roots/sections with foldTree's collapsed fresh-view default before explicit reveal or auto; repaint the empty conversation's newest-Manager offer. History retains read-only cards and live overlap markers while hiding live-work actions. Filters menus marks reading anchors and independent detail lanes stay shared.,
+    //   comment=Rebuild shared sidebar trees: seed arriving roots/sections with foldTree's collapsed fresh-view default before explicit reveal or auto; repaint the empty conversation's newest-Manager offer. Programs' inventory order and host-UUID native-twin rule are shared with the desktop family menu without changing sidebar output. History retains read-only cards and live overlap markers while hiding live-work actions. Filters menus marks reading anchors and independent detail lanes stay shared.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -3646,15 +3657,14 @@
       const whole=wholeFilter(filter),section=sectionKey(filter),narrowed=whole && filter!=='all',sealView=Object.hasOwn(SEAL_FILTERS,filter)?filter:null;
       // Open (live, writable) sessions first, then everything newest created first: the
       // creation stamp is the transcript's first record (server-supplied), never the name.
-      const created=row=>typeof row.createdAt==='number' && Number.isFinite(row.createdAt) ? row.createdAt : 0;
+      const created=inventoryCreated;
       const extra=state.archive?[]:familyRows(state.managerFamilyRows?.claude),known=new Set(state.inventory.map(identityOf));
-      const rows=[...state.inventory,...extra.filter(row=>!known.has(identityOf(row)))].sort((a,b)=>Number(writable(b))-Number(writable(a)) || created(b)-created(a)),primaries=rows.filter(r=>role(r)!=='subagent');
+      const rows=[...state.inventory,...extra.filter(row=>!known.has(identityOf(row)))].sort(compareClaudeInventoryRows),primaries=rows.filter(r=>role(r)!=='subagent');
       const parentOf=child=>primaries.find(p=>p.uuid===child.parentUuid),nested=new Map();
       if(whole || sealView)for(const row of rows)if(role(row)==='subagent'){const p=parentOf(row);if(p){if(!nested.has(p.sessionRef))nested.set(p.sessionRef,[]);nested.get(p.sessionRef).push(row);}}
       // A host session's own native transcript ("Native history boundary") is the same
       // conversation: it is offered under its host row, never listed as a second session.
-      const hostUuids=new Set(primaries.filter(r=>r.source==='host' && r.uuid).map(r=>r.uuid)),twins=new Map();
-      for(const row of primaries)if(row.source!=='host' && row.uuid && hostUuids.has(row.uuid) && !twins.has(row.uuid))twins.set(row.uuid,row);
+      const twins=hostTranscriptTwins(primaries);
       // By handle, else by UUID: a pane-server restart re-issues every handle, and a watched parent
       // matched by neither shows its children twice (nested AND in the detached block).
       const watched=state.childParent,watchedRow=!watched?null:role(watched)==='subagent'?parentOf(watched):
