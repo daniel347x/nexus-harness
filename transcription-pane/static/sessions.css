@@ -1257,7 +1257,8 @@ body.embedded > header { display: none; }
 #item-stars .opc-stars-expanded-top .opc-stars-line { flex:1; }
 #item-stars .opc-stars-expanded .opc-stars-reading { flex:1 1 auto; min-height:0; margin-top:0; }
 #item-stars .opc-stars-expanded .opc-stars-regions { flex:1 1 auto; min-height:0; overflow-y:auto; overscroll-behavior:contain; outline:none; }
-#item-stars .opc-stars-expanded .opc-stars-reader { flex:none; max-height:none; }
+/* Full-height regions have no vertical range: let wheel/touch chain to .opc-stars-regions, keeping sideways containment. */
+#item-stars .opc-stars-expanded .opc-stars-reader { flex:none; max-height:none; overscroll-behavior-y:auto; }
 /* A whole message read from the rounds list (item-stars.js readWhole, in this pop-over): its ☆ and 📝 in the top line, its
    note (✎) under the place. */
 #item-stars .opc-stars-expanded :is(.opc-whole-star, .opc-whole-note-add) { flex:none; padding:1px 8px; font-size:16px; color:var(--text-dim); opacity:1; }

@@ -1,0 +1,139 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>★ large reader: trusted wheel over text, both wraps and all openers; phone touch</title>
+<div id="fixture"></div><pre id="results">running…</pre>
+<script>
+// Actual styles, item-stars and reading/Markdown modules; only the store transport and the page host are fixtures.
+// run_phone_device_browser.cjs supplies CDP mouseWheel / touch input (never a scripted WheelEvent).
+// A failing shipped-style check remains failed even when the subsequent fixture-only CSS probe recovers scrolling.
+(async()=>{
+  const checks=[],evidence=[],record=(name,passed,detail)=>checks.push({name,passed:!!passed,...(detail?{detail}:{})});
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms)),until=async(fn,what)=>{
+    for(let i=0;i<500;i++){if(fn())return;await sleep(20);}throw Error(what+' did not settle');
+  };
+  const fixture=document.getElementById('fixture'),style=document.createElement('style');document.head.append(style);
+  const read=async name=>(await fetch('../static/'+name)).text();
+  const load=async src=>{const s=document.createElement('script');s.src=src;document.body.append(s);await new Promise((r,j)=>{s.onload=r;s.onerror=j;});};
+  const key='item:opencode:ses_wheel@message',callKey=key+'/tool',session='opencode:ses_wheel';
+  const wide='identifier_'.repeat(180),text='# Saved long message\n\n'+
+    Array.from({length:80},(_,n)=>'Paragraph '+n+': text under the pointer must scroll the large reader. '+wide).join('\n\n');
+  const code='# Code and table\n\n```text\n'+Array.from({length:50},(_,n)=>'code '+n+' '+wide).join('\n')+'\n```\n\n'+
+    '| Column | Value |\n| --- | --- |\n'+Array.from({length:50},(_,n)=>'| row '+n+' | '+wide+' |').join('\n');
+  const entry={kind:'message',role:'assistant',session,time:1760000000,pinned_at:1760001000,availability:'full',excerpt:'Long saved message',label:{title:'Wheel fixture'}};
+  const stars={[key]:entry,[callKey]:{...entry,kind:'call',tool:'Read',excerpt:'Long saved call',pinned_at:1760000999}},bodies={
+    [key]:{kind:'message',text},[callKey]:{kind:'call',name:'Read',input:'Read a long file',output:code}
+  };
+  const realFetch=window.fetch.bind(window);let revision=1;
+  window.fetch=async(url,init)=>{
+    if(!String(url).startsWith('/api/item-stars'))return realFetch(url,init);
+    const q=new URL(url,location.href).searchParams,k=q.get('key');
+    if(init?.method==='POST'){const b=JSON.parse(init.body);if(b.starred===false)delete stars[b.key];else if(b.starred)stars[b.key]={...entry};revision++;}
+    return new Response(JSON.stringify(k?{schemaVersion:1,key:k,entry:stars[k],body:bodies[k]}:
+      {schemaVersion:1,revision:String(revision),stars,retainedNotes:{},retainedNoted:{}}));
+  };
+  const events=[];for(const type of ['wheel','touchstart','touchmove'])document.addEventListener(type,e=>{
+    const row={type,trusted:e.isTrusted,target:e.target.className};events.push(row);queueMicrotask(()=>row.prevented=e.defaultPrevented);
+  },{passive:true});
+  const device=async(width,height,mobile)=>{const token=Date.now();window.deviceRequest={width,height,mobile,token};await until(()=>window.deviceApplied===token,'device layout');await sleep(100);};
+  const tap=async(node,kind='mouse')=>{node.scrollIntoView({block:'nearest',inline:'nearest'});await sleep(80);const r=node.getBoundingClientRect();
+    window.tapped=false;window.tapAt={x:r.left+r.width/2,y:r.top+r.height/2,kind};await until(()=>window.tapped,'trusted tap');await sleep(80);};
+  let keyToken=0;const press=async(key,virtual)=>{const token=++keyToken;window.keyRequest={key,code:key,virtual,token};await until(()=>window.keyApplied===token,'trusted key');await sleep(250);};
+  const big=()=>fixture.querySelector('.opc-stars-expanded'),regions=()=>big().querySelector('.opc-stars-regions');
+  // Find real text inside the visible scroller, not a reader's padding, a scrollbar or the layer above it.
+  const textPoint=(node,touch=false)=>{
+    const bounds=regions().getBoundingClientRect(),walk=document.createTreeWalker(node,NodeFilter.SHOW_TEXT);
+    while(walk.nextNode()){
+      const t=walk.currentNode;if(!t.textContent.trim())continue;
+      const range=document.createRange();range.selectNodeContents(t);
+      for(const r of range.getClientRects()){
+        const x=Math.max(r.left,bounds.left)+Math.min(8,r.width/2),y=r.top+Math.min(6,r.height/2);
+        const hit=document.elementFromPoint(x,y);
+        if(y>bounds.top+(touch?220:4)&&y<bounds.bottom-4&&x<bounds.right-20&&node.contains(hit)&&hit.closest('.opc-stars-reader'))return {x,y,hit:hit.tagName};
+      }
+    }
+    throw Error('no visible reader text point');
+  };
+  const geometry=(reader,p)=>{const s=getComputedStyle(reader),r=regions();return {
+    point:p,hit:document.elementFromPoint(p.x,p.y)?.className,reader:{height:reader.clientHeight,scrollHeight:reader.scrollHeight,width:reader.clientWidth,
+      scrollWidth:reader.scrollWidth,overflowX:s.overflowX,overflowY:s.overflowY,overscrollY:s.overscrollBehaviorY},
+    regions:{height:r.clientHeight,scrollHeight:r.scrollHeight,overscrollY:getComputedStyle(r).overscrollBehaviorY}
+  };};
+  const input=async(p,touch)=>{
+    if(touch){window.gestured=false;window.gestureAt={x:p.x,y:p.y,yDistance:-200,steps:16,interval:12};
+      await until(()=>window.gestured,'trusted touch drag');
+    }else{window.wheeled=false;window.wheelAt={x:p.x,y:p.y,deltaY:180,count:3,interval:35};await until(()=>window.wheeled,'trusted wheel');}
+    await sleep(250);
+  };
+  const scrollCheck=async(name,{touch=false,node=null,wideExpected=false,probe=false}={})=>{
+    const r=regions();r.scrollTop=0;await sleep(120);
+    const reader=node?.closest('.opc-stars-reader')||big().querySelector('.opc-stars-reader'),target=node||reader,p=textPoint(target,touch),before=r.scrollTop,start=events.length,g=geometry(reader,p);
+    await input(p,touch);const after=r.scrollTop,seen=events.slice(start),detail={...g,before,after,events:seen};evidence.push({name,...detail});
+    record(name,after>before+30&&g.regions.scrollHeight>g.regions.height&&
+      (!wideExpected||g.reader.scrollWidth>g.reader.width)&&
+      seen.some(e=>e.type===(touch?'touchmove':'wheel'))&&seen.every(e=>e.trusted&&!e.prevented),detail);
+    if(probe&&after<=before+30){
+      // Diagnosis only: this never rescues the preceding assertion. Change just chaining, not sizing, listeners or focus.
+      reader.style.overscrollBehaviorY='auto';r.scrollTop=0;await sleep(120);const fixedPoint=textPoint(target,touch);await input(fixedPoint,touch);
+      record(name+' — fixture-only overscroll-y:auto recovers the same input',r.scrollTop>30,{after:r.scrollTop});reader.style.removeProperty('overscroll-behavior-y');
+    }
+    return after;
+  };
+  const setup=async phone=>{
+    window.opcItemStars?.closeList();fixture.replaceChildren();
+    style.textContent=await read(phone?'m.css':'sessions.css');
+    const host=document.createElement('section'),overlay=document.createElement('div');
+    if(phone){host.id='m-starred';host.style.height='760px';overlay.id='m-stars';document.body.dataset.view='starred';}
+    else{host.id='stars-pane';host.style.cssText='display:flex;width:360px;height:700px';const list=document.createElement('div');list.id='stars-list';host.append(list);overlay.id='item-stars';}
+    overlay.hidden=true;fixture.append(host,overlay);window.opcItemStars.openList({host:phone?host:host.firstChild,overlay,scope:'all'});await sleep(120);
+    return {host,overlay,item:k=>[...host.querySelectorAll('.opc-stars-item')].find(n=>n.dataset.key===k)};
+  };
+  const open=async(f,k=key)=>{f.item(k).querySelector('.opc-stars-head').scrollIntoView({block:'nearest'});await sleep(100);
+    if(f.item(k).dataset.open!=='true')await tap(f.item(k).querySelector('.opc-stars-head'));await until(()=>f.item(k).querySelector('.opc-stars-reader'),'saved copy');
+    await tap(f.item(k).querySelector('.opc-stars-expand'));await until(big,'Expand');};
+  try{
+    const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(n=>fetch('../../chrome-extension/codenomad-session-watcher/'+n).then(r=>r.text())));
+    for(const code of [shared,preview]){const s=document.createElement('script');s.textContent=code;document.body.append(s);}
+    for(const src of ['vendor/marked.umd.js','vendor/purify.min.js','message-markdown.js','tool-reading.js','item-stars.js'])await load('../static/'+src);
+    await opcItemStars.ready;
+    await device(1400,1000,false);record('desktop layout is 1400 × 1000',innerWidth===1400&&innerHeight===1000,{width:innerWidth,height:innerHeight});
+    const desktop=await setup(false);await open(desktop);
+    const reader=()=>big().querySelector('.opc-stars-reader'),wrap=()=>big().querySelector('.opc-stars-wrap');
+    for(const mode of ['rendered','source'])for(const wrapped of [true,false]){
+      big().querySelector('[data-mode="'+mode+'"]').click();if((wrap().getAttribute('aria-pressed')==='true')!==wrapped)wrap().click();
+      await scrollCheck('desktop Expand '+mode+', Wrap '+(wrapped?'on':'off'),{wideExpected:mode==='source'&&!wrapped,probe:true});
+    }
+    reader().scrollLeft=100;record('Wrap off keeps sideways scrolling and horizontal containment',reader().scrollLeft===100&&getComputedStyle(reader()).overscrollBehaviorX==='contain');
+    record('Source remains the exact saved message',reader().textContent===text);
+    record('inline list still owns its capped, contained scroller',getComputedStyle(desktop.item(key).querySelector('.opc-stars-reader')).overscrollBehaviorY==='contain'&&
+      desktop.item(key).querySelector('.opc-stars-reader').scrollHeight>desktop.item(key).querySelector('.opc-stars-reader').clientHeight);
+    await tap(big().querySelector('.opc-stars-expanded-close'));record('Close removes only the reader',!big()&&!!desktop.item(key).querySelector('.opc-stars-reader'));
+    await tap(desktop.item(key).querySelector('.opc-stars-entry-more'));const menu=desktop.item(key).querySelector('.opc-stars-entry-menu');
+    await tap(menu.querySelector('.opc-stars-menu-large'));await until(big,'Large view');await scrollCheck('desktop ⋯ → Large view, over Source text',{wideExpected:true});
+    big().dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));record('Escape returns to list',!big()&&desktop.overlay.hidden);
+    // The rounds list calls this same readWhole API; rounds-list separately drives its actual hold/right-click openers.
+    opcItemStars.readWhole({host:desktop.overlay,text:code,entry:{...entry,uuid:'whole'},star:{key,ref:'fixture'},keyboard:true});
+    record('keyboard open focuses the outer content scroller',document.activeElement===regions());
+    regions().scrollTop=0;await press('PageDown',34);record('trusted PageDown scrolls the focused content',regions().scrollTop>30,{after:regions().scrollTop});
+    await scrollCheck('desktop rounds readWhole, rendered code',{node:reader().querySelector('.inspector-md-rendered pre')});
+    regions().scrollTop=0;const table=reader().querySelector('table');regions().scrollTop=table.offsetTop-regions().offsetTop-180;await sleep(120);
+    // The table must be brought into view without resetting the outer scroller for this one probe.
+    const tp=textPoint(table),tb=regions().scrollTop;await input(tp,false);record('desktop rendered table chains to content',regions().scrollTop>tb+30,{before:tb,after:regions().scrollTop});
+    big().click();record('press outside removes whole reader',!big());
+    await open(desktop,callKey);big().querySelector('[data-mode="raw"]').click();wrap().click();
+    await scrollCheck('desktop saved tool Output, Wrap off',{wideExpected:true,node:big().querySelector('[data-region="output"]'),probe:true});
+    big().querySelector('.opc-stars-expanded-close').click();
+    await device(390,844,true);record('phone layout is 390 × 844',innerWidth===390&&innerHeight===844,{width:innerWidth,height:innerHeight});
+    const phone=await setup(true);await open(phone);
+    for(const mode of ['rendered','source'])for(const wrapped of [true,false]){
+      big().querySelector('[data-mode="'+mode+'"]').click();if((wrap().getAttribute('aria-pressed')==='true')!==wrapped)wrap().click();
+      // A text range lower in the visible reader gives a full upward drag without crossing the top controls.
+      regions().scrollTop=0;await sleep(80);
+      const p=reader();await scrollCheck('phone Expand touch '+mode+', Wrap '+(wrapped?'on':'off'),{touch:true,node:p,wideExpected:mode==='source'&&!wrapped,probe:true});
+    }
+    big().querySelector('.opc-stars-expanded-close').click();opcItemStars.readWhole({host:phone.overlay,text,entry:{...entry,uuid:'phone-whole'},star:{key,ref:'fixture'}});
+    await scrollCheck('phone rounds readWhole touch over rendered text',{touch:true,probe:true});
+    big().querySelector('.opc-stars-expanded-close').click();record('phone whole-reader host returns hidden',phone.overlay.hidden);
+  }catch(e){record('fixture: '+(e.message||e),false);}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,evidence},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>
