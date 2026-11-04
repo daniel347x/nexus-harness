@@ -103,6 +103,8 @@ const phoneManager = (() => {
   // a page without drafts.js, or when its storage cannot load: then the box is the one draft, exactly as before.
   let drafts=globalThis.opcDrafts ? opcDrafts.create({prefix:NS+'drafts',page:state.page}) : null;
   let shownDraft=null, legacyOriginal='';
+  // Reply automatic Sends alone wait on the existing Send/receipt owners. A second tap on that draft joins its one Send.
+  const replySends=new Set(), replySendWaiters=new Set();
   // Each draft's running Refine (key: draft id; null without drafts): its controller and the button that shows Cancel.
   const jobs=new Map();
 
@@ -2728,6 +2730,7 @@ const phoneManager = (() => {
     }
   }
   function renderJournals() {
+    for (const wake of replySendWaiters) wake(); replySendWaiters.clear();
     // Send is locked from the press until that Send's outcome is known (its exact ACK, a refusal, a failure before the
     // POST) or Dan releases it after 30 s with the link below, the way out of a receipt that never resolves; a reload
     // restores the same lock from the journal. Each backend/target holds only its own Send. R&S is a Send too: it shares
@@ -2873,15 +2876,35 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneSend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Deliberate Send of one draft (the box's, or R&S's own in the background, by id) clears the Refine cue, validates host state, reconnects sleeping Managers, waits for one still starting (a fresh New Manager) and steers busy own turns; full original/identity/revision/UUID is saved before one POST, with uncertain outcomes query-only and same-execution holds releasable. A selected OpenCode Manager takes phoneOpenCodeSend instead (one server-journal intent, native steer). The button stays disabled from the press until that Send's outcome is known or released (renderJournals). It always goes to the selected Manager, from every view and while Chat shows a viewed session (the target chip says so). R&S calls it chained after its applied Refine. Its progress notes (reconnecting, waiting for readiness, the receipt's accepted/delivered) are quiet, logged without a toast: the text box shows the Send on its way until its receipt (sendCue, from that same hold); every refusal and failure still toasts. Its state preflight waits out a host gap (stateThroughGap); a POST is never repeated.,
+  //   comment=Ordinary Send of one draft by id: validates authority and the exact draft, reconnects sleeping Managers, waits for readiness and steers busy turns; one journalled POST, uncertain outcomes query-only. Reply automatic Sends alone wait on state.sending and pending/ocPending before this same path, woken by renderJournals and its existing receipt polling; their stage-time frozenIntent keeps the draft and selected Manager unchanged, another draft's typing stays free, duplicate taps cannot send the waiting id twice. No timer or persisted queue; reload leaves its staged chip. Main-box Send and R&S retain their existing stops. The selected Manager is still chosen at Reply's handoff, not chain activation. OpenCode takes openCodeSend. Progress is quiet, failures toast; exact receipts alone clear the sent draft.,
   // ]
-  async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null) {
+  async function phoneSend(chained=false, id=drafts ? drafts.activeId() : null, automatic=false) {
+    if (replySends.has(id)) return;
+    if (automatic) replySends.add(id);
+    try {
+    if (automatic) {
+      const original=draftText(id), witness=frozenIntent(id); let announced=false;
+      try {
+        restoreJournals();
+        for (;;) {
+          guard(witness,original);
+          const prior=backendOf(state.target) === 'opencode' ? ocPending(state.target) : pending(state.target);
+          if (!state.sending && !prior) break;
+          if (!announced) {
+            const note='Reply waiting for the earlier Send; it sends automatically once that settles.';
+            drafts?.mark(id,'refined',note); notice(draftWho(id)+note,false,'status',true); announced=true;
+          }
+          // No new poll or elapsed cutoff: the existing Send finally/receipt render wakes us, even with Reply closed.
+          await new Promise(wake=>replySendWaiters.add(wake));
+        }
+      } catch (e) { drafts?.mark(id,'failed','Reply not sent: '+e.message); notice(draftWho(id)+'Reply not sent: '+e.message,true); return; }
+    }
     // Always the selected Manager (state.target): a viewed session never receives Send, and never stops one either.
     if (!drafts || id === drafts.activeId()) $('draft').classList.remove('m-refined');
     // One Send at a time; R&S finishing on a draft in the background says why it sent nothing, its draft kept.
     if (state.sending) { if (chained) { notice(draftWho(id)+'Refine & Send stopped · another Send was in flight. Refined, not sent: Send it when that one settles.',true); drafts?.mark(id,'failed','Refined, not sent: another Send was in flight'); } return; }
     let t=state.target;
-    if (backendOf(t) === 'opencode') return openCodeSend(id);
+    if (backendOf(t) === 'opencode') return await openCodeSend(id);
     if (!registered(t)) return notice('Choose a listed Manager; draft kept.',true);
     const original=draftText(id) ?? '', submitted=original.trim(); if (!submitted) return notice('Nothing to send.');
     restoreJournals();
@@ -2920,6 +2943,7 @@ const phoneManager = (() => {
       notice(draftWho(id)+(op?.note || 'Not sent: '+e.message)+' · draft kept',true);
       if (!posted && RESYNC.has(e.code)) await resync(e.message);
     } finally { state.sending=false; renderState(); }
+    } finally { if (automatic) replySends.delete(id); }
   }
 
   // @beacon[
@@ -5431,7 +5455,7 @@ const phoneManager = (() => {
   //   id=opc-pane@phoneStart,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, ★ Starred, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred and the ★ tab following the server's item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), the reply view's layout, host and ↩ chips (reply.js configure, shelf), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/★/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end (its pointerdown cancelled, its touch pointerup and click the focusing tap) and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
+  //   comment=Starts phone chat without setup with the one composer under every view (Chat, Programs, ★ Starred, View, Context), restores the drafts (drafts.js: the old single draft becomes the first, the chip row, another tab's changes) with recovery and draft sizing, and wires Refine/After ---/RA&S/Send (RA&S's menu choices holding one send lease across both steps), the ⋯ and RA&S menus (★ Starred and the ★ tab following the server's item stars, and the stars' display hints, setContext), the conversation note lines' reading guard (item-stars.js holdReading), the Edit Note window's whole-screen layout (note-editor.js configure), the reply view's layout, host (passing its automatic-Send wait flag) and ↩ chips (reply.js configure, shelf), First, the Latest pill's rounds sheet and positional paging, the saved current-round/keep-open thinking toggle, New Manager/sub-session and runtime choices, model/thinking controls, Context/Programs/★/View and keyboard-aware maximize/thumb-strip controls, ⌨ keyboard at the end (its pointerdown cancelled, its touch pointerup and click the focusing tap) and ⌄ (the dock) in the box's reserved column, and the target chip's tap. Query-enabled strip diagnostics start before the input handlers so capture sees even a later swallowed click. Restores pending controls/launches and explicit no-context Refine; only the actual Programs frame may open a read-only session, and Following stays at the end through glare text-size changes.,
   // ]
   async function phoneStart() {
     try {
@@ -5511,9 +5535,9 @@ const phoneManager = (() => {
     // Send leaving it on a chip. Its ↩ chips sit at the end of the draft row, and a reply changing repaints the heads' ↩.
     globalThis.opcReply?.configure({sheet:true,setup:'Chat → Refine setup (under the text box)',prefix:NS+'replies:',host:{
       target:()=>{ const t=state.target; if (!t) return null; const id=mid(t); return {session:OC_SID.test(id || '') ? 'opencode:'+id : 'claude:'+id,name:t.title || 'the Manager'}; },
-      send(text) {
+      send(text, {automatic=false} = {}) {
         if (!drafts) throw new Error('drafts are unavailable on this page');
-        const d=drafts.stage(text); void paneActivity('send',phoneSend)(true,d.id); return d.id;
+        const d=drafts.stage(text); void paneActivity('send',phoneSend)(true,d.id,automatic); return d.id;
       }}});
     if (drafts) globalThis.opcReply?.shelf($('drafts'));
     globalThis.opcReply?.subscribe(()=>{ for (const row of shown()?.rows?.values() || []) paintReply(row); });

@@ -239,6 +239,8 @@ const state = {
 // Several drafts (drafts.js, mounted by wire()): the box shows the active one; each Refine and Send keeps the draft it
 // started on. null without drafts.js (the offline fixtures, an older page): one box, exactly as before.
 let drafts = null, shownDraft = null;
+// Only Reply's automatic Sends wait; each staged id has one owner until its ordinary Send returns.
+const replySends = new Set(), replySendWaiters = new Set();
 // Each draft's running Refine (key: its draft id): its AbortController, with its own deadline as ctrl.end.
 const jobs = new Map();
 function draftText(id) { return !drafts || id === drafts.activeId() ? $('transcript').value : drafts.get(id)?.text ?? null; }
@@ -1033,6 +1035,7 @@ async function moveToCurrentManager() {
 }
 
 function renderTarget() {
+  for (const wake of replySendWaiters) wake(); replySendWaiters.clear();
   const native = state.backend === 'claude';
   paintSendCue();
   if (globalThis.opcOlderManager) renderOlderManager();
@@ -2994,14 +2997,41 @@ async function controlClaude(operation,value) {
 //   id=opc-pane@send,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Target-discriminated Send of one draft (the box's, or RA&S's own or the reply view's by id): integrated OpenCode Managers journal one native steer and exact receipts; native Claude and legacy OpenCode follow/manual/queue keep their existing adapters and draft guards. The box takes the focus back after a legacy Send unless a reply view covers it.,
+//   comment=Target-discriminated ordinary Send of one draft by id: integrated OpenCode Managers journal one steer and exact receipts, Claude and legacy OpenCode retain their adapters. Reply automatic Sends alone wait on state.sending and the existing same-conversation pending predicate before this same path, woken by renderTarget and its existing receipt polling. The staged text/page and selected conversation/explicit target actions must stay unchanged while waiting; an earlier Send reconnecting that same Manager may advance its generation. Duplicate taps cannot send that waiting id twice. No new poll or persisted queue; reload keeps the staged chip. Manual Send and main-box RA&S keep their stops; Reply still chooses its destination at handoff not activation. Legacy completion returns focus unless a reply view covers the box.,
 // ]
-async function send(which) {
+async function send(which, automatic = false) {
+  if (automatic && (!drafts || !drafts.get(which))) return; // never fall back to the main box for a removed staged reply
   // A click or a key passes its event: the draft is then the box's; RA&S passes the id of the draft it refined.
   const draftId = drafts ? (typeof which === 'string' && drafts.get(which) ? which : drafts.activeId()) : null;
+  if (replySends.has(draftId)) return;
+  if (automatic) replySends.add(draftId);
+  try {
+  if (automatic) {
+    const frozen=freezeRefineTarget(draftId), full=draftText(draftId), actions=JSON.stringify([...state.targetActions]);
+    const selected=()=>state.backend === 'claude' ? state.ocManagerTarget || state.claudeTarget : state.target;
+    const sameConversation=t=>frozen.target?.backend === 'opencode' ? globalThis.opcOpenCodeManager?.same(t,frozen.target) :
+      frozen.backend === 'claude' ? t?.executionId === frozen.target?.executionId && t?.uuid === frozen.target?.uuid : t?.id === frozen.target?.id;
+    let announced=false;
+    try {
+      for (;;) {
+        const t=selected();
+        // This is ordinary Send's preflight wait, not a Reply activation destination. Same-Manager reconnect is not a choice of another Manager.
+        if (state.backend !== frozen.backend || state.pageEpoch !== frozen.pageEpoch || !draftUnchanged(frozen) || draftText(draftId) !== full ||
+            !sameConversation(t) || JSON.stringify([...state.targetActions]) !== actions) throw new Error('target/draft changed; check it and Send again');
+        const prior=state.backend !== 'claude' ? null : state.ocManagerTarget ? openCodeManagerApi().pending(t) :
+          !reconnectableManager(t) && pendingConversationSend(t);
+        if (!state.sending && !prior) break;
+        if (!announced) {
+          const note='Reply waiting for the earlier Send; it sends automatically once that settles.';
+          drafts.mark(draftId,'refined',note); status(draftWho(draftId)+note,'info',null,true); announced=true;
+        }
+        await new Promise(wake=>replySendWaiters.add(wake));
+      }
+    } catch (e) { drafts.mark(draftId,'failed','Reply not sent: '+e.message); status(draftWho(draftId)+'Reply not sent: '+e.message,'err'); return; }
+  }
   if (state.sending) { if (drafts && draftId !== drafts.activeId()) status(draftWho(draftId) + 'Refine & Send stopped · another Send was in flight. Refined, not sent: Send it when that one settles', 'err'); return; }
-  if (state.backend === 'claude' && state.ocManagerTarget) return sendOpenCodeManager(draftId);
-  if (state.backend === 'claude') return sendClaude(draftId);
+  if (state.backend === 'claude' && state.ocManagerTarget) return await sendOpenCodeManager(draftId);
+  if (state.backend === 'claude') return await sendClaude(draftId);
   const targetRevision = state.targetRevision;
   const box = $('transcript'), frozenDraft = freezeRefineTarget(draftId);
   const full = draftText(draftId) ?? '', text = full.trim();
@@ -3052,6 +3082,7 @@ async function send(which) {
   } catch (e) {
     status('send failed: ' + e.message + ' (the text is still in the box)', 'err');
   } finally { state.sending = false; $('send-btn').disabled = state.backend === 'claude'; if (!windowOverBox()) box.focus(); }
+  } finally { if (automatic) replySends.delete(draftId); }
 }
 
 // @beacon[
@@ -3250,7 +3281,7 @@ globalThis.opcOpenInView = (handle, context) => {
 //   id=opc-pane@wire,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=The existing editor's dictation (with drafts.js: the chip row, the old draft migrated into the first draft, another tab's drafts), the reply view's host and ↩ chips (reply.js), backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts, every one of which belongs to the reply view while it covers the page (Send's are its go action, Refine's its Refine; nothing reaches the main box); the outer divider reaches CSS pixel floors and the tool divider allows 85 percent; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
+//   comment=The existing editor's dictation (with drafts.js: the chip row, the old draft migrated into the first draft, another tab's drafts), the reply view's host (passing its automatic-Send wait flag) and ↩ chips (reply.js), backend-qualified Manager target/recovery, OpenCode catalog controls and explicit no-context wiring plus global shortcuts, every one of which belongs to the reply view while it covers the page (Send's are its go action, Refine's its Refine; nothing reaches the main box); the outer divider reaches CSS pixel floors and the tool divider allows 85 percent; storage revisions protect other tabs, and tool reading/copy/resize never sends or refines a draft.,
 // ]
 function wire() {
   const box = $('transcript');
@@ -3277,9 +3308,9 @@ function wire() {
       if (state.backend === 'claude') return t ? { session: 'claude:' + t.executionId, name: t.title || 'the Manager' } : null;
       return state.target ? { session: 'opencode:' + state.target.id, name: state.target.title || 'the session' } : null;
     },
-    send(text) {
+    send(text, {automatic=false} = {}) {
       if (!drafts) throw new Error('drafts are unavailable on this page');
-      const d = drafts.stage(text); void send(d.id); return d.id;
+      const d = drafts.stage(text); void send(d.id,automatic); return d.id;
     },
     focus() { box.focus({ preventScroll: true }); } } });
   if (drafts) globalThis.opcReply?.shelf?.($('drafts'));

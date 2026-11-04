@@ -17,6 +17,7 @@
   const ocRow={id:SID,sessionId:SID,backend:'opencode',kind:'manager',role:'Manager',manager:true,title:'Manager-Session-300',agent:'manager',
     model:'openai/gpt-6.1',createdAt:'2026-11-04T04:00:00Z',busy:false,directory:'/w/manager-sessions'};
   try{
+    const [viewerHtml,viewerJs,seen]=await Promise.all(['sessions.html','sessions.js','seen-latest.js'].map(read));
     const [desktop,phone,app,m,...libs]=await Promise.all(['index.html','m.html','app.js','m.js','vendor/marked.umd.js','vendor/purify.min.js',
       'message-markdown.js','refine-defaults.js','refine-core.js','opencode-manager.js','drafts.js','note-editor.js','reply.js','manager-order.js','status-toast.js'].map(read));
     async function page(device,backend='claude'){
@@ -50,7 +51,7 @@
             resolve(json(env(t,{previousGeneration})));}));
           if(u.pathname==='/api/claude/send'){
             const t=by(body.executionId),receipt={execution_id:t.executionId,generation:body.generation,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,
-              durable:true,acknowledged:fx.ack,queued:false,status:fx.ack?'acknowledged':'accepted'};
+              durable:true,acknowledged:fx.ack,queued:!!fx.queued,status:fx.ack?'acknowledged':fx.queued?'queued':'accepted'};
             fx.receipts.set(body.messageUuid,receipt);const p={body,journals:[...fx.store].filter(([k])=>k.startsWith(${JSON.stringify(isPhone?'pane_m_v1:send:':'pane_claude_send_v1:')}))};fx.posts.push(p);
             const answer=()=>json(env(t,{generation:body.generation,targetRef:body.targetRef,receipt:{...receipt}}));
             return fx.postHold?new Promise(resolve=>p.release=()=>resolve(answer())):answer();
@@ -84,21 +85,30 @@
       const select=async i=>{if(isPhone)await w.page.selectManager(fx.managers[i].executionId);else await w.page.select(fx.managers[i].targetRef);};
       const start=async(key=KEY)=>{const n=fx.providers.length;w.opcReply.open({star:{key,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First topic.'});edit($('textarea'),'My answer is yes.');$('.opc-note-ras').click();$('.opc-reply-rab-whole-short-send').click();await until(()=>fx.providers.length===n+1,'instruction Refine');};
       const writer=async n=>{fx.providers[n].resolve('My answer is yes.');await until(()=>fx.writers.length>n,'block writer');};
-      const land=async(n=0,{gap=false}={})=>{fx.writers[n].resolve(`${M}\n### First\nFirst summary.\n`+(gap?'':`${DM}\nYes, reply ${n+1}.`));await until(()=>!w.opcReply.writing(n?KEY2:KEY),'writer finish');await sleep(20);};
+      const land=async(n=0,{gap=false,during=null}={})=>{fx.writers[n].resolve(`${M}\n### First\nFirst summary.\n`+(gap?'':`${DM}\nYes, reply ${n+1}.`));during?.();await until(()=>!w.opcReply.writing(n?KEY2:KEY),'writer finish');await sleep(20);};
+      const viewOnly=async()=>{
+        if(isPhone){await w.page.openSession({schemaVersion:1,type:'open-session',session:{...fx.managers[1],label:'Manager'}},{readOnly:true});return w.page.state.viewing?.executionId;}
+        // The real sessions viewer's browse(readOnly) as well as the editor host; no synthetic target assignment.
+        const v=d.getElementById('claude-sessions-frame');v.removeAttribute('data-src');
+        const code=viewerJs.replace("if(typeof document!=='undefined' && document.getElementById('sessions-list'))",'if(false)');
+        v.srcdoc=viewerHtml.replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
+          .replace('</body>',()=>['window.fetch=(...a)=>parent.fetch(...a);Object.defineProperty(window,"localStorage",{value:parent.localStorage});',libs[0],libs[1],libs[2],seen,libs[10],code,'window.viewer=opcClaudeHistory.create();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+        await new Promise(r=>v.onload=r);await v.contentWindow.viewer.browse(fx.managers[1],null,null,{readOnly:true});return v.contentWindow.viewer.state.session?.executionId;
+      };
       const send=()=>{d.getElementById(isPhone?'m-send':'send-btn').click();};
       const status=()=>d.getElementById(isPhone?'m-status':'status')?.textContent;
       const snapshot=()=>({sent:fx.posts.filter(p=>p.body.submitted?.includes('**User says:**')).map(p=>({target:p.body.executionId||p.body.target?.sessionId,text:p.body.submitted})),status:status(),
         replyChip:[...d.querySelectorAll('.opc-reply-chip')].map(n=>({text:n.textContent,title:n.title,mark:n.dataset.mark})),
         draftChips:[...d.querySelectorAll('.dr-chip')].map(n=>({text:n.textContent,mark:n.dataset.mark,id:n.dataset.id})),drafts:store.list().map(x=>({id:x.id,text:x.text,live:store.live(x.id)})),
         holding:w.opcReply.reply(KEY)?.holding?.text,focus:d.activeElement?.id||d.activeElement?.className,errors:fx.errors,unknown:fx.unknown});
-      return {w,d,fx,store,box,$,edit,select,start,writer,land,send,status,snapshot,isPhone};
+      return {w,d,fx,store,box,$,edit,select,start,writer,land,send,status,snapshot,isPhone,viewOnly};
     }
     // Each case starts from a fresh real page. The open twin has its ordinary Send already under way before opening Reply.
-    for(const device of ['phone','desktop'])for(const backend of ['claude','opencode'])for(const activity of ['in-flight','unresolved'])for(const closed of [true,false]){
+    for(const device of ['phone','desktop'])for(const backend of ['claude','opencode'])for(const activity of (backend==='claude'?['in-flight','unresolved','unresolved-steer']:['in-flight','unresolved']))for(const closed of [true,false]){
       const name=`${device} · ${backend} · ${activity} · ${closed?'closed':'open'}`;let e;
       try{
-        e=await page(device,backend);const {w,fx,store,box}=e;fx.ack=activity!=='unresolved';fx.postHold=activity==='in-flight';
-        const ordinary=async()=>{e.edit(box,'OTHER MAIN MESSAGE');e.send();await until(()=>fx.posts.length===1,'ordinary Send');if(activity==='unresolved')await until(()=>!w.page.state.sending,'accepted earlier Send');};
+        e=await page(device,backend);const {w,fx,store,box}=e;fx.ack=activity==='in-flight';fx.postHold=activity==='in-flight';fx.busy=fx.queued=activity==='unresolved-steer';
+        const ordinary=async()=>{e.edit(box,'OTHER MAIN MESSAGE');e.send();await until(()=>fx.posts.length===1,'ordinary Send');if(activity!=='in-flight')await until(()=>!w.page.state.sending,'accepted earlier Send');};
         if(!closed)await ordinary();await e.start();if(closed){e.$('.opc-reply-close').click();await ordinary();}
         await e.writer(0);await e.land();const before=e.snapshot();
         scenarios.push({name,before});check(name+' · no automatic reply before the earlier Send settles',before.sent.length===0,before);
@@ -112,36 +122,54 @@
         check(name+' · clean inert transport',fx.errors.length===0&&fx.unknown.length===0,{errors:fx.errors,unknown:fx.unknown});
       }catch(err){check(name+' · threw',false,{error:String(err.stack||err),snapshot:e?.snapshot()});}
     }
-    for(const device of ['phone','desktop'])for(const activity of ['other-manager-flight','reconnect','readiness','retarget','main-type','main-paste','second-chain','hidden','holding','missing-draft']){
-      const name=device+' · closed · '+activity;let e;
+    const activities=['other-manager-flight','reconnect','readiness','retarget','view-only','main-type','main-paste','second-chain','hidden','hidden-post','holding','missing-draft','queued-edit','queued-delete','queued-manual'];
+    for(const device of ['phone','desktop'])for(const activity of activities)for(const closed of (['other-manager-flight','reconnect','readiness','hidden','holding','missing-draft'].includes(activity)?[true,false]:[true])){
+      const name=device+' · '+(closed?'closed':'open')+' · '+activity;let e;
       try{
-        e=await page(device);const {w,d,fx,store,box}=e;await e.start();e.$('.opc-reply-close').click();const focus=d.activeElement?.id||d.activeElement?.tagName;
-        if(activity==='other-manager-flight'){await e.select(1);fx.postHold=true;e.edit(box,'OTHER MANAGER MESSAGE');e.send();await until(()=>fx.posts.length===1,'other Manager Send');await e.select(0);}
-        if(activity==='reconnect'||activity==='readiness'){
+        e=await page(device);const {w,d,fx,store,box}=e;
+        const earlier=async()=>{
+          if(activity==='other-manager-flight'){await e.select(1);fx.postHold=true;e.edit(box,'OTHER MANAGER MESSAGE');e.send();await until(()=>fx.posts.length===1,'other Manager Send');await e.select(0);}
+          if(activity==='reconnect'||activity==='readiness'){
           const t=fx.managers[0];Object.assign(t,{lifecycle:'sleeping',capabilities:{nativeInput:false,controls:false,reconnect:true}});
           if(e.isPhone)w.page.state.target={...t};else w.page.state.claudeTarget={...t};
           e.edit(box,'SLEEPING MANAGER MESSAGE');e.send();await until(()=>fx.reconnects.length===1,'reconnect');
           if(activity==='readiness'){fx.pendingReady=true;fx.reconnects[0]();await until(()=>fx.readiness.length>0,'readiness wait');}
-        }
+          }
+        };
+        if(!closed)await earlier();await e.start();if(closed)e.$('.opc-reply-close').click();const focus=d.activeElement?.id||d.activeElement?.tagName;if(closed)await earlier();
         if(activity==='retarget')await e.select(1);
+        if(activity==='view-only')check(name+' · the real viewer opens B read-only',await e.viewOnly()===fx.managers[1].executionId,e.snapshot());
         if(activity==='main-type'||activity==='main-paste'){box.focus();e.edit(box,'Other thread: dictating while Reply runs.',activity==='main-paste'?'insertFromPaste':'insertText');}
-        if(activity==='holding'){w.opcReply.open({star:{key:KEY}});e.edit(e.$('textarea'),'MORE WORDS WHILE IT RAN');e.$('.opc-reply-close').click();}
+        if(activity==='holding'){if(closed)w.opcReply.open({star:{key:KEY}});e.edit(e.$('textarea'),'MORE WORDS WHILE IT RAN');if(closed)e.$('.opc-reply-close').click();}
         if(activity==='second-chain'){await e.writer(0);await e.start(KEY2);e.$('.opc-reply-close').click();await e.writer(1);fx.postHold=true;await e.land(1);await until(()=>fx.posts.length===1,'second chain Send');}
         if(activity==='hidden'){Object.defineProperty(d,'hidden',{configurable:true,value:true});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pagehide',{persisted:true}));}
-        await e.writer(0);await e.land(0,{gap:activity==='missing-draft'});const before=e.snapshot();scenarios.push({name,focus,before});
-        const waiting=['other-manager-flight','reconnect','readiness','second-chain'].includes(activity),stopped=['holding','missing-draft'].includes(activity);
+        if(activity.startsWith('queued-')){fx.postHold=true;e.edit(box,'EARLIER SEND');e.send();await until(()=>fx.posts.length===1,'earlier Send');}
+        if(activity==='hidden-post')fx.postHold=true;
+        await e.writer(0);await e.land(0,{gap:activity==='missing-draft',during:activity.startsWith('main-')?()=>{e.edit(box,box.value+' Still dictating as the blocks land.');fx.holdingAtLand=w.opcReply.reply(KEY)?.holding?.text;}:null});
+        const before=e.snapshot();scenarios.push({name,focus,before});
+        const waiting=['other-manager-flight','reconnect','readiness','second-chain'].includes(activity)||activity.startsWith('queued-'),stopped=['holding','missing-draft'].includes(activity);
         check(name+' · expected immediate Send or deliberate stop',waiting?before.sent.length===(activity==='second-chain'?1:0):stopped?before.sent.length===0:before.sent.length===1,before);
         if(waiting){
+          if(activity.startsWith('queued-')){
+            const id=fx.stages[0].id;d.querySelector('.dr-chip[data-id="'+id+'"]')?.click();
+            if(activity==='queued-edit')e.edit(box,'EDITED WAITING REPLY');
+            if(activity==='queued-delete')store.remove(id);
+            if(activity==='queued-manual')await w.page.send(); // same waiting draft through the actual ordinary Send entry
+          }
           fx.postHold=false;if(activity==='other-manager-flight'||activity==='second-chain')fx.posts[0].release();
+          else if(activity.startsWith('queued-'))fx.posts[0].release();
           else {fx.pendingReady=false;if(activity==='reconnect')fx.reconnects[0]();else fx.readiness.splice(0).forEach(fn=>fn());}
           await until(()=>!w.page.state.sending,'earlier work settled');await sleep(150);const after=e.snapshot();scenarios.at(-1).after=after;
-          check(name+' · automatic reply follows the earlier Send exactly once',fx.posts.length===2&&after.sent.length===(activity==='second-chain'?2:1),after);
+          check(name+' · automatic reply follows the earlier Send exactly once (edited/deleted words are not sent)',activity==='queued-edit'||activity==='queued-delete'?fx.posts.length===1:fx.posts.length===2&&after.sent.length===(activity==='second-chain'?2:1),after);
+          if(activity==='queued-edit')check(name+' · edited words kept on their own chip',box.value==='EDITED WAITING REPLY'&&store.get(fx.stages[0].id)?.text===box.value,after);
         }
         if(activity==='retarget')check(name+' · documents existing late binding: reply reaches B, NOT starting Manager A',before.sent[0]?.target===fx.managers[1].executionId,before);
-        if(activity.startsWith('main-'))check(name+' · main input never reaches holding, changes no staged reply or witness',box.value==='Other thread: dictating while Reply runs.'&&fx.stages.length===1&&!fx.stages[0].text.includes('Other thread')&&before.sent.length===1,before);
+        if(activity==='view-only')check(name+' · read-only Chat changes no Send target: reply still reaches A',before.sent[0]?.target===fx.managers[0].executionId,before);
+        if(activity.startsWith('main-'))check(name+' · main input never reaches holding, changes no staged reply or witness',box.value==='Other thread: dictating while Reply runs. Still dictating as the blocks land.'&&fx.holdingAtLand===''&&fx.stages.length===1&&!fx.stages[0].text.includes('Other thread')&&before.sent.length===1,before);
         if(stopped){const chip=d.querySelector('.opc-reply-chip');chip?.click();scenarios.at(-1).tap={reopened:w.opcReply.isOpen(),status:e.$('.opc-note-status')?.textContent,text:e.$('textarea')?.value};
           check(name+' · deliberate stop still keeps words and the ↩ chip reopens Reply',w.opcReply.isOpen()&&fx.stages.length===0&&(activity==='missing-draft'||e.$('textarea')?.value.includes('MORE WORDS')),e.snapshot());}
         if(activity==='hidden'){Object.defineProperty(d,'hidden',{configurable:true,value:false});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(30);check(name+' · visible again, same single Send and no cancelled writer',fx.posts.length===1&&fx.providers.length===1&&fx.writers.length===1,e.snapshot());}
+        if(activity==='hidden-post'){Object.defineProperty(d,'hidden',{configurable:true,value:true});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pagehide',{persisted:true}));fx.posts[0].release();await until(()=>!w.page.state.sending,'Send settles while hidden');Object.defineProperty(d,'hidden',{configurable:true,value:false});d.dispatchEvent(new w.Event('visibilitychange'));w.dispatchEvent(new w.PageTransitionEvent('pageshow',{persisted:true}));await sleep(25);check(name+' · hiding during the real host handoff neither cancels nor repeats it',fx.posts.length===1,e.snapshot());}
         check(name+' · clean inert transport',fx.errors.length===0&&fx.unknown.length===0,{errors:fx.errors,unknown:fx.unknown});
       }catch(err){check(name+' · threw',false,{error:String(err.stack||err),snapshot:e?.snapshot()});}
     }

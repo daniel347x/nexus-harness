@@ -499,17 +499,17 @@
   //   id=opc-pane@replySend,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Send: the ticked pills with words (goes: a draft of Claude's counts only once the box has shown it, so nothing he has not seen goes and Send · N stays honest), or exactly the set RA&S hands it (only), one section each, joined by --- lines, handed to the page as ONE ordinary draft through its ordinary Send (host.send: drafts.stage, then phoneSend or send by id; journal, receipt, reconnect and steer unchanged, no second route). Another tab's Send comes in first, so a pill it took is not sent twice, and a reply that vanished from the store stops this tap, saying so, with its words kept. The sent pills vanish the moment that draft holds the message, so a refused Send leaves it on its own chip, with the reason in the page's status (the chip carries its ! where the page's Send marks one); a pill still refining holds Send; host.send refusing keeps every pill and says why (with no view on it, over the page and on its ↩ chip: away). The other pills stay, and the box stays where it is; with no words left the view closes and the reply is gone. RA&S and RA&B → Send call it with their exact pills, view open or closed.,
+  //   comment=Send: ticked pills with words (goes counts a writer draft only once shown), or exactly the pills a Reply automatic chain hands it (only), as one ordinary staged draft through host.send. The automatic flag lets ordinary Send wait for a Send in flight or an earlier same-conversation receipt instead of refusing; manual Reply Send and the main box's RA&S are unchanged. Another tab's changes come first (vanished keeps words and stops this tap). Pills leave at staging as before; a later refusal keeps the staged draft and the page's reason. Every Reply refusal including a pill still refining uses away so its reason is visible with the view closed. Other pills stay; with no words left the view closes. No activation-time destination or consumed staged-id contract here (U34).,
   // ]
   function send(r, only = null) {
     settle(r);
     if (vanished(r)) { away(r, 'Another tab sent, emptied or cleaned up this reply, so this Send stopped. Your words are kept: Send again if you mean it.'); return 'refused'; }
     const here = view?.reply === r, chosen = only || r.pills.filter(goes), host = config.host;
-    if (!chosen.length) { say(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
-    if (chosen.some(p => jobs.has(p.id))) { say(r, 'A pill is still refining: Send once it is done (or Cancel it). Nothing was sent.'); return 'refused'; }
+    if (!chosen.length) { away(r, 'Nothing to send yet: tap a pill and say what you want about it.'); return 'refused'; }
+    if (chosen.some(p => jobs.has(p.id))) { away(r, 'A pill is still refining: Send once it is done (or Cancel it). Nothing was sent.'); return 'refused'; }
     const target = host?.target?.();
     if (!target) { away(r, 'Choose a Manager first; nothing was sent and your words are kept.', true); return 'refused'; }
-    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n')); }
+    try { host.send(chosen.map(p => section(r, p, target)).join('\n\n---\n\n'), {automatic: !!only}); }
     catch (e) { away(r, 'Not sent: ' + (e.message || 'unknown error') + ' · your words are kept here.', true); return 'failed'; }
     r.pills = r.pills.filter(p => !chosen.includes(p));
     if (r.active && !r.pills.some(p => p.id === r.active)) r.active = r.pills[0]?.id || null;
@@ -958,7 +958,7 @@
     // A shortcut of the page's while the view owns the screen (app.js wire): 'refine' is its Refine, anything else its go action.
     shortcut(kind) { if (view) (kind === 'refine' ? view.refine : view.go).click(); },
     // The page's layout, its Refine-key hint, its storage prefix and its host: target() → {session, name} of the selected Manager (or null);
-    // send(text) stages one ordinary draft and sends it by the page's ordinary Send, throwing while nothing was staged; focus() (a desktop
+    // send(text, {automatic}) stages one ordinary draft and sends it by the page's ordinary Send (automatic waits for earlier Sends), throwing while nothing was staged; focus() (a desktop
     // page) takes the focus back as the view closes.
     configure({ sheet, setup, prefix, host } = {}) {
       if (typeof sheet === 'boolean') config.sheet = sheet; if (typeof setup === 'string' && setup) config.setup = setup;
