@@ -142,6 +142,7 @@ html.view-on main > #desktop-view { display:flex; }
 #stars-divider,#stars-pane { display:none; }
 html.stars-on main > #stars-pane { display:flex; }
 #rounds-divider,#rounds-pane { display:none; }
+html.rounds-on body.embedded main > #rounds-pane { display:flex; }
 @media(min-width:641px) {
   html.view-on main { grid-template-columns:clamp(200px,var(--side-width,34%),75%) 8px minmax(0,1fr) 8px clamp(200px,var(--view-width,40%),75%); }
   html.view-on.hide-sidebar main { grid-template-columns:minmax(0,1fr) 8px clamp(200px,var(--view-width,40%),75%); }
@@ -160,6 +161,29 @@ html.stars-on main > #stars-pane { display:flex; }
   html.stars-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--view); }
   html.stars-on:not(.hide-conversation) main > #stars-divider,html.stars-on.view-on main > #view-divider { display:block; }
   html.stars-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
+  /* The third optional right column. The first visible right-hand pane takes the conversation's flexible place when
+     Conversation is hidden; only dividers between visible columns show. Existing layouts with Rounds off are unchanged. */
+  html.rounds-on main { --list:minmax(0,clamp(200px,var(--side-width,34%),75%)); --rounds:minmax(0,clamp(200px,var(--rounds-width,34%),75%));
+    --stars:minmax(0,clamp(200px,var(--stars-width,34%),75%)); --view:minmax(0,clamp(200px,var(--view-width,40%),75%));
+    grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds); }
+  html.rounds-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds); }
+  html.rounds-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(0,1fr); }
+  html.rounds-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(0,1fr); }
+  html.rounds-on.stars-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds) 8px var(--stars); }
+  html.rounds-on.stars-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds) 8px var(--stars); }
+  html.rounds-on.stars-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars); }
+  html.rounds-on.stars-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--stars); }
+  html.rounds-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds) 8px var(--view); }
+  html.rounds-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds) 8px var(--view); }
+  html.rounds-on.view-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--view); }
+  html.rounds-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--view); }
+  html.rounds-on.stars-on.view-on main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--rounds) 8px var(--stars) 8px var(--view); }
+  html.rounds-on.stars-on.view-on.hide-sidebar main { grid-template-columns:minmax(150px,1fr) 8px var(--rounds) 8px var(--stars) 8px var(--view); }
+  html.rounds-on.stars-on.view-on.hide-conversation main { grid-template-columns:var(--list) 8px minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
+  html.rounds-on.stars-on.view-on.hide-sidebar.hide-conversation main { grid-template-columns:minmax(150px,1fr) 8px var(--stars) 8px var(--view); }
+  html.rounds-on:not(.hide-conversation) main > #rounds-divider,
+  html.rounds-on.stars-on main > #stars-divider,html.rounds-on.view-on main > #view-divider,
+  html.rounds-on.hide-conversation:not(.hide-sidebar) main > #sessions-divider { display:block; }
 }
 aside,section { min-width:0; }
 aside { display:flex; flex-direction:column; overflow:hidden; font-size:var(--side-fs); padding-right:2px; }
@@ -1110,7 +1134,7 @@ body.side-dragging #desktop-view-frame { pointer-events:none; }
 .tool-size[data-tier=huge] { font-size:calc(var(--size-huge-fs) + var(--tool-size-lift,0px) * var(--size-lift-scale)); font-weight:750; background:var(--size-huge-bg); padding:0 5px; border-radius:3px; }
 
 .tools-only .event-prose,.tools-only .event-thinking { display:none; } .tools-only .history-event:not(.has-tools) { display:none; }
-@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } #desktop-view,#stars-pane { height:70vh; } }
+@media(max-width:640px) { main { grid-template-columns:minmax(0,1fr); height:auto; } .side-divider { display:none; } aside { max-height:240px; } #history-viewport { height:60vh; flex:none; } #desktop-view,#stars-pane,#rounds-pane { height:70vh; } }
 @media(forced-colors:active) { .tool-size { color:CanvasText; } .tool-bar.accepted { border-left-color:Highlight; } }
 /* The same component embedded in the Claude pane needs no second-tab chrome. */
 body.embedded > header { display: none; }

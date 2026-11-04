@@ -41,10 +41,11 @@
   const FOCUS_POLL_MS = 700, FOCUS_FINAL = ['done','failed','expired','superseded'];
   // The session list's width (percent of the page), dragged on its divider and remembered in this browser.
   const SIDE_WIDTH = 'pane_sidebar_width', SIDE_DEFAULT = 34, SIDE_MIN = 16, SIDE_MAX = 70;
-  // The page's column dividers (sideDivider): the session list's width, and View's and ★ Starred's, measured from the right.
+  // The page's column dividers (sideDivider): the session list's width, and Rounds/Starred/View measured from the right.
   const COLUMNS = Object.freeze({side: {divider: 'sessions-divider', property: '--side-width', key: SIDE_WIDTH, initial: SIDE_DEFAULT, min: SIDE_MIN, max: SIDE_MAX, state: 'sideWidth'},
     view: {divider: 'view-divider', property: '--view-width', key: 'pane_view_width_v1', initial: 40, min: 16, max: 70, state: 'viewWidth', fromRight: true},
-    stars: {divider: 'stars-divider', property: '--stars-width', key: 'pane_stars_width_v1', initial: 34, min: 16, max: 70, state: 'starsWidth', fromRight: true}});
+    stars: {divider: 'stars-divider', property: '--stars-width', key: 'pane_stars_width_v1', initial: 34, min: 16, max: 70, state: 'starsWidth', fromRight: true},
+    rounds: {divider: 'rounds-divider', property: '--rounds-width', key: 'pane_rounds_width_v1', initial: 34, min: 16, max: 70, state: 'roundsWidth', fromRight: true}});
   // This tab's last accepted Inspect and the conversation it was clicked in (sessionStorage: survives a reload, not the tab).
   const HELD_CALL = 'pane_tool_held';
   // Subagent groups Dan folded by hand (session|turn|agent keys, newest last, bounded).
@@ -6606,7 +6607,7 @@
     //   id=opc-pane@sideDivider,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=The page's draggable column dividers (pointer capture, Left/Right arrows, Home/End), the round-5 column-divider pattern: the session list's width beside the conversation (--side-width) and View's from the right (--view-width), each one percent of main in a CSS variable, clamped and remembered in this browser.,
+    //   comment=The page's column widths for sideDivider (pointer capture Left/Right Home/End): Programs from the left and Rounds Starred View from the right, each a percent of main in its own CSS variable, clamped and remembered in this browser.,
     // ]
     function setSideWidth(value,save=false,column=COLUMNS.side) {
       const c=column,main=$(c.divider)?.parentNode,width=Math.max(c.min,Math.min(c.max,Number.isFinite(value)?value:c.initial));
@@ -6736,7 +6737,7 @@
       if(sidebarOnly && $('sessions-cycle')){$('sessions-cycle').onclick=cyclePhoneTree;cycleLabel();}
       if($('sessions-favorites')){$('sessions-favorites').onclick=()=>foldFavorites();favoritesLabel();}
       if(sidebarOnly && $('sessions-pinned-fold'))$('sessions-pinned-fold').onclick=togglePinned;
-      sideDivider();sideDivider(COLUMNS.view);sideDivider(COLUMNS.stars);
+      sideDivider();sideDivider(COLUMNS.view);sideDivider(COLUMNS.stars);sideDivider(COLUMNS.rounds);
       // Choosing a live seal filter reads the latest status scan once (loadSealScan); a change drops an open Seal all preview.
       $('sessions-role').onchange=()=>{state.seals.preview=null;if(!state.archive && ['seal:unfinished','seal:finished','seal:sealed'].includes($('sessions-role').value))void loadSealScan();inventory();};
       if($('sessions-view')){$('sessions-view').value=setView();$('sessions-view').onchange=()=>void setView($('sessions-view').value);}
@@ -6888,7 +6889,7 @@
       globalThis.opcShowTurn=turn=>history.showTurn(turn);
       globalThis.opcCurrentManager=Object.freeze({read:history.currentManager,open:history.openCurrentManager});
       globalThis.opcDesktopView=Object.freeze({open:(handle,origin)=>history.openView(handle,origin || {from:'outside'}),show:pane=>history.showPane(pane || 'view'),
-        changed:()=>{history.viewChanged();history.starsChanged();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef)});
+        changed:()=>{history.viewChanged();history.starsChanged();history.roundsHost();},turnOf:callRef=>history.callTurn(callRef),starOf:callRef=>history.callStar(callRef)});
     }
   }
 })();
