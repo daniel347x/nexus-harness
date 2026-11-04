@@ -282,7 +282,8 @@
     const cg=()=>leadItem()?.querySelector('.claude-glance');
     check('glance parity: the 💬 reads /api/claude/glance once for that UUID (its folder as the hint); the conversation view is untouched',
       claudeGlances.length===1&&claudeGlances[0]==='/api/claude/glance?uuid='+lead.uuid+'&cwd=%2Fhome%2Fdan'&&!!cg()&&
-      api.state.session===sessionNow&&api.state.generation===generationNow&&leadItem().classList.contains('glancing'));
+      api.state.session===sessionNow&&api.state.generation===generationNow&&leadItem().classList.contains('glancing')&&
+      (leadItem().querySelector('.session-glance-chip')||menuItem('session-glance-chip'))?.getAttribute('aria-expanded')==='true');
     check('glance parity: the Claude glance shows its messages as the OpenCode one does, its head the row\'s state, model and newest record, its UUID with copy, no CodeNomad button',
       [...cg().querySelectorAll('.glance-msg .glance-text')].map(n=>n.textContent).join('|')==='go now|Checking the tree first.'&&
       cg().querySelector('.glance-msg[data-role=assistant] .glance-who').textContent.startsWith('said')&&cg().querySelector('.glance-id').textContent===lead.uuid&&

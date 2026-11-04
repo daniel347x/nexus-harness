@@ -127,9 +127,11 @@
       await quiet(v.scrollTop+end(newest).getBoundingClientRect().top-v.getBoundingClientRect().bottom+2);
       check('desktop: scrolling until the new turn has ended on screen shows it to the reader; the pill stays the under-way marker, never a count ['+JSON.stringify({text:badge.textContent,unseen:badge.dataset.unseen,streaming:api.state.rounds?.streaming,following:following()})+']',
         end(newest).getBoundingClientRect().bottom<=v.getBoundingClientRect().bottom+1&&!following()&&badge.textContent==='⋯ ↓'&&badge.dataset.unseen==='true');
-      const at=w.fixture.events[ref()].findIndex(e=>e.recordRef===newest),was=w.fixture.events[ref()][at];
+      // The pill has no count to tell this turn from the second arrival still unseen below, so its arrival pulse does:
+      // cleared here, it comes back only when the growth makes this already-seen turn new again (seen-latest.js track).
+      const at=w.fixture.events[ref()].findIndex(e=>e.recordRef===newest),was=w.fixture.events[ref()][at];delete badge.dataset.pulse;
       w.fixture.events[ref()][at]={...was,text:was.text+'\n\nStreamed on. '.repeat(120)};api.state.nextPoll=0;await until(()=>el('history-events').textContent.includes('Streamed on.'));await sleep(50);
-      check('desktop: a seen turn growing past the view is new again, amber: "⋯ ↓"',badge.textContent==='⋯ ↓'&&badge.dataset.unseen==='true');
+      check('desktop: a seen turn growing past the view is new again, pulsing, amber: "⋯ ↓"',badge.textContent==='⋯ ↓'&&badge.dataset.unseen==='true'&&badge.dataset.pulse==='on');
       // The Rounds pill opens the rounds list; its ↓ Latest is the jump to the newest turn, Following again.
       badge.click();await sleep(80);
       const roundsPanel=el('history-rounds');
