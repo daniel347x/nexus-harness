@@ -87,7 +87,9 @@
     const shown=n=>!!n?.getClientRects().length,near=(a,b)=>Math.abs(a-b)<=1;
     check('off on first load, no pane divider; one hidden pop-up list',button('rounds').getAttribute('aria-pressed')==='false'&&!shown(he('rounds-pane'))&&!shown(he('rounds-divider'))&&hd.querySelectorAll('#history-rounds-list').length===1);
     for(const p of ['tool','sidebar'])button(p).click();await frames();
-    const open=async(s=A)=>{api.state.follow=true;api.state.followPaused=false;api.state.scrollIntent=0;await api.browse(s);await until(()=>!api.state.loading&&api.state.rows.size===100,'newest page');await until(()=>api.state.rounds?.rounds.length===60,'whole outline');await frames();};
+    timings.outline_opens=[];
+    const open=async(s=A)=>{const begin=performance.now(),before=inert.requests.length;api.state.follow=true;api.state.followPaused=false;api.state.scrollIntent=0;await api.browse(s);await until(()=>!api.state.loading&&api.state.rows.size===100,'newest page');await until(()=>api.state.rounds?.rounds.length===60,'whole outline');await frames();
+      timings.outline_opens.push({session:s.sessionRef,elapsed_ms:+(performance.now()-begin).toFixed(2),lean_pages:inert.requests.slice(before).filter(u=>u.includes('lean=1')).length});};
     await open();
     let list=he('history-rounds-list'),panel=he('history-rounds'),viewport=he('history-viewport'),pill=he('history-latest-badge');
     const row=n=>[...he('history-events').children].find(e=>e.querySelector('.event-prose')?.textContent.startsWith('R'+String(n).padStart(2,'0')+' answer'));
@@ -154,8 +156,8 @@
     const dot=li(55).querySelector('button.round-read');dot.click();await until(()=>inert.posts.length===postCount+1,'dot write');
     check('read dot toggles exactly its round through existing store',inert.posts.at(-1).set[C.R[55].reply.star.key]===true&&li(55).querySelector('button.round-read').textContent==='○');
     show(li(55));await frames();li(55).querySelector('.round-more').click();await frames();
-    check('⋯ opens the existing menu without a jump',!!hd.querySelector('.opc-stars-menu')&&shown(panel));
-    hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape closes only row menu',!hd.querySelector('.opc-stars-menu')&&shown(panel));
+    check('⋯ opens the existing menu without a jump',!!hd.querySelector('.opc-stars-menu:popover-open')&&shown(panel));
+    hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape closes only row menu',!hd.querySelector('.opc-stars-menu:popover-open')&&shown(panel));
     li(55).querySelector('.round-jump').dispatchEvent(new hw.MouseEvent('contextmenu',{bubbles:true,cancelable:true}));await until(()=>he('item-stars').querySelector('.opc-stars-expanded'),'whole reader');
     check('hold/context-menu reads whole message over the pane',he('item-stars').querySelector('.opc-stars-reader')&&shown(panel));
     hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));await frames();check('Escape returns from whole reader to pane',he('item-stars').hidden&&shown(panel));
@@ -181,6 +183,16 @@
     const widthKey=inert.stores.viewer.get('pane_rounds_width_v1');check('real divider drag widens Rounds and persists its own width',he('rounds-pane').getBoundingClientRect().width>width+40&&Number(widthKey)>34);
     await loadViewer();list=he('history-rounds-list');panel=he('history-rounds');viewport=he('history-viewport');pill=he('history-latest-badge');await open();
     check('frame reload keeps shown preference and width, re-hosts exactly one list at K3',shown(panel)&&panel.parentElement===he('rounds-pane')&&inert.stores.viewer.get('pane_rounds_width_v1')===widthKey&&hd.querySelectorAll('#history-rounds-list').length===1);
+    let release;inert.hold=new Promise(r=>release=r);await api.browse(B);await until(()=>!api.state.loading&&list.textContent.includes('B60'),'window before outline');
+    const beforeAim=list.firstElementChild;
+    check('K3 new conversation initially places an unread round in its resident window',!!beforeAim&&beforeAim.at.seq>=560&&api.state.roundsAim);
+    inert.hold=null;release();await until(()=>api.state.rounds.rounds.length===60&&list.textContent.includes('B01'),'late outline');await frames();
+    check('K3 untouched pane aims at an earlier unread round from the existing outline',nearTop(list.firstElementChild)&&list.firstElementChild.at.seq===0);
+    panel.dispatchEvent(new hw.PointerEvent('pointerdown',{bubbles:true}));list.scrollTop=400;await frames();const freshTop=list.scrollTop,freshNodes=[...list.children],freshPosts=inert.posts.length;
+    D.E.push(...D.E.slice(0,11).map((e,i)=>({...e,seq:660+i,uuid:'arrival-'+i,recordRef:'arrival-r'+i,time:e.time+10000,text:e.text.replaceAll('B01','B61'),
+      ...(e.star?{star:{key:'item:claude:'+B.executionId+'@arrival-'+i,ref:'arrival-ref'+i}}:{})})));
+    await until(()=>api.state.rounds.rounds.length===61,'existing rounds cadence arrival');await frames();
+    check('K7 existing update cadence adds the new round in place, keeping touched list scroll and all old rows; no mark',list.children.length===122&&near(list.scrollTop,freshTop)&&freshNodes.every((n,i)=>list.children[i]===n)&&inert.posts.length===freshPosts&&!api.state.roundsAim);
     // History stays ordinary/read-only; the same host and controls, with no live lean route.
     const beforeHistory=inert.requests.length;await api.browse({backend:'history',key:SK,source:'history',role:'Manager',host:{role:'manager'},title:'Archived rounds',sessionRef:'hs-1',scopes:[{scopeRef:'hsc-1',label:'main'}]});
     await until(()=>!api.state.loading&&api.state.rounds?.rounds.length===60,'History rounds');await frames();
