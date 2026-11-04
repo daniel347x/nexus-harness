@@ -1,10 +1,14 @@
 """Stage-1b grammar/history regressions ported from the audit's isolated probes."""
+import asyncio
+from copy import deepcopy
+
 import pytest
 import yaml
 
 import oc_archive_cut as A
 import oc_archive_inventory as I
 from test_oc_archive_scopes import node, plan, moved
+from test_oc_archive_narrow import Fake, IDS, planned, state_note
 
 
 def history(identifier, version, written=2):
@@ -53,3 +57,74 @@ def test_lowercase_known_support_in_multi_handle_wrapper_has_subtree_extent():
     assert "done" not in moved(output)
     kinds = {c["id"]: c["extent"] for c in output["scope_entries"][0]["classifications"]}
     assert kinds == {"primary": "subtree", "support": "subtree"}
+
+
+@pytest.mark.parametrize("prefix,suffix", [("⭐ ", " completed socket"), (" \t", " completed socket"),
+    ("🏷️", "completed socket"), ("👩‍👩‍👧‍👦 ", " completed socket"), ("1️⃣ ", " completed socket"),
+    ("‼️", " completed socket"), ("ℹ️", " completed socket"), ("↔️", " completed socket"),
+    ("", "completed socket")])
+def test_explicit_keep_resolves_an_ap_after_supported_leading_decoration(prefix, suffix):
+    candidate = node("socket", "OPEN00", name=prefix + "[ap:OPEN00]" + suffix, note="## Result\nFinished.")
+    decoy = node("decoy", name="A title cites [ap:OPEN00]", note="## Result\nDone.")
+    output = plan([candidate, decoy], keep_writable={"written": 1, "nodes": ["[ap:OPEN00]"]})
+    assert "socket" not in moved(output) and "decoy" in moved(output)
+    assert I.HandleIndex([candidate, decoy]).candidates("OPEN00") == ["socket"]
+    assert I.inventory_row(candidate)["ap_id"] == "[ap:OPEN00]"
+    assert I.inventory_row(decoy)["ap_id"] is None
+    for ordinary in ("‼", "ℹ", "↔", "1", "*", "#", "ordinary "):
+        assert I.inventory_row({**candidate, "name": ordinary + "[ap:OPEN00]"})["ap_id"] is None
+
+
+def test_history_prose_cannot_override_the_locator_keep_list():
+    legitimate, decoy = history("legit", 1, 2), history("decoy", 2, 3)
+    decoy["note"] = decoy["note"].replace("OPEN00", "OTHER00")
+    output = plan([node("socket", "OPEN00", note="## Result\nDone."),
+                   node("other", "OTHER00", note="## Result\nDone."), legitimate, decoy],
+                  keep_writable=None, pruned_1="[ap:LEGIT]", in_flight=[{"resolved": True, "role": "see [ap:DECOY]"}])
+    assert output["keep_source"].startswith("legit:")
+    assert "socket" not in moved(output) and "other" in moved(output)
+
+
+def test_snapshot_external_history_discovery_uses_only_the_locator_set():
+    state = {"pruned_1": "[ap:LEGIT]", "role": "see [ap:DECOY]"}
+    records = [node("root", parent="parent"), node("socket", "OPEN00"),
+               node("state", note="```yaml\n" + yaml.safe_dump({"conductor_state": state}) + "```"),
+               {**history("legit", 1), "parent_id": "elsewhere"},
+               {**history("decoy", 2, 3), "parent_id": "elsewhere"}]
+    inventory = I.inventory_from_snapshot({"nodes_export": {"nodes": records}}, "[ap:ROOT]", I.DOCK_TAGS)
+    assert {r["id"] for r in inventory["rows"]} == {"root", "socket", "state", "legit"}
+    assert I.decode_cut_state(state, inventory["rows"])["keep_source"].startswith("legit:")
+
+
+def test_narrow_history_authority_matches_the_locator_only_planner(tmp_path, monkeypatch):
+    monkeypatch.setitem(IDS, "decoy", "00000020-1111-4111-8111-111111111111")
+    async def run():
+        wf = Fake()
+        root, _, output = await planned(wf, tmp_path / "initial")
+        entry = next(e for e in output["program"] if e["row"]["id"] == IDS["two"])
+        for key, written, nodes in (("history", 2, ["[ap:TWO]"]), ("decoy", 3, [])):
+            state = {"version": 1, "keep_writable": {"written": written, "nodes": nodes}}
+            wf.rows[IDS[key]] = {"id": IDS[key], "name": f"[ap:{key.upper()}] history", "parent_id": IDS["root"],
+                                "note": "```yaml\n" + yaml.safe_dump({"conductor_state": state}) + "```", "createdAt": 1, "modifiedAt": 2}
+        wf.rows[IDS["state"]]["note"] = state_note(keep_writable=None, pruned_1="[ap:HISTORY]",
+            in_flight=[{"resolved": True, "role": "see [ap:DECOY]"}])
+        proof = await A.read_move_evidence(wf, root, entry, scry_dir=tmp_path / "narrow")
+        assert not proof["eligible"] and "keep_writable" in proof["reasons"]
+    asyncio.run(run())
+
+
+def test_tilde_fenced_result_is_not_an_actual_result():
+    candidate = node("socket", note="Still writing; example:\n~~~markdown\n## Result\nnot written yet\n~~~\n")
+    assert "socket" not in moved(plan([candidate]))
+
+
+def test_tilde_fenced_partial_does_not_cancel_the_actual_result():
+    candidate = node("socket", note="## Result\nDelivered.\n~~~markdown\n## PARTIAL\nexample only\n~~~\n")
+    assert "socket" in moved(plan([candidate]))
+
+
+def test_tilde_markdown_gate_is_not_authority_but_yaml_gate_still_is():
+    note = "~~~markdown\ngate_record:\n  artifact: Decision\n~~~\n"
+    candidate = node("decision", note=note)
+    assert "decision" not in moved(plan([candidate]))
+    assert "decision" in moved(plan([{**candidate, "note": note.replace("~~~markdown", "~~~yaml")}]))

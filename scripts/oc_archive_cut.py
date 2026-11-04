@@ -24,7 +24,6 @@ from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, deco
                                   handle_tokens, inventory_row, parent_cycles, subtree_ids, target_field)
 from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
-from oc_archive_inventory import history_references
 from oc_archive_inventory import unix_time as timestamp
 SCRY_DIR = Path("/mnt/c/tmp")
 _SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
@@ -167,6 +166,7 @@ def with_scry_artifacts(function):
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
 WORKING = "📁 Working notes"
 EARLIER_WORKING = WORKING + " · earlier"
+FENCE_RE = re.compile(r"^(`{3,}|~{3,})([^\n]*)\n(.*?)^\1[ \t]*$", re.M | re.S)
 
 
 def title(row):
@@ -193,9 +193,14 @@ def selected_scopes(state):
     return key, value, [value] if isinstance(value, str) else value if isinstance(value, list) else None
 
 
+def strip_fences(note):
+    """Remove backtick and tilde fenced blocks by the same Markdown grammar."""
+    return FENCE_RE.sub("", note or "")
+
+
 def completed_result(note):
-    # A quoted/fenced example is not a real Markdown section.
-    prose = re.sub(r"```[^\n]*\n.*?```", "", note or "", flags=re.S)
+    """A real Result section, not an example in either Markdown fence style."""
+    prose = strip_fences(note)
     sections = list(re.finditer(r"^##[ \t]+(Result|PARTIAL)\b", prose, re.M | re.I))
     return bool(sections and sections[-1][1].lower() == "result")
 
@@ -205,10 +210,10 @@ def record_time(row):
 
 
 def own_record(note, key):
-    """Read an actual record, not a dispatch mapping or a labeled quoted sample."""
+    """Read an own record; YAML fences count, Markdown/example fences do not."""
     if not isinstance(note,str) or key not in note:
         return None
-    fences = list(re.finditer(r"^(`{3,})([^\n]*)\n(.*?)^\1[ \t]*$",note,re.M|re.S))
+    fences = list(FENCE_RE.finditer(note))
     found = False
     for fence in fences:
         if fence[2].strip().lower() not in ("","yaml","yml"):
@@ -227,7 +232,7 @@ def own_record(note, key):
         return None
     # Shared reader handles genuinely bare record blocks. Blockquote prefixes
     # are not removed: they must never promote a quoted key into authority.
-    bare_note = re.sub(r"^(`{3,})[^\n]*\n.*?^\1[ \t]*$","",note,flags=re.M|re.S)
+    bare_note = strip_fences(note)
     bare = re.search(rf"^{re.escape(key)}\s*:",bare_note,re.M)
     if bare:
         prefix = bare_note[:bare.start()].rstrip().splitlines()
@@ -738,7 +743,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves one frozen move unchanged from depth-two facts complete candidates Q3 notes ancestry hard keeps scopes and writers; the shared run owner cleans all raw reads and exact keystones even when a read or cleanup fails.,
+#   comment=Proves one frozen move unchanged from depth-two facts complete candidates locator-only Q3 history ancestry hard keeps scopes and writers; one run owner cleans all raw reads and exact keystones even on failure.,
 # ]
 @with_scry_artifacts
 async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False):
@@ -750,7 +755,8 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
     already contains complete small candidates and the referenced keep history;
     only truncated candidates or absent history notes need additional scry.
     New/removed/lineage edits also keep it.
-    Current state/keep history is discovered by note role. All hard references
+    Current state/keep history uses note roles and the shared history locator set.
+    All hard references
     touching the complete candidate or its current ancestors block the move.
     An ancestor primary is treated as subtree unless its connective extent is
     proved by Dock/root identity or an unchanged FINAL anchor in this candidate.
@@ -795,10 +801,9 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
             # Discover ALL current in-program role keys, including a referenced
             # record that acquired a history role after the original plan.
             matches = HandleIndex(await state_role_matches(wf,program))
-            refs = list(dict.fromkeys(history_references(state)))
-            locators = set(history_locator_references(state))
+            locators = history_locator_references(state)
             read_ids = set()
-            for handle in dict.fromkeys([h for h in refs if matches.candidates(h)]+list(history_locator_references(state))):
+            for handle in locators:
                 try:
                     chain = await ancestry(handle)  # original handle: ambiguity may not be shaved away
                 except (ValueError,RuntimeError,KeyError) as error:
@@ -809,8 +814,6 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
                 # In-program non-role locator records cannot supply Q3. For
                 # external locators preserve read_program's note-role fallback.
                 if record_id in read_ids or program in [r["id"] for r in chain] and record_id not in matches.rows:
-                    continue
-                if record_id not in matches.rows and handle not in locators:
                     continue
                 record = next((r for r in top if r["id"] == record_id),None)
                 if record is None:

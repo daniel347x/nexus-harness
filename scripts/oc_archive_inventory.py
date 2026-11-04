@@ -10,11 +10,13 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timezone
 import re
+import unicodedata
 
 from oc_view import extract_yaml_block
 
 
-AP_RE = re.compile(r"^\[ap:([a-z0-9]+)\](?:\s|$)", re.I)
+AP_RE = re.compile(r"\[ap:([a-z0-9]{3,})\]", re.I)
+EMOJI_VS16_BASES = frozenset({0x203C, 0x2049, 0x2139, *range(0x2194, 0x219A), 0x2934, 0x2935, 0x3030, 0x303D})
 TAGS_RE = re.compile(r"(?:^|\s)(#[\w-]+)(?=\s|$)")
 REFERENCE_RE = re.compile(r"\[ap:[a-z0-9]+\]|(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?(?![\w-])", re.I)
 HANDLE_RE = re.compile(r"\[ap:[a-z0-9]+\]|\[[a-z0-9]{3,}\]|ap:[a-z0-9]{3,}|(?<![\w-])[a-f0-9]{8,}(?:-[a-f0-9]+)*(?![\w-])", re.I)
@@ -25,6 +27,41 @@ DOCK_TAGS = ("#wfy-ns", "#mealplan-docks")
 
 class InventoryIncomplete(ValueError):
     """Observed incomplete source evidence; no plan may consume this inventory."""
+
+
+# @beacon[
+#   id=oc-archive-cut@leading_ap,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Recognizes only an AP at the name's leading edge after NEXUS-supported whitespace emoji components keycaps and VS16 fallback bases; mid-title citations never become identity.,
+# ]
+def leading_ap(name):
+    """Mirror NEXUS's _split_leading_ap_handle decoration scan on raw names.
+
+    Keep the match's original offsets for title extraction. Ordinary text ends
+    the scan; emoji content stays untouched when no leading AP follows it.
+    """
+    offset = 0
+    while offset < len(name):
+        ch = name[offset]
+        if ch.isspace():
+            offset += 1
+        elif ch in "0123456789#*":
+            end = offset + 1
+            if end < len(name) and name[end] == "\ufe0f":
+                end += 1
+            if end >= len(name) or name[end] != "\u20e3":
+                break
+            offset = end + 1
+        elif ord(ch) in EMOJI_VS16_BASES:
+            if offset + 1 >= len(name) or name[offset + 1] != "\ufe0f":
+                break
+            offset += 2
+        elif ch in "\u200d\ufe0f\ufe0e" or ord(ch) >= 0x1F000 or unicodedata.category(ch) in ("So", "Sk", "Mn", "Cs"):
+            offset += 1
+        else:
+            break
+    return AP_RE.match(name, offset)
 
 
 def target_field(key):
@@ -85,7 +122,7 @@ class HandleIndex:
         self.uuid_prefixes = defaultdict(list)
         for identifier, row in self.rows.items():
             self.uuid_prefixes[identifier.replace("-", "").lower()[:8]].append(identifier)
-            m = AP_RE.match(row.get("name") or "")
+            m = leading_ap(row.get("name") or "")
             ap = m[1] if m else str(row.get("ap_id") or "").removeprefix("[ap:").removesuffix("]")
             if ap:
                 self.ap[ap.upper()].append(identifier)
@@ -172,10 +209,10 @@ def keep_history_records(note):
 #   id=oc-archive-cut@decode_cut_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Decodes live state and source-spelled handles; live keep-list wins otherwise referenced history supplies the newest written/version list; unparseable history versions warn and rank as unknown without stopping the run.,
+#   comment=Decodes live state and source-spelled handles; live keep-list wins otherwise only history-prune locators supply the newest written/version list; unparseable history versions warn and rank as unknown without stopping the run.,
 # ]
 def decode_cut_state(state, rows, state_note=None, finished=False):
-    """Select a keep-list without historical scopes; unknown versions warn, not raise.
+    """Select locator-only keep history without scopes; unknown versions warn, not raise.
 
     Written time ranks first. On a written-time tie an unknown version ranks below
     every known integer; the stable origin string breaks remaining ties.
@@ -205,7 +242,7 @@ def decode_cut_state(state, rows, state_note=None, finished=False):
     source = "live" if keep is not None else None
     if keep is None and not finished:
         histories = []
-        for handle in dict.fromkeys(history_references(state)):
+        for handle in history_locator_references(state):
             record = index.resolve(handle)
             if not record:
                 continue
@@ -244,7 +281,7 @@ def unix_time(value):
 def inventory_row(record, order=0, dock_tags=()):
     """Normalize a cache record or existing row without inventing unread notes."""
     name = record.get("name") or ""
-    ap = AP_RE.match(name)
+    ap = leading_ap(name)
     trailing = re.search(r"(?:\s+#[\w-]+)+\s*$", name)
     tags = trailing.group().split() if trailing else []
     # Full source names own identity/tags; separate columns remain compatible
@@ -344,10 +381,10 @@ def inventory_from_scry(reply, dock_tags=DOCK_TAGS, terrain=None):
 
 
 def history_locator_references(state):
-    """Only history/prune locator values need external record-role reads.
+    """The one history/prune locator set for live, frozen and recheck readers.
 
-    Inside the inventory the decoder can cheaply test all state references.
-    Outside it, unrelated dispatch/role citations must not become per-node GETs.
+    Unrelated dispatch/role citations never select a historical keep-list, even
+    when their records happen to be cheap to read inside the inventory.
     """
     if isinstance(state,dict):
         found = []
@@ -415,10 +452,10 @@ def is_keep_history(note):
 #   id=oc-archive-cut@inventory_from_snapshot,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Projects complete ordered program rows and Q3 note-role history from an offline nodes-export snapshot; reports parent cycles and preserves completed identities.,
+#   comment=Projects complete ordered program rows and locator-only Q3 note-role history from an offline snapshot; preserves completed and decorated leading-AP identities and reports parent cycles.,
 # ]
 def inventory_from_snapshot(snapshot, program, dock_tags):
-    """Pure F3′ adapter, retaining completed rows and referenced keep history."""
+    """Pure snapshot adapter retaining completed rows and locator-only keep history."""
     records = snapshot["nodes_export"]["nodes"]
     index = {r["id"]: r for r in records}
     if len(index) != len(records):
@@ -440,7 +477,7 @@ def inventory_from_snapshot(snapshot, program, dock_tags):
         row["in_program"] = True
     state_row = next((r for r in rows if r.get("parent_id") == root_record["id"] and extract_yaml_block(r["note"] or "", "conductor_state")), None)
     state = decode_record(state_row["note"], "conductor_state") if state_row else {}
-    for handle in dict.fromkeys(history_references(state)):
+    for handle in history_locator_references(state):
         record = handles.resolve(handle)
         if record is None:
             continue  # decoder reports unresolved actual keep entries, not prose refs
