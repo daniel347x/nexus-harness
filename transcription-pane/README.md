@@ -4555,7 +4555,7 @@ API transport, isolated Chrome profiles, never production 9911):
 
     python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --receipt-dir /mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/receipts/pane-browser-receipt
 
-`--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns). The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
+`--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns), or it uses a real-frame CDP driver. `claude-follow` uses real frames for its row-end observations and full Following/paused/finished-round-marks/reload sequence, rather than cutting that sequence off at the virtual-time budget. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
 `phone-table-widths` measures real rendered three- and four-column Markdown tables with long identifiers beside prose

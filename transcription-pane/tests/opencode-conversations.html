@@ -72,9 +72,23 @@
     const rowOf=seq=>api.state.rows.get(api.state.order.find(k=>api.state.rows.get(k).seq===seq));
     const ocItem=id=>[...d.querySelectorAll('#sessions-list .oc-item')].find(n=>n.querySelector('.session-open').title.includes(id));
     check('production initializes without errors',w.fixture.errors.length===0);
-    await api.ocList();await until(()=>!!ocItem('ses_bigsession001'));
-    const big=ocItem('ses_bigsession001'),chip=big.querySelector('.oc-glance-chip'),chipBox=chip.getBoundingClientRect(),rowBox=big.getBoundingClientRect();
-    check('every desktop OpenCode row carries its own 💬 chip inside the row',getComputedStyle(chip).position==='absolute'&&chipBox.right<=rowBox.right+1&&chipBox.width>0&&chip.getAttribute('role')==='button');
+    await api.ocList();await sleep(50);
+    // A fresh Programs load starts collapsed (3dabcd2) and a section first drawn later is seeded collapsed too:
+    // the fixture opens the sections after the OpenCode rows arrive, exactly as a reader does.
+    for(let t;t=d.querySelector('#sessions-list .session-group > h3 .section-toggle[aria-expanded="false"]');)t.closest('h3').click();
+    await until(()=>!!ocItem('ses_bigsession001'));
+    const big=ocItem('ses_bigsession001'),rail=big.querySelector('.session-conversation');
+    // 46b9585 moved a row's secondary controls into its own ⋯ menu: ▤ stays on the rail, the 💬 glance is one
+    // item of that row's menu, and the menu is a body portal fitted inside the viewport.
+    big.querySelector('.session-menu .sidebar-menu-toggle').click();await sleep(30);
+    const rowMenu=d.querySelector('body > .sidebar-menu-panel'),glanceItem=rowMenu&&[...rowMenu.children].find(n=>n.classList.contains('oc-glance-chip'));
+    check('every desktop OpenCode row keeps ▤ on its rail and carries its own 💬 glance in that row\'s ⋯ menu',
+      !!rail&&rail.getAttribute('role')==='button'&&getComputedStyle(rail).display!=='none'&&!!rowMenu&&!rowMenu.hidden&&rowMenu.parentNode===d.body&&
+      !!glanceItem&&glanceItem.getAttribute('role')==='menuitem'&&/glance/.test(glanceItem.dataset.menuLabel||'')&&
+      rowMenu.getBoundingClientRect().right<=d.documentElement.clientWidth+1&&rowMenu.getBoundingClientRect().bottom<=d.documentElement.clientHeight+1);
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(30);
+    check('the row menu closes again without opening a glance or reading any conversation',
+      !d.body.querySelector(':scope > .sidebar-menu-panel')&&d.querySelector('#sessions-list .session-menu .sidebar-menu-panel')?.hidden===true&&!w.fixture.requests.some(u=>String(u).startsWith('/api/opencode/glance')));
     // Cold click → usable tail (100 rows mounted, Following on the last pixel).
     const t0=performance.now();big.querySelector('.session-conversation').click();
     await until(()=>api.state.session?.id==='ses_bigsession001' && api.state.order.length===100 && !api.state.loading && gap()<=1,15000);

@@ -10,22 +10,32 @@
   const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
-    const [html,js,css,md,seenLatest]=await Promise.all(['sessions.html','sessions.js','sessions.css','message-markdown.js','seen-latest.js'].map(read));
+    const [html,js,css,md,seenLatest,marks]=await Promise.all(['sessions.html','sessions.js','sessions.css','message-markdown.js','seen-latest.js','marks.js'].map(read));
     const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
     const [shared,core]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async name=>(await fetch(new URL(name,sharedBase))).text()));
     const [marked,purify]=await Promise.all(['vendor/marked.umd.js','vendor/purify.min.js'].map(read));
     const mock=`
-      window.fixture={errors:[],events:{},epoch:{},generation:{},context:{}};
+      window.fixture={errors:[],events:{},epoch:{},generation:{},context:{},reads:{},readPosts:[],readRevision:0};
       addEventListener('error',e=>fixture.errors.push(e.message));
       const envelope=x=>({schemaVersion:1,backend:'claude',...x});
       const host=(n,uuid)=>({sessionRef:'s'+n,uuid,title:'Manager-Session-'+n,sessionLabel:'Manager-Session-'+n,cwd:'/work',source:'host',role:'Manager',
         state:'ready',lifecycle:'live',executionId:'cc-'+uuid,generation:1,createdAt:1000+n,
         capabilities:{history:true,nativeInput:true,controls:true,subagents:false},scopes:[{scopeRef:'scope-'+n,label:'main'}]});
-      fixture.sessions=[host(181,'u181'),host(182,'u182'),host(183,'u183')];
+      fixture.sessions=[host(181,'00000181-0000-4000-8000-000000000000'),host(182,'00000182-0000-4000-8000-000000000000'),host(183,'00000183-0000-4000-8000-000000000000')];
       fixture.event=(n,text)=>({recordRef:'r'+n,uuid:'uuid-'+n,kind:n%2?'assistant':'user',status:'stored',time:1792000000+n,text:text||('Turn '+n+'\\n\\n'+'A line of prose that wraps. '.repeat(30)),calls:[]});
-      for(const s of fixture.sessions){fixture.events[s.sessionRef]=[];fixture.epoch[s.sessionRef]='epoch-1';for(let i=0;i<12;i++)fixture.events[s.sessionRef].push(fixture.event(i));}
-      window.fetch=async(url)=>{let data;
-        if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:fixture.sessions,hasMore:false,status:'complete'});
+      // This fixture opens a tail page; positions remain dense even though its record ids jump between scenarios.
+      fixture.append=(ref,event)=>{const E=fixture.events[ref];const e={...event,seq:E.length+20};E.push(e);return e;};
+      for(const s of fixture.sessions){fixture.events[s.sessionRef]=[];fixture.epoch[s.sessionRef]='epoch-1';for(let i=0;i<12;i++)fixture.append(s.sessionRef,fixture.event(i));}
+      window.fetch=async(url,init)=>{let data;
+        if(url.startsWith('/api/marks/round-reads')){
+          const q=new URL(url,'http://fixture').searchParams,of=q.get('of');
+          const body=init?.method==='POST'?JSON.parse(init.body):null;
+          const session=body?.session||q.get('session')||(of&&of.slice(5,of.lastIndexOf('@'))),doc=fixture.reads[session]||(fixture.reads[session]={});
+          if(body){fixture.readPosts.push(body);for(const [k,v]of Object.entries(body.set)){if(v===null)delete doc[k];else doc[k]={read:v,at:Date.now()/1000};}fixture.readRevision++;}
+          data={schemaVersion:1,kind:'round-reads',session,since:1,revision:String(fixture.readRevision),reads:doc};
+        }
+        else if(url.startsWith('/api/marks/'))data={schemaVersion:1,kind:url.split('/').at(-1).split('?')[0],revision:'0',entries:{}};
+        else if(url.startsWith('/api/claude/sessions'))data=envelope({sessions:fixture.sessions,hasMore:false,status:'complete'});
         else if(url==='/api/pins')data={schemaVersion:1,pins:{}};
         else if(url.startsWith('/api/claude/events')){const q=new URLSearchParams(url.split('?')[1]),ref=q.get('sessionRef'),scope=q.get('scopeRef');
           data=envelope({sessionRef:ref,scopeRef:scope,fileEpoch:fixture.epoch[ref],leafRef:'leaf',targetRef:'target-'+ref,events:fixture.events[ref].slice(-90),
@@ -37,10 +47,13 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const markup=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(seenLatest)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+      .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(marked)}<\/script><script>${safe(purify)}<\/script><script>${safe(md)}<\/script><script>${safe(marks)}<\/script><script>${safe(seenLatest)}<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');
     let w,d,api;
-    const load=async()=>{frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(200);w=frame.contentWindow;d=w.document;api=w.fixture.api;};
+    // A fresh Programs load starts with its home sections collapsed (3dabcd2); the fixture opens the sections it
+    // reads, exactly as a reader does, and leaves that page default in place.
+    const openSections=()=>{for(let t;t=d.querySelector('#sessions-list .session-group > h3 .section-toggle[aria-expanded="false"]');)t.closest('h3').click();};
+    const load=async()=>{frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(200);w=frame.contentWindow;d=w.document;api=w.fixture.api;openSections();await sleep(80);};
     const el=id=>d.getElementById(id);
     const gap=()=>{const v=el('history-viewport');return v.scrollHeight-v.scrollTop-v.clientHeight;};
     const following=()=>el('history-follow').getAttribute('aria-pressed')==='true'&&el('history-follow-label').textContent==='Following';
@@ -48,16 +61,20 @@
     const invariant=()=>!following()||gap()<=1;
     let n=100;
     const until=async(cond,max=1500)=>{for(let t=0;t<max && !cond();t+=50)await sleep(50);await sleep(60);};
-    const grow=async(ref,text)=>{const key='r'+n;w.fixture.events[ref].push(w.fixture.event(n++,text));api.state.nextPoll=0;await until(()=>api.state.rows.has(key));};
-    // A row by list position, or by its session name: the selected root Manager is pinned above the list
-    // (#sessions-pinned), so list positions shift once one is open. Its ▤ icon opens the conversation.
-    const open=async which=>{const rows=[...d.querySelectorAll('#sessions-list .session-open')];
+    const grow=async(ref,text)=>{const key='r'+n;w.fixture.append(ref,w.fixture.event(n++,text));api.state.nextPoll=0;await until(()=>api.state.rows.has(key));};
+    // A row by position, or by its session name: the newest Manager's family always sits above the list in
+    // #sessions-pinned (feb952e), so position order is Pinned first and then the list, and a name is found in either.
+    const programRows=()=>[...d.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')];
+    const open=async which=>{const rows=programRows();
       const row=typeof which==='number'?rows[which]:rows.find(r=>r.querySelector('.name-text')?.textContent===which);
       row.closest('.session-item').querySelector('.session-conversation').click();await until(()=>api.state.session && !api.state.loading && api.state.order.length>0);};
 
     await load();
     check('production initializes without errors',w.fixture.errors.length===0);
-    check('several open Managers are listed newest created first',[...d.querySelectorAll('#sessions-list .session-name .name-text')].map(x=>x.textContent).join(',')==='Manager-Session-183,Manager-Session-182,Manager-Session-181');
+    const names=scope=>[...d.querySelectorAll(scope+' .session-name .name-text')].map(x=>x.textContent).join(',');
+    check('several open Managers are listed newest created first, the newest family pinned above the list',
+      names('#sessions-pinned')==='Manager-Session-183'&&names('#sessions-list')==='Manager-Session-182,Manager-Session-181'&&
+      /↑ Manager-Session-183 · pinned at top/.test(el('sessions-list').textContent));
     await open(0);
     const ref=()=>api.state.session.sessionRef;
     check('new session: lands Following on the last pixel of a conversation taller than the view',following()&&el('history-viewport').scrollHeight>el('history-viewport').clientHeight*2&&gap()<=1);
@@ -85,55 +102,81 @@
     const v=el('history-viewport');api.state.scrollIntent=Date.now();v.scrollTop=100;v.dispatchEvent(new w.Event('scroll'));await sleep(50);
     check('scrolling up by hand pauses (the toggle says so)',!following()&&el('history-follow-label').textContent.startsWith('Paused'));
     const held=v.scrollTop;api.state.scrollIntent=0;await grow(ref());
-    check('paused never moves the reading position',v.scrollTop===held&&/new/.test(el('history-follow-label').textContent));
+    check('paused never moves the reading position and keeps its Paused label ['+el('history-follow-label').textContent+' · top '+held+'→'+v.scrollTop+']',v.scrollTop===held&&!following()&&el('history-follow-label').textContent.startsWith('Paused'));
     {
-      // The floating badge (the phone's, on the desktop): NEW = not yet seen, not merely "you are above the end".
+      // The floating Rounds pill (the phone's, on the desktop): "⋯ ↓" while the round under way has new rows below,
+      // amber (data-unseen=true) for working material that is not seen yet, and plain "Rounds" once everything below
+      // has been seen. A receipt and the real marks client below also exercise finished-round red/unread, which only
+      // Dan's explicit mark clears; Following and ↓ Latest must not clear it.
       const badge=el('history-latest-badge'),end=key=>api.state.rows.get(key).node.querySelector(':scope > .seen-end');
       const quiet=async top=>{api.state.scrollIntent=0;v.scrollTop=top;v.dispatchEvent(new w.Event('scroll'));await sleep(80);};
-      const newest='r'+(n-1),expectLit=api.state.rows.get(newest).node.classList.contains('turn-final')?'final':'true'; // red when it is a final reply
-      check('desktop: the turn that arrived while paused lights the floating badge "1 new ↓", pulsing; the Paused label says the same',
-        !badge.hidden&&badge.textContent==='1 new ↓'&&badge.dataset.unseen===expectLit&&badge.dataset.pulse==='on'&&/Paused · 1 new ↓/.test(el('history-follow-label').textContent));
+      const newest='r'+(n-1);
+      check('desktop: the turn that arrived while paused lights the floating Rounds pill "⋯ ↓" in the working amber, the toggle staying Paused ['+badge.textContent+' · '+w.getComputedStyle(badge).animationName+']',
+        !badge.hidden&&badge.textContent==='⋯ ↓'&&badge.dataset.unseen==='true'&&w.getComputedStyle(badge).backgroundColor==='rgb(138, 82, 0)'&&
+        badge.dataset.pulse==='on'&&w.getComputedStyle(badge).animationName==='latest-new-pulse'&&!following()&&el('history-follow-label').textContent==='Paused');
       const bb=badge.getBoundingClientRect(),vb=v.getBoundingClientRect();
-      check('desktop: it floats at the bottom right inside the conversation, taking no layout space',bb.right<=vb.right&&bb.right>vb.right-40&&bb.bottom<=vb.bottom&&
-        bb.bottom>vb.bottom-40&&el('history-latest-dock').getBoundingClientRect().height===0&&w.getComputedStyle(badge).animationName===(expectLit==='final'?'latest-final-pulse':'latest-new-pulse'));
-      api.reconcile([w.fixture.event(-7,'older paused history '.repeat(100))],'older','epoch-1');await sleep(50);
-      check('desktop: older history filled in above while paused never counts as new: still "1 new ↓"',el('history-events').firstElementChild.textContent.includes('older paused history')&&
-        badge.textContent==='1 new ↓');
+      check('desktop: the Rounds pill floats at the bottom right inside the conversation, its dock taking no click space ['+JSON.stringify({gapRight:Math.round(vb.right-bb.right),gapBottom:Math.round(vb.bottom-bb.bottom),dock:Math.round(el('history-latest-dock').getBoundingClientRect().height),w:Math.round(bb.width)})+']',
+        bb.right<=vb.right&&bb.right>vb.right-40&&bb.bottom<=vb.bottom&&bb.bottom>vb.bottom-40&&
+        w.getComputedStyle(el('history-latest-dock')).position==='sticky'&&w.getComputedStyle(el('history-latest-dock')).pointerEvents==='none'&&
+        w.getComputedStyle(badge).pointerEvents==='auto');
+      api.reconcile([{...w.fixture.event(-7,'older paused history '.repeat(100)),seq:api.state.rows.get(api.state.order[0]).seq-1}],'older','epoch-1');await sleep(50);
+      check('desktop: older history filled in above while paused never reads as new: still one under-way marker',el('history-events').firstElementChild.textContent.includes('older paused history')&&
+        badge.textContent==='⋯ ↓'&&badge.dataset.unseen==='true');
       await grow(ref());await sleep(50);
-      check('desktop: a second arrival: "2 new ↓"',badge.textContent==='2 new ↓');
+      check('desktop: a second arrival keeps the one under-way marker, never an invented count',badge.textContent==='⋯ ↓'&&badge.dataset.unseen==='true');
       await quiet(v.scrollTop+end(newest).getBoundingClientRect().top-v.getBoundingClientRect().bottom+2);
-      check('desktop: scrolling until the first new turn has ended on screen counts it seen: "1 new ↓"',!badge.hidden&&badge.textContent==='1 new ↓');
-      const at=w.fixture.events[ref()].findIndex(e=>e.recordRef===newest),was=w.fixture.events[ref()][at];delete badge.dataset.pulse;
+      check('desktop: scrolling until the new turn has ended on screen shows it to the reader; the pill stays the under-way marker, never a count ['+JSON.stringify({text:badge.textContent,unseen:badge.dataset.unseen,streaming:api.state.rounds?.streaming,following:following()})+']',
+        end(newest).getBoundingClientRect().bottom<=v.getBoundingClientRect().bottom+1&&!following()&&badge.textContent==='⋯ ↓'&&badge.dataset.unseen==='true');
+      const at=w.fixture.events[ref()].findIndex(e=>e.recordRef===newest),was=w.fixture.events[ref()][at];
       w.fixture.events[ref()][at]={...was,text:was.text+'\n\nStreamed on. '.repeat(120)};api.state.nextPoll=0;await until(()=>el('history-events').textContent.includes('Streamed on.'));await sleep(50);
-      check('desktop: a seen turn growing past the view is new again, pulsing: "2 new ↓"',badge.textContent==='2 new ↓'&&badge.dataset.pulse==='on');
-      badge.click();await until(()=>following());await sleep(80);
-      check('desktop: the badge jumps to the newest turn and resumes Following; nothing is new any more',following()&&gap()<=1&&badge.hidden&&!badge.dataset.unseen);
+      check('desktop: a seen turn growing past the view is new again, amber: "⋯ ↓"',badge.textContent==='⋯ ↓'&&badge.dataset.unseen==='true');
+      // The Rounds pill opens the rounds list; its ↓ Latest is the jump to the newest turn, Following again.
+      badge.click();await sleep(80);
+      const roundsPanel=el('history-rounds');
+      check('desktop: the Rounds pill opens the rounds list over the conversation, the reader still paused',!roundsPanel.hidden&&!following()&&!!el('history-rounds-latest')&&el('history-rounds-list').children.length>0);
+      el('history-rounds-latest').click();await until(()=>following());await sleep(80);
+      check('desktop: ↓ Latest jumps to the newest turn and resumes Following; nothing is new any more ['+JSON.stringify({following:following(),gap:Math.round(gap()),text:badge.textContent,unseen:badge.dataset.unseen})+']',following()&&gap()<=1&&!badge.dataset.unseen);
       api.state.scrollIntent=Date.now();v.scrollTop=100;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
-      check('desktop: scrolled up again, everything below has been seen: plain Rounds, plain Paused label',!following()&&!badge.hidden&&badge.textContent==='Rounds'&&
-        !badge.dataset.unseen&&el('history-follow-label').textContent==='Paused');
+      check('desktop: scrolled up again, everything below has been seen: no unseen marker, plain Paused label',!following()&&!badge.hidden&&!badge.dataset.unseen&&el('history-follow-label').textContent==='Paused');
       api.state.scrollIntent=0;await grow(ref());await sleep(50);
-      check('desktop: another arrival: "1 new ↓"',badge.textContent==='1 new ↓');
+      check('desktop: another arrival: one under-way marker again',badge.textContent==='⋯ ↓'&&badge.dataset.unseen==='true');
       api.state.scrollIntent=Date.now();v.scrollTop=v.scrollHeight;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
-      check('desktop: scrolling to the end by hand clears it and resumes Following',following()&&badge.hidden);
+      check('desktop: scrolling to the end by hand clears it and resumes Following',following()&&!badge.dataset.unseen);
       api.state.scrollIntent=Date.now();v.scrollTop=100;v.dispatchEvent(new w.Event('scroll'));await sleep(80);
-      check('desktop: and back up, nothing is new',badge.textContent==='Rounds'&&!badge.dataset.unseen);
+      check('desktop: and back up, nothing is new',!badge.dataset.unseen);
       api.state.scrollIntent=0;
-      // Red = at least one unseen final reply (turn-final) below, whatever the newest row is; orange = only working turns.
-      const arrive=async extra=>{const key='r'+n;w.fixture.events[ref()].push({...w.fixture.event(n++),kind:'assistant',...extra});api.state.nextPoll=0;await until(()=>api.state.rows.has(key));await sleep(50);return key;};
+      // A final-looking prose row is still under way until its receipt. Later tool use reclassifies that prose, but
+      // never a reply in a round whose receipt has already arrived (the read/unread store then owns the red state).
+      const arrive=async extra=>{const key='r'+n;w.fixture.append(ref(),{...w.fixture.event(n++),kind:'assistant',...extra});api.state.nextPoll=0;await until(()=>api.state.rows.has(key));await sleep(50);return key;};
       const tool=marker=>({text:marker+' checking first. '.repeat(20),calls:[{callRef:'call-'+marker,block:1,id:'id-'+marker,name:'Bash',status:'stored',inputBytes:0,outputBytes:0,previewData:{schemaVersion:1,status:'unavailable',reason:'fixture'}}]});
       const lit=()=>badge.dataset.unseen,bg=()=>w.getComputedStyle(badge).backgroundColor;
       await arrive(tool('TOOL_D'));
-      check('desktop: a tool turn arriving below: the accent orange "1 new ↓", unchanged',badge.textContent==='1 new ↓'&&lit()==='true'&&bg()==='rgb(138, 82, 0)');
+      check('desktop: a tool turn arriving below: the same amber marker, never a count',badge.textContent==='⋯ ↓'&&lit()==='true'&&bg()==='rgb(138, 82, 0)');
       const finalD=await arrive({text:'FINAL_D the answer. '.repeat(30)});
-      check('desktop: a final reply arriving below turns it red (the final-answer red), pulsing',badge.textContent==='2 new ↓'&&lit()==='final'&&bg()==='rgb(154, 42, 34)'&&
-        badge.dataset.pulse==='on'&&w.getComputedStyle(badge).animationName==='latest-final-pulse');
+      check('desktop: a final reply arriving below stays one round under way: the working marker, never a count',badge.textContent==='⋯ ↓'&&lit()==='true');
       await arrive(tool('TOOL_E'));
-      check('desktop: prose followed by a tool call is a working turn after all: orange again',lit()==='true'&&api.state.rows.get(finalD).node.classList.contains('turn-mid'));
-      await arrive({text:'FINAL_E the real answer. '.repeat(30)});await arrive({kind:'user',text:'YOU_E another question.'});await arrive(tool('TOOL_F'));
-      check('desktop: an unseen final reply keeps it red even when the newest row below is a tool turn',lit()==='final'&&badge.textContent==='6 new ↓'&&
+      check('desktop: prose followed by a tool call is a working turn after all',lit()==='true'&&api.state.rows.get(finalD).node.classList.contains('turn-mid'));
+      const finishedKey='item:claude:'+api.state.session.executionId+'@uuid-'+n;
+      const finalE=await arrive({text:'FINAL_E the real answer. '.repeat(30),star:{key:finishedKey,ref:'fixture-final-e'}});
+      await arrive({kind:'result',text:'',receipt:{subtype:'success',is_error:false}});
+      await until(()=>w.opcMarks.kind('round-reads').available&&api.state.rounds?.total===1);
+      check('desktop: a real receipt finishes the stamped reply unread: red ↓1, pulsing, the actual marks client loaded',
+        badge.textContent==='↓1'&&lit()==='final'&&bg()==='rgb(154, 42, 34)'&&badge.dataset.pulse==='on'&&
+        w.getComputedStyle(badge).animationName==='latest-final-pulse'&&api.state.rounds.total===1&&
+        api.state.readKeys.get(finishedKey)?.read===false&&w.fixture.readPosts.length===0);
+      await arrive({kind:'user',text:'YOU_E another question.'});await arrive(tool('TOOL_F'));
+      check('desktop: an unread finished reply stays red when the newest row is a working tool in the next round',
+        lit()==='final'&&badge.textContent==='↓1 ⋯'&&api.state.rounds.total===1&&api.state.rows.get(finalE).node.classList.contains('turn-final')&&
         d.querySelector('#history-events').lastElementChild.classList.contains('turn-tools'));
-      badge.click();await until(()=>following());await sleep(80);
-      check('desktop: the jump clears every state',following()&&badge.hidden&&!lit());
+      if(el('history-rounds').hidden)badge.click();
+      await sleep(60);el('history-rounds-latest').click();await until(()=>following());await sleep(80);
+      check('desktop: ↓ Latest resumes Following at the last pixel but never marks the finished round read',
+        following()&&gap()<=1&&lit()==='final'&&api.state.rounds.total===1&&w.fixture.readPosts.length===0);
+      badge.click();await until(()=>!el('history-rounds-seen').disabled&&!el('history-rounds-seen').hidden);
+      el('history-rounds-seen').click();await until(()=>w.fixture.readPosts.length===1&&api.state.rounds.total===0);await sleep(50);
+      check('desktop: only Mark all read clears the finished round, writing exactly its key through marks.js; Following stays pinned',
+        JSON.stringify(w.fixture.readPosts[0])===JSON.stringify({schemaVersion:1,session:'claude:'+api.state.session.executionId,set:{[finishedKey]:true}})&&
+        api.state.readKeys.get(finishedKey)?.read===true&&following()&&gap()<=1&&!lit());
     }
     await open('Manager-Session-182');
     check('session switch: the other conversation opens Following on its last pixel',following()&&gap()<=1&&ref()==='s182');
@@ -149,7 +192,7 @@
     check('new host generation: growth stays pinned',following()&&gap()<=1);
 
     // Older history filled in above while following keeps the newest pixel in view.
-    api.reconcile([w.fixture.event(-5,'older history '.repeat(200))],'older','epoch-2');await sleep(50);
+    api.reconcile([{...w.fixture.event(-5,'older history '.repeat(200)),seq:api.state.rows.get(api.state.order[0]).seq-1}],'older','epoch-2');await sleep(50);
     check('older history filled in above a following view keeps it on the last pixel',following()&&gap()<=1);
 
     // Page reload.
@@ -158,18 +201,21 @@
     await grow(ref());
     check('page reload: growth stays pinned',following()&&gap()<=1);
     api.state.scrollIntent=Date.now();el('history-viewport').scrollTop=100;el('history-viewport').dispatchEvent(new w.Event('scroll'));await sleep(80);
-    check('page reload: what the view opened on counts as seen: scrolled up, the badge is the plain Rounds',!following()&&!el('history-latest-badge').hidden&&
-      el('history-latest-badge').textContent==='Rounds'&&!el('history-latest-badge').dataset.unseen);
+    check('page reload: what the view opened on counts as seen: scrolled up, the pill carries no count',!following()&&!el('history-latest-badge').hidden&&
+      !/\d/.test(el('history-latest-badge').textContent)&&!el('history-latest-badge').dataset.unseen);
     api.state.scrollIntent=0;await grow(ref());await sleep(50);
-    check('page reload: a turn arriving after it, while scrolled up, is new',el('history-latest-badge').textContent==='1 new ↓');
-    el('history-latest-badge').click();await until(()=>following());
+    check('page reload: a turn arriving after it, while scrolled up, is new',el('history-latest-badge').dataset.unseen==='true'&&!/\d/.test(el('history-latest-badge').textContent));
+    el('history-latest-badge').click();await sleep(60);el('history-rounds-latest').click();await until(()=>following());
 
     // Context gauge: a pie at the left of the status bar, colored by fill, exact on hover.
     const measured=(tokens,window)=>({state:'measured',occupancy_tokens:tokens,window_tokens:window,measured_at:1792000000,source:'native-transcript',label:'fixture'});
     const gaugeColor=()=>{const probe=d.createElement('i');probe.style.cssText='display:block;width:1px;height:1px;background-color:var(--gauge-color)';el('context-gauge').append(probe);const c=getComputedStyle(probe).backgroundColor;probe.remove();return c;};
     w.fixture.context[ref()]=measured(300000,1000000);api.state.nextPoll=0;await until(()=>el('context-gauge').dataset.known==='true');
-    const g=el('context-gauge'),gr=g.getBoundingClientRect(),bar=el('history-activity').getBoundingClientRect();
-    check('the context gauge sits at the left of the status bar, inside it',gr.width>=12&&gr.left>bar.left&&gr.left<bar.left+60&&gr.top>=bar.top&&gr.bottom<=bar.bottom);
+    const g=el('context-gauge'),gr=g.getBoundingClientRect();
+    // The gauge leads the whole status row, before the conversation name and its state line (f92949b).
+    const gaugeRow=el('history-topbar').getBoundingClientRect(),nameBox=el('history-session-name').getBoundingClientRect();
+    check('the context gauge sits at the left of the status bar, ahead of the conversation name ['+JSON.stringify({gr:[Math.round(gr.left),Math.round(gr.top),Math.round(gr.width)],row:[Math.round(gaugeRow.left),Math.round(gaugeRow.top),Math.round(gaugeRow.bottom)],name:Math.round(nameBox.left)})+']',
+      gr.width>=12&&gr.left>=gaugeRow.left&&gr.left<gaugeRow.left+60&&gr.top>=gaugeRow.top&&gr.bottom<=gaugeRow.bottom&&gr.right<=nameBox.left+1);
     check('hover gives the exact figure and the window',/Context 300,000 tokens of 1,000,000 \(30\.0%\)/.test(g.title)&&g.style.getPropertyValue('--gauge-fill')==='30.0');
     const green=gaugeColor();
     w.fixture.context[ref()]=measured(850000,1000000);api.state.nextPoll=0;await until(()=>g.style.getPropertyValue('--gauge-fill')==='85.0');
@@ -187,7 +233,7 @@
     const turn=api.state.rows.get('r'+(n-1)).node,copy=turn.querySelector('.event-label > .event-copy');
     check('a chat block has a copy button just left of its date, hidden until hover',!!copy&&copy.nextElementSibling===turn.querySelector('.event-meta')&&getComputedStyle(copy).opacity==='0');
     let copied=null;Object.defineProperty(w.navigator,'clipboard',{value:{writeText:async t=>{copied=t;}},configurable:true});
-    w.fixture.events[ref()].push({...w.fixture.event(n++,'# Heading\n\nSome **bold** text.\n\n```js\nconst x = 1;\n```\n'),kind:'assistant',
+    w.fixture.append(ref(),{...w.fixture.event(n++,'# Heading\n\nSome **bold** text.\n\n```js\nconst x = 1;\n```\n'),kind:'assistant',
       thinking:[{blockIndex:0,availability:'stored',streaming:false,text:'secret thinking'}]});api.state.nextPoll=0;await until(()=>api.state.rows.has('r'+(n-1)));
     const mdTurn=api.state.rows.get('r'+(n-1)).node;mdTurn.querySelector('.event-copy').click();await sleep(50);
     check('the message copy button copies only the message as its Markdown source',copied==='# Heading\n\nSome **bold** text.\n\n```js\nconst x = 1;\n```\n');

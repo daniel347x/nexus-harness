@@ -62,7 +62,14 @@
     const markup=historyHTML.replace(/<link[^>]+>/,'<style>'+historyCSS+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
       .replace('</body>',()=>`<script>${safe(mock('viewer'))}<\/script><script>${safe(shared)}<\/script><script>${safe(preview)}<\/script><script>${safe(historyJS.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     inner.srcdoc=markup;await new Promise(r=>inner.onload=r);await sleep(80);
-    const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id);he('sessions-list').querySelector('button').click();await sleep(80);
+    const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id);
+    // A fresh Programs load starts with its home sections collapsed (3dabcd2) and always holds the newest
+    // Manager's family above the list in #sessions-pinned (feb952e), where a Manager row click opens the
+    // conversation. The fixture keeps both page defaults and reads the row where the page itself puts it.
+    const managersGroup=hd.querySelector('#sessions-list .session-group[data-group="managers"]');
+    check('a fresh Programs load starts collapsed with its newest Manager pinned above the list',
+      !!managersGroup?.querySelector('.section-toggle[aria-expanded="false"]')&&!!hd.querySelector('#sessions-pinned .session-open'));
+    hd.querySelector('#sessions-pinned .session-open').click();await sleep(80);
     // Round 9a: the tool pane is there from page load, before any tool is clicked; the OpenCode dropdown is not.
     check('round 9a: the tool column is visible with nothing selected and says how to fill it',el('tool-column').getBoundingClientRect().width>40&&el('tool-inspector').getBoundingClientRect().height>100&&
       /No tool call selected/.test(el('inspector-title').textContent)&&!el('inspector-close')&&!el('inspector-collapse'));
@@ -70,7 +77,7 @@
     check('ONE existing viewer renders all forty compact calls without tool-record storm',he('history-events').querySelectorAll('.tool-bar').length===40&&!inert.requests.some(([u])=>u.startsWith('/api/tool-record')));
     check('full Unicode prose remains available',he('history-events').textContent.includes('🌈'.repeat(100001)));
     check('full-width layout puts same-origin live browser to the right',inner.getBoundingClientRect().left>=el('pane-editor').getBoundingClientRect().right&&inner.clientWidth>600);
-    check('📄 View is the header\'s fifth pane toggle, its pane hidden right of the conversation; View is not loaded until used (no frame src, no glimpse read)',
+    check('📄 View is the header\'s View pane toggle, its pane hidden right of the conversation; View is not loaded until used (no frame src, no glimpse read)',
       d.querySelector('[data-pane-toggle="view"]').getAttribute('aria-pressed')==='false'&&!hd.documentElement.classList.contains('view-on')&&!he('desktop-view').getClientRects().length&&
       !he('desktop-view-frame').getAttribute('src')&&!inert.requests.some(([u])=>u.includes('glimpse'))&&!el('glimpse-link'));
     check('inventory distinguishes Manager and all Claude Send disabled',he('sessions-list').textContent.includes('Manager')&&el('send-btn').disabled);

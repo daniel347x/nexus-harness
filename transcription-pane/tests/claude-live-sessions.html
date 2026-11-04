@@ -4,6 +4,7 @@
 <script>
 (async()=>{
   const results=[],check=(name,ok)=>{results.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,label)=>{for(let i=0;i<200;i++){if(fn())return;await sleep(10);}throw new Error(label+' did not settle');};
   try{
     const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
     const [html,js,css,index,inspector]=await Promise.all(['sessions.html','sessions.js','sessions.css','index.html','tool-inspector.js'].map(read));
@@ -26,9 +27,14 @@
       window.fixture={requests:[],messages:[],errors:[],previewCalls:0};addEventListener('error',e=>fixture.errors.push(e.message));
       const env=x=>({schemaVersion:1,backend:'claude',...x});
       fixture.host={sessionRef:'host',uuid:'native-uuid',executionId:'cc-native-uuid',generation:2,source:'host',role:'manager',title:'Manager',cwd:'fixture',state:{owner:'owned'},capabilities:{nativeInput:false},scopes:[{scopeRef:'main',label:'main'}]};
-      fixture.sessions=[fixture.host,{...fixture.host,sessionRef:'conductor',role:'conductor',title:'Conductor'},{...fixture.host,sessionRef:'worker',role:'worker',title:'Worker'},{...fixture.host,sessionRef:'history',uuid:'history-uuid',source:'linux-history',title:'History'}];
+      fixture.sessions=[fixture.host,{...fixture.host,sessionRef:'conductor',uuid:'conductor-uuid',executionId:'cc-conductor-uuid',role:'conductor',title:'Conductor'},
+        {...fixture.host,sessionRef:'worker',uuid:'worker-uuid',executionId:'cc-worker-uuid',role:'worker',title:'Worker'},
+        {...fixture.host,sessionRef:'history',uuid:'history-uuid',source:'linux-history',title:'History'}];
       fixture.descriptor=v=>({schemaVersion:1,status:'available',value:{kind:'string',characters:Array.from(v).length,jsonCharacters:Array.from(JSON.stringify(v)).length,head:Array.from(v).slice(0,128).join(''),tail:Array.from(v).slice(-128).join('')}});
-      fixture.event=(n,text='prose '+n)=>({recordRef:'r'+n,uuid:'uuid'+n,kind:'assistant',status:'streaming',text,calls:[]});
+      // seq is a dense position, not the arbitrary record id used by these scenarios; replacements keep their position.
+      fixture.positions=new Map();fixture.nextSeq=0;
+      fixture.event=(n,text='prose '+n)=>{if(!fixture.positions.has(n))fixture.positions.set(n,fixture.nextSeq++);
+        return {recordRef:'r'+n,uuid:'uuid'+n,seq:fixture.positions.get(n),kind:'assistant',status:'streaming',text,calls:[]};};
       fixture.tool=(n,status='streaming',value='partial '+n+' 🌈')=>({...fixture.event(n),status,calls:[{id:'tool'+n,block:0,callRef:'call'+n,name:'mcp__workflowy__node',status,previewData:fixture.descriptor(value),inputBytes:new TextEncoder().encode(value).length,outputBytes:null}]});
       fixture.page=(events,extra={})=>env({sessionRef:'host',scopeRef:'main',fileEpoch:'epoch',leafRef:'leaf',targetRef:'target',events,status:'complete',change:'snapshot',hasMore:false,deltaCursor:'delta',branches:[],liveState:{owner:'unknown',nativeRetry:{attempt:3},silence:{duration:601},backgroundTasks:{task:'running'},settings:{status:'unverified'},escalation:{state:'pending'}},incidents:[{kind:'unknown_error',recipient:'Dan'}],...extra});
       fixture.data=fixture.page(Array.from({length:40},(_,i)=>fixture.tool(i,'streaming',i===0?'🌈'.repeat(100001)+'TAIL-A':undefined)));
@@ -46,12 +52,29 @@
     const frame=document.getElementById('history');frame.srcdoc=html.replace(/<link[^>]+>/,'<style>'+css+'</style>').replace(/<script src="[^"]+"><\/script>/g,'').replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>const actual=opcToolPreview;window.opcToolPreview={...actual,preview:(...a)=>{fixture.previewCalls++;return actual.preview(...a);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     await new Promise(r=>frame.onload=r);await sleep(100);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api,ed=editorFrame.contentWindow.document,e=id=>ed.getElementById(id);
+    // A fresh Programs load starts collapsed (3dabcd2); the fixture opens the sections it reads, as a reader does.
+    for(let t;t=d.querySelector('#sessions-list .session-group > h3 .section-toggle[aria-expanded="false"]');)t.closest('h3').click();
+    await sleep(80);
     check('actual scripts initialize without errors',w.fixture.errors.length===0&&liveFixture.errors.length===0);
-    check('explicit Manager/Conductor/worker/history roles',/Manager.*Conductor.*Worker.*History/s.test(el('sessions-list').textContent));
+    check('explicit Manager/Conductor/worker/history roles, the newest Manager above the list',
+      /Manager.*Conductor.*Worker.*History/s.test(el('sessions-pinned').textContent+' '+el('sessions-list').textContent)&&
+      el('sessions-list').textContent.includes('Conductor')&&el('sessions-list').textContent.includes('History'));
+    const readsBefore=w.fixture.requests.filter(([url])=>url!=='/api/pins').length;
     el('sessions-role').value='worker';el('sessions-role').dispatchEvent(new w.Event('change'));
-    check('role filter over the whole list performs no extra reads',el('sessions-list').querySelectorAll('button').length===1&&w.fixture.requests.filter(([url])=>url!=='/api/pins').length===1);
-    el('sessions-role').value='all';el('sessions-role').dispatchEvent(new w.Event('change'));el('sessions-list').querySelector('button').click();await sleep(50);
-    check('forty compact bars one event request, no row body storm',el('history-events').querySelectorAll('.tool-bar').length===40&&w.fixture.requests.filter(([url])=>url!=='/api/pins').length===2&&w.fixture.previewCalls===40);
+    check('role filter shows exactly the Worker row, not its menu buttons, and performs no extra reads',
+      el('sessions-list').querySelectorAll('.session-item').length===1&&
+      el('sessions-list').querySelector('.session-open .role-word')?.textContent==='Worker:'&&
+      el('sessions-list').querySelector('.session-open .name-text')?.textContent==='Worker'&&
+      w.fixture.requests.filter(([url])=>url!=='/api/pins').length===readsBefore);
+    el('sessions-role').value='all';el('sessions-role').dispatchEvent(new w.Event('change'));
+    // feb952e: a Manager row's click opens its conversation (the ▤ path). The row is found by name, wherever the page
+    // draws it: the pinned top section or its own section.
+    const managerRow=[...d.querySelectorAll('#sessions-pinned .session-open, #sessions-list .session-open')].find(b=>b.textContent.includes('Manager'));
+    check('the Manager row survives the role filter round trip and opens its conversation on a plain row click ['+(managerRow?'found':'missing')+' · '+d.querySelectorAll('#sessions-list .session-open').length+' listed rows]',!!managerRow);
+    managerRow?.click();await sleep(80);
+    check('forty compact bars one event request, no row body storm ['+w.fixture.requests.filter(([url])=>String(url).startsWith('/api/claude/events')).length+' events reads]',el('history-events').querySelectorAll('.tool-bar').length===40&&
+      w.fixture.requests.filter(([url])=>String(url).startsWith('/api/claude/events')).length===1&&
+      !w.fixture.requests.some(([url])=>/tool-record|artifact/.test(String(url)))&&w.fixture.previewCalls===40);
     check('shared long Unicode preview includes exact distinct tail',el('history-events').querySelector('.tool-preview').textContent.includes('TAIL-A'));
     el('history-tools').checked=true;el('history-tools').dispatchEvent(new w.Event('change'));check('messages shown by default; compact tools-only and three-line density when chosen',getComputedStyle(el('history-events').querySelector('.tool-preview')).webkitLineClamp==='3'&&getComputedStyle(el('history-events').querySelector('.event-prose')).display==='none');
     check('initializing Manager explains automatic readiness observation; no second editor',el('history-capabilities').textContent.includes('readiness is checked automatically')&&
@@ -70,7 +93,7 @@
     const proseRange=d.createRange();proseRange.selectNodeContents(prose);w.getSelection().addRange(proseRange);api.reconcile([{...final,text:'Later final prose'}],'delta','epoch');
     check('full prose text selection is also deferred',w.getSelection().toString()==='Final prose'&&prose.textContent==='Final prose');w.getSelection().removeAllRanges();await sleep(30);
      check('full prose latest repaint on release',prose.textContent==='Later final prose');
-    api.reconcile([{...w.fixture.event(90,'answer'),status:'stored',model:'claude-opus-5-5',effort:'high'},{recordRef:'r91',uuid:'uuid91',kind:'user',status:'stored',text:'you',calls:[],model:'claude-opus-5-5',effort:'high'}],'delta','epoch');await sleep(30);
+     api.reconcile([{...w.fixture.event(90,'answer'),status:'stored',model:'claude-opus-5-5',effort:'high'},{...w.fixture.event(91,'you'),kind:'user',status:'stored',model:'claude-opus-5-5',effort:'high'}],'delta','epoch');await sleep(30);
     {const lab=api.state.rows.get('r90').label,role=lab.querySelector('.event-role'),model=lab.querySelector('.event-model'),rs=getComputedStyle(role),ms=getComputedStyle(model);
      check('a Claude block header reads its role, then the model and level recorded on it in the same type, dimmer; nothing on You ['+model.textContent+' · '+ms.opacity+']',
        model.textContent==='(Opus 5.5 · high)'&&role.nextElementSibling===model&&ms.fontSize===rs.fontSize&&ms.fontWeight===rs.fontWeight&&Number(ms.opacity)<1&&ms.display!=='none'&&
@@ -85,9 +108,12 @@
      check('completed disclosure retains mounted nodes and user collapse state',row.thinking[0].node===details&&row.thinking[0].body===body&&!details.open&&body.textContent==='Final summary revised'&&row.prose===prose&&prose.textContent==='Final prose');
      const liveState={state:'ready',owner:'owned',activity:{state:'thinking',thinkingTokens:1234,lastEventAt:Date.now()/1000-2},silence_observation:{duration:601}};
      w.fixture.data=w.fixture.page([],{liveState});await api.page('delta','delta');const banner=el('history-activity'),age=Number(banner.textContent.match(/last event (\d+) s ago/)[1]);await sleep(2100);
-     check('always-visible activity banner shows thinking tokens and clock ticks without a request ['+banner.textContent+'; prior age '+age+'; hidden '+d.hidden+'; position '+getComputedStyle(banner).position+']',banner.textContent.includes('Thinking (1,234 tokens)')&&Number(banner.textContent.match(/last event (\d+) s ago/)[1])>age&&getComputedStyle(banner.parentNode.id==='history-topbar'?banner.parentNode:banner).position==='sticky');
-     for(const [state,label,extra]of [['idle','Idle'],['writing','Writing'],['tool','Running tool X',{tool:'X'}],['retrying','Retrying (attempt 2)',{attempt:2}],['permission','Waiting for permission'],['unknown','Activity unknown']]){Object.assign(api.state.liveState.activity,{state,...extra});api.activity();check('actual banner '+label,banner.textContent.startsWith(label));}
-     api.state.observationError='offline';api.activity();check('offline never claims idle or active',banner.textContent.startsWith('Offline / observation unavailable · activity unknown'));api.state.observationError=null;
+     check('the ribbon names the conversation and keeps its ticking last-event age with the thinking state, never routine activity words ['+banner.textContent+'; prior age '+age+'; position '+getComputedStyle(banner).position+']',
+       el('history-session-name').textContent==='Manager'&&/^last event \d+ s ago/.test(banner.textContent)&&banner.dataset.state==='thinking'&&
+       !/Thinking \(|Idle|Writing|Running tool|Retrying|Waiting for permission|Activity unknown/.test(banner.textContent)&&
+       Number(banner.textContent.match(/last event (\d+) s ago/)[1])>age&&getComputedStyle(banner.parentNode.id==='history-topbar'?banner.parentNode:banner).position==='sticky');
+     for(const [state,extra] of [['idle',{}],['writing',{}],['tool',{tool:'X'}],['retrying',{attempt:2}],['permission',{}],['unknown',{}]]){Object.assign(api.state.liveState.activity,{state,...extra});api.activity();check('the ribbon carries the '+state+' state in its data without spelling it as routine activity',banner.dataset.state===state&&!/Idle|Writing|Running tool|Retrying|Waiting for permission|Activity unknown/.test(banner.textContent));}
+     api.state.observationError='offline';api.activity();check('offline never claims idle or active',banner.textContent.startsWith('Offline / observation unavailable')&&banner.dataset.state==='unknown'&&!/Idle|Writing|Running tool|Thinking/.test(banner.textContent));api.state.observationError=null;
      w.fixture.data=w.fixture.page([],{contextReadout:{state:'measured',occupancy_tokens:294246,window_tokens:1000000,measured_at:1792005183.797,label:'measured: as of the previous model call (2026-10-14T19:13:03Z, 12s old)'},sourceProgress:{indexedBytes:2516582,sourceBytes:5029000,kind:'host-raw',status:'indexing'}});
      await api.page('delta','delta');
      check('actual banner shows measured context tokens with honest as-of time',/context 294K \/ 1M \(29%\) · as of \d{2}:\d{2}$/.test(banner.textContent)&&banner.dataset.context==='measured'&&banner.title.includes('as of the previous model call'));
@@ -106,18 +132,36 @@
     check('existing readable view decodes exactly one newline layer',e('inspector-input').textContent.includes('Heading\n\tline 😀\\n literal <img')&&!e('inspector-input').querySelector('img'));
     e('inspector-copy-input').click();await sleep(10);check('existing raw Copy remains lexical and complete',liveFixture.copied.at(-1)===liveFixture.raw);
     const input=e('inspector-input'),output=e('inspector-output');input.scrollTop=10;output.scrollTop=120;const held=output.firstChild,heldText=output.textContent;
-    api.reconcile(Array.from({length:220},(_,i)=>w.fixture.event(100+i)),'delta','epoch');
+    // Hold a real row at the top while a contiguous 220-row flood arrives. The fixture used to omit seq entirely,
+    // accidentally exercising the older-server append fallback instead of round 9b's no-silent-gap contract.
+    api.setFollow(false,{byScroll:true});scroll.scrollTop=0;scroll.dispatchEvent(new w.Event('scroll'));await sleep(30);
+    const floodAnchor=api.state.rows.get(api.state.order[0]),floodOffset=floodAnchor.node.getBoundingClientRect().top-scroll.getBoundingClientRect().top;
+    const floodHeld=()=>Math.abs(floodAnchor.node.getBoundingClientRect().top-scroll.getBoundingClientRect().top-floodOffset)<1;
+    const prefix=api.state.order.map(k=>JSON.parse(api.state.rows.get(k).signature));
+    const flood=Array.from({length:220},(_,i)=>w.fixture.event(100+i)),fullRows=[...prefix,...flood];
+    const contiguous=()=>{const seqs=api.state.order.map(k=>api.state.rows.get(k).seq);return seqs.every((s,i)=>Number.isSafeInteger(s)&&s===seqs[0]+i);};
+    api.reconcile(flood,'delta','epoch');
     check('UI eviction retains held inspector/raw reading position and dictation',output.firstChild===held&&output.textContent===heldText&&output.scrollTop===120&&e('transcript').value==='dictation untouched\n🌈'&&api.state.accepted.callRef==='call0');
-    check('bounded event residency and no inspection on arrival',api.state.rows.size===200&&w.fixture.requests.filter(([url])=>url==='/api/claude/inspect').length===1);
+    check('bounded event residency is one contiguous run from the held row, with no inspection on arrival',api.state.rows.size===200&&contiguous()&&
+      api.state.order[0]===floodAnchor.key&&floodHeld()&&
+      w.fixture.requests.filter(([url])=>url==='/api/claude/inspect').length===1);
     for(const width of [420,1000]){frame.style.width=width+'px';await sleep(30);check(width+'px actual markup stays within page',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&scroll.clientHeight>=260);}
-    w.fixture.data=w.fixture.page([w.fixture.event(400)],{change:'gap',diagnostics:[{offset:0,status:'durable gap; unknown records retained'}]});await api.page('delta','delta');
+    const gapEvent=w.fixture.event(400);
+    w.fixture.data=w.fixture.page([gapEvent],{change:'gap',diagnostics:[{offset:0,status:'durable gap; unknown records retained'}]});await api.page('delta','delta');
     check('gap diagnostics visible rather than silently idle',el('history-status').textContent.includes('durable gap'));
      check('no target/Send/control request or tool fetch storm',w.fixture.messages.length===0&&w.fixture.requests.every(([url])=>!url.includes('send')&&!url.includes('control')&&!url.includes('tool-record')));
-     const finalReply='U06B-STREAM-OK one final answer',resultEvent={...w.fixture.event(501,finalReply),kind:'result',receipt:{subtype:'success',is_error:false,total_cost_usd:0.0123,usage:{input_tokens:100,output_tokens:40,cache_read_input_tokens:0},permission_denials:[{tool_name:'hidden raw detail'}],result:finalReply,errors:['<img src=x> private receipt']}};
      // Paused at the top since the 220-row flood, newer rows wait below (round 9b: no island); following again, they mount.
-     check('a paused flood keeps the reading position and says newer rows wait below',el('history-edge').dataset.kind==='behind'&&!el('history-edge').hidden&&/newer below/.test(el('history-follow-label').textContent));
-     api.setFollow(true,{byScroll:true});
-     api.reconcile([w.fixture.event(500,finalReply),resultEvent],'delta','epoch');const resultRow=api.state.rows.get('r501'),marker=resultRow.node.querySelector('.result-marker');
+     check('a paused flood keeps the reading position inside the viewport and reports unloaded newer rows below, never an island',
+       el('history-follow').getAttribute('aria-pressed')==='false'&&/newer below/.test(el('history-follow-label').textContent)&&
+       el('history-edge').dataset.kind==='behind'&&!el('history-edge').hidden&&!!api.state.next&&contiguous()&&
+       api.state.order[0]===floodAnchor.key&&!api.state.rows.has('r400')&&floodHeld());
+     const lastSeq=api.state.rows.get(api.state.order.at(-1)).seq;
+     w.fixture.eventQueue=[w.fixture.page([...fullRows.filter(event=>event.seq>lastSeq),gapEvent])];
+     api.setFollow(true);await until(()=>!api.state.loading&&!api.state.next&&api.state.rows.has('r400'),'Following the pending rows');
+     check('Following reads the missing contiguous suffix before mounting the live tail',api.state.follow&&contiguous()&&
+       api.state.rows.get(api.state.order.at(-1)).seq===gapEvent.seq&&scroll.scrollHeight-scroll.scrollTop-scroll.clientHeight<=1&&el('history-edge').hidden);
+     const finalReply='U06B-STREAM-OK one final answer',finalEvent=w.fixture.event(500,finalReply),resultEvent={...w.fixture.event(501,finalReply),kind:'result',receipt:{subtype:'success',is_error:false,total_cost_usd:0.0123,usage:{input_tokens:100,output_tokens:40,cache_read_input_tokens:0},permission_denials:[{tool_name:'hidden raw detail'}],result:finalReply,errors:['<img src=x> private receipt']}};
+     api.reconcile([finalEvent,resultEvent],'delta','epoch');const resultRow=api.state.rows.get('r501'),marker=resultRow.node.querySelector('.result-marker');
      check('actual native result is one end-of-turn marker, never a duplicate assistant reply',!resultRow.node.querySelector('.event-prose')&&[...el('history-events').querySelectorAll('.event-prose')].filter(n=>n.textContent.includes(finalReply)).length===1&&marker.textContent.includes('End of turn · success'));
      check('actual result marker labels estimated cost, numeric usage and denials, no raw receipt body',marker.textContent.includes('list-price estimate $0.0123 (not billed spend)')&&marker.textContent.includes('input 100, output 40, cache read 0')&&marker.textContent.includes('permission denials 1')&&!marker.textContent.includes('U06B')&&!marker.textContent.includes('hidden raw detail')&&!marker.querySelector('img'));
      check('actual host poll cadence is 600ms, prior history source retains 3000ms',api.pollDelay()===600);api.state.session={...api.state.session,source:'linux-history'};check('history polling retains three seconds',api.pollDelay()===3000);api.state.session={...api.state.session,source:'host'};

@@ -13,6 +13,7 @@
     const reading=await read('tool-reading.js'); // sessions.html loads it too: tool rows' and glances' call times
     const quotaHalt=await read('quota-halt.js'); // and the usage-limit halt's wording
     const managerOrder=await read('manager-order.js');
+    const [marks,marksShim]=await Promise.all(['marks.js','../tests/marks-legacy-shim.js'].map(read));
     const mock=`
       window.fixture={requests:[],messages:[],errors:[],previewCalls:0,pins:{},pinPosts:[],extraSessions:[],mail:{epoch:'mail',revision:1,selection:null},
         ra:{item:null,config:{configured:true,voiceId:'fixturevoice',voiceName:'Fixture voice',modelId:'eleven_multilingual_v2',playbackRate:1.35,chunkChars:1000},
@@ -55,7 +56,12 @@
             ...(firstAnswer&&fixture.hostLoad!==undefined?{hostLoad:fixture.hostLoad}:{})});}
         else if(url==='/api/pins'){const body=opts?.method==='POST'?JSON.parse(opts.body):null;
           if(body){const pins={...fixture.pins};if(body.pinned)pins[body.key]={pinned_at:Date.now()/1000};else delete pins[body.key];fixture.pins=pins;fixture.pinPosts.push(body);}
-          data={schemaVersion:1,pins:fixture.pins};}
+           data={schemaVersion:1,pins:fixture.pins};}
+        else if(url==='/api/showcase')data={schemaVersion:1,showcase:{}};
+        else if(url==='/api/bookmarks')data={schemaVersion:1,bookmarks:{}};
+        else if(url==='/api/session-notes')data={schemaVersion:1,notes:{}};
+        else if(url.startsWith('/api/marks/round-reads'))return new Response(JSON.stringify({schemaVersion:1,status:'missing'}),{status:404});
+        else if(url==='/api/program-cards')data={schemaVersion:1,groups:[],card_cores:[]};
         else if(url.startsWith('/api/claude/events'))data=fixture.data;
         else if(url==='/api/claude/inspect'){const c=JSON.parse(opts.body);fixture.mail={epoch:'mail',revision:fixture.mail.revision+1,selection:{...c}};data=fixture.mail;}
         else if(url.startsWith('/api/read-aloud/item')){
@@ -81,14 +87,20 @@
     `;
     const safe=t=>t.replace(/<\/script/gi,'<\\/script');
     const markup=html.replace(/<link[^>]+>/g,'<style>'+css+'\n'+readAloudCss+'</style>').replace(/<script src="[^"]+"><\/script>/g,'')
-       .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(reading)}<\/script><script>${safe(quotaHalt)}<\/script><script>${safe(managerOrder)}<\/script><script>${safe(refineDefaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(readAloud)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
+       .replace('</body>',()=>`<script>${safe(mock)}<\/script><script>${safe(marksShim)}<\/script><script>window.fetch=legacyMarks(window.fetch);<\/script><script>${safe(marks)}<\/script><script>${safe(shared)}<\/script><script>${safe(core)}<\/script><script>${safe(reading)}<\/script><script>${safe(quotaHalt)}<\/script><script>${safe(managerOrder)}<\/script><script>${safe(refineDefaults)}<\/script><script>${safe(refineCore)}<\/script><script>${safe(readAloud)}<\/script><script>const actualPreview=opcToolPreview;window.opcToolPreview={...actualPreview,preview:(...args)=>{fixture.previewCalls++;return actualPreview.preview(...args);}};<\/script><script>${safe(js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;'))}<\/script></body>`);
     const frame=document.getElementById('history');frame.srcdoc=markup;await new Promise(r=>frame.onload=r);await sleep(100);
     const w=frame.contentWindow,d=w.document,el=id=>d.getElementById(id),api=w.fixture.api;
     // The unwindowed Manager-family lane (role=Manager summaries and the OpenCode program inventory) is not a
     // history read: every desktop list read starts it, and it must not disturb the real read counts.
     const familyRead=([u])=>/[?&]role=Manager\b/.test(String(u)) || String(u).startsWith('/api/opencode/programs');
-    const otherReads=()=>w.fixture.requests.filter(([u])=>u!=='/api/pins' && u!=='/api/program-cards' && !familyRead([u]));
+    const markRead=u=>['/api/pins','/api/showcase','/api/bookmarks','/api/session-notes'].includes(u)||String(u).startsWith('/api/marks/round-reads');
+    const otherReads=()=>w.fixture.requests.filter(([u])=>!markRead(u)&&u!=='/api/program-cards'&&!familyRead([u]));
     check('production initializes without errors',w.fixture.errors.length===0);
+    // A fresh Programs load starts with its home sections collapsed (3dabcd2), and a section first drawn later is
+    // seeded collapsed too: the fixture opens the sections it reads, as a reader does, leaving that default in place.
+    const openSections=()=>{for(let t;t=d.querySelector('#sessions-list .session-group > h3 .section-toggle[aria-expanded="false"]');)t.closest('h3').click();};
+    openSections();
+    await sleep(60);
     check('inventory labels unknown/workspace and read-only source',el('sessions-list').textContent.includes('windows-history')&&el('sessions-list').textContent.includes('unknown'));
     const pinnedDefault=el('sessions-pinned');
     check('with nothing selected the only (unnumbered) Manager pins by the newest fallback and its home row is a stub',
@@ -210,8 +222,15 @@
     api.state.inventory=[...api.state.inventory,conductor,lead];
     api.state.oc={rows:[{id:'ses_glance0001',program:'TREE01',kind:'helper',quick:true,parentSeat:cc(2),conductorN:1,title:'[ap:TREE01]-001 ▸ ⚡ quick helper · [ap:HELP01]',busy:false,outcome:'succeeded',model:'openrouter/x/flash',cost:0.002,createdAt:2005}],status:'complete',error:null,stale:false};
     api.inventory();
+    openSections();await sleep(20);
+    // 3dabcd2 also closes every top-level tree on a fresh load: the fixture opens the program it inspects, as a
+    // reader does, and proves the row was closed before that click.
+    const closed=d.querySelector('.program');
+    check('a fresh load starts with the program tree closed, its head a real toggle ['+closed?.querySelector('.program-head')?.getAttribute('aria-expanded')+']',
+      !!closed&&closed.querySelector('.program-head')?.getAttribute('aria-expanded')==='false'&&closed.querySelectorAll('.session-item').length===0);
+    closed.querySelector('.program-head').click();await sleep(30);
     const program=d.querySelector('.program');
-    check('round 7: the program row heads its tree (title from its Conductor, core, Manager Session, size) and opens while live',
+    check('round 7: the program row heads its tree (title from its Conductor, core, Manager Session, size) and opens while live ['+(program?.querySelectorAll('.session-item').length??'no program')+' sessions]',
       program && /A long program title/.test(program.querySelector('.program-title').textContent)&&/\[ap:TREE01\] · from Manager-Session-184 · 3 sessions/.test(program.querySelector('.program-meta').textContent)&&program.querySelectorAll('.session-item').length===3);
     const names=[...program.querySelectorAll('.session-name')];
     check('round 7: role word first, one line per name (ellipsis, no wrapping)',names.map(n=>n.querySelector('.role-word').textContent).join(',')==='Conductor:,Quick worker:,Helper:'&&
@@ -242,20 +261,28 @@
       read:{mode:'tail',bytes:1048576,window:1000,size:4000000,ms:4.1}};
     const focusFetch=w.fetch;w.fetch=async(url,opts)=>{if(String(url).startsWith('/api/claude/glance?')){claudeGlances.push(String(url));return new Response(JSON.stringify(w.fixture.claudeGlance));}return focusFetch(url,opts);};
     const leadItem=()=>[...d.querySelector('.program').querySelectorAll('.session-item')].find(i=>i.querySelector('.role-word')?.textContent==='Quick worker:');
-    const leadChip=()=>leadItem().querySelector('.session-actions > .session-glance-chip');
-    const rail=leadItem().querySelector(':scope > .session-actions'),chip=rail?.querySelector('.session-glance-chip'),copyChip=rail?.querySelector('.session-copy'),pencil=rail?.querySelector('.session-rename');
-    const chipBox=chip?.getBoundingClientRect(),copyBox=copyChip?.getBoundingClientRect(),pencilBox=pencil?.getBoundingClientRect(),leadBox=leadItem().getBoundingClientRect();
-    check('glance parity: a Claude row\'s ✎ ⧉ 💬 are one horizontal rail beside its first two lines, inside the row, closed',
-      !!rail&&chip?.textContent==='💬'&&chip.getAttribute('aria-expanded')==='false'&&!!pencil&&!!copyChip&&
-      pencilBox.right<=copyBox.left+1&&copyBox.right<=chipBox.left+1&&Math.abs(chipBox.top-copyBox.top)<2&&Math.abs(chipBox.bottom-copyBox.bottom)<2&&
-      chipBox.top>=leadBox.top-1&&chipBox.bottom<=leadBox.bottom+1&&chipBox.right<=leadBox.right+1&&!leadItem().querySelector('.claude-glance'));
+    // 46b9585: the row keeps ▤ on its rail and moves ✎, ⧉ and 💬 into the row's own ⋯ menu, a body portal while open.
+    const leadMenu=()=>leadItem().querySelector('.session-menu');
+    const panelNow=()=>d.body.querySelector(':scope > .sidebar-menu-panel');
+    const menuItem=cls=>[...(panelNow()?.children||[])].find(n=>n.classList.contains(cls));
+    const openLeadMenu=async()=>{leadMenu().querySelector('.sidebar-menu-toggle').click();await sleep(20);return panelNow();};
+    const clickLeadGlance=async()=>{await openLeadMenu();menuItem('session-glance-chip')?.click();await sleep(80);};
+    const rail=leadItem().querySelector(':scope > .session-actions'),leadBox=leadItem().getBoundingClientRect(),leadPanel=await openLeadMenu();
+    const railBox=rail?.getBoundingClientRect(),panelBox=leadPanel?.getBoundingClientRect();
+    check('glance parity: a Claude row keeps ▤ on its rail and puts ✎ ⧉ 💬 in its own ⋯ menu, fitted and closed until opened',
+      !!rail&&!!rail.querySelector('.session-conversation')&&!rail.querySelector('.session-glance-chip')&&!!leadPanel&&!leadPanel.hidden&&
+      leadMenu().querySelector('.sidebar-menu-toggle').getAttribute('aria-expanded')==='true'&&
+      ['session-rename','session-copy','session-glance-chip'].every(cls=>menuItem(cls)?.getAttribute('role')==='menuitem')&&
+      panelBox.top>=0&&panelBox.bottom<=d.documentElement.clientHeight+1&&panelBox.right<=d.documentElement.clientWidth+1&&
+      railBox.right<=leadBox.right+1&&railBox.top>=leadBox.top-1&&!leadItem().querySelector('.claude-glance'));
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(30);
+    check('glance parity: Escape puts the row menu away without opening a glance',!panelNow()&&leadItem().querySelector('.session-menu .sidebar-menu-panel')?.hidden===true&&!leadItem().querySelector('.claude-glance'));
     const generationNow=api.state.generation,sessionNow=api.state.session;
-    chip.click();await sleep(80);
+    await clickLeadGlance();
     const cg=()=>leadItem()?.querySelector('.claude-glance');
     check('glance parity: the 💬 reads /api/claude/glance once for that UUID (its folder as the hint); the conversation view is untouched',
       claudeGlances.length===1&&claudeGlances[0]==='/api/claude/glance?uuid='+lead.uuid+'&cwd=%2Fhome%2Fdan'&&!!cg()&&
-      api.state.session===sessionNow&&api.state.generation===generationNow&&
-      leadChip().getAttribute('aria-expanded')==='true'&&leadItem().classList.contains('glancing'));
+      api.state.session===sessionNow&&api.state.generation===generationNow&&leadItem().classList.contains('glancing'));
     check('glance parity: the Claude glance shows its messages as the OpenCode one does, its head the row\'s state, model and newest record, its UUID with copy, no CodeNomad button',
       [...cg().querySelectorAll('.glance-msg .glance-text')].map(n=>n.textContent).join('|')==='go now|Checking the tree first.'&&
       cg().querySelector('.glance-msg[data-role=assistant] .glance-who').textContent.startsWith('said')&&cg().querySelector('.glance-id').textContent===lead.uuid&&
@@ -282,7 +309,7 @@
       callBox().dataset.state==='running'&&/^1m 0[4-7]s so far$/.test(callBox().querySelector('.glance-call-time').textContent)&&
       callBox().querySelector('.glance-who').textContent.startsWith('tool call running')&&/busy/.test(cg().querySelector('.glance-head').textContent));
     lead.primary_turn_open=false;
-    leadChip().click();await sleep(50);
+    await clickLeadGlance();
     check('glance parity: the 💬 closes it, and a closed glance is never read again',!cg()&&(api.state.glanceNextPoll=0,await api.pollGlances(),claudeGlances.length===3));
     // The OpenCode glance shows its call the same way (its busy fact decides running).
     // This assertion exercises a pre-activity server's legacy glance shape; fast activity is tested separately.
@@ -306,22 +333,23 @@
     check('usage-limit halt: a halted worker\'s row carries ⛔ after its name, the whole line on hover',
       flag()?.textContent==='⛔'&&workerLine.test(flag().title)&&leadItem().querySelector('.session-name').contains(flag())&&
       leadItem().querySelector('.session-open').title.split('\n')[0]===flag().title&&leadItem().classList.contains('halted'));
-    leadChip().click();await sleep(80);
+    await clickLeadGlance();await sleep(80);
     check('usage-limit halt: its glance says the same line under its head',workerLine.test(cg()?.querySelector('.glance-halt')?.textContent || '')&&
       cg().querySelector('.glance-halt').previousElementSibling===cg().querySelector('.glance-head'));
     lead.quota_halt=halt({generation:0});api.inventory();
     check('usage-limit halt: a halt of an older generation (resumed since) shows nothing',!flag()&&!cg()?.querySelector('.glance-halt'));
     lead.quota_halt=null;lead.last_quota_halt=halt({cleared_by_input:'m1'});api.inventory();
     check('usage-limit halt: cleared (quota_halt null, last_quota_halt kept) the row and glance lose it',!flag()&&!leadItem().classList.contains('halted')&&!cg()?.querySelector('.glance-halt'));
-    leadChip().click();await sleep(30);
+    await clickLeadGlance();await sleep(30);
     const manager={sessionRef:'halted-manager',uuid:'0000000f-0000-4000-8000-000000000000',executionId:'cc-0000000f-0000-4000-8000-000000000000',generation:3,source:'host',role:'Manager',displayRole:'manager',
       state:'ready',lifecycle:'live',cwd:'/home/dan',createdAt:3000,title:'Manager-Session-208',capabilities:{history:true},scopes:[{scopeRef:'hm-scope',label:'main'}],
       liveState:{state:'ready',quota_halt:halt({generation:3,rate_limit_type:'seven_day',status:'closed'})}};
     api.state.inventory=[...api.state.inventory,manager];api.state.session=manager;api.state.liveState=null;api.inventory();api.activity();
     const banner=el('history-halt');
-    check('usage-limit halt: the halted Manager\'s conversation shows the ⛔ banner under the activity line, its own Send advice',
+    check('usage-limit halt: the halted Manager\'s conversation shows the ⛔ banner under the activity line, its own Send advice ['+JSON.stringify({hidden:banner.hidden,text:banner.textContent,prev:banner.previousElementSibling?.id,border:getComputedStyle(banner).borderTopColor})+']',
       !banner.hidden&&banner.checkVisibility()&&new RegExp('^⛔ Halted: Max usage limit reached \\(weekly\\), resets '+when+'\\. Nothing resumes by itself\\. Switch accounts or wait for the reset, then Send: it reconnects on the current login\\.$').test(banner.textContent)&&
-      banner.previousElementSibling===el('history-activity')&&getComputedStyle(banner).borderTopColor==='rgb(255, 92, 92)');
+      banner.parentNode===el('history-topbar')&&banner.previousElementSibling===el('history-new')&&banner.previousElementSibling.previousElementSibling===el('history-activity')&&
+      getComputedStyle(banner).borderTopColor==='rgb(255, 92, 92)');
     check('usage-limit halt: the Managers section row carries the ⛔ too',[...d.querySelectorAll('.session-item.halted')].some(i=>i.textContent.includes('Manager-Session-208')));
     manager.liveState.quota_halt=halt({generation:3,resets_at:Date.now()/1000-120});api.activity();
     check('usage-limit halt: a reset already passed reads "reset since"',new RegExp('\\(five-hour\\), reset since '+'(?:[A-Z][a-z]{2} )?'+hm(Date.now()/1000-120)+'\\. ').test(banner.textContent));
@@ -349,15 +377,25 @@
     conductor.title=conductor.lineage.title='[ap:TREE01]-001 · '+fullTitle;
     conductor.liveState={primary_turn_open:true};api.state.inventoryAt=Date.now();
     api.state.lineageOpen.set('p:TREE01',false);frame.style.width='1400px';api.setSideWidth(70);api.inventory(true);await sleep(30);
+    // This tree was opened earlier in the fixture. Its busy rollup belongs on the folded head, so close that head
+    // before measuring the full name; do not shorten the name or pretend an expanded head has a folded rollup.
+    if(d.querySelector('.program-head')?.getAttribute('aria-expanded')==='true'){d.querySelector('.program-head').click();await sleep(30);}
     const root=()=>d.querySelector('.program-head'),name=()=>root().querySelector('.program-title > .name-text');
     const nr=name().getBoundingClientRect(),badge=root().querySelector('.rollup-badge'),br=badge?.getBoundingClientRect();
-    check('desktop full name: beyond 60 characters, one line, fully visible when the row really has room, with the badge immediately to its right',
+    check('desktop full name: beyond 60 characters, one line, fully visible when the row really has room, with the badge immediately to its right ['+name().textContent.length+' chars, '+name().scrollWidth+'/'+name().clientWidth+']',
       name().textContent===fullTitle&&fullTitle.length>60&&name().scrollWidth<=name().clientWidth+1&&getComputedStyle(name()).whiteSpace==='nowrap'&&
       !!badge&&Math.abs(br.left-nr.right-6)<1.5&&Math.abs(br.top-nr.top)<8);
-    check('desktop full name: favourites, fold, count/duration bars, total, age and green dot retain the existing right-side layout',
-      !!root().querySelector('.session-star')&&!!root().querySelector('.program-fold')&&root().querySelectorAll('.program-meters > span').length===3&&
+    // 46b9585: the row keeps ◉ (fold), the count/duration bars, the total, the age and the green dot; ⊟ ⊞ auto ↔ and
+    // 📌 move into the program's own ⋯ menu (a body portal while open).
+    check('desktop full name: fold, count/duration bars, total, age and green dot stay on the row, its secondary controls in its ⋯ menu',
+      !!root().querySelector('.program-fold')&&root().querySelectorAll('.program-meters > span').length===3&&
       root().querySelector('.program-meters').getBoundingClientRect().right<=root().getBoundingClientRect().right&&
-      getComputedStyle(root().querySelector('.program-title'),'::after').width==='7px');
+      getComputedStyle(root().querySelector('.program-title'),'::after').width==='7px'&&!!root().querySelector('.program-menu .sidebar-menu-toggle'));
+    root().querySelector('.program-menu .sidebar-menu-toggle').click();await sleep(20);
+    const progMenu=d.body.querySelector(':scope > .sidebar-menu-panel');
+    check('desktop full name: the program menu carries collapse, expand, auto, the one-line heading and Pin',
+      !!progMenu&&['program-collapse','program-expand','program-auto','program-heading-toggle','session-showcase','session-star'].every(cls=>[...progMenu.children].some(n=>n.classList.contains(cls))));
+    d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(20);
     api.setSideWidth(40);await sleep(30);
     check('desktop full name: ellipsis starts only when the row runs out of real space; the badge and meters are still inside it',
       name().scrollWidth>name().clientWidth+1&&getComputedStyle(name()).textOverflow==='ellipsis'&&
@@ -476,15 +514,15 @@
     const favName=n=>n.classList.contains('program')?n.querySelector('.program-title > .name-text').textContent:n.textContent.replace(/^↑ /,'').replace(/ · .*$/,'');
     const favSectionOpen=key=>favGroupOf(key)?.querySelector('h3 .section-toggle').getAttribute('aria-expanded');
     const favStoredSections=()=>JSON.parse(w.localStorage.getItem('pane_sidebar_sections')||'{}');
-    api.state.stars={};api.inventory();
+    w.fixture.pins={};await w.opcMarks.kind('stars').refresh();api.inventory();
     const favOrder=favGroups().map(g=>g.dataset.group),favAt=favOrder.indexOf('programs:favorite');
     check('Favorite programs: the empty section is always drawn directly below Running now and above Manager Sessions, titled Favorite programs',
       favAt>=0&&favAt===favOrder.indexOf('programs:running')+1&&favAt<favOrder.indexOf('managers')&&
       favHeading(favGroupOf('programs:favorite'))==='Favorite programs · 0');
-    api.state.stars={'session:claude:cc-00000001-0000-4000-8000-000000000000':{pinned_at:1}};api.inventory();
+    w.fixture.pins={'session:claude:cc-00000001-0000-4000-8000-000000000000':{pinned_at:1}};await w.opcMarks.kind('stars').refresh();api.inventory();
     check('Favorite programs: session stars never fill it; only an existing program:CORE star does',
       favHeading(favGroupOf('programs:favorite'))==='Favorite programs · 0');
-    api.state.stars={};
+    w.fixture.pins={};await w.opcMarks.kind('stars').refresh();
     const favProgram=(n,core,title,quick,created,extra={})=>{
       const uuid='0000fa'+String(n).padStart(2,'0')+'-0000-4000-8000-000000000000';
       const row=seatRow(n,{program:core,kind:'conductor',conductorN:1,quickProgram:quick,managerSession:'300',title:'[ap:'+core+']-001 · '+title},
@@ -499,8 +537,8 @@
     favProgram(56,'FAVR01','Favorite running full',false,8000,{liveState:{primary_turn_open:true}});
     favProgram(57,'FAVR02','Favorite running quick',true,8100,{liveState:{primary_turn_open:true}});
     const favPins={'program:FAVF01':{pinned_at:1},'program:FAVF02':{pinned_at:2},'program:FAVQ01':{pinned_at:3},'program:FAVQ02':{pinned_at:4},'program:FAVR01':{pinned_at:5},'program:FAVR02':{pinned_at:6}};
-    w.fixture.pins={...favPins};api.state.stars={...favPins};
-    api.inventory();await sleep(30);
+    w.fixture.pins={...favPins};await w.opcMarks.kind('stars').refresh();
+    api.inventory();openSections();await sleep(30);
     const favNow=()=>favGroupOf('programs:favorite'),favItems=()=>favContentOf(favGroupOf('programs:favorite')),favRun=()=>favGroupOf('programs:running');
     check('Favorite programs: running favorites keep their full row only in Running now and lead the section as plain yellow stubs, full then quick',
       favHeading(favNow())==='Favorite programs · 6 programs'&&
@@ -520,7 +558,9 @@
     check('Favorite programs: at home a starred program ignores the live-first boost, while an unstarred live program keeps it ['+favHomeOrder+']',
       favHomeOrder==='Favorite live unstarred|Favorite running full|Favorite full newer|Favorite full older live');
     const favPosts=w.fixture.pinPosts,favPostsBefore=favPosts.length;
-    [...favNow().querySelectorAll(':scope > .program')].find(p=>favName(p)==='Favorite full newer').querySelector('.session-star').click();
+    const unstarProgram=async program=>{program.querySelector('.program-menu .sidebar-menu-toggle').click();await sleep(10);
+      d.body.querySelector(':scope > .sidebar-menu-panel .session-star').click();};
+    await unstarProgram([...favNow().querySelectorAll(':scope > .program')].find(p=>favName(p)==='Favorite full newer'));
     check('Favorite programs: unstarring posts the program key through the real pin transport and sends the program back home',
       await favWait(()=>favPosts.length===favPostsBefore+1)&&
       favPosts.at(-1).key==='program:FAVF01'&&favPosts.at(-1).pinned===false&&!Object.hasOwn(w.fixture.pins,'program:FAVF01')&&
@@ -545,15 +585,15 @@
     for(let i=1;i<=14;i++){
       const core='FAVP'+String(i).padStart(2,'0'),title='Paged favorite '+i;
       favPaged.push(title);favProgram(60+i,core,title,true,9000+i,{lifecycle:'ended'});
-      w.fixture.pins['program:'+core]={pinned_at:10+i};api.state.stars['program:'+core]={pinned_at:10+i};
+      w.fixture.pins['program:'+core]={pinned_at:10+i};
     }
-    api.inventory();await sleep(30);
+    await w.opcMarks.kind('stars').refresh();api.inventory();await sleep(30);
     favNow().querySelector('h3').click();
     check('Favorite programs: every favorite is drawn (17 programs here, well past the usual twelve) with no Show more foot',
       favPaged.every(t=>favTitles(favNow()).includes(t))&&!favNow().querySelector('.group-foot')&&
       favNow().querySelectorAll(':scope > .program').length===17&&favNow().querySelectorAll(':scope > .session-stub').length===2);
     const favRunPosts=w.fixture.pinPosts.length;
-    [...favRun().querySelectorAll(':scope > .program')].find(p=>favName(p)==='Favorite running quick').querySelector('.session-star').click();
+    await unstarProgram([...favRun().querySelectorAll(':scope > .program')].find(p=>favName(p)==='Favorite running quick'));
     check('Favorite programs: unstarring a running favorite keeps its full row in Running now and drops only its stub',
       await favWait(()=>w.fixture.pinPosts.length===favRunPosts+1)&&
       w.fixture.pinPosts.at(-1).key==='program:FAVR02'&&favTitles(favRun()).includes('Favorite running quick')&&
@@ -577,8 +617,9 @@
     const loadControls=()=>[...d.querySelectorAll('.side-top .side-bar button, .side-top .side-bar select')].map(n=>[n.id,n.disabled]);
     const loadControlsBefore=loadControls(),loadPostsBefore=w.fixture.pinPosts.length,loadReadsBefore=w.fixture.requests.length;
     const loadStep=async hostLoad=>{w.fixture.hostLoad=hostLoad;await api.list();await sleep(40);};
-    check('host load: the page carries exactly one static caption line inside the existing .side-top top bar, and no dialog is involved',
-      d.querySelectorAll('#sessions-host-load').length===1&&loadNode().closest('.side-top')===loadTop&&!d.querySelector('[role=dialog],dialog'));
+    check('host load: the page carries exactly one static caption line inside the existing .side-top top bar, and no dialog is shown',
+      d.querySelectorAll('#sessions-host-load').length===1&&loadNode().closest('.side-top')===loadTop&&
+      ![...d.querySelectorAll('dialog,[role=dialog]')].some(n=>n.checkVisibility?.()??n.getClientRects().length));
     await loadStep(undefined);
     check('host load: an older host with no hostLoad field leaves no caption at all',loadCleared());
     await loadStep({rows_behind_sets:3,loop_lag_ms_max_60s:2400});
@@ -624,7 +665,8 @@
     const loadNewRequests=w.fixture.requests.slice(loadReadsBefore);
     check('host load: no new health/load route, every request a GET, and no dialog appeared',
       loadNewRequests.every(([,o])=>(o?.method||'GET')==='GET')&&
-      loadNewRequests.every(([u])=>!/health|host-?load|hostload|loop[_-]?lag/i.test(String(u)))&&!d.querySelector('[role=dialog],dialog'));
+      loadNewRequests.every(([u])=>!/health|host-?load|hostload|loop[_-]?lag/i.test(String(u)))&&
+      ![...d.querySelectorAll('dialog,[role=dialog]')].some(n=>n.checkVisibility?.()??n.getClientRects().length));
     check('host load: the caption work made no page errors',w.fixture.errors.length===0);
   }catch(e){results.push({name:e.message,passed:false});}
   document.getElementById('results').textContent=JSON.stringify({passed:results.filter(x=>x.passed).length,failed:results.filter(x=>!x.passed).length,checks:results},null,2);

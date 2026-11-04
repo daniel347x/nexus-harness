@@ -129,17 +129,23 @@
      check('actual Manager fixture loads the production GPT account owner with inert routes',!!w.OCChatGPTAccounts.get(el('chatgpt-account'))&&el('chatgpt-account').querySelector('[data-gpt-current]').textContent==='Fixture GPT');
     {
       const root=el('claude-account'),personal=root.querySelector('[data-account="personal"]'),work=root.querySelector('[data-account="work"]');
+      // The same account widgets sit behind the header's Usage, collapsed by default (README, "Claude accounts:
+      // new-work default and separate full restart"); the fixture opens Usage first, as a reader does.
+      const usageCollapsed=el('account-usage').hidden;el('usage-toggle').click();await sleep(20);
       const quota=()=>root.querySelector('.account-quota-percent');
       await until(()=>quota()?.textContent==='41% used');draft('Account viewing leaves Manager dictation alone.');work.click();
       await until(()=>quota()?.textContent==='72% used');
-      check('Manager pane integrates the actual shared account module and CSS: Work is read-only, its sheet opens, Personal stays active and dictation is untouched',
-        root.querySelector('[data-account-details]').open&&root.querySelector('[data-account-viewing]').textContent==='Viewing Work · Personal is default for new work'&&
+      check('Manager pane integrates the actual shared account module and CSS: Usage reveals the collapsed group, Work is read-only, its sheet opens, Personal stays active and dictation is untouched',
+        usageCollapsed&&!el('account-usage').hidden&&root.querySelector('[data-account-details]').open&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&work.getAttribute('aria-pressed')==='true'&&
         w.getComputedStyle(personal).outlineStyle==='solid'&&w.getComputedStyle(personal).outlineColor==='rgb(76, 217, 100)'&&
         root.querySelector('[data-account-quotas]').querySelectorAll('.account-quota').length===3&&
         w.getComputedStyle(quota().parentNode).display==='grid'&&box.value==='Account viewing leaves Manager dictation alone.'&&
         !inert.requests.some(r=>r.method==='POST')&&inert.confirmations.length===0);
-      personal.click();root.querySelector('[data-account-details]').open=false;draft('');
+      check('viewing an account that is not the new-work default is an orange read-only comparison that says so in words',
+        root.getAttribute('data-viewing-inactive')==='true'&&w.getComputedStyle(work).outlineColor==='rgb(255, 180, 84)'&&
+        root.querySelector('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work');
+      personal.click();root.querySelector('[data-account-details]').open=false;draft('');el('usage-toggle').click();
     }
      check('registered Manager gets visible native controls',!el('claude-manager-panel').hidden&&!el('send-btn').disabled);
      // Round 5: only Dan's listed controls stay visible; the rest sits behind "details", collapsed by default.
