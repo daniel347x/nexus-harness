@@ -178,3 +178,25 @@ def test_windows_path_override_bypasses_environment_query(monkeypatch):
     monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", r"Q:\daemon\nexus_backups")
     monkeypatch.setattr(A.subprocess, "run", lambda *args, **kwargs: pytest.fail("explicit override needs no query"))
     assert str(A.ScryArtifacts().keystone_directory()) == "/mnt/q/daemon/nexus_backups"
+
+
+@pytest.mark.parametrize("returned_key", [False, True])
+def test_default_successful_cleanup_emits_no_warning(returned_key, tmp_path, monkeypatch, capsys):
+    wf = Files(tmp_path) if returned_key else MissingKey(tmp_path)
+    monkeypatch.setattr(A, "Workflowy", lambda: wf)
+    assert A.main([IDS["root"]]) == 0
+    assert "WARN:" not in capsys.readouterr().out
+    assert not list(A.SCRY_DIR.iterdir())
+    assert not wf.backup_files[-1].exists()
+
+
+def test_expected_disappearance_is_silent_but_real_listing_failure_still_warns(tmp_path, monkeypatch, capsys):
+    owner = A.ScryArtifacts()
+    assert owner.directory_bytes(tmp_path / "already-removed") == 0
+    assert capsys.readouterr().out == ""
+    def denied(directory, onerror):
+        onerror(PermissionError("injected real listing failure"))
+        return iter(())
+    monkeypatch.setattr(os, "walk", denied)
+    assert owner.directory_bytes(tmp_path) == 0
+    assert "WARN: cleanup listing unavailable" in capsys.readouterr().out

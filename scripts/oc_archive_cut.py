@@ -60,13 +60,14 @@ def fixture_marks(row, root_id):
 #   id=oc-archive-cut@ScryArtifacts,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Owns one temporary run directory and each read's exact returned keystone or unique new size-and-SHA256-identical copy; removes only those on every exit unless kept and reports identification or cleanup failures without masking work.,
+#   comment=Owns one run directory and each read's returned keystone or unique new size-and-SHA256-identical copy; cleanup is silent for expected disappearance while real identification and cleanup failures warn without masking work.,
 # ]
 class ScryArtifacts:
     """One lifecycle for main/recheck files and reply- or fingerprint-owned copies.
 
     A reply path wins. Otherwise only one new name with the terrain's exact size
     and SHA-256 is owned; pre-existing names and nonmatching bytes are never ours.
+    Already-removed owned paths measure as zero, not as a cleanup failure.
     """
 
     def __init__(self, directory=None, keep=False):
@@ -199,9 +200,11 @@ class ScryArtifacts:
             return 0
 
     def directory_bytes(self, directory):
+        """Measure owned bytes; expected disappearance is zero, real errors warn."""
         total = 0
         def unreadable(error):
-            print(f"WARN: cleanup listing unavailable: {error}", flush=True)
+            if not isinstance(error, FileNotFoundError):
+                print(f"WARN: cleanup listing unavailable: {error}", flush=True)
         for parent, _, files in os.walk(directory, onerror=unreadable):
             total += sum(self.size(Path(parent) / name) for name in files)
         return total
