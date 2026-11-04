@@ -5,11 +5,17 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import defaultdict
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import wraps
+import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -17,17 +23,272 @@ import time
 import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
 from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, decode_record,
-                                  handle_tokens, inventory_row, parent_cycles, subtree_ids, target_field)
+                                  handle_tokens, inventory_row, parent_cycles, scope_entry_handles, subtree_ids, target_field)
 from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
-from oc_archive_inventory import history_references
 from oc_archive_inventory import unix_time as timestamp
-SCRY_DIR = Path("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/archive-implementation/u6/live")
+SCRY_DIR = Path("/mnt/c/tmp")
+_SCRY_ARTIFACTS = ContextVar("archive_cut_scry_artifacts", default=None)
+
+
+# @beacon[
+#   id=oc-archive-cut@fixture_marks,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The planner and narrow recheck's shared row-local fixture rules; root control records keep subtrees while Doctrine-pointers and Working-notes placement stays connective and standing Briefs keep at any depth.,
+# ]
+def fixture_marks(row, root_id):
+    """Return the existing fixture reasons/extents without planning descendants."""
+    marks, tags = [], row["tags"]
+    if row.get("parent_id") == root_id:
+        if (decode_record(row["note"], "conductor_state") is not None or
+                title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or
+                re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags):
+            marks.append(("fixture", "subtree"))
+        if title(row).startswith("📚 Doctrine pointers") or title(row) == WORKING:
+            marks.append(("placement_fixture", "connective"))
+        if any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
+            marks.append(("fixture", "subtree"))
+        if any(t.lstrip("#").split("--")[0] == "prog-skyview" for t in tags):
+            marks.append(("SkyView", "subtree"))
+    if "Brief" in title(row) and re.search(r"\bstanding\b", title(row), re.I):
+        marks.append(("Brief", "subtree"))
+    return marks
+
+
+# @beacon[
+#   id=oc-archive-cut@ScryArtifacts,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Owns one run directory and each read's returned keystone or unique new size-and-SHA256-identical copy; cleanup is silent for expected disappearance while real identification and cleanup failures warn without masking work.,
+# ]
+class ScryArtifacts:
+    """One lifecycle for main/recheck files and reply- or fingerprint-owned copies.
+
+    A reply path wins. Otherwise only one new name with the terrain's exact size
+    and SHA-256 is owned; pre-existing names and nonmatching bytes are never ours.
+    Already-removed owned paths measure as zero, not as a cleanup failure.
+    """
+
+    def __init__(self, directory=None, keep=False):
+        self.base = Path(directory or os.environ.get("OC_ARCHIVE_CUT_SCRY_DIR") or SCRY_DIR)
+        self.keep = keep
+        self.directory = None
+        self.directories, self.keystones = set(), set()
+        self.scry_bytes = self.removed_scry_bytes = self.removed_keystone_bytes = 0
+        self.backup_directory = None
+
+    def output(self):
+        if self.directory is None:
+            self.base.mkdir(parents=True, exist_ok=True)
+            self.directory = Path(tempfile.mkdtemp(prefix="oc-archive-cut-", dir=self.base))
+        directory = Path(tempfile.mkdtemp(prefix="scry-", dir=self.directory))
+        self.directories.add(directory)  # own it before the daemon can write or fail
+        return directory / "inventory.terrain.json"
+
+    @staticmethod
+    def local_path(value):
+        """Translate a daemon drive path without resolving its leaf symlink."""
+        windows = PureWindowsPath(str(value))
+        path = (Path("/mnt", windows.drive[0].lower(), *windows.parts[1:])
+                if re.fullmatch(r"[a-zA-Z]:", windows.drive) else Path(str(value)))
+        # Normalize '..' for the named-directory rule, but do not resolve the
+        # leaf symlink into a different file: only the returned path is ours.
+        return Path(os.path.abspath(path))
+
+    def keystone_directory(self):
+        """Resolve the Windows daemon's NEXUS runtime root, without creating it.
+
+        The explicit cut override names nexus_backups itself. Otherwise query
+        the Windows environment, not WSL HOME: NEXUS uses its test-runtime
+        override, then LOCALAPPDATA / APPDATA / home-AppData-Local, in that order.
+        Cache the resolved path for this run, not its per-read names listing.
+        """
+        if self.backup_directory is None:
+            explicit = os.environ.get("OC_ARCHIVE_CUT_KEYSTONE_DIR")
+            if explicit:
+                self.backup_directory = self.local_path(explicit)
+            else:
+                command = (
+                    "$ErrorActionPreference='Stop';"
+                    "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false);"
+                    "$runtime=$env:WORKFLOWY_MCP_TEST_RUNTIME_DIR;"
+                    "if($runtime){$runtime=[Environment]::ExpandEnvironmentVariables($runtime);"
+                    "if($runtime -eq '~'){$runtime=$env:USERPROFILE}"
+                    "elseif($runtime -match '^~[\\\\/]'){$runtime=Join-Path $env:USERPROFILE $runtime.Substring(2)}};"
+                    "@{runtime=$runtime;local=$env:LOCALAPPDATA;roaming=$env:APPDATA;home=$env:USERPROFILE}"
+                    "|ConvertTo-Json -Compress"
+                )
+                reply = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                                       check=True, capture_output=True, text=True, encoding="utf-8")
+                env = json.loads(reply.stdout.lstrip("\ufeff"))
+                if not isinstance(env, dict):
+                    raise ValueError("Windows runtime environment is not a mapping")
+                if env.get("runtime"):
+                    base = PureWindowsPath(env["runtime"])
+                else:
+                    appdata = env.get("local") or env.get("roaming")
+                    if not appdata:
+                        appdata = str(PureWindowsPath(env["home"]) / "AppData" / "Local")
+                    base = PureWindowsPath(appdata) / "workflowy-mcp"
+                self.backup_directory = self.local_path(base / "nexus_backups")
+        return self.backup_directory
+
+    def before_scry(self):
+        """Names only, immediately before one call; defer errors for reply priority."""
+        try:
+            directory = self.keystone_directory()
+            return directory, set(os.listdir(directory)), None
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            return None, None, str(error)
+
+    @staticmethod
+    def fingerprint(path):
+        """Count bytes and hash in one streamed pass, without a whole-file copy."""
+        digest, size = hashlib.sha256(), 0
+        with path.open("rb") as source:
+            for block in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(block)
+                size += len(block)
+        return size, digest.hexdigest()
+
+    def identify_keystone(self, output, before):
+        """Own only the unique new byte-identical copy; never sweep earlier reads."""
+        directory, names, error = before
+        if error is not None:
+            print(f"WARN: keystone identification unavailable: {error}; nothing deleted", flush=True)
+            return None
+        try:
+            new_names = set(os.listdir(directory)) - names
+            size, digest = self.fingerprint(output)
+            matches = []
+            for name in sorted(new_names):
+                path = directory / name
+                if path.is_file() and path.stat().st_size == size and self.fingerprint(path) == (size, digest):
+                    matches.append(path)
+        except OSError as error:
+            print(f"WARN: keystone identification unavailable: {error}; nothing deleted", flush=True)
+            return None
+        if len(matches) != 1:
+            print(f"WARN: keystone identification: {len(matches)} new byte-identical matches; nothing deleted", flush=True)
+            return None
+        path = matches[0]
+        self.keystones.add(path)
+        print(f"KEYSTONE: {path} (identified: new, {size} B, sha256 {digest})", flush=True)
+        return path
+
+    def keystone(self, reply):
+        """Preferred authority: only the exact path in this call's own reply."""
+        value = reply.get("keystone_backup_path")
+        if not value:
+            return None
+        path = self.local_path(value)
+        print(f"KEYSTONE: {path} (reply: {value})", flush=True)
+        if "nexus_backups" not in path.parts[:-1]:
+            print(f"WARN: keystone outside nexus_backups; not deleted: {path}", flush=True)
+            return None
+        self.keystones.add(path)
+        return path
+
+    def size(self, path):
+        try:
+            return path.stat().st_size
+        except FileNotFoundError:
+            return 0
+        except OSError as error:
+            print(f"WARN: cleanup size unavailable: {path}: {error}", flush=True)
+            return 0
+
+    def directory_bytes(self, directory):
+        """Measure owned bytes; expected disappearance is zero, real errors warn."""
+        total = 0
+        def unreadable(error):
+            if not isinstance(error, FileNotFoundError):
+                print(f"WARN: cleanup listing unavailable: {error}", flush=True)
+        for parent, _, files in os.walk(directory, onerror=unreadable):
+            total += sum(self.size(Path(parent) / name) for name in files)
+        return total
+
+    def remove_directory(self, directory):
+        before = self.directory_bytes(directory)
+        try:
+            shutil.rmtree(directory)
+        except FileNotFoundError:
+            self.directories.discard(directory)
+        except OSError as error:
+            print(f"WARN: scry cleanup failed: {directory}: {error}", flush=True)
+        else:
+            self.directories.discard(directory)
+        after = self.directory_bytes(directory)
+        self.removed_scry_bytes += max(0, before - after)
+
+    def remove_keystone(self, path):
+        size = self.size(path)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            self.keystones.discard(path)
+        except OSError as error:
+            print(f"WARN: keystone cleanup failed: {path}: {error}", flush=True)
+        else:
+            self.removed_keystone_bytes += size
+            self.keystones.discard(path)
+
+    def consumed(self, output, keystone):
+        self.scry_bytes += self.directory_bytes(output.parent)
+        if not self.keep:
+            self.remove_directory(output.parent)
+            if keystone is not None:
+                self.remove_keystone(keystone)
+
+    def close(self):
+        if self.directory is None:
+            return
+        if self.keep:
+            print(f"KEPT SCRY: {self.directory} (including owned keystones)", flush=True)
+            return
+        # Retry this run's failed removals, independently; never sweep another run.
+        for directory in list(self.directories):
+            self.remove_directory(directory)
+        for path in list(self.keystones):
+            self.remove_keystone(path)
+        self.remove_directory(self.directory)
+        print(f"CLEANUP: removed {self.removed_scry_bytes + self.removed_keystone_bytes} B "
+              f"(scry {self.removed_scry_bytes} B; keystones {self.removed_keystone_bytes} B)", flush=True)
+
+
+@contextmanager
+def scry_artifacts(directory=None, keep=False):
+    """Reuse the run owner, or give an imported reader its own finally cleanup."""
+    existing = _SCRY_ARTIFACTS.get()
+    if existing is not None:
+        yield existing
+        return
+    owner = ScryArtifacts(directory, keep)
+    token = _SCRY_ARTIFACTS.set(owner)
+    try:
+        yield owner
+    finally:
+        try:
+            owner.close()
+        finally:
+            _SCRY_ARTIFACTS.reset(token)
+
+
+def with_scry_artifacts(function):
+    """Keep standalone API calls on the same lifecycle as a full CLI run."""
+    @wraps(function)
+    async def wrapped(*args, **kwargs):
+        with scry_artifacts(kwargs.get("scry_dir"), kwargs.get("keep_scry", False)):
+            return await function(*args, **kwargs)
+    return wrapped
 
 
 FINAL = "⚖️ CONSOLIDATION · accepted · FINAL"
 WORKING = "📁 Working notes"
 EARLIER_WORKING = WORKING + " · earlier"
+FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})([^\n]*)\n(.*?)^[ \t]*\1[ \t]*$", re.M | re.S)
+STRIP_FENCE_RE = re.compile(r"(```|~~~)[^\n]*\n.*?\1", re.S)
 
 
 def title(row):
@@ -54,9 +315,18 @@ def selected_scopes(state):
     return key, value, [value] if isinstance(value, str) else value if isinstance(value, list) else None
 
 
+def strip_fences(note):
+    """Preserve legacy unanchored backtick stripping and extend it to tildes.
+
+    Own-record parsing classifies genuine YAML fences before using this one
+    stripper for its bare fallback, including indented genuine YAML fences.
+    """
+    return STRIP_FENCE_RE.sub("", note or "")
+
+
 def completed_result(note):
-    # A quoted/fenced example is not a real Markdown section.
-    prose = re.sub(r"```[^\n]*\n.*?```", "", note or "", flags=re.S)
+    """A real Result section; legacy indented/inline fence stripping stays intact."""
+    prose = strip_fences(note)
     sections = list(re.finditer(r"^##[ \t]+(Result|PARTIAL)\b", prose, re.M | re.I))
     return bool(sections and sections[-1][1].lower() == "result")
 
@@ -66,10 +336,10 @@ def record_time(row):
 
 
 def own_record(note, key):
-    """Read an actual record, not a dispatch mapping or a labeled quoted sample."""
+    """Read an own record; genuine YAML fences (also indented) still count."""
     if not isinstance(note,str) or key not in note:
         return None
-    fences = list(re.finditer(r"^(`{3,})([^\n]*)\n(.*?)^\1[ \t]*$",note,re.M|re.S))
+    fences = list(FENCE_RE.finditer(note))
     found = False
     for fence in fences:
         if fence[2].strip().lower() not in ("","yaml","yml"):
@@ -88,7 +358,7 @@ def own_record(note, key):
         return None
     # Shared reader handles genuinely bare record blocks. Blockquote prefixes
     # are not removed: they must never promote a quoted key into authority.
-    bare_note = re.sub(r"^(`{3,})[^\n]*\n.*?^\1[ \t]*$","",note,flags=re.M|re.S)
+    bare_note = strip_fences(note)
     bare = re.search(rf"^{re.escape(key)}\s*:",bare_note,re.M)
     if bare:
         prefix = bare_note[:bare.start()].rstrip().splitlines()
@@ -176,15 +446,19 @@ def close_evidence(rows, index, members, root_id=None):
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans maximal nonoverlapping closed subtrees at any depth using every handle-valued target live scope topology hard keeps history-only keep fallback and candidate-local FINAL or Result close lineages; reports every retained identity and diagnostic.,
+#   comment=Plans maximal closed subtrees with shared fixtures and scope roles; unresolved tokens never select a primary and newly recognized terminal primaries never soften old terminal ancestors through topology anchors.,
 # ]
 def plan_cut(root, rows, interface, state, finished=False):
     """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
 
-    Multi-handle entries resolve every explicit or known bare target. There is
+    Multi-handle entries resolve or diagnose every identifier-shaped target,
+    including mnemonic continuations and explicit subtree wrappers. There is
     no global written-date retention and no title-based scope closure. With
     missing note/state evidence the affected candidate is retained and reported.
     --finished ignores frozen scope/writer rows, not fixtures or explicit keeps.
+    Fixture reasons/extents are shared unchanged with the current-ancestry recheck.
+    Scope roles are also shared: unresolved tokens never select the primary;
+    newly recognized primaries stay terminal and never soften another old keep.
     """
     root = inventory_row(root)
     all_rows = [inventory_row(r, i) for i, r in enumerate(rows)]
@@ -259,20 +533,11 @@ def plan_cut(root, rows, interface, state, finished=False):
         if value:
             hard_targets(value, reason)
     for row in program.values():
-        identifier, tags = row["id"], row["tags"]
+        identifier = row["id"]
         if row["note"] is None and identifier != root_id:
             mark(identifier, "note_not_read")
-        if row.get("parent_id") == root_id:
-            if decode_record(row["note"],"conductor_state") is not None or title(row).startswith(("⚙️ ConductorState", "📒 Ledger")) or re.match(r"^\W*Program Seal(?:\s|·|$)", title(row)) or "#prog-card" in tags:
-                mark(identifier, "fixture")
-            if title(row).startswith("📚 Doctrine pointers") or title(row) == WORKING:
-                mark(identifier, "placement_fixture", "connective")
-        if row.get("parent_id") == root_id and any(t.lstrip("#").split("--")[0] == "prog-ledger" for t in tags):
-            mark(identifier, "fixture")
-        if row.get("parent_id") == root_id and any(t.lstrip("#").split("--")[0] == "prog-skyview" for t in tags):
-            mark(identifier, "SkyView")
-        if "Brief" in title(row) and re.search(r"\bstanding\b", title(row), re.I):
-            mark(identifier, "Brief")
+        for reason, extent in fixture_marks(row, root_id):
+            mark(identifier, reason, extent)
 
     scope_key, scope_value, entries = selected_scopes(state)
     missing_scopes = entries is None and not finished
@@ -282,16 +547,10 @@ def plan_cut(root, rows, interface, state, finished=False):
     if not finished:
         primaries = []
         for entry in entries or []:
-            tokens = handle_tokens(entry, index.ap)
-            resolved = resolve_targets(entry, "active_scope")
-            primary_ids = index.candidates(tokens[0]) if tokens else []
-            primaries.extend(primary_ids)
-            explicit = set()
-            if isinstance(entry, str):
-                for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", entry):
-                    for token in handles(wrapper[1]):
-                        explicit.update(index.candidates(token))
-            scope_rows.append({"raw": entry, "primary_ids": primary_ids, "ids": resolved, "explicit_subtree_ids": sorted(explicit), "classifications": []})
+            scope = scope_entry_handles(entry, index)
+            scope["ids"] = resolve_targets(entry, "active_scope")  # all diagnostics remain visible
+            primaries.extend(scope["anchor_primary_ids"])
+            scope_rows.append(scope)
         anchors = set(primaries) | set(finals)
         for entry in scope_rows:
             for identifier in entry["ids"]:
@@ -301,6 +560,8 @@ def plan_cut(root, rows, interface, state, finished=False):
                     reason, extent = "active_scope_explicit", "subtree"
                 elif identifier not in entry["primary_ids"]:
                     reason, extent = "active_scope_support", "connective"
+                elif identifier in entry["terminal_primary_ids"]:
+                    reason, extent = "active_scope_terminal", "subtree"
                 elif identifier == root_id or row.get("is_dock") or enclosing:
                     reason, extent = "active_scope_enclosing", "connective"
                 else:
@@ -438,9 +699,11 @@ def print_plan(plan, list_all=False):
         print("WARN: " + warning)
 
 
-async def jcall(wf, family, verb, params):
+async def jcall(wf, family, verb, params, *, on_reply=None):
     text = await wf.call(family, verb, params)
     data = json.loads(text)
+    if isinstance(data, dict) and on_reply is not None:
+        on_reply(data)
     if not isinstance(data, dict) or data.get("error") or data.get("success") is not True:
         raise RuntimeError(f"{family}.{verb}: {text[:400]}")
     return data
@@ -451,21 +714,35 @@ async def peek(wf, handle, recursive=False):
                        "recursive": recursive, "descend_policy": "all", "include_completed": True})
 
 
-async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=None):
-    """The existing scry transport, shared by complete and factual narrow reads."""
+@with_scry_artifacts
+async def scry_source(wf, program, *, read_route="file", scry_dir=None, depth=None, keep_scry=False):
+    """Consume one scry and clean its files plus its returned or proven own copy."""
     params = {"root_handle":program,"allow_anchor_dock":True,"size_limit":0}
     terrain, output = None, None
     if depth is not None:
         params["depth"] = depth
     if read_route == "file":
-        directory = Path(scry_dir or os.environ.get("OC_ARCHIVE_CUT_SCRY_DIR") or SCRY_DIR)
-        directory.mkdir(parents=True,exist_ok=True)
-        output = Path(tempfile.mkdtemp(prefix="scry-",dir=directory))/"inventory.terrain.json"
+        artifacts = _SCRY_ARTIFACTS.get()
+        output = artifacts.output()
         params.update({"size_limit":sys.maxsize,"output_file":str(output)})
-    reply = await jcall(wf,"node","scry",params)
-    if output is not None:
-        terrain = json.loads(output.read_text(encoding="utf-8"))
-    return reply, terrain, output
+        before = artifacts.before_scry()
+    keystone, received = None, False
+    def returned(reply):
+        nonlocal keystone, received
+        received = True
+        keystone = artifacts.keystone(reply)
+        if not reply.get("keystone_backup_path"):
+            keystone = artifacts.identify_keystone(output, before)
+    try:
+        reply = await jcall(wf,"node","scry",params,on_reply=returned if output is not None else None)
+        if output is not None:
+            terrain = json.loads(output.read_text(encoding="utf-8"))
+        return reply, terrain, output if output is not None and artifacts.keep else None
+    finally:
+        if output is not None:
+            if not received:
+                keystone = artifacts.identify_keystone(output, before)
+            artifacts.consumed(output, keystone)
 
 
 def shallow_scry_rows(reply, terrain):
@@ -533,13 +810,14 @@ async def state_role_matches(wf, program):
 #   id=oc-archive-cut@read_program,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Reads a validated complete scry terrain through the shared transport or an explicit uncapped in-band body; supplied Dock vocabulary and markers-off ancestry keep the whole reader tab-free with Q3 note-role history and frozen recheck witnesses.,
+#   comment=Reads validated complete tab-free scry with Q3 note-role history and frozen witnesses; the run owner removes raw files and exact returned or unique new byte-identical keystones on every exit unless kept.,
 # ]
-async def read_program(wf, program, *, read_route="file", scry_dir=None):
+@with_scry_artifacts
+async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_scry=False):
     """One complete cached scry, file transport by default; no tab/preview use.
 
-    File scry's terrain/original/Markdown/keystone artifacts are that existing
-    verb's ordinary side effects, not a new archive or backup protocol.
+    The shared run owner cleans raw files and returned or uniquely fingerprinted
+    keystones on success and failure. Only explicit keep leaves a read-artifact path.
     """
     started = time.perf_counter()
     reply, terrain, output = await scry_source(wf,program,read_route=read_route,scry_dir=scry_dir)
@@ -575,7 +853,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None):
     root["_read_warnings"] = warnings
     root["_read_seconds"] = time.perf_counter()-started
     root["_read_route"] = read_route
-    root["_read_artifact"] = str(output) if read_route == "file" else None
+    root["_read_artifact"] = str(output) if output is not None else None
     root["_state_records"] = [{"id":state_row["id"],"name":state_row["name"]}] if state_row else []
     return root, parent, rows, interface, state
 
@@ -584,9 +862,10 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None):
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves a frozen move unchanged from depth-two program facts and a complete candidate subtree; reuses fully visible candidates and Q3 notes while preserving parent-row root timestamps current role-state ancestry hard keeps scopes and writers without planning on partial projections.,
+#   comment=Proves one frozen move using shared fixture and monotone scope roles; unresolved tokens never select a primary and newly recognized terminal primaries keep ancestors without weakening the existing conservative recheck.,
 # ]
-async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
+@with_scry_artifacts
+async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False):
     """A conservative proof for ONE already-planned move, never a second planner.
 
     Every candidate record must equal its frozen witness, including timestamps
@@ -595,21 +874,28 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
     already contains complete small candidates and the referenced keep history;
     only truncated candidates or absent history notes need additional scry.
     New/removed/lineage edits also keep it.
-    Current state/keep history is discovered by note role. All hard references
+    Current state/keep history uses note roles and the shared history locator set.
+    All hard references
     touching the complete candidate or its current ancestors block the move.
     An ancestor primary is treated as subtree unless its connective extent is
     proved by Dock/root identity or an unchanged FINAL anchor in this candidate.
     Missing witnesses keep more; they never authorize a move. Partial factual
     projections are NOT complete inventories and never enter plan_cut.
+    All projections share the run's cleanup owner, including failed reads.
+    Current ancestors use the planner's same subtree fixture predicate; placement
+    fixtures alone never keep their descendants.
+    Handle diagnostics may use frozen identities outside the factual projection,
+    never as current keep evidence; unresolved new tokens warn, not invent keeps.
+    The shared scope helper selects the first real primary; unresolved tokens
+    never demote it and newly recognized terminal primaries keep their subtrees.
     """
-    started, artifacts = time.perf_counter(), []
+    started, artifacts = time.perf_counter(), _SCRY_ARTIFACTS.get()
+    initial_bytes = artifacts.scry_bytes
     identifier, program = entry["row"]["uuid"], root["uuid"]
-    result = {"eligible":False,"reasons":[],"read_seconds":0,"artifact_bytes":0}
+    result = {"eligible":False,"reasons":[],"warnings":[],"read_seconds":0,"artifact_bytes":0}
 
     async def source(handle, depth=None):
-        reply, terrain, output = await scry_source(wf,handle,scry_dir=scry_dir,depth=depth)
-        if output is not None:
-            artifacts.append(output.parent)
+        reply, terrain, _ = await scry_source(wf,handle,scry_dir=scry_dir,depth=depth)
         return reply,terrain
 
     async def ancestry(handle):
@@ -640,10 +926,9 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
             # Discover ALL current in-program role keys, including a referenced
             # record that acquired a history role after the original plan.
             matches = HandleIndex(await state_role_matches(wf,program))
-            refs = list(dict.fromkeys(history_references(state)))
-            locators = set(history_locator_references(state))
+            locators = history_locator_references(state)
             read_ids = set()
-            for handle in dict.fromkeys([h for h in refs if matches.candidates(h)]+list(history_locator_references(state))):
+            for handle in locators:
                 try:
                     chain = await ancestry(handle)  # original handle: ambiguity may not be shaved away
                 except (ValueError,RuntimeError,KeyError) as error:
@@ -654,8 +939,6 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
                 # In-program non-role locator records cannot supply Q3. For
                 # external locators preserve read_program's note-role fallback.
                 if record_id in read_ids or program in [r["id"] for r in chain] and record_id not in matches.rows:
-                    continue
-                if record_id not in matches.rows and handle not in locators:
                     continue
                 record = next((r for r in top if r["id"] == record_id),None)
                 if record is None:
@@ -701,11 +984,27 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
             if record_time(row) is None or record_time(before) is None or any(row.get(k) != before.get(k) for k in ("name","note","parent_id","created_at","modified_at","completed")):
                 return kept("changed since plan: " + row["id"])
 
-        local = {r["id"]:inventory_row(r,dock_tags=DOCK_TAGS) for r in [*top,*path,*rows]}
+        # Ancestry carries no note. Prefer the later depth-two rows so it cannot
+        # erase a root fixture's role note (or its newly designated name/tags).
+        local = {r["id"]:inventory_row(r,dock_tags=DOCK_TAGS) for r in [*path,*top,*rows]}
         index = HandleIndex(list(local.values()))
+        diagnostic_index = HandleIndex([*witnesses.values(), *local.values()])
         ancestors = {r["id"] for r in path[:-1]}
+        path_ids = [r["id"] for r in path]
+        for current_id in path_ids[path_ids.index(program):]:
+            if any(extent == "subtree" for _, extent in fixture_marks(local[current_id], program)):
+                return kept("fixture")
         def targets(value):
-            return {i for h in handle_tokens(value,index.ap) for i in index.candidates(h)}
+            targets = set()
+            for token in handle_tokens(value, diagnostic_index.ap):
+                warnings = []
+                diagnostic_index.resolve(token, warnings, "recheck handle (frozen/current projection)")
+                for warning in warnings:
+                    if warning not in result["warnings"]:
+                        result["warnings"].append(warning)
+                        print("WARN: " + warning, flush=True)
+                targets.update(index.candidates(token))
+            return targets
         def blocks(value):
             return bool(targets(value) & (ids|ancestors))
         for value in keep.get("nodes",[]):
@@ -731,25 +1030,24 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None):
             members = {i:set(subtree_ids(i,children)) for i in ids}
             _,finals = close_evidence(rows,index,members)
             for scope in entries or []:
-                tokens = handle_tokens(scope,index.ap)
-                primary = set(index.candidates(tokens[0])) if tokens else set()
+                roles = scope_entry_handles(scope, index)
+                primary = set(roles["primary_ids"])
                 scope_ids = targets(scope)
                 if scope_ids & ids:
                     return kept("active_scope")
-                explicit = {i for w in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)",scope) for i in targets(w[1])} if isinstance(scope,str) else set()
+                explicit = set(roles["explicit_subtree_ids"])
                 if explicit & ancestors:
                     return kept("active_scope_explicit")
+                if set(roles["terminal_primary_ids"]) & ancestors:
+                    return kept("active_scope_terminal")
                 for target in primary & ancestors:
                     if target != program and not local[target].get("is_dock") and not set(finals) & ids:
                         return kept("active_scope_ancestor_not_proven_connective")
         result["eligible"] = True
         return result
     finally:
-        import shutil
         result["read_seconds"] = time.perf_counter()-started
-        for directory in artifacts:
-            result["artifact_bytes"] += sum(p.stat().st_size for p in directory.iterdir() if p.is_file())
-            shutil.rmtree(directory)  # only this call's exact, newly created scratch
+        result["artifact_bytes"] = artifacts.scry_bytes - initial_bytes
 
 
 def created_id(ack):
@@ -761,10 +1059,11 @@ def created_id(ack):
 #   id=oc-archive-cut@apply_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resumes the earlier-record Dock and sequential governed moves; narrow current-state history ancestry and unchanged-candidate proof rechecks each frozen move conservatively with root timestamps and confirmed-move interruption accounting; legacy callers without frozen witnesses retain the full recheck.,
+#   comment=Resumes the earlier-record Dock and sequential governed moves with conservative proofs and confirmed-move accounting; narrow and legacy rechecks share cleanup for raw files and returned or uniquely fingerprinted keystones.,
 # ]
+@with_scry_artifacts
 async def apply_cut(wf, root, parent, plan):
-    """Sequential confirmed moves, each rechecked against current program evidence."""
+    """Sequential confirmed moves with current evidence and run-owned read cleanup."""
     name = f"{title(root).split(' — ', 1)[0]} · earlier record, cut at -{plan['number']:03d}"
     siblings = (await peek(wf, parent["id"]))["rows"]
     dock = next((r for r in siblings if title(r) == name), None)
@@ -864,41 +1163,42 @@ async def run(args):
         print("OFFLINE DRY RUN: snapshot only; nothing written.")
         return 0
     started = time.perf_counter()
-    async with Workflowy() as wf:
-        read_options = {}
-        if getattr(args,"read_route","file") != "file":
-            read_options["read_route"] = args.read_route
-        if getattr(args,"scry_dir",None):
-            read_options["scry_dir"] = args.scry_dir
-        print(f"READ: node.scry ({getattr(args,'read_route','file')}), complete notes, supplied Dock vocabulary; no tab required",flush=True)
-        root, parent, rows, interface, state = await read_program(wf, args.program,**read_options)
-        first_read = time.perf_counter()-started
-        plan = plan_cut(root, rows, interface, state, finished=args.finished)
-        plan["warnings"] = root.get("_read_warnings",[])+plan["warnings"]
-        plan["state_records"] = root.get("_state_records",[])
-        plan["read_route"] = root.get("_read_route","file")
-        plan["read_artifact"] = root.get("_read_artifact")
-        plan["timings"] = {"first_read_seconds":first_read,"full_plan_seconds":time.perf_counter()-started,
-                           "reader_seconds":root.get("_read_seconds")}
-        print("TIMING: " + json.dumps(plan["timings"]),flush=True)
-        if getattr(args,"inventory_out",None):
-            frozen = {"snapshot_timestamp":datetime.now(timezone.utc).isoformat(),"inventory_complete":True,"read_warnings":root.get("_read_warnings",[]),
-                      "nodes_export":{"nodes":root["_snapshot_records"]}}
-            Path(args.inventory_out).write_text(json.dumps(frozen,ensure_ascii=False),encoding="utf-8")
-        if getattr(args,"plan_out",None):
-            Path(args.plan_out).write_text(json.dumps(plan_manifest(plan),ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
-        print_plan(plan, args.list)
-        if args.move_root_to:
-            print(f"THEN: move the slimmed root {label(root)} from {title(parent)} to the bottom of {args.move_root_to}; "
-                  "the earlier-record Dock stays where the root was.")
-        if args.apply:
-            await apply_cut(wf, root, parent, plan)
+    with scry_artifacts(getattr(args,"scry_dir",None), getattr(args,"keep_scry",False)):
+        async with Workflowy() as wf:
+            read_options = {}
+            if getattr(args,"read_route","file") != "file":
+                read_options["read_route"] = args.read_route
+            if getattr(args,"scry_dir",None):
+                read_options["scry_dir"] = args.scry_dir
+            print(f"READ: node.scry ({getattr(args,'read_route','file')}), complete notes, supplied Dock vocabulary; no tab required",flush=True)
+            root, parent, rows, interface, state = await read_program(wf, args.program,**read_options)
+            first_read = time.perf_counter()-started
+            plan = plan_cut(root, rows, interface, state, finished=args.finished)
+            plan["warnings"] = root.get("_read_warnings",[])+plan["warnings"]
+            plan["state_records"] = root.get("_state_records",[])
+            plan["read_route"] = root.get("_read_route","file")
+            plan["read_artifact"] = root.get("_read_artifact")
+            plan["timings"] = {"first_read_seconds":first_read,"full_plan_seconds":time.perf_counter()-started,
+                               "reader_seconds":root.get("_read_seconds")}
+            print("TIMING: " + json.dumps(plan["timings"]),flush=True)
+            if getattr(args,"inventory_out",None):
+                frozen = {"snapshot_timestamp":datetime.now(timezone.utc).isoformat(),"inventory_complete":True,"read_warnings":root.get("_read_warnings",[]),
+                          "nodes_export":{"nodes":root["_snapshot_records"]}}
+                Path(args.inventory_out).write_text(json.dumps(frozen,ensure_ascii=False),encoding="utf-8")
+            if getattr(args,"plan_out",None):
+                Path(args.plan_out).write_text(json.dumps(plan_manifest(plan),ensure_ascii=False,indent=2,default=str)+"\n",encoding="utf-8")
+            print_plan(plan, args.list)
             if args.move_root_to:
-                await jcall(wf, "node", "move", {"node_handle": root["uuid"], "parent_handle": args.move_root_to,
-                                                 "position": "bottom"})
-                print(f"MOVED ROOT: {label(root)} → {args.move_root_to}", flush=True)
-        else:
-            print("DRY RUN: nothing written. Use --apply to move.")
+                print(f"THEN: move the slimmed root {label(root)} from {title(parent)} to the bottom of {args.move_root_to}; "
+                      "the earlier-record Dock stays where the root was.")
+            if args.apply:
+                await apply_cut(wf, root, parent, plan)
+                if args.move_root_to:
+                    await jcall(wf, "node", "move", {"node_handle": root["uuid"], "parent_handle": args.move_root_to,
+                                                     "position": "bottom"})
+                    print(f"MOVED ROOT: {label(root)} → {args.move_root_to}", flush=True)
+            else:
+                print("DRY RUN: nothing written. Use --apply to move.")
     return 0
 
 
@@ -915,7 +1215,7 @@ def plan_manifest(plan):
 #   id=oc-archive-cut@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Previews closed-piece and C1 typed-root cuts from validated tab-free file scry or offline rows; frozen inventory and compact plan evidence use one planner; --apply rechecks governed moves without exporting deleting or editing state.,
+#   comment=Previews closed-piece cuts from tab-free scry or offline rows and optionally applies rechecked moves; raw reads and exact keystones are cleaned by default with explicit keep-scry retention and no new prompt or gate.,
 # ]
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -927,7 +1227,8 @@ def main(argv=None):
     parser.add_argument("--inventory-out",metavar="FILE",help="save the exact complete live inventory as an offline snapshot")
     parser.add_argument("--plan-out",metavar="FILE",help="save compact dry-run plan evidence without note bodies")
     parser.add_argument("--read-route",choices=("file","inband"),default="file",help="live scry transport (default file; inband is an explicit diagnostic alternative)")
-    parser.add_argument("--scry-dir",help="live file transport artifacts; default OC_ARCHIVE_CUT_SCRY_DIR or this installation's scratch directory")
+    parser.add_argument("--scry-dir",help="Windows-accessible temporary root (or OC_ARCHIVE_CUT_SCRY_DIR; default /mnt/c/tmp); cleaned unless --keep-scry")
+    parser.add_argument("--keep-scry",action="store_true",help="keep this run's raw scry files and owned keystone copies for inspection")
     parser.add_argument("--list", action="store_true", help="list every Working-notes title to move")
     parser.add_argument("--move-root-to", metavar="HANDLE",
                         help="after the cut, move the slimmed program root under this node (e.g. the current Manager "

@@ -10,11 +10,13 @@ from __future__ import annotations
 from collections import defaultdict
 from datetime import datetime, timezone
 import re
+import unicodedata
 
 from oc_view import extract_yaml_block
 
 
-AP_RE = re.compile(r"^\[ap:([a-z0-9]+)\](?:\s|$)", re.I)
+AP_RE = re.compile(r"\[ap:([a-z0-9]{3,})\]", re.I)
+EMOJI_VS16_BASES = frozenset({0x203C, 0x2049, 0x2139, *range(0x2194, 0x219A), 0x2934, 0x2935, 0x3030, 0x303D})
 TAGS_RE = re.compile(r"(?:^|\s)(#[\w-]+)(?=\s|$)")
 REFERENCE_RE = re.compile(r"\[ap:[a-z0-9]+\]|(?<![\w-])[a-f0-9]{8}(?:-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})?(?![\w-])", re.I)
 HANDLE_RE = re.compile(r"\[ap:[a-z0-9]+\]|\[[a-z0-9]{3,}\]|ap:[a-z0-9]{3,}|(?<![\w-])[a-f0-9]{8,}(?:-[a-f0-9]+)*(?![\w-])", re.I)
@@ -27,36 +29,88 @@ class InventoryIncomplete(ValueError):
     """Observed incomplete source evidence; no plan may consume this inventory."""
 
 
+# @beacon[
+#   id=oc-archive-cut@leading_ap,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Recognizes only an AP at the name's leading edge after NEXUS-supported whitespace emoji components keycaps and VS16 fallback bases; mid-title citations never become identity.,
+# ]
+def leading_ap(name):
+    """Mirror NEXUS's _split_leading_ap_handle decoration scan on raw names.
+
+    Keep the match's original offsets for title extraction. Ordinary text ends
+    the scan; emoji content stays untouched when no leading AP follows it.
+    """
+    offset = 0
+    while offset < len(name):
+        ch = name[offset]
+        if ch.isspace():
+            offset += 1
+        elif ch in "0123456789#*":
+            end = offset + 1
+            if end < len(name) and name[end] == "\ufe0f":
+                end += 1
+            if end >= len(name) or name[end] != "\u20e3":
+                break
+            offset = end + 1
+        elif ord(ch) in EMOJI_VS16_BASES:
+            if offset + 1 >= len(name) or name[offset + 1] != "\ufe0f":
+                break
+            offset += 2
+        elif ch in "\u200d\ufe0f\ufe0e" or ord(ch) >= 0x1F000 or unicodedata.category(ch) in ("So", "Sk", "Mn", "Cs"):
+            offset += 1
+        else:
+            break
+    return AP_RE.match(name, offset)
+
+
 def target_field(key):
     """Explicit spatial target fields, not role/what/on_return or target_version."""
     return key in TARGET_FIELDS or isinstance(key, str) and re.fullmatch(
         r"(?:(?:explicit|declared|write|target)_)*(?:target|region)s?(?:_(?:handles?|ids?|uuids?|nodes?|scopes?))?", key) is not None
 
 
-def handle_tokens(value, known_cores=()):
+# @beacon[
+#   id=oc-archive-cut@handle_tokens,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Tokenizes handle-valued fields with diagnostic continuations; tokens that resolve to nothing never select a scope primary; the shared scope helper uses pre-widening admission only to preserve old terminal keeps.,
+# ]
+def handle_tokens(value, known_cores=(), *, include_diagnostics=True):
     """Tokens in a handle-valued field, never a whole state's arbitrary prose.
 
     Bare entry-leading atoms use the shared >=3-base36 grammar (case-insensitive).
-    Subsequent bracket/UUID references, exact known AP cores in any case/position,
-    and identifier-shaped bare continuations are accepted too. Ordinary unknown
-    description words after an entry's handle are not turned into keep targets.
+    Subsequent bracket/UUID references and exact known AP cores in any case or
+    position are accepted too. Unknown mixed-alphanumeric or uppercase mnemonic
+    continuations are returned for diagnostics, not silently dropped. A compact
+    uppercase handle list also admits short cores; ordinary description words
+    after a handle are not mined into new targets. Wrappers use this same grammar.
+    Tokens that resolve to nothing never select the primary: scope_entry_handles
+    owns that decision. include_diagnostics=False reproduces ccdbc59 admission
+    solely to identify newly recognized primaries, not to drop their warnings.
     """
     if isinstance(value, dict):
-        return [h for k in ("handle", "handles", "node_handle", "node") if k in value for h in handle_tokens(value[k], known_cores)]
+        return [h for k in ("handle", "handles", "node_handle", "node") if k in value
+                for h in handle_tokens(value[k], known_cores, include_diagnostics=include_diagnostics)]
     if isinstance(value, (list, tuple)):
-        return [h for v in value for h in handle_tokens(v, known_cores)]
+        return [h for v in value for h in handle_tokens(v, known_cores, include_diagnostics=include_diagnostics)]
     if not isinstance(value, str):
         return []  # source-aware YAML decoding restores numeric handle spellings
     found = [(m.start(), m.group()) for m in HANDLE_RE.finditer(value)]
+    compact = re.fullmatch(r"\s*[A-Z0-9]{3,}(?:[\s,;]+[A-Z0-9]{3,})*\s*", value) is not None
     for token in re.finditer(r"(?<![\w-])[a-z0-9]{3,}(?![\w-])", value, re.I):
         if any(start <= token.start() and token.end() <= start + len(text) for start, text in found):
             continue  # do not tokenize the interior of an explicit AP/UUID twice
         # Multiple bare handles may share an entry without commas. Exact known
-        # AP cores work at every position/case; unknown hash-like bare cores are
-        # still returned for a warning, not silently lost. Natural description
-        # words are not turned into new keep targets by a broad word regex.
+        # AP cores work at every position/case. Unknown canonical uppercase
+        # mnemonic cores are identifiers too, even with no digit. Description
+        # words ("Ledger", "explanatory prose", "U35 OPEN, Implementation") are
+        # not identifiers; a wholly compact uppercase list can name short cores.
         text = token.group()
-        if text.upper() in known_cores or len(text) >= 6 and re.search(r"[a-z]", text, re.I) and re.search(r"\d", text):
+        if (text.upper() in known_cores or
+                len(text) >= 6 and re.search(r"[a-z]", text, re.I) and
+                (re.search(r"\d", text) or include_diagnostics and text.isupper()) or
+                include_diagnostics and compact and text.isupper()):
             found.append((token.start(), text))
     for segment in re.finditer(r"(?:^|[,;])\s*(?:subtree\(\s*)?([a-z0-9]{3,})(?=$|[\s,)])", value, re.I):
         # A later prose clause ('; Purpose [ap:...]') is not a bare handle.
@@ -64,6 +118,10 @@ def handle_tokens(value, known_cores=()):
         # case-insensitive just like the shared normalizer.
         if segment.start() == 0 or segment[1] == segment[1].upper():
             found.append((segment.start(1), segment[1]))
+    for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", value) if include_diagnostics else ():
+        # Recurse only into the designated handle-valued wrapper, not prose.
+        for token in handle_tokens(wrapper[1], known_cores):
+            found.append((wrapper.start(1) + wrapper[1].index(token), token))
     return [h for _, h in sorted(set(found))]
 
 
@@ -75,7 +133,7 @@ class HandleIndex:
         self.uuid_prefixes = defaultdict(list)
         for identifier, row in self.rows.items():
             self.uuid_prefixes[identifier.replace("-", "").lower()[:8]].append(identifier)
-            m = AP_RE.match(row.get("name") or "")
+            m = leading_ap(row.get("name") or "")
             ap = m[1] if m else str(row.get("ap_id") or "").removeprefix("[ap:").removesuffix("]")
             if ap:
                 self.ap[ap.upper()].append(identifier)
@@ -99,6 +157,39 @@ class HandleIndex:
         if warnings is not None:
             warnings.append(f"{context}: {handle} " + ("ambiguous: " + ", ".join(matches) if matches else "not found (outside the inventory or a typo)"))
         return None
+
+
+# @beacon[
+#   id=oc-archive-cut@scope_entry_handles,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The planner and recheck's one scope-role owner: first real match is primary; unresolved diagnostics never select or demote; newly recognized primaries are terminal keeps and never inner anchors that soften an old terminal.,
+# ]
+def scope_entry_handles(value, index):
+    """Resolve scope roles monotonically, separate from lexical diagnostics.
+
+    The first token naming any real candidate is primary (ambiguity retains every
+    candidate, never picks a collision). ccdbc59's first-token admission identifies
+    its old primary; any newly recognized primary is a forced terminal subtree
+    keep and cannot make another primary enclosing. Both readers consume these
+    same terminal/anchor obligations. With no real match all role sets are empty.
+    """
+    tokens = list(dict.fromkeys(handle_tokens(value, index.ap)))
+    matches = [index.candidates(token) for token in tokens]
+    primary = next((ids for ids in matches if ids), [])
+    legacy_tokens = handle_tokens(value, index.ap, include_diagnostics=False)
+    legacy_primary = index.candidates(legacy_tokens[0]) if legacy_tokens else []
+    terminal = set(primary) - set(legacy_primary)
+    explicit = set()
+    if isinstance(value, str):
+        for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", value):
+            for token in handle_tokens(wrapper[1], index.ap):
+                explicit.update(index.candidates(token))
+    return {"raw": value, "primary_ids": primary,
+            "anchor_primary_ids": [i for i in primary if i not in terminal],
+            "terminal_primary_ids": sorted(terminal),
+            "ids": list(dict.fromkeys(i for ids in matches for i in ids)),
+            "explicit_subtree_ids": sorted(explicit), "classifications": []}
 
 
 def decode_record(note, key):
@@ -162,10 +253,14 @@ def keep_history_records(note):
 #   id=oc-archive-cut@decode_cut_state,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Decodes live state and source-spelled handles; current valid keep-list wins otherwise Q3 referenced note-role history supplies only the newest written/version keep-list with diagnostics.,
+#   comment=Decodes live state and source-spelled handles; live keep-list wins otherwise only history-prune locators supply the newest written/version list; unparseable history versions warn and rank as unknown without stopping the run.,
 # ]
 def decode_cut_state(state, rows, state_note=None, finished=False):
-    """Return live state plus selected keep-list, never importing historical scopes."""
+    """Select locator-only keep history without scopes; unknown versions warn, not raise.
+
+    Written time ranks first. On a written-time tie an unknown version ranks below
+    every known integer; the stable origin string breaks remaining ties.
+    """
     warnings = []
     if state_note is not None:
         state = decode_record(state_note, "conductor_state")
@@ -191,7 +286,7 @@ def decode_cut_state(state, rows, state_note=None, finished=False):
     source = "live" if keep is not None else None
     if keep is None and not finished:
         histories = []
-        for handle in dict.fromkeys(history_references(state)):
+        for handle in history_locator_references(state):
             record = index.resolve(handle)
             if not record:
                 continue
@@ -202,10 +297,14 @@ def decode_cut_state(state, rows, state_note=None, finished=False):
                     origin = f"{record.get('id') or record['uuid']}:{record_key}:{key}"
                     candidate = valid_keep(value, origin)
                     if candidate is not None:
-                        suffix = int(key.rsplit("_", 1)[1]) if re.search(r"_\d+$", key) else int(historical.get("version") or 0)
-                        histories.append((unix_time(candidate["written"]), suffix, origin, candidate))
+                        try:
+                            suffix = int(key.rsplit("_", 1)[1]) if re.search(r"_\d+$", key) else int(historical.get("version") or 0)
+                        except (ValueError, TypeError, OverflowError):
+                            suffix = None
+                            warnings.append(f"keep_writable_malformed: {origin}: unknown version {historical.get('version')!r}")
+                        histories.append((unix_time(candidate["written"]), suffix is not None, suffix or 0, origin, candidate))
         if histories:
-            _, _, source, keep = max(histories, key=lambda r: r[:3])
+            _, _, _, source, keep = max(histories, key=lambda r: r[:4])
         else:
             warnings.append("keep_writable_missing: no valid live or referenced ConductorState history list")
     if keep is None and finished:
@@ -226,7 +325,7 @@ def unix_time(value):
 def inventory_row(record, order=0, dock_tags=()):
     """Normalize a cache record or existing row without inventing unread notes."""
     name = record.get("name") or ""
-    ap = AP_RE.match(name)
+    ap = leading_ap(name)
     trailing = re.search(r"(?:\s+#[\w-]+)+\s*$", name)
     tags = trailing.group().split() if trailing else []
     # Full source names own identity/tags; separate columns remain compatible
@@ -326,10 +425,10 @@ def inventory_from_scry(reply, dock_tags=DOCK_TAGS, terrain=None):
 
 
 def history_locator_references(state):
-    """Only history/prune locator values need external record-role reads.
+    """The one history/prune locator set for live, frozen and recheck readers.
 
-    Inside the inventory the decoder can cheaply test all state references.
-    Outside it, unrelated dispatch/role citations must not become per-node GETs.
+    Unrelated dispatch/role citations never select a historical keep-list, even
+    when their records happen to be cheap to read inside the inventory.
     """
     if isinstance(state,dict):
         found = []
@@ -397,10 +496,10 @@ def is_keep_history(note):
 #   id=oc-archive-cut@inventory_from_snapshot,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Projects complete ordered program rows and Q3 note-role history from an offline nodes-export snapshot; reports parent cycles and preserves completed identities.,
+#   comment=Projects complete ordered program rows and locator-only Q3 note-role history from an offline snapshot; preserves completed and decorated leading-AP identities and reports parent cycles.,
 # ]
 def inventory_from_snapshot(snapshot, program, dock_tags):
-    """Pure F3′ adapter, retaining completed rows and referenced keep history."""
+    """Pure snapshot adapter retaining completed rows and locator-only keep history."""
     records = snapshot["nodes_export"]["nodes"]
     index = {r["id"]: r for r in records}
     if len(index) != len(records):
@@ -422,7 +521,7 @@ def inventory_from_snapshot(snapshot, program, dock_tags):
         row["in_program"] = True
     state_row = next((r for r in rows if r.get("parent_id") == root_record["id"] and extract_yaml_block(r["note"] or "", "conductor_state")), None)
     state = decode_record(state_row["note"], "conductor_state") if state_row else {}
-    for handle in dict.fromkeys(history_references(state)):
+    for handle in history_locator_references(state):
         record = handles.resolve(handle)
         if record is None:
             continue  # decoder reports unresolved actual keep entries, not prose refs

@@ -11,6 +11,11 @@ import yaml
 import oc_archive_cut as A
 
 
+@pytest.fixture(autouse=True)
+def isolated_keystones(tmp_path, monkeypatch):
+    monkeypatch.setenv("OC_ARCHIVE_CUT_KEYSTONE_DIR", str(tmp_path / "nexus_backups"))
+
+
 IDS = {key:f"{n:08x}-1111-4111-8111-111111111111" for n,key in enumerate(
     ("parent","root","state","wave","one","final1","edit1","two","final2","edit2","dock","history"),1)}
 

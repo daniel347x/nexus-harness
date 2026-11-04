@@ -253,21 +253,36 @@ and a program bell does not follow a successor Conductor. No restart required.
 `bash scripts/oc.sh archive_cut "[ap:PROG]" [--list]` previews an earlier-record cut; `--apply` moves it.
 The live reader needs no Workflowy tab: it uses `node.scry` and markers-off ancestry, never recursive peeks or
 extension-config discovery. File transport is the default; `--read-route inband` is the explicit uncapped
-in-memory alternative. File terrain/Markdown/original/keystone files are the scry verb's normal side effects.
-`--scry-dir` (or `OC_ARCHIVE_CUT_SCRY_DIR`) chooses its Windows-accessible scratch directory; this installation
-defaults to `oc-scratch/archive-implementation/u6/live/`. Supplied Dock bases are `wfy-ns` and `mealplan-docks`,
+in-memory alternative. By default, each run uses a Windows-accessible temporary directory under `/mnt/c/tmp/oc-archive-cut-*`.
+`--scry-dir` (or `OC_ARCHIVE_CUT_SCRY_DIR`) chooses its temporary root, not retention. Raw terrain/Markdown/original
+files are removed after use, on success and failure, for the main read and every recheck. For keystones, the exact
+returned `nexus_backups` path wins. If absent, only the unique new filename (not present just before this read) whose
+size and streamed SHA-256 match this read's terrain JSON is removed. The backup directory follows NEXUS's Windows
+runtime precedence; `OC_ARCHIVE_CUT_KEYSTONE_DIR` explicitly overrides that directory (Windows or WSL path).
+Zero/several matches or an unavailable directory warn and delete no keystone; older names and different bytes stay.
+`--keep-scry` keeps raw files and the identified copy for inspection. Cleanup failures warn without failing the cut;
+removed bytes are printed. Explicit `--inventory-out` / `--plan-out` outputs remain, as does the zero-byte apply
+lock (removing a flock inode would let waiters overlap). Supplied Dock bases are `wfy-ns` and `mealplan-docks`,
 with local/favorite identity and no deprecated-only identity. Missing notes, truncation stamps, duplicate IDs
 or count mismatches report `inventory_incomplete` and produce no plan. Root-wrapper metadata stays unknown.
 The current valid `keep_writable` wins; if it was pruned, referenced ConductorState history supplies only the
-newest written/version keep-list, never historical scopes or writers. Missing/malformed evidence is reported.
+newest written/version keep-list, never historical scopes or writers. Only history/prune locators select history;
+role/dispatch prose does not. Missing/malformed evidence is reported; an unparseable history version warns
+`keep_writable_malformed` and ranks below known versions on a written-time tie, without stopping the run.
 Fixtures, explicit writable targets, unresolved in-flight targets/write regions and terminal open units stay
 whole. Only Boolean `resolved: true` or a string status beginning with the word `resolved` resolves a writer;
 handles in its role/what/on-return prose are not targets. Bare AP cores and numeric-looking UUID prefixes are
-preserved, including their YAML source spelling; every keep entry resolves or is named in a warning.
+preserved, including their YAML source spelling; every identifier-shaped keep token resolves or is named in a
+warning, including all-letter mnemonic continuations and tokens inside `subtree(...)`. Leading whitespace/emoji
+before an AP is identity; a mid-title citation is not. Backtick and tilde Markdown examples do not supply close
+evidence; genuine YAML-fenced own records still do.
 
 Live scopes use the largest numeric `active_scopes_<digits>` suffix over the unsuffixed/smaller keys. The first
-handle is primary, later handles supports. An unmarked enclosing primary, program root or global/local Dock is
-connective; a terminal primary is a subtree keep. `subtree(<handle>)` explicitly covers that target. Hard keeps
+token naming a real node is primary; later resolving handles are supports. Unresolved tokens are warned, never
+used to select or demote a primary. A primary newly recognized after skipping a label is a terminal subtree keep
+and never an inner anchor that makes another primary connective: old terminal subtree keeps are not softened.
+For handle-first entries, an unmarked enclosing primary, program root or global/local Dock is connective;
+a terminal primary is a subtree keep. `subtree(<handle>)` explicitly covers that target. Hard keeps
 override connective occurrences. Missing scopes report `active_scopes_missing` without refusing the run, and
 admit only accepted-FINAL-covered candidates. A FINAL must have its own accepted Consolidation/FINAL gate record,
 not merely a matching title/dispatch. A completed socket needs `## Result` with no later `## PARTIAL`.
@@ -287,22 +302,23 @@ Each sequential move rereads a depth-two program projection, current role-identi
 history, plus markers-off ancestry. A fully visible candidate is reused only when every child-set stamp is complete;
 otherwise it gets its own complete scry. Its own timestamps come from its parent's child row, never the timestamp-less
 candidate wrapper. Every candidate record must match the frozen plan, including lineage records; changed, newly kept,
-already-moved or insufficiently proved targets stay. An ancestor scope is conservatively covering unless current
+already-moved or insufficiently proved targets stay. Current ancestors use the planner's same root-fixture rules;
+placement fixtures stay connective, not blanket keeps. An ancestor scope is conservatively covering unless current
 root/Dock identity or an unchanged FINAL inside the candidate proves it connective. These factual projections never
-become partial plans. Recheck time/bytes are logged per target; owned temporary projections are removed afterwards
-(the verb's runtime keystones remain ordinary scry side effects). Confirmed-move interruption accounting remains.
+become partial plans. Recheck time/bytes are logged per target; all owned raw reads and returned or uniquely identified keystones
+are cleaned by default, including the main read and failed reads. Confirmed-move interruption accounting remains.
 Dock-placement peeks during apply still require a connected Workflowy tab; dry runs and rechecks do not.
 For an offline copy: `bash scripts/oc.sh archive_cut "[ap:PROG]" --snapshot /absolute/snapshot.json` (no daemon
 connection or writes). `--dock-tags '#custom'` overrides the offline Dock base vocabulary; live reads use the
 explicit installation vocabulary. `--inventory-out FILE --plan-out FILE` freezes the exact live input and a
 compact JSON plan without duplicating note bodies; first-read/full-plan timings are printed separately.
-Measured fresh-process live-daemon dry runs took 17.18 s wall on Swarm and 23.33 s on MCI (first reads 12.85/17.75 s).
-MCI's complete plan identified 79.760635 MB eligible; that Swarm sample reported all kept because its live state YAML
-was malformed, not a successful useful-cut acceptance. The former full recheck projected about 17 minutes and
+Measured fresh-process live-daemon dry runs took 17.25 s wall on Swarm (state v1281: 15.035448 MB eligible, 21.10 MB
+kept) and 23.33 s on MCI (79.760635 MB eligible). Malformed running state instead keeps everything and says why.
+The former full recheck projected about 17 minutes and
 41.8 GB of scratch writes for MCI's 121 moves; narrow reads avoid that repeated full-tree transport. Actual live apply
 latency is not claimed by these read-only measurements.
 
-The script never edits the program root/state, exports or deletes. After `--apply`, the Manager adds the root's
+The script never edits the program root/state, exports or deletes Workflowy records. After `--apply`, the Manager adds the root's
 earlier-record link and follows the printed cache-refresh/export calls; only a `verified: true` export permits
 the printed delete step. Full procedure: Workflowy [ap:8Z49BK], *Archiving a live program at a wave boundary*.
 
