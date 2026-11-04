@@ -418,6 +418,22 @@ class RouteTests(unittest.TestCase):
         group = server.glimpse_catalog_rows({'slice_groups': [{'id': 'grp-1', 'name': 'Group', 'description': 'Group about'}]}, 'groups')[0]
         self.assertEqual((dock['description'], group['description']), ('Dock about', 'Group about'))
 
+    def test_writer_route_is_guarded_read_only_and_uses_injected_clients(self):
+        from test_view_writer import Client, Sources, seat, SID
+        calls = []
+        self.httpd.glimpse_client_factory = lambda: calls.append('client') or Client()
+        self.httpd.view_writer_sources = lambda: Sources({'[ap:G47T06]': [seat()]})
+        code, reply = self.request('POST', {'handle': '[ap:3OXL1Q]'}, route='/api/glimpse/writer')
+        self.assertEqual((code, reply['chosen']['id'], reply['turn']['readOnly']), (200, SID, True))
+        self.assertFalse(self.httpd.view_roots.path.exists(), 'writer never opens a Recent-roots store')
+        self.assertNotIn('/api/glimpse/writer', server.MUTATION_PATHS)
+        self.assertEqual(self.request(route='/api/glimpse/writer')[0], 405)
+        self.assertEqual(self.request('POST', {'handle': '[ap:3OXL1Q]', 'extra': True}, route='/api/glimpse/writer')[0], 400)
+        self.assertEqual(self.request('POST', {'handle': 'x\ny'}, route='/api/glimpse/writer')[0], 400)
+        self.assertEqual(self.request('POST', {'handle': 'x'}, route='/api/glimpse/writer?x=1')[0], 400)
+        self.assertEqual(self.request('POST', {'handle': 'x'}, route='/api/glimpse/writer', headers=[('Origin', 'https://foreign.invalid')])[0], 403)
+        self.assertEqual(calls, ['client'], 'invalid/origin requests never read the daemon or inventories')
+
 
 if __name__ == '__main__':
     unittest.main()

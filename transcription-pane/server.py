@@ -168,6 +168,7 @@ from item_stars import CaptureError, ItemStars, capture_item, live_snapshot, loc
 import note_context  # noqa: E402  (a starred item's note context for the Edit Note window's Refine)
 import note_writer  # noqa: E402  (Claude writes the note: one sealed one-shot Claude Code call on the subscription)
 import marks  # noqa: E402  (the marks layer: one /api/marks/<kind> route for every declared mark kind)
+from view_writer import resolve_writer, WriterSources  # noqa: E402  (read-only View attribution, request-local)
 
 # The ONE live-universe evidence instance: both backends' readers share it, and its
 # `pins` is the pane's only ★ pin store (GET/POST /api/pins), never a second copy.
@@ -3637,14 +3638,14 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._glimpse_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=Guarded finite NEXUS read funnels preserve daemon Markdown; a parcel's include_rows forwards the daemon's canonical rows and resolved render_spec beside it unchanged, plus the finalizer's status lines (archived banner, corrected handles, archives left out) as notices and the left-out count as archivesLeftOut, and a pre-include_rows daemon's structured forbidden_parameter for exactly that option gets one retry without it (document-only); include_archives is a boolean view option forwarded to run, estate and dock.render. Catalog is partial (Dock rows carry their depth and favorite/local marks); docks re-reads the Dock inventory as all and/or local (dock.list favorites_only false / include_local); ancestors returns node.ancestors' F3 Markdown for one handle; only explicit cache-refresh attempts are throttled for thirty seconds.,
+    #   comment=Guarded finite NEXUS reads preserve daemon Markdown rows spec notices and archives with the old include_rows fallback. Catalog and docks read inventories; ancestors returns F3 Markdown; writer resolves one node read-only through seat records and returns an existing showTurn input without a store or conversation change. Only explicit cache-refresh attempts are throttled for thirty seconds.,
     # ]
     def _glimpse_route(self, path, query):
         """Read-only browser boundary; no tab-health prerequisite, local composer or row builder."""
         try:
             self._claude_origin()
             methods = {"/api/glimpse/render": "POST", "/api/glimpse/catalog": "GET", "/api/glimpse/cache-refresh": "POST",
-                       "/api/glimpse/docks": "POST", "/api/glimpse/ancestors": "POST"}
+                       "/api/glimpse/docks": "POST", "/api/glimpse/ancestors": "POST", "/api/glimpse/writer": "POST"}
             if path not in methods:
                 raise ToolError(404, "unknown glimpse route")
             if self.command != methods[path]:
@@ -3705,6 +3706,15 @@ class Handler(BaseHTTPRequestHandler):
                     response["errors"].append({"source": "docks", "error": NO_GLIMPSE_TAB + " " + detail})
                 response["readAt"] = now()
                 return self._glimpse_json(200, response)
+            if path.endswith("/writer"):
+                if not isinstance(data, dict) or set(data) != {"handle"} or not isinstance(data.get("handle"), str):
+                    raise ToolError(400, "writer takes one handle")
+                handle = data['handle'].strip()
+                if not handle or len(handle) > 200 or '\n' in handle or '\r' in handle:
+                    raise ToolError(400, "writer needs one handle")
+                sources = getattr(self.server, 'view_writer_sources', None)
+                sources = sources() if sources else WriterSources(getattr(self.server, 'claude_reader', _claude_reader))
+                return self._glimpse_json(200, resolve_writer(handle, factory(), sources))
             if path.endswith("ancestors"):
                 # Where one node lives: the daemon's own F3 ancestor chain (H1 = root, ⚓ ⭐ Ⓛ 🗺️ 📄 markers), as Markdown.
                 if not isinstance(data, dict) or set(data) - {"handle", "uuids"} or not isinstance(data.get("handle"), str):
