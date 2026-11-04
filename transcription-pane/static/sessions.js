@@ -1579,7 +1579,7 @@
     //   id=opc-pane@paintManagerFamily,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop name drop-down for the viewed Manager: Programs' sameManagerFamily with an explicit viewed row, inventory-first identity precedence over summaries and the viewed fallback, and Programs' shared host-UUID native-twin exclusion in inventory order; members use opcManagerOrder. A mounted popover changes entries only when identities or names change; every choice calls openManagerRow. No reads, pane changes or phone control.,
+    //   comment=Desktop name drop-down for the viewed Manager: Programs' sameManagerFamily with an explicit viewed row, inventory-first identity precedence over summaries and the viewed fallback, and Programs' shared host-UUID native-twin exclusion in inventory order; members use opcManagerOrder. A mounted popover changes entries only when identities or names change; the checked entry only closes the menu, other choices call openManagerRow. No reads, pane changes or phone control.,
     // ]
     function paintManagerFamily(name,row) {
       const menu=$('history-manager-family');if(!menu)return;
@@ -1598,8 +1598,9 @@
         menu.dataset.signature=signature;
       }
       for(const [i,button] of [...menu.children].entries()) {
-        button.setAttribute('aria-checked',String(identityOf(rows[i])===identityOf(row)));
-        button.onclick=()=>{menu.hidePopover();name.focus();openManagerRow(rows[i]);};
+        const checked=identityOf(rows[i])===identityOf(row);
+        button.setAttribute('aria-checked',String(checked));
+        button.onclick=()=>{menu.hidePopover();name.focus();if(!checked)openManagerRow(rows[i]);};
       }
       name.setAttribute('role','button');name.setAttribute('tabindex','0');name.setAttribute('aria-haspopup','menu');name.setAttribute('aria-controls',menu.id);
       name.setAttribute('aria-expanded',String(menu.matches(':popover-open')));

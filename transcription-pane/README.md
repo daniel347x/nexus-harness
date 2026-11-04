@@ -92,7 +92,8 @@ Send reconnects a collected/ended registered Manager conversation (including the
 The desktop ribbon names the **conversation being viewed** immediately after its context pie,
 in blue, with a maximum width, ellipsis and the whole name on hover. A Manager's name is a drop-down
 of that conversation's family (primary and sub-sessions, both backends, older families too), in Programs'
-order. Choosing one uses the same conversation / validated Send and Refine selection as its Programs row,
+order. Choosing the checked entry just closes the menu, keeping the reading place and Send/Refine target.
+Choosing another uses the same conversation / validated Send and Refine selection as its Programs row,
 without opening Programs or changing pane sizes. Non-Manager and archived names stay plain; the open menu
 stays mounted through clock and list repaints and uses the summaries already loaded. It keeps the ticking
 last-event age (OpenCode: read age), context and as-of time, without activity words or
