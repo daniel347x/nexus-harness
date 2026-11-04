@@ -419,10 +419,23 @@ class RouteTests(unittest.TestCase):
         self.assertEqual((dock['description'], group['description']), ('Dock about', 'Group about'))
 
     def test_writer_route_is_guarded_read_only_and_uses_injected_clients(self):
-        from test_view_writer import Client, Sources, seat, SID
+        SID = 'ses_e58959c18ffesBEoIZ6wwKXAbS'
+        class Client:
+            def call(self, family, verb, params):
+                self_test.assertEqual((family, verb, params), ('node', 'ancestors', {'node_handle': '[ap:3OXL1Q]', 'uuids': 'every-level'}))
+                return '# • [ap:3OXL1Q] Report\n`87c8d44a-4868-4b4b-b2ba-cc063c2a4429`'
+        class Sources:
+            warnings = []
+            def seats(self, node):
+                return [{'backend': 'opencode', 'id': SID, 'created': 1, 'title': 'writer'}]
+            def writing(self, *args):
+                return None
+            def turn(self, *args):
+                return {'session': {}, 'seq': 1, 'readOnly': True}, 'newest-row'
+        self_test = self
         calls = []
         self.httpd.glimpse_client_factory = lambda: calls.append('client') or Client()
-        self.httpd.view_writer_sources = lambda: Sources({'[ap:G47T06]': [seat()]})
+        self.httpd.view_writer_sources = Sources
         code, reply = self.request('POST', {'handle': '[ap:3OXL1Q]'}, route='/api/glimpse/writer')
         self.assertEqual((code, reply['chosen']['id'], reply['turn']['readOnly']), (200, SID, True))
         self.assertFalse(self.httpd.view_roots.path.exists(), 'writer never opens a Recent-roots store')

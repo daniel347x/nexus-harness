@@ -42,7 +42,8 @@ class El {
 function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,list,roots=viewRootsFake(),viewEmbed=null}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;el('g-roots-panel').hidden=true;
-  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],meta:[],list:[],lb:[]},pending=[];
+  const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],writers:[],meta:[],list:[],lb:[]},pending=[];
+  let writerReply=()=>({status:200,body:{found:false,message:'No writing conversation found.'}});
   // The Dock list's re-read (the full-screen picker's switches) and the ancestors read: replies the test controls.
   let docksReply=body=>({status:200,body:{schemaVersion:1,...body,docks:[{handle:'[ap:DOCK01]',name:'⭐ Pane Views Dock',favorite:true,local:false,depth:0},
     {handle:'loc-1',name:'Local child',favorite:false,local:true,depth:1},{handle:'all-1',name:'Plain Dock',favorite:false,local:false,depth:0}],errors:[]}});
@@ -57,6 +58,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
     if(url==='/api/glimpse/cache-refresh')return respond(200,{schemaVersion:1,attemptedAt:'a',completedAt:'2026-10-22T07:50:03Z'});
     if(url==='/api/glimpse/docks'){const body=JSON.parse(options.body);log.docks.push(body);const r=await docksReply(body);return respond(r.status,r.body);}
     if(url==='/api/glimpse/ancestors'){const body=JSON.parse(options.body);log.ancestors.push(body);const r=await ancestorsReply(body);return respond(r.status,r.body);}
+    if(url==='/api/glimpse/writer'){const body=JSON.parse(options.body);log.writers.push(body);const r=await writerReply(body);return respond(r.status,r.body);}
     if(url==='/api/files/meta'){const body=JSON.parse(options.body);log.meta.push(body);const r=meta?meta(body):{status:200,body:{schemaVersion:1,files:body.paths.map(path=>({path,exists:true,width:1500,height:950}))}};return respond(r.status,r.body);}
     if(url==='/api/files/list'){const body=JSON.parse(options.body);log.list.push(body);if(!list)throw new Error('unexpected listing');const r=await list(body);return respond(r.status,r.body);}
     // Recent roots: the in-memory stand-in for view_roots.py (or a reply the test gives, e.g. a pane server from before it).
@@ -83,7 +85,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
   win.window=win;win.globalThis=win;win.parent=embedded?(around||{}):win;
   prep?.(el);
   vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(pickersSource,win);vm.runInContext(source,win);
-  return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},setDocks:f=>{docksReply=f;},setAncestors:f=>{ancestorsReply=f;},
+  return {api:win.opcGlimpseView,el,log,win,pending,setReply:f=>{renderReply=f;},setDocks:f=>{docksReply=f;},setAncestors:f=>{ancestorsReply=f;},setWriter:f=>{writerReply=f;},
     settle:()=>new Promise(r=>setTimeout(r,5)),
     // A tap on catalog entry i's row on its picker's sheet (⋯ → Docks / Slice groups; view-pickers.js paints one button per
     // entry; every slice-group section opened first), and a sheet's rows.
@@ -749,8 +751,10 @@ test('where it lives: one node on screen shows ⋯\'s item; it reads node.ancest
   const p=page();await flush();
   p.pick('group',0);await flush();
   assert.equal(p.el('g-menu-where').hidden,true,'a slice group is no one node');
+  assert.equal(p.el('g-menu-writer').hidden,true,'writer uses this same visibility owner');
   p.el('g-handle').value='[ap:LEAF01]';p.el('g-handle-form').fire('submit');await flush();
   assert.equal(p.el('g-menu-where').hidden,false);
+  assert.equal(p.el('g-menu-writer').hidden,false);
   p.api.menuAct('where');await flush();
   assert.deepEqual(p.log.ancestors,[{handle:'[ap:LEAF01]',uuids:'leaf'}]);
   assert.equal(p.el('g-anc').hidden,false);assert.equal(p.el('g-anc-title').textContent,'Where [ap:LEAF01] lives');
@@ -777,6 +781,64 @@ test('where it lives: one node on screen shows ⋯\'s item; it reads node.ancest
   p.setAncestors(()=>({status:404,body:{schemaVersion:1,status:'request',error:'unknown glimpse route'}}));
   p.api.menuAct('where');await flush();
   assert.equal(p.el('g-anc-status').textContent,'⚠ Could not read where it lives: unknown glimpse route (this needs the pane server restarted once)');
+});
+
+test('writer item: exactly nodeHandle visibility, including rooted subtree/Dock and named estate, never selections or multi-parcel estates',async()=>{
+  const p=page();await flush();
+  for(const [selection,handle] of [
+    [{kind:'parcel',value:{node:'[ap:NODE01]'}},'[ap:NODE01]'],
+    [{kind:'parcel',value:{subtree:'[ap:TREE01]'}},'[ap:TREE01]'],
+    [{kind:'parcel',value:{dock:'[ap:DOCK01]'}},'[ap:DOCK01]'],
+    [{kind:'estate',value:'[ap:ESTATE]',estateOf:{handle:'[ap:ESTATE]'}},'[ap:ESTATE]'],
+    [{kind:'parcel',value:{group:'g'},focus:{uuid:'focused-row'}},'focused-row'],
+    [{kind:'estate',value:'{"entries":[{"node":"a"},{"node":"b"}]}'},null],
+    ...[{group:'g'},{tags:['t'],root:'r'},{symbols:['f'],root:'r'},{lens:{subtree:'r'}}].map(value=>[{kind:'parcel',value},null])
+  ]){
+    p.api.state.held={selection};p.api.toggleMenu(true);
+    assert.equal(p.api.nodeHandle(),handle);
+    assert.equal(p.el('g-menu-writer').hidden,!handle);
+    assert.equal(p.el('g-menu-writer').hidden,p.el('g-menu-where').hidden);
+  }
+});
+
+test('writer click: one read-only resolver request opens through opcShowTurn, ambiguity quiet, no history roots saved-view or reveal write',async()=>{
+  const turns=[],reveals=[],storage=memory(),around={opcShowTurn:async t=>{turns.push(t);return true;},opcRevealSession:k=>reveals.push(k)};
+  const p=page({embedded:true,around,storage});await flush();await p.api.openHandle('[ap:LEAF01]');await p.api.history().settled();
+  const before=JSON.stringify(p.api.history().state),sets=storage.sets.length,requests=p.log.fetches.length;
+  const turn=JSON.parse(fs.readFileSync(path.join(__dirname,'fixtures/view-writer-turns.json'),'utf8')).phone;
+  p.setWriter(()=>({status:200,body:{found:true,turn,message:'Several candidate conversations; opened the nearest match for [ap:LEAF01].'}}));
+  p.api.toggleMenu(true);p.api.menuAct('writer');await flush();
+  assert.equal(p.el('g-menu').hidden,true);assert.deepEqual(p.log.writers,[{handle:'[ap:LEAF01]'}]);
+  assert.deepEqual(JSON.parse(JSON.stringify(turns)),[turn]);assert.deepEqual(reveals,[]);
+  assert.match(p.el('g-note').textContent,/Several candidate/);assert.equal(p.el('g-note').dataset.error,'false');
+  assert.equal(p.el('g-note').dataset.writer,'true');assert.equal(p.el('g-error').hidden,true);
+  assert.equal(JSON.stringify(p.api.history().state),before);assert.equal(storage.sets.length,sets);
+  assert.deepEqual(p.log.fetches.slice(requests),[['/api/glimpse/writer','POST']]);
+});
+
+test('writer: not found, 404 before restart, unavailable bridge and refused opening stay on one quiet line naming the handle',async()=>{
+  const turns=[],p=page({embedded:true,around:{opcShowTurn:async t=>{turns.push(t);return false;}}});await flush();await p.api.openHandle('[ap:LEAF01]');
+  p.setWriter(()=>({status:200,body:{found:false,message:'No writing conversation found for [ap:LEAF01].'}}));
+  assert.equal(await p.api.findWriter(),false);assert.deepEqual(turns,[]);assert.match(p.el('g-note').textContent,/No writing conversation/);
+  p.setWriter(()=>({status:404,body:{error:'unknown glimpse route'}}));await p.api.findWriter();
+  assert.match(p.el('g-note').textContent,/\[ap:LEAF01\].*pane server restarted once/);
+  const turn={session:{descriptor:{}},seq:0};p.setWriter(()=>({status:200,body:{found:true,turn}}));
+  await p.api.findWriter();assert.equal(turns.length,1);assert.match(p.el('g-note').textContent,/Could not open.*\[ap:LEAF01\]/);
+  assert.equal(p.el('g-note').dataset.error,'false');assert.equal(p.el('g-error').hidden,true);
+  const standalone=page();await flush();await standalone.api.openHandle('[ap:LEAF01]');
+  standalone.setWriter(()=>({status:200,body:{found:true,turn}}));await standalone.api.findWriter();
+  assert.match(standalone.el('g-note').textContent,/open View in the Manager App/);
+});
+
+test('writer: every click allowed, latest reply wins and a changed document cannot open a stale writer',async()=>{
+  const turns=[],p=page({embedded:true,around:{opcShowTurn:async t=>{turns.push(t);return true;}}});await flush();await p.api.openHandle('[ap:LEAF01]');
+  const pending=[];p.setWriter(()=>new Promise(resolve=>pending.push(resolve)));
+  const first=p.api.findWriter(),second=p.api.findWriter();assert.equal(pending.length,2,'no debounce or cool-down');
+  const answer=n=>({status:200,body:{found:true,turn:{session:{},seq:n},message:'opened '+n}});
+  pending[1](answer(2));await second;pending[0](answer(1));await first;
+  assert.deepEqual(turns.map(t=>t.seq),[2]);
+  const stale=p.api.findWriter();await p.api.openHandle('[ap:OTHER1]');pending[2](answer(3));await stale;
+  assert.deepEqual(turns.map(t=>t.seq),[2]);
 });
 
 test('the dividers: a drag or the keys set the list\'s max-height, bounded by its content and the document\'s 64 px, remembered per device',async()=>{
@@ -810,7 +872,7 @@ test('the dividers: a drag or the keys set the list\'s max-height, bounded by it
 test('the page carries the divider, the archives switch and line, the sheets and panels ⋯ opens and the empty View; touch-action none on the handle; no Controls bar',()=>{
   const css=fs.readFileSync(path.join(root,'glimpse.css'),'utf8');
   for(const id of ['g-rows-split','g-archives','g-arch','g-arch-toggle','g-psheet','g-psheet-filter','g-docks-all','g-docks-local','g-groups-open','g-anc','g-anc-doc',
-    'g-menu-roots','g-menu-docks','g-menu-groups','g-menu-paste','g-menu-where','g-menu-find','g-menu-source','g-menu-copy','g-menu-refresh','g-menu-options','g-paste','g-opts','g-findbar','g-empty','g-roots-open'])
+    'g-menu-roots','g-menu-docks','g-menu-groups','g-menu-paste','g-menu-where','g-menu-writer','g-menu-find','g-menu-source','g-menu-copy','g-menu-refresh','g-menu-options','g-paste','g-opts','g-findbar','g-empty','g-roots-open'])
     assert.match(pageHtml,new RegExp('id="'+id+'"'),id);
   for(const id of ['g-ctl','g-ctl-toggle','g-ctl-body','g-ctl-split','g-pick','g-bar','g-dock','g-group','g-hist-row','g-root','g-where','g-hist-open','g-roots','g-menu-controls'])
     assert.doesNotMatch(pageHtml,new RegExp('id="'+id+'"'),id+' is gone');

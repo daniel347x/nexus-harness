@@ -263,8 +263,8 @@ html[data-view-embed="desktop"] #g-roots-show button { min-height: 24px; padding
 /* Maximized (glimpse.js toggleMaximized): the document fills View under the header row (and an open Find bar); the outline
    and the status lines go; a render error still shows. */
 html[data-view-max="true"] :is(#g-rows-box, #g-rows-split) { display: none !important; }
-html[data-view-max="true"] #g-status > :not(#g-error) { display: none !important; }
-html[data-view-max="true"] #g-status:not(:has(> #g-error:not([hidden]))) { display: none; }
+html[data-view-max="true"] #g-status > :not(#g-error, #g-note[data-writer="true"]) { display: none !important; }
+html[data-view-max="true"] #g-status:not(:has(> #g-error:not([hidden]), > #g-note[data-writer="true"]:not(:empty))) { display: none; }
 /* The sheet and the pop-up: near-full-screen over View, the page behind them still. */
 .g-sheet { position: fixed; inset: 0; z-index: 50; display: flex; align-items: stretch; justify-content: center; padding: max(10px, env(safe-area-inset-top)) 8px 8px;
   background: rgba(6, 8, 12, .62); }

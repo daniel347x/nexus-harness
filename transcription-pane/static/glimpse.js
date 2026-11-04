@@ -22,7 +22,7 @@ const glimpseView = (() => {
   const fmt = n => Number(n || 0).toLocaleString('en-US');
   const clock = iso => { const t = new Date(iso); return Number.isNaN(t.getTime()) ? String(iso) : t.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit'}); };
   const pause = () => new Promise(resolve => setTimeout(resolve, 0));
-  function note(text, error = false) { const n = $('note'); n.textContent = text || ''; n.dataset.error = String(!!error); }
+  function note(text, error = false, writer = false) { const n = $('note'); n.textContent = text || ''; n.dataset.error = String(!!error); n.dataset.writer = String(!!writer); }
   // A phone (narrow screen) or the /m frame: broad scopes open compact. The desktop View pane is a frame too, but wide.
   const embed = document.documentElement?.dataset?.viewEmbed || (window.parent !== window ? 'framed' : 'page');
   function narrowPage() { return (window.parent !== window && embed !== 'desktop') || !!window.matchMedia?.('(max-width: 700px)').matches; }
@@ -658,7 +658,7 @@ const glimpseView = (() => {
   function shown() { maxed.shown = null; paintMax(); }
 
   // ---- ⋯ View's menu, on the header row beside maximize, so in every mode (Maximized too) every control is one tap
-  // away: where to go (Recent roots, Saved views, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, Find,
+  // away: where to go (Recent roots, Saved views, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, find its writer, Find,
   // Source, Copy MD, Refresh, Options). A switch (Source) and Copy MD keep the menu open to show what they did; the
   // others close it and open their own sheet or panel.
   const menuOpen = () => !$('menu').hidden;
@@ -666,7 +666,7 @@ const glimpseView = (() => {
     const source = state.view === 'source', outer = history?.outer?.status;
     $('menu-open').setAttribute('aria-expanded', String(menuOpen()));
     $('menu-roots').hidden = !outer || outer === 'off';
-    $('menu-where').hidden = !nodeHandle();
+    $('menu-writer').hidden = $('menu-where').hidden = !nodeHandle();
     $('menu-source').setAttribute('aria-checked', String(source));
     $('menu-source-label').textContent = source ? 'Rendered' : 'Source';
     $('menu-source-note').textContent = source ? 'back to the rendered document' : 'the Markdown itself';
@@ -677,7 +677,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseToggleMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's ⋯ menu, dropped from the header row (kept in Maximized), each item its own sheet or panel: Recent roots, then ★ Saved views (the same panel on Saved for this opening, without changing Recent roots' remembered switch), ⚓ Docks, Slice groups and Paste a handle or spec…; then this view: ★ Save this view / ↻ Save again, where it lives, Find, Source ⇄ Rendered and Copy MD (both keep the menu open), Refresh, Options…, and ☀ on the page on its own. A tap outside, Escape or ⋯ again closes it; Up/Down move between available items.,
+  //   comment=View's ⋯ menu, dropped from the header row (kept in Maximized): Recent roots, ★ Saved views, Docks, Slice groups, Paste; then this view: Save / Save again, Where it lives, Find the conversation that wrote this (the same nodeHandle visibility), Find, Source ⇄ Rendered and Copy MD (both keep it open), Refresh, Options and standalone ☀. Outside press Escape or ⋯ close; Up/Down navigate.,
   // ]
   function toggleMenu(open = !menuOpen(), {focus = false} = {}) {
     if (open) {
@@ -703,6 +703,7 @@ const glimpseView = (() => {
     else if (act === 'paste') openPanel('paste');
     else if (act === 'options') openPanel('opts');
     else if (act === 'where') { close(); void showAncestors(); }
+    else if (act === 'writer') { close(); void findWriter(); }
     else if (act === 'find') { close(); openFind(true); }
     else if (act === 'source') setView(state.view === 'source' ? 'rendered' : 'source');
     else if (act === 'copy') {
@@ -1183,6 +1184,37 @@ const glimpseView = (() => {
       () => { $('anc-status').textContent = 'Copy unavailable in this browser · select the text'; });
   }
 
+  let writerSeq = 0;
+  // @beacon[
+  //   id=opc-pane@glimpseFindWriter,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=View's Find the conversation that wrote this: one read-only writer request for nodeHandle then the existing page opcShowTurn bridge with readOnly true. Newest click and unchanged shown document win; missing unavailable ambiguous and restart-needed answers use only View's quiet line including in Maximized. No history saved-view target or draft changes.,
+  // ]
+  async function findWriter() {
+    const handle = nodeHandle(), held = state.held, seq = ++writerSeq;
+    if (!handle) return false;
+    const say = text => note(String(text).replace(/\s+/g, ' ').trim(), false, true);
+    const current = () => seq === writerSeq && held === state.held && handle === nodeHandle() && !state.busy;
+    say('Finding the writing conversation for ' + handle + '…');
+    try {
+      const response = await fetch('/api/glimpse/writer', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({handle})});
+      const data = await response.json().catch(() => ({error: 'HTTP ' + response.status + ' with no readable reply'}));
+      if (!current()) return false;
+      if (!response.ok) throw new Error((data.error || 'HTTP ' + response.status) + (response.status === 404 ? ' (this needs the pane server restarted once)' : ''));
+      if (!data.found || !data.turn) { say(data.message || 'No writing conversation found for ' + handle + '.'); return false; }
+      const show = aroundFn('opcShowTurn');
+      if (!show) { say('This page cannot open the writing conversation for ' + handle + '; open View in the Manager App.'); return false; }
+      const opened = await show({...data.turn, readOnly: true});
+      if (!current()) return false;
+      say(opened ? data.message || 'Opened the writing conversation for ' + handle + '.' : 'Could not open the writing conversation for ' + handle + '.');
+      return !!opened;
+    } catch (error) {
+      if (current()) say('Could not find the writing conversation for ' + handle + ': ' + error.message);
+      return false;
+    }
+  }
+
   // @beacon[
   //   id=opc-pane@glimpseStart,
   //   slice_labels=opc-pane,
@@ -1265,7 +1297,7 @@ const glimpseView = (() => {
   }
   return {start: glimpseStart, state, choose, render, refresh, full, openPanel, closePanels, panelOpen, openFind, menuAct, toggleMaximized, maximized: () => maxed.on, shown, toggleMenu, menuOpen, copy, setView, setFind, navigate, showAll, readCatalog, pick, paintPickers,
     renderHandle, openHandle, openFromPage, resume, renderSpec, toggleAllRows, setArchives, openSheet, closeSheet, readDocks, setDockList, showAncestors, closeAncestors,
-    nodeHandle, applySplits, openLightbox, openCompare, toggleEstate, estateLines, history: () => history, BOUND, BATCH, ROW_BOUND};
+    nodeHandle, findWriter, applySplits, openLightbox, openCompare, toggleEstate, estateLines, history: () => history, BOUND, BATCH, ROW_BOUND};
 })();
 globalThis.opcGlimpseView = glimpseView;
 globalThis.opcOpenInView = (handle, context) => glimpseView.openFromPage(handle, context);  // a handle tapped on this page: an entry, or a new root from the pop-up

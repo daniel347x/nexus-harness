@@ -218,3 +218,18 @@ def test_unreadable_optional_history_keeps_owner_and_quiet_newest_fallback():
     sources.writing = Mock(side_effect=RuntimeError('unavailable'))
     result = resolve_writer('[ap:3OXL1Q]', Client(), sources)
     assert result['found'] and result['position'] == 'newest-row'
+
+
+def test_real_page_bridge_fixtures_are_exact_resolver_turn_outputs():
+    fixtures = json.loads((HERE / 'tests/fixtures/view-writer-turns.json').read_text())
+    facade = Mock()
+    facade._inventory_call.return_value = [{'execution_id': CC, 'native_uuid': CC[3:], 'generation': 1}]
+    facade._ref.side_effect = ['J' * 32, 'M' * 32]
+    facade.events.return_value = {'events': [{'seq': 139, 'uuid': 'uuid-139'}]}
+    actual, _ = WriterSources(facade).turn(seat(CC) | {'title': 'Manager-Session-185'}, None)
+    assert fixtures['desktop'] == actual
+    sid, key = 'ses_viewoc0001', fixtures['phone']['key']
+    sources = WriterSources()
+    sources._indexes[sid] = SimpleNamespace(rows=[{'seq': 1, 'calls': [{'star': {'key': key}}]}], epoch='e')
+    actual, _ = sources.turn(seat(sid) | {'title': 'OpenCode writer'}, {'key': key, 'call': 'prt_1'})
+    assert fixtures['phone'] == actual
