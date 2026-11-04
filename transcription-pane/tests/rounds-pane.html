@@ -194,7 +194,7 @@
     await until(()=>api.state.rounds.rounds.length===61,'existing rounds cadence arrival');await frames();
     check('K7 existing update cadence adds the new round in place, keeping touched list scroll and all old rows; no mark',list.children.length===122&&near(list.scrollTop,freshTop)&&freshNodes.every((n,i)=>list.children[i]===n)&&inert.posts.length===freshPosts&&!api.state.roundsAim);
     // History stays ordinary/read-only; the same host and controls, with no live lean route.
-    const beforeHistory=inert.requests.length;await api.browse({backend:'history',key:SK,source:'history',role:'Manager',host:{role:'manager'},title:'Archived rounds',sessionRef:'hs-1',scopes:[{scopeRef:'hsc-1',label:'main'}]});
+    const beforeHistory=inert.requests.length;await api.browse({backend:'history',storeRef:'history',key:SK,source:'history',role:'Manager',host:{role:'manager'},title:'Archived rounds',sessionRef:'hs-1',scopes:[{scopeRef:'hsc-1',label:'main'}]});
     await until(()=>!api.state.loading&&api.state.rounds?.rounds.length===60,'History rounds');await frames();
     check('📦 History uses pane with all rounds and ordinary archive reads only',shown(panel)&&list.children.length===120&&!api.state.rounds.live&&inert.requests.slice(beforeHistory).filter(u=>u.startsWith('/api/history/events')).every(u=>!u.includes('lean=')));
     // A standalone sessions document has no editor and cannot acquire this host, even with the saved editor preference.
@@ -204,7 +204,7 @@
     timings.fixture={rows:660,prose_messages:120,rounds:60,samples_per_case:5,clock:'performance.now; real CDP frames, no virtual time',transport:'in-memory readers, zero network latency',coldReads,
       server_adds:'ordinary position read and server serialization for a nonresident jump; sequential lean outline reads on an opened conversation'};
     check('speed: both pane jump medians below phone half-second goal in zero-latency fixture',timings.pane_resident_jump.median_ms<500&&timings.pane_read_jump.median_ms<500);
-    check('actual editor and viewer initialized with no errors',!w.fixture.errors.length&&!hw.fixture.errors.length);
+    check('actual editor and viewer initialized with no errors ['+[...w.fixture.errors,...hw.fixture.errors].join(' | ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length);
   }catch(e){checks.push({name:e.stack||String(e),passed:false,requests:window.inert?.requests.slice(-15)});}
   window.testResults={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings};document.body.dataset.testPassed=String(!testResults.failed);document.getElementById('results').textContent=JSON.stringify(testResults,null,2);
 })();
