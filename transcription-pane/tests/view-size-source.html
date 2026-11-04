@@ -9,7 +9,7 @@
   const checks=[],check=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what)=>{for(let n=0;n<600;n++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
   const markdown='# Report · café 🧭\n\n**Today**, not three days ago.\n\n`source <tag>`\n';
-  const fx=window.viewSizeSource={markdown,bytes:15360,fail:false,requests:[],copies:[],errors:[],max:[]};
+  const fx=window.viewSizeSource={markdown,bytes:15360,fail:false,rows:null,spec:null,requests:[],copies:[],errors:[],max:[]};
   window.opcViewMaximized=on=>fx.max.push(on);
   const mock=`
     const fx=parent.viewSizeSource;
@@ -25,7 +25,8 @@
       if(p==='/api/glimpse/catalog')return json(200,{docks:[],groups:[],errors:[]});
       if(p.startsWith('/api/marks/')||p==='/api/view/roots')return json(404,{status:'missing'});
       if(p==='/api/glimpse/render')return fx.fail?json(502,{error:'fixture read failed'}):json(200,{
-        markdown:fx.markdown,bytes:fx.bytes,renderedAt:'2026-11-04T22:00:00Z',request:JSON.parse(options.body)});
+        markdown:fx.markdown,bytes:fx.bytes,renderedAt:'2026-11-04T22:00:00Z',request:JSON.parse(options.body),
+        ...(fx.rows===null?{}:{rows:fx.rows}),...(fx.spec===null?{}:{render_spec:fx.spec})});
       throw new Error('No real transport permitted: '+url);
     };`;
   try{
@@ -33,7 +34,7 @@
     const page=html.replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n<script>')
       .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
     for(const [device,id] of [['phone','m-glimpse-frame'],['desktop','desktop-view-frame']]){
-      fx.bytes=15360;fx.markdown=markdown;fx.fail=false;
+      fx.bytes=15360;fx.markdown=markdown;fx.fail=false;fx.rows=null;fx.spec=null;
       const frame=document.getElementById(id),loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page;await loaded;
       const w=frame.contentWindow,d=w.document,g=id=>d.getElementById('g-'+id),api=w.opcGlimpseView;
       await until(()=>api?.state.catalog,device+' catalog');
@@ -68,6 +69,48 @@
       check(device+': a failed render retains the successful document AND its size, visibly labelled',caption()==='2.0 KB'&&api.state.held.markdown===markdown&&visible(g('error'))&&/last successful/.test(g('error').textContent));
       fx.fail=false;fx.bytes=0;fx.markdown='';await api.refresh();
       check(device+': a successfully rendered empty string is visibly zero KB, not missing',visible(size())&&caption()==='0.0 KB');
+      // Dates use only the canonical reply rows, including heading-only scaffolding. A focus keeps the WHOLE outline;
+      // its occurrence-exact ancestor spine and full selected subtree alone contribute to the document's dates.
+      const C=1793552400,M=1793811600,EARLY=1790866800,LATE=1793984400;
+      const row=(uuid,depth,ancestor_path,created,modified,occurrence=0)=>({uuid,name:uuid,depth,ancestor_path,occurrence,created,modified});
+      const stamp=seconds=>new w.Date(seconds*1000).toLocaleString([],{
+        year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',timeZoneName:'short'});
+      const dates=()=>g('dates'),dateText=()=>dates()?.textContent||'';
+      fx.markdown=markdown;fx.bytes=15360;fx.rows=[row('root',0,[],C,M)];await api.refresh();
+      check(device+': one node shows its OWN created and modified DATE AND TIME, not renderedAt',visible(dates())&&
+        dateText()==='Created '+stamp(C)+' · Modified '+stamp(M)&&!dateText().includes('22:00:00'));
+      check(device+': dates sit unobtrusively beside the size above the outline',visible(dates())&&
+        dates().getBoundingClientRect().bottom<=g('rows-box').getBoundingClientRect().top&&parseFloat(w.getComputedStyle(dates()).fontSize)<=14);
+      fx.rows=[row('root',0,[],C,M),row('older',1,['root'],EARLY,M),row('newer',1,['root'],C,LATE)];await api.refresh();
+      check(device+': several nodes take EARLIEST creation and LATEST modification across ALL rows',dateText()==='Earliest created '+stamp(EARLY)+' · Latest modified '+stamp(LATE));
+      const allDates=dateText();g('max').click();
+      check(device+': Maximized hides dates as well as size',!visible(dates())&&!visible(size()));g('max').click();
+      check(device+': restore brings back the same dates',visible(dates())&&dateText()===allDates);
+      // An old/offscreen outline row beyond the first 200 still counts; mounted rows/DOM and sort order are irrelevant.
+      fx.rows=[row('root',0,[],C,M),...Array.from({length:205},(_,i)=>row('r'+i,1,['root'],C,M)),row('last',1,['root'],EARLY,LATE)];await api.refresh();
+      check(device+': dates include nodes beyond the outline display bound',dateText()==='Earliest created '+stamp(EARLY)+' · Latest modified '+stamp(LATE));
+      // Repeated ancestor paths: select the SECOND occurrence, whose first twin has an older descendant not rendered.
+      fx.rows=[row('root',0,[],C,M),row('branch',1,['root'],C,M),row('excluded',2,['root','branch'],EARLY,LATE),
+        row('branch',1,['root'],C,M,1),row('focus-child',2,['root','branch'],C-60,M+60)];
+      fx.spec={focus:{mode:'row',uuid:'branch',ancestor_path:['root'],occurrence:1}};await api.refresh();
+      check(device+': focused dates use the exact occurrence, its ancestors AND subtree, not its twin or other siblings',
+        dateText()==='Earliest created '+stamp(C-60)+' · Latest modified '+stamp(M+60));
+      fx.rows=[row('root',0,[],EARLY,LATE),row('branch',1,['root'],C,M),row('leaf',2,['root','branch'],C,M)];
+      fx.spec={focus:{mode:'row',uuid:'leaf',ancestor_path:['root','branch'],occurrence:0}};await api.refresh();
+      check(device+': focused date range includes heading-only ancestor scaffolding',dateText()==='Earliest created '+stamp(EARLY)+' · Latest modified '+stamp(LATE));
+      fx.rows=[row('a',0,[],C,M),row('child',1,['a'],C,M),row('b',0,[],EARLY,LATE)];
+      fx.spec={focus:{mode:'row',uuid:'a',ancestor_path:[],occurrence:0}};await api.refresh();
+      check(device+': a single ROOT-row focus follows daemon semantics: the WHOLE document, including other roots',dateText()==='Earliest created '+stamp(EARLY)+' · Latest modified '+stamp(LATE));
+      fx.spec={focus:{mode:'rows',rows:[{uuid:'a',ancestor_path:[],occurrence:0}]}};await api.refresh();
+      check(device+': multi-row focus keeps just the selected covering subtrees, not unselected roots',dateText()==='Earliest created '+stamp(C)+' · Latest modified '+stamp(M));
+      fx.spec={focus:{mode:'rows',rows:[{uuid:'child',ancestor_path:['a'],occurrence:0},{uuid:'b',ancestor_path:[],occurrence:0}]}};await api.refresh();
+      check(device+': multi-focus dates include every selected branch and its own spine',dateText()==='Earliest created '+stamp(EARLY)+' · Latest modified '+stamp(LATE));
+      fx.rows=[row('root',0,[],C,M),row('undated',1,['root'],null,M)];fx.spec=null;await api.refresh();
+      check(device+': an undated included node never becomes a false earliest date; the known modified endpoint still shows',dateText()==='Earliest created unknown · Latest modified '+stamp(M));
+      fx.rows=[row('root',0,[],C,M)];await api.refresh();const savedDates=dateText();fx.fail=true;await api.refresh();
+      check(device+': failed render retains the dates of the successful held document',dateText()===savedDates&&visible(g('error')));fx.fail=false;
+      fx.rows=null;await api.render({kind:'estate',value:'[ap:ESTATE]',label:'Estate'});
+      check(device+': estate/document-only replies omit dates, never substitute render completion or previous dates',!visible(dates())&&dateText()===''&&visible(size()));
     }
     check('phone maximize uses the existing parent bridge',fx.max.includes(true)&&fx.max.includes(false));
     check('no real routes, no extra date/cache lookup and no script errors',!fx.errors.length&&fx.requests.every(p=>['/api/glimpse/catalog','/api/glimpse/render','/api/marks/view-roots','/api/marks/view-saved'].includes(p)));

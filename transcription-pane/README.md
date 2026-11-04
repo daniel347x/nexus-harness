@@ -3255,10 +3255,12 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
   back to Rendered when Find had shown Source), **Copy MD** (the whole Markdown as returned, whatever is mounted) and
   **Refresh** (the same request again) never touch Workflowy's cache. Source ⇄ Rendered closes the menu so the changed
   document is visible; Copy MD keeps its receipt open. Labels and the smaller notes are part of each button's target.
-- **Size:** a quiet KB line above the outline on desktop and phone shows `held.bytes`, the UTF-8 size of the one returned
-  Markdown string (1 KB = 1024 bytes), even when only part is mounted; Maximized hides it. Created/modified dates are not
-  shown: the daemon's outline rows describe the whole document even with a focused render, and estates return Markdown
-  without rows. Exact rendered-set timestamps are still missing from those existing replies; render completion is not node age.
+- **Size and dates:** quiet lines above the outline on desktop and phone show `held.bytes`, the UTF-8 size of the one returned
+  Markdown string (1 KB = 1024 bytes), and the rendered nodes' own cache dates and times (browser time zone): one node's
+  created/modified, or the earliest creation and latest modification across all rendered nodes, heading scaffolding included.
+  A row focus uses its exact occurrence, ancestor spine and subtree, not the whole outline; Maximized hides both lines.
+  Estates and old document-only replies omit dates: `glimpse.estate` lacks per-entry rows/timestamps. No extra lookup or
+  measurement, and render completion is never node age; an included node with a missing endpoint makes that endpoint unknown.
 - The as-of line (in Options) names the document and says *Rendered at ‹time› · daemon cache snapshot*
   with the applied options and its size: the render time, not the cache's age. The daemon's status lines
   for the document (an archived node, a corrected handle) show above the document; its archives-left-out footer
@@ -5243,7 +5245,9 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
 
 `view-size-source` loads the actual shared View host as phone and desktop frames: held-byte KB size in normal mode and
 hidden in Maximized, replacement/empty/failed renders, and clicks on Source/Rendered labels and notes visibly changing
-the document without a request. Copy MD's note copies the exact source and keeps its receipt open.
+the document without a request. Copy MD's note copies the exact source and keeps its receipt open. Dates cover one node,
+all rows (beyond the display bound too), repeated occurrences, single-root and multi-row focus, heading scaffolding,
+missing timestamps and row-less estates, without substituting the render clock.
 
 `view-history.test.cjs` pins its handle identity, entry names, position cleaning, Recent-roots keys, depth badges and
 card times; `glimpse-view.test.cjs` the visits, saves, re-opens, picks, notes, a pane server from before the list and the

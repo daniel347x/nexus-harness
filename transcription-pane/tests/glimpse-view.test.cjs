@@ -535,7 +535,7 @@ test('a list without a render specification paints, but a tap says why it cannot
   assert.match(p.el('g-note').textContent,/without a render specification/);
 });
 
-test('glimpse.js has no row builder, timestamp formatter or day-line logic of its own; the list host carries the shared scope class',()=>{
+test('glimpse.js has no row builder, row-timestamp formatter or day-line logic of its own; the list host carries the shared scope class',()=>{
   assert.match(pageHtml,/<div id="g-rows" class="glimpse-md-row-list" tabindex="-1"/);
   assert.ok(pageHtml.indexOf('id="g-rows-box"')<pageHtml.indexOf('id="g-scroll"'),'the list sits above the document');
   assert.doesNotMatch(source,/createElement\(['"]div['"]\)[^\n]*dock-row|glimpse-md-dock-(row|daysep|marker|indent|label)|toLocale(Date|Time)?String\(undefined|getTimezoneOffset|86400000/);
