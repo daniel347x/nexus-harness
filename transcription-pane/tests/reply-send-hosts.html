@@ -1,0 +1,109 @@
+<!doctype html><meta charset="utf-8"><title>RA&amp;B → Send through both real page hosts, open and closed</title>
+<style>body{margin:0}iframe{width:390px;height:844px;border:0}pre{white-space:pre-wrap}</style>
+<pre id="results">running…</pre>
+<script>
+// Real index.html/app.js wire and m.html/m.js startup, real reply/core/note/draft modules. Only transport is inert:
+// the Refine and writer responses are held until the test releases them. Neither host.send nor page Send is replaced.
+(async()=>{
+  const checks=[],check=(name,ok,details)=>checks.push({name,passed:!!ok,...(!ok?{details}: {})}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what)=>{for(let i=0;i<200;i++){if(fn())return;await sleep(5);}throw Error(what+' did not settle');};
+  const base=new URL('../static/',location.href),read=async n=>(await fetch(new URL(n,base))).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  const KEY='item:opencode:ses_replyhosts@msg_1',M='<<<NOTE-BLOCK>>>',DM='<<<REPLY-DRAFT>>>';
+  const SID='ses_'+'a'.repeat(12)+'A'.repeat(14),WIT='a'.repeat(64),ocTarget={backend:'opencode',sessionId:SID,witness:WIT};
+  const ocRow={id:SID,sessionId:SID,backend:'opencode',kind:'manager',role:'Manager',manager:true,title:'Manager-Session-302',
+    agent:'manager',model:'openai/gpt-6.1',createdAt:'2026-11-04T04:00:00Z',busy:false,directory:'/w/manager-sessions'};
+  const target={schemaVersion:1,backend:'claude',source:'host',role:'Manager',scope:'main',lifecycle:'live',
+    uuid:'11111111-1111-4111-8111-111111111111',executionId:'cc-11111111-1111-4111-8111-111111111111',generation:1,
+    targetRef:'T'.repeat(32),sessionRef:'J'.repeat(32),scopeRef:'M'.repeat(32),scopes:[{label:'main',scopeRef:'M'.repeat(32)}],
+    title:'Manager-Session-301',createdAt:'2026-11-04T04:00:00Z',capabilities:{nativeInput:true,controls:true,reconnect:true}};
+  try{
+    const [desktop,phone,app,m,...libs]=await Promise.all(['index.html','m.html','app.js','m.js','vendor/marked.umd.js','vendor/purify.min.js',
+      'message-markdown.js','refine-defaults.js','refine-core.js','opencode-manager.js','drafts.js','note-editor.js','reply.js','manager-order.js'].map(read));
+    async function page(device,backend){
+      document.getElementById('pane')?.remove();
+      const fx=window.hostFixture={errors:[],unknown:[],providers:[],writers:[],posts:[],stages:[],store:new Map(),ops:new Map()},isPhone=device==='phone';
+      const mock=`{
+        const fx=parent.hostFixture,t=${JSON.stringify(target)};
+        addEventListener('error',e=>fx.errors.push(e.message));addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason?.stack||e.reason)));
+        Object.defineProperty(window,'localStorage',{configurable:true,value:{get length(){return fx.store.size;},key:i=>[...fx.store.keys()][i]??null,
+          getItem:k=>fx.store.get(k)??null,setItem:(k,v)=>fx.store.set(k,String(v)),removeItem:k=>fx.store.delete(k)}});
+        localStorage.setItem('refine_provider','openrouter');localStorage.setItem('refine_openrouter_api_key','inert');
+        localStorage.setItem('refine_openrouter_model','anthropic/claude-opus-5.5');localStorage.setItem('pane_m_v1:target',${JSON.stringify(backend==='opencode'?SID:target.executionId)});
+        Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async()=>{}}});
+        const json=(v,status=200)=>new Response(JSON.stringify(v),{status}),env=x=>({schemaVersion:1,backend:'claude',...t,...x}),
+          oc=x=>({schemaVersion:1,backend:'opencode',...x}),ocTarget=${JSON.stringify(ocTarget)},ocRow=${JSON.stringify(ocRow)};
+        window.fetch=async(url,init={})=>{
+          url=String(url);const u=new URL(url,parent.location.href),body=init.body?JSON.parse(init.body):null;
+          if(url.startsWith('https://openrouter.ai/'))return new Promise((resolve,reject)=>{fx.providers.push({body,resolve:text=>resolve(json({choices:[{finish_reason:'stop',message:{content:text}}]}))});init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});});
+          if(u.pathname==='/api/note-writer')return new Promise((resolve,reject)=>{fx.writers.push({body,resolve:text=>resolve(json({schemaVersion:1,text}))});init.signal?.addEventListener('abort',()=>reject(new DOMException('aborted','AbortError')),{once:true});});
+          if(u.pathname==='/api/item-stars/note-context')return json({schemaVersion:1,item:'A message from the assistant: first and second topics.',history:'[USER] Earlier words.',after:'',historyBytes:20});
+          if(u.pathname==='/api/claude/sessions')return json(env({sessions:[t],hasMore:false,status:'complete'}));
+          if(u.pathname==='/api/opencode/programs')return json(oc({sessions:[ocRow],status:'complete',observedAt:Date.now()/1000}));
+          if(u.pathname==='/api/opencode/manager')return json(oc({...ocRow,target:ocTarget,capabilities:{send:true,control:true,context:true},context:null,observedAt:Date.now()/1000}));
+          if(u.pathname==='/api/opencode/events')return json(oc({source:'opencode',sessionRef:ocTarget.sessionId,scopeRef:'main',fileEpoch:'oc-epoch',events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'}));
+          if(u.pathname==='/api/opencode/activity')return json(oc({active:[],sessions:[],status:'complete',observedAt:Date.now()/1000}));
+          if(u.pathname==='/api/opencode/intent'){
+            const record={operationId:body.operationId,intent:body,kind:body.kind,state:'prepared',nativeId:'msg_'+'a'.repeat(12)+'A'.repeat(14),acknowledged:false};
+            fx.ops.set(body.operationId,record);return json(oc(record));
+          }
+          if(u.pathname==='/api/opencode/send'){
+            const record=fx.ops.get(body.operationId),prefix=${JSON.stringify(isPhone?'pane_m_v1:manager:opencode:':'pane_manager_v1:opencode:')};
+            fx.posts.push({body:{...record.intent},journals:[...fx.store].filter(([k])=>k.startsWith(prefix)),stages:fx.stages.map(s=>({...s}))});
+            Object.assign(record,{state:'delivered',acknowledged:true});return json(oc(record));
+          }
+          if(u.pathname==='/api/opencode/receipt')return json(oc(fx.ops.get(u.searchParams.get('operationId'))));
+          if(u.pathname==='/api/claude/events')return json(env({fileEpoch:'epoch',events:[],eventUpdates:[],deltaCursor:'delta',hasMore:false,status:'complete'}));
+          if(u.pathname==='/api/claude/state')return json(env({liveState:{native_session_state:'idle',primary_turn_open:false,owner:'live',pending_message_uuids:[]}}));
+          if(u.pathname==='/api/claude/send'){
+            const prefix=${JSON.stringify(isPhone?'pane_m_v1:send:':'pane_claude_send_v1:')};
+            fx.posts.push({body,journals:[...fx.store].filter(([k])=>k.startsWith(prefix)),stages:fx.stages.map(s=>({...s}))});
+            return json(env({receipt:{execution_id:t.executionId,generation:1,message_uuid:body.messageUuid,original:body.original,submitted:body.submitted,durable:true,acknowledged:true,status:'acknowledged'}}));
+          }
+          if(u.pathname==='/api/usage')return json({schemaVersion:1,error:'inert quota'},403);
+          fx.unknown.push(url);throw Error('No live IO: '+url);
+        };
+      }`;
+      const boot=isPhone?m+'\nwindow.page=phoneManager;':app.replace(/main\(\);\s*$/,'')+`\nstate.backend='claude';${backend==='opencode'?'state.ocManagerTarget='+JSON.stringify({...ocTarget,title:ocRow.title})+';':'state.claudeTarget='+JSON.stringify(target)+';'}wire();window.page={state,drafts:()=>drafts,send};`;
+      const frame=document.createElement('iframe');frame.id='pane';frame.style.width=isPhone?'390px':'1400px';document.body.append(frame);
+      frame.srcdoc=(isPhone?phone:desktop).replace(/<script[\s\S]*?<\/script>/g,'').replace('<head>',`<head><base href="${base.href}">`)
+        .replace('</body>',()=>[mock,...libs,boot].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await new Promise(r=>frame.onload=r);const w=frame.contentWindow,d=w.document;
+      await until(()=>w.page?.drafts()&&(!isPhone||w.page.state.target),'page startup');
+      // Observe the real store's stage without changing its result, persistence, active draft or host Send callback.
+      const store=w.page.drafts(),stage=store.stage;
+      store.stage=function(text){const draft=stage.call(this,text);fx.stages.push({id:draft.id,text:draft.text,active:store.activeId(),rev:draft.rev,persisted:[...fx.store.values()].includes(JSON.stringify(draft))});return draft;};
+      return {w,d,fx,store,box:d.getElementById(isPhone?'m-draft':'transcript'),$:s=>d.querySelector('.opc-reply '+s)};
+    }
+    for(const device of ['phone','desktop'])for(const backend of ['claude','opencode'])for(const main of ['','UNSENT MAIN DRAFT'])for(const closedAt of ['open','refine','writer'])for(const blocks of [1,2]){
+      let e;const name=device+' · '+backend+' · '+(main?'other draft':'empty composer')+' · '+closedAt+' · '+blocks+' blocks';
+      try{
+        e=await page(device,backend);const {w,d,fx,store,box}=e;
+        box.value=main;box.dispatchEvent(new w.Event('input',{bubbles:true}));
+        const mainId=store.activeId();
+        w.opcReply.open({star:{key:KEY,ref:'inert'},who:'assistant',speaker:'Manager',title:'Manager',text:'First and second topics.'});
+        const rb=e.$('textarea');rb.value='Both topics: my answer is yes to the first and no to the second.';rb.dispatchEvent(new w.Event('input',{bubbles:true}));
+        e.$('.opc-note-ras').click();e.$('.opc-reply-rab-whole-short-send').click();
+        await until(()=>fx.providers.length===1,'instruction Refine');
+        check(name+' · empty holding box, no provider or writer duplication',w.opcReply.reply(KEY)?.holding?.text===''&&fx.writers.length===0);
+        if(closedAt==='refine')e.$('.opc-reply-close').click();
+        fx.providers[0].resolve('Both topics: my answer is yes to the first and no to the second.');
+        await until(()=>fx.writers.length===1,'block writer');
+        if(closedAt==='writer')e.$('.opc-reply-close').click();
+        check(name+' · the writer gets my instruction, the holding box stays empty',fx.writers[0].body.user.includes('my answer is yes')&&w.opcReply.reply(KEY)?.holding?.text==='');
+        fx.writers[0].resolve(`${M}\n### First\nFirst summary.\n${DM}\nYes, the first.`+(blocks===2?`\n${M}\n### Second\nSecond summary.\n${DM}\nNo, the second.`:''));
+        await until(()=>!w.opcReply.writing(KEY)&&!w.page.state.sending,'chain finish');await sleep(25);
+        const p=fx.posts[0],diagnostic={posts:fx.posts,stages:fx.stages,status:d.getElementById(device==='phone'?'m-status':'status')?.textContent,
+          reply:w.opcReply.reply(KEY),drafts:store.list(),errors:fx.errors,unknown:fx.unknown};
+        check(name+' · one real journalled Send of the staged reply, not the composer',fx.posts.length===1&&fx.stages.length===1&&p.body.original===fx.stages[0].text&&
+          p.body.submitted.includes('**User says:**\n\nYes, the first.')&&(blocks===1||p.body.submitted.includes('**User says:**\n\nNo, the second.'))&&
+          p.journals.length>0&&fx.stages[0].persisted&&fx.stages[0].id!==mainId,diagnostic);
+        check(name+' · no re-Refine after blocks, no extra tap, active main draft kept',fx.providers.length===1&&fx.writers.length===1&&
+          !w.opcReply.waiting(KEY)&&!w.opcReply.isOpen()&&store.activeId()===mainId&&box.value===main&&fx.errors.length===0&&fx.unknown.length===0,diagnostic);
+      }catch(err){check(name+' · threw',false,{error:String(err.stack||err),fixture:e?.fx});}
+    }
+  }catch(err){check('fixture setup',false,String(err.stack||err));}
+  document.getElementById('pane')?.remove();
+  const failed=checks.filter(c=>!c.passed).length;document.getElementById('results').textContent=JSON.stringify({passed:checks.length-failed,failed,checks},null,1);
+  document.body.dataset.testPassed=String(!failed&&checks.length>0);
+})();
+</script>
