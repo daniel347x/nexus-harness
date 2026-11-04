@@ -5128,7 +5128,7 @@
     //   id=opc-pane@roundsHost,
     //   slice_labels=opc-rounds,opc-pane,
     //   kind=ast,
-    //   comment=Re-hosts the one desktop rounds element only on a toggle. Settles the conversation's existing width anchor before opening by the pop-up's placement rule; a new conversation opens likewise. Same-conversation resets and jumps keep list nodes and scroll. Uses the existing desktop changed bridge and rounds updates; no phone host or new feeder.,
+    //   comment=Re-hosts the one desktop rounds element only on a toggle. Settles the existing width anchor before opening by the pop-up's placement rule; a new conversation aims likewise as outline and read state arrive until touched. Same-conversation resets and jumps keep list nodes and scroll. Uses the existing desktop changed bridge and rounds updates; no phone host or new feeder.,
     // ]
     function roundsHost() {
       const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
@@ -5140,6 +5140,9 @@
           state.roundsOpening=false;state.roundsPlace=readingPlace();
           globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();
         }
+        // A newly selected conversation's read state can arrive after its outline. The existing repaint opportunity
+        // completes the opening's aim too; after a touch or jump aimRounds is inert, so neither scroll follows the other.
+        if(on)aimRounds();
         return;
       }
       state.roundsDocked=on;state.roundsHostKey=key;

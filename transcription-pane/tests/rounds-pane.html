@@ -111,10 +111,10 @@
     check('side by side: same element/list, one amber ROUNDS title, no duplicate heading or close button',panel.parentElement===he('rounds-pane')&&he('history-rounds-list')===list&&shown(panel)&&
       he('history').getBoundingClientRect().right<=he('rounds-pane').getBoundingClientRect().left&&!shown(he('history-rounds-title'))&&!shown(he('history-rounds-close'))&&
       hw.getComputedStyle(he('rounds-pane').firstElementChild).color==='rgb(255, 187, 0)'&&nearTop(mine(1))&&inert.stores.editor.get('pane_rounds_pane_v1')==='shown');
-    const nodes=[...list.children];let builds=0,placements=0;
+    const nodes=[...list.children],placementTrace=[];let builds=0,placements=0;
     const replace=list.replaceChildren.bind(list),placeOpening=hw.opcSeenLatest.placeOpening,placeRounds=hw.opcSeenLatest.placeRounds;
     list.replaceChildren=(...args)=>{builds++;return replace(...args);};
-    hw.opcSeenLatest={...hw.opcSeenLatest,placeOpening:(...args)=>{placements++;return placeOpening(...args);},placeRounds:(...args)=>{placements++;return placeRounds(...args);}};
+    hw.opcSeenLatest={...hw.opcSeenLatest,placeOpening:(...args)=>{placements++;const hit=placeOpening(...args);placementTrace.push({session:api.state.session?.sessionRef,first:!!list.querySelector('[data-state="first"]'),top:list.scrollTop,hit:hit?.at});return hit;},placeRounds:(...args)=>{placements++;return placeRounds(...args);}};
     const postCount=inert.posts.length;
     for(let i=0;i<5;i++){
       show(li(54+i%3));await frames();const top=list.scrollTop,focus=el('transcript');focus.focus();const p0=placements;
@@ -171,7 +171,7 @@
     he('history-rounds-close').click();pill.click();hd.dispatchEvent(new hw.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));check('Escape still closes pop-up',panel.hidden);
     button('rounds').click();await frames();check('K3 toggle-on lands at conversation reading place with no unread ['+JSON.stringify(api.state.roundsPlace)+']',nearTop(li(55)));
     // New conversation clears old list immediately, opens its one list, and keeps all sixty rounds (no cap).
-    await open(B);check('K3 another conversation gets only its own complete list',list.children.length===120&&list.textContent.includes('B01')&&!list.textContent.includes('R01')&&nearTop(list.firstElementChild));
+    await open(B);check('K3 another conversation gets only its own complete list ['+JSON.stringify({rows:list.children.length,first:api.state.rounds.first,aim:api.state.roundsAim,top:list.scrollTop,at:list.firstElementChild?.at,trace:placementTrace.slice(-5)})+']',list.children.length===120&&list.textContent.includes('B01')&&!list.textContent.includes('R01')&&nearTop(list.firstElementChild));
     await open();check('back to A restores A, never B',list.children.length===120&&list.textContent.includes('R01')&&!list.textContent.includes('B01'));
     he('history-rounds-latest').click();await frames();check('↓ Latest keeps the pane and follows conversation',shown(panel)&&api.state.follow);
     he('history-notes-badge').click();await frames();check('📝 badge opens Starred, never hides rounds pane',shown(panel)&&hd.documentElement.classList.contains('stars-on'));
