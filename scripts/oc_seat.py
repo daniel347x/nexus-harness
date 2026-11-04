@@ -3508,8 +3508,9 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
     budget = current_observation_budget() or ObservationBudget(time.monotonic() + max_s, clock=time.monotonic)
     label = socket = oc_socket_wait.canonical(socket)
     with observer_recovery_budget(budget):
-        listing = _socket_sessions(label)
-        picked = _socket_pick(label, socket, listing, max(0, int(budget.remaining())), superseded)
+        listing = _socket_sessions(label) if budget.remaining() > 0 else ([], False, {}, None)
+        picked = (_socket_pick(label, socket, listing, max(0, int(budget.remaining())), superseded)
+                  if budget.remaining() > 0 else None)
         if picked is not None:
             return picked
         try:
@@ -3526,7 +3527,7 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
             print(f"❓ {label}: the socket's creation time could not be read ({str(e).splitlines()[0][:160]})", flush=True)
         sessions, opencode_unknown = listing[0], listing[3]
         child = None
-        if not opencode_unknown:
+        if not opencode_unknown and budget.remaining() > 0:
             try:
                 child = oc_socket_wait.opencode_quick_child(socket, sessions, since=created)
             except Exception as e:  # noqa: BLE001
@@ -3536,7 +3537,10 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
                                         max(0, int(budget.remaining())), superseded)
 
         def recheck(remaining: float) -> int | None:
-            return _socket_pick(label, socket, _socket_sessions(label), int(min(remaining, budget.remaining())), superseded)
+            budget.check()
+            listing = _socket_sessions(label)
+            budget.check()
+            return _socket_pick(label, socket, listing, int(min(remaining, budget.remaining())), superseded)
         return oc_socket_wait.watch(socket, budget.remaining(), read=lambda: oc_socket_wait.read_socket(socket),
                                     holders=_manager_subagents(created, opencode_unknown), created=created,
                                     quota=_socket_quota, recheck=recheck, superseded=superseded, hint=SEAT_HINT)

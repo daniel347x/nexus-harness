@@ -225,6 +225,8 @@ def test_map_observer_stage_dispositions_and_probe_ownership(clock, monkeypatch,
     text = capsys.readouterr()
     combined = text.out + text.err
     assert I.current_observation_budget() is None
+    if stage in {"initialize", "adopt", "sentinel", "blind"}:
+        assert clock.now == .5, "read-only recovery must stop adding sleeps at the original deadline"
     if stage == "initialize":
         assert code == M.EXIT_TIMEOUT and "no launch occurred" in combined
         assert wf.calls == [] and probe.read_text() == "previous probe"
@@ -343,4 +345,17 @@ def test_seat_metadata_expiry_returns_unknown_without_watch(clock, monkeypatch, 
     monkeypatch.setattr(W, "watch", lambda *a, **k: pytest.fail("metadata expiry reset the cap"))
     assert oc_seat.socket_wait("[ap:TEST]", 1) == 5
     assert "UNKNOWN" in capsys.readouterr().out and clock.now == 1
+    assert I.current_observation_budget() is None
+
+
+def test_seat_listing_overrun_does_not_start_metadata_or_delegate(clock, monkeypatch, capsys):
+    monkeypatch.setattr(oc_seat, "time", SimpleNamespace(monotonic=clock))
+    def listing(*args):
+        clock.now += 2
+        return ([], True, {}, None)
+    monkeypatch.setattr(oc_seat, "_socket_sessions", listing)
+    monkeypatch.setattr(oc_seat, "_socket_pick", lambda *a: pytest.fail("post-cap delegation"))
+    monkeypatch.setattr(W, "socket_created", lambda *a: pytest.fail("post-cap metadata attempt"))
+    assert oc_seat.socket_wait("[ap:TEST]", 1) == 5
+    assert "UNKNOWN" in capsys.readouterr().out
     assert I.current_observation_budget() is None
