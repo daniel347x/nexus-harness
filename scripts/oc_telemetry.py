@@ -49,6 +49,8 @@ transcripts. No Workflowy call at all: roles come from the session title, the so
 own records. Parsed messages are cached per session under ~/.local/state/opencode-companion/telemetry/
 (OC_TELEMETRY_DIR overrides), keyed by the last message seq (OpenCode) or transcript byte offset (Claude), so a
 repeat call reads only new messages.
+Silent startup/idle GC drops superseded/removed-source parses and seven-day idle entries on a shared six-hour
+throttle. Cache hits refresh their use clock at most hourly; recent and in-flight entries are spared.
 
 The Transcription Pane's program views use the same rules in-process (pane_program / pane_session, below): these
 records for implementer jobs, and for every other session its context at each job segment's first and last response
@@ -58,6 +60,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import closing, contextmanager
 import gzip
 import json
 import os
@@ -68,6 +71,8 @@ import statistics
 import sys
 import tempfile
 import time
+if os.name != "nt":  # Windows CLI entry re-executes in WSL before using the cache.
+    import fcntl
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -82,6 +87,9 @@ from oc_search import to_wsl_path  # noqa: E402
 HOST_DB = Path.home() / ".local/state/opencode-companion/claude-headless/host.sqlite3"
 CACHE_DIR = Path(os.environ.get("OC_TELEMETRY_DIR") or Path.home() / ".local/state/opencode-companion/telemetry")
 EXTRACT_VERSION = 17          # retained refresh identities, detached timeout tails, terminal UTC clocks and joins
+CACHE_IDLE_SECONDS = 7 * 24 * 3600   # regenerable parses, not conversation retention
+CACHE_SWEEP_SECONDS = 6 * 3600
+CACHE_TOUCH_SECONDS = 3600           # also spares newly published/in-use entries from a sweep
 SCHEMA = "oc-telemetry/1"     # the --json schema; additive changes keep the name
 RECENT_MS = 15 * 60 * 1000    # a session active this recently may still be running: its numbers are "so far"
 CMD_CAP = 64_000              # shell command characters kept (classification parses the whole command)
@@ -881,24 +889,152 @@ def cache_path(sid: str) -> Path:
     return CACHE_DIR / f"{re.sub(r'[^0-9A-Za-z_-]', '_', sid)}.json.gz"
 
 
+@contextmanager
+def cache_lock(exclusive=False):
+    """Shared reads/publication; a collector never waits for an in-flight cache operation."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with (CACHE_DIR / ".cache.lock").open("a+b") as lock:
+        fcntl.flock(lock, (fcntl.LOCK_EX | fcntl.LOCK_NB) if exclusive else fcntl.LOCK_SH)
+        yield
+
+
 def cache_get(sid: str) -> dict | None:
+    """Read a complete current parse and refresh its hourly use clock while collectors are excluded."""
     try:
-        with gzip.open(cache_path(sid), "rt", encoding="utf-8") as f:
-            d = json.load(f)
+        with cache_lock(), cache_path(sid).open("rb") as raw:
+            # Touch the opened inode, never a replacement another process just published.
+            st = os.fstat(raw.fileno())
+            now = time.time()
+            if now - st.st_mtime >= CACHE_TOUCH_SECONDS:
+                os.utime(raw.fileno(), (st.st_atime, now))
+            with gzip.GzipFile(fileobj=raw) as f:
+                d = json.load(f)
     except (OSError, ValueError, EOFError):
         return None
     return d if isinstance(d, dict) and d.get("v") == EXTRACT_VERSION else None
 
 
 def cache_put(sid: str, state: dict) -> None:
+    """Publish one gzip atomically under the shared cache lock; every failed write cleans its temp."""
+    tmp = None
     try:
-        CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=".tmp_", suffix=".gz")
-        with os.fdopen(fd, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1) as f:
-            f.write(json.dumps({**state, "v": EXTRACT_VERSION}, separators=(",", ":")).encode())
-        os.replace(tmp, cache_path(sid))
+        with cache_lock():
+            fd, tmp = tempfile.mkstemp(dir=CACHE_DIR, prefix=".tmp_", suffix=".gz")
+            payload = {k: v for k, v in state.items() if k != "v"}
+            with os.fdopen(fd, "wb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1) as f:
+                # Version first makes future sweeps a tiny header read, even for a large parse.
+                f.write(json.dumps({"v": EXTRACT_VERSION, **payload}, separators=(",", ":")).encode())
+            os.replace(tmp, cache_path(sid))
     except OSError:
         pass  # a cache that cannot be written only costs speed
+    finally:
+        if tmp is not None:
+            try:
+                Path(tmp).unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def cache_version(path: Path) -> int | None:
+    """Read new headers cheaply; stream legacy version-last JSON without retaining its body."""
+    try:
+        with gzip.open(path, "rb") as f:
+            tail = f.read(128)
+            head = re.match(rb'\{"v":\s*(\d+)[,}]', tail)
+            if head:
+                return int(head[1])
+            while chunk := f.read(1024 * 1024):
+                tail = (tail + chunk)[-128:]
+            legacy = re.search(rb'[,\{]\s*"v":\s*(\d+)\s*}\s*$', tail)
+            return int(legacy[1]) if legacy else None
+    except (OSError, ValueError, EOFError):
+        return None
+
+
+def cache_sources(oc_db: Path, host_db: Path) -> dict:
+    """Complete local source metadata only; a failed inventory is unknown, never an empty one."""
+    sources = {"opencode": None, "claude": None}
+    try:
+        with closing(sqlite3.connect(oc_db.resolve().as_uri() + "?mode=ro", uri=True)) as con:
+            columns = {r[1] for r in con.execute("pragma table_info(session_v2)")}
+            where = " where coalesce(time_archived,0)=0" if "time_archived" in columns else ""
+            sources["opencode"] = {r[0] for r in con.execute("select id from session_v2" + where)}
+    except (OSError, sqlite3.Error):
+        pass
+    try:
+        records = read_host(host_db)
+        sources["claude"] = {"cc-" + sid.removeprefix("cc-"): r for sid, r in records.items()}
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+    return sources
+
+
+def cache_source_removed(sid: str, sources: dict) -> bool:
+    if sid.startswith("ses_") and sources["opencode"] is not None:
+        return sid not in sources["opencode"]
+    if sid.startswith("cc-") and sources["claude"] is not None:
+        record = sources["claude"].get(sid)
+        if record is not None:
+            return bool(record.get("archived"))
+        # A native transcript can remain authoritative without a host record.
+        return transcript_path(sid) is None
+    return False
+
+
+# @beacon[
+#   id=oc-telemetry@cache_sweep,
+#   slice_labels=opc-basic,opc-pane,
+#   kind=ast,
+#   comment=Silent six-hour cross-process cache GC: removes superseded parses and removed or archived sources plus seven-day idle entries; recent hits/publications and concurrent reads/writes are spared. Only regenerable telemetry is unlinked.,
+# ]
+def cache_sweep(force=False, now=None) -> dict:
+    """One startup/idle sweep shared by CLI and pane; no host writes, per-file logs or user settings."""
+    now = time.time() if now is None else now
+    result = {"removed": 0, "bytes": 0}
+    if not CACHE_DIR.is_dir():
+        return result
+    try:
+        with os.fdopen(os.open(CACHE_DIR / ".sweep.lock", os.O_RDWR | os.O_CREAT, 0o600), "r+b") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lease.seek(0)
+            stamp = lease.read().decode("ascii", errors="replace").split()
+            try:
+                recent = len(stamp) == 2 and stamp[0] == str(EXTRACT_VERSION) \
+                    and 0 <= now - float(stamp[1]) < CACHE_SWEEP_SECONDS
+            except ValueError:
+                recent = False
+            if not force and recent:
+                return result
+            lease.seek(0)
+            lease.write(f"{EXTRACT_VERSION} {now}".encode())
+            lease.truncate()
+            lease.flush()
+            sources = cache_sources(OC_DB, HOST_DB)
+            for path in CACHE_DIR.glob("*.json.gz"):
+                try:
+                    st = path.stat()
+                    idle = now - st.st_mtime
+                    if idle < CACHE_TOUCH_SECONDS:
+                        continue
+                    sid = path.name.removesuffix(".json.gz").removesuffix("-claude-phases")
+                    remove = idle >= CACHE_IDLE_SECONDS or cache_source_removed(sid, sources)
+                    if not remove:
+                        version = cache_version(path)
+                        remove = version is not None and version < EXTRACT_VERSION
+                    if remove:
+                        with cache_lock(exclusive=True):
+                            fresh = path.stat()
+                            if (fresh.st_ino, fresh.st_size, fresh.st_mtime_ns) != \
+                                    (st.st_ino, st.st_size, st.st_mtime_ns):
+                                continue
+                            path.unlink()
+                            result["removed"] += 1
+                            result["bytes"] += st.st_size
+                except (OSError, ValueError):
+                    continue  # replaced, touched, busy or already gone; a later sweep takes it
+    except (OSError, ValueError):
+        pass  # cache housekeeping cannot fail a telemetry read
+    return result
 
 
 # ---------------------------------------------------------------------------------------------- sessions and roles
@@ -3404,7 +3540,7 @@ def view_lines(prog: str, limit: int = 6) -> list[str]:
 #   id=oc-telemetry@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Implementer context telemetry by default; --phases covers every role with blocking tests/refresh/other, separate concurrent jobs, native/OpenCode model clocks, retries/helpers and explicit unknowns. Read-only incremental records; pane/helper runs share exact phase_measure windows.,
+#   comment=Implementer context telemetry or every-role --phases from read-only records; cached CLI reads share silent throttled GC with the pane and --sweep-cache runs it alone. Native/OpenCode clocks and pane/helper phase_measure windows stay unchanged.,
 # ]
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="oc.sh telemetry", description=__doc__,
@@ -3420,9 +3556,12 @@ def main(argv: list[str] | None = None) -> int:
     out.add_argument("--full", action="store_true", help="the full report per job segment")
     out.add_argument("--json", action="store_true", help="machine-readable records")
     ap.add_argument("--no-cache", action="store_true", help="read every message again; leave the cache alone")
+    ap.add_argument("--sweep-cache", action="store_true", help="silently collect disposable telemetry cache entries")
     args = ap.parse_args(argv)
-    if bool(args.program) == bool(args.sid):
+    if not args.sweep_cache and bool(args.program) == bool(args.sid):
         ap.error("give a program handle or --sid (one of them)")
+    if args.sweep_cache and (args.program or args.sid or args.no_cache):
+        ap.error("--sweep-cache is used alone")
     if not args.phases and (args.since or args.until):
         ap.error("--since/--until require --phases")
     if os.name == "nt" and not os.environ.get("OC_TELEMETRY_IN_WSL"):
@@ -3432,6 +3571,10 @@ def main(argv: list[str] | None = None) -> int:
         return subprocess.run(cmd, env=dict(os.environ, OC_TELEMETRY_IN_WSL="1")).returncode
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    if not args.no_cache:
+        cache_sweep(force=args.sweep_cache)
+    if args.sweep_cache:
+        return 0
     if args.phases:
         try:
             since = iso_to_ms(args.since) if args.since else None

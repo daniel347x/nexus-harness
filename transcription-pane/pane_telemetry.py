@@ -38,7 +38,7 @@ class Job:
 #   id=opc-pane@PaneTelemetry,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=GET /api/telemetry: oc_telemetry's per-session numbers for the program views, computed in-process by one worker thread; a program is recomputed only when one of its sessions' probes (OpenCode rows/seq/update, Claude transcript size) moved, else its last answer is reused; live ("so far") is decided on every answer; a request waits up to 8 s, else answers "computing".,
+#   comment=GET /api/telemetry: one in-process worker reuses unchanged source probes and decides live on each answer; requests wait up to 8 s then answer computing. The same worker silently collects disposable disk parses while idle on the shared six-hour throttle.,
 # ]
 class PaneTelemetry:
     def __init__(self, lib=None, clock=time.time, start=None):
@@ -112,9 +112,13 @@ class PaneTelemetry:
     def _run(self):
         while True:
             with self.lock:
-                while not self.queue:
-                    self.ready.wait()
-                job = self.queue.popleft()
+                job = self.queue.popleft() if self.queue else None
+            if job is None:
+                self.lib.cache_sweep()
+                with self.lock:
+                    if not self.queue:
+                        self.ready.wait(timeout=self.lib.CACHE_SWEEP_SECONDS)
+                continue
             try:
                 job.result = self._answer(job.key)
             except Exception as e:  # noqa: BLE001 — a failure is answered, never kept as the last answer

@@ -348,7 +348,11 @@ segment's first and last response and its wall clock (transcription-pane README,
 the socket's title or its `session_role:` line. Each flat RESULT leg is a job socket; leg/unit labels come from its
 title, and same-session follow-ups remain separate jobs.
 Parsed sessions are cached in `~/.local/state/opencode-companion/telemetry/` (`OC_TELEMETRY_DIR`), so a repeat
-reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cached. Rules and evidence: the
+reads only new messages: a whole program takes ~1 s uncached, around 0.5 s cached. CLI startup and the pane's
+idle telemetry worker silently collect old extractor versions, archived/removed sources and parses unused
+for seven days, on one shared six-hour throttle; recent and in-flight entries stay. Cache misses recompute
+from authoritative records. `oc.sh telemetry --sweep-cache` runs that collection alone, silently;
+`--no-cache` still leaves the cache untouched. Rules and evidence: the
 feasibility study [ap:9J9VCU]; doctrine [ap:06CBK0]. Tests: `python3 -m pytest scripts/test_oc_telemetry.py -q`
 (frozen golden sessions under `scripts/fixtures/telemetry/`; refreeze with `--freeze [SID ...]`, see the test's docstring).
 

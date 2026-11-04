@@ -17,6 +17,7 @@ import history_sweep
 import oc_history_settings
 import server
 from history_sweep import HistorySweep
+from diagnostic_log import DiagnosticLog, MAX_BYTES, KEEP_BYTES
 
 HOUR_MS = 3_600_000
 NOW = 1_800_000_000.0
@@ -175,6 +176,27 @@ class HistorySweepTests(unittest.TestCase):
         self.assertTrue(os.path.isabs(str(history_sweep.OC_SH)))
         self.assertEqual(Path(history_sweep.OC_SH), expected)
 
+    def test_startup_trims_an_oversized_diagnostic_even_before_the_first_check(self):
+        path = self.root / "history" / "history.log"
+        path.parent.mkdir()
+        path.write_bytes(b'old\n' * (MAX_BYTES // 2) + b'latest\n')
+        sweep = self.loop([False])
+        self.assertTrue(sweep.start())
+        self.assertLessEqual(path.stat().st_size, KEEP_BYTES)
+        self.assertTrue(path.read_bytes().endswith(b'latest\n'))
+        self.assertEqual(self.runs, [])
+
+    def test_real_child_stdout_and_stderr_are_bounded_during_the_run(self):
+        path = self.root / "history" / "history.log"
+        receipt = self.root / "history" / "operation.json"
+        out = DiagnosticLog(path)
+        receipt.write_text('durable operation')
+        code = "import os; os.write(1, b'x' * (5 * 1024 * 1024)); os.write(2, b'\\nlast stderr\\n'); exit(2)"
+        self.assertEqual(HistorySweep._run_child([sys.executable, '-c', code], out), 2)
+        self.assertLessEqual(path.stat().st_size, MAX_BYTES)
+        self.assertTrue(path.read_bytes().endswith(b'last stderr\n'))
+        self.assertEqual(receipt.read_text(), 'durable operation')
+
     # ---- the pane's lifecycle
     def test_importing_server_starts_no_sweep_thread_and_main_starts_it_once(self):
         # Other lifecycle tests call main() with a fake HTTP server. Their sleeping
@@ -205,6 +227,8 @@ class HistorySweepTests(unittest.TestCase):
         with patch.object(server, "ThreadingHTTPServer", FakeHTTP), \
                 patch.object(server, "load_glimpse_settings", lambda: None), \
                 patch.object(server, "load_remote_policy", lambda: {"origins": []}), \
+                patch.object(server, "SealQueue"), \
+                patch.object(server, "SealScan"), \
                 patch.object(server, "HistorySweep", FakeSweep):
             self.assertEqual(server.main(), 0)
         self.assertEqual((FakeSweep.created, FakeSweep.starts), (1, 1), "main() starts the sweep once")

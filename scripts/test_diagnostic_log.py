@@ -1,0 +1,161 @@
+"""Bounded byte/text logging and the real start.sh plumbing, with no production processes or paths."""
+import ctypes
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from unittest.mock import patch
+
+import diagnostic_log as D
+
+
+def test_startup_trim_keeps_recent_lines_and_same_inode(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, "MAX_BYTES", 80)
+    monkeypatch.setattr(D, "KEEP_BYTES", 40)
+    path = tmp_path / "diagnostic.log"
+    path.write_bytes(b"old\n" * 100 + b"newest diagnostic\n")
+    inode = path.stat().st_ino
+    D.DiagnosticLog(path)
+    assert path.stat().st_size <= 40
+    assert path.read_bytes().endswith(b"newest diagnostic\n")
+    assert path.stat().st_ino == inode
+    assert [p.name for p in tmp_path.iterdir()] == ["diagnostic.log"]
+
+
+def test_every_write_is_bounded_even_a_huge_unbroken_chunk(tmp_path, monkeypatch):
+    monkeypatch.setattr(D, "MAX_BYTES", 80)
+    monkeypatch.setattr(D, "KEEP_BYTES", 40)
+    with patch.object(D.os, "open", wraps=D.os.open) as opened:
+        log = D.DiagnosticLog(tmp_path / "diagnostic.log")
+        assert opened.call_args.args[2] == 0o600  # DrvFs need not expose POSIX mode bits.
+    for n in range(100):
+        log.write(f"row {n}\n")
+        assert log.path.stat().st_size <= 80
+    log.write(b"x" * 1000 + b"\nend\n")
+    assert log.path.read_bytes().endswith(b"end\n")
+    assert log.path.stat().st_size <= 40
+
+
+def test_concurrent_processes_share_one_bounded_file_without_line_interleaving(tmp_path):
+    path = tmp_path / "diagnostic.log"
+    code = """import sys
+from pathlib import Path
+from diagnostic_log import DiagnosticLog
+out = DiagnosticLog(Path(sys.argv[1]))
+for i in range(500):
+    out.write((sys.argv[2] * 2000 + '\\n').encode())
+"""
+    env = dict(os.environ, PYTHONPATH=str(Path(D.__file__).parent))
+    children = [subprocess.Popen([sys.executable, "-c", code, str(path), str(n)], env=env)
+                for n in range(5)]
+    try:
+        for child in children:
+            assert child.wait(timeout=15) == 0
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    assert path.stat().st_size <= D.MAX_BYTES
+    assert all(len(set(line)) == 1 and len(line) == 2000 for line in path.read_bytes().splitlines())
+
+
+def test_stream_cli_is_silent_and_bounded(tmp_path):
+    path = tmp_path / "diagnostic.log"
+    result = subprocess.run([sys.executable, D.__file__, str(path)],
+                            input=b"old\n" * (D.MAX_BYTES // 2) + b"newest\n",
+                            capture_output=True, timeout=15)
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+    assert path.stat().st_size <= D.MAX_BYTES
+    assert path.read_bytes().endswith(b"newest\n")
+
+
+def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):
+    # Reap our own synthetic daemon children, including on Linux containers whose PID 1 does not reap.
+    assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+    repo = Path(D.__file__).resolve().parents[1]
+    pane = tmp_path / "repo" / "transcription-pane"
+    scripts = pane.parent / "scripts"
+    tools = pane / "tools"
+    tools.mkdir(parents=True)
+    scripts.mkdir()
+    shutil.copy2(repo / "transcription-pane" / "start.sh", pane / "start.sh")
+    logger = Path(D.__file__).read_text().replace("    log = DiagnosticLog(args[-1])", """    if not trim_only:
+        with open(os.environ['COLLECTOR_PIDS'], 'a') as pids:
+            pids.write(str(os.getpid()) + '\\n')
+    log = DiagnosticLog(args[-1])""")
+    (scripts / "diagnostic_log.py").write_text(logger)
+    (pane / "server.py").write_text("""import os, sys, time
+print('stdout startup', flush=True)
+sys.stderr.write('stderr startup\\n'); sys.stderr.flush()
+os.write(1, b'x' * (5 * 1024 * 1024) + b'\\nnewest server diagnostic\\n')
+while True: time.sleep(.05)
+""")
+    (tools / "pane_quiet.py").write_text("""import os, pathlib, sys
+with open(os.environ['QUIET_CALLS'], 'a') as out: out.write(' '.join(sys.argv[1:]) + '\\n')
+sys.exit(3 if pathlib.Path(os.environ['REFUSE']).exists() else 0)
+""")
+    home = tmp_path / "home"
+    env = dict(os.environ, HOME=str(home), QUIET_CALLS=str(tmp_path / "quiet"),
+               REFUSE=str(tmp_path / "refuse"), COLLECTOR_PIDS=str(tmp_path / "collectors"))
+    state = home / ".local/state/opencode-companion"
+    state.mkdir(parents=True)
+    log = state / "transcription-pane.log"
+    log.write_bytes(b"old\n" * (D.MAX_BYTES // 2) + b"previous diagnostic\n")
+    pidfile = state / "transcription-pane.pid"
+    servers, reapers = [], []
+
+    def call(*args):
+        return subprocess.run(["bash", str(pane / "start.sh"), *args], env=env,
+                              capture_output=True, text=True, timeout=15)
+
+    def adopt_server():
+        pid = int(pidfile.read_text())
+        servers.append(pid)
+        assert b"server.py" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        thread = threading.Thread(target=lambda: os.waitpid(pid, 0), daemon=True)
+        thread.start()
+        reapers.append(thread)
+        return pid
+
+    try:
+        started = call()
+        assert started.returncode == 0, (started.stdout, started.stderr)
+        first = adopt_server()
+        assert "running" in call("status").stdout
+        assert log.stat().st_size <= D.MAX_BYTES
+        assert log.read_bytes().endswith(b"newest server diagnostic\n")
+        Path(env["REFUSE"]).touch()
+        assert call("restart", "--max", "0").returncode == 3
+        assert int(pidfile.read_text()) == first
+        Path(env["REFUSE"]).unlink()
+        restarted = call("restart")
+        assert restarted.returncode == 0, (restarted.stdout, restarted.stderr)
+        assert adopt_server() != first
+        assert "restarted at" in restarted.stdout
+        assert Path(env["QUIET_CALLS"]).read_text().splitlines() == ["--max 0", "", "--ready"]
+        assert call("stop").returncode == 0
+        assert not pidfile.exists()
+    finally:
+        for pid in servers:
+            try:
+                os.kill(pid, 15)
+            except ProcessLookupError:
+                pass
+        for thread in reapers:
+            thread.join(5)
+            assert not thread.is_alive()
+        if Path(env["COLLECTOR_PIDS"]).exists():
+            for pid in map(int, Path(env["COLLECTOR_PIDS"]).read_text().splitlines()):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    if os.waitpid(pid, os.WNOHANG)[0]:
+                        break
+                    time.sleep(.01)
+                else:
+                    os.kill(pid, 15)
+                    os.waitpid(pid, 0)
+                    raise AssertionError("log collector did not exit on server EOF")

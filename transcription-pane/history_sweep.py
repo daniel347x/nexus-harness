@@ -8,14 +8,13 @@ A sweep is due when the archive file is absent, or when its `meta.last_sweep_at`
 
     nice -n 19 [ionice -c3] bash <repo>/scripts/oc.sh history sweep
 
-and this thread waits for the child; its stdout and stderr append to `dirname(archive_path)/history.log`. A
-failure is logged and the next scheduled check takes it: there is no lock file, retry loop, cap, TTL or user
+and this thread drains the child's stdout and stderr into a bounded recent `dirname(archive_path)/history.log`.
+A failure is logged and the next scheduled check takes it: there is no retry loop, sweep cap, TTL or user
 warning, and a settings problem never blocks a sweep. Nothing here imports `oc_history`: the archiver is
 always a child process, never the pane.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -24,6 +23,7 @@ import threading
 import time
 
 import oc_history_settings
+from diagnostic_log import DiagnosticLog, copy_stream
 
 REPO = Path(__file__).resolve().parents[1]
 OC_SH = REPO / 'scripts' / 'oc.sh'
@@ -47,7 +47,7 @@ def _last_sweep_ms(path: Path) -> int | None:
 #   id=opc-history@HistorySweep,
 #   slice_labels=opc-history,opc-pane,
 #   kind=ast,
-#   comment=The pane's one history sweep thread, started from server.main only and using the sole settings loader: waits sweep_start_delay_minutes then checks sweep_check_minutes with one mode=ro meta row (none when absent), runs oc.sh history sweep at nice 19 and ionice -c3 when present and appends its output to an owner-only history.log; failures wait for the next scheduled check.,
+#   comment=The pane's one delayed history sweep thread uses the sole settings loader and one mode=ro due row; runs oc.sh history sweep at nice 19 and ionice -c3. Startup trims history.log and all child/error output uses the shared bounded diagnostic tail; failures wait for the next scheduled check.,
 # ]
 class HistorySweep:
     def __init__(self, clock=time.time, run=None, wait=None, start=None, load_settings=None):
@@ -82,6 +82,10 @@ class HistorySweep:
 
     def _run(self):
         settings = self.load_settings()
+        try:
+            DiagnosticLog(Path(settings.archive_path).parent / LOG_NAME)
+        except OSError:
+            pass
         if not self.wait(settings.sweep_start_delay_minutes * 60.0):
             return
         while True:
@@ -117,13 +121,11 @@ class HistorySweep:
         return int(self.clock() * 1000) - last > settings.sweep_every_hours * 3_600_000.0
 
     def sweep(self, settings) -> int:
-        """Run one child, appending stdout and stderr to the history log; its exit code (-1: not started)."""
+        """Run one child through the bounded history diagnostic sink; exit code (-1: not started)."""
         argv = self.argv()
         log_path = Path(settings.archive_path).parent / LOG_NAME
         try:
-            log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-            with os.fdopen(os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a', encoding='utf-8') as out:
-                rc = self.run(argv, out)
+            rc = self.run(argv, DiagnosticLog(log_path))
         except OSError as error:
             self._log(settings, f'could not start {argv[0]} ({error})')
             return -1
@@ -140,14 +142,15 @@ class HistorySweep:
 
     @staticmethod
     def _run_child(argv, out) -> int:
-        return subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT).returncode
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as child:
+            copy_stream(child.stdout, out)
+            return child.wait()
 
     def _log(self, settings, message: str) -> None:
         try:
             path = Path(settings.archive_path).parent / LOG_NAME
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             stamp = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.clock()))
-            with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a', encoding='utf-8') as out:
-                out.write(f'{stamp} history sweep: {message}\n')
+            DiagnosticLog(path).write(f'{stamp} history sweep: {message}\n')
         except OSError:
             pass

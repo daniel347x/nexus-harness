@@ -734,11 +734,19 @@ only if its own probe moved. A request waits up to 8 s, else answers `computing`
 first time, 0.15 s after a change, a few milliseconds unchanged. A telemetry rule change in `oc_telemetry.py`
 reaches the pane at its next restart.
 
+The regenerable disk parses in `~/.local/state/opencode-companion/telemetry/` are collected silently on CLI
+startup and by the pane's telemetry worker while idle, at most once every six hours across processes.
+Superseded extractor versions, archived/removed sources and entries unused for seven days go; recent
+reads/publications and in-flight cache operations are spared. A miss reparses authoritative records.
+`bash scripts/oc.sh telemetry --sweep-cache` runs the same collection once without printing a success message.
+
 **History sweep.** One more background thread (`history_sweep.HistorySweep`, started by `server.main`) runs the
 archiver: it waits `sweep_start_delay_minutes` after a pane start, then every `sweep_check_minutes` runs
 `bash scripts/oc.sh history sweep` as a child at `nice 19` (`ionice -c3` when present) whenever the archive is absent
 or its `meta.last_sweep_at` is older than `sweep_every_hours`; the child's output appends to
-`dirname(archive_path)/history.log`, and no request thread waits on it.
+`dirname(archive_path)/history.log`, and no request thread waits on it. That diagnostic log is trimmed at pane
+startup and bounded at every write to 4 MiB, keeping about 2 MiB of recent lines on overflow. Structured
+archive and operation receipts are not rotated.
 
 The **Show** filter covers the whole list. `live`/`sleeping
 (reconnects on Send)`/`ended` labels stay. A session is named by its chosen name (New Manager or a
@@ -3080,6 +3088,10 @@ starts and checks that the page answers. Open pane tabs resync by themselves; re
 browser-side changes. From a Manager's own turn, run it in the background: it restarts once that turn ends.
 `--max` gives up (exit 3, nothing restarted). A pane server older than the quiet check is waited on only
 for the Managers' replies, once.
+
+`~/.local/state/opencode-companion/transcription-pane.log` uses the same 4 MiB diagnostic bound, keeping a
+recent 2 MiB tail on overflow. `start.sh` trims an already-oversized log before launching the server and drains
+stdout/stderr through the bounded sink without changing the server PID, stop or quiet-restart behavior.
 
 `server.py` serves the page, proxies `/oc/*` to the OpenCode service with its Basic auth (the password never
 reaches the page; base URL and password come from `scripts/oc_client.py`), and relays the watcher's reports

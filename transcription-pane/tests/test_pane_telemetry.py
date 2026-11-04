@@ -3,6 +3,7 @@ import scratch_settings
 from pathlib import Path
 import sys
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -35,8 +36,13 @@ class FakeInventory:
 class FakeLib:
     """oc_telemetry's pane surface, scripted; mark_live is the real one."""
     mark_live = staticmethod(oc_telemetry.mark_live)
+    CACHE_SWEEP_SECONDS = oc_telemetry.CACHE_SWEEP_SECONDS
+
+    def cache_sweep(self):
+        self.swept.set()
 
     def __init__(self):
+        self.swept = threading.Event()
         self.sig, self.known, self.computed, self.inventories = {"[ap:PROGAA]": ("a",)}, {"cc-x"}, [], 0
         self.fail, self.gate, self.t_end = False, None, 1_000 * MIN
 
@@ -87,6 +93,12 @@ class PaneTelemetryTests(unittest.TestCase):
         self.assertEqual(self.t.program("PROGAA")["status"], "complete")
         self.assertEqual(len(self.lib.computed), 2)
 
+    def test_the_existing_worker_collects_after_answering_and_while_idle(self):
+        self.assertEqual(self.t.program("PROGAA")["status"], "complete")
+        self.assertTrue(self.lib.swept.wait(2), "the worker collects after its request queue drains")
+        self.assertEqual(self.t.program("PROGAA")["status"], "complete")
+        self.assertEqual(self.lib.computed, ["[ap:PROGAA]"], "collection never invalidates a hot answer")
+
     def test_a_slow_computation_answers_computing_and_is_never_run_twice(self):
         self.lib.gate = threading.Event()
         with patch.object(pane_telemetry, "WAIT_SECONDS", 0.05):
@@ -133,7 +145,10 @@ class PaneTelemetryTests(unittest.TestCase):
         with patch.object(oc_telemetry, "Inventory", Inventory), \
                 patch.object(oc_telemetry, "probe", return_value=(1, 1000)), \
                 patch.object(oc_telemetry, "load_steps", return_value=(steps, "cached")):
-            pane = PaneTelemetry(lib=oc_telemetry, clock=lambda: 250 * 60)
+            # Bind this worker's isolated GC for its whole daemon lifetime, beyond the mock context.
+            lib = SimpleNamespace(**vars(oc_telemetry))
+            lib.cache_sweep = lambda: None
+            pane = PaneTelemetry(lib=lib, clock=lambda: 250 * 60)
             first = pane.sessions([sid])
             again = pane.sessions([sid])
         self.assertEqual(first["status"], "complete")
