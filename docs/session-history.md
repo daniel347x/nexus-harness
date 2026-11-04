@@ -241,18 +241,39 @@ oc.sh seal --unsealed [--under ‹handle› …] [--seal-notes] [--json]        
   JSON object on stdout, whatever happens (an unexpected error is a refusal,
   never a traceback in its place), and the human transcript on stderr.
   **`--dry-run`** (Manager only) prints what would be written and writes
-  nothing on any path: a new seal, Finish, Seal again, Unseal, a ★ to clear.
+  nothing on any path: a new seal, Finish, Seal again, Unseal, a ★ to clear,
+  and the development roots it would remove.
 
 **JSON reply** (seal and reopen, schema 1): `action`, `core`, `program`,
 `via`, `ok`, `result` (`sealed` · `resealed` · `finished` · `already_sealed` ·
 `reopened` · `already_open` · `refused`), `outcome`, `seal`, `placement`
 (`root` or `dock`), `root_archived`, `writes` (in landing order: `capture`,
 `capture_dock`, `note_edit`, `pointer`, `index`, `archive_child`, `board`,
-`star`), `warnings`, `notes`, `refusal` (`{class, message}` or null), `star`
+`star`, `development_artifacts_account`), `warnings`, `notes`, `refusal` (`{class, message}` or null), `star`
 (`{key, entry}` for Undo, or null) and `message` (one plain line for a toast).
 `--unsealed --json` answers `{schema, action: "list", ok, as_of, programs,
 warnings}`, plus `seal_notes` with `--seal-notes`; a listing that fails answers
 `ok: false`, `programs: null` and the reason in `warnings`, exit 1.
+
+Sealing also cleans the exact roots on the program's own child titled
+`🧹 Development artifacts`, after the live quiescence check and seal writes.
+Its note has one `absolute path · what needs it · when it can go` line per root
+(bullets and backticks are fine; Windows drive paths are translated for WSL).
+Omitted release means at seal. `at seal`, `now`, `released` or a reached ISO date
+releases a root; a named later event stays kept until the list records its release.
+A line marked `handed on to …` stays and names the receiving program.
+No list is reported as **unaccounted**, never reconstructed from filenames or age.
+
+Each seal reply also carries `development_artifacts: {status, list, paths,
+dry_run}`; each path has `path`, `need`, `release`, `status` and `detail`. Outcomes
+are `removed`, `already_gone`, `handed_on`, `kept`, `failed` (or `would_remove`
+in a dry run). The command prints each outcome and appends the list's account
+to the seal note, preserving earlier accounts. Clean merged worktrees use
+`git worktree remove`, never `--force`; dirty or unmerged ones stay. Primary
+checkouts, repository containers, homes, filesystem roots and the top-level
+temp/cache directories themselves never go; symlinks are never followed out of
+a listed root. Cleanup failures warn and never undo a seal; sealing an already
+sealed program retries cleanup through the same hook. Unseal does no cleanup.
 
 **Refusal classes:** `running` (nothing written) · `unreadable` (root in no
 store, or the seal note the index names unreadable) · `transient` (Workflowy,

@@ -32,7 +32,7 @@ THE CLI CONTRACT (locked; docs/session-history.md § *The seal script's interfac
                also checks every sealed program's seal note (the Manager App's hourly check: missing, lost, archived).
   --json       exactly one JSON object on stdout, whatever happens (an unexpected error is a refusal, never a
                traceback in its place); the human transcript goes to stderr.
-  --dry-run    Manager only: print what would be written (a new seal, Finish, Seal again, Unseal, a ★ to clear),
+  --dry-run    Manager only: print what would be written/removed (a new seal, Finish, Seal again, Unseal, a ★ to clear),
                write nothing on any path.
 
 JSON reply (seal and reopen; schema 1):
@@ -43,10 +43,13 @@ JSON reply (seal and reopen; schema 1):
      "refusal": null | {"class": CLASS, "message": "…"}, "star": null | {"key": "program:CORE", "entry": {…}},
      "message": "one plain line for a toast"}
   result: sealed = a new seal · resealed = a reopened seal put back to sealed (Seal again, same note) ·
-          finished = an existing seal completed (missing pointer and/or index line added) · already_sealed /
-          already_open = nothing to do · reopened = Unseal done · refused = see refusal.
+          finished = an existing seal completed (missing pointer and/or index line added) · already_sealed =
+          the seal was complete (cleanup still runs) · already_open = nothing to unseal · reopened = Unseal done ·
+          refused = see refusal.
+  A seal reply also carries development_artifacts: {status, list, paths: [{path, need, release, status, detail}],
+           dry_run}; cleanup failures warn without undoing the seal. Already sealed retries cleanup too.
   writes, in the order they landed: capture (under the root) · capture_dock · note_edit · pointer · index ·
-          archive_child · board · star.
+          archive_child · board · star · development_artifacts_account.
 JSON reply (--unsealed; schema 1): {"schema": 1, "action": "list", "ok": true, "as_of": epoch s, "programs": [status
     rows, see oc_seal_status.scan], "warnings": [...]}, plus "seal_notes": [rows, see oc_seal_status.seal_notes] with
     --seal-notes. A listing that fails answers "ok": false, "programs": null and the reason in "warnings", exit 1.
@@ -814,7 +817,7 @@ async def existing_seals(wf, core: str, root: dict, parsed: dict, line: dict | N
 #   id=oc_seal@run_seal,
 #   slice_labels=opc-basic,opc-history,
 #   kind=ast,
-#   comment=Seal under the per-program lock: read the root by handle (archived answered) and every existing seal; finish, seal again or refuse a conflict (an archived root's archived reopened note never blocks: a new seal goes into the seals Dock); check quiescence live; capture under the root and switch to the seals Dock on archived_node_read_only at the capture or the pointer; then pointer, index line, History child, Board row and star; re-check quiescence; the contract's JSON reply. --dry-run prints and writes nothing on every path.,
+#   comment=Seal under the per-program lock: read the root and existing seals; finish or seal again without duplicates; check quiescence live; capture under the root or archived-program seals Dock; then pointer index History Board and star. The shared finalizer accounts for released development roots including repeat seals; --dry-run previews writes and cleanup without changing anything.,
 # ]
 async def run_seal(args, reply: Reply) -> int:
     core, program = args.core, f"[ap:{args.core}]"
@@ -899,7 +902,7 @@ async def run_seal(args, reply: Reply) -> int:
                 reply.say("-" * 96 + "\n" + new + "\n" + "-" * 96)
                 reply.say(f"DRY RUN — would seal {seal['handle']} again (the block above), then append an index line; "
                           "nothing written.")
-                return 0
+                return await after_writes(wf, args, reply, core, seal["handle"], outcome, parsed, "resealed")
             error = await edit_note(wf, seal["handle"], old, new)
             if error:
                 cls = write_class(error)
@@ -918,7 +921,7 @@ async def run_seal(args, reply: Reply) -> int:
             if args.dry_run:
                 reply.say("-" * 96 + "\n" + note + "\n" + "-" * 96)
                 reply.say("DRY RUN — nothing written. The root's seal: line and the Board row are untouched.")
-                return 0
+                return await after_writes(wf, args, reply, core, None, outcome, parsed, "sealed")
             handle, placement = await capture_where(wf, reply, core, title, note, root)
             result = "sealed"
             if lost:
@@ -989,7 +992,7 @@ async def set_pointer(wf, reply: Reply, core, title, root, handle, args, parsed,
 
 
 async def finish_existing(wf, args, reply, core, root, parsed, seal, line, in_force) -> int:
-    """A seal note already in force: add only what is missing (the pointer on a live root, the index line)."""
+    """An existing seal: finish missing writes, then retry development cleanup through the shared finalizer."""
     handle = seal["handle"]
     placement = "root" if seal.get("under_root") or (parsed["pointer"] == handle) else "dock"
     node = await read_node(wf, handle)
@@ -1001,10 +1004,11 @@ async def finish_existing(wf, args, reply, core, root, parsed, seal, line, in_fo
             reply.say("DRY RUN — would clear the program ★; nothing written.")
         elif args.clear_star:
             clear_star(reply, core)
-        return reply.done("already_sealed", f"Already sealed ({outcome}) · {handle}")
+        return await after_writes(wf, args, reply, core, handle, outcome, parsed, "already_sealed",
+                                  recheck=False, index=False)
     if args.dry_run:
         reply.say(f"DRY RUN — would finish the seal {handle}; nothing written.")
-        return 0
+        return await after_writes(wf, args, reply, core, handle, outcome, parsed, "finished")
     if placement == "root" and not root["archived"] and not parsed["pointer"]:
         title = title_of(root["name"], f"[ap:{core}]")
         handle, placement = await set_pointer(wf, reply, core, title, root, handle, args, parsed, outcome, None,
@@ -1016,7 +1020,9 @@ async def finish_existing(wf, args, reply, core, root, parsed, seal, line, in_fo
 
 async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, notes_before=(), recheck=True,
                        index=True) -> int:
-    """The index line, the History child, the Board row, the star; then the live re-check and the reply."""
+    """Seal writes and live re-check, then the one cleanup hook (repeat/dry-run too) and the reply."""
+    if args.dry_run or result == "already_sealed":
+        index, recheck = False, False
     try:
         if index:
             oc_seal_ledger.append(core, int(time.time() * 1000), handle, "oc_seal", via=args.via, outcome=outcome)
@@ -1026,7 +1032,7 @@ async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, n
         reply.warn(f"seal ledger append failed: {detail}; the seal stands.")
         raise Refusal("transient", f"Sealed in Workflowy ({handle}), but the seal index couldn't be written "
                                    f"({detail[:120]}). Press again to finish.")
-    if not args.no_archive:
+    if not args.dry_run and result != "already_sealed" and not args.no_archive:
         try:
             start_archive_child(core)
             reply.wrote("archive_child")
@@ -1034,13 +1040,13 @@ async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, n
             detail = str(error).replace("\n", " ").replace("\r", " ")
             reply.warn(f"history archive not started: {detail}; the next sweep takes it")
     board = args.board or (oc_history_settings.load().seal_board if args.via.startswith("app:") else None)
-    if board and parsed.get("kind") == "full":
+    if not args.dry_run and result != "already_sealed" and board and parsed.get("kind") == "full":
         try:
             reply.note(await strip_board_row(wf, board, core))
             reply.wrote("board")
         except Exception as error:  # noqa: BLE001
             reply.warn(f"{error}. The seal stands; the Board row needs a hand.")
-    if args.clear_star:
+    if not args.dry_run and result != "already_sealed" and args.clear_star:
         clear_star(reply, core)
     if recheck:
         clear, _notes, blockers = quiescence(parsed["rows"], f"[ap:{core}]")
@@ -1048,7 +1054,14 @@ async def after_writes(wf, args, reply, core, handle, outcome, parsed, result, n
             m in b for m in ("cannot verify", "not sealing blind"))]
         if busy:
             reply.warn(f"{busy[0]} started during the seal")
-    word = {"sealed": "Sealed", "resealed": "Sealed again", "finished": "Seal finished"}[result]
+    from oc_dev_artifacts import cleanup_program
+    await cleanup_program(wf, core, handle, reply, dry_run=args.dry_run, read_node=read_node,
+                          root_children=root_children, edit_note=edit_note,
+                          quiescence=lambda: quiescence(parsed["rows"], f"[ap:{core}]"))
+    if args.dry_run:
+        return 0
+    word = {"sealed": "Sealed", "resealed": "Sealed again", "finished": "Seal finished",
+            "already_sealed": "Already sealed"}[result]
     where = " in 🔒 Seals of archived programs" if reply.data["placement"] == "dock" else ""
     return reply.done(result, f"{word} ({outcome}) · {handle}{where}")
 
@@ -1088,7 +1101,7 @@ async def seal_root_missing(wf, args, reply: Reply) -> int:
     note = compose_seal(f"[ap:{core}]", args, [], account, outcome)
     if args.dry_run:
         reply.say(note + "\nDRY RUN — nothing written.")
-        return 0
+        return await after_writes(wf, args, reply, core, None, outcome, {"kind": "unknown", "rows": []}, "sealed")
     reply.data.update(outcome=outcome, root_archived=None)
     handle = await capture_dock(wf, reply, core, core, note)
     reply.data.update(seal=handle, placement="dock")
