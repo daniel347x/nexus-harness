@@ -93,10 +93,12 @@
       [...chat().rows.values()].every(r=>[...r.thinking.values()].every(b=>!b.node.open))&&held(anchor));
     fx.events.push(ev(11,'assistant','New round response',{thinking:[think(0,true),think(7)]}));await api.readChat();
     check('all thinking in the new round opens, while older rounds stay folded',open(11)&&open(11,7)&&!open(9)&&!open(1));
-    block(11).querySelector('summary').click();await api.first();await until(()=>settled()&&chat().start);
+    // First scrolls in place here (the first row is loaded); the conversation read again (its chip) re-creates every row.
+    const readAgain=async()=>{const was=chat();el('managers').children[0].click();await until(()=>chat()!==was&&chat().loaded&&settled()&&block(11),'read again');};
+    block(11).querySelector('summary').click();await api.first();await until(()=>settled()&&el('conversation').scrollTop===0,'First in place');
     check('First: earlier windows do not become the current round again',row(0)&&!open(1)&&!open(4,3));
-    api.latest();await until(()=>settled()&&!chat().start&&block(11));
-    check('Latest: same-conversation row re-creation retains the current-round hand collapse',!open(11)&&open(11,7)&&!open(1));
+    api.latest();await until(()=>settled()&&bottom()&&block(11));await readAgain();
+    check('Latest, then the conversation read again: same-conversation row re-creation retains the current-round hand collapse',!open(11)&&open(11,7)&&!open(1));
     // OFF deliberately reapplies defaults, then remembers hand choices independently of nodes.
     el('thinking-mode').click();
     check('OFF opens all blocks, saves the device choice, and keeps the followed end in view',el('thinking-mode').getAttribute('aria-pressed')==='false'&&
@@ -105,8 +107,8 @@
     check('OFF respects a hand collapse across live repaint, without collapsing another block in that row',!open(11)&&open(11,7));
     const oldBlock=block(11);await repaint(11,{thinking:[]});await repaint(11,{thinking:[think(0),think(7)]});
     check('OFF remembers the row/block key after its disclosure disappears and is re-created',block(11)!==oldBlock&&!open(11)&&open(11,7));
-    await api.first();await until(()=>settled()&&chat().start);api.latest();await until(()=>settled()&&!chat().start&&block(11));
-    check('OFF remembers the hand collapse across First/Latest and entirely new row nodes',!open(11)&&open(1)&&open(11,7));
+    await api.first();await until(()=>settled()&&el('conversation').scrollTop===0,'First in place');api.latest();await until(()=>settled()&&bottom()&&block(11));await readAgain();
+    check('OFF remembers the hand collapse across First/Latest and entirely new row nodes (the conversation read again)',!open(11)&&open(1)&&open(11,7));
     fx.events.push(ev(12,'user','Another message'),ev(13,'assistant','Another reply',{thinking:[think(0)]}));await api.readChat();
     check('OFF: a new user never folds older blocks or forgets hand collapses; new thinking arrives open',open(1)&&open(9)&&!open(11)&&open(11,7)&&open(13));
     fx.stale=true;await api.readChat();await until(()=>api.state.chat&&!api.state.chat.busy,'rebind');await api.readChat();await until(()=>settled()&&block(13));

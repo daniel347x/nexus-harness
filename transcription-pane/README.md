@@ -4801,7 +4801,7 @@ else ignored; a Claude Write's and an OpenCode multi-file patch's Diff, an OpenC
 and one opened from the Programs frame open the View tab (first load by `?handle=`, a loading or loaded View page asked to render it).
 `phone-thinking.html` uses the actual `/m` page with inert Claude/OpenCode readers and real phone device metrics
 (`run_phone_device_browser.cjs`): default current-round expansion, every assistant/tool/final block, streaming and
-hand collapses, folding prior rounds on the next user message, First/Latest and same-conversation resync, keep-open
+hand collapses, folding prior rounds on the next user message, First (in place)/Latest, the conversation read again and same-conversation resync, keep-open
 memory across repaint and re-created disclosures/rows, conversation isolation, saved mode after reload, paused anchors
 and Following at the end; and the chat row's ⋯ menu with ↕ Thinking height: the 8px gap under a box scrolled mid-way
 (the block's look otherwise unchanged), full height and back with the line being read held in place, the sticky

@@ -132,17 +132,18 @@
     check('existing readable view decodes exactly one newline layer',e('inspector-input').textContent.includes('Heading\n\tline 😀\\n literal <img')&&!e('inspector-input').querySelector('img'));
     e('inspector-copy-input').click();await sleep(10);check('existing raw Copy remains lexical and complete',liveFixture.copied.at(-1)===liveFixture.raw);
     const input=e('inspector-input'),output=e('inspector-output');input.scrollTop=10;output.scrollTop=120;const held=output.firstChild,heldText=output.textContent;
-    // Hold a real row at the top while a contiguous 220-row flood arrives. The fixture used to omit seq entirely,
-    // accidentally exercising the older-server append fallback instead of round 9b's no-silent-gap contract.
+    // Hold a real row at the top while a contiguous flood just past the window's bound arrives (the page's own
+    // WINDOW_EVENTS, 2,000: under it every row stays). The fixture used to omit seq entirely, accidentally exercising the
+    // older-server append fallback instead of round 9b's no-silent-gap contract. Its rows (1000…) keep clear of 400–701 below.
     api.setFollow(false,{byScroll:true});scroll.scrollTop=0;scroll.dispatchEvent(new w.Event('scroll'));await sleep(30);
     const floodAnchor=api.state.rows.get(api.state.order[0]),floodOffset=floodAnchor.node.getBoundingClientRect().top-scroll.getBoundingClientRect().top;
     const floodHeld=()=>Math.abs(floodAnchor.node.getBoundingClientRect().top-scroll.getBoundingClientRect().top-floodOffset)<1;
-    const prefix=api.state.order.map(k=>JSON.parse(api.state.rows.get(k).signature));
-    const flood=Array.from({length:220},(_,i)=>w.fixture.event(100+i)),fullRows=[...prefix,...flood];
+    const prefix=api.state.order.map(k=>JSON.parse(api.state.rows.get(k).signature)),bound=w.opcClaudeHistory.limits.WINDOW_EVENTS;
+    const flood=Array.from({length:bound+20},(_,i)=>w.fixture.event(1000+i)),fullRows=[...prefix,...flood];
     const contiguous=()=>{const seqs=api.state.order.map(k=>api.state.rows.get(k).seq);return seqs.every((s,i)=>Number.isSafeInteger(s)&&s===seqs[0]+i);};
     api.reconcile(flood,'delta','epoch');
     check('UI eviction retains held inspector/raw reading position and dictation',output.firstChild===held&&output.textContent===heldText&&output.scrollTop===120&&e('transcript').value==='dictation untouched\n🌈'&&api.state.accepted.callRef==='call0');
-    check('bounded event residency is one contiguous run from the held row, with no inspection on arrival',api.state.rows.size===200&&contiguous()&&
+    check('bounded event residency ('+bound+' rows) is one contiguous run from the held row, with no inspection on arrival',api.state.rows.size===bound&&contiguous()&&
       api.state.order[0]===floodAnchor.key&&floodHeld()&&
       w.fixture.requests.filter(([url])=>url==='/api/claude/inspect').length===1);
     for(const width of [420,1000]){frame.style.width=width+'px';await sleep(30);check(width+'px actual markup stays within page',d.documentElement.scrollWidth<=d.documentElement.clientWidth+1&&scroll.clientHeight>=260);}
@@ -150,7 +151,7 @@
     w.fixture.data=w.fixture.page([gapEvent],{change:'gap',diagnostics:[{offset:0,status:'durable gap; unknown records retained'}]});await api.page('delta','delta');
     check('gap diagnostics visible rather than silently idle',el('history-status').textContent.includes('durable gap'));
      check('no target/Send/control request or tool fetch storm',w.fixture.messages.length===0&&w.fixture.requests.every(([url])=>!url.includes('send')&&!url.includes('control')&&!url.includes('tool-record')));
-     // Paused at the top since the 220-row flood, newer rows wait below (round 9b: no island); following again, they mount.
+     // Paused at the top since the flood, newer rows wait below (round 9b: no island); following again, they mount.
      check('a paused flood keeps the reading position inside the viewport and reports unloaded newer rows below, never an island',
        el('history-follow').getAttribute('aria-pressed')==='false'&&/newer below/.test(el('history-follow-label').textContent)&&
        el('history-edge').dataset.kind==='behind'&&!el('history-edge').hidden&&!!api.state.next&&contiguous()&&

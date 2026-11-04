@@ -99,7 +99,8 @@
     f.queue.push(f.page([f.event(401,fixture,{kind:'result',receipt:{subtype:'success'}})],{eventUpdates:[f.event(400)],change:'append'}));
     await api.browse(f.session);await api.poll();timings.coldMarkdownMs=Math.round(performance.now()-before);
     check('cold history automatically drains to complete rendered final table and tail',f.queue.length===0&&api.state.indexingContinuation===null&&!!api.state.rows.get('r400').prose.querySelector('table')&&api.state.rows.get('r400').prose.textContent.includes('LAST-MARKDOWN-TAIL'));
-    check('cold long session stays bounded and finishes within two seconds',api.state.rows.size===200&&timings.coldMarkdownMs<2000);
+    check('cold long session stays whole inside the window (its first drained row still loaded) and finishes within two seconds',
+      api.state.rows.has('r100')&&api.state.rows.size<=w.opcClaudeHistory.limits.WINDOW_EVENTS&&timings.coldMarkdownMs<2000);
     const parseCount=f.parses,node=api.state.rows.get('r400').prose.firstChild;
     for(let i=0;i<100;i++)api.reconcile([f.event(400,fixture,{status:'metadata-'+i})],'delta','epoch');
     check('100 unchanged-body observations perform zero parses and keep mounted nodes',f.parses===parseCount&&api.state.rows.get('r400').prose.firstChild===node);
