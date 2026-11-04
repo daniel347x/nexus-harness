@@ -1,12 +1,13 @@
 // Windows Node + isolated Chrome CDP for a REAL phone/tablet layout: Emulation.setDeviceMetricsOverride (390×844,
 // 744×1133, rotated 844×390) and touch emulation, with focus enabled so a synthetic focus behaves like the real page.
 // The fixture asks for a layout with window.deviceRequest {width, height, mobile}; this applies it and resolves the
-// page's deviceRequest handshake. window.tapAt asks for a trusted mouse click (or kind:'touch' tap) at a fixed point (the browser's own
+// page's deviceRequest handshake (mobile defaults true; mobile:false gives a desktop layout). window.tapAt asks for a trusted mouse click (or kind:'touch' tap) at a fixed point (the browser's own
 // focus/blur and hit-testing, not element.click). window.wheelAt {x, y, deltaY, count, interval} asks for that many trusted
 // wheel events; window.gestureAt {x, y, yDistance, steps, interval} for a trusted touch drag released while still moving,
 // which flings on (Chrome's own compositor momentum). window.touchDownAt {x, y} puts a trusted finger down and keeps it
 // there until the page sets window.touchUpAt (true), which lifts it in place: what the page models meanwhile (a keyboard
-// hiding) happens during the press. No screenshots (the headless surface lagged a state); numbered JSON
+// hiding) happens during the press. window.keyRequest {key,code,virtual,token} asks for a native key down/up.
+// No screenshots (the headless surface lagged a state); numbered JSON
 // checks are the receipt. Called by run_browser_checks.py; all page IO is the inert fixture server.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
 const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=9900+Math.floor(Math.random()*400);
@@ -16,7 +17,7 @@ const sleep=ms=>new Promise(r=>setTimeout(r,ms));let ws,seq=0;const pending=new 
 async function until(test){const end=Date.now()+30000;while(Date.now()<end){const value=await test();if(value)return value;await sleep(50);}throw Error('fixture observer timeout');}
 function call(method,params={}){return new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});}
 async function evaluate(expression){const r=await call('Runtime.evaluate',{expression,awaitPromise:true,returnByValue:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result?.value;}
-const metrics=(width,height)=>({width,height,deviceScaleFactor:2,mobile:true,screenWidth:width,screenHeight:height,
+const metrics=(width,height,mobile=true)=>({width,height,deviceScaleFactor:2,mobile,screenWidth:width,screenHeight:height,
   screenOrientation:{type:width>=height?'landscapePrimary':'portraitPrimary',angle:width>=height?90:0}});
 (async()=>{
   let finished=false;
@@ -39,8 +40,8 @@ const metrics=(width,height)=>({width,height,deviceScaleFactor:2,mobile:true,scr
       }
       const request=await evaluate('window.deviceRequest?JSON.stringify(window.deviceRequest):""');
       if(request){
-        const {width,height,token}=JSON.parse(request);
-        await call('Emulation.setDeviceMetricsOverride',metrics(width,height));
+        const {width,height,mobile=true,token}=JSON.parse(request);
+        await call('Emulation.setDeviceMetricsOverride',metrics(width,height,mobile));
         await sleep(120);
         await evaluate('window.deviceRequest=null;window.deviceApplied='+JSON.stringify(token));
       }
@@ -53,6 +54,12 @@ const metrics=(width,height)=>({width,height,deviceScaleFactor:2,mobile:true,scr
         }else for(const type of ['mousePressed','mouseReleased'])await call('Input.dispatchMouseEvent',{
           type,x,y,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
         await evaluate('window.tapped=true');
+      }
+      const key=await evaluate('window.keyRequest?JSON.stringify(window.keyRequest):""');
+      if(key){
+        const {key:word,code,virtual,token}=JSON.parse(key);
+        for(const type of ['keyDown','keyUp'])await call('Input.dispatchKeyEvent',{type,key:word,code,windowsVirtualKeyCode:virtual});
+        await evaluate('window.keyRequest=null;window.keyApplied='+JSON.stringify(token));
       }
       const down=await evaluate('window.touchDownAt?JSON.stringify(window.touchDownAt):""');
       if(down){
