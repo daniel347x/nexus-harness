@@ -97,7 +97,7 @@
       };
       const send=()=>{d.getElementById(isPhone?'m-send':'send-btn').click();};
       const status=()=>d.getElementById(isPhone?'m-status':'status')?.textContent;
-      const snapshot=()=>({sent:fx.posts.filter(p=>p.body.submitted?.includes('**User says:**')).map(p=>({target:p.body.executionId||p.body.target?.sessionId,text:p.body.submitted})),status:status(),
+      const snapshot=()=>({sent:fx.posts.filter(p=>p.body.submitted?.includes('**User says:**')).map(p=>({target:p.body.executionId||p.body.target?.sessionId,text:p.body.submitted})),status:status(),replyStatus:$('.opc-note-status')?.textContent||'',
         replyChip:[...d.querySelectorAll('.opc-reply-chip')].map(n=>({text:n.textContent,title:n.title,mark:n.dataset.mark})),
         draftChips:[...d.querySelectorAll('.dr-chip')].map(n=>({text:n.textContent,mark:n.dataset.mark,id:n.dataset.id})),drafts:store.list().map(x=>({id:x.id,text:x.text,mark:x.mark,note:x.note,live:store.live(x.id)})),
         holding:w.opcReply.reply(KEY)?.holding?.text,focus:d.activeElement?.id||d.activeElement?.className,errors:fx.errors,unknown:fx.unknown});
