@@ -92,6 +92,10 @@
     desk.srcdoc=inline(sessionsHtml,[sessionsCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,reading,quotaHalt,marksJs,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.desk=history;'),handleLinks]);
     await new Promise(r=>desk.onload=r);
     const dw=desk.contentWindow,dd=dw.document,$=id=>dd.getElementById(id),api=fx.desk,reqs=(from=0,list=fx.requests)=>list.slice(from).map(([u])=>u);
+    // A page load starts Programs collapsed (README "Open/closed choices", 3dabcd2/4b1ae2a): home sections closed,
+    // Pinned and Running now open. This fixture browses the live list, so open every folded section by hand, as Dan would.
+    await until(()=>dd.querySelector('#sessions-list .session-group > h3'),'list sections');
+    for(const key of [...api.state.sections.collapsed])dd.querySelector('[data-group="'+key+'"] > h3')?.click();
     await until(()=>$('sessions-list').textContent.includes('LIVE_MANAGER'),'live list');
     const select=$('sessions-view');
     check('desktop: the view selector has its fourth entry, 📦 History, and a new page starts on Last 7 days',
@@ -213,7 +217,10 @@
     const programs=m('programs-frame');
     programs.srcdoc=inline(progHtml,[sessionsCss,progCss],[transport,shim+'\nwindow.fetch=legacyMarks(window.fetch);',records,previews,quotaHalt,marksJs,sessionsJs.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.top.historyFixture.programs=history;'),handleLinks]);
     m('view-programs').click();
-    let pd;await until(()=>(pd=programs.contentDocument)&&pd.getElementById('sessions-list').textContent.includes('LIVE_MANAGER'),'phone Programs list');
+    let pd;await until(()=>(pd=programs.contentDocument)&&pd.querySelector('#sessions-list .session-group > h3'),'phone Programs list sections');
+    // Same fresh-load fold on the phone page; the fixture browses the phone Programs list.
+    for(const key of [...fx.programs.state.sections.collapsed])pd.querySelector('[data-group="'+key+'"] > h3')?.click();
+    await until(()=>pd.getElementById('sessions-list').textContent.includes('LIVE_MANAGER'),'phone Programs list');
     check('phone: the Programs selector has the same fourth entry',[...pd.getElementById('sessions-view').options].map(o=>o.value).join(',')==='week,month,all,history');
     await fx.programs.ocList();
     const pStart=performance.now(),psel=pd.getElementById('sessions-view');psel.value='history';psel.dispatchEvent(new programs.contentWindow.Event('change'));

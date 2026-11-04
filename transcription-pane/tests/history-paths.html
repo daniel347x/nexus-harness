@@ -56,6 +56,9 @@
         .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marksJs,js.replace('const history=createClaudeHistory();','const history=createClaudeHistory();window.api=history;')].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(50);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,fx=pathsFixture,prefix=mobile?'phone':'desktop';
       await api.loadStars();await api.setView('history');
+      // A page load folds Programs' home sections (README "Open/closed choices", 3dabcd2/4b1ae2a); this fixture browses the
+      // archived rows, so open every folded section by hand, as Dan would.
+      for(const key of [...api.state.sections.collapsed])d.querySelector('[data-group="'+key+'"] > h3')?.click();
       const program=core=>d.querySelector('.program-head[data-anchor="p:'+core+'"]'),row=text=>[...d.querySelectorAll('.session-open,.child-title')].find(n=>n.textContent.includes(text));
       await test(prefix+': History per-program show-starred reveals its starred child through the same minimal ancestors',async()=>{
         assert(program('PATH01')?.querySelector('.program-favorites'),'per-program control in History');

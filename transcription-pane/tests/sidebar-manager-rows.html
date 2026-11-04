@@ -77,6 +77,10 @@
     const isOpen=row=>state.session?.sessionRef===row.sessionRef || !!row.id && state.session?.id===row.id;
     const choose=value=>{const select=el('sessions-role');select.value=value;select.dispatchEvent(new f.w.Event('change'));};
     await api.loadStars();await api.loadShowcase();await api.loadManagerFamily();await sleep(20);
+    // A page load starts Programs collapsed (README "Open/closed choices", 3dabcd2/4b1ae2a): top-level trees and home
+    // sections closed, Pinned and Running now open. This fixture browses the home sections, so open each one by hand, as
+    // Dan would, before reading the stubs and rows they hold.
+    for(const key of [...state.sections.collapsed])f.d.querySelector('[data-group="'+key+'"] > h3')?.click();
 
     // ---- 1 · The newest Manager is always at the very top
     check('nothing opened: the top section is the newest family, its closed sibling included, as before',top()==='Manager-Session-247|Manager-Session-247-a'&&state.session===null);
@@ -110,8 +114,11 @@
     check('an OpenCode Manager row too',!openOf('Manager-Session-246-a').hasAttribute('aria-expanded')&&
       /Click to open this conversation and select the validated Manager for Send\/Refine\. ▸ at the right opens or closes its children\. 💬/.test(openOf('Manager-Session-246-a').title)&&!/immediate children/.test(openOf('Manager-Session-246-a').title));
     check('a Manager with no children has no fold control and no word about one',!foldOf('Manager-Session-247')&&!foldOf('Manager-Session-247-a')&&!/▸ at the right/.test(openOf('Manager-Session-247').title)&&!/▸ at the right/.test(openOf('Manager-Session-247-a').title));
+    // A fresh load also folds the program/Manager trees (3dabcd2/4b1ae2a); open this Manager's children by hand as Dan would.
+    if(foldOf('Manager-Session-246-a')?.getAttribute('aria-expanded')==='false')foldOf('Manager-Session-246-a').click();
+    await sleep(20);
     const ocFold=foldOf('Manager-Session-246-a'),ocConv=rowOf('Manager-Session-246-a').querySelector('.session-conversation');
-    check('an OpenCode Manager with children has its fold chip on the rail, always visible, right of ▤',ocFold?.checkVisibility()&&ocFold.textContent==='▾'&&ocFold.getAttribute('aria-expanded')==='true'&&
+    check('an OpenCode Manager with children has its fold chip on the rail, always visible, right of ▤ ['+JSON.stringify({visible:ocFold?.checkVisibility(),text:ocFold?.textContent,expanded:ocFold?.getAttribute('aria-expanded'),left:ocFold?.getBoundingClientRect().left,right:ocConv?.getBoundingClientRect().right,child:!!rowOf('Existing OpenCode child')})+']',ocFold?.checkVisibility()&&ocFold.textContent==='▾'&&ocFold.getAttribute('aria-expanded')==='true'&&
       ocFold.getBoundingClientRect().left>=ocConv.getBoundingClientRect().right-1&&!!rowOf('Existing OpenCode child'));
     state.viewOnly='some earlier view-only conversation';await press('Manager-Session-246-a');
     check('a click opens the OpenCode Manager, leaves its children alone and clears view-only as ▤ does',isOpen(rows.olderSub)&&state.viewOnly===null&&!!rowOf('Existing OpenCode child')&&selected()[0]===rowOf('Manager-Session-246-a'));
@@ -139,6 +146,8 @@
 
     // ---- 3 · Nothing else changes
     const before=state.session;
+    // This independent worker tree is closed by the fresh-load rule too; open it before testing its close/reopen clicks.
+    if(openOf('Quick worker row').getAttribute('aria-expanded')==='false')await press('Quick worker row');
     check('a worker row keeps its tree: a disclosure with its old words and no fold chip',openOf('Quick worker row').getAttribute('aria-expanded')==='true'&&/Click to open or close its immediate children/.test(openOf('Quick worker row').title)&&!foldOf('Quick worker row'));
     await press('Quick worker row');
     check('a click on it folds it and opens nothing',state.session===before&&openOf('Quick worker row').getAttribute('aria-expanded')==='false'&&!rowOf('Helper row'));
@@ -164,6 +173,8 @@
     await press('Manager-Session-100');
     check('a click opens a Claude History Manager read-only',state.session?.backend==='history'&&state.session.archivedBackend==='claude'&&state.session.targetRef===null&&!state.topManager?.archived&&el('sessions-pinned').hidden);
     await press('Manager-Session-099');
+    // A History Manager row opens the conversation, not its children; the independent fold chip opens those.
+    if(foldOf('Manager-Session-099')?.getAttribute('aria-expanded')==='false'){foldOf('Manager-Session-099').click();await sleep(20);}
     check('and an OpenCode one',state.session?.backend==='history'&&state.session.archivedBackend==='opencode'&&state.session.manager===null&&!!rowOf('History child'));
     foldOf('Manager-Session-099').click();await sleep(20);
     check('its chip folds its children',!rowOf('History child')&&state.session?.archivedBackend==='opencode');

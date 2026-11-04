@@ -51,6 +51,9 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
         'window.api=opcClaudeHistory.create(document);api.state.inventory=rows.claude;api.state.inventoryAt=Date.now();api.state.oc={rows:rows.oc,status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
     await ready;await sleep(60);
     const w=frame.contentWindow,d=frame.contentDocument,api=w.api,fr=()=>frame.getBoundingClientRect();
+    // A page load folds Programs' home sections (README "Open/closed choices", 3dabcd2/4b1ae2a); this fixture presses the
+    // program's home row, so open every folded section by hand, as Dan would, before the real-mouse protocol.
+    for(const key of [...api.state.sections.collapsed])d.querySelector('[data-group="'+key+'"] > h3')?.click();
     const center=n=>{const r=n.getBoundingClientRect(),f=fr();return {x:Math.round(f.left+r.left+r.width/2),y:Math.round(f.top+r.top+r.height/2)};};
     let nonce=0;
     const mouse=async(action,pt)=>{const token='m'+(++nonce);window.mouseRequest={action,x:Math.round(pt.x),y:Math.round(pt.y),token};
@@ -59,6 +62,12 @@ pre{position:fixed;left:-9999px;top:0;white-space:pre-wrap}</style>
     const ensureOpen=async()=>{for(let i=0;i<4&&headNow()?.getAttribute('aria-expanded')!=='true';i++){headNow()?.click();await sleep(80);}await settle();};
     const program=()=>d.querySelector('#sessions-list .program'),headNow=()=>program()?.querySelector('.program-head');
     const rowOf=text=>[...d.querySelectorAll('#sessions-list .session-item')].find(n=>n.querySelector('.name-text')?.textContent.includes(text));
+    // A fresh page also folds the program tree and its rows (README "Open/closed choices", 3dabcd2/4b1ae2a); open them by
+    // hand, as Dan would, before the real-mouse protocol.
+    // Flush the fixture's initial inventory before hand-opening its newly seeded trees.
+    await settle();
+    for(let i=0;i<4&&headNow()?.getAttribute('aria-expanded')!=='true';i++){headNow()?.click();await sleep(60);}
+    if(rowOf('-002')?.querySelector('.session-open')?.getAttribute('aria-expanded')==='false'){rowOf('-002').querySelector('.session-open').click();await sleep(60);}
     // A row's actions (its 💬 glance among them) live in its ⋯ menu since 46b9585: the ⋯ is the action a press lands
     // on, and 💬 is then chosen, with a real click, in the menu it opened (a body portal; redraws wait while it is open).
     const menuOf=row=>row?.querySelector(':scope > .session-actions > .sidebar-overflow > .sidebar-menu-toggle');

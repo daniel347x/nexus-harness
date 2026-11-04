@@ -92,6 +92,10 @@
       for(let n=node;n;n=n.parentElement)n.dispatchEvent(new w.PointerEvent('pointerleave',{bubbles:false,pointerType:'touch'}));}
       check('the tap target stays mounted through lift',node.isConnected);node.click();};
     await api.loadStars();await api.loadProgramCards();api.inventory();
+    // A fresh page folds Programs' home sections (README "Open/closed choices", 3dabcd2/4b1ae2a); this fixture browses the
+    // program rows below them, so open every folded section by hand, as Dan would.
+    await until(()=>d.querySelector('#sessions-list .session-group > h3'),'list sections');
+    for(const key of [...api.state.sections.collapsed])d.querySelector('[data-group="'+key+'"] > h3')?.click();
     const head=core=>d.querySelector('.program-head[data-anchor="p:'+core+'"]');
     const overlay=()=>d.getElementById('program-cards-overlay'),body=()=>d.querySelector('.program-cards-body');
     const card=core=>d.querySelector('.program-card[data-core="'+core+'"]'),action=(core,what)=>card(core)?.querySelector('.program-card-'+what);

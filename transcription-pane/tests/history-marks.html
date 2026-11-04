@@ -59,7 +59,13 @@
         await ready;await until(()=>frame.contentWindow.api?.state.starsAvailable===true);await frame.contentWindow.api.ocList();
       }
       const live=document.getElementById('live').contentWindow,history=document.getElementById('archive').contentWindow;
-      await history.api.setView('history');await until(()=>history.api.state.inventory.length===2);return {live,history};
+      await history.api.setView('history');await until(()=>history.api.state.inventory.length===2);
+      // A page load folds Programs' home sections (README "Open/closed choices", 3dabcd2/4b1ae2a); this fixture browses the
+      // rows on both frames, so open every folded section by hand, as Dan would.
+      const openHomes=async frame=>{const doc=frame.document,ai=frame.api;
+        await until(()=>doc.querySelector('#sessions-list .session-group > h3'));
+        for(const key of [...ai.state.sections.collapsed])doc.querySelector('[data-group="'+key+'"] > h3')?.click();};
+      await openHomes(live);await openHomes(history);return {live,history};
     };
     for(const mobile of [false,true]){
       const {live,history}=await boot(mobile),api=history.api,d=history.document,prefix=mobile?'phone':'desktop',fx=marksFixture;

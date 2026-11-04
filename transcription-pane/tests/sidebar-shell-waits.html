@@ -33,6 +33,10 @@
     .replace('</body>',()=>[mock,core,order,js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),'window.api=opcClaudeHistory.create(document);api.state.inventory=[];api.state.inventoryAt=Date.now();api.state.oc={rows,status:"complete",observedAt:Date.now()};api.inventory();'].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
    await loaded;await sleep(20);
    const w=frame.contentWindow,d=frame.contentDocument,api=w.api,test=(name,ok)=>check(mode+': '+name,ok);
+    // A page load starts Programs collapsed (README "Open/closed choices", 3dabcd2/4b1ae2a): home sections closed,
+    // Running now open. This fixture browses the program's home rows (they must remain drawn when nothing is active), so
+    // open every folded section by hand, as Dan would.
+    for(const key of [...api.state.sections.collapsed])d.querySelector('[data-group="'+key+'"] > h3')?.click();
     const program=()=>d.querySelector('#sessions-list .program'),head=()=>program()?.querySelector('.program-head');
    const row=id=>[...program().querySelectorAll('.session-item')].find(n=>n.querySelector('.session-open')?.dataset.anchor===api.state.tree.byId.get(id)?.key),flag=id=>row(id)?.querySelector('.waiting-flag');
    const press=n=>{test('action exists',!!n);const panel=n.closest('.sidebar-menu-panel');if(panel?.hidden)panel.parentElement.querySelector('.sidebar-menu-toggle').click();n.click();};
