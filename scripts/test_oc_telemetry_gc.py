@@ -80,6 +80,23 @@ def test_recent_hit_touches_open_inode_and_is_spared(cache):
     assert T.cache_sweep(now=NOW)["removed"] == 0
 
 
+def test_failed_use_clock_touch_does_not_turn_a_readable_cache_into_a_miss(cache, monkeypatch):
+    cache("ses_live")
+    monkeypatch.setattr(T.os, "utime", lambda *a, **kw: (_ for _ in ()).throw(PermissionError()))
+    assert T.cache_get("ses_live")["steps"]
+
+
+def test_abandoned_temps_expire_but_an_inflight_writer_is_spared(cache):
+    temp = T.CACHE_DIR / ".tmp_abandoned.gz"
+    temp.write_bytes(b"partial gzip")
+    os.utime(temp, (NOW - 8 * DAY, NOW - 8 * DAY))
+    with T.cache_lock():
+        assert T.cache_sweep(force=True, now=NOW)["removed"] == 0
+    assert temp.exists()
+    assert T.cache_sweep(force=True, now=NOW)["removed"] == 1
+    assert not temp.exists()
+
+
 @pytest.mark.parametrize("stamp", [b"17 interrupted", b"17 999999999999", b"\xff\xff"])
 def test_damaged_or_future_throttle_stamp_is_healed(cache, stamp):
     path = cache("idle", age=8 * DAY)
@@ -118,6 +135,16 @@ def test_unknown_source_inventory_does_not_mean_removed(cache):
     T.HOST_DB.write_bytes(b"not sqlite")
     assert T.cache_sweep(now=NOW)["removed"] == 0
     assert path.exists()
+
+
+@pytest.mark.parametrize("raw", ["null", "[]", '"scalar"'])
+def test_bad_host_metadata_is_unknown_not_a_housekeeping_crash(cache, raw):
+    with sqlite3.connect(T.HOST_DB) as con:
+        con.execute("insert into sessions values ('broken', ?)", (raw,))
+    keep = cache("cc-live")
+    old = cache("idle", age=8 * DAY)
+    assert T.cache_sweep(now=NOW)["removed"] == 1
+    assert keep.exists() and not old.exists()
 
 
 def test_native_transcript_without_host_record_is_still_a_source(cache, monkeypatch):

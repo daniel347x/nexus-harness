@@ -1,5 +1,6 @@
 """Bounded byte/text logging and the real start.sh plumbing, with no production processes or paths."""
 import ctypes
+import gzip
 import os
 from pathlib import Path
 import shutil
@@ -71,6 +72,43 @@ def test_stream_cli_is_silent_and_bounded(tmp_path):
     assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
     assert path.stat().st_size <= D.MAX_BYTES
     assert path.read_bytes().endswith(b"newest\n")
+
+
+def test_legacy_history_receipts_survive_rotation_and_new_receipts_use_their_own_sink(tmp_path, monkeypatch):
+    import oc_history
+
+    monkeypatch.setattr(D, "MAX_BYTES", 80)
+    monkeypatch.setattr(D, "KEEP_BYTES", 40)
+    path = tmp_path / "history.log"
+    original = b'2026-11-04 history: restore {"original":"valuable"}\n' + b"diagnostic\n" * 100
+    path.write_bytes(original)
+    log = D.DiagnosticLog(path)
+    preserved = path.with_name("history-operations-legacy.log.gz")
+    with gzip.open(preserved, "rb") as archive:
+        assert archive.read() == original
+    before = preserved.read_bytes()
+    for i in range(100):
+        D.DiagnosticLog(path).write(f"new diagnostic {i}\n")
+    assert path.stat().st_size <= 80 and preserved.read_bytes() == before
+    from types import SimpleNamespace
+    settings = SimpleNamespace(archive_path=str(tmp_path / "archive.sqlite3"))
+    for i in range(100):
+        oc_history.history_log('restore {"original":"never rotate me"}', settings)
+    receipt = path.with_name("history-operations.log").read_text()
+    assert receipt.count('history: restore {"original":"never rotate me"}') == 100
+    assert len(receipt) > 80
+    assert preserved.read_bytes() == before
+    assert not list(tmp_path.glob(".history-legacy-*"))
+
+
+def test_detached_archive_wrapper_bounds_child_output_and_keeps_its_exit_code(tmp_path):
+    path = tmp_path / "history.log"
+    code = "import os; os.write(1, b'x' * (5 * 1024 * 1024)); os.write(2, b'\\nlast stderr\\n'); exit(7)"
+    result = subprocess.run([sys.executable, D.__file__, "--run", str(path), sys.executable, "-c", code],
+                            capture_output=True, timeout=15)
+    assert (result.returncode, result.stdout, result.stderr) == (7, b"", b"")
+    assert path.stat().st_size <= D.MAX_BYTES
+    assert path.read_bytes().endswith(b"last stderr\n")
 
 
 def test_start_stop_restart_keep_server_pid_and_quiet_gate(tmp_path):

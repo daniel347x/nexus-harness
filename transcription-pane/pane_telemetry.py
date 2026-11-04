@@ -114,7 +114,10 @@ class PaneTelemetry:
             with self.lock:
                 job = self.queue.popleft() if self.queue else None
             if job is None:
-                self.lib.cache_sweep()
+                try:
+                    self.lib.cache_sweep()
+                except Exception:  # noqa: BLE001 — optional housekeeping must not kill the one worker
+                    pass
                 with self.lock:
                     if not self.queue:
                         self.ready.wait(timeout=self.lib.CACHE_SWEEP_SECONDS)

@@ -3,9 +3,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import fcntl
+import gzip
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tempfile
 
 MAX_BYTES = 4 * 1024 * 1024
 KEEP_BYTES = 2 * 1024 * 1024
@@ -45,10 +49,36 @@ def _trim(out, incoming=b""):
 
 
 # @beacon[
+#   id=opc-history@preserve_history_log,
+#   slice_labels=opc-history,opc-pane,
+#   kind=ast,
+#   comment=Before the first history diagnostic trim preserve the legacy mixed log byte-for-byte in one fixed gzip; older restore/prune receipts survive the cut-over. New receipts belong to oc_history.history_log's unrotated operations log.,
+# ]
+def preserve_history_log(out, path):
+    """Called under the log inode lock, before any trim; publish one complete legacy image only."""
+    if path.name != "history.log" or not os.fstat(out.fileno()).st_size:
+        return
+    target = path.with_name("history-operations-legacy.log.gz")
+    if target.exists():
+        return
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".history-legacy-", suffix=".gz")
+    try:
+        with os.fdopen(fd, "wb") as raw:
+            with gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=1) as zipped:
+                out.seek(0)
+                shutil.copyfileobj(out, zipped, 1024 * 1024)
+            raw.flush()
+            os.fsync(raw.fileno())
+        os.replace(tmp, target)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
+# @beacon[
 #   id=opc-pane@DiagnosticLog,
 #   slice_labels=opc-pane,opc-history,
 #   kind=ast,
-#   comment=Shared write-time diagnostic tail: at most 4 MiB per log and a recent 2 MiB tail on overflow or oversized startup; inode flock serializes writers without rotating structured receipts or stranding append descriptors.,
+#   comment=Shared write-time diagnostic tail: at most 4 MiB per log and a recent 2 MiB tail on overflow or oversized startup; inode flock serializes writers without stranded descriptors. The legacy mixed history log is preserved once before trimming; new operation receipts use their separate unrotated sink.,
 # ]
 class DiagnosticLog:
     """Small text/byte sink; subprocess output is drained through write(), never its raw descriptor."""
@@ -58,6 +88,7 @@ class DiagnosticLog:
 
     def trim(self):
         with _locked(self.path) as out:
+            preserve_history_log(out, self.path)
             _trim(out)
 
     def write(self, data):
@@ -75,6 +106,12 @@ def copy_stream(source, out):
 
 def main(argv=None):
     args = list(sys.argv[1:] if argv is None else argv)
+    if args[0:1] == ["--run"]:
+        log = DiagnosticLog(args[1])
+        with subprocess.Popen(args[2:], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT) as child:
+            copy_stream(child.stdout, log)
+            return child.wait()
     trim_only = args[0:1] == ["--trim"]
     log = DiagnosticLog(args[-1])
     if not trim_only:

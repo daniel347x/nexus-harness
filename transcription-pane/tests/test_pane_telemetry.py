@@ -99,6 +99,20 @@ class PaneTelemetryTests(unittest.TestCase):
         self.assertEqual(self.t.program("PROGAA")["status"], "complete")
         self.assertEqual(self.lib.computed, ["[ap:PROGAA]"], "collection never invalidates a hot answer")
 
+    def test_a_housekeeping_failure_cannot_kill_the_only_request_worker(self):
+        swept = threading.Event()
+
+        def broken():
+            swept.set()
+            raise AttributeError("bad optional source metadata")
+
+        self.lib.cache_sweep = broken
+        self.assertEqual(self.t.program("PROGAA")["status"], "complete")
+        self.assertTrue(swept.wait(2))
+        self.lib.sig["[ap:PROGAA]"] = ("changed",)
+        self.assertEqual(self.t.program("PROGAA")["status"], "complete")
+        self.assertEqual(self.lib.computed, ["[ap:PROGAA]"] * 2)
+
     def test_a_slow_computation_answers_computing_and_is_never_run_twice(self):
         self.lib.gate = threading.Event()
         with patch.object(pane_telemetry, "WAIT_SECONDS", 0.05):

@@ -280,7 +280,7 @@ def test_restore_cli_seed_output_exit_and_log(tmp_path, monkeypatch, capsys):
     lines = capsys.readouterr().out.splitlines()
     assert lines[0].startswith('failed ' + OC)
     assert json.loads(lines[1])['conversations'][0]['detail'] == 'History has no row for ' + OC
-    assert (Path(settings.archive_path).parent / 'history.log').read_text().count('history: restore ') == 1
+    assert (Path(settings.archive_path).parent / 'history-operations.log').read_text().count('history: restore ') == 1
     with pytest.raises(SystemExit) as error:
         h.parser().parse_args(['restore', OC, '--force'])
     assert error.value.code == 2

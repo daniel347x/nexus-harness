@@ -735,14 +735,14 @@ async def strip_board_row(wf, board: str, core: str) -> str:
 
 
 def start_archive_child(core: str) -> None:
-    """The detached nice-19 History archive of the program's conversations; never waited for."""
+    """Detached nice-19 History archive, with stdout/stderr drained into bounded diagnostics."""
     log = Path(oc_history_settings.load().archive_path).parent / "history.log"
     log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with os.fdopen(os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), "a") as output:
-        subprocess.Popen(["nice", "-n", "19", "bash", str(Path(__file__).with_name("oc.sh")),
-                          "history", "archive", "--program", core],
-                         stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                         start_new_session=True, close_fds=True)
+    subprocess.Popen([sys.executable, str(Path(__file__).with_name("diagnostic_log.py")), "--run", str(log),
+                      "nice", "-n", "19", "bash", str(Path(__file__).with_name("oc.sh")),
+                      "history", "archive", "--program", core],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True, close_fds=True)
 
 
 # ----------------------------------------------------------------------------- seal

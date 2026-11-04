@@ -906,7 +906,10 @@ def cache_get(sid: str) -> dict | None:
             st = os.fstat(raw.fileno())
             now = time.time()
             if now - st.st_mtime >= CACHE_TOUCH_SECONDS:
-                os.utime(raw.fileno(), (st.st_atime, now))
+                try:
+                    os.utime(raw.fileno(), (st.st_atime, now))
+                except OSError:
+                    pass  # a read-only cache is still useful
             with gzip.GzipFile(fileobj=raw) as f:
                 d = json.load(f)
     except (OSError, ValueError, EOFError):
@@ -964,7 +967,7 @@ def cache_sources(oc_db: Path, host_db: Path) -> dict:
     try:
         records = read_host(host_db)
         sources["claude"] = {"cc-" + sid.removeprefix("cc-"): r for sid, r in records.items()}
-    except (OSError, sqlite3.Error, ValueError):
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
         pass
     return sources
 
@@ -985,7 +988,7 @@ def cache_source_removed(sid: str, sources: dict) -> bool:
 #   id=oc-telemetry@cache_sweep,
 #   slice_labels=opc-basic,opc-pane,
 #   kind=ast,
-#   comment=Silent six-hour cross-process cache GC: removes superseded parses and removed or archived sources plus seven-day idle entries; recent hits/publications and concurrent reads/writes are spared. Only regenerable telemetry is unlinked.,
+#   comment=Silent six-hour cross-process cache GC: removes superseded parses and removed or archived sources plus seven-day idle entries and abandoned temps; recent hits/publications and concurrent reads/writes are spared. Only regenerable telemetry is unlinked.,
 # ]
 def cache_sweep(force=False, now=None) -> dict:
     """One startup/idle sweep shared by CLI and pane; no host writes, per-file logs or user settings."""
@@ -1010,15 +1013,17 @@ def cache_sweep(force=False, now=None) -> dict:
             lease.truncate()
             lease.flush()
             sources = cache_sources(OC_DB, HOST_DB)
-            for path in CACHE_DIR.glob("*.json.gz"):
+            from itertools import chain
+            for path in chain(CACHE_DIR.glob("*.json.gz"), CACHE_DIR.glob(".tmp_*.gz")):
                 try:
                     st = path.stat()
                     idle = now - st.st_mtime
                     if idle < CACHE_TOUCH_SECONDS:
                         continue
+                    temporary = path.name.startswith(".tmp_")
                     sid = path.name.removesuffix(".json.gz").removesuffix("-claude-phases")
-                    remove = idle >= CACHE_IDLE_SECONDS or cache_source_removed(sid, sources)
-                    if not remove:
+                    remove = idle >= CACHE_IDLE_SECONDS or (not temporary and cache_source_removed(sid, sources))
+                    if not remove and not temporary:
                         version = cache_version(path)
                         remove = version is not None and version < EXTRACT_VERSION
                     if remove:

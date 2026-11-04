@@ -1130,7 +1130,7 @@ def test_backfill_reuses_seal_lookup_two_reads_reopened_and_fallback(archive_env
     assert ledger['ABC123']['seal'] == '[ap:SEALED]' and ledger['DEF456']['sealed_at'] == MS + 50
     assert 'REOP01' not in ledger and 'UNSEAL' not in ledger and ledger['KNO001']['by'] == 'oc_seal'
     assert h.meta_get(e.con, 'seals_backfilled_at') is not None
-    log = (Path(h.oc_history_settings.load().archive_path).parent / 'history.log').read_text()
+    log = (Path(h.oc_history_settings.load().archive_path).parent / 'history-operations.log').read_text()
     assert 'using last activity' in log and '"workflowy_reads":6' in log
 
 

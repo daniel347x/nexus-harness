@@ -19,7 +19,7 @@ running() { [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; }
 start_server() {
   python3 "$HERE/../scripts/diagnostic_log.py" --trim "$LOG" || return $?
   # Keep $! as the server PID: the EOF-owned pipe reader only bounds its diagnostics.
-  setsid nohup python3 "$HERE/server.py" > >(python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) 2>&1 < /dev/null &
+  setsid nohup python3 "$HERE/server.py" > >(setsid nohup python3 "$HERE/../scripts/diagnostic_log.py" "$LOG" >/dev/null 2>&1) 2>&1 < /dev/null &
   echo $! > "$PID"
   sleep 1
   if running; then echo "started (pid $(cat "$PID")): http://127.0.0.1:9911"; else echo "failed to start; see $LOG"; tail -5 "$LOG"; exit 1; fi

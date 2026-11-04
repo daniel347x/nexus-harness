@@ -746,7 +746,10 @@ archiver: it waits `sweep_start_delay_minutes` after a pane start, then every `s
 or its `meta.last_sweep_at` is older than `sweep_every_hours`; the child's output appends to
 `dirname(archive_path)/history.log`, and no request thread waits on it. That diagnostic log is trimmed at pane
 startup and bounded at every write to 4 MiB, keeping about 2 MiB of recent lines on overflow. Structured
-archive and operation receipts are not rotated.
+archive and operation receipts are not rotated: `oc_history.history_log` writes complete records to
+`history-operations.log`. Before the first diagnostic trim, the old mixed `history.log` is preserved
+byte-for-byte in one fixed `history-operations-legacy.log.gz`; no old restore/prune receipt is thrown away.
+Seal-triggered archive children drain their output through the same bounded diagnostic sink.
 
 The **Show** filter covers the whole list. `live`/`sleeping
 (reconnects on Send)`/`ended` labels stay. A session is named by its chosen name (New Manager or a

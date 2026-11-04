@@ -1090,9 +1090,16 @@ def archive(con, selection, *, sources=None, telemetry=None):
     return report
 
 
+# @beacon[
+#   id=opc-history@history_log,
+#   slice_labels=opc-history,
+#   kind=ast,
+#   comment=Retain complete restore/prune/backfill operation records in history-operations.log; never rotate these receipts with the pane's bounded history.log diagnostics.,
+# ]
 def history_log(message, settings=None):
+    """The permanent operation record, separate from disposable child stdout/stderr diagnostics."""
     settings = settings or oc_history_settings.load()
-    path = Path(settings.archive_path).parent / 'history.log'
+    path = Path(settings.archive_path).parent / 'history-operations.log'
     try:
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a', encoding='utf-8') as out:

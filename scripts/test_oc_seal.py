@@ -447,9 +447,12 @@ def test_archive_child_is_detached_and_low_priority(monkeypatch, tmp_path):
         Popen=lambda argv, **kw: launches.append((argv, kw)), DEVNULL=subprocess.DEVNULL, STDOUT=subprocess.STDOUT))
     oc_seal.start_archive_child(CORE)
     argv, kwargs = launches[0]
-    assert argv == ['nice', '-n', '19', 'bash', str(oc_seal.Path(oc_seal.__file__).with_name('oc.sh')),
+    assert argv[:3] == [oc_seal.sys.executable, str(oc_seal.Path(oc_seal.__file__).with_name('diagnostic_log.py')), '--run']
+    assert argv[3].endswith('/history/history.log')
+    assert argv[4:] == ['nice', '-n', '19', 'bash', str(oc_seal.Path(oc_seal.__file__).with_name('oc.sh')),
                     'history', 'archive', '--program', CORE]
     assert kwargs['start_new_session'] is True and kwargs['close_fds'] is True
+    assert kwargs['stdout'] == kwargs['stderr'] == subprocess.DEVNULL
 
 
 def test_archive_start_failure_is_a_warning_not_a_failure(env, capsys, monkeypatch):
