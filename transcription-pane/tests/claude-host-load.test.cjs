@@ -36,6 +36,7 @@ function fixture(transport,{sidebarOnly=false}={}) {
     replaceChildren(...items){for(const x of this.children)x.parentNode=null;this.children=[];this.append(...items);}
     remove(){if(this.parentNode){const p=this.parentNode;p.children.splice(p.children.indexOf(this),1);this.parentNode=null;}}
     setAttribute(k,v){this.attributes[k]=v;}
+    removeAttribute(k){delete this.attributes[k];}hidePopover(){}matches(){return false;}
     removeAttribute(k){delete this.attributes[k];}
     getAttribute(k){return Object.hasOwn(this.attributes,k)?this.attributes[k]:null;}
     // useSource hides the 📌-only and seal-filter options in History through element querySelector (63d87cb);

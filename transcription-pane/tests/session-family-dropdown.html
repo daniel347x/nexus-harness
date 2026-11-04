@@ -1,0 +1,155 @@
+<!doctype html><meta charset="utf-8"><title>Desktop session-name family · actual integrated Manager App, inert transport</title>
+<style>html,body{margin:0;overflow:hidden}#pane{display:block;width:1400px;height:930px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],timings=[],record=(name,ok,detail)=>{checks.push({name,passed:!!ok,...(detail?{detail}:{})});return !!ok;};
+  const sleep=ms=>new Promise(r=>setTimeout(r,ms)),frames=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>requestAnimationFrame(r));};
+  const until=async(test,what)=>{for(const end=Date.now()+4000;Date.now()<end;await sleep(15))if(test())return;throw Error(what+' did not settle');};
+  let serial=0;
+  const ask=async(kind,payload)=>{const token=++serial;window[kind+'Request']={...payload,token};await until(()=>window[kind+'Applied']===token,kind);};
+  try{
+    const base=new URL('../static/',location.href),read=async name=>(await fetch(new URL(name,base))).text();
+    const [html,app,defaults,refineCore,refineView,ocJournal,drafts,historyHTML,historyJS,css,order]=await Promise.all(['index.html','app.js','refine-defaults.js','refine-core.js','refine-view.js','opencode-manager.js','drafts.js','sessions.html','sessions.js','sessions.css','manager-order.js'].map(read));
+    const sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base);
+    const [shared,preview]=await Promise.all(['tool-record-text.js','tool-preview-core.js'].map(async n=>(await fetch(new URL(n,sharedBase))).text()));
+    const safe=t=>t.replace(/<\/script/gi,'<\\/script'),scripts=parts=>parts.map(s=>'<script>'+safe(s)+'<\/script>').join('');
+    const env=x=>({schemaVersion:1,backend:'claude',...x}),ref=c=>c.repeat(32),U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000',now=Date.now()/1000;
+    const cc=(n,title,c,extra={})=>({schemaVersion:1,backend:'claude',uuid:U(n),leafUuid:null,executionId:'cc-'+U(n),sessionRef:ref(c),targetRef:ref(c.toUpperCase()),generation:1,
+      storeRef:ref('s'),scopeRef:ref('m'),leafRef:ref('l'),fileEpoch:ref('e'),contextIdentity:ref('x'),scope:'main',
+      source:'host',role:'Manager',displayRole:'manager',title,sessionLabel:title,cwd:'/fixture/manager-sessions',createdAt:now-n,
+      lifecycle:'live',state:'ready',capabilities:{history:true,nativeInput:true,controls:true,reconnect:true},scopes:[{label:'main',scopeRef:ref('m')}],
+      liveState:{state:'ready',primary_turn_open:false,background_tasks:{},activity:{state:'idle',lastEventAt:now-5}},...extra});
+    const oc=(id,title)=>({id,title,backend:'opencode',kind:'manager',role:'Manager',manager:true,program:null,agent:'manager-gpt',createdAt:now-100,busy:false});
+    const a=cc(1,'Manager-Session-227','a'),b=cc(2,'Manager-Session-227-b','b'),old=cc(3,'Manager-Session-225','c');
+    const oa=oc('ses_manager227a','Manager-Session-227-a'),older=oc('ses_manager225a','Manager-Session-225-a');
+    const worker=cc(4,'Lead seat · independent work','d',{role:'worker',displayRole:'worker',capabilities:{}}),conductor=cc(5,'Conductor · program','e',{role:'Conductor',displayRole:'conductor',capabilities:{}});
+    const solo=cc(6,'A named Manager','f'),claude=[a,b,worker,conductor,solo],openCode=[oa,older];
+    window.inert={requests:[],opens:[],channels:[],stores:{editor:new Map(),viewer:new Map()},errors:[],familyRelease:null};
+    // 660 stored rows, a realistic Manager-sized transcript, with the same newest 80-row first page on every switch.
+    const events=r=>Array.from({length:660},(_,n)=>({seq:n,recordRef:'r'+n,uuid:'uuid-'+n,kind:n%3===0?'user':'assistant',status:'stored',text:'conversation '+(r.id||r.uuid)+' · row '+n+'\n\n'+'A line of conversation. '.repeat(15),calls:[]})).slice(-80);
+    inert.transport=async(url,opts={})=>{
+      const u=new URL(url,'http://inert'),q=u.searchParams,path=u.pathname;inert.requests.push({path,method:opts.method||'GET'});let d;
+      if(path==='/api/claude/sessions'){
+        if(q.get('role')==='Manager')await new Promise(r=>inert.familyRelease=r);
+        d=env({sessions:q.get('role')==='Manager'?[a,b,old,solo]:claude,status:'complete',hasMore:false});
+      }else if(path==='/api/opencode/programs')d={schemaVersion:1,backend:'opencode',status:'complete',sessions:openCode,observedAt:now};
+      else if(path==='/api/claude/events'||path==='/api/claude/target'){
+        const r=[...claude,old].find(r=>r.targetRef===q.get('targetRef')||r.sessionRef===q.get('sessionRef'))||a;
+        if(path.endsWith('/events'))await sleep(20);
+        d=env({...r,events:events(r),branches:[],traces:[],diagnostics:[],status:'complete',change:'snapshot',hasMore:false,deltaCursor:ref('z'),target:r,targetInfo:r});
+      }else if(path==='/api/opencode/events'){
+        const r=openCode.find(r=>r.id===q.get('id'));await sleep(20);
+        d={schemaVersion:1,backend:'opencode',source:'opencode',sessionRef:r.id,scopeRef:'main',fileEpoch:'oc-epoch',events:events(r),hasMore:false,deltaCursor:'delta',status:'complete',change:'snapshot',busy:false};
+      }else if(path==='/api/opencode/manager'){
+        const r=openCode.find(r=>r.id===q.get('id'))||oa;
+        d={schemaVersion:1,backend:'opencode',status:'complete',sessionId:r.id,title:r.title,created:1,directory:'/fixture/manager-sessions',agent:'manager-gpt',busy:false,context:{state:'unknown'},
+          target:{backend:'opencode',sessionId:r.id,witness:'a'.repeat(64)},capabilities:{send:true,refine:true,controls:true}};
+      }else if(path==='/api/claude/turns')d=env({turnFacts:null});
+      else if(path==='/api/claude/subagents')d=env({sessions:[],hasMore:false,status:'complete'});
+      else if(path==='/api/opencode/turns')d={schemaVersion:1,backend:'opencode',status:'complete',id:q.get('id'),firstAt:now-200,lastAt:now};
+      else if(path==='/api/pins')d={schemaVersion:1,pins:{}};
+      else if(path==='/api/showcase')d={schemaVersion:1,showcase:{}};
+      else if(path==='/api/tool-selection')d={epoch:'mail',revision:0,selection:null};
+      else if(path==='/api/active-session')d={sessionId:'ses_fixture',title:'CodeNomad',age_s:0,revision:1};
+      else if(path==='/oc/api/session/ses_fixture')d={data:{title:'CodeNomad',agent:'manager'}};
+      else d=env({sessions:[],status:'complete',hasMore:false});
+      if(opts.method&&opts.method!=='GET')throw Error('unexpected mutation '+path);
+      return new Response(JSON.stringify(d));
+    };
+    const mock=(owner,clock)=>`
+      window.fixture={ticks:0};addEventListener('error',e=>top.inert.errors.push(e.message));addEventListener('unhandledrejection',e=>top.inert.errors.push(String(e.reason)));
+      const inert=top.inert,store=inert.stores[${JSON.stringify(owner)}];window.fetch=(...args)=>inert.transport(...args);
+      Object.defineProperty(window,'localStorage',{value:{get length(){return store.size},key:n=>[...store.keys()][n]??null,getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)}});
+      window.BroadcastChannel=class{constructor(){inert.channels.push(this)}postMessage(data){for(const other of inert.channels)if(other!==this)queueMicrotask(()=>other.onmessage?.({data}))}close(){}};
+      ${clock?'const interval=window.setInterval;window.setInterval=(fn,ms)=>ms===1000?interval(fn,ms):0;':'window.setInterval=()=>0;'}
+    `;
+    const notify="postMessage?.({schemaVersion:1,...message}, globalThis.location?.origin || '*')";
+    if(!app.includes(notify)||!historyJS.includes('function openManagerRow(row) {'))throw Error('fixture instrumentation seam changed');
+    const frame=document.getElementById('pane');
+    frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}">`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>scripts([mock('editor',false),defaults,refineCore,refineView,ocJournal,drafts,app.replace(notify,"postMessage?.({schemaVersion:1,...message}, '*')").replace(/main\(\);\s*$/,'')+
+        '\nfixture.api={state,setBackend,wire,initializeTargetState};wire();initializeTargetState();'])+'</body>');
+    await new Promise(r=>frame.onload=r);await frames();
+    const w=frame.contentWindow,d=w.document,editor=w.fixture.api;editor.setBackend('claude');
+    const inner=d.getElementById('claude-sessions-frame');
+    inner.srcdoc=historyHTML.replace(/<link[^>]+>/g,'').replace('</head>','<style>'+css+'</style></head>').replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
+      .replace('</body>',()=>scripts([mock('viewer',true),shared,preview,order,historyJS
+        .replace('function openManagerRow(row) {','function openManagerRow(row) { top.inert.opens.push(row.id||row.uuid);')
+        .replace('function activity(now=Date.now()) {','function activity(now=Date.now()) { fixture.ticks++;')
+        .replace('const history=createClaudeHistory();','const history=createClaudeHistory();fixture.api=history;')])+'</body>');
+    await new Promise(r=>inner.onload=r);
+    const hw=inner.contentWindow,hd=hw.document,he=id=>hd.getElementById(id),api=hw.fixture.api,state=api.state;
+    const toggle=pane=>d.querySelector(`[data-pane-toggle="${pane}"]`),shown=pane=>toggle(pane).getAttribute('aria-pressed')==='true';
+    for(const pane of ['tool','sidebar','rounds','view','stars'])if(shown(pane))toggle(pane).click();await frames();
+    const seen=node=>!!node?.getClientRects().length,programsHidden=()=>!seen(hd.querySelector('main > aside'))&&!shown('sidebar');
+    const box=node=>{const r=node.getBoundingClientRect();return [r.x,r.y,r.width,r.height].map(v=>Math.round(v*100)/100);};
+    const geometry=()=>[box(d.getElementById('pane-editor')),box(inner),box(he('history')),box(he('history-topbar'))];
+    const rowGeometry=()=>['context-gauge','history-session-name','history-activity','history-new-manager','history-new-sub'].map(id=>box(he(id)));
+    const point=node=>{const a=frame.getBoundingClientRect(),b=inner.getBoundingClientRect(),c=node.getBoundingClientRect();return {x:a.left+b.left+c.left+c.width/2,y:a.top+b.top+c.top+c.height/2};};
+    const press=async node=>{node.scrollIntoView({block:'nearest'});await frames(1);const at=point(node);for(const action of ['move','press','release'])await ask('mouse',{action,...at});};
+    const name=he('history-session-name'),menu=()=>he('history-manager-family'),entries=()=>[...(menu()?.children||[])],labels=()=>entries().map(n=>n.textContent).join('|');
+    const family='Manager-Session-227|Manager-Session-227-a|Manager-Session-227-b',hasControl=()=>name.getAttribute('role')==='button'&&!!menu();
+    await until(()=>state.inventory.some(r=>r.uuid===b.uuid)&&state.managerFamilyRows?.opencode.length&&inert.familyRelease,'the existing inventories');
+    await api.browse(state.inventory.find(r=>r.uuid===b.uuid));await frames();
+    record('the shown sub-session lists its mixed-backend family in Manager order',hasControl()&&labels()===family,labels());
+    const font=node=>{const s=hw.getComputedStyle(node);return [s.fontFamily,s.fontSize,s.fontWeight,s.lineHeight,s.color].join('|');};
+    const originalNameCSS=/^#history-session-name \{[^}]+\}/m.exec(css)[0],probe=hd.createElement('span');probe.textContent=b.title;probe.style.cssText=originalNameCSS.slice(originalNameCSS.indexOf('{')+1,-1);name.after(probe);
+    const originalFont=font(probe);probe.remove();
+    record('the one name still has exact text, title and original computed font',name.textContent===b.title&&name.title===b.title&&font(name)===originalFont&&hd.querySelectorAll('#history-session-name').length===1,{font:font(name)});
+    const before=geometry(),beforeRow=rowGeometry(),reads=inert.requests.length;
+    if(hasControl())await press(name);await frames();
+    record('opening the drop-down changes no pane or top-row rectangle; Programs stays hidden',hasControl()&&menu().matches(':popover-open')&&programsHidden()&&JSON.stringify(geometry())===JSON.stringify(before)&&JSON.stringify(rowGeometry())===JSON.stringify(beforeRow));
+    record('opening the menu fetches nothing',hasControl()&&inert.requests.length===reads);
+    if(hasControl())await press(name);await frames();
+    record('the same name closes its open drop-down',hasControl()&&!menu().matches(':popover-open'));
+    if(hasControl()&&!menu().matches(':popover-open'))await press(name);
+    const keptMenu=menu(),keptButtons=entries(),ticks=hw.fixture.ticks;
+    if(hasControl()){entries()[0].focus();await sleep(3150);api.inventory();await frames();}
+    record('several real 1 s clock ticks and a list repaint keep the menu, entries, focus and open state',hasControl()&&hw.fixture.ticks>=ticks+3&&menu()===keptMenu&&menu().matches(':popover-open')&&entries().every((n,i)=>n===keptButtons[i])&&hd.activeElement===keptButtons[0],{ticks:hw.fixture.ticks-ticks});
+    if(hasControl())menu().hidePopover();
+    // Track the actual trusted click to the first frame with the chosen first page, not driver/poll round trips.
+    async function measure(row,node,path){
+      let start=null,done=false;const id=row.id||row.uuid,opens=inert.opens.length;
+      node.addEventListener('click',()=>start=performance.now(),{once:true,capture:true});
+      const painted=new Promise(resolve=>{const end=performance.now()+4000;function watch(){if(start!==null&&state.session&&(state.session.id||state.session.uuid)===id&&he('history-events').textContent.includes('conversation '+id+' · row 659')){done=true;resolve(performance.now()-start);}else if(performance.now()<end)requestAnimationFrame(watch);else resolve(null);}requestAnimationFrame(watch);});
+      await press(node);const ms=await painted;await frames();timings.push({path,to:row.title,ms,firstPageRows:he('history-events').children.length,transcriptRows:660});
+      record(path+': one choice paints the chosen page',done&&ms!==null&&state.follow&&he('history-session-name').textContent===row.title,{ms});
+      if(path==='drop-down')record('drop-down uses openManagerRow exactly once and leaves view-only',inert.opens.length===opens+1&&inert.opens.at(-1)===id&&state.viewOnly===null);
+      return ms;
+    }
+    async function choose(row){if(!hasControl()){record('drop-down: one choice paints '+row.title,false);if(row.id)await api.openOpenCode(row);else await api.browse(row);return null;}await press(name);await frames();const n=entries().find(n=>n.textContent===row.title);if(!n){record('drop-down entry exists for '+row.title,false);return null;}return measure(row,n,'drop-down');}
+    state.viewOnly='host:'+b.executionId;
+    await choose(a);await until(()=>editor.state.claudeTarget?.uuid===a.uuid,'the ordinary Claude Send / Refine target');
+    record('primary switch uses the editor target path, with Programs hidden and pane rectangles unchanged',hasControl()&&programsHidden()&&JSON.stringify(geometry())===JSON.stringify(before)&&editor.state.claudeTarget.uuid===a.uuid);
+    await choose(oa);
+    await until(()=>editor.state.ocManagerTarget?.sessionId===oa.id,'the ordinary OpenCode Send / Refine target');
+    record('sibling choice reaches the OpenCode backend and editor target, with Programs hidden and no pane reshuffle',hasControl()&&state.session?.id===oa.id&&editor.state.ocManagerTarget?.sessionId===oa.id&&programsHidden()&&JSON.stringify(geometry())===JSON.stringify(before));
+    // Compare the same b -> a transition with the actual Programs row icon. Opening/closing Programs is excluded from timing.
+    await api.browse(b);toggle('sidebar').click();await frames();
+    const programRow=[...hd.querySelectorAll('#sessions-pinned .session-item')].find(n=>n.querySelector('.name-text')?.textContent===a.title);
+    await measure(a,programRow.querySelector('.session-conversation'),'Programs row');
+    toggle('sidebar').click();await frames();
+    // The unwindowed family read was held since page load. The older primary is not in the ordinary window at all.
+    await api.openOpenCode(older);await frames();
+    record('older family initially uses only summaries already known',hasControl()&&labels()==='Manager-Session-225-a',labels());
+    inert.familyRelease();await until(()=>state.managerFamilyRows?.claude.some(r=>r.uuid===old.uuid),'the existing older-family read');await sleep(1100);await frames();
+    record('late unwindowed summaries fill the viewed older family (225-a lists 225 and 225-a)',hasControl()&&labels()==='Manager-Session-225|Manager-Session-225-a',labels());
+    await choose(old);
+    record('older-family choice switches without showing Programs',hasControl()&&state.session?.uuid===old.uuid&&programsHidden());
+    await api.browse(b);await frames();
+    record('duplicate summaries in both inventories produce just one entry per identity',hasControl()&&labels()===family&&entries().length===3,labels());
+    state.topManager=old;api.activity();
+    record('family is explicitly the shown conversation, not the sticky Programs group',hasControl()&&labels()===family);
+    for(const row of [worker,conductor]){await api.browse(row);await frames();record(row.role+' stays an exact plain name with no drop-down',name.textContent===row.title&&name.title===row.title&&!name.hasAttribute('role')&&!name.hasAttribute('tabindex')&&!menu()?.matches(':popover-open'));}
+    state.session={...a,backend:'history',storeRef:'history',key:'archived-manager'};api.activity();
+    record('archived Manager keeps its plain name and archived status, no drop-down',name.textContent===a.title&&!name.hasAttribute('role')&&!menu()?.matches(':popover-open')&&he('history-activity').textContent==='📦 Archived conversation · read-only');
+    await api.browse(solo);await frames();
+    record('an unnumbered single-member Manager uses the same identity fallback',hasControl()&&labels()===solo.title&&entries().length===1);
+    record('all transport is read-only; no source errors',inert.requests.every(r=>r.method==='GET')&&inert.errors.length===0,inert.errors);
+    window.fixtureTimings=timings;
+  }catch(e){checks.push({name:'exception',passed:false,error:String(e.stack||e)});}
+  const result={passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,timings};
+  document.getElementById('results').textContent=JSON.stringify(result,null,2);document.body.dataset.testPassed=String(result.failed===0);
+})();
+</script>

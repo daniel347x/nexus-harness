@@ -347,13 +347,13 @@
     //   id=opc-pane@renderClaudeActivity,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Desktop conversation ribbon names the viewed session beside its context pie, with event/read age and context/as-of but no activity words or background count. With nothing selected it offers newestManagerRow (Programs' own order) through the deliberate Manager-row open path (openManagerRow); its native button stays mounted through repaints. Selected status and warnings are unchanged; phone Chat stays separate.,
+    //   comment=Desktop conversation ribbon names the viewed session beside its context pie; a Manager's name opens its Programs family through openManagerRow with no pane change. Event/read age and context/as-of omit activity words and background count. With nothing selected it offers newestManagerRow through the same deliberate open path; press/focus targets stay mounted through repaints. Selected warnings are unchanged; phone Chat stays separate.,
     // ]
     function activity(now=Date.now()) {
       haltBanner(now);
       const banner=$('history-activity');if(!banner)return;
       const row=state.session,live=state.liveState ?? row?.liveState,observed=live?.activity;
-      const name=$('history-session-name');if(name){const label=row?sessionName(row):'';text(name,label);name.title=label;name.hidden=!label;}
+      const name=$('history-session-name');if(name){const label=row?sessionName(row):'';text(name,label);name.title=label;name.hidden=!label;paintManagerFamily(name,row);}
       const offered=!row && !sidebarOnly?newestManagerRow():null;
       banner.dataset.offer=String(!!offered);
       if(offered) {
@@ -1517,14 +1517,19 @@
     function isManagerRow(row) {
       return !!row && !archived(row) && (isOpenCode(row)?!row.parentId && openCodeManagerClaim(row):realRole(row)==='manager' && role(row)!=='subagent');
     }
+    function managerRows() {
+      return [...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])];
+    }
+    function compareManagerRows(a,b) {
+      const key=r=>({names:managerNames(r),created:r.createdAt,id:identityOf(r)}),compare=globalThis.opcManagerOrder?.compare;
+      return compare?compare(key(a),key(b)):(b.createdAt || 0)-(a.createdAt || 0);
+    }
     // The newest Manager by the one Manager order, chosen once per render (inventory clears it): every new
     // inventory can improve it.
     function newestManagerRow() {
       if(state.archive)return null;
       if(state.fallbackManager)return state.fallbackManager;
-      const rows=[...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])].filter(isManagerRow);
-      const key=r=>({names:managerNames(r),created:r.createdAt,id:identityOf(r)}),compare=globalThis.opcManagerOrder?.compare;
-      rows.sort((a,b)=>compare?compare(key(a),key(b)):(b.createdAt || 0)-(a.createdAt || 0));
+      const rows=managerRows().filter(isManagerRow).sort(compareManagerRows);
       return state.fallbackManager=rows[0] || null;
     }
     // One Manager's conversation opened and selected, as a deliberate click on its row does: the validated Send / Refine path.
@@ -1538,7 +1543,7 @@
     function currentManager(target) {
       const row=newestManagerRow();if(!row)return null;
       const same=r=>isOpenCode(r)?r.id===target?.sessionId:!!target?.executionId && r.executionId===target.executionId;
-      const listed=[...state.inventory,...state.oc.rows,...(state.managerFamilyRows?.claude || []),...(state.managerFamilyRows?.opencode || [])].find(same);
+      const listed=managerRows().find(same);
       return {id:isOpenCode(row)?row.id:row.executionId,backend:isOpenCode(row)?'opencode':'claude',names:managerNames(row),
         sendable:isOpenCode(row) || row.source==='host' && (!ended(row) || reconnectable(row)),targetNames:listed?managerNames(listed):null};
     }
@@ -1560,6 +1565,53 @@
       if(!selected)return false;
       const parse=globalThis.opcManagerOrder?.parse,a=parse?.(...managerNames(row)),b=parse?.(...managerNames(selected));
       return a && b?a.index===b.index:identityOf(row)===identityOf(selected);
+    }
+    let managerFamilyPressOpen=false;
+    // @beacon[
+    //   id=opc-pane@paintManagerFamily,
+    //   slice_labels=opc-pane,
+    //   kind=ast,
+    //   comment=Desktop name drop-down for the viewed Manager: Programs' sameManagerFamily with an explicit viewed row, its existing summary union deduped by identityOf and ordered by opcManagerOrder. A mounted popover changes entries only when identities or names change; every choice calls openManagerRow. No reads, pane changes or phone control.,
+    // ]
+    function paintManagerFamily(name,row) {
+      const menu=$('history-manager-family');if(!menu)return;
+      if(sidebarOnly || !isManagerRow(row)) {
+        menu.ontoggle=null;menu.hidePopover();
+        for(const attr of ['role','tabindex','aria-haspopup','aria-expanded','aria-controls'])name.removeAttribute(attr);
+        name.onclick=null;name.onkeydown=null;name.onpointerdown=null;name.onpointercancel=null;managerFamilyPressOpen=false;return;
+      }
+      const rows=[...new Map([...managerRows(),row].filter(r=>isManagerRow(r) && sameManagerFamily(r,row)).map(r=>[identityOf(r),r])).values()].sort(compareManagerRows);
+      const signature=JSON.stringify(rows.map(r=>[identityOf(r),sessionName(r)]));
+      if(menu.dataset.signature!==signature) {
+        menu.replaceChildren(...rows.map(r=>{const button=element('button',sessionName(r));button.type='button';button.setAttribute('role','menuitemradio');return button;}));
+        menu.dataset.signature=signature;
+      }
+      for(const [i,button] of [...menu.children].entries()) {
+        button.setAttribute('aria-checked',String(identityOf(rows[i])===identityOf(row)));
+        button.onclick=()=>{menu.hidePopover();name.focus();openManagerRow(rows[i]);};
+      }
+      name.setAttribute('role','button');name.setAttribute('tabindex','0');name.setAttribute('aria-haspopup','menu');name.setAttribute('aria-controls',menu.id);
+      name.setAttribute('aria-expanded',String(menu.matches(':popover-open')));
+      menu.ontoggle=()=>name.setAttribute('aria-expanded',String(menu.matches(':popover-open')));
+      // Native auto-popover light-dismiss can close it on pointerup, before this same name's click.
+      // Remember pointerdown across clock repaints so that click closes, rather than reopening it.
+      name.onpointerdown=()=>{managerFamilyPressOpen=menu.matches(':popover-open');};
+      name.onpointercancel=()=>{managerFamilyPressOpen=false;};
+      name.onclick=()=>{
+        const close=managerFamilyPressOpen || menu.matches(':popover-open');managerFamilyPressOpen=false;
+        if(close){menu.hidePopover();return;}
+        const box=name.getBoundingClientRect();menu.style.left=box.left+'px';menu.style.top=box.bottom+4+'px';
+        menu.style.maxHeight=Math.max(80,doc.documentElement.clientHeight-box.bottom-12)+'px';
+        menu.showPopover({source:name});
+        menu.style.left=Math.max(4,Math.min(box.left,doc.documentElement.clientWidth-menu.offsetWidth-4))+'px';
+        menu.querySelector('[aria-checked="true"]')?.focus();
+      };
+      name.onkeydown=event=>{if(['Enter',' ','ArrowDown','ArrowUp'].includes(event.key)){event.preventDefault();managerFamilyPressOpen=false;name.onclick();if(event.key==='ArrowUp')menu.lastElementChild?.focus();}};
+      menu.onkeydown=event=>{
+        if(!['ArrowDown','ArrowUp','Home','End'].includes(event.key))return;
+        event.preventDefault();const buttons=[...menu.children],at=buttons.indexOf(doc.activeElement);
+        buttons[event.key==='Home'?0:event.key==='End'?buttons.length-1:(at+(event.key==='ArrowDown'?1:-1)+buttons.length)%buttons.length]?.focus();
+      };
     }
     // @beacon[
     //   id=opc-pane@inTopSection,
