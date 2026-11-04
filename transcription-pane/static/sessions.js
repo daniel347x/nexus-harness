@@ -5128,7 +5128,7 @@
     //   id=opc-pane@roundsHost,
     //   slice_labels=opc-rounds,opc-pane,
     //   kind=ast,
-    //   comment=Re-hosts the one desktop rounds element only on a toggle. Settles the existing width anchor before opening by the pop-up's placement rule; a new conversation aims likewise as outline and read state arrive until touched. Same-conversation resets and jumps keep list nodes and scroll. Uses the existing desktop changed bridge and rounds updates; no phone host or new feeder.,
+    //   comment=Re-hosts the one desktop rounds element only on a toggle. Settles the existing width anchor and starts the existing outline when a new conversation's first rows arrive (History and non-Managers included); aims by the pop-up rule as outline/read state arrive until touched. Same-conversation resets and jumps keep nodes and scroll. Uses the existing changed bridge and rounds updates; no phone host or second feeder.,
     // ]
     function roundsHost() {
       const panel=$('history-rounds'),pane=$('rounds-pane');if(!panel?.setAttribute || !pane?.append)return;
@@ -5138,6 +5138,7 @@
         // A conversation chosen before its first rows arrive lands once they do. A same-conversation reset never arms this.
         if(on && state.roundsOpening && state.roundItems?.length) {
           state.roundsOpening=false;state.roundsPlace=readingPlace();
+          void historyOutline(); // the pane may have opened before any rows existed, including a History/non-Manager view
           globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();
         }
         // A newly selected conversation's read state can arrive after its outline. The existing repaint opportunity
