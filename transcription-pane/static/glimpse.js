@@ -130,7 +130,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseRender,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's one render request: newest reply wins, preserves daemon Markdown/rows/spec/notices and archives, reuses its root name and first note line in both histories (never a focused descendant's name), detects named estates and opens galleries in the lightbox. Refresh/options repeat the scope without a cache refresh; failures retain the last document. Picker names/descriptions stay authoritative for groups; missing old-card metadata loads independently through the cache-only roots route.,
+  //   comment=View's one render request: newest reply wins, preserves daemon Markdown/rows/spec/notices and archives and computes its own-node date caption once from those same rows. Reuses its root name and first note line in both histories (never a focused descendant's name), detects named estates and opens galleries in the lightbox. Refresh/options repeat the scope without a cache refresh; failures retain the last document and its size/dates. Picker metadata stays authoritative; missing old-card metadata loads independently through the cache-only roots route.,
   // ]
   async function render(selection, request = {kind: selection.kind, value: selection.value, options: requestOptions(selection.kind)}) {
     const seq = ++state.seq;
@@ -154,6 +154,7 @@ const glimpseView = (() => {
     const held = {markdown: data.markdown, bytes: data.bytes, renderedAt: data.renderedAt, request: data.request || request, label: selection.label, selection,
       rows: Array.isArray(data.rows) ? data.rows : null, spec: data.render_spec && typeof data.render_spec === 'object' ? data.render_spec : null,
       notices: Array.isArray(data.notices) ? data.notices.filter(line => typeof line === 'string' && line.trim()) : []};
+    held.dates = documentDates(held);  // held with this reply; Source/Find/image paints never walk the outline again
     held.view = selection.view || held.request.options || {};
     held.archives = held.request.options?.include_archives === true;
     held.archivesLeftOut = held.archives ? 0 : archivesLeftOut(data, held.notices);
@@ -537,9 +538,66 @@ const glimpseView = (() => {
     $('prev').disabled = $('next').disabled = !(f.regex && (state.view !== 'source' || f.count > 0));
   }
 
+  // @beacon[
+  //   id=opc-pane@glimpseDocumentDates,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Date caption from the existing daemon rows' own cache timestamps: one node's created/modified or the earliest/latest across every rendered node including heading scaffolding. Focus uses occurrence-exact rows and their preorder spine/subtree; a single root-row means the whole document, multi-focus the selected covering subtrees. No new lookup, source parsing or row reconstruction; row-less estates/old replies omit dates and missing endpoints remain unknown.,
+  // ]
+  function documentDates(held) {
+    const rows = held?.rows;
+    if (!rows?.length) return '';  // estates, raw text and an old daemon carry no dated rows
+    const focus = held.spec ? held.spec.focus : held.request?.value?.focus;
+    let shown = rows;
+    if (focus && (focus.mode === 'row' || focus.mode === 'rows')) {
+      const picks = focus.mode === 'rows' ? focus.rows : [focus];
+      if (picks?.length) {
+        const indices = picks.map(pick => rows.findIndex(row => row.uuid === pick.uuid && row.occurrence === pick.occurrence &&
+          JSON.stringify(row.ancestor_path) === JSON.stringify(pick.ancestor_path)));
+        if (indices.some(i => i < 0)) return '';  // no exact occurrence: don't date a different document
+        // The daemon deliberately treats one TOP-LEVEL row as no focus, including the other top-level roots. A
+        // mode:rows selection of top-level roots instead keeps only those roots' subtrees (materializer semantics).
+        if (!(focus.mode === 'row' && rows[indices[0]].ancestor_path.length === 0)) {
+          const keep = new Set();
+          for (const index of indices) {
+            const depth = rows[index].depth;
+            // Contiguous descendants of THIS occurrence, not every repeated uuid/path elsewhere in the outline.
+            for (let i = index; i < rows.length && (i === index || rows[i].depth > depth); i++) keep.add(i);
+            // Its actual preorder ancestor spine (nearest preceding row at each shallower depth).
+            for (let i = index - 1, above = depth; i >= 0 && above > 0; i--) {
+              if (rows[i].depth < above) { keep.add(i); above = rows[i].depth; }
+            }
+          }
+          shown = rows.filter((_row, i) => keep.has(i));
+        }
+      }
+    }
+    const known = value => typeof value === 'number' && Number.isFinite(value) && !Number.isNaN(new Date(value * 1000).getTime());
+    if (!shown.some(row => known(row.created) || known(row.modified))) return '';
+    const endpoint = (key, earliest) => {
+      if (!shown.every(row => known(row[key]))) return 'unknown';
+      const seconds = shown.reduce((at, row) => earliest ? Math.min(at, row[key]) : Math.max(at, row[key]), earliest ? Infinity : -Infinity);
+      return new Date(seconds * 1000).toLocaleString([], {year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short'});
+    };
+    const several = new Set(shown.map(row => row.uuid)).size > 1;
+    return (several ? 'Earliest created ' : 'Created ') + endpoint('created', true) + ' · ' +
+      (several ? 'Latest modified ' : 'Modified ') + endpoint('modified', false);
+  }
+
   // ---- status: what is shown, from which request, and when (the as-of line, in Options); never a stale document passed off as new
+  // @beacon[
+  //   id=opc-pane@glimpseStatus,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=View's held-document status on desktop and phone: quiet KB from held.bytes and documentDates from the reply's cache timestamps above the outline (hidden by Maximized), the request and render-completion time in Options, and existing compact/error/archive/estate notices. A failed render keeps the previous document and its size/dates labelled last successful; no second size measurement or date lookup.,
+  // ]
   function showStatus() {
     const held = state.held, asof = $('asof');
+    $('size').hidden = !held;
+    $('size').textContent = held ? (held.bytes / 1024).toFixed(1) + ' KB' : '';
+    const dates = held?.dates || '';
+    $('dates').hidden = !dates;
+    $('dates').textContent = dates;
     if (held) {
       const o = held.view || held.request.options || {};
       asof.textContent = (state.error ? 'Last successful: ' : '') + held.label + ' · Rendered at ' + clock(held.renderedAt) +
@@ -659,8 +717,8 @@ const glimpseView = (() => {
 
   // ---- ⋯ View's menu, on the header row beside maximize, so in every mode (Maximized too) every control is one tap
   // away: where to go (Recent roots, Saved views, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, find its writer, Find,
-  // Source, Copy MD, Refresh, Options). A switch (Source) and Copy MD keep the menu open to show what they did; the
-  // others close it and open their own sheet or panel.
+  // Source, Copy MD, Refresh, Options). Source closes the menu to uncover the document; Copy MD keeps it open to show
+  // its receipt. The others close it and open their own sheet or panel.
   const menuOpen = () => !$('menu').hidden;
   function paintMenu() {
     const source = state.view === 'source', outer = history?.outer?.status;
@@ -677,7 +735,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseToggleMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's ⋯ menu, dropped from the header row (kept in Maximized): Recent roots, ★ Saved views, Docks, Slice groups, Paste; then this view: Save / Save again, Where it lives, Find the conversation that wrote this (the same nodeHandle visibility), Find, Source ⇄ Rendered and Copy MD (both keep it open), Refresh, Options and standalone ☀. Outside press Escape or ⋯ close; Up/Down navigate.,
+  //   comment=View's ⋯ menu, dropped from the header row (kept in Maximized): Recent roots, ★ Saved views, Docks, Slice groups, Paste; then this view: Save / Save again, Where it lives, Find the conversation that wrote this (the same nodeHandle visibility), Find, Source ⇄ Rendered (closes to uncover the document), Copy MD (keeps its receipt open), Refresh, Options and standalone ☀. Outside press Escape or ⋯ close; Up/Down navigate.,
   // ]
   function toggleMenu(open = !menuOpen(), {focus = false} = {}) {
     if (open) {
@@ -705,7 +763,7 @@ const glimpseView = (() => {
     else if (act === 'where') { close(); void showAncestors(); }
     else if (act === 'writer') { close(); void findWriter(); }
     else if (act === 'find') { close(); openFind(true); }
-    else if (act === 'source') setView(state.view === 'source' ? 'rendered' : 'source');
+    else if (act === 'source') { close(); setView(state.view === 'source' ? 'rendered' : 'source'); }
     else if (act === 'copy') {
       const held = state.held, said = $('menu-copy-note');
       if (!held) return;
@@ -714,11 +772,17 @@ const glimpseView = (() => {
     }
     else if (act === 'refresh') { close(); void refresh(); }
   }
+  // @beacon[
+  //   id=opc-pane@glimpseWireMenu,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Wire View's one actions menu through its owning buttons: clicks on nested labels and receipt notes dispatch the button action (never source-label or copy-note). The same controls serve desktop and phone in normal and Maximized modes; sheets, outside clicks and keyboard navigation retain their owners.,
+  // ]
   function wireMenu() {
     $('menu-open').addEventListener('click', event => toggleMenu(!menuOpen(), {focus: event.detail === 0}));
     $('menu').addEventListener('click', event => {
       if (event.target === $('menu')) return void toggleMenu(false);
-      const item = event.target.closest?.('[id^="g-menu-"]');
+      const item = event.target.closest?.('button[id^="g-menu-"]');
       if (item && !item.disabled) menuAct(item.id.slice('g-menu-'.length));
     });
     // The empty View's own buttons: the same places, one tap each

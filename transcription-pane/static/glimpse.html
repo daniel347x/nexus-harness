@@ -64,6 +64,10 @@
     <!-- Outside the header, folded away only in Maximized: the compact notice with Full, errors, the daemon's notices, the
          catalog's errors and short notes. -->
     <div id="g-status" role="status" aria-live="polite">
+      <!-- Size of the one held Markdown string (held.bytes), never the mounted HTML or outline; away in Maximized. -->
+      <div id="g-size" hidden></div>
+      <!-- Own created/modified cache dates for the rendered nodes, never the pane's render-completion clock. -->
+      <div id="g-dates" hidden></div>
       <div id="g-compact" hidden><span id="g-compact-text"></span> <button id="g-full" type="button">Full</button></div>
       <!-- A handle whose note lists parcels (a named estate) shows that estate: Estate · ‹name› · N parcels, and one tap
            to the node itself (or back). -->
@@ -121,8 +125,8 @@
     </section>
     <!-- ⋯ View's menu, dropped from its button on the header row, in two parts: where to go (Recent roots, Saved views, Docks, Slice
          groups, Paste a handle or spec), then this view (where it lives, Find, Source, Copy MD, Refresh, Options). Every
-         item opens its own sheet or panel, never a fold inside a fold; Source and Copy MD keep it open to show what they
-         did. A tap outside, Escape or ⋯ again closes it. -->
+         item opens its own sheet or panel, never a fold inside a fold; Source closes it to show the document, Copy MD
+         keeps it open to show its receipt. A tap outside, Escape or ⋯ again closes it. -->
     <section id="g-menu" class="g-sheet g-pop" data-opc-no-handles hidden>
       <div class="g-sheet-panel" role="menu" aria-label="View: more">
         <button id="g-menu-roots" type="button" role="menuitem"><span class="g-menu-icon" aria-hidden="true">🕘</span><span class="g-menu-label">Recent roots</span><small>opened lately, on the phone and the desktop</small></button>
