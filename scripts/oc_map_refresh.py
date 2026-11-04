@@ -28,7 +28,8 @@ What it does, and refuses to do:
      With no sentinel available (FILE mode without --expect-symbol, or --no-probe without one): 45 s blind grace + WARNING.
   5. Exit 0 with ONE summary line: job_id · status · elapsed · files_refreshed · sentinel resolved yes/no/blind —
      the line the Conductor pastes into ConductorState.
-  6. On --timeout: exit non-zero, print the job_id and "still running detached — poll system.job.status, do not re-fire".
+   6. --timeout bounds added observer recovery, not in-flight calls or the one launch's same-key recovery.
+      On expiry, retain the job_id and "still running detached — poll system.job.status, do not re-fire".
 
 Runs on Windows (repo root as cwd) or from WSL via scripts/oc_map_refresh.sh, which sets the daemon plumbing.
 Reuses oc_common.py (the boom's Workflowy client). Observation plus exactly one launch and one probe rewrite.
@@ -47,7 +48,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from oc_common import Workflowy, note_json  # noqa: E402
-from workflowy_invocation import OutcomeUnknown, mint_invocation_id  # noqa: E402
+from workflowy_invocation import (ObservationBudget, ObservationBudgetExpired, OutcomeUnknown,
+                                  check_observation_budget, mint_invocation_id, observer_recovery_budget)  # noqa: E402
 
 TERMINAL_OK = {"completed", "completed_with_warnings"}
 TERMINAL_BAD = {"failed", "cancelled"}
@@ -114,9 +116,13 @@ def _find_job_id(obj) -> str | None:
 
 async def _adopt_running_job(wf: "Workflowy", root: str, launched_after: float) -> str | None:
     """A parser can be wrong; the job list cannot. If a CARTO_REFRESH on this root is active and was created after we
-    launched, that is our job — adopt it rather than call the launch a refusal (and never, ever launch again)."""
+    launched, that is our job — adopt it rather than call the launch a refusal. Budget expiry must escape:
+    a sent launch without an observed job is UNKNOWN, not a refusal and never permission to launch again."""
     try:
+        check_observation_budget()
         lst = _j(await wf.call("system", "job.status", {"kind": "CARTO_REFRESH", "status": "active", "limit": 10}))
+    except ObservationBudgetExpired:
+        raise
     except Exception:  # noqa: BLE001
         return None
     for row in (lst.get("detached_jobs") or []) + (lst.get("in_memory_jobs") or []):
@@ -236,18 +242,29 @@ def _exclude_probe_from_git(probe_dir: Path) -> str:
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One logical map launch with its printed invocation key and job id; lost launch answers recover that receipt and polls reconnect to the same job. Unknown launches keep the sentinel and never refire; summary-view fallback and readiness waits stay unchanged.,
+#   comment=One unbounded keyed map launch; one absolute observer budget bounds readiness/status/sentinel recovery. Expiry preserves detached job or UNKNOWN and its probe; terminal success remains success; never refire.,
 # ]
 async def main(a: argparse.Namespace) -> int:
-    """Launch once with a retained key, poll the same job through reconnects, then wait for its sentinel."""
+    """Launch/recover once without an execution cap; bound only subsequent observer recovery."""
     t0 = time.monotonic()
+    budget = ObservationBudget(t0 + a.timeout, clock=time.monotonic)
+    job_id, invocation_id, status, files = None, None, "", None
+    launch_sent = False
     probe_restore: tuple[Path, bytes | None] | None = None  # (probe, its bytes before this run) until a job is launched
     sentinel_symbol: str | None = a.expect_symbol
+    sentinel = "no" if sentinel_symbol else "blind"
+    # Keep the context around initialization and all observations, but explicitly
+    # suspend it around the semantic launch and its same-key answer recovery.
+    scope = observer_recovery_budget(budget)
+    scope.__enter__()
     try:
         async with Workflowy() as wf:
             # -- 0 · read the target: proves the handle, and yields the repo root for a FOLDER
             try:
+                budget.check()
                 note_txt = await wf.read_note_text(a.node)
+            except ObservationBudgetExpired:
+                raise
             except Exception as e:  # noqa: BLE001
                 print(f"cannot reach the daemon or read {a.node!r}: {str(e)[:200]}", file=sys.stderr)
                 return EXIT_REFUSED
@@ -290,12 +307,15 @@ async def main(a: argparse.Namespace) -> int:
                 return 0
 
             # -- 2 · launch ONCE
+            budget.check()  # an expired readiness observation must not start work
             launched_at = time.time()
             invocation_id = mint_invocation_id()
             print(f"launch invocation {invocation_id}", flush=True)
             try:
-                launch_txt = await wf.call("beacon", "map.refresh", {"node_handle": a.node, "mode": a.mode},
-                                           invocation_id=invocation_id)
+                launch_sent = True
+                with observer_recovery_budget(None):
+                    launch_txt = await wf.call("beacon", "map.refresh", {"node_handle": a.node, "mode": a.mode},
+                                               invocation_id=invocation_id)
             except OutcomeUnknown as error:
                 probe_restore = None  # it may be in use by an accepted job
                 print(f"OUTCOME UNKNOWN — invocation {invocation_id}: {error}. Check system.job.status; do NOT re-fire.",
@@ -311,11 +331,13 @@ async def main(a: argparse.Namespace) -> int:
             job_id = _find_job_id(launch) if launch.get("success") is not False else None
             if not job_id:
                 # the reply may be a shape we do not parse: the job list is the authority, not our parser
+                budget.check()
                 job_id = await _adopt_running_job(wf, a.node.split("-")[0].strip("[]"), launched_at)
                 if job_id:
                     print(f"launch reply not parsed as a job record; ADOPTED the active job {job_id} on this root (reply head: "
                           f"{(launch_txt or '')[:160]!r})")
             if not job_id:
+                budget.check()
                 print(f"REFUSED — {_err_text(launch)}", file=sys.stderr)
                 print(f"  raw reply: {(launch_txt or '')[:400]!r}", file=sys.stderr)
                 print("Not retrying. cooldown_active → wait retry_after, then launch once by hand · overlap_conflict → another job "
@@ -329,11 +351,7 @@ async def main(a: argparse.Namespace) -> int:
             status, rec = "", {}
             summary_view = True
             while True:
-                if time.monotonic() - t0 > a.timeout:
-                    print(f"TIMEOUT after {_elapsed(t0)} — job {job_id} is still running detached (last status {status or '?'}). "
-                          f"Poll system(verb='job.status', params={{'job_id': '{job_id}'}}); do NOT re-fire.", file=sys.stderr)
-                    return EXIT_TIMEOUT
-                await asyncio.sleep(a.poll)
+                await budget.sleep(a.poll, sleep=asyncio.sleep)
                 params = {"job_id": job_id, **({"view": "summary"} if summary_view else {})}
                 rec = _j(await wf.call("system", "job.status", params))
                 error = rec.get("error")
@@ -341,6 +359,7 @@ async def main(a: argparse.Namespace) -> int:
                         and error.get("code") == "forbidden_parameter" and "view" in str(error.get("message", ""))):
                     print("Older daemon rejects view; polling its default job status for the rest of this run.")
                     summary_view = False
+                    budget.check()
                     rec = _j(await wf.call("system", "job.status", {"job_id": job_id}))
                 status = str(rec.get("status") or "").lower()
                 prog = rec.get("progress") or {}
@@ -361,28 +380,39 @@ async def main(a: argparse.Namespace) -> int:
 
             # -- 4 · trailing cache refresh
             if not sentinel_symbol:
-                await asyncio.sleep(BLIND_GRACE_S)
+                await budget.sleep(BLIND_GRACE_S, sleep=asyncio.sleep)
                 print(f"WARNING: blind wait (no sentinel) — {BLIND_GRACE_S}s grace after terminal; the slice view may lag a few seconds")
                 sentinel = "blind"
             else:
                 sentinel = "no"
                 while True:
+                    budget.check()
                     r = _j(await wf.call("beacon", "resolve", {"source_handle": sentinel_symbol}))
                     if int(r.get("match_count") or 0) >= 1:
                         sentinel = "yes"
                         break
-                    if time.monotonic() - t0 > a.timeout:
-                        print(f"WARNING: sentinel {sentinel_symbol!r} did not resolve within {a.timeout}s — a stale cache is not a "
-                              f"failed refresh; the job completed. Continue, and check the cache later.")
-                        break
                     print(f"  {_elapsed(t0):>7} · waiting for cache — {sentinel_symbol} not yet resolvable")
-                    await asyncio.sleep(SENTINEL_POLL_S)
+                    await budget.sleep(SENTINEL_POLL_S, sleep=asyncio.sleep)
 
-        # -- 5 · the one line
-        print(f"{job_id} · invocation {invocation_id} · {status} · {_elapsed(t0)} · files_refreshed={files if files is not None else '?'} · sentinel resolved {sentinel}"
-              + (f" ({sentinel_symbol})" if sentinel == "yes" else ""))
-        return 0
+    except ObservationBudgetExpired:
+        if status in TERMINAL_OK:
+            print(f"WARNING: {'sentinel ' + repr(sentinel_symbol) if sentinel_symbol else 'blind cache grace'} did not "
+                  f"finish within {a.timeout}s — a stale cache is not a failed refresh; the job completed. "
+                  "Continue, and check the cache later.")
+        elif job_id:
+            print(f"TIMEOUT after {_elapsed(t0)} — job {job_id} is still running detached (last status {status or '?'}). "
+                  f"Poll system(verb='job.status', params={{'job_id': '{job_id}'}}); do NOT re-fire.", file=sys.stderr)
+            return EXIT_TIMEOUT
+        elif launch_sent:
+            probe_restore = None
+            print(f"OUTCOME UNKNOWN — invocation {invocation_id}: a launch was sent; its job was not observed before "
+                  "the cap; poll system.job.status; do NOT re-fire.", file=sys.stderr)
+            return EXIT_TIMEOUT
+        else:
+            print(f"TIMEOUT after {_elapsed(t0)} before launch — no launch occurred.", file=sys.stderr)
+            return EXIT_TIMEOUT
     finally:
+        scope.__exit__(None, None, None)
         if probe_restore is not None:  # nothing was launched: leave the probe exactly as this run found it
             path, before = probe_restore
             try:
@@ -393,6 +423,11 @@ async def main(a: argparse.Namespace) -> int:
                 print(f"probe put back as it was: {path.name} (no job was launched)")
             except OSError as e:
                 print(f"WARNING: could not put the probe {path} back: {e} — the next refresh rewrites it anyway", file=sys.stderr)
+
+    # -- 5 · the one line (also after a successful job's cache-observation expiry)
+    print(f"{job_id} · invocation {invocation_id} · {status} · {_elapsed(t0)} · files_refreshed={files if files is not None else '?'} · sentinel resolved {sentinel}"
+          + (f" ({sentinel_symbol})" if sentinel == "yes" else ""))
+    return 0
 
 
 def parse() -> argparse.Namespace:

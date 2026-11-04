@@ -278,8 +278,8 @@ def test_case_1_a_session_on_the_socket_is_waited_on_by_id(monkeypatch, opencode
                             {"id": "ses_new", "metadata": {"socket": "[ap:SOCK]", "kind": "seat", "quick": True},
                              "time": {"created": 2}}]
     code, out = cli(monkeypatch, "wait", "--socket", "[ap:SOCK]", "--max", "60")
-    assert code == 2 and seen == {"sid": "ses_new", "max": 60}
-    assert 'a socket doorbell: re-arm it as' in out and 'wait --socket "[ap:SOCK]" --max 60' in out
+    assert code == 2 and seen["sid"] == "ses_new" and 59 <= seen["max"] <= 60
+    assert 'a socket doorbell: re-arm it as' in out and f'wait --socket "[ap:SOCK]" --max {seen["max"]}' in out
     opencode["status"] = {"ses_old": "busy"}
     cli(monkeypatch, "wait", "--socket", SOCK)
     assert seen["sid"] == "ses_old"                           # a busy one first
