@@ -339,10 +339,12 @@
       g('menu').querySelector('.g-menu-sep').previousElementSibling===g('menu-paste')&&!d.querySelector('#g-menu-controls')&&
       menuItems().every(b=>b.getBoundingClientRect().height>=44)&&menuPanel.top>=g('hist-nav').getBoundingClientRect().bottom&&menuPanel.bottom<=w.innerHeight+1&&
       menuPanel.right<=w.innerWidth+1&&noSideways());
-    g('menu-source').click();await sleep(20);
-    check('Source from the menu: the document shows its source, the menu stays open and now offers Rendered',api.state.view==='source'&&!g('menu').hidden&&
+    g('menu-source-label').click();await sleep(20);
+    check('Source from the menu label: the document shows its source, the covering menu closes and now offers Rendered',api.state.view==='source'&&g('menu').hidden&&
+      g('doc').querySelector('pre.glimpse-md-preview-plain')?.textContent===api.state.held.markdown&&
       g('menu-source-label').textContent==='Rendered'&&g('menu-source').getAttribute('aria-checked')==='true');
-    g('menu-source').click();await sleep(20);
+    g('menu-open').click();g('menu-source-note').click();await sleep(20);
+    g('menu-open').click();
     let copied=null;Object.defineProperty(w.navigator,'clipboard',{configurable:true,value:{writeText:async t=>{copied=t;}}});
     g('menu-copy').click();await sleep(20);
     check('Copy MD from the menu: the whole held Markdown copied, the menu says so and stays open',api.state.view==='rendered'&&copied===api.state.held.markdown&&

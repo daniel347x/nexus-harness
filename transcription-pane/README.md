@@ -3253,7 +3253,12 @@ opens it on its own, and on the phone it is `/m`'s **View** tab (below).
 - **Source ⇄ Rendered**, **Find** (⋯: a bar under the header row, kept in Maximized; the dock's grammar: words, "quoted
   phrases", `*`/`?` globs; ‹ › wrap; Enter / Shift+Enter; typing switches to Source; **Done** or Escape clears it and goes
   back to Rendered when Find had shown Source), **Copy MD** (the whole Markdown as returned, whatever is mounted) and
-  **Refresh** (the same request again) never touch Workflowy's cache.
+  **Refresh** (the same request again) never touch Workflowy's cache. Source ⇄ Rendered closes the menu so the changed
+  document is visible; Copy MD keeps its receipt open. Labels and the smaller notes are part of each button's target.
+- **Size:** a quiet KB line above the outline on desktop and phone shows `held.bytes`, the UTF-8 size of the one returned
+  Markdown string (1 KB = 1024 bytes), even when only part is mounted; Maximized hides it. Created/modified dates are not
+  shown: the daemon's outline rows describe the whole document even with a focused render, and estates return Markdown
+  without rows. Exact rendered-set timestamps are still missing from those existing replies; render completion is not node age.
 - The as-of line (in Options) names the document and says *Rendered at ‹time› · daemon cache snapshot*
   with the applied options and its size: the render time, not the cache's age. The daemon's status lines
   for the document (an archived node, a corrected handle) show above the document; its archives-left-out footer
@@ -5232,9 +5237,13 @@ hover cursor, re-renders and pruning, the three Open-in-View routes, and an 8 Mi
   as Markdown (a heading at the note's size, a kept line break, a list, a link left to the browser that never picks the
   card, a selection holding the tap, a plain tap still picking it, the exact text without the renderer); maximize keeping
   only ‹ › and the document and asking the page around for the whole screen, and the same button restoring; ⋯ on that
-  kept row (its menu under the row, inside the frame, thumb-sized items; Source and Copy MD keeping it open; Escape and a
+  kept row (its menu under the row, inside the frame, thumb-sized items; Source closing it, Copy MD keeping its receipt open; Escape and a
   tap outside closing it; Recent roots dropped under the kept row; Controls leaving Maximized with the Controls open);
 - **layout:** 390 px (three rows, no sideways page) and glare.
+
+`view-size-source` loads the actual shared View host as phone and desktop frames: held-byte KB size in normal mode and
+hidden in Maximized, replacement/empty/failed renders, and clicks on Source/Rendered labels and notes visibly changing
+the document without a request. Copy MD's note copies the exact source and keeps its receipt open.
 
 `view-history.test.cjs` pins its handle identity, entry names, position cleaning, Recent-roots keys, depth badges and
 card times; `glimpse-view.test.cjs` the visits, saves, re-opens, picks, notes, a pane server from before the list and the

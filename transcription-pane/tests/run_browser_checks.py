@@ -27,7 +27,7 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
           'refine-and-send', 'rounds-pill', 'rounds-map', 'rounds-pane', 'round-reads', 'rounds-list', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'item-stars-hold', 'item-stars-wheel', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'reply-send-hosts', 'reply-send-activity', 'message-in-view', 'conversation-notes', 'conversation-width',
-          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation')
+          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'view-size-source')
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.

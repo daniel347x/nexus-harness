@@ -1,0 +1,78 @@
+<!doctype html><meta charset="utf-8"><title>View size and visible Source — shared actual desktop and phone host, inert transport</title>
+<style>body{margin:0}iframe{height:844px;border:0;display:block}pre{white-space:pre-wrap}</style>
+<iframe id="m-glimpse-frame" style="width:390px" title="Phone View"></iframe>
+<iframe id="desktop-view-frame" style="width:960px" title="Desktop View"></iframe><pre id="results">running…</pre>
+<script>
+// Both devices use static/glimpse.html and its actual shared NEXUS renderer. Only transport, storage and clipboard
+// are inert. In particular, clicks hit the menu's label/note descendants, not just the button (the original bug).
+(async()=>{
+  const checks=[],check=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const until=async(fn,what)=>{for(let n=0;n<600;n++){if(fn())return;await sleep(5);}throw new Error(what+' did not settle');};
+  const markdown='# Report · café 🧭\n\n**Today**, not three days ago.\n\n`source <tag>`\n';
+  const fx=window.viewSizeSource={markdown,bytes:15360,fail:false,requests:[],copies:[],errors:[],max:[]};
+  window.opcViewMaximized=on=>fx.max.push(on);
+  const mock=`
+    const fx=parent.viewSizeSource;
+    addEventListener('error',e=>fx.errors.push(String(e.message||e.target?.src||'resource error')));
+    addEventListener('unhandledrejection',e=>fx.errors.push(String(e.reason?.message||e.reason)));
+    Object.defineProperty(window,'localStorage',{configurable:true,value:{getItem:()=>null,setItem:()=>{},removeItem:()=>{}}});
+    Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async text=>fx.copies.push(text)}});
+    const realFetch=window.fetch.bind(window),json=(status,body)=>new Response(JSON.stringify(body),{status});
+    window.fetch=async(url,options={})=>{
+      const p=new URL(String(url),parent.location.href).pathname;
+      if(p.startsWith('/nexus-md/'))return realFetch(url,options);
+      fx.requests.push(p);
+      if(p==='/api/glimpse/catalog')return json(200,{docks:[],groups:[],errors:[]});
+      if(p.startsWith('/api/marks/')||p==='/api/view/roots')return json(404,{status:'missing'});
+      if(p==='/api/glimpse/render')return fx.fail?json(502,{error:'fixture read failed'}):json(200,{
+        markdown:fx.markdown,bytes:fx.bytes,renderedAt:'2026-11-04T22:00:00Z',request:JSON.parse(options.body)});
+      throw new Error('No real transport permitted: '+url);
+    };`;
+  try{
+    const html=await(await fetch('../static/glimpse.html')).text(),safe=s=>s.replace(/<\/script/gi,'<\\/script');
+    const page=html.replace('<script>',()=>'<script>'+safe(mock)+'<\/script>\n<script>')
+      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+    for(const [device,id] of [['phone','m-glimpse-frame'],['desktop','desktop-view-frame']]){
+      fx.bytes=15360;fx.markdown=markdown;fx.fail=false;
+      const frame=document.getElementById(id),loaded=new Promise(r=>frame.onload=r);frame.srcdoc=page;await loaded;
+      const w=frame.contentWindow,d=w.document,g=id=>d.getElementById('g-'+id),api=w.opcGlimpseView;
+      await until(()=>api?.state.catalog,device+' catalog');
+      const visible=n=>!!n&&w.getComputedStyle(n).display!=='none'&&n.getClientRects().length>0;
+      const size=()=>g('size'),caption=()=>size()?.textContent||'';
+      check(device+': size absent until there is a held document',!visible(size()));
+      await api.openHandle('[ap:REPORT]');
+      check(device+': actual shared host identifies its device',d.documentElement.dataset.viewEmbed===device);
+      check(device+': unobtrusive KB size visible near the top in normal mode',visible(size())&&caption()==='15.0 KB'&&
+        size().getBoundingClientRect().bottom<=g('scroll').getBoundingClientRect().top&&parseFloat(w.getComputedStyle(size()).fontSize)<=14);
+      check(device+': size comes only from held.bytes, not a second Markdown measurement',api.state.held.bytes===15360&&caption()==='15.0 KB'&&new TextEncoder().encode(markdown).length!==15360);
+      const reads=fx.requests.length;
+      g('menu-open').click();g('menu-source-label').click();
+      check(device+': clicking the Source LABEL switches to exact raw Markdown',api.state.view==='source'&&g('doc').querySelector('pre.glimpse-md-preview-plain')?.textContent===markdown);
+      check(device+': Source closes the covering menu so its result is visible immediately',g('menu').hidden&&visible(g('doc'))&&g('menu-open').getAttribute('aria-expanded')==='false');
+      // Reset after a failed base check, so Rendered's note and Copy's note are independently exercised too.
+      api.toggleMenu(false);api.setView('source');g('menu-open').click();g('menu-source-note').click();
+      check(device+': clicking the Rendered NOTE switches back and uncovers the rendered heading',api.state.view==='rendered'&&g('menu').hidden&&g('doc').querySelector('h1')?.textContent==='Report · café 🧭');
+      api.toggleMenu(false);api.setView('rendered');g('menu-open').click();g('menu-copy-note').click();await sleep(10);
+      check(device+': clicking Copy MD NOTE copies exact held source and keeps its receipt open',fx.copies.at(-1)===markdown&&!g('menu').hidden&&/Copied/.test(g('menu-copy-note').textContent));
+      api.toggleMenu(false);
+      check(device+': Source, Rendered and Copy make no request or size change',fx.requests.length===reads&&caption()==='15.0 KB');
+      g('max').click();
+      check(device+': Maximized hides the size completely',d.documentElement.dataset.viewMax==='true'&&!visible(size()));
+      g('menu-open').click();g('menu-source-label').click();
+      check(device+': Source is visible in Maximized too, not under its menu',api.state.view==='source'&&g('menu').hidden&&g('doc').querySelector('pre.glimpse-md-preview-plain')?.textContent===markdown&&!visible(size()));
+      api.toggleMenu(false);api.setView('rendered');g('max').click();
+      check(device+': restore shows the unchanged size again',visible(size())&&caption()==='15.0 KB');
+      fx.bytes=2048;await api.refresh();
+      check(device+': a new reply replaces the held size',visible(size())&&caption()==='2.0 KB');
+      fx.fail=true;await api.refresh();
+      check(device+': a failed render retains the successful document AND its size, visibly labelled',caption()==='2.0 KB'&&api.state.held.markdown===markdown&&visible(g('error'))&&/last successful/.test(g('error').textContent));
+      fx.fail=false;fx.bytes=0;fx.markdown='';await api.refresh();
+      check(device+': a successfully rendered empty string is visibly zero KB, not missing',visible(size())&&caption()==='0.0 KB');
+    }
+    check('phone maximize uses the existing parent bridge',fx.max.includes(true)&&fx.max.includes(false));
+    check('no real routes, no extra date/cache lookup and no script errors',!fx.errors.length&&fx.requests.every(p=>['/api/glimpse/catalog','/api/glimpse/render','/api/marks/view-roots','/api/marks/view-saved'].includes(p)));
+  }catch(e){check('fixture exception: '+e.message,false);}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);
+  document.documentElement.dataset.testPassed=String(checks.every(c=>c.passed));
+})();
+</script>

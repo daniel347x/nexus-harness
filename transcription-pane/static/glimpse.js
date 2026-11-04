@@ -538,8 +538,16 @@ const glimpseView = (() => {
   }
 
   // ---- status: what is shown, from which request, and when (the as-of line, in Options); never a stale document passed off as new
+  // @beacon[
+  //   id=opc-pane@glimpseStatus,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=View's held-document status on desktop and phone: a quiet KB line from held.bytes above the outline (hidden by Maximized), the request and render-completion time in Options, and existing compact/error/archive/estate notices. A failed render keeps the previous document and its size labelled last successful; no second size measurement or date lookup.,
+  // ]
   function showStatus() {
     const held = state.held, asof = $('asof');
+    $('size').hidden = !held;
+    $('size').textContent = held ? (held.bytes / 1024).toFixed(1) + ' KB' : '';
     if (held) {
       const o = held.view || held.request.options || {};
       asof.textContent = (state.error ? 'Last successful: ' : '') + held.label + ' · Rendered at ' + clock(held.renderedAt) +
@@ -659,8 +667,8 @@ const glimpseView = (() => {
 
   // ---- ⋯ View's menu, on the header row beside maximize, so in every mode (Maximized too) every control is one tap
   // away: where to go (Recent roots, Saved views, Docks, Slice groups, Paste a handle or spec), then this view (where it lives, find its writer, Find,
-  // Source, Copy MD, Refresh, Options). A switch (Source) and Copy MD keep the menu open to show what they did; the
-  // others close it and open their own sheet or panel.
+  // Source, Copy MD, Refresh, Options). Source closes the menu to uncover the document; Copy MD keeps it open to show
+  // its receipt. The others close it and open their own sheet or panel.
   const menuOpen = () => !$('menu').hidden;
   function paintMenu() {
     const source = state.view === 'source', outer = history?.outer?.status;
@@ -677,7 +685,7 @@ const glimpseView = (() => {
   //   id=opc-pane@glimpseToggleMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=View's ⋯ menu, dropped from the header row (kept in Maximized): Recent roots, ★ Saved views, Docks, Slice groups, Paste; then this view: Save / Save again, Where it lives, Find the conversation that wrote this (the same nodeHandle visibility), Find, Source ⇄ Rendered and Copy MD (both keep it open), Refresh, Options and standalone ☀. Outside press Escape or ⋯ close; Up/Down navigate.,
+  //   comment=View's ⋯ menu, dropped from the header row (kept in Maximized): Recent roots, ★ Saved views, Docks, Slice groups, Paste; then this view: Save / Save again, Where it lives, Find the conversation that wrote this (the same nodeHandle visibility), Find, Source ⇄ Rendered (closes to uncover the document), Copy MD (keeps its receipt open), Refresh, Options and standalone ☀. Outside press Escape or ⋯ close; Up/Down navigate.,
   // ]
   function toggleMenu(open = !menuOpen(), {focus = false} = {}) {
     if (open) {
@@ -705,7 +713,7 @@ const glimpseView = (() => {
     else if (act === 'where') { close(); void showAncestors(); }
     else if (act === 'writer') { close(); void findWriter(); }
     else if (act === 'find') { close(); openFind(true); }
-    else if (act === 'source') setView(state.view === 'source' ? 'rendered' : 'source');
+    else if (act === 'source') { close(); setView(state.view === 'source' ? 'rendered' : 'source'); }
     else if (act === 'copy') {
       const held = state.held, said = $('menu-copy-note');
       if (!held) return;
@@ -714,11 +722,17 @@ const glimpseView = (() => {
     }
     else if (act === 'refresh') { close(); void refresh(); }
   }
+  // @beacon[
+  //   id=opc-pane@glimpseWireMenu,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Wire View's one actions menu through its owning buttons: clicks on nested labels and receipt notes dispatch the button action (never source-label or copy-note). The same controls serve desktop and phone in normal and Maximized modes; sheets, outside clicks and keyboard navigation retain their owners.,
+  // ]
   function wireMenu() {
     $('menu-open').addEventListener('click', event => toggleMenu(!menuOpen(), {focus: event.detail === 0}));
     $('menu').addEventListener('click', event => {
       if (event.target === $('menu')) return void toggleMenu(false);
-      const item = event.target.closest?.('[id^="g-menu-"]');
+      const item = event.target.closest?.('button[id^="g-menu-"]');
       if (item && !item.disabled) menuAct(item.id.slice('g-menu-'.length));
     });
     // The empty View's own buttons: the same places, one tap each
