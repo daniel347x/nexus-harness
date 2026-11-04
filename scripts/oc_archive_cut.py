@@ -23,7 +23,7 @@ import time
 import oc_history_settings
 from oc_view import Workflowy, extract_yaml_block
 from oc_archive_inventory import (HANDLE_RE, HandleIndex, decode_cut_state, decode_record,
-                                  handle_tokens, inventory_row, parent_cycles, subtree_ids, target_field)
+                                  handle_tokens, inventory_row, parent_cycles, scope_entry_handles, subtree_ids, target_field)
 from oc_archive_inventory import inventory_from_snapshot
 from oc_archive_inventory import DOCK_TAGS, InventoryIncomplete, history_locator_references, inventory_from_scry, is_keep_history
 from oc_archive_inventory import unix_time as timestamp
@@ -446,7 +446,7 @@ def close_evidence(rows, index, members, root_id=None):
 #   id=oc-archive-cut@plan_cut,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Plans maximal closed subtrees using the shared row-local fixture rules handle and wrapper diagnostics live scope topology hard keeps locator-only history and local close lineages; placement fixtures stay connective.,
+#   comment=Plans maximal closed subtrees with shared fixtures and scope roles; unresolved tokens never select a primary and newly recognized terminal primaries never soften old terminal ancestors through topology anchors.,
 # ]
 def plan_cut(root, rows, interface, state, finished=False):
     """Pure row planner: hard subtree keeps win; connective keeps expose siblings.
@@ -457,6 +457,8 @@ def plan_cut(root, rows, interface, state, finished=False):
     missing note/state evidence the affected candidate is retained and reported.
     --finished ignores frozen scope/writer rows, not fixtures or explicit keeps.
     Fixture reasons/extents are shared unchanged with the current-ancestry recheck.
+    Scope roles are also shared: unresolved tokens never select the primary;
+    newly recognized primaries stay terminal and never soften another old keep.
     """
     root = inventory_row(root)
     all_rows = [inventory_row(r, i) for i, r in enumerate(rows)]
@@ -545,16 +547,10 @@ def plan_cut(root, rows, interface, state, finished=False):
     if not finished:
         primaries = []
         for entry in entries or []:
-            tokens = handle_tokens(entry, index.ap)
-            resolved = resolve_targets(entry, "active_scope")
-            primary_ids = index.candidates(tokens[0]) if tokens else []
-            primaries.extend(primary_ids)
-            explicit = set()
-            if isinstance(entry, str):
-                for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", entry):
-                    for token in handle_tokens(wrapper[1], index.ap):
-                        explicit.update(index.candidates(token))
-            scope_rows.append({"raw": entry, "primary_ids": primary_ids, "ids": resolved, "explicit_subtree_ids": sorted(explicit), "classifications": []})
+            scope = scope_entry_handles(entry, index)
+            scope["ids"] = resolve_targets(entry, "active_scope")  # all diagnostics remain visible
+            primaries.extend(scope["anchor_primary_ids"])
+            scope_rows.append(scope)
         anchors = set(primaries) | set(finals)
         for entry in scope_rows:
             for identifier in entry["ids"]:
@@ -564,6 +560,8 @@ def plan_cut(root, rows, interface, state, finished=False):
                     reason, extent = "active_scope_explicit", "subtree"
                 elif identifier not in entry["primary_ids"]:
                     reason, extent = "active_scope_support", "connective"
+                elif identifier in entry["terminal_primary_ids"]:
+                    reason, extent = "active_scope_terminal", "subtree"
                 elif identifier == root_id or row.get("is_dock") or enclosing:
                     reason, extent = "active_scope_enclosing", "connective"
                 else:
@@ -864,7 +862,7 @@ async def read_program(wf, program, *, read_route="file", scry_dir=None, keep_sc
 #   id=oc-archive-cut@read_move_evidence,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Proves one frozen move unchanged using shared fixture and handle rules locator-only history hard keeps scopes and writers; unresolved new identifiers warn without becoming keeps and one run owner cleans each raw read and exact keystone.,
+#   comment=Proves one frozen move using shared fixture and monotone scope roles; unresolved tokens never select a primary and newly recognized terminal primaries keep ancestors without weakening the existing conservative recheck.,
 # ]
 @with_scry_artifacts
 async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, keep_scry=False):
@@ -888,6 +886,8 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
     fixtures alone never keep their descendants.
     Handle diagnostics may use frozen identities outside the factual projection,
     never as current keep evidence; unresolved new tokens warn, not invent keeps.
+    The shared scope helper selects the first real primary; unresolved tokens
+    never demote it and newly recognized terminal primaries keep their subtrees.
     """
     started, artifacts = time.perf_counter(), _SCRY_ARTIFACTS.get()
     initial_bytes = artifacts.scry_bytes
@@ -1030,14 +1030,16 @@ async def read_move_evidence(wf, root, entry, *, finished=False, scry_dir=None, 
             members = {i:set(subtree_ids(i,children)) for i in ids}
             _,finals = close_evidence(rows,index,members)
             for scope in entries or []:
-                tokens = handle_tokens(scope,index.ap)
-                primary = set(index.candidates(tokens[0])) if tokens else set()
+                roles = scope_entry_handles(scope, index)
+                primary = set(roles["primary_ids"])
                 scope_ids = targets(scope)
                 if scope_ids & ids:
                     return kept("active_scope")
-                explicit = {i for w in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)",scope) for i in targets(w[1])} if isinstance(scope,str) else set()
+                explicit = set(roles["explicit_subtree_ids"])
                 if explicit & ancestors:
                     return kept("active_scope_explicit")
+                if set(roles["terminal_primary_ids"]) & ancestors:
+                    return kept("active_scope_terminal")
                 for target in primary & ancestors:
                     if target != program and not local[target].get("is_dock") and not set(finals) & ids:
                         return kept("active_scope_ancestor_not_proven_connective")

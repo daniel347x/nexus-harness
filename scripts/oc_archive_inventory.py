@@ -70,7 +70,13 @@ def target_field(key):
         r"(?:(?:explicit|declared|write|target)_)*(?:target|region)s?(?:_(?:handles?|ids?|uuids?|nodes?|scopes?))?", key) is not None
 
 
-def handle_tokens(value, known_cores=()):
+# @beacon[
+#   id=oc-archive-cut@handle_tokens,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=Tokenizes handle-valued fields with diagnostic continuations; tokens that resolve to nothing never select a scope primary; the shared scope helper uses pre-widening admission only to preserve old terminal keeps.,
+# ]
+def handle_tokens(value, known_cores=(), *, include_diagnostics=True):
     """Tokens in a handle-valued field, never a whole state's arbitrary prose.
 
     Bare entry-leading atoms use the shared >=3-base36 grammar (case-insensitive).
@@ -79,11 +85,15 @@ def handle_tokens(value, known_cores=()):
     continuations are returned for diagnostics, not silently dropped. A compact
     uppercase handle list also admits short cores; ordinary description words
     after a handle are not mined into new targets. Wrappers use this same grammar.
+    Tokens that resolve to nothing never select the primary: scope_entry_handles
+    owns that decision. include_diagnostics=False reproduces ccdbc59 admission
+    solely to identify newly recognized primaries, not to drop their warnings.
     """
     if isinstance(value, dict):
-        return [h for k in ("handle", "handles", "node_handle", "node") if k in value for h in handle_tokens(value[k], known_cores)]
+        return [h for k in ("handle", "handles", "node_handle", "node") if k in value
+                for h in handle_tokens(value[k], known_cores, include_diagnostics=include_diagnostics)]
     if isinstance(value, (list, tuple)):
-        return [h for v in value for h in handle_tokens(v, known_cores)]
+        return [h for v in value for h in handle_tokens(v, known_cores, include_diagnostics=include_diagnostics)]
     if not isinstance(value, str):
         return []  # source-aware YAML decoding restores numeric handle spellings
     found = [(m.start(), m.group()) for m in HANDLE_RE.finditer(value)]
@@ -98,8 +108,9 @@ def handle_tokens(value, known_cores=()):
         # not identifiers; a wholly compact uppercase list can name short cores.
         text = token.group()
         if (text.upper() in known_cores or
-                len(text) >= 6 and re.search(r"[a-z]", text, re.I) and (text.isupper() or re.search(r"\d", text)) or
-                compact and text.isupper()):
+                len(text) >= 6 and re.search(r"[a-z]", text, re.I) and
+                (re.search(r"\d", text) or include_diagnostics and text.isupper()) or
+                include_diagnostics and compact and text.isupper()):
             found.append((token.start(), text))
     for segment in re.finditer(r"(?:^|[,;])\s*(?:subtree\(\s*)?([a-z0-9]{3,})(?=$|[\s,)])", value, re.I):
         # A later prose clause ('; Purpose [ap:...]') is not a bare handle.
@@ -107,7 +118,7 @@ def handle_tokens(value, known_cores=()):
         # case-insensitive just like the shared normalizer.
         if segment.start() == 0 or segment[1] == segment[1].upper():
             found.append((segment.start(1), segment[1]))
-    for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", value):
+    for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", value) if include_diagnostics else ():
         # Recurse only into the designated handle-valued wrapper, not prose.
         for token in handle_tokens(wrapper[1], known_cores):
             found.append((wrapper.start(1) + wrapper[1].index(token), token))
@@ -146,6 +157,39 @@ class HandleIndex:
         if warnings is not None:
             warnings.append(f"{context}: {handle} " + ("ambiguous: " + ", ".join(matches) if matches else "not found (outside the inventory or a typo)"))
         return None
+
+
+# @beacon[
+#   id=oc-archive-cut@scope_entry_handles,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The planner and recheck's one scope-role owner: first real match is primary; unresolved diagnostics never select or demote; newly recognized primaries are terminal keeps and never inner anchors that soften an old terminal.,
+# ]
+def scope_entry_handles(value, index):
+    """Resolve scope roles monotonically, separate from lexical diagnostics.
+
+    The first token naming any real candidate is primary (ambiguity retains every
+    candidate, never picks a collision). ccdbc59's first-token admission identifies
+    its old primary; any newly recognized primary is a forced terminal subtree
+    keep and cannot make another primary enclosing. Both readers consume these
+    same terminal/anchor obligations. With no real match all role sets are empty.
+    """
+    tokens = list(dict.fromkeys(handle_tokens(value, index.ap)))
+    matches = [index.candidates(token) for token in tokens]
+    primary = next((ids for ids in matches if ids), [])
+    legacy_tokens = handle_tokens(value, index.ap, include_diagnostics=False)
+    legacy_primary = index.candidates(legacy_tokens[0]) if legacy_tokens else []
+    terminal = set(primary) - set(legacy_primary)
+    explicit = set()
+    if isinstance(value, str):
+        for wrapper in re.finditer(r"\bsubtree\(\s*([^()]+?)\s*\)", value):
+            for token in handle_tokens(wrapper[1], index.ap):
+                explicit.update(index.candidates(token))
+    return {"raw": value, "primary_ids": primary,
+            "anchor_primary_ids": [i for i in primary if i not in terminal],
+            "terminal_primary_ids": sorted(terminal),
+            "ids": list(dict.fromkeys(i for ids in matches for i in ids)),
+            "explicit_subtree_ids": sorted(explicit), "classifications": []}
 
 
 def decode_record(note, key):

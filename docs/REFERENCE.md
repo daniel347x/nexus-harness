@@ -278,8 +278,11 @@ before an AP is identity; a mid-title citation is not. Backtick and tilde Markdo
 evidence; genuine YAML-fenced own records still do.
 
 Live scopes use the largest numeric `active_scopes_<digits>` suffix over the unsuffixed/smaller keys. The first
-handle is primary, later handles supports. An unmarked enclosing primary, program root or global/local Dock is
-connective; a terminal primary is a subtree keep. `subtree(<handle>)` explicitly covers that target. Hard keeps
+token naming a real node is primary; later resolving handles are supports. Unresolved tokens are warned, never
+used to select or demote a primary. A primary newly recognized after skipping a label is a terminal subtree keep
+and never an inner anchor that makes another primary connective: old terminal subtree keeps are not softened.
+For handle-first entries, an unmarked enclosing primary, program root or global/local Dock is connective;
+a terminal primary is a subtree keep. `subtree(<handle>)` explicitly covers that target. Hard keeps
 override connective occurrences. Missing scopes report `active_scopes_missing` without refusing the run, and
 admit only accepted-FINAL-covered candidates. A FINAL must have its own accepted Consolidation/FINAL gate record,
 not merely a matching title/dispatch. A completed socket needs `## Result` with no later `## PARTIAL`.
