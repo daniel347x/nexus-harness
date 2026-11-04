@@ -5102,7 +5102,7 @@
     //   id=opc-pane@historyLatestBadge,
     //   slice_labels=opc-pane,opc-rounds,
     //   kind=ast,
-    //   comment=The floating Rounds pill at the bottom right of the conversation (the phone's, on the desktop), per ROUND (seen-latest.js rounds over state.roundItems, recounted at every repaint and scroll): always shown while a conversation has rows, wherever the reader is (the way into the rounds list), grey "Rounds" with nothing to count; in a Manager conversation its label counts unread completed rounds ↑N above, ●N on screen and ↓N below (Dan's explicit marks, roundReads) and ⋯ while a round streams in; red while any completed round is unread, the accent amber while only the streaming round's rows below are new; pulsing on each arrival and on turning red; the same counts feed the Paused label. Beside it, the yellow notes badge (any conversation with an item-stars store; hidden at none): the entries carrying a note ↑ above, ● on screen and ↓ below (seen-latest.js noted over the same window and outline, paintNotes); its click opens ★ Starred at This conversation (openStars). Each recount also repaints the ● beside each finished reply's ☆ (paintReads). The pill's click opens the rounds panel (roundsPanel), repainted here while open,
+    //   comment=The floating Rounds pill counts the conversation's unread completed rounds and under-way arrivals through the shared ledger; notes badge counts its noted items and paintReads updates reply dots. Repaints the one showing rounds list and reconciles its host by roundsHost. The pill opens the pop-up when undocked; docked it places the first unread else readingPlace in the existing pane.,
     // ]
     function latestBadge() {
       const rounds=state.rounds=historyRounds(); // also quiets the round under way's rows whose end is on screen now
@@ -5170,6 +5170,7 @@
         if(!state.roundsDocked)(placed?.querySelector('.round-jump') || $('history-rounds-latest')).focus?.({preventScroll:true});
       }
       else if(back && !$('history-latest-badge').hidden)$('history-latest-badge').focus?.({preventScroll:true});
+      return true;
     }
     // The outline's rounds read in above the open panel: while you have not touched the list since it was placed (a press,
     // the wheel, a key, a touch: state.roundsAim), the earliest unread round they bring is placed as the opening would
@@ -6756,9 +6757,14 @@
       $('history-more').onclick=()=>void navigate(loadNewer);
       $('history-older').onclick=()=>void navigate(loadOlder);
       $('history-latest').onclick=()=>void latest();
-      // The Rounds pill always opens the rounds panel (roundsPanel); the panel's own ↓ Latest is the old jump (⟳ Reconnect
-      // on a view that stopped updating); ✕, Escape or a press outside the panel and the pill only close it.
-      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>roundsPanel(!state.roundsShown);
+      // The summary and the docked pill share this one first-unread action. With no unread, the pill uses the opening rule.
+      const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total){globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');roundsHead();}};
+      if($('history-latest-badge'))$('history-latest-badge').onclick=()=>{
+        if(!state.roundsDocked)return roundsPanel(!state.roundsShown);
+        state.roundsAim=false;
+        if(state.rounds?.total)firstUnseen();
+        else{state.roundsPlace=readingPlace();globalThis.opcSeenLatest?.placeOpening?.($('history-rounds-list'),state.roundsPlace);roundsHead();}
+      };
       // The yellow notes badge beside it: the ★ Starred pane at This conversation with 📝 lit, where every entry it counts is listed, its note whole.
       if($('history-notes-badge'))$('history-notes-badge').onclick=()=>{roundsPanel(false);openStars('conversation','noted');};
       if($('history-rounds')){
@@ -6776,7 +6782,6 @@
         // never moves the list from where you took it (aimRounds).
         for(const kind of ['pointerdown','wheel','keydown','touchstart'])$('history-rounds').addEventListener?.(kind,()=>{state.roundsAim=false;},{passive:true,capture:true});
         // The head's red "N unseen": a click (or Enter / Space on it) brings the first unseen round into the list's view.
-        const firstUnseen=()=>{if(state.roundsShown && state.rounds?.total){globalThis.opcSeenLatest?.placeRounds?.($('history-rounds-list'),'first');roundsHead();}};
         // The head counts the list itself, so it follows the list's own scroll.
         $('history-rounds-list').addEventListener?.('scroll',()=>{if(state.roundsShown)roundsHead();},{passive:true});
         if($('history-rounds-summary')){$('history-rounds-summary').onclick=firstUnseen;
@@ -6785,7 +6790,7 @@
         // it is not outside: the panel stays as it was under them.
         doc.addEventListener?.('pointerdown',event=>{if(state.roundsShown && !$('history-rounds').contains(event.target) && !$('history-latest-badge').contains(event.target) &&
           !(globalThis.opcItemStars?.readerOpen?.() && $('item-stars')?.contains(event.target)) && !event.target?.closest?.('.opc-note-editor'))roundsPanel(false);},true);
-        doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape'){event.preventDefault?.();roundsPanel(false,true);}});
+        doc.addEventListener?.('keydown',event=>{if(state.roundsShown && event.key==='Escape' && roundsPanel(false,true))event.preventDefault?.();});
       }
       $('history-tools').onchange=()=>{const saved=anchor();$('history-events').classList.toggle('tools-only',$('history-tools').checked);if(state.follow)stickToLatest();else restoreAnchor(saved);ribbon();};
       // A view that stopped updating has nothing to follow: the toggle reconnects it instead.
