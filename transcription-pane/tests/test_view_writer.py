@@ -1,6 +1,7 @@
 """Offline writer attribution: captured F2, fake seat records/readers, no real HOME or services."""
 import json
 from pathlib import Path
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -65,6 +66,19 @@ class Sources:
 
     def managers(self, name):
         return self.manager_rows
+
+
+class NumberedManagers(Sources):
+    """Genuine Manager records keyed by exact token, so a wrong lookup cannot pass."""
+
+    def __init__(self, managers):
+        super().__init__()
+        self.by_number, self.lookups = managers, []
+
+    def managers(self, name):
+        self.lookups.append(name)
+        token = re.search(r'Manager-Session-\d+(?:-[a-z])?', name)
+        return self.by_number.get(token[0], [])[:] if token else []
 
 
 def test_captured_real_f2_keeps_nearest_order_and_ignores_footer():
@@ -136,6 +150,77 @@ def test_manager_dock_then_nothing_found():
     assert result['via'] == 'manager' and result['found']
     missing = resolve_writer('[ap:LEAF01]', client, Sources())
     assert not missing['found'] and missing['turn'] is None and missing['message'] == 'No writing conversation found for [ap:LEAF01].'
+
+
+def test_mentioned_socket_ap_follows_program_registry_not_mentioned_seat():
+    handle = '00000003-1111-4111-8111-111111111111'
+    note = f'''```yaml
+program_interface:
+  sessions:
+    - number: 1
+      opencode_session_id: {SID}
+```'''
+    client = Client(chain('Root', '[ap:PROG01] Program #prog-root',
+                          '📨 Steer · for worker [ap:SOCKET1] · from the Conductor'), note)
+    sources = Sources({'[ap:SOCKET1]': [seat(CC)]})
+    result = resolve_writer(handle, client, sources)
+    assert result['via'] == 'program'
+    assert result['found'] and result['chosen']['id'] == SID
+    assert result['owner']['handle'] == '[ap:PROG01]'
+    assert sources.visited == [handle, '[ap:PROG01]', '00000001-1111-4111-8111-111111111111']
+    target = ancestor_nodes(client.markdown)[0]
+    assert target['handle'] == handle
+    assert writing_call([message(tool(handle='[ap:SOCKET1]'))], target) is None
+    with patch('oc_client.oc_sessions', return_value=[{'metadata': {'socket': '[ap:SOCKET1]'}}]), \
+            patch('oc_seat.socket_rows', return_value=[]) as rows:
+        WriterSources().seats(target)
+        assert [call.args[0] for call in rows.call_args_list] == [handle, handle[:8]]
+    assert [(family, verb) for family, verb, _ in client.calls] == [
+        ('node', 'ancestors'), ('node', 'scry'), ('anchor', 'point.read')]
+
+
+def test_mentioned_socket_ap_without_structural_owner_is_quiet_not_found():
+    handle = '00000002-1111-4111-8111-111111111111'
+    client = Client(chain('Root', '📨 Steer · for worker [ap:SOCKET1] · from the Conductor'))
+    sources = Sources({'[ap:SOCKET1]': [seat()]})
+    result = resolve_writer(handle, client, sources)
+    assert result['found'] is False
+    assert result['turn'] is None and result['via'] is None and result['candidates'] == []
+    assert result['message'] == 'No writing conversation found for ' + handle + '.'
+    assert sources.visited == [handle, '00000001-1111-4111-8111-111111111111']
+    assert [(family, verb) for family, verb, _ in client.calls] == [('node', 'ancestors')]
+
+
+@pytest.mark.parametrize('number', ['254', '254-a'])
+def test_mentioned_manager_uses_structural_dock_number(number):
+    handle = '00000003-1111-4111-8111-111111111111'
+    dock = 'Manager-Session-' + number + ' #wfy-ns--local ▸7 · desc:17 · self:57B · tree:290.1KiB ⚓ Ⓛ'
+    sources = NumberedManagers({'Manager-Session-253': [seat(CC)], 'Manager-Session-' + number: [seat()]})
+    client = Client(chain('Root', dock, 'Follow-up from Manager-Session-253'))
+    result = resolve_writer(handle, client, sources)
+    assert result['chosen']['id'] == SID
+    assert result['found'] and result['via'] == 'manager'
+    assert result['owner']['uuid'] == '00000002-1111-4111-8111-111111111111'
+    assert sources.lookups == [dock]
+    assert [(family, verb) for family, verb, _ in client.calls] == [('node', 'ancestors')]
+
+
+@pytest.mark.parametrize('name', [
+    'To do with a name (e.g. Manager-Session-253)',
+    'Manager-Session-253 #wfy-ns--local ▸7 · desc:17 · self:57B · tree:290.1KiB Ⓛ',
+    'Manager-Session-253 uses ⚓ in prose ▸0 · desc:0 · self:57B · tree:57B',
+    '[ap:OWNID1] Manager-Session-253 #wfy-ns--local ▸7 · desc:17 · self:57B · tree:290.1KiB ⚓ Ⓛ',
+])
+def test_mentioned_manager_without_qualified_dock_never_looks_up(name):
+    handle = '00000002-1111-4111-8111-111111111111'
+    sources = NumberedManagers({'Manager-Session-253': [seat()]})
+    client = Client(chain('Root', name))
+    result = resolve_writer(handle, client, sources)
+    assert result['found'] is False
+    assert result['candidates'] == [] and result['turn'] is None and result['via'] is None
+    assert sources.lookups == []
+    assert result['message'] == 'No writing conversation found for ' + handle + '.'
+    assert [(family, verb) for family, verb, _ in client.calls] == [('node', 'ancestors')]
 
 
 def tool(verb='append_note', handle='[ap:G47T06]', name='workflowy_node', status='completed', **extra):

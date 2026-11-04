@@ -20,7 +20,7 @@ MANAGER = re.compile(r'(?<![\w-])Manager-Session-(\d+)(?:-([a-z]))?(?![\w-])')
 
 
 def ancestor_nodes(markdown):
-    """Read F2 headings + their immediately following UUID, never the repeated leaf-UUID footer."""
+    """Read F2 identities from leading AP-IDs and Manager Dock marker suffixes, not title mentions."""
     if not isinstance(markdown, str):
         raise ValueError('Workflowy ancestors did not return Markdown')
     nodes, pending = [], None
@@ -29,8 +29,12 @@ def ancestor_nodes(markdown):
         if heading:
             pending = heading[1]
         elif pending and (uuid := re.fullmatch(r'`(' + UUID + r')`', line.strip())):
-            ap = AP.search(pending)
-            nodes.append({'uuid': uuid[1].lower(), 'handle': ap[0] if ap else uuid[1].lower(), 'name': pending})
+            ap = AP.match(pending)
+            # F2's right-side marker run follows the heading's title/tags/metrics.
+            markers = re.search(r'(?:\s(?:⚓|⭐|Ⓛ|✓|🗺️|📄))+\s*$', pending)
+            manager_dock = bool(markers and '⚓' in markers[0].split() and MANAGER.match(pending))
+            nodes.append({'uuid': uuid[1].lower(), 'handle': ap[0] if ap else uuid[1].lower(),
+                          'name': pending, 'manager_dock': manager_dock})
             pending = None
         elif line.strip():
             pending = None
@@ -236,10 +240,10 @@ def _root(client, node):
 #   id=opc-pane@resolve_writer,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Read-only request-local View writer lookup: nearest recorded socket then program Conductors then numbered Manager; return candidates and one read-only showTurn input with an exact OpenCode writing-call key or newest row. No stores or new conversation bridge.,
+#   comment=Read-only request-local View writer lookup: leading AP identity and structural Manager Dock qualification; nearest recorded socket then program Conductors then a Dock whose title begins with Manager-Session-NNN. Return candidates and one read-only showTurn input with an exact OpenCode writing-call key or newest row. No stores or new conversation bridge.,
 # ]
 def resolve_writer(handle, client, sources=None):
-    """Resolve ownership best-effort; a failed read never invents a writer or a writing-call position."""
+    """Resolve ownership best-effort from F2 structure and records, never an identity mentioned in a title."""
     sources = sources or WriterSources()
     answer = {'schemaVersion': 1, 'handle': handle, 'found': False, 'via': None, 'owner': None,
               'candidates': [], 'chosen': None, 'turn': None, 'ambiguous': False, 'warnings': []}
@@ -273,7 +277,7 @@ def resolve_writer(handle, client, sources=None):
                 break
     if not candidates:
         for node in nodes:
-            if MANAGER.search(node['name']):
+            if node['manager_dock']:
                 candidates = sources.managers(node['name'])
                 if candidates:
                     answer.update(via='manager', owner=node)

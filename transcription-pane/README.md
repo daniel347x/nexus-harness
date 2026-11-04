@@ -3499,7 +3499,9 @@ it; Up/Down move between items. **Find the conversation that wrote this**, besid
 single-node rule: a node, subtree or Dock rooted at a known node (a focused row and a named estate's own node too),
 never a multi-parcel estate, slice group, tags, symbols or lens selection. One read-only `POST /api/glimpse/writer`
 (`view_writer.py`) follows the AP's ancestors to the nearest recorded seat socket, then a program's Conductor registry,
-then a numbered Manager Dock. It opens the conversation through the existing `opcShowTurn` bridge, read-only, leaving
+then a ⚓ Dock whose title begins with `Manager-Session-NNN` (optional `-x` sub-session suffix). Only a leading
+`[ap:…]` is a node's own AP-ID; AP or Manager tokens merely mentioned in a title never decide ownership.
+It opens the conversation through the existing `opcShowTurn` bridge, read-only, leaving
 the Send target, drafts, View history, Recent roots and saved views alone. Several seats prefer the newest proved write
 to this AP, else the newest seat; several Conductors prefer the latest created by the AP's creation time, else the newest.
 An ambiguous match says so; no match or an unavailable reader says so on View's quiet line, including in Maximized, never
