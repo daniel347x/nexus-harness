@@ -12,7 +12,8 @@
 (async()=>{
   const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);},sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait',n=900)=>{for(let i=0;i<n;i++){try{if(fn())return true;}catch(_){}await sleep(10);}throw new Error(what+' did not settle');};
-  const fx=window.fx={requests:[],unknown:[],viewSrcs:[],viewStore:new Map(),renders:[],errors:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[]};
+    const fx=window.fx={requests:[],unknown:[],viewSrcs:[],viewStore:new Map(),renders:[],errors:[],copies:[],mail:{epoch:'mail',revision:0,selection:null},channels:[]};
+    fx.writerTurn=(await (await fetch('fixtures/view-writer-turns.json')).json()).desktop;
   fx.roots=viewRootsFake();
   // ?shot=turn|view-open|popup|socket|reveal|sheet stops the run there, leaving that state on screen for a Chrome screenshot
   // (chrome --headless=new --window-size=1400,1000 --screenshot=… …/desktop-view.html?shot=turn).
@@ -111,7 +112,8 @@
          if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(options.method||'GET',options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
          // The page's Recent roots go through the marks layer (marks.js, the view-roots kind); saved views stay off here (an older server's 404).
          if(u.pathname==='/api/marks/view-roots'){const r=fx.roots.mark(options.method||'GET',u.searchParams,options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
-         if(u.pathname==='/api/marks/view-saved')return json(404,{schemaVersion:1,status:'missing',error:'no mark kind view-saved'});
+          if(u.pathname==='/api/marks/view-saved')return json(404,{schemaVersion:1,status:'missing',error:'no mark kind view-saved'});
+         if(u.pathname==='/api/glimpse/writer'){const body=JSON.parse(options.body);(fx.writers||=[]).push(body);return json(200,{found:true,turn:fx.writerTurn,message:'Opened the writing conversation for '+body.handle+' at its newest row.'});}
         if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const v=body.value||{},h=v.node||v.subtree||v.dock||'spec';
           const markdown='# '+h+' 📋 The node called '+h+'\\n\\nBody of '+h+' links [ap:LINKA1].\\n';
           return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-23T09:00:00Z',request:body});}
@@ -416,6 +418,15 @@
     await until(()=>hist.root()?.handle==='[ap:OCMODE]'&&!view.state.busy,'the pane resumes');
     check('the two desktop Views share one history: on screen again, the View pane takes up the sheet\'s newer root and renders it',
       viewOn()&&hist.state.entries.length===1&&fx.renders.at(-1).value.node==='[ap:OCMODE]'&&fx.viewSrcs.length===2);
+    // U45: a resolver-produced dual-device turn opens another conversation through the real desktop bridge.
+    openRow('[ap:SOCKQW]');await until(()=>api.state.session?.executionId===qw.executionId&&!api.state.loading,'worker before writer');
+    const targetBinding=()=>JSON.stringify(Object.fromEntries(['backend','executionId','opencodeSessionId','generation','targetRef','sessionRef','scopeRef'].map(k=>[k,w.fixture.api.state.claudeTarget?.[k]])));
+    await hist.settled();const beforeWriter=JSON.stringify(hist.state),viewStoreBefore=JSON.stringify([...fx.viewStore]),targetBefore=targetBinding(),draftBefore=el('transcript').value;
+    g('menu-open').click();check('desktop writer item is visible for this node',!g('menu-writer').hidden&&g('menu-writer').getClientRects().length>0);
+    g('menu-writer').click();await until(()=>api.state.session?.executionId===t.executionId&&rowOf(139)?.node.classList.contains('reveal-flash'),'writer conversation opened');
+    check('desktop writer opens the right conversation at its newest row read-only, without changing Send draft or View histories '+JSON.stringify({viewOnly:api.state.viewOnly,targetSame:targetBinding()===targetBefore,draftSame:el('transcript').value===draftBefore,historySame:JSON.stringify(hist.state)===beforeWriter,storeSame:JSON.stringify([...fx.viewStore])===viewStoreBefore,view:viewOn(),writers:fx.writers.length}),
+      api.state.viewOnly==='host:'+t.executionId&&targetBinding()===targetBefore&&el('transcript').value===draftBefore&&
+      JSON.stringify(hist.state)===beforeWriter&&JSON.stringify([...fx.viewStore])===viewStoreBefore&&viewOn()&&fx.writers.length===1);
     check('no page errors ['+[...w.fixture.errors,...hw.fixture.errors,...fx.errors].join('; ')+']',!w.fixture.errors.length&&!hw.fixture.errors.length&&!fx.errors.length);
   }catch(e){if(e.shot)checks.push({name:e.message,passed:true});else if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false});}
   window.testResults={passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks};

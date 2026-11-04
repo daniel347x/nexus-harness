@@ -27,7 +27,8 @@
       ocDiff:{files:[{path:'/fixture/code.py',status:'modified',additions:2,deletions:2,hunks:[{oldStart:124,oldLines:3,newStart:124,newLines:3,lines:[' before','-old','+new 雪',' after']},
         {oldStart:900,oldLines:1,newStart:900,newLines:1,lines:['-tail','\\ No newline at end of file','+TAIL','\\ No newline at end of file']}]},
         {path:'/fixture/new.txt',status:'added',additions:1,deletions:0,hunks:[{oldStart:0,oldLines:0,newStart:1,newLines:1,lines:['+hello']}]},
-        {path:'/fixture/deleted.txt',status:'deleted',additions:0,deletions:1,hunks:[{oldStart:1,oldLines:1,newStart:0,newLines:0,lines:['-goodbye']}]}],source:'opencode-unified-patch',complete:true}};
+         {path:'/fixture/deleted.txt',status:'deleted',additions:0,deletions:1,hunks:[{oldStart:1,oldLines:1,newStart:0,newLines:0,lines:['-goodbye']}]}],source:'opencode-unified-patch',complete:true}};
+    fx.writerTurn=(await (await fetch('fixtures/view-writer-turns.json')).json()).phone;
     // One inert transport for both frames: the phone page (/m) and its Programs sidebar (/m-programs.html).
     const transport=`
       const fx=window.top.viewerFixture,inPrograms=document.body.classList.contains('phone-programs');
@@ -100,7 +101,7 @@
         if(u.pathname==='/api/opencode/events'){
           if(fx.stale.has(q.id)){fx.stale.delete(q.id);return json(ocv({status:'stale-epoch',error:'OpenCode index discarded/rebuilt'}),409);}
           return json(ocv({source:'opencode',sessionRef:q.id,scopeRef:'main',fileEpoch:'oc_epoch',busy:fx.ocIdle?false:true,observedAt:Date.now()/1000,runningCalls:fx.runningCalls || [],hasMore:false,status:'complete',deltaCursor:'oc-delta',eventUpdates:[],
-            events:q.cursor?[]:[ev(0,'user','OPENCODE_PROMPT'),ev(1,'assistant','',{calls:[call('prt_1','shell','occall_1')]}),
+             events:q.cursor?[]:[ev(0,'user','OPENCODE_PROMPT'),ev(1,'assistant','',{calls:[{...call('prt_1','shell','occall_1'),star:{key:fx.writerTurn.key}}]}),
               ev(2,'assistant','OpenCode · unknown part · future\\n**OC_META_NOT_BOLD**',{isMeta:true}),ev(3,'assistant','OPENCODE_ANSWER **bold**')]}));
         }
         if(u.pathname==='/api/opencode/tool-record')return json(ocv({callRef:q.callRef,fileEpoch:q.fileEpoch,input:'{"command":"ls"}',output:'OC_TOOL_OUTPUT 雪',
@@ -340,6 +341,32 @@
       api.state.viewing?.label==='Conductor'&&reqs('/api/claude/events?sessionRef=session-c').slice(readsBefore).some(([u])=>/fromSeq=0/.test(u))&&
       !!el('messages').querySelector('article.m-row.m-flash')?.textContent.includes('Start unit one.')&&el('read-status').textContent.startsWith('First messages'));
     el('managers').querySelector('.m-viewer-close').click();await until(()=>!api.state.viewing,'back to the Manager after the turn');
+    // Load the actual shared View frame for this click, not a phone-only menu or a fake opening bridge.
+    const writerMock=`
+      const fx=top.viewerFixture,realFetch=fetch.bind(window),json=(body,status=200)=>new Response(JSON.stringify(body),{status});
+      Object.defineProperty(window,'localStorage',{value:{getItem:()=>null,setItem:()=>{},removeItem:()=>{}}});
+      window.fetch=async(url,opts={})=>{const p=new URL(url,top.location.href).pathname;
+        if(p.startsWith('/nexus-md/'))return realFetch(url,opts);
+        if(p==='/api/glimpse/catalog')return json({schemaVersion:1,docks:[],groups:[],errors:[]});
+        if(p==='/api/glimpse/render')return json({schemaVersion:1,markdown:'# [ap:WRITER] Report\\n\\nThe report body.',bytes:42,renderedAt:'2026-11-04T00:00:00Z'});
+        if(p==='/api/glimpse/writer'){fx.writerRequest=JSON.parse(opts.body);return json({found:true,turn:fx.writerTurn,message:'Opened the writing conversation for [ap:WRITER] at its writing call.'});}
+        if(p==='/api/marks/view-roots'||p==='/api/marks/view-saved')return json({error:'older fixture store'},404);
+        throw new Error('No real writer transport permitted: '+url);};`;
+    const writerHTML=(await read('glimpse.html')).replace('<script>',()=>'<script>'+safe(writerMock)+'<\/script><script>')
+      .replace(/(src|href)="\/((?:glimpse|glare|handle-links|view-history|view-pickers|message-markdown|note-editor|marks|vendor\/purify\.min)\.(?:js|css))"/g,(_,a,f)=>a+'="/transcription-pane/static/'+f+'"');
+    const writerLoaded=new Promise(r=>frameG.onload=r);frameG.srcdoc=writerHTML;await writerLoaded;
+    const writerView=frameG.contentWindow.opcGlimpseView,writerDoc=frameG.contentDocument;
+    await until(()=>writerView?.history()&&writerView.state.catalog,'actual phone View');
+    await writerView.openHandle('[ap:WRITER]');el('view-glimpse').click();
+    const targetBinding=()=>JSON.stringify(Object.fromEntries(['backend','executionId','opencodeSessionId','generation','targetRef','sessionRef','scopeRef'].map(k=>[k,api.state.target?.[k]])));
+    const targetBeforeWriter=targetBinding(),draftBeforeWriter=box.value,postsBeforeWriter=fx.posts.length;
+    writerDoc.getElementById('g-menu-open').click();writerDoc.getElementById('g-menu-writer').click();
+    await until(()=>el('messages').querySelector('.m-tool.m-flash'),'phone writer call');
+    check('U45 actual shared View item on the real 390px phone: opens OpenCode read-only and flashes exactly its writing call, Manager target and draft untouched',
+      fx.writerRequest.handle==='[ap:WRITER]'&&api.state.view==='chat'&&api.state.viewing?.sessionRef==='ses_viewoc0001'&&
+      !!el('messages').querySelector('.m-tool.m-flash')&&targetBinding()===targetBeforeWriter&&api.state.selected===selected&&
+      box.value===draftBeforeWriter&&fx.posts.length===postsBeforeWriter);
+    el('managers').querySelector('.m-viewer-close').click();await until(()=>!api.state.viewing,'back after writer');
      el('view-chat').click();
      // Actual chip taps, not a direct sidebar state assignment: the phone's own last-good Manager list supplies
      // a closed sibling that the Programs week did not include, without a second inventory request there.

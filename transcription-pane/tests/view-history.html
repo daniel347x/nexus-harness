@@ -46,6 +46,7 @@
        if(u.pathname==='/api/glimpse/catalog')return json(200,{schemaVersion:1,docks:[{handle:'[ap:DOCK01]',name:'🎙️ TRANSCRIPTION PANE #wfy-ns--fav',description:'Dictation and Manager conversations'}],groups:[{handle:'grp-1a2b3c4d',name:'opc · pane slice group',description:'The View source code'}],errors:[]});
       if(u.pathname==='/api/glimpse/render'){const body=JSON.parse(options.body);fx.renders.push(body);const markdown=parent.historyFixture.md(body);
         return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-10-22T15:00:00Z',request:body});}
+      if(u.pathname==='/api/glimpse/writer'){const body=JSON.parse(options.body);(fx.writers||=[]).push(body);return json(200,fx.writer||{found:false,message:'No writing conversation found for '+body.handle+'.'});}
       if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(options.method||'GET',options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
       // The page's Recent roots go through the marks layer (marks.js, the view-roots kind); saved views stay off here (an older server's 404).
       if(u.pathname==='/api/marks/view-roots'){const r=fx.roots.mark(options.method||'GET',u.searchParams,options.body?JSON.parse(options.body):null);return json(r.status,r.body);}
@@ -332,7 +333,7 @@
     check('maximized: ⋯ on the header row, just left of the restore button, a thumb\'s size',!gone('#g-menu-open')&&g('menu-open').getBoundingClientRect().height>=44&&
       g('menu-open').getBoundingClientRect().width>=44&&g('menu-open').getBoundingClientRect().right<=g('max').getBoundingClientRect().left+1);
     g('menu-open').click();await sleep(20);
-    const menuPanel=g('menu').querySelector('.g-sheet-panel').getBoundingClientRect(),ORDER=['Recent roots','Docks','Slice groups','Paste a handle or spec…','Where it lives','Find','Source','Copy MD','Refresh','Options…'];
+    const menuPanel=g('menu').querySelector('.g-sheet-panel').getBoundingClientRect(),ORDER=['Recent roots','Docks','Slice groups','Paste a handle or spec…','Where it lives','Find the conversation that wrote this','Find','Source','Copy MD','Refresh','Options…'];
     check('⋯ drops its menu under the row, inside the frame: where to go, a line, then this view, in that order, every item a thumb\'s height ('+menuItems().map(label).join(', ')+')',!g('menu').hidden&&
       g('menu-open').getAttribute('aria-expanded')==='true'&&JSON.stringify(menuItems().map(label))===JSON.stringify(ORDER)&&!!api.nodeHandle()&&
       g('menu').querySelector('.g-menu-sep').previousElementSibling===g('menu-paste')&&!d.querySelector('#g-menu-controls')&&
@@ -377,6 +378,20 @@
     g('menu-open').click();g('menu-where').click();await sleep(20);
     check('Where it lives from the menu: the ancestors pop-up for the node on screen',!g('anc').hidden&&g('menu').hidden&&g('anc-title').textContent.startsWith('Where '));
     g('anc-close').click();
+    // U45: the same actual View item at 390 px, still Maximized; only its transport/page-around opening is inert.
+    await hist.settled();const writerHistory=JSON.stringify(hist.state),writerSets=fx.sets.length,turnsBefore=fx.turns.length;
+    const writerTurn=(await (await fetch('fixtures/view-writer-turns.json')).json()).phone;
+    fx.writer={found:true,turn:writerTurn,message:'Several candidate conversations; opened the nearest match for '+api.nodeHandle()+'.'};
+    g('menu-open').click();const writerBox=g('menu-writer').getBoundingClientRect();
+    check('writer at 390 px: same single-node visibility as Where it lives, a thumb-sized item contained in the menu',
+      !g('menu-writer').hidden&&g('menu-writer').hidden===g('menu-where').hidden&&writerBox.height>=44&&writerBox.right<=w.innerWidth+1);
+    g('menu-writer').click();await until(()=>fx.turns.length===turnsBefore+1,'writer bridge');
+    check('writer: exact resolver turn handed to existing bridge, no history or saved-view write, ambiguity on the quiet line even in Maximized',
+      g('menu').hidden&&JSON.stringify(fx.turns.at(-1))===JSON.stringify(writerTurn)&&JSON.stringify(hist.state)===writerHistory&&fx.sets.length===writerSets&&
+      g('note').dataset.error==='false'&&g('note').getClientRects().length>0&&/Several candidate/.test(g('note').textContent)&&g('error').hidden);
+    fx.writer=null;g('menu-open').click();g('menu-writer').click();await until(()=>/No writing conversation/.test(g('note').textContent),'not found');
+    check('writer not found: one quiet line naming the handle, no dialog or error panel',g('note').textContent.includes(api.nodeHandle())&&
+      g('note').dataset.error==='false'&&g('note').getClientRects().length>0&&g('error').hidden&&!d.querySelector('dialog[open]'));
     g('max').click();await sleep(30);
     check('… and the same button, in the same place, brings everything back',d.documentElement.dataset.viewMax==='false'&&
       fx.max.at(-1)===false&&g('max').getAttribute('aria-pressed')==='false');

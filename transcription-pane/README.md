@@ -3522,7 +3522,22 @@ there is a root, and never folds: ‹ · the name of the entry on screen (a root
 dimmer, n/N while there is more than one entry, and its description, else its source) · › · 🕘 Recent roots (where the row
 has room) · **★ Saved views** (one icon, phone too) · **⋯** · **maximize**. A tap on the name opens the inner-history sheet; its root card opens the root's pop-up.
 **⋯** (`toggleMenu` in `glimpse.js`) drops a menu from its button (Layout, above); a tap outside, Escape or ⋯ again closes
-it; Up/Down move between items. 🕘 (or ⋯'s first item, or the empty View's button) drops Recent roots under the row;
+it; Up/Down move between items. **Find the conversation that wrote this**, beside *Where it lives*, appears by the same
+single-node rule: a node, subtree or Dock rooted at a known node (a focused row and a named estate's own node too),
+never a multi-parcel estate, slice group, tags, symbols or lens selection. One read-only `POST /api/glimpse/writer`
+(`view_writer.py`) follows the AP's ancestors to the nearest recorded seat socket, then a program's Conductor registry,
+then a ⚓ Dock whose title begins with `Manager-Session-NNN` (optional `-x` sub-session suffix). Only a leading
+`[ap:…]` is a node's own AP-ID; AP or Manager tokens merely mentioned in a title never decide ownership.
+It opens the conversation through the existing `opcShowTurn` bridge, read-only, leaving
+the Send target, drafts, View history, Recent roots and saved views alone. Several seats prefer the newest proved write
+to this AP, else the newest seat; several Conductors prefer the latest created by the AP's creation time, else the newest.
+An ambiguous match says so; no match or an unavailable reader says so on View's quiet line, including in Maximized, never
+a dialog. OpenCode can flash the exact successful writing tool call when its recorded target or created identity proves
+it (not a read, quoted mention or inherited fork call); otherwise it opens at the newest visible row. Claude opens at its
+newest row: its host/native writing-result association is not assumed. Phone and desktop use the same View item and
+their existing opening bridges. No cache store, setting, confirmation or new conversation engine. Browser files arrive
+at the next page reload; this route needs the pane's next restart (until then the line quietly says so).
+🕘 (or ⋯'s first item, or the empty View's button) drops Recent roots under the row;
 ★ (or ⋯ → Saved views, or the empty View's Saved views) opens the same panel already on Saved. In a
 short frame (the phone's keyboard up) the row folds away, as the strip did.
 
