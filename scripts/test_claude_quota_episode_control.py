@@ -43,38 +43,41 @@ class AlarmHost:
         return receipt
 
 
+def switch_episode(host, key='isolated-switch', due=1000.0, recipient=None, requested='fixture'):
+    """A staged-and-finalized account-switch notice: the surviving producer of a due quota-check episode."""
+    recipient = recipient or host.manager['execution_id']
+    record_account_switch_notice(host.store, notice_id=key, recipient=recipient,
+                                 requested_account=requested, clock=lambda: due)
+    return record_account_switch_notice(host.store, notice_id=key, outcome='complete',
+                                        account={'label': requested, 'epoch': 1},
+                                        quota={'ok': False}, clock=lambda: due)
+
+
 def alarm(host, clock):
     wake = QuotaWake(host, lambda: clock[0])
-    episode = wake.arm(rate_limit_type='five_hour', resets_at=500, program='[ap:ONE]')
-    return wake, episode
+    return wake, switch_episode(host, due=clock[0])
 
 
 @pytest.mark.parametrize('action', ['defer', 'cancel'])
-def test_exact_control_is_durable_idempotent_and_same_episode_halts_never_rearm(tmp_path, action):
+def test_exact_control_is_durable_idempotent_and_leaves_another_episode_alone(tmp_path, action):
     host, clock = AlarmHost(tmp_path / 'state'), [1000.0]
     try:
         wake, episode = alarm(host, clock)
-        other = wake.arm(rate_limit_type='five_hour', resets_at=2000, program='[ap:OTHER]')
+        other = switch_episode(host, key='other-switch', due=2000.0, requested='other')
         result = wake.control_episode(episode['episode_id'], action, 'Dan via isolated operator')
         row = result['record']
         status = 'deferred_by_operator' if action == 'defer' else 'cancelled_by_operator'
         assert result['status'] == row['status'] == status and result['due_at'] is None
         assert result['receipt'] is None and result['message_replayed'] is False
         assert result['display']['send_admitted'] is False
-        assert row['original_due_at'] == 800 and row['message_uuid'] == episode['message_uuid']
-        assert row['affected'] == episode['affected']
+        assert row['original_due_at'] == 1000 and row['message_uuid'] == episode['message_uuid']
         control = row['operator_control']
-        assert control['authority'] == 'Dan via isolated operator' and control['original_due_at'] == 800
+        assert control['authority'] == 'Dan via isolated operator' and control['original_due_at'] == 1000
         event = host.store.replay()['events'][-1]
         assert event['kind'] == 'quota_episode_control' and event['cursor'] == control['event_cursor']
         assert event['detail']['message_uuid'] == episode['message_uuid']
         again = wake.control_episode(episode['episode_id'], action, control['authority'])
         assert again == result and len(host.store.replay()['events']) == 1
-        same = wake.arm(rate_limit_type='five_hour', resets_at=500, program='[ap:LATE]')
-        assert same['status'] == status and same['due_at'] is None
-        assert {r['program'] for r in same['affected']} == {'[ap:ONE]', '[ap:LATE]'}
-        record = {'quota_halt': {'rate_limit_type': 'five_hour', 'resets_at': 500}}
-        assert wake.for_record(record)['operator_control'] == control
         assert host.store.get('quota_checks', '', other['episode_id']) == other
     finally:
         host.store.db.close()
@@ -100,7 +103,7 @@ def test_cancel_after_defer_preserves_original_due_and_both_operator_events(tmp_
         wake, episode = alarm(host, [1000.0])
         first = wake.control_episode(episode['episode_id'], 'defer', 'Dan, first instruction')
         final = wake.control_episode(episode['episode_id'], 'cancel', 'Dan, later instruction')
-        assert final['record']['original_due_at'] == first['record']['original_due_at'] == 800
+        assert final['record']['original_due_at'] == first['record']['original_due_at'] == 1000
         assert final['record']['operator_defer'] == first['record']['operator_control']
         assert len(final['record']['operator_controls']) == len(host.store.replay()['events']) == 2
         assert final['record']['operator_cancel']['authority'] == 'Dan, later instruction'
@@ -128,7 +131,7 @@ def test_legacy_operator_deferral_is_not_overwritten_by_stale_delivery_saves(tmp
         wake, stale = alarm(host, [1000.0])
         legacy = {**stale, 'status': 'deferred_by_operator', 'due_at': None,
                   'operator_defer': {'authority': 'legacy instruction', 'original_due_at': 800}}
-        legacy.pop('original_due_at')
+        legacy.pop('original_due_at', None)
         host.store.put('quota_checks', '', legacy, legacy['episode_id'])
         saved = wake.save(stale, status='sending', due_at=900, submitted='previously prepared text')
         assert saved['status'] == 'deferred_by_operator' and saved['due_at'] is None
@@ -176,7 +179,7 @@ def test_control_revokes_a_notice_waiting_for_native_send_admission_not_other_in
         host, manager, clock = await setup(tmp_path, role='Manager')
         try:
             wake = host.supervisor.quota_wake
-            episode = wake.arm(rate_limit_type='five_hour', resets_at=clock[0] - 300, program='[ap:ONE]')
+            episode = switch_episode(host, key='lock-switch', due=clock[0], recipient=manager.record['execution_id'])
             reconnect = host.reconnect
             async def reconnect_then_hold_admission(**kwargs):
                 record = await reconnect(**kwargs)
@@ -245,38 +248,6 @@ def test_already_admitted_send_is_retained_not_cancelled_and_late_receipt_stays_
             assert final['status'] == 'cancelled_by_operator' and final['delivery_status'] == 'sent'
             assert final['due_at'] is None and host.sends == [episode['message_uuid']]
             assert not wake.tasks and not wake.admissions
-        finally:
-            host.store.db.close()
-    asyncio.run(scenario())
-
-
-@pytest.mark.parametrize('late_change', ['halt', 'manager'])
-def test_scheduled_admission_rechecks_manager_and_latest_affected_evidence(tmp_path, late_change):
-    async def scenario():
-        host = AlarmHost(tmp_path / 'state')
-        try:
-            wake, episode = alarm(host, [1000.0])
-            advance = asyncio.create_task(wake.advance(episode['episode_id']))
-            await asyncio.sleep(0)  # preparation ran; the newly scheduled admission has not run yet
-            assert wake.admissions.get(episode['episode_id']) and host.sends == []
-            if late_change == 'halt':
-                wake.arm(rate_limit_type='five_hour', resets_at=500, program='[ap:LATE]')
-            else:
-                sid = str(uuid.uuid4())
-                host.manager = {**host.manager, 'native_uuid': sid, 'execution_id': 'cc-' + sid, 'last_input_at': 1001}
-                host.sessions[sid] = SimpleNamespace(record=host.manager, generation=1, send=host.send)
-                host.store.put('sessions', sid, host.manager)
-            await asyncio.wait_for(advance, 5)
-            if late_change == 'manager':
-                assert host.sends == []  # never send to the stale Manager just because preparation finished
-                await wake.advance(episode['episode_id'])
-            row = host.store.get('quota_checks', '', episode['episode_id'])
-            assert row['recipient'] == host.manager['execution_id']
-            receipt = host.store.get('receipts', host.manager['native_uuid'], episode['message_uuid'])
-            assert host.sends == [episode['message_uuid']] and row['submitted'] == receipt['submitted']
-            if late_change == 'halt':
-                assert 'Affected: 2 entries' in receipt['submitted']
-                assert {r['program'] for r in row['affected']} == {'[ap:ONE]', '[ap:LATE]'}
         finally:
             host.store.db.close()
     asyncio.run(scenario())

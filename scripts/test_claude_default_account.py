@@ -218,7 +218,7 @@ def test_client_quota_and_launch_share_admission_during_default_race(tmp_path, l
 def frame_record(n, account, utilization, overage=False):
     return live(n, account=account, last_rate_limit_account=account, last_rate_limit_at=2_000_000_000,
                 last_rate_limit_info={'status': 'allowed', 'isUsingOverage': overage,
-                    'unifiedWindows': {'five_hour': {'utilization': utilization, 'resetsAt': 3_000_000_000}}})
+                    'unifiedWindows': {'seven_day': {'utilization': utilization, 'resetsAt': 3_000_000_000}}})
 
 
 def test_live_followup_info_wait_use_actual_a_not_default_b(tmp_path, logins, monkeypatch):
@@ -294,28 +294,3 @@ def test_credential_directory_override_cannot_escape_captured_account():
     env, removed = launch.sanitize_environment({'CLAUDE_SECURESTORAGE_CONFIG_DIR': '/wrong', 'PATH': '/usr/bin'})
     assert env == {'PATH': '/usr/bin'} and removed == ['CLAUDE_SECURESTORAGE_CONFIG_DIR']
 
-
-def test_two_accounts_same_reset_deliver_independent_account_named_alarms(tmp_path):
-    from claude_headless.quota_wake import QuotaWake
-    from test_claude_quota_episode_control import AlarmHost
-    async def scenario():
-        host = AlarmHost(tmp_path / 'state')
-        try:
-            wake = QuotaWake(host, lambda: 1000)
-            a = wake.arm(rate_limit_type='five_hour', resets_at=500,
-                         account={'label': 'personal', 'identity': 'A', 'epoch': 0})
-            b = wake.arm(rate_limit_type='five_hour', resets_at=500,
-                         account={'label': 'work', 'identity': 'B', 'epoch': 1})
-            wake.tick(1000)
-            await asyncio.gather(*wake.tasks.values())
-            assert set(host.sends) == {a['message_uuid'], b['message_uuid']}
-            receipts = host.store.receipts(host.manager['native_uuid'])
-            assert len(receipts) == 2
-            assert any('Affected Claude Max account: personal' in r['submitted'] for r in receipts)
-            assert any('Affected Claude Max account: work' in r['submitted'] for r in receipts)
-            assert all(len(r['submitted'].encode()) <= 4096 for r in receipts)
-            await asyncio.gather(*(wake.advance(k) for k in wake.tasks))
-            assert len(host.sends) == 2  # exact receipts prevent replay independently
-        finally:
-            host.store.db.close()
-    asyncio.run(scenario())

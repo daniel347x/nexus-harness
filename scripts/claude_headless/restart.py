@@ -29,7 +29,7 @@ nothing on a guess and signals nothing on a guess:
    --model … --effort …`` (a freshly composed Manager prompt) through the existing manager
    launcher. Neither sends a turn unless the Manager explicitly requests an account-switch
    outcome notice with ``--account LABEL --resume UUID --notify-manager``. That one labelled
-   notice uses the host's existing five-hour check delivery path, including post-stop failures.
+   notice uses the host's existing quota-check delivery path, including post-stop failures.
 
 Every request prints its operation ID and a claude-restart/1 envelope. --operations/--status
 are read-only; --recover ID continues the recorded recipe even without an old host. Verified

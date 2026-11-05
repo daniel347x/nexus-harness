@@ -99,7 +99,7 @@ def test_rate_limit_frames_are_timestamped(tmp_path):
     session.host, session.store, session.record = FakeHost(), FakeHost.store, record
     session.sid, session.settlement_probe, session.settled_since = record['native_uuid'], None, None
     frame = {'type': 'rate_limit_event', 'rate_limit_info': {'status': 'allowed', 'unifiedWindows': {
-        'five_hour': {'utilization': .2, 'resetsAt': 1}}}}
+        'seven_day': {'utilization': .2, 'resetsAt': 1}}}}
     NativeSession.project(session, frame, '', 'store:7')
     assert record['last_rate_limit_cursor'] == 'store:7' and isinstance(record['last_rate_limit_at'], float)
-    assert record['last_rate_limit_info']['unifiedWindows']['five_hour']['utilization'] == .2
+    assert record['last_rate_limit_info']['unifiedWindows']['seven_day']['utilization'] == .2
