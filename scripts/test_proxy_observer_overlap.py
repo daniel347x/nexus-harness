@@ -108,6 +108,10 @@ def test_closed_successor_only_native_step_is_not_lost_to_predecessors_later_eof
         native_file(old, epoch, generation, [{**fact, "observation_seq": n} for n, fact in enumerate(facts, 2)], append=True)
         wait_for(lambda: read_snapshot(old).get("native_checkpoint", {}).get("files", [{}])[0].get("seq") == 5)
         assert read_snapshot(old)["native_checkpoint"]["events"] == [], "A correctly has no need for B's closed step"
+        # Retire A before B loads: otherwise A's next tick can discover B's row
+        # and republish its still-in-memory witnesses, masking a broken birth seed.
+        old.finish()
+        assert not old.worker.is_alive()
         release.set()
         wait_for(lambda: new.health["worker_state"] == "observing" and bool(new.enrichment))
         wait_for(lambda: row(new, w)["native_step"] is not None, "B must consume its own four positive witnesses")
@@ -117,7 +121,7 @@ def test_closed_successor_only_native_step_is_not_lost_to_predecessors_later_eof
         assert result["provider_phase"] == "returned" and not result["unresolved"]
         assert result["semantic"]["terminal_type"] == "response.completed"
         assert new.native_files[path]["seq"] == 5 and len(new.native_events) == 4
-        assert old.worker.is_alive(), "B's progress must not depend on A's retirement"
+        assert not old.worker.is_alive(), "B recovers its own facts without a surviving predecessor rescuing it"
     finally:
         release.set(); finish_all([store for store in (old, new) if store is not None])
 

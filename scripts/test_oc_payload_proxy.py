@@ -448,6 +448,33 @@ def test_real_worker_death_discards_offers_without_changing_relay_bytes_or_end(m
         release.set(); store.stop(); store.worker.join(5)
 
 
+def test_pre_failure_offer_cannot_repopulate_the_replacement_dead_queue(monkeypatch, tmp_path, capsys):
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    in_tick, fail, saw_health, resume = (threading.Event() for _ in range(4))
+    def fatal():
+        in_tick.set(); assert fail.wait(5)
+        raise RuntimeError("SENTINEL_SECRET")
+    monkeypatch.setattr(store, "_tail_native", fatal)
+    class PausedHealth(dict):
+        def __getitem__(self, key):
+            value = super().__getitem__(key)
+            if key == "worker_state" and threading.current_thread().name == "offer-producer":
+                saw_health.set(); assert resume.wait(5)
+            return value
+    store.start(); assert in_tick.wait(5)
+    store.health = PausedHealth(store.health)
+    producer = threading.Thread(target=lambda: store.offer("chunk", (("owned", 1), b"ephemeral")), name="offer-producer")
+    producer.start(); assert saw_health.wait(5)
+    try:
+        fail.set(); store.worker.join(5)
+        assert not store.worker.is_alive() and store.health["worker_state"] == "failed"
+        resume.set(); producer.join(5)
+        assert not producer.is_alive() and store.jobs.qsize() == 0
+        assert "SENTINEL_SECRET" not in capsys.readouterr().err
+    finally:
+        fail.set(); resume.set(); producer.join(5); store.finish()
+
+
 @pytest.mark.parametrize("method,location", [("_load", "_run.load"), ("_reduce", "_run.native_reduce"),
     ("_persist", "_run.persist"), ("_prune", "_run.prune")])
 def test_worker_failure_reports_content_free_type_location_and_clock(monkeypatch, tmp_path, capsys, method, location):

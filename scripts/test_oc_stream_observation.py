@@ -634,6 +634,30 @@ def test_native_checkpoint_keeps_replacement_and_sequence_witnesses(monkeypatch,
     if rewrite == "same_size": assert "native_file_gap" in resumed.native_files[path]["coverage"]
 
 
+@pytest.mark.parametrize("rewrite", ["replace", "same_size"])
+def test_current_file_witness_avoids_replaying_obsolete_snapshot_versions(monkeypatch, tmp_path, rewrite):
+    """A known replacement is reread once, not once per surviving old authority."""
+    store = ObservationStore(tmp_path / "proxy")
+    epoch, generation = str(uuid.uuid4()), str(uuid.uuid4())
+    path, payload = native_file(store, epoch, generation, [{"type": "observation.generation.started", "observation_seq": 1}])
+    store._tail_native(); store._persist()
+    if rewrite == "replace":
+        replacement = path.with_suffix(".replacement")
+        replacement.write_bytes(payload); replacement.replace(path)
+    else:
+        before = path.stat()
+        path.write_bytes(payload.replace(b'"observation_seq": 1', b'"observation_seq": 9'))
+        import os
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000))
+    current = ObservationStore(store.state_dir); current._load(); current._tail_native(); current._persist()
+    assert "native_file_replaced" in current.native_files[path]["coverage"]
+    opened, reads = count_native_reads(monkeypatch, store.native_root)
+    fresh = ObservationStore(store.state_dir); fresh._load(); fresh._tail_native(); fresh._reduce()
+    assert fresh.native_files[path]["offset"] == path.stat().st_size and not opened and not reads
+    assert fresh.native_generations[(epoch, generation)]["evidence_gap"] is True, "cache recovery is not evidence healing"
+    assert fresh.health["coverage"] == []
+
+
 def test_checkpoint_preserves_inflight_native_attempt_even_before_exchange_arrives(monkeypatch, tmp_path):
     store = ObservationStore(tmp_path / "proxy")
     headers = metadata()

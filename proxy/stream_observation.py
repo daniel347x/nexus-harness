@@ -381,7 +381,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent serving epochs checkpoint their own rows and native witnesses; off-path snapshot unions carry positive foreign resolutions without stale adoption; failed workers stop feeds and lifecycle retention preserves active evidence.,
+#   comment=Independent epochs checkpoint exact current-file cursors and needed witnesses; off-path unions preserve positive resolutions without stale adoption; failed workers drop even racing offers and lifecycle retention preserves active evidence.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -493,10 +493,11 @@ class ObservationStore:
     def offer(self, kind, value):
         # This is an observation hand-off, not admission/backpressure. A dead
         # consumer must not retain every future request/body/chunk indefinitely.
+        jobs = self.jobs  # an already-started offer cannot repopulate the replacement dead queue
         if self.health["worker_state"] in ("failed", "retired"):
             return
         try:
-            self.jobs.put((kind, value))
+            jobs.put((kind, value))
         except Exception:
             self._health_error("observation_enqueue_error")
 
@@ -983,16 +984,27 @@ class ObservationStore:
         files = {}
         for path in paths:
             available = [cursor for _, cursors, _ in candidates if (cursor := cursors.get(path))]
-            cursor = dict(max(available, key=lambda c: c["offset"]))
+            try:
+                observed = path.stat()
+            except OSError:
+                observed = None
+            current = [c for c in available if observed is not None and
+                c["identity"] == (observed.st_dev, observed.st_ino) and c["offset"] <= observed.st_size]
+            # A stale authority's old inode/mtime must not force an unchanged,
+            # already-read replacement back to byte zero on every restart.
+            # This checks a positive FILE witness, never a native phase/time join.
+            cursor = dict(max(current or available, key=lambda c: (c["offset"],
+                observed is not None and c["mtime_ns"] == observed.st_mtime_ns, c["mtime_ns"])))
             cursor["coverage"] = sorted({code for c in available for code in c["coverage"]})
             if len({c["identity"] for c in available}) > 1:
-                cursor.update(offset=0, seq=0)
-                cursor["coverage"] = sorted(set(cursor["coverage"]) | {"native_file_replaced"})
+                if not current:
+                    cursor.update(offset=0, seq=0)
                 state = self.native_generations.setdefault((path.parent.name, path.stem), {"state": "observing", "coverage": [], "as_of_ms": None})
                 state["evidence_gap"] = True
             for key in needs:
                 covered = [cursors.get(path) for checkpoint, cursors, obligations in certified if checkpoint["version"] == 3 and key in obligations]
-                source = max((c for c in covered if c), key=lambda c: c["offset"], default=None)
+                source = max((c for c in covered if c and c["identity"] == cursor["identity"] and
+                    (observed is None or c["offset"] <= observed.st_size)), key=lambda c: c["offset"], default=None)
                 limit = source["offset"] if source and source["identity"] == cursor["identity"] else 0
                 if cursor["offset"] > limit:
                     cursor.update(offset=limit, seq=source["seq"] if limit else 0)
