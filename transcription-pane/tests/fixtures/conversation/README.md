@@ -37,8 +37,8 @@ captures that first useful chronological page immediately after the initial read
 the generic settle delay can include a later Following page), then uses the actual presenter's Show near
 the end to prepare the unloaded return bridge. It never fabricates a tail response for a
 native first-page request or counts a Show that did not land as retained-load success.
-The OpenCode scale cases hold `/api/opencode/programs` on the actual desktop sidebar or
-actual phone Programs frame, not an unrelated Claude inventory request. Both selected
+The OpenCode scale cases hold `/api/opencode/programs` on its actual desktop-sidebar or
+phone-page request owner, not an unrelated Claude inventory request or an idle lazy frame. Both selected
 conversations must publish their real rows while that source inventory is still held.
 
 `conversation-harness` and `conversation-faults` are registered in the existing browser

@@ -281,7 +281,7 @@
   //   id=opc-pane-tests@measureConversationBaseline,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Records actual-shell timings with held selected-source inventory and raw retention probes; OpenCode includes the actual phone Programs frame, native captures its zero-start page then real Show prepares its bridge. Retains requests on failure; no latency threshold or future behavior is declared green.,
+  //   comment=Records actual-shell timings with held selected-source inventory on the actual desktop/phone request owner and raw retention probes; native captures its zero-start page then real Show prepares its bridge. Retains requests on failure; no latency threshold or future behavior is declared green.,
   // ]
   async function measureConversationBaseline(manifest){
     const measurements=[],fixtureHashes=[],probes=[];
@@ -305,9 +305,9 @@
           const id='baseline-'+device,started=performance.now();
           sample.phase=device+':mount';
           const inventoryPath=source==='opencode'?'/api/opencode/programs':'/api/claude/sessions',
-            inventoryHost=source==='opencode'?(device==='phone'?'phone-programs':device):null;
+            inventoryHost=source==='opencode'?device:null;
           reader.plan({id:'inventory-'+id,lane:'inventory',path:inventoryPath,host:inventoryHost,tab:id,hold:true});
-          const actor=await mountConversationShell({device,id,reader,programs:source==='opencode'&&device==='phone'});actors.push(actor);
+          const actor=await mountConversationShell({device,id,reader});actors.push(actor);
           const boot=performance.now()-started,openStart=performance.now(),initial=await actor.dispatch({type:'open',source,captureFirstPage:source==='host-replay'});
           const first=initial || actor.snapshot();sample.raw.push({actor:id,metric:'first-useful-selected-screen',kind:'cold-page-and-model',bootMs:boot,openMs:performance.now()-openStart,totalMs:performance.now()-started,
             rows:first.rows.length,inventoryStillHeld:[...reader.pending.values()].some(p=>p.request.rule==='inventory-'+id),inventoryPath,inventoryHost,heap:performance.memory?.usedJSHeapSize ?? null});
