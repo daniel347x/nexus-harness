@@ -63,7 +63,9 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   During overlap, each original process also serves its current immutable relay/retry cells on a separate local
   observation socket. Successors poll all living original epochs off-path, outside snapshot transactions; ordinary
   status/formatters keep every drainer's exact current upstream attempt and backoff. This channel is not a second
-  durable authority and never reads a model response. Known competing typed provider witnesses across the complete
+  durable authority and never reads a model response. The original worker publishes its endpoint identity before
+  semantic/native startup, without advancing a native cursor or making the listener/status wait for that write.
+  Known competing typed provider witnesses across the complete
   authority union remain explicitly ambiguous, just as within one epoch; distinct witnesses still bind exactly and
   an independent positive execution end can resolve ambiguous endings without resurrecting them on reload.
   A positive resolution of a live-discovered ending stays durable until its original source explicitly acknowledges

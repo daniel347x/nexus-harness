@@ -1414,7 +1414,7 @@ class ObservationStore:
         self._write_snapshot(self._snapshot_payload(projected, self._checkpoint(projected), final=final))
 
     def _persist_failed(self, *, final=False):
-        """Keep physical endings without retrying a dead parser/reducer or saving uncommitted cursors."""
+        """Publish birth/failed-worker physical facts using only the last committed native bundle."""
         checkpoint = self.committed_checkpoint or {"version": 3, "root": str(self.native_root),
             "files": [], "events": [], "generations": [], "needs": []}
         try:
@@ -1652,8 +1652,13 @@ class ObservationStore:
 
     def _run(self):
         lease = None
-        location = "_run.reader_lease"
+        location = "_run.birth_publication"
         try:
+            # Discover this original live endpoint before any semantic/native
+            # startup can block. This is the SAME original authority and carries
+            # no cursor progress; listener/relay/status never join the write.
+            self._persist_failed()
+            location = "_run.reader_lease"
             self.native_root.mkdir(parents=True, exist_ok=True)
             lease = (self.native_root / ".observation-readers.lock").open("a+b")
             # Initial load and each native/checkpoint cycle exclude collection;

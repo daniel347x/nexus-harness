@@ -38,6 +38,13 @@ from pathlib import Path
 import time
 original_tail = p.ObservationStore._tail_native
 original_run = p.ObservationStore._run
+original_load = p.ObservationStore._load
+def injected_load(self):
+ flag = os.environ.get("U2_OBSERVER_FLAG")
+ if flag and os.environ["U2_OBSERVER_MODE"] == "starting":
+  Path(flag + ".entered").touch()
+  while not Path(flag + ".release").exists(): time.sleep(.01)
+ return original_load(self)
 def injected_tail(self):
  flag = os.environ.get("U2_OBSERVER_FLAG")
  if flag and Path(flag).exists():
@@ -52,6 +59,7 @@ def observed_run(self):
   if flag := os.environ.get("U2_OBSERVER_FLAG"): Path(flag + ".dead").touch()
 p.ObservationStore._tail_native = injected_tail
 p.ObservationStore._run = observed_run
+p.ObservationStore._load = injected_load
 raise SystemExit(p.main())
 '''))
 
@@ -91,7 +99,7 @@ def test_answering_successor_explains_backoffs_from_multiple_draining_generation
         rig.close()
 
 
-@pytest.mark.parametrize("mode", ["failed", "blocked"])
+@pytest.mark.parametrize("mode", ["failed", "blocked", "starting"])
 def test_answering_successor_sees_old_end_before_unrelated_drain_with_unavailable_enrichment(tmp_path, mode):
     rig = Rig(tmp_path)
     inject_old_worker(rig)
@@ -99,6 +107,8 @@ def test_answering_successor_sees_old_end_before_unrelated_drain_with_unavailabl
     streams = []
     ending, held = "ses_end_after_observer_loss", "ses_unrelated_still_held"
     try:
+        if mode == "starting":
+            flag.touch()
         rig.control("start", extra={"U2_OBSERVER_FLAG": str(flag), "U2_OBSERVER_MODE": mode})
         old = rig.pid
         old_epoch = rig.status()["observation"]["proxy_epoch"]
@@ -140,7 +150,7 @@ def test_answering_successor_sees_old_end_before_unrelated_drain_with_unavailabl
             assert any(old_epoch in line and "RuntimeError at _run.native_read" in line and "failed 20" in line for line in lines)
             assert "SENTINEL_SECRET_FAILURE_MESSAGE" not in json.dumps(after) + "\n".join(lines)
         else:
-            assert not Path(str(flag) + ".dead").exists(), "the old native reader is genuinely blocked, not retired"
+            assert not Path(str(flag) + ".dead").exists(), "old enrichment startup/read is genuinely blocked, not retired"
         rig.receipt("u2-chain1-r1-old-end-" + mode, old_epoch=old_epoch, old_pid=old, answering_pid=after["pid"],
                     exact_attempt=identity, other_call_held=True, observer_actually_exited=(mode == "failed"),
                     relay_end_at_ms=ended["relay_end_at_ms"], observation_lines=lines)

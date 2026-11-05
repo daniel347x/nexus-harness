@@ -109,7 +109,9 @@ observation socket until its admitted calls finish. The answering successor poll
 snapshot transactions, and publishes all drainers' exact current upstream attempts/backoffs through ordinary status
 and the shared info/boom/wait formatter. This observation-only channel reads no model socket, performs no native
 scan or disk transaction, and remains available when semantic/native enrichment blocks or its worker dies. It owns
-no foreign durable rows. Known duplicate typed provider witnesses participate in one ambiguity decision across
+no foreign durable rows. The original worker publishes its endpoint identity before semantic/native startup, using
+no native cursor progress; neither listener startup nor status/relay paths wait for this original-authority write.
+Known duplicate typed provider witnesses participate in one ambiguity decision across
 original epochs, including reload; distinct witnesses and independent positive execution ends still resolve exactly.
 Proofs for live-discovered endings require an exact original-source acknowledgement, including through two-phase
 dead-owner compaction: an empty older snapshot may predate the admitted work and cannot release its positive proof.
