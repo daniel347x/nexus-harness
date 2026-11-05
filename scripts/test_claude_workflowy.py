@@ -9,16 +9,217 @@ from pathlib import Path
 import sys
 import threading
 import uuid
+from types import MethodType, SimpleNamespace
 
 import pytest
 
 from claude_headless import controls, workflowy
 from claude_headless.host import ROOT_SEARCH_HOOK, INITIALIZE_HOOKS
+from claude_headless.host import NativeSession
+from claude_headless.store import Store
 from test_claude_headless_host import setup, teardown, builder, until
 from test_claude_headless_controls import FakeSession, reply
 
 
 CAPABLE = {'protocol': 1, 'instance_id': 'a' * 32}
+
+
+RAW_CALL = '{"verb":"append_note","params":{"text":"same \\u0061","wide":900719925474099312345}}'
+
+
+def prepare_call(calls, tool_id, agent=None, raw=RAW_CALL, tool='mcp__workflowy__node'):
+    return calls.prepare({'tool_name': tool, 'tool_use_id': tool_id, 'agent_id': agent}, raw)
+
+
+@pytest.mark.parametrize('order', [(0, 1), (1, 0)])
+@pytest.mark.parametrize('terminal', ['success', 'completed-error', 'unknown', 'conflict'])
+def test_pending_recoveries_share_one_effect_until_terminal_delivery(order, terminal):
+    async def run():
+        calls = workflowy.WorkflowyInvocations()
+        first = prepare_call(calls, 'original')
+        key = first['invocation_id']
+        receipts, wire, effects = {}, [], []
+        releases = [asyncio.Event(), asyncio.Event()]
+        async def dispatch(row, release=None):
+            carrier = json.loads(calls.input(row, CAPABLE))['params']['_nexus']
+            wire.append(carrier)
+            if carrier['intent'] == 'invoke' and carrier['invocation_id'] not in receipts:
+                effects.append(carrier['invocation_id'])
+                receipts[carrier['invocation_id']] = 'original receipt'
+            if release:
+                await release.wait()
+            return receipts.get(carrier['invocation_id'])
+        await dispatch(first)
+        calls.observe({'tool_use_id': 'original', 'is_error': True, 'content': 'Connection closed'})
+        rows = [prepare_call(calls, 'retry-1')]
+        sends = [asyncio.create_task(dispatch(rows[0], releases[0]))]
+        await asyncio.sleep(0)  # First recovery is at the peer's held-reply barrier.
+        rows.append(prepare_call(calls, 'retry-2'))
+        sends.append(asyncio.create_task(dispatch(rows[1], releases[1])))
+        await asyncio.sleep(0)
+        try:
+            assert [w['invocation_id'] for w in wire] == [key] * 3
+            assert [w['intent'] for w in wire] == ['invoke', 'recover', 'recover']
+            assert effects == [key] and not any(send.done() for send in sends)
+            i, j = order
+            releases[i].set()
+            assert await sends[i] == 'original receipt'
+            block = {'tool_use_id': rows[i]['tool_use_id'], 'content': 'done'}
+            if terminal != 'success':
+                block.update(is_error=True, content=json.dumps({'error': {'code': {
+                    'completed-error': 'domain_failure', 'unknown': 'upstream_outcome_unknown',
+                    'conflict': 'invocation_key_conflict'}[terminal]}}))
+            calls.observe(block)
+            assert prepare_call(calls, 'fresh-after-terminal')['invocation_id'] != key
+            releases[j].set()
+            assert await sends[j] == 'original receipt'
+            calls.observe({'tool_use_id': rows[j]['tool_use_id'], 'is_error': True, 'content': 'lost sibling'})
+            assert prepare_call(calls, 'after-stale-ambiguity')['invocation_id'] != key
+        finally:
+            for release in releases:
+                release.set()
+            await asyncio.gather(*sends)
+    asyncio.run(run())
+
+
+def test_repeated_ambiguous_and_refused_recoveries_keep_order_and_isolation():
+    calls = workflowy.WorkflowyInvocations()
+    first, independent = prepare_call(calls, 'a'), prepare_call(calls, 'b')
+    ka, kb = first['invocation_id'], independent['invocation_id']
+    assert ka != kb
+    for row in (first, independent):
+        calls.input(row, CAPABLE)
+        calls.observe({'tool_use_id': row['tool_use_id'], 'is_error': True, 'content': 'lost'})
+    for tool_id in ('r1', 'r2', 'r3'):
+        row = prepare_call(calls, tool_id)
+        assert (row['invocation_id'], row['intent']) == (ka, 'recover')
+        calls.input(row, CAPABLE)
+    calls.observe({'tool_use_id': 'r1', 'is_error': True, 'content': 'lost recovery'})
+    calls.observe({'tool_use_id': 'r2', 'is_error': True, 'content': json.dumps({'error': {
+        'code': 'restarting', 'outcome': 'not_sent', 'retry_after': 2}})})
+    assert prepare_call(calls, 'r4')['invocation_id'] == ka
+    for changed in (prepare_call(calls, 'agent', agent='child'), prepare_call(calls, 'input', raw='{}'),
+                    prepare_call(calls, 'tool', tool='mcp__workflowy__anchor')):
+        assert changed['invocation_id'] not in (ka, kb)
+    calls.observe({'tool_use_id': 'r3', 'content': 'done'})
+    assert prepare_call(calls, 'next-group')['invocation_id'] == kb
+
+
+@pytest.mark.parametrize('affinity', ['known', 'missing', 'old-boolean'])
+def test_legacy_attempt_affinity_cannot_disable_new_capable_instance(affinity):
+    calls = workflowy.WorkflowyInvocations()
+    first = prepare_call(calls, 'original')
+    calls.input(first, CAPABLE if affinity != 'missing' else {'protocol': 1})
+    calls.observe({'tool_use_id': 'original', 'is_error': True, 'content': json.dumps({'error': {
+        'code': 'forbidden_parameter', 'message': "forbidden parameter '_nexus'"}})})
+    if affinity == 'old-boolean':
+        first.pop('legacy_instance', None)
+        first['unkeyed_fallback'] = True  # Old persisted rows are readable, not proof about C.
+    assert calls.capability == {}
+    retry = prepare_call(calls, 'retry')
+    actual = calls.input(retry, {'protocol': 1, 'instance_id': 'c' * 32})
+    assert json.loads(actual)['params']['_nexus'] == {
+        'protocol': 1, 'invocation_id': first['invocation_id'], 'intent': 'invoke'}
+    assert retry['keyed'] is True
+
+
+def test_fresh_incapable_invoke_and_uncertain_incapable_recover_remain_distinct():
+    calls = workflowy.WorkflowyInvocations()
+    first = prepare_call(calls, 'a')
+    assert calls.input(first, {}) == RAW_CALL
+    calls.observe({'tool_use_id': 'a', 'is_error': True, 'content': 'lost'})
+    assert calls.input(prepare_call(calls, 'b'), {}) is None
+
+
+def permission_session(store, sid, generation):
+    events, sends = [], []
+    session = SimpleNamespace(sid=sid, generation=generation, store=store, pending=set(), root_search_hooked={},
+        record={'pending_native_requests': {}}, workflowy_invocations=workflowy.WorkflowyInvocations(),
+        workflowy_permission_tasks={}, host=SimpleNamespace(supervisor=SimpleNamespace(incident=lambda *a, **k: None)),
+        reset_settlement=lambda: None, event=lambda kind, detail=None: events.append((kind, detail)),
+        reset_for_input=lambda *a: None)
+    session.update = lambda **kw: session.record.update(kw)
+    session.enqueue = lambda payload, kind, detail: sends.append(payload)
+    session.permission = MethodType(NativeSession.permission, session)
+    session.project = MethodType(NativeSession.project, session)
+    # project returns after observing a child result, avoiding unrelated primary-turn projection.
+    return session, events, sends
+
+
+def permission_text(rid='cached', tool_id='original', raw=RAW_CALL, agent='original-agent'):
+    return ('{"type":"control_request","request_id":' + json.dumps(rid) + ',"request":'
+            '{"subtype":"can_use_tool","tool_name":"mcp__workflowy__node","tool_use_id":' + json.dumps(tool_id) +
+            ',"agent_id":' + json.dumps(agent) + ',"input":' + raw + '}}')
+
+
+def project_loss(session, tool_id='original', content='Connection closed', failed=True):
+    event = {'type': 'user', 'parent_tool_use_id': 'agent-parent', 'message': {'content': [{
+        'type': 'tool_result', 'tool_use_id': tool_id, 'is_error': failed, 'content': content}]}}
+    session.project(event, json.dumps(event), 'fixture:result')
+
+
+@pytest.mark.parametrize('generation', [1, 2])
+def test_cached_permission_restores_original_association_before_enqueue_and_observes_loss(tmp_path, generation):
+    store = Store(tmp_path / 'cache-observer')
+    sid = str(uuid.uuid4())
+    old, _, original_sends = permission_session(store, sid, 1)
+    text = permission_text()
+    try:
+        old.permission(json.loads(text), text, 'evt:1', workflowy_capability=CAPABLE)
+        cached = store.permission(sid, 1, 'cached')
+        key = cached['workflowy_invocation']['invocation_id']
+        current, events, sends = permission_session(store, sid, generation)
+        unrelated = prepare_call(current.workflowy_invocations, 'unrelated', agent='other')
+        snapshot = dict(unrelated)
+        actual_enqueue = current.enqueue
+        def enqueue(payload, kind, detail):
+            assert ('original-agent', 'original') in current.workflowy_invocations.calls
+            actual_enqueue(payload, kind, detail)
+        current.enqueue = enqueue
+        changed = permission_text(tool_id='changed-incoming', raw='{}', agent='wrong-incoming')
+        for _ in range(2):
+            current.permission(json.loads(changed), changed, 'evt:2')
+        assert sends == original_sends * 2 == [(cached['response_raw'] + '\n').encode('utf-8')] * 2
+        assert store.db.execute('SELECT count(*) FROM permissions').fetchone()[0] == 1
+        assert unrelated == snapshot
+        project_loss(current)
+        outcome = next(detail for kind, detail in events if kind == 'workflowy_invocation_outcome')
+        assert (outcome['invocation_id'], outcome['state']) == (key, 'ambiguous')
+        retry = permission_text('retry', 'retry-tool')
+        current.permission(json.loads(retry), retry, 'evt:3', workflowy_capability=CAPABLE)
+        carrier = json.loads(sends[-1])['response']['response']['updatedInput']['params']['_nexus']
+        assert carrier == {'protocol': 1, 'invocation_id': key, 'intent': 'recover'}
+        assert ('wrong-incoming', 'changed-incoming') not in current.workflowy_invocations.calls
+        assert prepare_call(current.workflowy_invocations, 'different-agent', agent='different')['invocation_id'] != key
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('state', ['live', 'resolved', 'committed-resolved'])
+def test_cached_pending_decision_never_resets_newer_or_conclusive_observer(tmp_path, state):
+    store = Store(tmp_path / 'cache-preserve')
+    sid = str(uuid.uuid4())
+    session, _, _ = permission_session(store, sid, 1)
+    text = permission_text()
+    try:
+        session.permission(json.loads(text), text, 'evt:1', workflowy_capability=CAPABLE)
+        key = store.permission(sid, 1, 'cached')['workflowy_invocation']['invocation_id']
+        project_loss(session)
+        row = prepare_call(session.workflowy_invocations, 'newer', agent='original-agent')
+        if state != 'live':
+            project_loss(session, 'newer', content='completed', failed=False)
+        if state == 'committed-resolved':
+            store.event(sid, 1, 'workflowy_invocation_outcome', {'tool_use_id': 'original',
+                'invocation_id': key, 'state': 'resolved'})
+            session, _, _ = permission_session(store, sid, 2)
+        snapshot = {identity: dict(value) for identity, value in session.workflowy_invocations.calls.items()}
+        session.permission(json.loads(text), text, 'evt:2')
+        for identity, value in snapshot.items():
+            assert session.workflowy_invocations.calls[identity] == value
+        fresh = prepare_call(session.workflowy_invocations, 'after-cache', agent='original-agent')
+        assert (fresh['invocation_id'] == key) is (state == 'live')
+    finally:
+        store.db.close()
 
 
 @pytest.mark.parametrize('params', [

@@ -455,16 +455,21 @@ and splices `params._nexus:{protocol:1,invocation_id:K,intent:"invoke"}` into th
 Object params, JSON-object-string params and absent/null params are supported. Other values,
 including wide integers, decimal/exponent spelling and string escapes, are never float-round-tripped.
 The original input, rewritten input, key and exact permission response live together in the
-permission receipt; a replay of the same request ID returns that exact response and key.
+permission receipt; a replay of the same request ID returns that exact UTF-8 response and key plus its newline,
+with no second durable decision. Before redelivery, the observer merges that decision's original tool-use/agent
+association, even across the existing generation-cache lookup, without resetting live/newer or resolved calls.
 The root-search PreToolUse hook stays registered; no second invocation injector is registered.
 
 The host observes native tool results without changing them and rechecks/reconnects the native
 transport/catalog after an ambiguous loss or a typed restart refusal. After an ambiguous loss, a
-byte-identical reissue in the same generation adopts the unresolved key with `intent:"recover"`;
-recovery never starts a missing write. A conclusive answer (including outcome-unknown or conflict)
-resolves it, so the next intentional identical call gets a new key. A typed `restarting/not_sent`
+byte-identical reissue in the same generation adopts the unresolved key with `intent:"recover"`, including
+another reissue while a recovery is pending. Recovery never starts a missing write. A conclusive answer
+(including completed errors, outcome-unknown or conflict) resolves the whole lineage; late ambiguous sibling
+results cannot reopen it, so the next intentional identical call gets a new key. A typed `restarting/not_sent`
 reissue keeps K with `invoke` and waits `retry_after`. A pre-P4 `forbidden_parameter` naming
-`_nexus` proves that request did not run; its reissue is unkeyed. Concurrent identical calls that
+`_nexus` proves that request did not run; compatibility is unkeyed only for the same known attempted/probed
+instance affinity. That refusal does not identify a replacement peer: a newly advertised capable instance
+gets K/intent again, and missing affinity or old boolean-only rows cannot suppress its capability. Concurrent identical calls that
 have not lost their answer get distinct keys. Do not relaunch map.refresh to recover a reply.
 If a recovery meets an older, incapable daemon (for example after rollback), the host answers
 `upstream_outcome_unknown` through the existing permission response instead of dispatching an

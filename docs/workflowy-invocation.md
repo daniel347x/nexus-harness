@@ -37,9 +37,12 @@ Recovery stays inside the original SDK abort signal and one-hour execution budge
   returns the retained receipt or a conclusive unknown outcome. Restarting during recovery does not turn it back
   into `invoke`. A missing receipt never executes work.
 - If core cannot complete recovery (for example, it closes a sibling transport), `execute.after` keeps the
-  unresolved key. A byte-identical model re-issue in the same session adopts it with `recover` (or `invoke` if
-  the only attempt was proven refused). An answered key, including a failed receipt, conflict or unknown result,
-  is resolved; the next identical call is new. Concurrent intentional calls do not share keys.
+  unresolved logical key. Every byte-identical model re-issue bound while it is unresolved, including overlapping
+  pending recoveries, keeps it with sticky `recover` (or `invoke` if the only attempts were proven refused).
+  Each hook binding finishes separately; one sibling's cleanup cannot evict another's transport association.
+  A conclusive delivered answer, including a failed receipt, conflict or unknown result, ends adoption; a parsed
+  reply lost by core does not. Stale sibling cleanup cannot reopen it. The next identical call after resolution
+  is new; initially intentional identical concurrent calls do not share keys.
 - Unkeyed ambiguous writes are not retried. Other MCP tools, model requests and the other plugins are unchanged.
 
 For these Workflowy calls (keyed or compatibility-unkeyed), the wrapper inspects a clone through the matching JSON-RPC response before returning the
