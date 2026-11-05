@@ -530,10 +530,10 @@ class Relay(BaseHTTPRequestHandler):
 #   id=opc-proxy@HandoffServer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Counts accepted sockets before dispatch and drains them without a deadline; shared listener FD ownership preserves the kernel accept queue while old listener references close.,
+#   comment=Counts accepted sockets before dispatch and contains connection-local retirement faults while unrelated handlers drain without a deadline; shared listener FD ownership preserves the kernel accept queue.,
 # ]
 class HandoffServer(ThreadingHTTPServer):
-    """Accepted sockets outlive listener retirement, including incomplete HTTP headers."""
+    """Accepted sockets outlive listener retirement and other connections' accept/dispatch faults."""
     allow_reuse_port = True
     daemon_threads = True
 
@@ -579,15 +579,24 @@ class HandoffServer(ThreadingHTTPServer):
             self.drain_condition.notify_all()
 
     def drain(self):
-        """Drain queued accepts, close only our listener reference, then finish all accepted calls."""
+        """Contain aborted accepts/failed dispatch, then finish every admitted handler.
+
+        As in the serving loop, a failed dispatch cleans only that request. Its
+        admission count was already released by process_request; unrelated work
+        still belongs here until its actual handler returns and main can flush
+        the observer FIFO. An aborted connection does not exhaust the queue.
+        """
         while True:
             try:
                 request, address = self.get_request()
-            except InterruptedError:
+            except (InterruptedError, ConnectionAbortedError):
                 continue
             except BlockingIOError:
                 break
-            self.process_request(request, address)
+            try:
+                self.process_request(request, address)
+            except Exception:
+                self.shutdown_request(request)
         # During handoff the successor owns this SAME socket. A connection that
         # arrives after EAGAIN but before close stays queued for the successor,
         # rather than being reset by closing a distinct reuse-port accept queue.

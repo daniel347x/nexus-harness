@@ -384,7 +384,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Original epochs publish live physical facts independently of enrichment; off-path authority unions preserve global witness ambiguity and acknowledged resolutions alongside exact native checkpoints and lifecycle retention.,
+#   comment=Original epochs publish live physical facts independently of enrichment; durable and live needs recover native coverage before certification while exact proofs acknowledgements and original ownership survive lifecycle retention.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -404,7 +404,8 @@ class ObservationStore:
     Each serving epoch owns one atomic snapshot, never another epoch's rows.
     Birth-time immutable checkpoint descriptors seed independent cursors only
     where their exact needed-key certificates carry the matching witnesses;
-    later foreign snapshots can rewind, never advance, a consumer's cursors.
+    current live-only needs participate too. Later durable or live discovery can
+    rewind, never advance, a consumer's cursors before certifying a new need.
     Short snapshot I/O transactions give coherent foreign reads/resolution acks,
     not a lifetime handoff lock. Native read/checkpoint cycles exclude cleanup.
     A process-local observation socket serves only this owner's immutable cells,
@@ -1057,8 +1058,9 @@ class ObservationStore:
         For each needed exchange, a candidate must retain its witnesses at that
         cursor. Take its furthest certified cursor, then the minimum across ALL
         obligations. An unrelated epoch's advanced EOF cannot donate a skip.
-        Older dead authorities do not force rereads once a newer consumer has
-        durably carried their exact needs/witnesses forward.
+        Current live-only open/unresolved rows are obligations even before their
+        original's first durable admission. Older dead authorities do not force
+        rereads once a newer consumer has carried exact needs/witnesses forward.
         """
         candidates = []
         for data in snapshots:
@@ -1068,7 +1070,8 @@ class ObservationStore:
                 self._merge_checkpoint_facts(checkpoint)
                 candidates.append((checkpoint, files, {key for need in checkpoint.get("needs", []) if (key := need_key(need))}))
         paths = {path for _, files, _ in candidates for path in files}
-        needs = {(r["exchange_id"], r["proxy_attempt"]) for r in self.retained.values()} | set(self.pending_native_needs)
+        needs = set(self.retained) | set(self.pending_native_needs) | {
+            key for key, row in self.foreign_live.items() if row.get("unresolved") or row.get("relay_end_at_ms") is None}
         certified = list(candidates)
         # Current foreign witnesses can make an older suffix sufficient, but
         # cannot move the birth frontier forward after local forwarding began.
@@ -1115,7 +1118,7 @@ class ObservationStore:
         self.native_obligations = needs
 
     def _rewind_new_needs(self, sources):
-        """New foreign obligations may recover an older suffix; never inherit a later cursor."""
+        """Recover new durable/live obligations before certification; never advance a cursor."""
         for key, data in sources.items():
             if key in self.native_obligations:
                 continue
@@ -1247,10 +1250,12 @@ class ObservationStore:
     #   id=opc-stream@sync_live_epochs,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Off-path exact-peer reads project each living original epoch's current physical/retry facts and source-attributed failure; durable final acknowledgements supersede cached live views without stale adoption.,
+    #   comment=Off-path exact-peer reads project original physical/retry facts and failure; newly live-discovered native needs rewind uncovered history before certification while final acknowledgements supersede cached views.,
     # ]
     def _sync_live_epochs(self):
+        """Discover current original rows AND their coverage obligations, not durable ownership."""
         rows, sources = {}, []
+        native_sources = {}
         for data in self.epoch_snapshots.values():
             epoch, writer = data.get("proxy_epoch"), data.get("writer", {})
             if epoch == self.epoch:
@@ -1305,10 +1310,17 @@ class ObservationStore:
                     if proof and resolution_applies(proof, row):
                         row.update(unresolved=False, resolved_by=proof["resolved_by"])
                     rows[key] = row
+                    if row.get("unresolved") or row.get("relay_end_at_ms") is None:
+                        native_sources[key] = data
             # Attribute durable failed-source endings too, including after exit.
             for key, row in list(self.retained.items()):
                 if row.get("proxy_epoch") == epoch:
                     self.retained[key] = {**row, "observer": source}
+        # A live admission may be newer than its original's durable checkpoint.
+        # Listing it in the next checkpoint.needs cannot certify bytes consumed
+        # (and possibly pruned) before discovery. Reuse the same recovery owner
+        # as durable discovery, before _checkpoint can mark the need covered.
+        self._rewind_new_needs(native_sources)
         if rows != self.foreign_live:
             self.foreign_live = rows
             self.native_revision += 1

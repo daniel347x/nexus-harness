@@ -83,8 +83,9 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   still prints. Native file anomalies qualify their source generation, not every new session. Vanished source
   cursors/codes clear, but facts relying on lost evidence stay qualified. Checkpoint v3 carries source qualifications
   plus exact needed-key/witness certificates. Birth-time snapshot descriptors and conservative certified cursors
-  prevent another consumer's EOF from skipping needed closed steps; new foreign needs can rewind, never advance,
-  a cursor. Legacy uncertified needs/unscoped byte codes get a qualified off-path read, not global sticky coverage.
+   prevent another consumer's EOF from skipping needed closed steps; current live-only needs participate before
+   certification too. New durable/live foreign needs can rewind, never advance, a cursor. Legacy uncertified needs/
+   unscoped byte codes get a qualified off-path read, not global sticky coverage.
   Native retention runs **only immediately before `oc_payload_proxy.sh restart` starts its replacement**, never on
   an observer tick, ordinary start or stop: whole epochs older than seven days need dead native process owners,
   matching durable EOF coverage for every live consuming proxy epoch, and exclusive native-read exclusion. Unknown

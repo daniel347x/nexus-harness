@@ -85,7 +85,8 @@ This independent restart has no fleet-idle/quiet check and does not replace Open
 receives a reference to the **same SO_REUSEPORT-enabled kernel listener/accept queue** over a local Unix FD handoff
 before the old acceptor retires. Queued connections, incomplete HTTP headers, streams and pre-byte retry/backoff
 remain admitted; the old process finishes them **without a drain deadline**. Main keeps serving until its watcher
-requests listener shutdown, then drains accepted calls and FIFO-flushes its observer. No model timeout is changed.
+requests listener shutdown, then drains accepted calls and FIFO-flushes its observer. An aborted queued accept or
+another request's failed handler dispatch does not end unrelated admitted work or bypass that flush. No model timeout is changed.
 
 **The one installing transition is different:** an already-running legacy listener has no handoff capability and
 was not bound with SO_REUSEPORT. The script explicitly prints `legacy stop/start`; that one transition can interrupt
@@ -101,8 +102,9 @@ writer's own unresolved rows, native checkpoint and positive foreign-resolution 
 `stream-unresolved.json` remains readable. Foreign rows are not re-owned by successors, so a stale adoption cannot
 resurrect a positively resolved original. Short snapshot I/O transactions give coherent acknowledgement/proof
 release; no lifetime persistence lock waits for an old drain. Checkpoint v3 binds exact needed exchange keys to
-their retained native witnesses. Birth-time immutable descriptors and conservative per-need cursor selection avoid
-inheriting somebody else's advanced EOF; a newly discovered foreign need may rewind, never advance, a cursor.
+their retained native witnesses. Birth-time immutable descriptors and conservative per-need cursor selection include
+current live-only open/unresolved rows, avoiding somebody else's advanced EOF. Newly discovered durable or live needs
+may rewind, never advance, a cursor before certification, recovering witnesses previously skipped or pruned.
 Legacy uncertified needs require a qualified off-path read once; subsequent certified restarts skip unchanged bytes.
 Each living original epoch separately serves its current immutable physical/retry cells on a process-local Unix
 observation socket until its admitted calls finish. The answering successor polls these endpoints off-path, outside
