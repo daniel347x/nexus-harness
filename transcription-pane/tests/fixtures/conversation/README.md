@@ -33,7 +33,8 @@ these as its second argument. With no dependencies the shipped browser clocks, t
 
 The native transcript (`host-replay`) protocol starts a no-cursor read at row 0, matching
 `ClaudeReader.events`; the other three readers default to their tail. Its scale baseline
-records that first useful chronological page, then uses the actual presenter's Show near
+captures that first useful chronological page immediately after the initial read (before
+the generic settle delay can include a later Following page), then uses the actual presenter's Show near
 the end to prepare the unloaded return bridge. It never fabricates a tail response for a
 native first-page request or counts a Show that did not land as retained-load success.
 

@@ -63,7 +63,7 @@
   //   id=opc-pane-tests@mountConversationShell,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Mounts real editor/sessions or phone/Programs pages with fixture IO clocks storage and limits and actual direct-parent wiring; the trace adapter waits for the exact validated destination generation before a scheduled Manager Send.,
+  //   comment=Mounts real editor/sessions or phone/Programs with fixture dependencies and direct-parent wiring; can capture the first native page before a later Following settle and waits for the exact validated destination generation before a scheduled Send.,
   // ]
   async function mountConversationShell({device,id,reader,storage=H.makeStorage(),limits={},programs=false}) {
     const frame=document.createElement('iframe');frame.className='fixture-shell'+(device==='phone'?' fixture-phone':'');frame.title='Actual '+device+' fixture '+id;document.body.append(frame);
@@ -152,6 +152,11 @@
           }else{
             const session={...row,label:row.role,id:row.id,key:selected.sessionKey};
             api.openSession({schemaVersion:1,type:'open-session',session},{readOnly:true});
+          }
+          if(action.captureFirstPage){
+            // Observe the initial useful native page, not a later poll reached by the generic settle delay.
+            await until(()=>device==='desktop'?api.state.rows.size>0:chat()?.loaded&&chat()?.rows.size>0,'first actual page');
+            const first=adapter.snapshot();timings.push({actor:id,source:selected.source,action:action.type,ms:performance.now()-started});return first;
           }
           await settle();
         }else if(action.type==='draft'){
@@ -276,7 +281,7 @@
   //   id=opc-pane-tests@measureConversationBaseline,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Records four-source actual-shell timings and known retention probes with hashes and environment limits; native transcript first-screen uses its real zero-start and a real Show near the end prepares its unloaded bridge. No latency threshold or future behavior is declared green.,
+  //   comment=Records four-source actual-shell timings and known retention probes with hashes and limits; captures the initial native zero-start page before later Following and uses real Show to prepare its bridge. Retains requests even on failure; no latency threshold or future behavior is declared green.,
   // ]
   async function measureConversationBaseline(manifest){
     const measurements=[],fixtureHashes=[],probes=[];
@@ -301,8 +306,8 @@
           sample.phase=device+':mount';
           reader.plan({id:'inventory-'+id,lane:'inventory',path:'/api/claude/sessions',tab:id,hold:true});
           const actor=await mountConversationShell({device,id,reader});actors.push(actor);
-          const boot=performance.now()-started,openStart=performance.now();await actor.dispatch({type:'open',source});
-          const first=actor.snapshot();sample.raw.push({actor:id,metric:'first-useful-selected-screen',kind:'cold-page-and-model',bootMs:boot,openMs:performance.now()-openStart,totalMs:performance.now()-started,
+          const boot=performance.now()-started,openStart=performance.now(),initial=await actor.dispatch({type:'open',source,captureFirstPage:source==='host-replay'});
+          const first=initial || actor.snapshot();sample.raw.push({actor:id,metric:'first-useful-selected-screen',kind:'cold-page-and-model',bootMs:boot,openMs:performance.now()-openStart,totalMs:performance.now()-started,
             rows:first.rows.length,inventoryStillHeld:[...reader.pending.values()].some(p=>p.request.rule==='inventory-'+id),heap:performance.memory?.usedJSHeapSize ?? null});
           sample.observations.push({phase:'first-screen',actor:id,snapshot:first});
           check(source+' '+scale.rows+' '+device+': cold rows match the independent fixture oracle',H.observePresenter({id,snapshot:()=>first},
@@ -364,7 +369,7 @@
           actor.dispose();
         }
         sample.requests=requestSummary(reader);sample.storage=actors.map(a=>({actor:a.id,...a.storage.snapshot()}));sample.phase='collected';
-      }finally{for(const actor of actors)actor.dispose();}
+      }finally{sample.requests=requestSummary(reader);for(const actor of actors)actor.dispose();}
     }
     availability.push({measurement:'MN1',status:'partial',performed:'Actual desktop and phone-style Chrome, all four sources at 531/965/1290 rows with 3k/10k Library entries; raw cold-page/model and warm-reopen UI timings, outline, Starred, note and Show.',
       unperformed:'Native producer cold index/IO, real iPhone/WebKit and repeated settled edit/Send-generation retirement counts. Fixture IO is memory-only; asset cache is warm after first case. No real-device or end-to-end seconds assurance.'},
@@ -389,11 +394,13 @@
       const fixtures=H.SOURCES.map(source=>H.makeScaleFixture({source,rows:120})),library=await H.makeLibraryFixture({count:8,fixture:fixtures[0]}),
         reader=H.makeReader({fixtures,library,origin:location.origin}),settings={refine_provider:'openrouter',refine_openrouter_api_key:'inert',refine_openrouter_model:'anthropic/claude-opus-5.5'},
         shared=H.makeStorage(settings);
+      window.conversationFixtureEvidence={runs,observations,timings,availability,errors,requests:reader.requests,phase:'faults:mount'};
       for(const tab of ['tab-A','tab-B','phone-A'])reader.plan({id:'inventory-'+tab,lane:'inventory',tab,path:'/api/claude/sessions',hold:true});
       const desktop=await mountConversationShell({device:'desktop',id:'tab-A',reader,storage:shared}),
         other=await mountConversationShell({device:'desktop',id:'tab-B',reader,storage:shared}),
         phone=await mountConversationShell({device:'phone',id:'phone-A',reader,storage:H.makeStorage(settings)});
       const actors=[desktop,other,phone],drive=async trace=>{const result=await H.runTrace({trace,presenters:actors,reader,clock:desktop.clock});runs.push(result);observations.push(...result.observations);return result;};
+      window.conversationFixtureEvidence.phase='faults:held-reads';
       await drive([{type:'open',source:'host-stored'}]);
       check('actual selected rows can be observed while both tab and phone inventories are held',actors.every(a=>a.snapshot().rows.length)&&
         ['tab-A','tab-B','phone-A'].every(tab=>[...reader.pending.values()].some(p=>p.request.rule==='inventory-'+tab)));
@@ -450,6 +457,7 @@
         await other.dispatch({type:'noteCancel'});
       }
       const key=Object.keys(library.entries)[1];
+      window.conversationFixtureEvidence.phase='faults:notes-marks';
       await until(()=>actors.every(a=>a.w.opcItemStars.available),'actual item-store clients');
       reader.plan({id:'note-A',lane:'ack',tab:desktop.id,path:'/api/item-stars',hold:true});
       const writeA=desktop.dispatch({type:'note',key,text:'A exact overlapping saved note'});
@@ -495,6 +503,7 @@
       await smallPhone.dispatch({type:'open',source:'host-stored'});
       check('injected phone bound reaches its actual existing tail rule without a source patch',smallPhone.snapshot().rows.filter(r=>r.sourceText?.trim()).length===6);smallPhone.dispose();
       const old=actors.map(a=>a.snapshot());
+      window.conversationFixtureEvidence.phase='faults:renewal';
       reader.renew('host-stored',{generation:2});reader.change('host-stored',{remove:[fixtures[0].events[21].uuid],
         insert:[{at:1,event:{...fixtures[0].events[0],uuid:'inserted_during_renewal',recordRef:'inserted_during_renewal'}}],
         finalize:[{uuid:fixtures[0].events[22].uuid,text:'Finalized during renewal',partial:false}]});
@@ -504,6 +513,7 @@
       await drive([{type:'paneReset'},{type:'observe'}]);
       check('pane reset remounts actual pages over the same isolated Library and recoverable storage',actors.every(a=>a.snapshot().rows.length&&a.snapshot().viewId===fixtures[0].viewId));
       reader.datasets.set('host-replay',H.makeScaleFixture({source:'host-replay',rows:531}));
+      window.conversationFixtureEvidence.phase='faults:native-outline';
       for(const actor of actors)reader.plan({id:'outline-fail-'+actor.id,lane:'read',tab:actor.id,source:'host-replay',lean:true,
         match:r=>r.query.fromSeq==='100',error:'fixture outline failed after real progress'});
       await drive([{type:'open',source:'host-replay'},{type:'rounds'}]);
@@ -515,6 +525,7 @@
         future_failure_cleared:actors.every(a=>a.snapshot().outline.every(o=>!o.failed))});
       check('actual row builders and outline retry retain source progress after the scheduled failure',actors.every(a=>reader.requests.some(r=>r.rule==='outline-fail-'+a.id&&r.status===503)));
       reader.datasets.set('opencode',H.makeScaleFixture({source:'opencode',rows:531}));
+      window.conversationFixtureEvidence.phase='faults:lean400';
       for(const actor of actors)reader.plan({id:'lean400-'+actor.id,lane:'read',tab:actor.id,source:'opencode',lean:true,error:'fixture lean unsupported',status:400});
       await drive([{type:'open',source:'opencode'},{type:'rounds'}]);
       await until(()=>actors.every(a=>a.snapshot().outline.some(o=>o.unsupported)),'actual lean-400 observation');
