@@ -4659,7 +4659,9 @@ than a `file://` opaque origin for their direct parent handshake.
 inert background Refine, storage failure and renewal on those actual shells. The C13 transport, deterministic
 clock, observation schema and generated scale/Library inputs are maintained under `tests/fixtures/conversation/`
 and `tests/conversation-harness.cjs`; `conversation-harness.test.cjs` checks the fixture machinery and corruption
-detection, not a substitute presenter. Production scripts are not text-patched on this new path. Raw baseline
+detection, not a substitute presenter. Explicit readers/clocks stay fixture-owned; without injection, IO and
+scheduling look up the current browser methods, including a fixture's later fetch/frame replacement.
+Production scripts are not text-patched on this new path. Raw baseline
 probes and unavailable iPhone/WebKit measurements are labelled separately from passing regression assertions.
 The `conversation-baseline-SOURCE-ROWS` selections (four sources × 531/965/1290 rows) retain actual-shell
 timings and known failing retention probes separately. `conversation-device` loads the real phone page at

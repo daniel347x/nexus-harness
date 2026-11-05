@@ -4,14 +4,18 @@
 //   id=opc-pane@phoneManager,
 //   slice_labels=opc-pane,opc-conversation,
 //   kind=ast,
-//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies supplied on its script element; ordinary startup retains all existing paging retention target and Send policy.,
+//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies; default IO and scheduling delegate to current browser methods while explicit fixture dependencies stay isolated. Existing paging retention target and Send policy remain.,
 // ]
 const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
   const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
-  const fetch=reader ? reader.fetch.bind(reader) : globalThis.fetch.bind(globalThis);
-  const setTimeout=hostClock.setTimeout?.bind(hostClock), clearTimeout=hostClock.clearTimeout?.bind(hostClock),
-    setInterval=hostClock.setInterval?.bind(hostClock), clearInterval=hostClock.clearInterval?.bind(hostClock);
-  const requestAnimationFrame=hostClock.requestAnimationFrame?.bind(hostClock), cancelAnimationFrame=hostClock.cancelAnimationFrame?.bind(hostClock);
+  // Default lookup remains late, as before C13; only explicit fixture dependencies are captured.
+  const fetch=reader ? reader.fetch.bind(reader) : (...args)=>globalThis.fetch(...args);
+  const setTimeout=timers ? timers.setTimeout?.bind(timers) : (...args)=>globalThis.setTimeout(...args),
+    clearTimeout=timers ? timers.clearTimeout?.bind(timers) : (...args)=>globalThis.clearTimeout(...args),
+    setInterval=timers ? timers.setInterval?.bind(timers) : (...args)=>globalThis.setInterval(...args),
+    clearInterval=timers ? timers.clearInterval?.bind(timers) : (...args)=>globalThis.clearInterval(...args);
+  const requestAnimationFrame=timers ? timers.requestAnimationFrame?.bind(timers) : (...args)=>globalThis.requestAnimationFrame(...args),
+    cancelAnimationFrame=timers ? timers.cancelAnimationFrame?.bind(timers) : (...args)=>globalThis.cancelAnimationFrame(...args);
   const TAIL_PROSE=limits.tailProse ?? 80;
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);

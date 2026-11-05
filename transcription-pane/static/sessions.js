@@ -78,15 +78,19 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Shared viewer/sidebar owner with optional C13 reader clock and limits injection and the existing bootstrap call preserved; shipped defaults and authority are unchanged. Programs returns use foldTree; History shares canonical marks while guarding live writes and placement; desktop rounds re-host with one feeder/painter.,
+  //   comment=Shared viewer/sidebar owner with optional C13 reader clock and limits injection; default IO and scheduling delegate to current browser methods and the existing bootstrap is preserved. Programs returns use foldTree; History guards live writes and placement; desktop rounds re-host with one feeder/painter.,
   // ]
   function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
-    // C13 dependencies only: ordinary page startup uses the same browser IO, clocks and bounds as before.
+    // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
+    // Explicit fixture dependencies stay owned by their reader/clock, not later window substitutions.
     const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
-    const fetch=reader ? reader.fetch.bind(reader) : globalThis.fetch.bind(globalThis);
-    const setTimeout=hostClock.setTimeout?.bind(hostClock), clearTimeout=hostClock.clearTimeout?.bind(hostClock),
-      setInterval=hostClock.setInterval?.bind(hostClock), clearInterval=hostClock.clearInterval?.bind(hostClock);
-    const requestAnimationFrame=hostClock.requestAnimationFrame?.bind(hostClock), cancelAnimationFrame=hostClock.cancelAnimationFrame?.bind(hostClock);
+    const fetch=reader ? reader.fetch.bind(reader) : (...args)=>globalThis.fetch(...args);
+    const setTimeout=timers ? timers.setTimeout?.bind(timers) : (...args)=>globalThis.setTimeout(...args),
+      clearTimeout=timers ? timers.clearTimeout?.bind(timers) : (...args)=>globalThis.clearTimeout(...args),
+      setInterval=timers ? timers.setInterval?.bind(timers) : (...args)=>globalThis.setInterval(...args),
+      clearInterval=timers ? timers.clearInterval?.bind(timers) : (...args)=>globalThis.clearInterval(...args);
+    const requestAnimationFrame=timers ? timers.requestAnimationFrame?.bind(timers) : (...args)=>globalThis.requestAnimationFrame(...args),
+      cancelAnimationFrame=timers ? timers.cancelAnimationFrame?.bind(timers) : (...args)=>globalThis.cancelAnimationFrame(...args);
     const PAGE_BYTES=limits.pageBytes ?? DEFAULT_CONVERSATION_LIMITS.pageBytes,
       WINDOW_BYTES=limits.maxWindowBytes ?? DEFAULT_CONVERSATION_LIMITS.maxWindowBytes,
       WINDOW_EVENTS=Object.hasOwn(limits,'maxResidentRows') ? (limits.maxResidentRows ?? Infinity) : DEFAULT_CONVERSATION_LIMITS.maxResidentRows;
