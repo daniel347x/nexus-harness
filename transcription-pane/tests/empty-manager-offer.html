@@ -84,7 +84,10 @@
     api.activity();api.inventory(true);
     check('a real mouse press held across a repaint keeps its target mounted',offer()===button&&button.isConnected);
     const generation=state.generation;await request('mouse',{action:'release',...point(button)});
-    await until(()=>parentApi.state.claudeTarget?.executionId===newest.executionId,'validated Claude target');
+    // Parent authority is published before its postMessage ACK reaches the viewer. Observe both boundaries;
+    // the assertions below still require the exact target and exactly one conversation opening.
+    await until(()=>parentApi.state.claudeTarget?.executionId===newest.executionId&&!state.targetAction&&
+      /Ready: sending to/.test(el('target-status').textContent),'validated Claude target and viewer ACK');
     check('one click takes the Manager-row path exactly once: conversation open and validated Send / Refine target',state.session?.executionId===newest.executionId&&state.generation===generation+1&&
       parentApi.state.claudeTarget.executionId===newest.executionId&&/Ready: sending to/.test(el('target-status').textContent));
     check('selected: the ordinary status bar, name, solid border and status role are back; the offer is gone',!offer()&&bar().getAttribute('role')==='status'&&hw.getComputedStyle(bar()).borderTopStyle==='solid'&&
