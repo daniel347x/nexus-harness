@@ -84,8 +84,17 @@ class RouteCase(unittest.TestCase):
             if not any(k.lower() == 'content-type' for k, _ in fields):
                 conn.putheader('Content-Type', 'application/json')
             conn.putheader('Content-Length', str(len(payload)))
-        conn.endheaders(payload)
+        send_error = None
+        try:
+            conn.endheaders(payload)
+        except (BrokenPipeError, ConnectionResetError) as error:
+            # _bounded_json may answer 413 and close before this upload finishes. Observe
+            # that real reply; never reinterpret an unrelated transport failure as a pass.
+            send_error = error
         reply = conn.getresponse()
+        if send_error is not None and reply.status != 413:
+            conn.close()
+            raise send_error
         read = reply.read()
         assert reply.getheader('Access-Control-Allow-Origin') is None
         conn.close()
@@ -93,6 +102,19 @@ class RouteCase(unittest.TestCase):
 
 
 class MarksRoute(RouteCase):
+    def test_oversized_upload_reads_the_real_413_after_peer_closed_during_send(self):
+        original = http.client.HTTPConnection.endheaders
+        for failure in (BrokenPipeError, ConnectionResetError):
+            with self.subTest(error=failure.__name__):
+                def closed_during_body(connection, message_body=None, **kwargs):
+                    # Send the real oversized Content-Length, then model the peer close
+                    # at the client's body-send boundary. The real Handler supplies 413.
+                    original(connection, **kwargs)
+                    raise failure('fixture peer closed during oversized upload')
+                with mock.patch.object(http.client.HTTPConnection, 'endheaders', closed_during_body):
+                    status, reply = self.request(method='POST', raw=b'x' * (512 * 1024 + 1))
+                self.assertEqual((status, reply['status']), (413, 'body-limit'))
+
     def test_roundtrip_addressed_by_any_stamped_key(self):
         status, reply = self.request(of(key('msg_a')))
         assert status == 200 and reply == {'schemaVersion': 1, 'kind': 'round-reads', 'session': SESSION,

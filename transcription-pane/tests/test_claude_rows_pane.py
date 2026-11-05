@@ -17,6 +17,7 @@ import test_claude_live as fixtures
 import server
 import claude_live as live
 from claude_reader import ClaudeReader, ReaderError
+from item_keys import read_ref, make_ref
 
 
 class RowsHost(InertHost):
@@ -113,6 +114,12 @@ class CheckedClient(live.PaneHostClient):
         return self.host.call(method, **params)
 
 
+# @beacon[
+#   id=opc-pane-tests@normalizedRowFixture,
+#   slice_labels=opc-pane,opc-conversation,
+#   kind=ast,
+#   comment=Compares rows-IPC and replay fixtures while masking only process-local handle witnesses; item refs retain backend position and permanent keys and arbitrary user/tool ref fields remain exact.,
+# ]
 def normalized(value):
     if isinstance(value, list):
         return [normalized(v) for v in value]
@@ -132,9 +139,31 @@ def normalized(value):
             out[k] = 'REF'+separator+suffix
         elif k == 'after' and 'agent' in value and 'ordinal' in value:
             out[k] = bool(v)
+        elif (k == 'ref' and isinstance(v, str) and v.startswith('r1.') and
+              isinstance(value.get('key'), str) and value['key'].startswith('item:')):
+            # Each facade mints independent address handles. Preserve the real ref grammar,
+            # backend, address arity and position, masking only those process-local handles.
+            backend, address, seq = read_ref(v)
+            out[k] = [backend, [bool(part) for part in address] if backend == 'claude' else address, seq]
         else:
             out[k] = normalized(v)
     return out
+
+
+class NormalizedRefsTests(unittest.TestCase):
+    def test_only_process_local_item_ref_addresses_are_masked(self):
+        def star(backend, address, seq, key='item:claude:cc-11111111-1111-4111-8111-111111111111@native'):
+            return {'key': key, 'ref': make_ref(backend, address, seq)}
+        original = star('claude', ['session-A', 'scope-A'], 17)
+        self.assertEqual(normalized(original), normalized(star('claude', ['session-B', 'scope-B'], 17)))
+        for different in (star('claude', ['session-B', 'scope-B'], 18),
+                          star('history', ['archived-key'], 17),
+                          star('claude', ['session-B', 'scope-B'], 17, 'item:claude:cc-11111111-1111-4111-8111-111111111111@other')):
+            self.assertNotEqual(normalized(original), normalized(different))
+        with self.assertRaises(ValueError):
+            normalized({'key': original['key'], 'ref': 'r1.not-valid-json'})
+        literal = {'toolInput': {'key': 'not-an-item', 'ref': 'r1.literal-user-text'}}
+        self.assertEqual(normalized(literal), literal)
 
 
 class RowsPaneTests(unittest.TestCase):

@@ -1,0 +1,80 @@
+{
+  "schemaVersion": 1,
+  "authority": "Evidence inventory, not approval, acceptance, or a waiver for unrelated reds.",
+  "unitBase": "2964366e68aa01769d98d422dd16b088108adaa9",
+  "historicalBaseline": "83a3e5cce489fc3240d04ee4086694aab9afbda2",
+  "receiptRootWithinProjectScratch": "receipts/conversation-view/",
+  "acceptedFailingIdsAfterTheseRepairs": [],
+  "rows": {
+    "CV-01": {
+      "disposition": "discharged: test-only VM bindings",
+      "file": "send.test.cjs",
+      "cause": "The real extracted Send closes over replySends and replySendWaiters; the VM omitted both sets.",
+      "evidence": ["U01/baseline-node/run.json", "U01/foundation-node/run.json", "U01/relevant-node/run.json"]
+    },
+    "CV-02": {
+      "disposition": "discharged: demonstrated test-only causes for each of the exact nine",
+      "causes": {
+        "sevenRawReplayComparisons": "Only process-local Claude address handles inside stamped item r1 refs differed. The normalizer preserves backend, position, address arity, permanent keys and arbitrary user/tool ref fields.",
+        "ocProxy": "Stale loopback-only expectation; remote-OFF refusal is checked separately, and configured Serve access uses an ephemeral upstream plus fixture auth, never real service credentials.",
+        "inventory": "The real list request includes paged:true and cursor:null; the old expected dict omitted them."
+      },
+      "evidence": ["U44/baseline/python-red.json", "U01/python-baseline/measurements.json", "U01/python-repairs/run.json", "U01/final-python-targets/run.json"]
+    },
+    "CV-24": {
+      "disposition": "discharged: fresh settled actual row after a real inventory repaint",
+      "file": "desktop-view.html",
+      "sensitivity": "The old captured node fails at its Range rectangle after the same scheduled real repaint; the repaired fixture measures the fresh connected hit target.",
+      "evidence": ["U01/baseline-browser/run.json", "U01/mutation-browser/run.json", "U01/repaired-browser/run.json"]
+    },
+    "CV-25": {
+      "disposition": "discharged: two separate test-isolation causes",
+      "marks": "RouteCase.request receives the real 413 after an oversized body's send races the server close; unrelated non-413 failures are not converted to success.",
+      "phone": "The history-sweep main() fixture now restores server._seal_queue and server._seal_scan instead of leaking MagicMocks into a later program-cards response.",
+      "evidence": ["U01/python-baseline/measurements.json", "U01/python-repairs/run.json", "U01/mutation-marks/run.json"]
+    },
+    "CV-26": {
+      "disposition": "discharged: actual discovery and warning readiness",
+      "file": "claude-target-stability.html",
+      "sensitivity": "Editor B's real listener deliberately starts after the former 1700-ms assertion window. The old fixed sleep fails; the repaired fixture waits for actual listeners, discovery replies and applied-ACK warning.",
+      "evidence": ["U01/baseline-browser/run.json", "U01/mutation-browser/run.json", "U01/repaired-browser/run.json"]
+    },
+    "CV-29": {
+      "disposition": "discharged: redundant identical method only",
+      "file": "claude-host-load.test.cjs",
+      "sensitivity": "No pre-fix behavioral failure is expected: the duplicate was legal JS and the later identical method already won.",
+      "evidence": ["U01/baseline-node/run.json", "U01/relevant-node/run.json"]
+    }
+  },
+  "cv02ExactNine": [
+    "test_claude_rows_pane.py::RowsPaneTests::test_http_pages_and_tail_equal_replay_and_ordinary_tail_is_last_page",
+    "test_claude_rows_pane.py::RowsPaneTests::test_subagent_registry_and_frozen_prefix_activity_equal_fallback",
+    "test_claude_rows_pane.py::RowsPaneTests::test_tail_auxiliary_continuations_equal_fallback_until_exhausted",
+    "test_claude_slow_host.py::BatchedRawTests::test_old_host_is_not_called_and_an_advertised_refusal_uses_the_same_raw_path",
+    "test_claude_slow_host.py::BatchedRawTests::test_page_and_whole_refine_context_are_identical_with_and_without_the_verb",
+    "test_claude_slow_host.py::BatchedRawTests::test_streaming_thinking_child_tasks_deltas_and_snapshot_share_the_same_body_reader",
+    "test_claude_unreadable.py::UnreadableRowsTests::test_explicit_unreadable_rows_keep_the_exact_old_raw_path_and_clear_when_rebuilt",
+    "test_opencode_managers.py::RouteTest::test_oc_proxy_and_options_stay_loopback_and_grant_no_preflight",
+    "test_pane_unit_a.py::InventoryHasNoRecordCap::test_more_than_4096_host_records_are_all_listed_from_the_summary_list"
+  ],
+  "cv25ExactTwo": [
+    "test_marks_route.py::ViewSavedRoute::test_method_origin_and_the_body_limit",
+    "test_phone_remote.py::PhoneRemoteTests::test_cards_reads_clear_restore_and_keep_share_the_phone_policy"
+  ],
+  "additionalDiagnostic": {
+    "CV-31": {
+      "disposition": "discharged separately by the same demonstrated request-helper correction, not folded into CV-25 or the nine-ID baseline",
+      "id": "test_marks_route.py::MarksRoute::test_the_body_limit",
+      "evidence": ["U50/python-body-limit-recheck.json", "U01/python-baseline/measurements.json", "U01/python-repairs/run.json", "U01/mutation-marks/run.json"]
+    }
+  },
+  "legacySourcePatchOwnership": {
+    "claude-history-gap.test.cjs": "still source-patched; U20 migration / U29 all-caller closure",
+    "claude-sessions.test.cjs": "still source-patched; U20 migration / U29 all-caller closure",
+    "claude-live-sessions.test.cjs": "still source-patched; U20 migration / U29 all-caller closure",
+    "opencode-conversations.test.cjs": "still source-patched; U20 migration / U29 all-caller closure"
+  },
+  "unresolvedNotAccepted": {
+    "rounds-map": "Previously unlisted phone sheet-growth and later earlier-unread-opening assertions reproduce on unchanged base production bytes. Re-raised to Conductor; not an accepted failing ID and no product correction in U01. See U01/rounds-map-inputs.json, base-rounds-map/ and base-rounds-map-real/."
+  }
+}
