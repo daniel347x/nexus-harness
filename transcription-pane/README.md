@@ -1183,7 +1183,9 @@ handling; no cross-origin OPTIONS grant; no-store):
   ACK) and answers the index; an already starred key keeps its first copy, a retained one is restored exactly.
   `{schemaVersion:1,key,starred:true}` with no `ref` (the ★ list's Star again) only restores a retained star (404
   `missing` for a key never saved; nothing is read). `{schemaVersion:1,key,starred:false}` moves the entry and body to
-  `retained`; `{schemaVersion:1,key,note}` sets the note of an active or a retained entry (multi-line, CRLF stored as LF,
+  `retained`; adding `note:""` to that unstar clears its note and `noted` in the same locked index publication, including
+  when already retained. Its saved body, original star time and other metadata stay; this is one request, not two calls.
+  `{schemaVersion:1,key,note}` sets the note of an active or a retained entry (multi-line, CRLF stored as LF,
   outer whitespace trimmed, at most 16,000 characters; `""` clears; 404 `missing` for a key never starred; the entry's
   `noted` is stamped whenever the note's text changes and goes with it). Every index reply (GET and POST) carries `stars`,
   `retainedNotes` and, additively, `retainedNoted`: the retained entries that carry a note, whole index entries as
@@ -2524,9 +2526,16 @@ program ★ and trimming: a starred item never keeps its program or conversation
   conversation starts at the list's top). This conversation names it on a very small second line under its smaller label
   (the page's `here().title`: the ribbon's name, Chat's title), elided in the middle so its start and end always show
   (`paintHere`). **★ Starred · 📝 Noted**, two switches: both lit is the stars
-  then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list, newest note first;
-  tapping the one lit switch hands over to the other. The scope and switches are remembered per device
-  (`pane_stars_list_v1`). A text filter, newest star first. Each entry's top row, desktop and phone: **its conversation**,
+  then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list;
+  the switches are independent, so turning the last one off leaves an empty list (both off), never lights the other.
+  A deliberate ★ or 📝 way in may light only the filter it promises. The scope and switches are remembered per device
+  (`pane_stars_list_v1`). A text filter and a small **Manager session / Date · newest** sort selector, remembered in that
+  same device preference: by default numbered Manager families come first, highest number first, each primary before
+  its lettered sub-sessions (256, 256-a, 256-b), each session's items earliest to latest by message time, then star time.
+  Other items follow by newest star date (noted lists: last note change); Date puts newest stars first and noted lists
+  newest note change first, falling back to star then message time. Unknown dates use stable key order. Sorting uses only
+  saved metadata and the shared `manager-order.js`, never per-entry lookups; a worker's launching Manager is not its own
+  conversation. Each entry's top row, desktop and phone: **its conversation**,
   **date and time** (today included), **(sent)** for a message or **(called)** for a tool call, then
   **Show ↗** and, on the desktop, **⋯** at the far right. **The entry's ⋯** (every entry, opened or not, starred or 📝;
   on the phone, whose one-line row has no room for it, a press and hold on the entry's head: `holdEntries`, the rounds
@@ -2534,6 +2543,11 @@ program ★ and trimming: a starred item never keeps its program or conversation
   and its text selection are not part of it) holds what needs no opening: **Edit note** (or **Add note**: the Edit Note
   window at once), **Remove star** (**☆ Star again** on an unstarred entry), **↩ Reply**, **Copy**, **⤢ Large view**
   (the saved copy in the large reader, read first if need be; the entry stays closed) and, with a note, **Delete note**.
+  Every entry's top/phone-hold and bottom **⋯** also offers **Remove star and delete note**, even if one is already absent:
+  one confirmation, **Remove this star and delete its note?**, then one exact-key request through the existing star/note
+  queue. Both changes share the store's existing unstar transaction; a failure restores the displayed star and note,
+  says the action was not confirmed and reads back the store (a lost reply may still have landed). No second prompt,
+  new store or saved-body deletion. Ordinary separate actions keep their own behaviour.
   They are the bottom row's own actions (one handler each), and the same menu is every conversation entry's and rounds-list
   row's ⋯ (`itemMenu`, above and below). Remove star asks first unless the list shows This
   conversation (This program and All ask, naming the entry; `unstarAsked`), then behaves as ★ Unstar; Delete note always
@@ -2574,13 +2588,16 @@ program ★ and trimming: a starred item never keeps its program or conversation
   open; other entries, their readers, the list's scroll, filter and scope stay as they were. Notes edited from elsewhere
   do not open or close a list entry. **★ Unstar** keeps the entry listed, dimmed, until you
   leave the pane (hide it, or go to another phone tab: `listShown`), its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
-  edited). **▴** closes the entry from the bottom and brings its head near the list's top, with the following entries below,
+  edited). The head's **🧹** clears currently greyed-out rows **from this view now**, including grey retained-note rows,
+  with no question and no star, note, saved-copy or stored-preference write. Reads and repaints keep them cleared until
+  the pane is left; returning lists any retained notes again, and re-starring a cleared item brings it back at once.
+  Automatic grey-until-pane-leave behaviour otherwise stays. **▴** closes the entry from the bottom and brings its head near the list's top, with the following entries below,
   so reading can continue down the list; the head's own toggle still closes in place. The menu is a native top-layer
   popover, not clipped by the list: a tap outside, Escape or a repaint that rebuilds its row closes it. Arrow keys move
   between its actions. Narrow desktop columns still wrap the row. These button changes need only a page reload.
   A never-starred call still needs its ☆ first; re-starring brings its note back. **An unstarred item that
   still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
-  `retainedNoted`, newest note first by its `noted` time, else its star's), in the same scope and text filter; it opens
+  `retainedNoted`, in the selected Manager-session or date order), in the same scope and text filter; it opens
   its saved copy as any entry, with Show ↗, Note, ☆ Star (restoring it exactly), ⋯ (Copy and Delete note) and ▴, never Unstar.
   **Tap the entry's heading or plain note text first** for the saved copy and bottom buttons; its top-right Show and ⋯ (the phone: press and hold) are already there. Deleting its note removes that unstarred
   entry from the group at once. The count line says "N starred · M noted".
@@ -4638,6 +4655,10 @@ API transport, isolated Chrome profiles, never production 9911):
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns), or it uses a real-frame CDP driver. `claude-follow` uses real frames for its row-end observations and full Following/paused/finished-round-marks/reload sequence, rather than cutting that sequence off at the virtual-time budget. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
+`starred-todo` runs the same shared list in desktop and phone styles: Manager/date order, saved rename/worker attribution,
+independent filters and remembered both-off, scoped/filter reads, top/phone-hold and bottom combined removal (one prompt,
+one request, cancellation, failure and the existing per-key note queue), retained evidence and view-only grey-row clear.
+`test_item_stars.py` checks the combined request's single locked publication, retained entry/body preservation and failure.
 `phone-table-widths` measures real rendered three- and four-column Markdown tables with long identifiers beside prose
 at phone/tablet widths, plus a wide table's own horizontal scroll, in chat, tool, Starred/whole-message and note styles.
 

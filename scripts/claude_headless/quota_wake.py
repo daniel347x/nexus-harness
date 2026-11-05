@@ -1,8 +1,6 @@
 """Durable quota-coordination notices through one reconnect/exact-receipt delivery path."""
 import asyncio
-import json
 from datetime import datetime
-import math
 import time
 import uuid
 
@@ -10,24 +8,6 @@ from .manager_notice import bounded_notice, notice_value
 
 
 OPERATOR_STATUSES = ('deferred_by_operator', 'cancelled_by_operator')
-
-
-def reset_epoch(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        return None
-    return float(value) / (1000 if value > 1e12 else 1)
-
-
-def safe_account(account):
-    """Retain only the explicit generation/launch account projection, never login material."""
-    return {key: (account or {}).get(key) for key in ('label', 'identity', 'epoch')}
-
-
-def episode_key(reset, account=None):
-    # The same native window can report whole seconds in one field and milliseconds in another.
-    window = str(int(reset))
-    identity = (account or {}).get('identity')
-    return 'account:' + json.dumps(identity, ensure_ascii=True) + ':' + window if identity else window
 
 
 def when(value):
@@ -81,7 +61,7 @@ def record_account_switch_notice(store, *, notice_id, recipient=None, requested_
 #   id=opc@QuotaWake,
 #   slice_labels=opc-basic,opc-claude-seats,opc-claude-restart,
 #   kind=ast,
-#   comment=Account-identity/reset scoped five-hour episodes retain generation account facts and legacy exact controls; capped notices use the unchanged current-Manager exact-receipt delivery owner without replay or retarget.,
+#   comment=Quota notices for observer recovery and account switches: every episode composes only from retained facts, keeps exact submissions and operator controls, and uses the one current-Manager exact-receipt delivery owner without replay or retarget.,
 # ]
 class QuotaWake:
     def __init__(self, host, clock):
@@ -139,12 +119,12 @@ class QuotaWake:
     #   id=opc@QuotaWake.control_episode,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Synchronously journals an exact alarm's operator defer/cancel and authority with its original deadline; blocks pre-admission notice tasks without cancelling reconnect or an admitted Send and returns the retained record/display/exact receipt.,
+    #   comment=Synchronously journals an exact notice's operator defer/cancel and authority with its original deadline; blocks pre-admission notice tasks without cancelling reconnect or an admitted Send and returns the retained record/display/exact receipt.,
     # ]
     def control_episode(self, episode: str, action: str, authority: str):
         """Stop this alarm, not its obligations or an already admitted Manager input.
 
-        Runs on the host event loop, like arm/save. A Send can yield on its command lock before
+        Runs on the host event loop, like save. A Send can yield on its command lock before
         admission: cancel only that private notice task when no exact receipt exists. Reconnects
         finish normally and recheck the durable control before any Send.
         """
@@ -190,58 +170,6 @@ class QuotaWake:
         return (episode is not None and episode.get('status') not in (*OPERATOR_STATUSES, 'sent')
                 and episode.get('due_at') is not None and self.clock() >= episode['due_at'])
 
-    def arm(self, *, rate_limit_type, resets_at, record=None, program=None, socket_handle=None, role=None, account=None):
-        """Scope observed halts/real refused launches to their explicit account, not today's default."""
-        if not isinstance(rate_limit_type, str) or not rate_limit_type.startswith('five_hour'):
-            return None
-        account = safe_account(record.get('account') if record is not None else account)
-        record = record or {}
-        reset = reset_epoch(resets_at)
-        key = episode_key(reset, account) if reset is not None else 'unknown:' + json.dumps(account.get('identity')) + ':' + str(record.get('execution_id')) + ':' + str(record.get('generation'))
-        episode = self.store.get('quota_checks', '', key)
-        if episode is None and record:
-            existing = self.for_record({**record, 'quota_halt': {
-                'rate_limit_type': rate_limit_type, 'resets_at': resets_at}})
-            if existing:
-                episode = self.store.get('quota_checks', '', existing['episode_id'])
-        if episode is None:
-            episode = {'episode_id': key, 'rate_limit_type': 'five_hour', 'resets_at': reset,
-                'due_at': reset + 300 if reset is not None else None, 'detected_at': self.clock(),
-                'original_due_at': reset + 300 if reset is not None else None,
-                'status': 'scheduled' if reset is not None else 'delivery_problem',
-                'message_uuid': str(uuid.uuid4()), 'recipient': None, 'affected': [], 'account': account}
-            if reset is None:
-                episode['failure'] = 'structured five-hour reset unavailable; no guessed alarm'
-        affected = {'execution_id': record.get('execution_id'), 'generation': record.get('generation'),
-            'program': record.get('program') or program, 'socket': record.get('socket') or socket_handle,
-            'role': record.get('role') or role, 'source': 'quota_halt' if record else 'launch_guard', 'account': account}
-        if affected not in episode['affected']:
-            episode['affected'].append(affected)
-        return self.save(episode, affected=episode['affected'])
-
-    def for_record(self, record):
-        halt = record.get('quota_halt') or {}
-        if not str(halt.get('rate_limit_type') or '').startswith('five_hour'):
-            return None
-        reset = reset_epoch(halt.get('resets_at'))
-        account = safe_account(record.get('account'))
-        key = episode_key(reset, account) if reset is not None else 'unknown:' + json.dumps(account.get('identity')) + ':' + str(record.get('execution_id')) + ':' + str(record.get('generation'))
-        episode = self.store.get('quota_checks', '', key)
-        if episode is None:
-            # Legacy rows keep their IDs, submissions and controls. A shared reset alone is
-            # not evidence that this generation belonged to that pre-account episode.
-            legacy_key = episode_key(reset) if reset is not None else 'unknown:' + str(record.get('execution_id')) + ':' + str(record.get('generation'))
-            legacy = self.store.get('quota_checks', '', legacy_key)
-            if legacy and any(record.get('execution_id') and row.get('execution_id') == record['execution_id']
-                              and row.get('generation') == record.get('generation')
-                              and not ((row.get('account') or {}).get('identity')
-                                       and (row.get('account') or {}).get('identity') != account.get('identity'))
-                              for row in legacy.get('affected', [])):
-                episode = legacy
-        if episode is None:
-            return None
-        return {**self.display(episode), 'resets_at': reset}
-
     def current_manager(self):
         # Chosen on the record cache: a stored winner is answered as a fresh copy, a live one as its own record.
         stored = {r['native_uuid']: (r, text) for _, r, text in self.store.cached_sessions()
@@ -271,7 +199,7 @@ class QuotaWake:
                 self.tasks[key] = asyncio.create_task(self.advance(key))
 
     def message(self, episode):
-        """Compose a bounded account-labelled count-only notice; never rewrite retained submissions."""
+        """Compose a supported episode's notice; never rewrite retained submissions."""
         if episode.get('submission'):
             return episode['submission']['submitted']
         if episode.get('kind') == 'observer_recovery':
@@ -279,30 +207,6 @@ class QuotaWake:
             return ObserverRecovery(self.store).notice_text(episode['operation_id'])
         if episode.get('kind') == 'account_switch':
             return self.account_switch_message(episode)
-        affected = episode.get('affected') or []
-        account = episode.get('account') or {}
-        return bounded_notice("AUTOMATED FIVE-HOUR RECOVERY CHECK — not a new message from Dan.\n\n"
-            f"Affected Claude Max account: {notice_value(account.get('label'))} "
-            f"(identity {notice_value(account.get('identity'))}, epoch {notice_value(account.get('epoch'))}). "
-            "This does not mean all Claude work halted; other accounts may still be working.\n"
-            f"This account's five-hour allowance halted work or paused a launch at {when(episode['detected_at'])}. "
-            f"Its structured reset was {when(episode['resets_at'])}; the check was due at {when(episode['due_at'])} "
-            f"(reset + five minutes). It is now {when(self.clock())}.\n"
-            f"Affected: {len(affected)} entries; quota halts: {sum(r.get('source') == 'quota_halt' for r in affected)}; "
-            f"launch pauses: {sum(r.get('source') == 'launch_guard' for r in affected)}. Details stay in the local episode.\n\n"
-            "Read [ap:T1TNT3] now. Dan's ruling [ap:TEUN9Y] supplies standing authority to recover work paused "
-            "solely for this five-hour limit at existing program authority. This is a NEW request to inspect current "
-            "work, not a replay of the interrupted turn. The host has not resumed Conductors or repeated tools.\n\n"
-            "Reconcile current registries, ConductorState, successors and newer rulings; leave completed work and "
-            "unrelated human HALTs alone. Steer each current quota-paused Conductor once, carrying [ap:T1TNT3], "
-            "to reconcile EVERY in-flight assignment, resume the same interrupted pieces and re-arm waits. Recover "
-            "Manager-direct unfinished work similarly. Workers may have finished, halted, failed, kept running or "
-            "already woken a Conductor; an affected session may already have received a newer input. Check, do not "
-            "duplicate workers or launch predecessors. Local tool results remain in conversation/host records: use "
-            "successful receipts; inspect the specific live postcondition of any uncertain mutation before repeating "
-            "it, including outstanding parallel calls. Keep the existing cast/authority and give a short status.",
-            footer=f"Episode: {notice_value(episode.get('episode_id'))}\n"
-                   'Full retained episodes (read-only): bash scripts/oc.sh claude_notices list --json')
 
     def account_switch_message(self, episode):
         """Legacy, not-yet-admitted switch outcome: counts, short errors, no session lists."""

@@ -184,7 +184,7 @@ def capture_item(key, ref, read_page, read_snapshot, *, label=None, clock=time.t
 #   id=opc-pane@ItemStars,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=The ☆ Library item store with the loader's WSL lock: strict index reads fail I/O mutations and preserve unparseable bytes before starting empty. Star keeps first evidence or restores retained entries exactly; verified bodies precede index publication. Unstar retains entry/body; a note (multi-line, up to 16,000 characters) is edited on an active or a retained entry, so it outlives the star, and stamps noted when its text changes; retained_noted answers the retained entries that carry a note (the ★ list's 📝 group); no cap/expiry/confirmation.,
+#   comment=The one ☆ Library store under thread and WSL locks: strict fresh mutations and verified publication preserve first evidence and retained entries. Unstar retains entry/body and normally its note; explicit delete_note clears only note/noted in the same index publication. Active and retained notes remain editable and retained_noted feeds the shared list; no new store or retention policy.,
 # ]
 class ItemStars:
     """☆ stars -> {pinned_at, kind, session, role, tool, status, time, excerpt, availability, seq, backend, label,
@@ -353,16 +353,26 @@ class ItemStars:
 
         return self._change(change)
 
-    def unstar(self, key):
-        """Move an active star to retained, entry and body kept; True when it was active."""
+    def unstar(self, key, *, delete_note=False):
+        """Retain an active entry/body; optionally clear note/noted in this same change (also on retained entries).
+        Ordinary unstar keeps the note exactly. True only when the index changed; no saved body is rewritten."""
         item_keys.parse(key)
 
         def change(index):
             entry = index['stars'].pop(key, None)
-            if entry is None:
+            active = entry is not None
+            if not active:
+                entry = index['retained'].get(key)
+            if entry is None or (not active and not delete_note):
                 return False, False
-            index['retained'][key] = entry
-            return True, True
+            kept = dict(entry)
+            if delete_note:
+                kept.pop('note', None)
+                kept.pop('noted', None)
+            changed = active or kept != entry
+            if changed:
+                index['retained'][key] = kept
+            return changed, changed
 
         return self._change(change)
 

@@ -1,0 +1,157 @@
+<!doctype html><meta charset="utf-8"><title>★ Starred to-do list: shared sorting, filters, removal and view-only tidy-up</title>
+<style>iframe{display:block;border:0;height:760px;margin:8px}body{background:#111;color:white}</style>
+<pre id="results">running…</pre>
+<script>
+// The same owner and real host styles, once as the desktop pane and once at iPhone width. All API and storage state is
+// fixture-local; no pane server or Library is used. Existing item-stars/desktop/hold/wheel suites cover the page adapters.
+(async()=>{
+  const checks=[],check=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const read=async name=>(await fetch('../static/'+name)).text();
+  const names=['item-stars.js','manager-order.js','sessions.css','m.css','sessions.html','m.html'];
+  const assets=Object.fromEntries(await Promise.all(names.map(async n=>[n,await read(n)])));
+  const key=n=>'item:opencode:ses_todo@'+n;
+  const seed=()=>{
+    const S={},R={};
+    const put=(id,manager,time,pinned,extra={})=>{
+      S[key(id)]={kind:'message',role:'assistant',session:'opencode:ses_'+(manager||id),excerpt:id,availability:'full',
+        ...(time===null?{}:{time}),...(pinned===null?{}:{pinned_at:pinned}),
+        label:{title:'Renamed conversation',role:'Manager',managerSession:manager},...extra};
+    };
+    put('late','256',30,100);put('subB','256-b',5,800);put('old','255',20,2000);
+    put('early','256',10,999,{note:'Work through this',noted:9000});put('subA','256-a',100,700);
+    put('missingB','256-c',null,null);put('missingA','256-c',null,null);
+    put('renamedSub','255-b',25,1500);
+    put('legacy','',50,5000,{label:{role:'Manager',title:'Manager-Session-254'}});
+    put('program','',60,4000,{label:{role:'Conductor',title:'A real program',program:'ABC123'}});
+    put('daily','',70,3500,{label:{role:'Manager',title:'Daily discussion'}});
+    put('worker','999',80,3000,{label:{role:'Quick worker',title:'Worker launched by Manager',managerSession:'999',program:'ABC123'}});
+    R[key('retainedA')]={kind:'message',session:'opencode:ses_256-a',role:'assistant',excerpt:'retainedA',time:10,pinned_at:200,
+      note:'Retained note A',noted:500,label:{role:'Manager',managerSession:'256-a',title:'Renamed sub'}};
+    R[key('retainedOld')]={kind:'call',tool:'shell',session:'opencode:ses_255',excerpt:'retainedOld',time:20,pinned_at:300,
+      note:'Retained note old',noted:10000,label:{role:'Manager',managerSession:'255',title:'Old session'}};
+    return {S,R};
+  };
+  async function mount(phone){
+    const f=document.createElement('iframe');f.style.width=phone?'390px':'740px';document.body.append(f);
+    const loaded=new Promise(r=>f.onload=r);f.srcdoc='<!doctype html><meta charset="utf-8"><body><section id="'+(phone?'m-starred':'stars-pane')+'" style="height:740px;display:flex"><div id="host" style="display:flex;flex-direction:column;flex:1;min-height:0;min-width:0"></div></section><section id="overlay" hidden></section></body>';await loaded;
+    const w=f.contentWindow,d=w.document,style=d.createElement('style');style.textContent=assets[phone?'m.css':'sessions.css'];d.head.append(style);
+    const state={...seed(),posts:[],gets:[],prompts:[],accept:true,fail:false,opened:[],held:null};
+    const envelope=()=>({schemaVersion:1,revision:String(state.posts.length),stars:state.S,
+      retainedNotes:Object.fromEntries(Object.entries(state.R).filter(([,e])=>e.note).map(([k,e])=>[k,e.note])),
+      retainedNoted:Object.fromEntries(Object.entries(state.R).filter(([,e])=>e.note))});
+    w.localStorage.clear();w.confirm=text=>{state.prompts.push(text);return state.accept;};
+    w.opcNoteEditor={open:spec=>{state.opened.push(spec);return true;}};
+    w.fetch=async(url,init={})=>{
+      const u=new URL(url,location.href);if(u.pathname!=='/api/item-stars')throw new Error('Unexpected fixture request '+url);
+      if(init.method==='POST'){
+        const b=JSON.parse(init.body);state.posts.push(b);
+        if(state.held){const hold=state.held;state.held=null;await new Promise(r=>hold.release=r);}
+        if(state.fail){state.fail=false;return new w.Response(JSON.stringify({error:'fixture write failed'}),{status:502});}
+        let e=state.S[b.key]||state.R[b.key];
+        if(b.starred===false){delete state.S[b.key];if(e)state.R[b.key]=e;}
+        if(b.starred===true){if(e)state.S[b.key]=e;delete state.R[b.key];}
+        if(Object.hasOwn(b,'note')&&e){e={...e};if(b.note){e.note=b.note;e.noted=12000;}else{delete e.note;delete e.noted;}if(state.S[b.key])state.S[b.key]=e;else state.R[b.key]=e;}
+        return new w.Response(JSON.stringify(envelope()));
+      }
+      state.gets.push(u.search);
+      const k=u.searchParams.get('key');
+      return new w.Response(JSON.stringify(k?{schemaVersion:1,entry:state.S[k]||state.R[k],body:{kind:'message',text:('Saved copy '+k+'\n').repeat(150)}}:envelope()));
+    };
+    for(const name of ['manager-order.js','item-stars.js']){const s=d.createElement('script');s.textContent=assets[name];d.body.append(s);}
+    await w.opcItemStars.ready;
+    const host=d.getElementById('host');
+    // Phone selectors/styles belong on #m-starred; the shared list mounts in that host on the actual page.
+    if(phone){host.id='m-starred';d.querySelector('section').removeAttribute('id');}
+    w.opcItemStars.openList({host,overlay:d.getElementById('overlay'),scope:'all',here:()=>({session:'opencode:ses_256',program:'ABC123',title:'Manager-Session-256'})});
+    await sleep(15);
+    const api=w.opcItemStars,rows=()=>[...host.querySelectorAll('.opc-stars-item')],ids=()=>rows().map(n=>n.dataset.key.split('@')[1]);
+    const item=id=>rows().find(n=>n.dataset.key===key(id)),sort=host.querySelector('.opc-stars-sort');
+    const choose=value=>{if(sort){sort.value=value;sort.dispatchEvent(new w.Event('change'));}};
+    return {w,d,host,state,api,rows,ids,item,sort,choose,phone};
+  }
+  try{
+    check('both real Starred hosts load the existing Manager-order owner',assets['sessions.html'].includes('src="/manager-order.js"')&&assets['m.html'].includes('src="/manager-order.js"'));
+    for(const phone of [false,true]){
+      const h=await mount(phone),{w,d,host,state,api,rows,ids,item,sort,choose}=h,p=phone?'phone: ':'desktop: ';
+      const before=JSON.stringify([state.S,state.R]),reads=state.gets.length;
+      check(p+'default Manager sort: newest family, primary earliest to latest, letters, stable missing dates, then non-Managers '+ids(),
+        ids().join()===['early','late','subA','subB','missingA','missingB','old','renamedSub','legacy','program','daily','worker','retainedA','retainedOld'].join());
+      check(p+'small labelled two-choice selector defaults to Manager session',sort?.value==='manager'&&sort.options.length===2&&!!sort.getAttribute('aria-label'));
+      check(p+'Manager metadata survives rename and never promotes a worker’s launching Manager',item('renamedSub').querySelector('.opc-stars-index')?.textContent==='255-b'&&!item('worker').querySelector('.opc-stars-index'));
+      check(p+'both-on grouping is unchanged',host.querySelectorAll('.opc-stars-group').length===1&&host.querySelector('.opc-stars-group').textContent.includes('Noted, not starred'));
+      choose('date');
+      check(p+'date sort: newest star first, retained notes newest change first '+ids(),ids().join()===['legacy','program','daily','worker','old','renamedSub','early','subB','subA','late','missingA','missingB','retainedOld','retainedA'].join());
+      check(p+'sort is remembered in the existing device preference',JSON.parse(w.localStorage.getItem('pane_stars_list_v1')||'{}').sort==='date');
+      api.closeList();api.openList({host,scope:'all'});await sleep(10);
+      check(p+'sort survives a remount',host.querySelector('.opc-stars-sort')?.value==='date'&&ids()[0]==='legacy');
+      const liveSort=host.querySelector('.opc-stars-sort');if(liveSort){liveSort.value='manager';liveSort.dispatchEvent(new w.Event('change'));}
+      const scope=name=>host.querySelector('[data-scope="'+name+'"]');
+      // Remount restores the same callbacks only when the caller supplies them; use the owner again for scope tests.
+      api.closeList();api.openList({host,scope:'all',here:()=>({session:'opencode:ses_256',program:'ABC123',title:'Manager-Session-256'})});await sleep(10);
+      scope('conversation').click();check(p+'conversation scope keeps only that session, in earliest order',ids().join()==='early,late');
+      scope('program').click();check(p+'program scope stays independent of Manager sorting',ids().join()==='program,worker');
+      scope('all').click();const filter=host.querySelector('.opc-stars-filter');filter.value='renamedSub';filter.dispatchEvent(new w.Event('input'));
+      check(p+'text filter still finds the exact entry',ids().join()==='renamedSub');filter.value='';filter.dispatchEvent(new w.Event('input'));
+      check(p+'sorting/filtering never reads a body or mutates stars or notes',state.posts.length===0&&state.gets.every(q=>!q.includes('key='))&&JSON.stringify([state.S,state.R])===before);
+      check(p+'header controls fit the host width',host.scrollWidth<=host.clientWidth+1);
+      const kind=name=>host.querySelector('[data-kind="'+name+'"]'),lit=()=>[...host.querySelectorAll('.opc-stars-kinds button')].filter(b=>b.getAttribute('aria-pressed')==='true').map(b=>b.dataset.kind).join();
+      kind('starred').click();check(p+'★ off leaves 📝 on, every note in Manager order',lit()==='noted'&&ids().join()==='early,retainedA,retainedOld'&&!host.querySelector('.opc-stars-group'));
+      kind('noted').click();check(p+'turning off the last filter leaves both off and an empty list',lit()===''&&!rows().length&&!host.querySelector('.opc-stars-empty').hidden&&JSON.parse(w.localStorage.getItem('pane_stars_list_v1')).kinds==='none');
+      api.closeList();api.openList({host,scope:'all',here:()=>({session:'opencode:ses_256',program:'ABC123'})});await sleep(10);
+      check(p+'both-off is remembered on remount',lit()===''&&!rows().length);
+      api.aimList({kind:'starred'});check(p+'a ★ way in lights only ★ from both off',lit()==='starred'&&rows().length===12&&!host.querySelector('.opc-stars-group'));
+      kind('starred').click();api.aimList({kind:'noted'});check(p+'a 📝 way in lights only 📝 from both off',lit()==='noted'&&rows().length===3);
+      kind('noted').click();kind('starred').click();check(p+'ordinary ★ click from both-off leaves 📝 off',lit()==='starred');
+      kind('noted').click();check(p+'ordinary 📝 click adds only 📝 and restores the same grouping',lit()==='starred,noted'&&!!host.querySelector('.opc-stars-group'));
+      // Keep action checks independent of an earlier filter failure (also when this suite probes pre-fix code).
+      api.aimList({kind:'starred'});api.aimList({kind:'noted'});
+      const topMenu=id=>item(id)?.querySelector(':scope > .opc-stars-entry-menu');
+      const openTop=async id=>{
+        if(!phone){item(id).querySelector('.opc-stars-entry-more').click();return;}
+        const head=item(id).querySelector('.opc-stars-head'),r=head.getBoundingClientRect();
+        const ev=type=>new w.PointerEvent(type,{bubbles:true,cancelable:true,pointerType:'touch',isPrimary:true,pointerId:5,button:0,clientX:r.left+20,clientY:r.top+8});
+        head.dispatchEvent(ev('pointerdown'));await sleep(520);head.dispatchEvent(ev('pointerup'));head.click();await sleep(10);
+      };
+      const chooseTop=async(id,cls)=>{await openTop(id);const button=topMenu(id)?.querySelector(cls);check(p+id+' menu offers '+cls,!!button);button?.click();await sleep(20);};
+      check(p+'every saved row offers the combined action, with or without a star or note',rows().every(n=>n.querySelector(':scope > .opc-stars-entry-menu .opc-stars-menu-both')));
+      state.accept=false;let posts=state.posts.length,questions=state.prompts.length;
+      await chooseTop('early','.opc-stars-menu-both');
+      check(p+'combined action cancel: exactly one confirmation and no write',state.prompts.length===questions+1&&state.posts.length===posts&&api.isStarred(key('early'))&&api.noteOf(key('early'))==='Work through this');
+      state.accept=true;state.fail=true;posts=state.posts.length;questions=state.prompts.length;
+      await chooseTop('early','.opc-stars-menu-both');
+      check(p+'combined failure restores both projections and says not confirmed',state.prompts.length===questions+1&&state.posts.length===posts+1&&api.isStarred(key('early'))&&api.noteOf(key('early'))==='Work through this'&&d.querySelector('.opc-star-note[data-error="true"]')?.textContent.includes('not confirmed'));
+      state.fail=false;
+      // Earlier saves and the combined action share the existing per-key queue; no two-request partial result.
+      const hold={};state.held=hold;const saving=api.saveNote(key('early'),'An earlier queued save');await sleep(5);
+      posts=state.posts.length;questions=state.prompts.length;
+      await chooseTop('early','.opc-stars-menu-both');
+      check(p+'combined action waits behind an earlier save of the same key',state.posts.length===posts&&state.prompts.length===questions+1);
+      hold.release();await saving;await sleep(25);
+      const combined=state.posts.at(-1);
+      check(p+'combined accept: one exact-key request removes star and note with one prompt',state.posts.length===posts+1&&JSON.stringify(combined)===JSON.stringify({schemaVersion:1,key:key('early'),starred:false,note:''})&&!api.isStarred(key('early'))&&api.noteOf(key('early'))===''&&state.prompts.length===questions+1&&item('early')?.dataset.unstarred==='true');
+      const keptEarly=state.R[key('early')];
+      check(p+'combined removal preserves the saved evidence and original star clock',keptEarly?.pinned_at===999&&keptEarly.excerpt==='early'&&!Object.hasOwn(keptEarly,'note')&&!Object.hasOwn(keptEarly,'noted')&&api.isStarred(key('subA')));
+      await api.set({key:key('early')},true);await sleep(10);
+      check(p+'Star again restores that exact retained entry without reviving the deleted note',api.isStarred(key('early'))&&state.S[key('early')].pinned_at===999&&api.noteOf(key('early'))==='');
+      // Opened bottom menu is another doorway to the same handler, including an entry whose star is already off.
+      item('retainedOld').querySelector('.opc-stars-head').click();await sleep(15);
+      item('retainedOld').querySelector('.opc-stars-more').click();
+      const bottom=item('retainedOld').querySelector('.opc-stars-actions .opc-stars-menu-both');posts=state.posts.length;questions=state.prompts.length;bottom?.click();await sleep(20);
+      check(p+'bottom ⋯ on a retained note has the same one-confirmation combined action',!!bottom&&state.prompts.length===questions+1&&state.posts.length===posts+1&&state.posts.at(-1).key===key('retainedOld')&&!api.noteOf(key('retainedOld'))&&!api.isStarred(key('retainedOld')));
+      await chooseTop('late','.opc-stars-menu-star');
+      check(p+'ordinary unstar still stays grey until pane leave or explicit clear',!api.isStarred(key('late'))&&item('late')?.dataset.unstarred==='true');
+      const grey=rows().filter(n=>n.dataset.unstarred==='true').map(n=>n.dataset.key),clear=host.querySelector('.opc-stars-clear');
+      posts=state.posts.length;questions=state.prompts.length;const stored=JSON.stringify([state.S,state.R]),prefs=w.localStorage.getItem('pane_stars_list_v1');clear?.click();await sleep(10);
+      check(p+'emoji clear removes every currently grey row now, including retained notes, only from this view',!!clear&&clear.textContent==='🧹'&&!!clear.title&&grey.length>=3&&grey.every(k=>!rows().some(n=>n.dataset.key===k))&&state.posts.length===posts&&state.prompts.length===questions&&JSON.stringify([state.S,state.R])===stored&&w.localStorage.getItem('pane_stars_list_v1')===prefs);
+      api.repaintList();await api.refresh();await sleep(10);
+      check(p+'view-only cleared rows stay cleared through reads and repaints',grey.every(k=>!rows().some(n=>n.dataset.key===k)));
+      await api.set({key:key('retainedA')},true);await sleep(10);
+      check(p+'a re-star reappears even when that row was cleared from the view',!!item('retainedA')&&item('retainedA').dataset.unstarred!=='true'&&api.noteOf(key('retainedA'))==='Retained note A');
+      await api.set({key:key('retainedA')},false);api.listShown(false);api.listShown(true);await sleep(10);
+      check(p+'pane leave forgets only view tombstones; retained notes return, completed rows do not',!!item('retainedA')&&item('retainedA').dataset.unstarred==='true'&&!item('late')&&!item('retainedOld')&&api.noteOf(key('retainedA'))==='Retained note A');
+    }
+  }catch(e){check('fixture: '+(e.stack||e),false);}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>

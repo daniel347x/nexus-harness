@@ -431,7 +431,7 @@ def test_dry_run_and_the_admission_checks_write_nothing(env, monkeypatch):
     assert "backend: CLAUDE CODE on Max" in out and "conductor composer" in out and '"kind": "conductor"' in out
     code, out = refused(variant=None)                                                   # a Claude effort is required
     assert code == oc_backend.EXIT_ERROR and "no thinking level" in out and not env.wf.edits
-    frame = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": .95, "resetsAt": 4_000_000_000}}}
+    frame = {"status": "allowed", "unifiedWindows": {"seven_day": {"utilization": .98, "resetsAt": 4_000_000_000}}}
     env.host.records[eid_of(8)] = live(8, last_rate_limit_info=frame, last_rate_limit_cursor="id:9")
     code, _ = refused()
     assert code == oc_backend.EXIT_QUOTA and not env.wf.edits

@@ -362,6 +362,8 @@ types use their defaults and are listed once by `history status`.
 | `lock_dir` | `~/.local/state/opencode-companion/transcription-pane`: every mark lock, plus the cut-over's `marks-cutover/` |
 | `trim_sealed_days` | 7 |
 | `trim_enabled` | `false` shipped; the repository config sets `true` (Dan's automatic-trim switch) |
+| `measure_dir` | `~/.local/state/opencode-companion/archive/measure`: `archive measure` result files only; override this too in measurement tests |
+| `measure_keep` | 30 measurement results, newest by filename (below 1 keeps 1); no source retention effect |
 | `seals_dock` | `28738ef5-…`: the local Dock 🔒 Seals of archived programs (under ARCHIVES in Manager Sessions), where `oc.sh seal` puts the seal note of a Workflowy-archived root |
 | `seal_board` | `[ap:QHUADA]`: the Board whose row a full program loses when it is sealed from the Manager App |
 

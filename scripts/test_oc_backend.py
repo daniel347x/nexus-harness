@@ -156,13 +156,11 @@ def test_cc_router_exact_bare_prefix_and_never_fuzzy():
 
 # ------------------------------------------------------------------------------------ busy and quota (D5)
 
-def frame(five=None, seven=None, reset5=NOW + 3600, reset7=NOW + 86400, status="allowed", overage=False):
+def frame(seven=None, resets=NOW + 86400, status="allowed", overage=False):
     windows = {}
-    if five is not None:
-        windows["five_hour"] = {"utilization": five, "resetsAt": reset5}
     if seven is not None:
-        windows["seven_day"] = {"utilization": seven, "resetsAt": reset7}
-    return {"status": status, "rateLimitType": "five_hour", "resetsAt": reset5, "isUsingOverage": overage,
+        windows["seven_day"] = {"utilization": seven, "resetsAt": resets}
+    return {"status": status, "rateLimitType": "seven_day", "resetsAt": resets, "isUsingOverage": overage,
             "overageStatus": "rejected", "unifiedWindows": windows}
 
 
@@ -185,26 +183,26 @@ def test_seat_busy_counts_live_work_recovery_and_unknown_ownership():
 
 
 def test_quota_snapshot_takes_the_freshest_frame_by_numeric_cursor_and_honours_resets():
-    rows = [rec(1, info=frame(.9, .9), cursor="id:9"), rec(2, info=frame(.2, .1), cursor="id:12"),
+    rows = [rec(1, info=frame(.9), cursor="id:9"), rec(2, info=frame(.1), cursor="id:12"),
             rec(3, info=None, cursor="id:99"), rec(4)]
     snap = B.quota_snapshot(rows, now=NOW)
     assert snap["known"] and snap["source"] == "cc-2"
-    assert snap["windows"]["five_hour"]["utilization"] == .2
-    stale = B.quota_snapshot([rec(1, info=frame(.95, .5, reset5=NOW - 1), cursor="id:1")], now=NOW)
-    assert stale["windows"]["five_hour"] == {"utilization": 0.0, "raw_utilization": .95, "resets_at": NOW - 1,
+    assert snap["windows"]["seven_day"]["utilization"] == .1
+    stale = B.quota_snapshot([rec(1, info=frame(.95, resets=NOW - 1), cursor="id:1")], now=NOW)
+    assert stale["windows"]["seven_day"] == {"utilization": 0.0, "raw_utilization": .95, "resets_at": NOW - 1,
                                              "reset_passed": True}
     assert B.quota_snapshot([rec(1), rec(2)], now=NOW)["known"] is False
     assert "unknown" in B.quota_line({"known": False})
-    assert "five-hour 20%" in B.quota_line(snap) and "seven-day 10%" in B.quota_line(snap)
+    assert "seven-day 10%" in B.quota_line(snap)
 
 
 def test_quota_snapshot_prefers_the_newest_frame_in_time_after_an_account_switch():
     # An old session (high per-session cursor) holds the dead account's exhausted frame; a newer session on the
     # new login has a low cursor but a later timestamp. The newer frame must win, or every new seat is refused.
-    old = rec(1, info=frame(1.0, .93), cursor="id:5000", last_rate_limit_at=NOW - 3600)
-    new = rec(2, info=frame(.03, .0), cursor="id:7", last_rate_limit_at=NOW - 60)
+    old = rec(1, info=frame(.93), cursor="id:5000", last_rate_limit_at=NOW - 3600)
+    new = rec(2, info=frame(.03), cursor="id:7", last_rate_limit_at=NOW - 60)
     snap = B.quota_snapshot([old, new], now=NOW, login_at=NOW - 7200)
-    assert snap["source"] == "cc-2" and snap["windows"]["five_hour"]["utilization"] == .03
+    assert snap["source"] == "cc-2" and snap["windows"]["seven_day"]["utilization"] == .03
     # Only the dead account's frame exists, recorded before the current login: it is ignored, the quota is unknown
     # (which warns and passes), so the new account can start seats at once.
     assert B.quota_snapshot([old], now=NOW, login_at=NOW - 1800)["known"] is False
@@ -222,21 +220,21 @@ WORK = acct("work", "w" * 64, epoch=3, config_dir="/home/dan/.claude-work")
 
 def test_quota_snapshot_uses_only_the_selected_accounts_frames():
     # The other account's frame is NEWER here: recency must not let it win over the selected account's.
-    work_frame = rec(1, info=frame(.95, .1), cursor="id:1", last_rate_limit_at=NOW - 30, account=WORK)
-    personal_frame = rec(2, info=frame(.2, .1), cursor="id:2", last_rate_limit_at=NOW - 10, account=PERSONAL)
+    work_frame = rec(1, info=frame(.1), cursor="id:1", last_rate_limit_at=NOW - 30, account=WORK)
+    personal_frame = rec(2, info=frame(.1), cursor="id:2", last_rate_limit_at=NOW - 10, account=PERSONAL)
     snap = B.quota_snapshot([personal_frame, work_frame], now=NOW, account=WORK)
     assert snap["known"] and snap["source"] == "cc-1"
     assert snap["account"] == {"label": "work", "epoch": 3, "identity": "w" * 64}
     assert "account work (login wwwwwwww, epoch 3)" in B.quota_line(snap)
     # The old account's frame cannot describe - or refuse — the newly selected one.
-    exhausted = rec(3, info=frame(.99, .99, status="rejected"), last_rate_limit_at=NOW - 60, account=PERSONAL)
+    exhausted = rec(3, info=frame(.99, status="rejected"), last_rate_limit_at=NOW - 60, account=PERSONAL)
     assert B.quota_snapshot([exhausted], now=NOW, account=WORK)["known"] is False
     assert B.quota_snapshot([personal_frame, work_frame], now=NOW, account=PERSONAL)["source"] == "cc-2"
 
 
 def test_identity_decides_over_a_relabelled_folder():
     stored = acct("old-name", "s" * 64, epoch=1, config_dir="/home/dan/.claude-work")
-    rows = [rec(1, info=frame(.3, .1), last_rate_limit_at=NOW, account=stored)]
+    rows = [rec(1, info=frame(.1), last_rate_limit_at=NOW, account=stored)]
     assert B.quota_snapshot(rows, now=NOW, account=acct("work", "s" * 64, epoch=4,
                                                         config_dir="/home/dan/.claude-work"))["known"] is True
     assert B.quota_snapshot(rows, now=NOW, account=acct("work", "x" * 64, epoch=4,
@@ -244,7 +242,7 @@ def test_identity_decides_over_a_relabelled_folder():
 
 
 def test_legacy_frames_count_only_for_the_untouched_default_login():
-    row = rec(1, info=frame(.2, .1), last_rate_limit_at=NOW - 60)
+    row = rec(1, info=frame(.1), last_rate_limit_at=NOW - 60)
     assert B.quota_snapshot([row], now=NOW, login_at=NOW - 120, account=PERSONAL)["known"] is True
     assert B.quota_snapshot([row], now=NOW, login_at=NOW - 30, account=PERSONAL)["known"] is False   # before the login
     assert B.quota_snapshot([row], now=NOW, login_at=NOW - 120, account=acct("personal", "p" * 64,
@@ -253,13 +251,13 @@ def test_legacy_frames_count_only_for_the_untouched_default_login():
 
 
 def test_a_frame_level_account_marker_wins_over_the_records_generation():
-    row = rec(1, info=frame(.9, .1), last_rate_limit_at=NOW, account=WORK, last_rate_limit_account=PERSONAL)
+    row = rec(1, info=frame(.1), last_rate_limit_at=NOW, account=WORK, last_rate_limit_account=PERSONAL)
     assert B.quota_snapshot([row], now=NOW, account=WORK)["known"] is False
     assert B.quota_snapshot([row], now=NOW, account=PERSONAL)["known"] is True
 
 
 def test_the_quota_guard_admits_the_selected_account_while_the_old_one_is_exhausted():
-    old = rec(1, info=frame(1.0, .99, status="rejected"), cursor="id:5000", last_rate_limit_at=NOW - 10,
+    old = rec(1, info=frame(.99, status="rejected"), cursor="id:5000", last_rate_limit_at=NOW - 10,
               account=PERSONAL)
     lines = []
     result = B.quota_guard(None, role="worker", settings=S(), records=[old], now=NOW,
@@ -268,7 +266,7 @@ def test_the_quota_guard_admits_the_selected_account_while_the_old_one_is_exhaus
     assert lines and "unknown" in lines[0] and "no rate-limit frame for this account" in lines[0]
     with pytest.raises(SeatError) as e:
         B.quota_guard(None, role="worker", settings=S(), now=NOW, out=lambda _: None, account=WORK,
-                      records=[rec(2, info=frame(.95, .1), last_rate_limit_at=NOW, account=WORK)])
+                      records=[rec(2, info=frame(.98), last_rate_limit_at=NOW, account=WORK)])
     assert e.value.exit_code == B.EXIT_QUOTA
 
 
@@ -339,24 +337,24 @@ def test_quota_guard_thresholds_exhaustion_overage_and_env_overrides():
         result = B.quota_guard(None, role=role, settings=S(**env), records=[rec(1, info=info, cursor="id:1")],
                                now=NOW, out=lines.append)
         return result, lines
-    result, lines = guard(frame(.94, .84))
-    assert result["busy_seats"] == 0 and lines[0].startswith("🔋 Max quota: five-hour 94%")
+    result, lines = guard(frame(.84))
+    assert result["busy_seats"] == 0 and lines[0].startswith("🔋 Max quota: seven-day 84%")
     with pytest.raises(SeatError) as e:
-        guard(frame(.95, .1))
-    assert e.value.exit_code == B.EXIT_QUOTA and "fallback" in str(e.value) and "five-hour" in str(e.value)
+        guard(frame(.97))
+    assert e.value.exit_code == B.EXIT_QUOTA and "fallback" in str(e.value) and "seven-day" in str(e.value)
     with pytest.raises(SeatError) as e:
-        guard(frame(.1, .97), role="conductor")
+        guard(frame(.97), role="conductor")
     assert e.value.exit_code == B.EXIT_QUOTA and "seven-day" in str(e.value)
     with pytest.raises(SeatError) as e:
-        guard(frame(.6, .1), OC_CLAUDE_QUOTA_FIVE_HOUR="0.5")
+        guard(frame(.6), OC_CLAUDE_QUOTA_SEVEN_DAY="0.5")
     assert e.value.exit_code == B.EXIT_QUOTA
-    guard(frame(.99, .1, reset5=NOW - 10))                                 # that window has reset since
+    guard(frame(.99, resets=NOW - 10))                                      # that window has reset since
     with pytest.raises(SeatError) as e:
-        guard(frame(.3, .1, status="rejected"))
+        guard(frame(.3, status="rejected"))
     assert e.value.exit_code == B.EXIT_QUOTA and "exhausted" in str(e.value)
-    guard(frame(.3, .1, status="rejected", reset5=NOW - 10))                # exhausted window already reset
+    guard(frame(.3, status="rejected", resets=NOW - 10))                    # exhausted window already reset
     with pytest.raises(SeatError, match="overage"):
-        guard(frame(.1, .1, overage=True))
+        guard(frame(.1, overage=True))
     guard(None)                                                              # unknown quota admits, and says so
 
 
@@ -378,10 +376,10 @@ def test_seat_cap_counts_busy_seats_only_and_excludes_the_follow_up_itself():
 
 
 def test_settings_validation():
-    assert S() == {"claude_quota_five_hour": .95, "claude_quota_seven_day": .97, "claude_max_seats": 5,
+    assert S() == {"claude_quota_seven_day": .97, "claude_max_seats": 5,
                    "claude_backend": "claude", "claude_backend_source": None}
     assert S({"claude_quota_seven_day": .9})["claude_quota_seven_day"] == .9
-    for bad in ({"claude_quota_five_hour": 0}, {"claude_quota_five_hour": 1.5}, {"claude_max_seats": -1},
+    for bad in ({"claude_quota_seven_day": 0}, {"claude_quota_seven_day": 1.5}, {"claude_max_seats": -1},
                 {"claude_quota_seven_day": "x"}):
         with pytest.raises(SeatError):
             S(bad)

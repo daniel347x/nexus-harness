@@ -769,6 +769,7 @@ body.m-tune-open { overflow: hidden; }
 #m-starred .opc-stars-kinds button { flex: 1 0 auto; min-height: 40px; padding: 5px 8px; font-size: 14.5px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
 #m-starred .opc-stars-kinds button[aria-pressed="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
 #m-starred .opc-stars-filter { flex: 1 1 120px; width: auto; min-height: 46px; }
+#m-starred .opc-stars-sort { flex: 0 1 auto; width: auto; max-width: 100%; min-height: 40px; font-size: 13px; padding: 5px; }
 #m-starred .opc-stars-scopes button { flex: 1 1 0; min-width: 0; min-height: 40px; padding: 5px 4px; font-size: 14.5px; border: 0; border-radius: 7px; background: transparent; color: var(--dim); }
 #m-starred .opc-stars-scopes button[aria-checked="true"] { background: #2d3a4f; color: #fff; font-weight: 600; }
 /* This conversation names it on a very small second line (item-stars.js paintHere), within its own third of the switch:
