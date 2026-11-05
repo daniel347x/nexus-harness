@@ -37,9 +37,10 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
 # Following observes row ends; round-reads measures the same row before and after a marks repaint, not before a queued
 # browser layout restore. Real frames settle those effects without relaxing either fixture's strict pixel assertions.
 CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'conversation-harness', 'conversation-faults') + tuple(BASELINE_SUITES)
-# A whole four-source, three-scale measurement is longer than an individual assertion fixture.
-# This is only the test driver's observation budget, not an application timeout or latency threshold.
-CDP_OBSERVER_MS = {suite: 120000 for suite in BASELINE_SUITES}
+# Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
+# traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
+# Give those cases collection room; this is not an application timeout or latency pass threshold.
+CDP_OBSERVER_MS = {suite: 240000 if suite.endswith('-1290') else 120000 for suite in BASELINE_SUITES}
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw; a real divider drag
 # with real frames, which a ResizeObserver needs and virtual time does not give).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs'}
@@ -116,7 +117,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual-markup suites including the injected C13 two-shell harness on ephemeral HTTP with external receipts and finally-cleaned Chrome profiles; layout and read/Following checks use real CDP frames while trusted-input suites retain their drivers. Sweeps day-old crash leftovers.,
+#   comment=Runs actual-markup suites including C13 on ephemeral HTTP with external receipts and finally-cleaned Chrome profiles; measured per-case observer budgets collect scale probes without imposing product latency thresholds. Layout/read checks use real CDP frames and trusted-input suites retain their drivers.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
