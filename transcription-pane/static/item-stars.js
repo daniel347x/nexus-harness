@@ -791,9 +791,8 @@
     return true;
   }
   // The list's rows under its scope, kinds and filter. Both: the starred entries (with any unstarred while this pane is
-  // on screen, kept in place), newest star first, and the 📝 group, the unstarred entries that still carry a note, newest
-  // note first (noted, else their star's time). ★ alone: the starred entries. 📝 alone: every entry with a note, starred
-  // or not, one list, newest note first.
+  // on screen, kept in place), and the 📝 group of retained notes. ★ alone: stars; 📝 alone: every note in one list;
+  // both off: empty. Each group uses the selected order below, from saved index facts only.
   // @beacon[
   //   id=opc-pane@itemOrder,
   //   slice_labels=opc-pane,

@@ -81,7 +81,7 @@
       check(p+'both-on grouping is unchanged',host.querySelectorAll('.opc-stars-group').length===1&&host.querySelector('.opc-stars-group').textContent.includes('Noted, not starred'));
       choose('date');
       check(p+'date sort: newest star first, retained notes newest change first '+ids(),ids().join()===['legacy','program','daily','worker','old','renamedSub','early','subB','subA','late','missingA','missingB','retainedOld','retainedA'].join());
-      check(p+'sort is remembered in the existing device preference',JSON.parse(w.localStorage.getItem('pane_stars_list_v1')).sort==='date');
+      check(p+'sort is remembered in the existing device preference',JSON.parse(w.localStorage.getItem('pane_stars_list_v1')||'{}').sort==='date');
       api.closeList();api.openList({host,scope:'all'});await sleep(10);
       check(p+'sort survives a remount',host.querySelector('.opc-stars-sort')?.value==='date'&&ids()[0]==='legacy');
       const liveSort=host.querySelector('.opc-stars-sort');if(liveSort){liveSort.value='manager';liveSort.dispatchEvent(new w.Event('change'));}
