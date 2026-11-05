@@ -37,7 +37,10 @@ function setup({storage,lose=false,missing=false,defer=false}={}) {
       }
       if(server.lose)throw Error('reply lost after native admission');return response(record);
     }
-    if(path==='/api/opencode/receipt')return server.missing?response({error:'receipt read unavailable'},502):response(records.get(q.get('operationId')));
+    if(path==='/api/opencode/receipt'){
+      if(server.receiptReply)return server.receiptReply(q.get('operationId'),response);
+      return server.missing?response({error:'receipt read unavailable'},502):response(records.get(q.get('operationId')));
+    }
     throw Error('unexpected '+url);
   };
   const draft=value=>{f.box.value=value;f.api.draftChanged();f.api.saveDraft()};
@@ -85,4 +88,84 @@ test('worker cannot become Manager target and a saved full sid reopens without a
   const prior=JSON.parse(f.storage.get('pane_manager_target_v1'));f.api.state.ocManagerTarget=null;
   await f.api.acceptOpenCodeManager(prior.target.sessionId,f.api.state.targetRevision,()=>true,true,prior.target);
   assert.equal(f.api.state.ocManagerTarget.sessionId,A);assert.equal(server.calls.filter(c=>c.path.includes('programs')).length,0);
+});
+
+const orphanId='0e6dec7c-926a-4e85-930f-1706a4bbda06';
+const launchKey=id=>'pane_manager_v1:opencode:launch:new:'+id;
+function savedLaunch(id=orphanId,extra={}) {
+  return {operationId:id,kind:'launch',createdAt:1,phase:'uncertain',nativeId:'ses_123456789abcABCDEFGHIJKLMN',
+    intent:{schemaVersion:1,backend:'opencode',operationId:id,kind:'launch',name:'Saved Manager',agent:'manager',model},
+    launchSelection:null,launchPage:'old-page',launchRevision:0,...extra};
+}
+const absent=(id,response)=>response({schemaVersion:1,backend:'opencode',status:'missing',error:'No pane receipt for this intent; never resend it automatically'},404);
+test('U52 desktop persisted orphan: one missing read across ticks/reload, opening and other records retained',async()=>{
+  const storage=new Map(),opening='Full saved opening 😀\n'+('words Ω\n'.repeat(10000)),old=savedLaunch(orphanId,{opening});
+  storage.set(launchKey(orphanId),JSON.stringify(old));
+  storage.set('unrelated-recovery','unchanged');
+  const {f,server,draft}=setup({storage});server.receiptReply=absent;draft('Dan is dictating here');
+  for(let i=0;i<3;i++)await f.api.adoptOpenCodeLaunch();
+  assert.equal(server.calls.filter(c=>c.path==='/api/opencode/receipt').length,1,'missing launch leaves automatic observation after its first explicit 404');
+  const saved=JSON.parse(storage.get(launchKey(orphanId)));
+  assert.equal(saved.adopted,true);assert.ok(saved.receiptMissingAt);assert.equal(saved.receipt,undefined);
+  assert.equal(saved.opening,opening);assert.deepEqual(saved.intent,old.intent);assert.equal(saved.nativeId,old.nativeId);
+  assert.equal(f.box.value,'Dan is dictating here');assert.equal(f.el('claude-new-sub-text').value,opening);
+  assert.match(f.el('status').textContent,/creation is unknown.*Check Manager Sessions/);assert.equal(f.el('status').className,'status info');
+  // A stale tab cannot bring the pending observation or its hand-back back to life.
+  f.api.openCodeManagerApi().save(old);await f.api.openCodeManagerApi().poll(old);
+  const reload=setup({storage});reload.server.receiptReply=absent;
+  for(let i=0;i<3;i++)await reload.f.api.adoptOpenCodeLaunch();
+  assert.equal(reload.server.calls.length,0);assert.equal(server.calls.filter(c=>c.path==='/api/opencode/receipt').length,1);
+  assert.equal(storage.get('unrelated-recovery'),'unchanged');
+  assert.ok(!server.calls.some(c=>c.body),'missing observation never repeats a semantic POST');
+});
+test('U52 only a typed absent launch stops: transient/auth/schema errors remain query-only uncertainty',async()=>{
+  for(const code of [401,403,500,502,503,404,'offline','bad-json']) {
+    const {f,server}=setup();f.api.openCodeManagerApi().save(savedLaunch());
+    server.receiptReply=(id,response)=>{
+      if(code==='offline')throw Error('offline');
+      if(code==='bad-json')return {ok:false,status:404,json:async()=>{throw Error('not JSON')}};
+      return response({schemaVersion:1,backend:'opencode',status:code===404?'read-failure':'missing',error:'read failed'},code);
+    };
+    await f.api.adoptOpenCodeLaunch();await f.api.adoptOpenCodeLaunch();
+    const saved=f.api.openCodeManagerApi().entries('launch')[0];
+    assert.equal(saved.phase,'uncertain',String(code));assert.equal(saved.receiptMissingAt,undefined,String(code));
+    assert.equal(server.calls.filter(c=>c.path==='/api/opencode/receipt').length,2,String(code));
+    assert.ok(!server.calls.some(c=>c.body));
+  }
+});
+test('U52 missing old launch leaves a newer deliberate selection and another active launch intact',async()=>{
+  const {f,server,draft,select}=setup();await select(B);draft('newer selected draft');
+  const api=f.api.openCodeManagerApi(),other=savedLaunch('new-active-operation',{createdAt:2,launchSelection:'newer-selection'});
+  api.save(savedLaunch());api.save(other);
+  server.receiptReply=(id,response)=>id===orphanId?absent(id,response):response({error:'temporarily unavailable'},503);
+  await f.api.adoptOpenCodeLaunch();await f.api.adoptOpenCodeLaunch();
+  assert.equal(f.api.state.ocManagerTarget.sessionId,B);assert.equal(f.box.value,'newer selected draft');
+  assert.equal(api.entries('launch').find(r=>r.operationId===other.operationId).adopted,undefined);
+  assert.deepEqual(JSON.parse(JSON.stringify(api.entries('launch').find(r=>r.operationId===other.operationId).intent)),other.intent);
+  assert.equal(server.calls.filter(c=>c.url.includes('operationId='+orphanId)).length,1);
+  assert.equal(server.calls.filter(c=>c.url.includes('operationId='+other.operationId)).length,2);
+});
+test('U52 lost create reply plus absent pane receipt is unknown even when native creation actually happened; no second POST',async()=>{
+  const {f,server,draft}=setup({lose:true});draft('Current words');
+  const api=f.api.openCodeManagerApi(),record=await api.begin('launch',{name:'Actually created',agent:'manager',model},
+    {opening:'Retained opening',launchPage:'prior-page',launchSelection:null});
+  server.receiptReply=absent;const result=await api.execute(record);
+  assert.equal(server.states.has(record.nativeId),true,'fake native create took effect before its reply was lost');
+  assert.ok(result.receiptMissingAt);assert.equal(api.acknowledged(result),false);
+  await f.api.adoptOpenCodeLaunch(result);await f.api.adoptOpenCodeLaunch();await api.execute(record);
+  const saved=api.entries('launch')[0];assert.equal(saved.opening,'Retained opening');assert.equal(saved.receipt.state,'prepared');
+  assert.match(f.el('status').textContent,/Saved first message:.*creation is unknown/);
+  assert.doesNotMatch(f.el('status').textContent,/not sent|not started|failed/);
+  assert.equal(server.calls.filter(c=>c.path==='/api/opencode/launch-manager').length,1);
+  assert.equal(server.calls.filter(c=>c.path==='/api/opencode/intent').length,1);
+  assert.equal(server.calls.filter(c=>c.path==='/api/opencode/send').length,0);
+  assert.equal(server.calls.filter(c=>c.path==='/api/opencode/receipt').length,1);
+});
+test('U52 a known pane launch with missing native evidence remains uncertain and keeps being observed',async()=>{
+  const {f,server}=setup(),api=f.api.openCodeManagerApi(),record=savedLaunch();api.save(record);
+  server.receiptReply=(id,response)=>response({schemaVersion:1,backend:'opencode',operationId:id,kind:'launch',intent:record.intent,
+    nativeId:record.nativeId,state:'uncertain',acknowledged:false,detail:'Native receipt missing; never permission to resend'});
+  await f.api.adoptOpenCodeLaunch();await f.api.adoptOpenCodeLaunch();
+  const saved=api.entries('launch')[0];assert.equal(saved.receipt.state,'uncertain');assert.equal(saved.receiptMissingAt,undefined);
+  assert.equal(saved.adopted,undefined);assert.equal(server.calls.length,2);assert.ok(server.calls.every(c=>!c.body));
 });

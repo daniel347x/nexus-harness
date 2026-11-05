@@ -1965,7 +1965,7 @@ async function launchOpenCodeManager(given={}) {
 //   id=opc-pane@adoptOpenCodeLaunch,
 //   slice_labels=opc-pane,
 //   kind=ast,
-//   comment=Query-only desktop OpenCode launch recovery adopts the exact created session if no newer selection won, including across reloads; never repeats create. Failed or superseded launches hand their saved opening to a draft, while adoption hands it to the one Send route. Under the conversation's top row the launch's status line goes once adopted.,
+//   comment=Query-only desktop OpenCode launch recovery adopts the exact created session unless a newer selection won; never repeats create. A missing pane receipt retires only its observation with creation unknown and hands its opening back once, as failed/superseded launches do; adoption uses the one Send route.,
 // ]
 async function adoptOpenCodeLaunch(given=null) {
   if (!globalThis.opcOpenCodeManager || state.ocAdopting) return;
@@ -1975,6 +1975,14 @@ async function adoptOpenCodeLaunch(given=null) {
   for (let record of given ? [given] : api.entries('launch')) {
     if (record.adopted || record.releasedAt) continue;
     if (!api.acknowledged(record)) record=await api.poll(record);
+    if (record.adopted || record.releasedAt) continue; // another tab may have disposed it during the read
+    if (record.receiptMissingAt && !api.acknowledged(record)) {
+      api.save({...record,adopted:true});
+      const why='the pane launch receipt is missing; creation is unknown. Check Manager Sessions before sending';
+      if (record.opening) openingNotSent(record.opening,why,'info','Saved first message');
+      else status('OpenCode launch receipt missing · stopped checking this saved launch; creation is unknown. Check Manager Sessions before starting another.','info');
+      continue;
+    }
     if (['failed','conflict'].includes(record.receipt?.state)) {
       if (record.opening) openingNotSent(record.opening, 'the OpenCode launch failed');
       api.save({...record,adopted:true}); continue;
@@ -2129,7 +2137,7 @@ async function launchNewSub() {
   if (await launchNewManager({name, opening:text, form}) && form.hidden) { nm('claude-new-sub-text').value = ''; form.dataset.name = ''; }
 }
 // A first message that could not go out: a Sendable draft, never over Dan's existing words.
-function openingNotSent(text, why) {
+function openingNotSent(text, why, kind='err', label='First message not sent') {
   const box = $('transcript'), placed = !box.value.trim();
   let where;
   if (placed) { box.value = text; draftChanged(); saveDraft(); where = 'it is in the text box: press Send'; }
@@ -2143,7 +2151,7 @@ function openingNotSent(text, why) {
       where = 'it is in the reopened ↳ Sub-session box; your draft is kept';
     }
   }
-  status('First message not sent: '+why+' · '+where,'err');
+  status(label+': '+why+' · '+where,kind);
 }
 // @beacon[
 //   id=opc-pane@sendOpening,

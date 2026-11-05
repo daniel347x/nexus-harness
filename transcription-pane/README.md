@@ -1508,8 +1508,14 @@ without body equality.
 The receipt keeps **pane accepted**, **durable inbox pending**, **history delivered**, native turn
 **completed/failed**, and **uncertain/conflict** distinct. A pending inbox is not yet history delivery;
 a completed turn is not task acceptance or proof that every background effect stopped. Reply loss,
-page reload or pane restart only queries that same intent/id, never posts it again. A missing receipt
-stays uncertain. **I checked — release it** records your deliberate disposition after looking at the
+page reload or pane restart only queries that same intent/id, never posts it again. A missing native
+receipt stays uncertain. If the pane's own journal explicitly answers that a **launch** receipt is absent
+(HTTP 404 `missing`), the browser stops watching that operation, including after reload. Creation is
+still unknown, not failed: its saved opening returns to the empty editor or a separate draft chip,
+with one nonpersistent note to check Manager Sessions before sending it or starting another Manager.
+The full launch record and any earlier evidence stay retained; no create or Send is repeated.
+Offline, authentication and server/read errors keep the same query-only observation.
+**I checked — release it** records your deliberate Send disposition after looking at the
 conversation; it keeps the original and never resends it. Exact native evidence can clear only the
 unchanged same target/draft and persisted original. Desktop reload keeps its draft; the phone retains
 its existing exact-restored-draft recovery rule. Edits, retargets and away-and-back changes invalidate
