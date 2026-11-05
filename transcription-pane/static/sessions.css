@@ -1174,7 +1174,7 @@ body.embedded > header { display: none; }
 :is(#item-stars,#stars-pane) .opc-stars-title { font-size:16px; }
 :is(#item-stars,#stars-pane) .opc-stars-count { flex:1 0 auto; font-size:var(--fs-small,12px); color:var(--text-dim); }
 #stars-pane :is(.opc-stars-scopes, .opc-stars-kinds) { display:flex; gap:2px; padding:2px; border:1px solid var(--line); border-radius:7px; }
-:is(#item-stars,#stars-pane) :is(button, input) { font:inherit; font-size:13px; color:var(--text); border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-3); padding:3px 10px; cursor:pointer; }
+:is(#item-stars,#stars-pane) :is(button, input, select) { font:inherit; font-size:13px; color:var(--text); border:1px solid var(--line-strong); border-radius:6px; background:var(--surface-3); padding:3px 10px; cursor:pointer; }
 #stars-pane :is(.opc-stars-scopes, .opc-stars-kinds) button { border:0; background:transparent; color:var(--text-2); }
 #stars-pane .opc-stars-scopes button[aria-checked=true],#stars-pane .opc-stars-kinds button[aria-pressed=true] { background:var(--surface-hi,#2d3a4f); color:var(--text); font-weight:600; }
 /* This conversation names it on a very small second line (item-stars.js paintHere), never wider than its own label:
@@ -1187,6 +1187,7 @@ body.embedded > header { display: none; }
 #stars-pane .opc-stars-scope-name-head { flex:0 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:pre; }
 #stars-pane .opc-stars-scope-name-tail { flex:none; white-space:pre; }
 :is(#item-stars,#stars-pane) .opc-stars-filter { flex:1 1 200px; min-width:0; cursor:text; background:var(--surface-2); }
+#stars-pane .opc-stars-sort { flex:0 1 auto; min-width:0; max-width:100%; font-size:12px; padding:3px 5px; }
 /* paintList owns the reading anchor, including while cached readers move through its fragment. */
 :is(#item-stars,#stars-pane) .opc-stars-items { flex:1 1 auto; min-height:0; margin:0; padding:0; list-style:none; display:flex; flex-direction:column; gap:6px; overflow-y:auto; overscroll-behavior:contain; overflow-anchor:none; }
 :is(#item-stars,#stars-pane) .opc-stars-item { flex:none; padding:6px 10px 8px; border:1px solid var(--line); border-left:4px solid #ffd75e; border-radius:0 8px 8px 0; background:var(--surface-2); }

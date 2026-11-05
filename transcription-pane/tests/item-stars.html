@@ -255,7 +255,7 @@
         more.click();await sleep(5);
         const popup=menu(message),bounds=popup.getBoundingClientRect(),buttons=[...popup.querySelectorAll('button')];
         record(prefix+': ⋯ opens Copy and Delete note in a viewport-fitted top-layer popover, each hit-testable '+JSON.stringify([bounds.left,bounds.top,bounds.right,bounds.bottom]),
-          popup.matches(':popover-open')&&more.getAttribute('aria-expanded')==='true'&&buttons.map(b=>b.textContent).join('|')==='Copy|Delete note'&&
+           popup.matches(':popover-open')&&more.getAttribute('aria-expanded')==='true'&&buttons.map(b=>b.textContent).join('|')==='Copy|Delete note|Remove star and delete note'&&
           bounds.left>=0&&bounds.right<=w.innerWidth&&bounds.top>=0&&bounds.bottom<=w.innerHeight&&buttons.every(b=>{const r=b.getBoundingClientRect();return b.contains(d.elementFromPoint(r.left+r.width/2,r.top+r.height/2));}));
         const trigger=more.getBoundingClientRect();
         record(prefix+': the menu opens adjacent to its ⋯, not at the page origin '+JSON.stringify({menu:[bounds.left,bounds.top,bounds.right,bounds.bottom],trigger:[trigger.left,trigger.top,trigger.right,trigger.bottom]}),
@@ -536,8 +536,8 @@
       const choose=async(key,cls)=>{await open(key);menu(key).querySelector(cls).click();await sleep(20);};
       for(const px of resize?[375,390]:[null]){
         if(resize)await resize(px);
-        for(const [id,want] of [['noted','Edit note|Remove star|Copy|⤢ Large view|Delete note'],['plain','Add note|Remove star|Copy|⤢ Large view'],
-          ['call','Add note|Remove star|Copy|⤢ Large view'],['kept','Edit note|☆ Star again|Copy|⤢ Large view|Delete note']]){
+        for(const [id,want] of [['noted','Edit note|Remove star|Copy|⤢ Large view|Delete note|Remove star and delete note'],['plain','Add note|Remove star|Copy|⤢ Large view|Remove star and delete note'],
+          ['call','Add note|Remove star|Copy|⤢ Large view|Remove star and delete note'],['kept','Edit note|☆ Star again|Copy|⤢ Large view|Delete note|Remove star and delete note']]){
           const key=keys[id],row=item(key),b=more(key),s=row.querySelector(':scope > .opc-stars-heading > .opc-stars-show'),h=row.querySelector('.opc-stars-heading').getBoundingClientRect();
           const placed=resize?!b.getClientRects().length:Math.abs((b.getBoundingClientRect().top+b.getBoundingClientRect().bottom)-(s.getBoundingClientRect().top+s.getBoundingClientRect().bottom))<=4&&
             b.getBoundingClientRect().left>=s.getBoundingClientRect().right&&b.getBoundingClientRect().right<=h.right+1;
@@ -578,7 +578,7 @@
       const kept=writes()===n&&api.noteOf(keys.noted)==='Edited from the menu'&&questions.at(-1)==='Delete this note?';
       answer=true;n=writes();await choose(keys.noted,'.opc-stars-menu-delete');await until(()=>!api.noteOf(keys.noted),'menu delete');await sleep(10);
       record(prefix+': Delete note asks Delete this note?; declined nothing, accepted one empty-note write; the menu then offers Add note and no Delete',
-        kept&&writes()===n+1&&S.posts.at(-1).note===''&&api.isStarred(keys.noted)&&labels(keys.noted)==='Add note|Remove star|Copy|⤢ Large view');
+        kept&&writes()===n+1&&S.posts.at(-1).note===''&&api.isStarred(keys.noted)&&labels(keys.noted)==='Add note|Remove star|Copy|⤢ Large view|Remove star and delete note');
       // Remove star in This conversation: no question; it stays, dimmed, and ☆ Star again (no question) restores it exactly.
       questions.length=0;n=writes();await choose(keys.plain,'.opc-stars-menu-star');await until(()=>!api.isStarred(keys.plain),'menu unstar');await sleep(10);
       const dimmed=item(keys.plain)?.dataset.unstarred==='true'&&labels(keys.plain).startsWith('Add note|☆ Star again')&&questions.length===0&&S.posts.at(-1).starred===false;
@@ -884,7 +884,7 @@
     const other=keys().join()+'|'+(group()?'group':'');groupFilter.value='';groupFilter.dispatchEvent(new w.Event('input'));await sleep(20);
     check('phone B: the text filter reaches the 📝 group too (its note) ['+filtered+'] and leaves it out when nothing matches ['+other+']',filtered===userKey&&other===bKey+'|');
     // The ★ and 📝 switches: both lit is the stars, then the 📝 group; off, one leaves its items out; 📝 alone is every item
-    // with a note, starred or not, one list; the one lit switch tapped hands over to the other. Remembered on this device.
+    // with a note, starred or not, one list; turning the last switch off leaves both off. Remembered on this device.
     PS.stars[bKey].note='A starred item with a note';PS.stars[bKey].noted=1760009000;PS.rev++;await w.opcItemStars.refresh();await sleep(20);
     const kind=name=>sheet.querySelector('.opc-stars-kinds [data-kind="'+name+'"]'),lit=()=>[...sheet.querySelectorAll('.opc-stars-kinds button')].filter(b=>b.getAttribute('aria-pressed')==='true').map(b=>b.dataset.kind).join();
     const countLine=()=>sheet.querySelector('.opc-stars-count').textContent,savedKinds=()=>JSON.parse(w.localStorage.getItem('pane_stars_list_v1') || '{}').kinds;
@@ -894,8 +894,10 @@
     kind('noted').click();await sleep(20);
     check('phone switches: 📝 off: starred only, a starred item\'s note still on it, the 📝 group gone ['+lit()+' · '+countLine()+' · '+keys().length+']',lit()==='starred'&&!group()&&!keys().includes(userKey)&&keys().includes(callKey)&&keys().includes(bKey)&&
       starsNote(item(bKey))==='A starred item with a note'&&/^\d+ starred$/.test(countLine())&&savedKinds()==='starred');
-    kind('starred').click();await sleep(20);
-    check('phone switches: the one lit switch tapped hands over: noted only, every item with a note, starred or not, one list, no heading, newest note first ['+lit()+' · '+countLine()+' · '+keys().join(' | ')+']',
+     kind('starred').click();await sleep(20);
+    check('phone switches: the last lit switch can turn off independently, leaving an empty list',lit()===''&&keys().length===0&&savedKinds()==='none');
+    kind('noted').click();await sleep(20);
+    check('phone switches: 📝 from both-off gives noted only, every item with a note, starred or not, one list, no heading, newest note first ['+lit()+' · '+countLine()+' · '+keys().join(' | ')+']',
       lit()==='noted'&&!group()&&keys().join()===[userKey,bKey].join()&&item(userKey).dataset.unstarred==='true'&&item(bKey).dataset.unstarred!=='true'&&countLine()==='2 noted'&&savedKinds()==='noted');
     const notedFilter=sheet.querySelector('.opc-stars-filter');notedFilter.value='starred item';notedFilter.dispatchEvent(new w.Event('input'));await sleep(20);
     check('phone switches: the filter and the scope work on noted only ['+keys().join()+' · '+countLine()+']',keys().join()===bKey&&countLine()==='1 shown');
