@@ -157,3 +157,12 @@ def test_now_and_classic_flags_do_not_mix(argv, capsys):
     with pytest.raises(SystemExit) as raised:
         oc_view.main(argv)
     assert raised.value.code == 2
+
+
+def test_running_line_carries_the_first_relay_marker(stores):
+    sessions = [session("ses_a1", "[ap:AAAAAA]-003 · PROGRAM · Alpha", NOW - HOUR)]
+    w = window(sessions, {"ses_a1": "busy"})
+    row = N.program_rows(w, cards=Cards({"AAAAAA": card()}), now_ms=NOW)[0]
+    row.markers = ["⚠ final reply reached proxy 3m ago, turn still open", "⚠ other"]
+    line = N.row_line(row, w.status, NOW)
+    assert line.endswith("⚠ final reply reached proxy 3m ago, turn still open (+1 more sessions)")

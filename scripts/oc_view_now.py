@@ -206,6 +206,7 @@ class Row:
     card: dict | None = None
     owed: list = field(default_factory=list)
     sealed: str | None = None
+    markers: list = field(default_factory=list)
 
 
 def _busy(state) -> bool:
@@ -300,6 +301,8 @@ def row_line(row: Row, status: dict, now_ms: float) -> str:
             parts.append(lead_text(row, status, now_ms) + (f" +{len(others)} busy" if others else ""))
             if row.owed:
                 parts.append(f"owed {len(row.owed)}")
+            if row.markers:
+                parts.append(row.markers[0] + (f" (+{len(row.markers) - 1} more sessions)" if len(row.markers) > 1 else ""))
         elif row.group == "needs_you":
             parts += [row.reason.split(" · ")[0], lead_text(row, status, now_ms)]
             if row.owed:
@@ -572,6 +575,18 @@ def program_block(row: Row, window: Window, *, records=None, summary=None, now_m
 
 # ----------------------------------------------------------------------------- the entry point
 
+def mark_relays(rows: list[Row]):
+    """One proxy read for the view: each busy OpenCode session's relay marker (oc_relay_marker) joins its row."""
+    from oc_relay_marker import relay_marker
+    from oc_running import proxy_states
+    if not any(s for r in rows for s in r.busy if not s["id"].startswith("cc-")):
+        return None
+    proxy = proxy_states()
+    for r in rows:
+        r.markers = [m for m in (relay_marker(proxy, s["id"]) for s in r.busy if not s["id"].startswith("cc-")) if m]
+    return proxy
+
+
 def _named_row(handle: str, cards) -> Row:
     """A named program with no session in sight: its card alone."""
     from program_cards import core_of, group
@@ -587,7 +602,7 @@ def _named_row(handle: str, cards) -> Row:
 #   id=oc-view-now@run_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh view's NOW mode: the window (--since, default 48h), one row per program/job, compact lines or -v blocks for running and needs-you programs (--all: every program; named programs: just those, any age), records pointers when asked or verbose, LLM summaries in verbose unless --no-summary; exit 2 when status is unknown.,
+#   comment=oc.sh view's NOW mode: the window (--since, default 48h), one row per program/job, compact lines or -v blocks for running and needs-you programs (--all: every program; named programs: just those, any age), records pointers when asked or verbose, one proxy read for running rows' relay markers, LLM summaries in verbose unless --no-summary; exit 2 when status is unknown.,
 # ]
 async def run_now(args) -> int:
     from program_cards import ProgramCards
@@ -602,6 +617,7 @@ async def run_now(args) -> int:
     window = window_inventory(now_ms - seconds * 1000, programs=programs)
     cards = ProgramCards()
     rows = program_rows(window, cards=cards, now_ms=now_ms)
+    proxy = mark_relays(rows)
     if programs:
         found = {r.handle: r for r in rows if r.kind == "program"}
         rows = [found.get(h) or _named_row(h, cards) for h in programs]
@@ -623,6 +639,8 @@ async def run_now(args) -> int:
         summaries = summarize_rows(targets, window, model=getattr(args, "summary_model", None), records=records)
     expanded = {r.handle: program_block(r, window, records=records, summary=summaries.get(r.handle), now_ms=now_ms)
                 for r in targets}
+    from oc_relay_marker import relay_footer
+    window.notes.extend(line.removeprefix("note: ") for line in relay_footer([m for r in rows for m in r.markers], proxy))
     lines = render_compact(rows, window, spec, show_all=args.all or bool(programs),
                            records=records if args.records else None, now_ms=now_ms,
                            beyond=[] if programs else starred_beyond(rows, cards), expanded=expanded,
