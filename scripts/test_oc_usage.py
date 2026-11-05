@@ -12,17 +12,15 @@ import oc_usage
 NOW = 1_792_200_000.0
 
 CLAUDE_PAYLOAD = {
-    "five_hour": {"utilization": 23.0, "resets_at": "2026-10-17T07:40:00+00:00"},
     "seven_day": {"utilization": 53.0, "resets_at": "2026-10-18T21:00:00+00:00"},
     "seven_day_opus": None,
     "extra_usage": {"is_enabled": False},
     "limits": [
-        {"kind": "session", "percent": 23, "resets_at": "2026-10-17T07:40:00+00:00", "scope": None},
         {"kind": "weekly_all", "percent": 53, "resets_at": "2026-10-18T21:00:00+00:00", "scope": None},
         {"kind": "weekly_scoped", "percent": 9, "resets_at": "2026-10-18T21:00:00+00:00",
          "scope": {"model": {"id": None, "display_name": "Fable"}, "surface": None}},
     ],
-    "weekly_scoped_shares": [{"limit_index": 2, "used_percent_of_weekly": 5, "allowance_percent_of_weekly": 50}],
+    "weekly_scoped_shares": [{"limit_index": 1, "used_percent_of_weekly": 5, "allowance_percent_of_weekly": 50}],
 }
 
 WHAM_PAYLOAD = {
@@ -58,8 +56,8 @@ def test_both_providers_render_fable_opus_and_astra(tmp_path):
 
     claude = oc_usage.claude_usage(fetch, claude_path, now=NOW)
     chatgpt = oc_usage.chatgpt_usage(fetch, codex_path, now=NOW, cache_path=None)
-    assert [w["label"] for w in claude["windows"]] == ["five-hour", "weekly", "Fable weekly"]
-    assert claude["windows"][2]["allowance_percent_of_weekly"] == 50 and not claude["opus_separate"]
+    assert [w["label"] for w in claude["windows"]] == ["weekly", "Fable weekly"]
+    assert claude["windows"][1]["allowance_percent_of_weekly"] == 50 and not claude["opus_separate"]
     assert chatgpt["windows"] == [{"label": "weekly", "percent": 17, "resets_at": 1792682884}]
     assert [h for u, h in seen if "chatgpt" in u][0]["ChatGPT-Account-Id"] == "acct"
     text = "\n".join(oc_usage.render(claude, chatgpt))
@@ -68,40 +66,32 @@ def test_both_providers_render_fable_opus_and_astra(tmp_path):
     assert "c-tok" not in text and "xx." not in text  # tokens never printed
 
 
-# Anthropic retires Max's five-hour window (2026-10-30): whatever shape the endpoint gives it, the weekly windows stand.
+# Anthropic's retired session (five-hour) window is never a quota row: whatever shape the endpoint gives it, the
+# seven-day windows stand.
 @pytest.mark.parametrize("session", [
-    None,                                                                         # (a) the limit is gone
-    {"kind": "session", "percent": None, "resets_at": None},                      # (b) listed, no figure
-    {"kind": "session", "resets_at": "2026-10-17T07:40:00+00:00"},                # (b) no percent at all
-    {"kind": "session", "percent": "6", "resets_at": None},                       # (c) not a number
-    {"kind": "session", "percent": 0, "resets_at": "2026-09-01T00:00:00+00:00"},  # (c) a reset long past
+    {"kind": "session", "percent": 23, "resets_at": "2026-10-17T07:40:00+00:00"},
+    {"kind": "session", "percent": None, "resets_at": None},
+    {"kind": "session", "percent": "6", "resets_at": None},
 ])
-def test_a_retired_five_hour_window_leaves_the_weekly_windows_alone(tmp_path, session):
+def test_a_session_limit_is_never_shown_and_the_weekly_windows_stand(tmp_path, session):
     claude_path, _ = _files(tmp_path, NOW + 3600)
-    limits = ([session] if session else []) + [lim for lim in CLAUDE_PAYLOAD["limits"] if lim["kind"] != "session"]
-    payload = {**CLAUDE_PAYLOAD, "five_hour": None, "limits": limits,
-               "weekly_scoped_shares": [{**CLAUDE_PAYLOAD["weekly_scoped_shares"][0], "limit_index": len(limits) - 1}]}
+    limits = [session, *CLAUDE_PAYLOAD["limits"]]
+    payload = {**CLAUDE_PAYLOAD, "limits": limits,
+               "weekly_scoped_shares": [{**CLAUDE_PAYLOAD["weekly_scoped_shares"][0], "limit_index": 2}]}
     claude = oc_usage.claude_usage(lambda url, headers: payload, claude_path, now=NOW)
     assert claude["ok"] and [w["label"] for w in claude["windows"]] == ["weekly", "Fable weekly"]
+    assert [w["percent"] for w in claude["windows"]] == [53, 9]
     assert claude["windows"][1]["allowance_percent_of_weekly"] == 50
     text = "\n".join(oc_usage.render(claude, None))
-    assert "five-hour" not in text and "weekly" in text and "53%" in text
+    assert "five-hour" not in text and "session" not in text and "weekly" in text and "53%" in text
 
 
-def test_the_older_payload_shape_drops_an_empty_five_hour_window_too(tmp_path):
+def test_the_older_payload_shape_ignores_the_retired_session_key(tmp_path):
     claude_path, _ = _files(tmp_path, NOW + 3600)
-    payload = {"five_hour": {"utilization": None, "resets_at": None}, "seven_day": CLAUDE_PAYLOAD["seven_day"]}
+    payload = {"five_hour": {"utilization": 99, "resets_at": None}, "seven_day": CLAUDE_PAYLOAD["seven_day"]}
     claude = oc_usage.claude_usage(lambda url, headers: payload, claude_path, now=NOW)
     assert claude["ok"] and [w["label"] for w in claude["windows"]] == ["weekly"]
-
-
-def test_an_idle_five_hour_window_is_still_current_quota(tmp_path):
-    # Today's idle reading: 0% and no reset until the next use opens a window. It stays until Anthropic drops it.
-    claude_path, _ = _files(tmp_path, NOW + 3600)
-    limits = [{"kind": "session", "percent": 0, "resets_at": None}, *CLAUDE_PAYLOAD["limits"][1:]]
-    claude = oc_usage.claude_usage(lambda url, headers: {**CLAUDE_PAYLOAD, "limits": limits}, claude_path, now=NOW)
-    assert [w["label"] for w in claude["windows"]] == ["five-hour", "weekly", "Fable weekly"]
-    assert claude["windows"][0]["percent"] == 0
+    assert claude["windows"][0]["percent"] == 53
 
 
 def test_expired_codex_token_is_one_line_and_never_fetched(tmp_path):
@@ -228,10 +218,10 @@ def test_claude_banked_resets_list_grants_soonest_first_with_clears_and_count(tm
     grants = [
         {"id": "g1", "label": "Opus launch", "resets_total": 2, "resets_left": 2, "starts_at": "2026-09-22T16:00:00+00:00",
          "ends_at": oc_usage.datetime.fromtimestamp(NOW + 9 * day, oc_usage.timezone.utc).isoformat(),
-         "clears": ["five_hour", "seven_day"], "paused": False, "usable_now": True},
+         "clears": ["seven_day"], "paused": False, "usable_now": True},
         {"id": "g2", "label": "Thanks", "resets_left": 1, "ends_at": oc_usage.datetime.fromtimestamp(NOW + 3600, oc_usage.timezone.utc).isoformat(),
          "clears": ["seven_day"], "paused": True, "usable_now": False},
-        {"id": "g3", "label": "Spent", "resets_left": 0, "ends_at": None, "clears": ["five_hour"]},
+        {"id": "g3", "label": "Spent", "resets_left": 0, "ends_at": None, "clears": ["seven_day"]},
         {"id": "g4", "label": "Gone", "resets_left": 1, "ends_at": "2026-01-01T00:00:00+00:00", "clears": []},
     ]
     claude = oc_usage.claude_usage(lambda url, h: _cedar(eligible=True, ineligible_reason=None, grants=grants)
@@ -240,10 +230,10 @@ def test_claude_banked_resets_list_grants_soonest_first_with_clears_and_count(tm
     assert [c["title"] for c in credits] == ["Thanks", "Opus launch"]
     assert credits[0] == {"expires_at": NOW + 3600, "granted_at": None, "title": "Thanks", "count": 1, "clears": ["seven_day"],
                           "usable_now": False, "paused": True}
-    assert credits[1]["count"] == 2 and credits[1]["clears"] == ["five_hour", "seven_day"] and credits[1]["granted_at"]
+    assert credits[1]["count"] == 2 and credits[1]["clears"] == ["seven_day"] and credits[1]["granted_at"]
     line = [x for x in oc_usage.render(claude, {"ok": False, "error": "x"}) if "banked resets" in x][0]
     assert line.startswith("   banked resets   3   next expires ") and "(clears weekly)" in line
-    assert "×2 (clears five-hour + weekly)" in line
+    assert "×2 (clears weekly)" in line
 
 
 @pytest.mark.parametrize("answer, why", [
@@ -265,7 +255,7 @@ def test_claude_banked_resets_unreadable_is_unavailable_never_zero_and_spares_th
         return answer
 
     claude = oc_usage.claude_usage(fetch, claude_path, now=NOW, cli_version="2.1.300")
-    assert claude["ok"] and len(claude["windows"]) == 3  # the quota reading is untouched
+    assert claude["ok"] and len(claude["windows"]) == 2  # the quota reading is untouched
     assert claude["reset_credits"] is None and why in claude["reset_credits_error"]
     text = "\n".join(oc_usage.render(claude, {"ok": False, "error": "x"}))
     assert "banked resets   unavailable: " in text and "banked resets   0" not in text and "c-tok" not in text
@@ -555,17 +545,17 @@ def test_the_frame_fallback_is_the_selected_accounts_frame_only(monkeypatch):
     account = _account()
     other = {"label": "personal", "config_dir": None, "epoch": 0, "identity": "p" * 64}
     later = oc_usage.time.time() + 3600
-    info = {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": later,
-            "unifiedWindows": {"five_hour": {"utilization": 0.99, "resetsAt": later}}}
+    info = {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": later,
+            "unifiedWindows": {"seven_day": {"utilization": 0.99, "resetsAt": later}}}
     rows = [{"execution_id": "cc-other", "last_rate_limit_info": info, "last_rate_limit_at": NOW - 10,
              "account": other}]
     monkeypatch.setattr(oc_usage.oc_backend, "selected_account", lambda: account)
     line = oc_usage.claude_frame_line(rows)
     assert "unknown" in line and "EXHAUSTED" not in line and "personal" not in line
     mine = {"execution_id": "cc-work", "last_rate_limit_info": {**info, "status": "allowed",
-            "unifiedWindows": {"five_hour": {"utilization": 0.12, "resetsAt": later}}},
+            "unifiedWindows": {"seven_day": {"utilization": 0.12, "resetsAt": later}}},
             "last_rate_limit_at": NOW - 5, "account": account}
-    assert "five-hour 12%" in oc_usage.claude_frame_line(rows + [mine])
+    assert "seven-day 12%" in oc_usage.claude_frame_line(rows + [mine])
 
 
 # ------------------------------------------------------------------------------------ an explicitly named account
@@ -660,16 +650,16 @@ def test_account_usage_falls_back_only_to_that_accounts_host_frames(tmp_path, mo
     monkeypatch.setattr(oc_usage.oc_backend, "credentials_path",
                         lambda chosen=None: Path(chosen["config_dir"]) / ".credentials.json")
     later = oc_usage.time.time() + 86400
-    info = {"status": "allowed", "rateLimitType": "five_hour", "resetsAt": later,
-            "unifiedWindows": {"five_hour": {"utilization": 0.12, "resetsAt": later}}}
+    info = {"status": "allowed", "rateLimitType": "seven_day", "resetsAt": later,
+            "unifiedWindows": {"seven_day": {"utilization": 0.12, "resetsAt": later}}}
     rows = [{"execution_id": "cc-personal", "last_rate_limit_info": {
-                **info, "unifiedWindows": {"five_hour": {"utilization": 0.99, "resetsAt": later}}},
+                **info, "unifiedWindows": {"seven_day": {"utilization": 0.99, "resetsAt": later}}},
              "last_rate_limit_at": NOW - 5, "account": personal},
             {"execution_id": "cc-work", "last_rate_limit_info": info,
              "last_rate_limit_at": NOW - 60, "account": work}]
     reading, frame = oc_usage.account_usage(
         "work", _failed_fetch, now=NOW, rows=rows)
-    assert not reading["ok"] and "five-hour 12%" in frame and "99%" not in frame and "personal" not in frame
+    assert not reading["ok"] and "seven-day 12%" in frame and "99%" not in frame and "personal" not in frame
 
 
 def _failed_fetch(*_):

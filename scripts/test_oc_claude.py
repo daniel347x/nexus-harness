@@ -198,11 +198,11 @@ def test_seat_phase_covers_every_state_and_never_calls_unknown_done():
 
 def test_quota_recovery_is_explained_with_the_cancel_way_out():
     record = live(last_input_uuid="m", pending_recovery="r",
-                  last_rate_limit_info={"rateLimitType": "five_hour", "resetsAt": NOW + 600})
+                  last_rate_limit_info={"rateLimitType": "seven_day", "resetsAt": NOW + 600})
     phase, reasons = oc_claude.seat_phase(record, recovery={"status": "scheduled", "due_at": NOW + 600,
                                                             "reason": "terminal_error"})
     assert phase == "recovering"
-    assert "Max quota exhausted (five_hour)" in reasons[0] and "cancel" in reasons[0]
+    assert "Max quota exhausted (seven_day)" in reasons[0] and "cancel" in reasons[0]
 
 
 # ------------------------------------------------------------------------------------ wait
@@ -399,7 +399,7 @@ def test_context_of_reports_the_reading_or_unknown(tmp_path):
 
 
 def test_start_refuses_before_any_launch(tmp_path):
-    frame = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": .97, "resetsAt": time.time() + 999}}}
+    frame = {"status": "allowed", "unifiedWindows": {"seven_day": {"utilization": .98, "resetsAt": time.time() + 999}}}
     host = FakeHost(tmp_path, live(9, last_rate_limit_info=frame, last_rate_limit_cursor="id:3"))
     with pytest.raises(SeatError) as e:
         start(host, tmp_path, out=lambda _: None)
@@ -763,8 +763,8 @@ def test_follow_up_goes_through_an_open_escalation_and_quota_only_warns(tmp_path
     """Finding #8 and Dan's ruling (Manager-Session-185): a follow-up to a running seat is never refused for an open
     escalation (the receipt records it) or for the quota lines (they warn); overage still refuses (billing)."""
     eid = eid_of()
-    frame = {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": NOW + 3600,
-             "unifiedWindows": {"five_hour": {"utilization": 0.97, "resetsAt": NOW + 3600}}}
+    frame = {"status": "rejected", "rateLimitType": "seven_day", "resetsAt": NOW + 3600,
+             "unifiedWindows": {"seven_day": {"utilization": 0.99, "resetsAt": NOW + 3600}}}
     host = FakeHost(tmp_path, live(last_input_uuid="m", pending_escalations=["i"], last_rate_limit_info=frame,
                                    last_rate_limit_cursor="x:9"))
     host.health["escalations_at_send"] = "recorded"

@@ -383,7 +383,7 @@ def test_oc_quick_admits_a_claude_conductor_and_reports_quota_codes(host, monkey
     oc_quick.check_runtimes("quick-sol61-fast-high", "anthropic/claude-opus-5-5", "medium")
     assert [r["providerID"] for r in seen] == ["openai", "anthropic"]        # …and is checked against OpenCode
     monkeypatch.delenv("OC_CLAUDE_BACKEND")
-    frame = {"status": "allowed", "unifiedWindows": {"five_hour": {"utilization": .95, "resetsAt": 4_000_000_000}}}
+    frame = {"status": "allowed", "unifiedWindows": {"seven_day": {"utilization": .98, "resetsAt": 4_000_000_000}}}
     host.records[eid_of(1)] = live(1, last_rate_limit_info=frame, last_rate_limit_cursor="id:9")
     with pytest.raises(SystemExit) as e:
         oc_quick.check_runtimes("quick-opus55-high", "openai/gpt-6.1-sol-fast", "medium")

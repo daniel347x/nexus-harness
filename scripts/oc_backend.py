@@ -19,16 +19,12 @@ the scripts at another one (tests, an isolated smoke host). `connect()` checks h
 is absent (exit 8) or predates the seat interface (it needs Dan's guarded host restart). It never starts a host.
 
 QUOTA (decision D5). Max quota is shared with Dan's own Manager. Before a new Claude seat or Conductor starts, the
-freshest native rate-limit frame across the host's records must show five-hour utilization below 0.95 and seven-day
-below 0.97 (a window whose reset time has passed counts as reset), else exit 6 "use the cast row's fallback". A
-follow-up to a seat that already exists is never refused for quota, only warned (Dan, Manager-Session-185); overage in
-use refuses both. A rate-limit status this code does not know warns and passes. At most
-5 seats (roles worker · helper · base) may be busy at once (Dan's ruling), else exit 7. Thresholds: .oc_config.json
-`claude_quota_five_hour` · `claude_quota_seven_day` · `claude_max_seats`, or env OC_CLAUDE_QUOTA_FIVE_HOUR ·
-OC_CLAUDE_QUOTA_SEVEN_DAY · OC_CLAUDE_MAX_SEATS (env wins). A REAL new-seat five-hour refusal also records the pause
-with the host's durable Manager recovery check (`quota_pause`: one notification, 300 s after the structured reset); an
-older host without that method, or a frame with no structured five-hour reset at all, only warns and never changes the
-refusal. Preflight, dry runs and read-only admissions never report.
+freshest native rate-limit frame across the host's records must show seven-day utilization below 0.97 (a window whose
+reset time has passed counts as reset), else exit 6 "use the cast row's fallback". A follow-up to a seat that already
+exists is never refused for quota, only warned (Dan, Manager-Session-185); overage in use refuses both. A rate-limit
+status this code does not know warns and passes. At most 5 seats (roles worker · helper · base) may be busy at once
+(Dan's ruling), else exit 7. Thresholds: .oc_config.json `claude_quota_seven_day` · `claude_max_seats`, or env
+OC_CLAUDE_QUOTA_SEVEN_DAY · OC_CLAUDE_MAX_SEATS (env wins).
 
 ACCOUNT. The quota belongs to the account the next launch will use, so only rate-limit frames from the selector's
 current account count (`claude_headless.accounts`: label, epoch and a stable identity, never the token). A host record
@@ -74,9 +70,8 @@ EXIT_DONE, EXIT_ERROR, EXIT_RUNNING, EXIT_CONTEXT = 0, 1, 2, 3
 EXIT_ATTENTION, EXIT_UNKNOWN, EXIT_QUOTA, EXIT_CAP, EXIT_NO_HOST = 4, 5, 6, 7, 8
 EXIT_HANDED_OVER = 9   # a Manager's doorbell closed by (or refused for) a newer Manager conversation: oc_doorbell
 
-DEFAULTS = {"claude_quota_five_hour": 0.95, "claude_quota_seven_day": 0.97, "claude_max_seats": 5}
-THRESHOLD_ENV = {"claude_quota_five_hour": "OC_CLAUDE_QUOTA_FIVE_HOUR",
-                 "claude_quota_seven_day": "OC_CLAUDE_QUOTA_SEVEN_DAY",
+DEFAULTS = {"claude_quota_seven_day": 0.97, "claude_max_seats": 5}
+THRESHOLD_ENV = {"claude_quota_seven_day": "OC_CLAUDE_QUOTA_SEVEN_DAY",
                  "claude_max_seats": "OC_CLAUDE_MAX_SEATS"}
 
 # The Claude login a reading belongs to: the selector's label, its config directory (None = the default ~/.claude with
@@ -612,7 +607,7 @@ def _frame_belongs_to(frame: dict, selected: dict) -> bool:
 #   id=oc-backend@quota_snapshot,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Only the selected account's frames count (identity decides; a legacy frame counts only for the untouched default login, after its credential file's time), freshest by time with the cursor as tie-break; five-hour/seven-day utilization, reset times, exhausted status and the account itself; a window whose reset has passed counts as reset, a missing or malformed window map reads as no windows (never a crash), and no frame at all is unknown (warns, never blocks).,
+#   comment=Only the selected account's frames count (identity decides; a legacy frame counts only for the untouched default login, after its credential file's time), freshest by time with the cursor as tie-break; the frame's utilization windows, reset times, exhausted status and the account itself; a window whose reset has passed counts as reset, a missing or reshaped windows map reads as none and the frame's status still applies, and nothing to count is unknown (warns, never blocks).,
 # ]
 def quota_snapshot(records: list[dict], now: float | None = None, login_at: float | None = None,
                    account: dict | None = None) -> dict:
@@ -652,8 +647,8 @@ def quota_snapshot(records: list[dict], now: float | None = None, login_at: floa
     info = best["last_rate_limit_info"]
     windows = {}
     unified = info.get("unifiedWindows")
-    # Absent, null or reshaped windows read as none (the five-hour window is being retired): never a crash that
-    # would refuse every launch; the frame's status and the windows that do parse still apply.
+    # Absent, null or reshaped windows read as none: never a crash that would refuse every launch; the frame's status
+    # and the windows that do parse still apply.
     for name, w in (unified.items() if isinstance(unified, dict) else ()):
         if not isinstance(w, dict):
             continue
@@ -683,14 +678,14 @@ def hhmm(epoch: Any) -> str:
 
 
 def quota_line(snap: dict) -> str:
-    """One human line: '🔋 Max quota: five-hour 17% (resets 14:00) · seven-day 3% (resets Mon 09:00) · account
-    work (login 1a2b3c4d, epoch 2)'; an unknown quota says so, and a known one always names its account."""
+    """One human line: '🔋 Max quota: seven-day 3% (resets Mon 09:00) · account work (login 1a2b3c4d, epoch 2)'; an
+    unknown quota says so, and a known one always names its account."""
     if not snap.get("known"):
         account = snap.get("account") if isinstance(snap.get("account"), dict) else None
         return ("🔋 Max quota: unknown (no rate-limit frame for this account on the host yet)"
                 + (f" · account {account_text(account)}" if account else ""))
     parts = []
-    for name, label in (("five_hour", "five-hour"), ("seven_day", "seven-day")):
+    for name, label in (("seven_day", "seven-day"),):
         w = snap["windows"].get(name)
         if not w or not isinstance(w.get("utilization"), (int, float)):
             continue
@@ -736,75 +731,27 @@ def start_lock(host: HostConnection, budget: float = 120.0):
         os.close(fd)
 
 
-def _arm_quota_pause(host: HostConnection, snap: dict, *, role: str, actual_launch: dict,
-                     out: Callable) -> dict | None:
-    """Record a REAL five-hour refusal with the host's durable Manager recovery check (`quota_pause`) → its episode summary.
-
-    The host notifies the current Manager once, 300 s after the five-hour window's structured reset (a rejected
-    five_hour-family frame with no `unifiedWindows` still carries that reset at the top level). Only an actual launch
-    calls this (quota_guard's `actual_launch` context). Arming is best effort: any failure — an old host that predates
-    `quota_pause`, a lost reply, a frame with no structured reset at all — only warns. The caller still raises its
-    unchanged quota refusal, and no new refusal is invented here. The episode receives
-    the same account identity the guard actually checked, never a later selector read."""
-    context = actual_launch if isinstance(actual_launch, dict) else {}
-    five_hour_type = str(snap.get("type") or "").startswith("five_hour")
-    reset = ((snap.get("windows") or {}).get("five_hour") or {}).get("resets_at")
-    if not isinstance(reset, (int, float)) and five_hour_type:
-        # A rejected five-hour frame commonly has no unifiedWindows: its top-level resetsAt is still the structured
-        # native reset the alarm must use (never a guess). The type matches the usage_lockout family (five_hour*).
-        reset = snap.get("resets_at")
-    if not isinstance(reset, (int, float)):
-        out("⚠️  Max quota guard: the newest frame has no structured five-hour reset, so the Manager's recovery check "
-            "could not be armed; the quota refusal stands")
-        return None
-    params: dict[str, Any] = {"rate_limit_type": "five_hour", "resets_at": reset, "role": role,
-                              "account": snap.get('account')}
-    for key in ("program", "socket_handle"):
-        if context.get(key):
-            params[key] = context[key]
-    try:
-        episode = host.call("quota_pause", **params)
-    except Exception as e:  # noqa: BLE001 - best effort: arming must never replace the quota refusal
-        text = str(e).splitlines()[0][:200] if str(e) else type(e).__name__
-        out(f"⚠️  Max quota guard: this host could not arm the Manager's five-hour recovery check "
-            f"({text}); the quota refusal stands")
-        return None
-    episode = episode if isinstance(episode, dict) else {}
-    due = next((episode.get(k) for k in ("due_at", "notify_at") if isinstance(episode.get(k), (int, float))), None)
-    when = f"for {hhmm(due)}" if due is not None else f"for {hhmm(reset)} + 5 min"
-    status = str(episode.get("status") or "scheduled")
-    if status == "delivery_problem":
-        out(f"⚠️  Max quota guard: five-hour pause recorded, but the Manager's recovery check has a delivery problem "
-            f"({str(episode.get('failure') or 'inspect the host quota checks')[:200]}); the quota refusal stands")
-    else:
-        out(f"⏰ Max quota guard: five-hour pause recorded; the Manager's recovery check is {status} {when}")
-    return episode
-
-
 # @beacon[
 #   id=oc-backend@quota_guard,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=D5 quota/cap admission from every page of the default 14-day full-record list (one complete array on old hosts), on the captured new-work or follow-up account. Existing thresholds/global cap unchanged; follow-up quota only warns. Real five-hour launch refusals arm their account's recovery episode; read-only checks arm nothing.,
+#   comment=D5 quota/cap admission from every page of the default 14-day full-record list (one complete array on old hosts), on the captured new-work or follow-up account. The seven-day threshold and the global cap are unchanged; follow-up quota only warns, and overage or the cap still refuse.,
 # ]
 def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None, records: list[dict] | None = None,
                 exclude: str | None = None, now: float | None = None, out: Callable = print,
-                follow_up: bool = False, actual_launch: dict | None = None,
+                follow_up: bool = False,
                 account: dict | None = None) -> dict:
     """Admit or refuse one new Claude launch. `follow_up=True` (a message to a seat that already exists, `exclude` = its
-    own id): the quota lines (exhausted, five-hour, seven-day) only warn, by Dan's ruling (Manager-Session-185: the
-    guard refuses new seats only); overage in use (extra billing beyond Max) and the seat cap (when it wakes an idle
-    seat) still refuse. An unrecognised rate-limit status warns and passes. `account` pins the login whose frames
-    count (default: the selector's current account). `actual_launch` is the context of a REAL
-    new-seat start (`{"program": …, "socket_handle": …}`, or {} when neither is known): a refusal whose blocking line
-    is the five-hour window then records itself once with the host's durable Manager recovery check. It defaults to None,
-    so preflight, dry-run and read-only callers never arm anything; a follow-up warning never arms either."""
+    own id): the quota line (exhausted or seven-day) only warns, by Dan's ruling (Manager-Session-185: the guard
+    refuses new seats only); overage in use (extra billing beyond Max) and the seat cap (when it wakes an idle seat)
+    still refuse. An unrecognised rate-limit status warns and passes. `account` pins the login whose frames count
+    (default: the selector's current account)."""
     from claude_headless.client import list_all
     settings = load_settings() if settings is None else settings
     rows = list_all(host.call) if records is None else records
     snap = quota_snapshot(rows, now, account=account)
     out(quota_line(snap))
-    five, seven = settings["claude_quota_five_hour"], settings["claude_quota_seven_day"]
+    seven = settings["claude_quota_seven_day"]
     fallback = "use the cast row's fallback (INIT's 429 rule), or wait for the reset"
     if snap.get("status_unknown"):
         out(f"⚠️  Max quota guard: rate-limit status {snap.get('status')!r} is not one this code knows; not counted as "
@@ -812,26 +759,18 @@ def quota_guard(host: HostConnection, *, role: str, settings: dict | None = None
     if snap.get("using_overage"):
         raise SeatError("❌ Max quota guard: the newest native frame reports overage in use (extra usage billed beyond "
                         f"Max); no {'follow-up' if follow_up else 'new Claude seat'}. " + fallback, EXIT_QUOTA)
-    problems: list[tuple[str, str]] = []
+    problems: list[str] = []
     if snap.get("exhausted"):
-        problems.append((f"Max quota exhausted ({snap.get('type') or '?'}), resets "
-                         f"{hhmm(snap.get('resets_at'))}", "exhausted"))
-    for name, limit in (("five_hour", five), ("seven_day", seven)):
-        util = (snap.get("windows") or {}).get(name, {}).get("utilization")
-        if isinstance(util, (int, float)) and util >= limit:
-            problems.append((f"Max quota high: {name.replace('_', '-')} utilization {util:.0%} ≥ {limit:.0%}", name))
+        problems.append(f"Max quota exhausted ({snap.get('type') or '?'}), resets "
+                        f"{hhmm(snap.get('resets_at'))}")
+    util = (snap.get("windows") or {}).get("seven_day", {}).get("utilization")
+    if isinstance(util, (int, float)) and util >= seven:
+        problems.append(f"Max quota high: seven-day utilization {util:.0%} ≥ {seven:.0%}")
     if problems and follow_up:
-        out(f"⚠️  {'; '.join(text for text, _ in problems)}: a follow-up to a running seat is never refused for quota "
+        out(f"⚠️  {'; '.join(problems)}: a follow-up to a running seat is never refused for quota "
             "(a capacity error is continued automatically after the reset)")
     elif problems:
-        reason, kind = problems[0]
-        # Only a five-hour block is the pause the host's recovery check exists for. A weekly/exhausted-other refusal (or
-        # a follow-up warning above) would be a false wake at the five-hour reset, so it never arms.
-        five_hour_blocked = kind == "five_hour" or (
-            kind == "exhausted" and str(snap.get("type") or "").startswith("five_hour"))
-        if actual_launch is not None and five_hour_blocked:
-            _arm_quota_pause(host, snap, role=role, actual_launch=actual_launch, out=out)
-        raise SeatError(f"❌ {reason}; no new Claude seat: " + fallback, EXIT_QUOTA)
+        raise SeatError(f"❌ {problems[0]}; no new Claude seat: " + fallback, EXIT_QUOTA)
     busy = [r for r in rows if r.get("role") in SEAT_ROLES and r.get("execution_id") != exclude and seat_busy(r)]
     cap = settings["claude_max_seats"]
     if role in SEAT_ROLES and len(busy) >= cap:

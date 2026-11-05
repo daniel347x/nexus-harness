@@ -10,10 +10,8 @@
 Spends no model quota on either side:
   • Claude Max: GET https://api.anthropic.com/api/oauth/usage (what Claude Code's /usage screen reads) with Claude
     Code's own OAuth token from the SELECTED account's login folder (~/.claude for the default account, or the
-    account's own CLAUDE_CONFIG_DIR) → five-hour, weekly (all models) and every model-scoped weekly limit (Fable
-    today). Anthropic is retiring the five-hour window: one listed with no figure, or with a reset over an hour old,
-    is left out, so the weekly windows stand alone. Every reading names the account it belongs to (label, epoch and a
-    stable login identity, never the token).
+    account's own CLAUDE_CONFIG_DIR) → weekly (all models) and every model-scoped weekly limit (Fable today). Every
+    reading names the account it belongs to (label, epoch and a stable login identity, never the token).
     `--account ‹label›` reads ONE named account instead — resolved against the live native logins, never selecting it,
     never touching ChatGPT — so the Manager can compare enrolled accounts' room before a deliberate switch.
     All callers (pane and CLI) share one private identity-keyed snapshot: ordinary quota TTL 120s, banked resets
@@ -26,7 +24,7 @@ Spends no model quota on either side:
     A failed refresh keeps last-good windows explicitly
     historical with their original observed_at/age_seconds; it never restamps old quota as current.
     If that call is impossible, it falls back to the host's newest native rate-limit frame for that SAME account
-    (oc_backend.quota_line: five-hour and seven-day only, no Fable). Banked limit resets come from a second GET,
+    (oc_backend.quota_line: seven-day only, no Fable). Banked limit resets come from a second GET,
     ?cedar_ember=1&skip_spend=1, sent with Claude Code's CLI User-Agent (any other agent is refused as "surface").
     Secret-free endpoint/caller/status receipts: $XDG_STATE_HOME/opencode-companion/claude-usage/requests.jsonl
     (bounded to 1 MiB); private snapshots and shared backoff live beside it. No tokens or server bodies are logged.
@@ -652,17 +650,6 @@ def claude_usage(fetch: Fetch = http_json, creds_path: Path | None = None, now: 
     return failure if failure is not None else _read_claude_usage(fetch, path, now, cli_version, selected, _oauth=oauth)
 
 
-def _retired_five_hour(window: dict, now: float) -> bool:
-    """Anthropic is retiring Max's five-hour window (2026-10-30). One the endpoint still lists with no figure, or with
-    a reset more than an hour behind this reading, is a leftover, not current quota: the reading leaves it out, so
-    every display shows the weekly windows alone. An idle five-hour window (0%, no reset yet) is still current."""
-    percent = window.get("percent")
-    if not isinstance(percent, (int, float)) or isinstance(percent, bool):
-        return True
-    reset = _epoch(window.get("resets_at"))
-    return reset is not None and reset < now - 3600
-
-
 def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | None,
                        selected: dict, _banked: dict | None = None, _oauth: dict | None = None) -> dict:
     """Read with a locally valid login; primary 429 stops GETs, banked-only limits keep healthy quota."""
@@ -706,9 +693,9 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
         if not isinstance(lim, dict):
             continue
         kind = lim.get("kind")
-        if kind == "session":
-            label = "five-hour"
-        elif kind == "weekly_all":
+        if kind == "session":   # the retired five-hour window: never a quota row
+            continue
+        if kind == "weekly_all":
             label = "weekly"
         elif kind == "weekly_scoped":
             scope = lim.get("scope") or {}
@@ -717,20 +704,16 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
         else:
             label = str(kind or "?")
         row = {"label": label, "kind": kind, "percent": lim.get("percent"), "resets_at": lim.get("resets_at")}
-        if kind == "session" and _retired_five_hour(row, now):
-            continue
         share = shares.get(i)
         if kind == "weekly_scoped" and share:
             row["allowance_percent_of_weekly"] = share.get("allowance_percent_of_weekly")
             row["used_percent_of_weekly"] = share.get("used_percent_of_weekly")
         windows.append(row)
-    if not windows:  # older payload shape: the named windows only
-        for key, label in (("five_hour", "five-hour"), ("seven_day", "weekly")):
-            w = data.get(key)
-            if isinstance(w, dict):
-                row = {"label": label, "kind": key, "percent": w.get("utilization"), "resets_at": w.get("resets_at")}
-                if not (key == "five_hour" and _retired_five_hour(row, now)):
-                    windows.append(row)
+    if not windows:  # older payload shape: the named weekly window only
+        week = data.get("seven_day")
+        if isinstance(week, dict):
+            windows.append({"label": "weekly", "kind": "seven_day", "percent": week.get("utilization"),
+                            "resets_at": week.get("resets_at")})
     opus_scoped = any("opus" in w["label"].lower() for w in windows)
     if not windows:
         return {"ok": False, "error": "usage endpoint returned no quota windows", "account": summary, **banked}
@@ -1003,7 +986,7 @@ def _as_of(reading: dict) -> str:
     return f"as of {datetime.fromtimestamp(at).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')} ({age_text} old)"
 
 
-CLEARS = {"five_hour": "five-hour", "seven_day": "weekly"}
+CLEARS = {"seven_day": "weekly"}
 
 
 def _banked_line(credits: list[dict]) -> str:
