@@ -370,8 +370,11 @@ def _tokens(usage: dict) -> str:
 def summary_lines(result: dict) -> list[str]:
     if result.get("error"):
         return [f"🧭 Summary unavailable: {result['error']}"]
-    how = (f"cached from {time.strftime('%H:%M', time.localtime(result.get('at') or 0))} (context unchanged)"
-           if result.get("cached") else f"{result.get('seconds')} s")
+    if result.get("cached"):
+        from oc_view_now import clock
+        how = (f"cached from {clock(result['at'] * 1000)}" if result.get("at") else "cached") + " (context unchanged)"
+    else:
+        how = f"{result.get('seconds')} s"
     head = (f"🧭 Summary · {result.get('model')}:{result.get('effort')} on Max · {how} · "
             f"{_tokens(result.get('usage') or {})}")
     return [head] + ["   " + line for line in result["text"].splitlines() if line.strip()]
