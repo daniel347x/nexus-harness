@@ -5,7 +5,7 @@
   const H=ConversationHarness, checks=[],observations=[],runs=[],timings=[],availability=[],errors=[];
   const check=(name,passed,detail)=>{checks.push({name,passed:!!passed,...(detail===undefined?{}:{detail})});if(!passed)throw Error(name);};
   const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
-  const until=async(fn,what)=>{for(let i=0;i<600;i++){const value=fn();if(value)return value;await sleep(5);}throw Error(what+' did not settle');};
+  const until=async(fn,what,attempts=600)=>{for(let i=0;i<attempts;i++){const value=fn();if(value)return value;await sleep(5);}throw Error(what+' did not settle');};
   const base=new URL('../static/',location.href), sharedBase=new URL('../../chrome-extension/codenomad-session-watcher/',base),cache=new Map();
   const asset=async name=>{
     name=name.replace(/^\//,'');
@@ -281,7 +281,7 @@
   //   id=opc-pane-tests@measureConversationBaseline,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Records actual-shell timings with held selected-source inventory on the actual desktop/phone request owner and raw retention probes; native captures its zero-start page then real Show prepares its bridge. Retains requests on failure; no latency threshold or future behavior is declared green.,
+  //   comment=Records actual-shell timings with held source inventory and raw retention probes; native captures its zero-start page then real Show prepares its bridge, and phone Latest is observed through existing Following to the actual end, not just API return. No product latency threshold or future retention pass.,
   // ]
   async function measureConversationBaseline(manifest){
     const measurements=[],fixtureHashes=[],probes=[];
@@ -362,12 +362,28 @@
             const start=performance.now();await actor.dispatch({type:'open',source});sample.raw.push({actor:id,metric:'selected-screen-reopen',kind:'warm-reopen',repeat,ms:performance.now()-start});
           }
           // First/Latest remain probes: a successful action does not establish the later retention contract.
-          const firstBefore=actor.snapshot(),firstStart=performance.now();await actor.dispatch({type:'first'});const firstAfter=actor.snapshot();
+          sample.phase=device+':First';const firstBefore=actor.snapshot(),firstStart=performance.now();await actor.dispatch({type:'first'});const firstAfter=actor.snapshot();
           probes.push({id:'MN2-First-'+source+'-'+device+'-'+scale.rows,met:firstBefore.rows.every(r=>firstAfter.rows.some(n=>n.rowId===r.rowId)),
             ms:performance.now()-firstStart,before:firstBefore.rows.map(r=>r.rowId),after:firstAfter.rows.map(r=>r.rowId),coverage:firstAfter.coverage});
-          const latestStart=performance.now();await actor.dispatch({type:'latest'});const latest=actor.snapshot();
+          sample.phase=device+':Latest';const latestStart=performance.now();await actor.dispatch({type:'latest'});
+          const apiReturnMs=performance.now()-latestStart,atApiReturn=actor.snapshot();
+          if(source==='host-replay'&&device==='phone'){
+            sample.phase=device+':Latest-following-to-end';sample.latestProgress={expectedEnd:fixture.events.length-1,apiReturnMs,apiReturnCoverage:atApiReturn.coverage};
+            // Observation only: leave the shipped Following/paging cadence untouched. The ordinary
+            // API returns before this chronological reader reaches the end; it is not an end-time.
+            await until(()=>(actor.api.state.viewing?.chat || actor.api.state.chat)?.hi===fixture.events.length-1,'native phone Latest actual end',6000);
+            await actor.settle();
+          }
+          const latest=actor.snapshot();
+          if(source==='host-replay'&&device==='phone'){
+            sample.raw.push({actor:id,metric:'latest-through-actual-end',ms:performance.now()-latestStart,apiReturnMs,apiReturnCoverage:atApiReturn.coverage,
+              actualEnd:latest.coverage.hi,expectedEnd:fixture.events.length-1});
+            check(source+' '+scale.rows+' phone: Latest timing observes the actual source end, not an API-return sample',latest.coverage.hi===fixture.events.length-1);
+            sample.observations.push({phase:'Latest-actual-end',actor:id,before:firstAfter,atApiReturn,after:latest});
+          }
           probes.push({id:'MN2-Latest-'+source+'-'+device+'-'+scale.rows,met:firstAfter.rows.every(r=>latest.rows.some(n=>n.rowId===r.rowId)),
-            ms:performance.now()-latestStart,before:firstAfter.rows.map(r=>r.rowId),after:latest.rows.map(r=>r.rowId),coverage:latest.coverage});
+            ms:performance.now()-latestStart,apiReturnMs,actualEndObserved:latest.coverage.hi===fixture.events.length-1,
+            before:firstAfter.rows.map(r=>r.rowId),after:latest.rows.map(r=>r.rowId),coverage:latest.coverage});
           check(source+' '+scale.rows+' '+device+': baseline observations use real rows and exact note words, not a latency threshold',
             first.rows.length>0&&coverage(complete).size===scale.rows&&reader.library.entries[key].note===note);
           actor.dispose();

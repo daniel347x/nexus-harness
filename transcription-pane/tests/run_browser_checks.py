@@ -44,6 +44,9 @@ CDP_OBSERVER_MS = {suite: 240000 if suite.endswith('-1290') else 120000 for suit
 # With the real chronological native start, three Following presenters still made native-outline
 # progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
 CDP_OBSERVER_MS['conversation-faults'] = 90000
+# This native 10k-item case already approached the old horizon before its previously
+# unobserved phone Following-to-end leg; collect that leg, not a faster API-return sample.
+CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw; a real divider drag
 # with real frames, which a ResizeObserver needs and virtual time does not give).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs'}

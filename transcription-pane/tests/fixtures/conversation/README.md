@@ -40,6 +40,9 @@ native first-page request or counts a Show that did not land as retained-load su
 The OpenCode scale cases hold `/api/opencode/programs` on its actual desktop-sidebar or
 phone-page request owner, not an unrelated Claude inventory request or an idle lazy frame. Both selected
 conversations must publish their real rows while that source inventory is still held.
+Native phone Latest records both its API return and the unchanged Following path through
+the actual source end. A partial API-return row set is not a completed-Latest retention
+pass or an end-latency measurement; the retained observer evidence distinguishes them.
 
 `conversation-harness` and `conversation-faults` are registered in the existing browser
 runner. `conversation-baseline-SOURCE-ROWS` runs one source/scale measurement in its own
