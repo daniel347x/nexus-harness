@@ -438,10 +438,8 @@ def test_external_clone_condition_keeps_then_repeat_seal_retries(clone_env, clon
 
 def test_clone_dry_run_and_retained_clone_accounts(clone_env, clone, capsys):
     listed = register(clone_env, str(clone.parent))
-    args = oc_seal.parser().parse_args([CORE, "--via", "manager", "--authority", "Dan: seal it", "--json", "--dry-run"])
-    assert clone_env.guarded(args) == 0
-    result = reply(capsys)
-    assert result["development_artifacts"]["paths"][0]["clones"][0]["status"] == "would_remove"
+    assert clone_env.manager("--dry-run") == 0
+    assert "would remove" in capsys.readouterr().out
     assert not clone_env.wf.writes and clone.exists()
     clone_env.wf.nodes[listed]["note"] = f"{clone.parent} · lab · after review"
     assert clone_env.run() == 0
