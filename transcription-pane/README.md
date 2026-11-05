@@ -955,7 +955,8 @@ items: **🔒 Seal** (recorded `stopped`), **✓ Seal and accept** (`completed`,
 owed), **🔒 Seal again** for a reopened program, or **🔓 Unseal** for a sealed one (*Sealing from the Manager App*,
 under Cards below). The same menus work on desktop
 and phone; phone targets are at least 44 px high. Choices close the menu; Escape or a tap outside dismisses
-it, arrow keys move between its actions, and background list replacement waits while it is open.
+it, arrow keys move between its actions, and background list replacement waits while it is open,
+including a hover exit when a menu near the list's bottom fits upward over its own button.
 **⊟** closes every expander and quiet bar; reopening shows only the first level. **⊞** opens every descendant
 and bar without a cap or confirmation, paging native lists through the existing detail queue. In-page choices
 remain exact beyond the unchanged 1,000-key remembered-preference store.
@@ -4768,6 +4769,11 @@ uses real headless CDP mouse-down/up across a forced background redraw on a
 header, session, a row's ⋯ and the sticky Manager's ⋯ (each then choosing 💬 in its menu with a real click, the
 glance staying open); it also checks release outside the list,
 cancellation, blur and keyboard activation. Both named browser runners use its trusted-input driver.
+`old-program-menus` uses that same real-mouse driver on both shared sidebar presentations, with the two nominated older
+programs' title/card/launch shapes (done with Owed; one promoted from quick), an ordinary neighbor and a long favorites
+list. Top/bottom clicks and moving onto the body portal retain the menu and every enabled ordinary/card/seal action;
+Escape settles the held redraw. The transport permits GET only: no seal or mark is pressed. The focused
+`Programs menu:` Node case pins the hover-exit redraw during the opening click's anchoring hint.
 `claude-live-sessions.test.cjs` adds unpaged mixed roots and toggle races; `test_showcase_routes.py`
 checks independent-file persistence and `/m` guards; the focused visual-pin tests in
 `test_universe.py` / `test_universe_inventory.py` keep old done units visible without starring.

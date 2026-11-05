@@ -1,0 +1,109 @@
+<!doctype html><meta charset="utf-8"><title>Older favorite-program menus · actual shared owner, inert transport</title>
+<style>html,body{margin:0;background:#0b0d12}iframe{display:block;height:820px;border:0}pre{white-space:pre-wrap}</style>
+<iframe id="pane"></iframe><pre id="results">running…</pre>
+<script>
+(async()=>{
+  const checks=[],traces=[],record=(name,ok)=>checks.push({name,passed:!!ok}),sleep=ms=>new Promise(r=>setTimeout(r,ms));
+  const safe=s=>s.replace(/<\/script/gi,'<\\/script');
+  let nonce=0;
+  const mouse=async(action,pt)=>{const token='m'+(++nonce);window.mouseRequest={action,...pt,token};
+    for(let i=0;i<400&&window.mouseApplied!==token;i++)await sleep(10);if(window.mouseApplied!==token)throw Error('mouse driver: '+action);};
+  try{
+    const base=new URL('../static/',location.href),read=async p=>(await fetch(new URL(p,base))).text();
+    const [desktop,phone,css,phoneCss,js,order,marks,shim,handles]=await Promise.all(['sessions.html','m-programs.html','sessions.css','m-programs.css',
+      'sessions.js','manager-order.js','marks.js','../tests/marks-legacy-shim.js','handle-links.js'].map(read));
+    // The nominated roots/cards were read diagnostically on 2026-11-05: both have local cards, Result done and nonempty
+    // Owed, neither resumed or sealed. 7V8GA1 is full after promotion; UYY1V2 remains quick. No program instructions or
+    // conversation bodies are copied. These are the actual displayed titles, with synthetic identities/row clocks.
+    const cases=[{core:'NORMAL',title:'Ordinary neighboring program',kind:'full',owed:0},
+      {core:'7V8GA1',title:'Self-explaining stars: build the 📇 cards, coloured stars and status buttons (desktop sidebar + phone)',kind:'full',owed:2},
+      {core:'UYY1V2',title:"Five-hour window safety check: will anything break when Anthropic drops Max's five-hour window?",kind:'quick',owed:1}];
+    const fx=window.oldMenusFixture={calls:[],errors:[],events:[],cases};
+    const mock=`
+      const fx=parent.oldMenusFixture;addEventListener('error',e=>fx.errors.push({message:e.message,stack:e.error?.stack}));
+      addEventListener('unhandledrejection',e=>fx.errors.push({message:String(e.reason),stack:e.reason?.stack}));
+      window.setInterval=()=>0;window.BroadcastChannel=class{postMessage(){}};
+      const store=new Map();Object.defineProperty(window,'localStorage',{value:{getItem:k=>store.get(k)||null,setItem:(k,v)=>store.set(k,v)}});
+      const now=Date.now()/1000,U=n=>String(n).padStart(8,'0')+'-0000-4000-8000-000000000000';
+      const programs=[...Array.from({length:24},(_,i)=>({core:'FILL'+String(i).padStart(2,'0'),title:'Newer favorite program '+i,kind:'full',owed:0})),...fx.cases];
+      const rows=programs.map((p,i)=>({uuid:U(i+1),executionId:'cc-'+U(i+1),sessionRef:'s'+i,generation:1,source:'host',role:'conductor',displayRole:'conductor',
+        title:'[ap:'+p.core+']-001 · '+p.title,cwd:'/fixture',createdAt:now-86400*(i+1),lifecycle:'ended',state:'exited',
+        capabilities:{},scopes:[{label:'main',scopeRef:'main'}],liveState:{primary_turn_open:false,background_tasks:{}},
+        // The promoted root's original launch still says quickProgram:true, as its real inventory does.
+        lineage:{program:p.core,kind:'conductor',conductorN:1,quickProgram:p.kind==='quick'||p.core==='7V8GA1',managerSession:'232',title:p.title}}));
+      const cards=programs.map(p=>({...p,group:p.owed?'needs_you':'forgettable',live:false,starred:true,sealed:false,
+        card:U(100),root:'[ap:'+p.core+']',purpose:{text:'Fixture purpose',at:now-100,by:'Fixture',rev:1},
+        result:{state:'done',text:'Fixture result',at:now-100,by:'Fixture'},owed:{items:Array(p.owed).fill('Fixture Owed'),at:now-100,by:'Fixture'}}));
+      const seals={sealed:{},reopened:[],queue:{paused:null,entries:[]}},pins=Object.fromEntries(programs.map((p,i)=>['program:'+p.core,{pinned_at:now-i}]));
+      window.rows=rows;window.cards=cards;
+      window.fetch=async(url,opts={})=>{const method=opts.method||'GET';fx.calls.push([String(url),method]);
+        if(method!=='GET')throw Error('NO fixture mutation allowed');const u=new URL(url,'http://fixture');let data;
+        if(u.pathname==='/api/program-cards')data={schemaVersion:1,as_of:now,card_cores:programs.map(p=>p.core),seals,
+          groups:['needs_you','running','forgettable','unjudged'].map(key=>({key,programs:cards.filter(p=>p.group===key)}))};
+        else if(u.pathname==='/api/pins')data={schemaVersion:1,pins};
+        else if(u.pathname==='/api/showcase')data={schemaVersion:1,showcase:{}};
+        else if(u.pathname==='/api/bookmarks')data={schemaVersion:1,bookmarks:{}};
+        else if(u.pathname==='/api/session-notes')data={schemaVersion:1,notes:{}};
+        else if(u.pathname==='/api/claude/sessions')data={schemaVersion:1,backend:'claude',status:'complete',sessions:rows,hasMore:false,listWindowDays:7};
+        else if(u.pathname==='/api/opencode/programs')data={schemaVersion:1,backend:'opencode',status:'complete',sessions:[],observedAt:now};
+        else data={schemaVersion:1,status:'unavailable',error:'not needed',sessions:[]};
+        return new Response(JSON.stringify(data));};
+      for(const type of ['pointerdown','pointerup','click'])document.addEventListener(type,e=>{const n=e.target.closest?.('.sidebar-menu-toggle,.program-head,.sidebar-menu-panel');
+        fx.events.push({type,target:e.target.className,anchor:n?.dataset.anchor||null,trusted:e.isTrusted});},true);`;
+    const frame=document.getElementById('pane');
+    for(const mobile of [false,true]){
+      frame.style.width=mobile?'390px':'1100px';const ready=new Promise(r=>frame.onload=r),beforeErrors=fx.errors.length;
+      frame.srcdoc=(mobile?phone:desktop).replace(/<link[^>]+>/g,'').replace(/<script[^>]*src="[^"]+"><\/script>/g,'')
+        .replace('</head>',()=>'<style>'+css+(mobile?phoneCss:'')+'</style></head>')
+        .replace('</body>',()=>[mock,shim+'\nwindow.fetch=legacyMarks(window.fetch);',order,marks,
+          js.replace("if(typeof document!=='undefined'","if(false && typeof document!=='undefined'"),
+          'window.api=opcClaudeHistory.create(document);api.state.inventory=rows;api.state.inventoryAt=Date.now();api.state.listWindowDays=7;api.state.oc={rows:[],status:"complete",observedAt:Date.now()};api.inventory();',handles].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
+      await ready;await sleep(80);const w=frame.contentWindow,d=frame.contentDocument,api=w.api,prefix=mobile?'phone':'desktop';
+      await api.loadStars();await api.loadProgramCards();api.inventory(true);
+      const select=d.getElementById('sessions-role');select.value='section:programs:favorite';select.dispatchEvent(new w.Event('change'));
+      for(const key of [...api.state.sections.collapsed])d.querySelector('[data-group="'+key+'"] > h3')?.click();
+      await sleep(80);
+      for(const data of [ {...cases[0],position:'top'}, ...cases.map(p=>({...p,position:'bottom'})) ]){
+        const head=()=>d.querySelector('.program-head[data-anchor="p:'+data.core+'"]');
+        if(!head())throw Error(prefix+' missing '+data.core+'; select='+select.value+'; '+d.getElementById('sessions-list').textContent.slice(0,200));
+        const scroll=d.getElementById('sessions-scroll');
+        // Put each target near the scroller's bottom (or the normal neighbor near its top), with a long favorites list.
+        scroll.scrollTop+=data.position==='top'?head().getBoundingClientRect().top-scroll.getBoundingClientRect().top-12:
+          head().getBoundingClientRect().bottom-scroll.getBoundingClientRect().bottom+4;
+        await sleep(80);
+        const button=head().querySelector('.sidebar-menu-toggle'),r=button.getBoundingClientRect(),fr=frame.getBoundingClientRect();
+        const pt={x:Math.round(fr.left+r.left+r.width/2),y:Math.round(fr.top+r.top+r.height/2)},hit=d.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+        const begin=fx.events.length;
+        await mouse('move',pt);await mouse('press',pt);api.inventory();await mouse('release',pt);await sleep(90);
+        const menu=api.state.actionMenu,panel=menu?.panel,rect=panel?.getBoundingClientRect();
+        const items=panel?[...panel.children].filter(n=>!n.hidden).map(n=>({cls:n.className,label:n.dataset.menuLabel,disabled:!!n.disabled})):[];
+        const label=prefix+' '+data.core+' '+data.position;
+        traces.push({device:prefix,core:data.core,position:data.position,buttonRect:r.toJSON(),hit:hit?.className,opened:!!menu,panelRect:rect?.toJSON(),items,
+          events:fx.events.slice(begin),errors:fx.errors.slice(beforeErrors)});
+        record(label+': pointer hit-tests to ⋯ and trusted click opens the existing owner',button.contains(hit)&&menu?.button===button&&!panel.hidden);
+        if(panel){
+          record(label+': full menu fitted inside viewport',rect.top>=0&&rect.bottom<=w.innerHeight+1&&rect.left>=0&&rect.right<=w.innerWidth+1);
+          record(label+': ordinary enabled actions, card and unchanged seal eligibility',
+            ['program-collapse','program-expand','program-auto','program-heading-toggle','session-star','session-showcase','program-bookmark','program-card-open','program-seal'].every(cls=>items.some(n=>n.cls.split(' ').includes(cls)&&!n.disabled))&&
+            items.some(n=>n.cls==='program-seal-accept')===(data.owed===0));
+          // Move onto the body portal and request another background repaint. No action is chosen; availability and
+          // lifecycle are the regression, not a second seal/mark test. All program/store actions remain unpressed.
+          const item=panel.children[0],ir=item.getBoundingClientRect(),ip={x:Math.round(fr.left+ir.left+ir.width/2),y:Math.round(fr.top+ir.top+ir.height/2)};
+          await mouse('move',ip);api.inventory();await sleep(60);
+          record(label+': pointer over an enabled menu item keeps the original portal and defers background redraw',
+            api.state.actionMenu===menu&&panel.isConnected&&!panel.hidden&&button.isConnected&&api.state.inventoryDirty===true&&
+            item.contains(d.elementFromPoint(ir.left+ir.width/2,ir.top+ir.height/2)));
+          d.dispatchEvent(new w.KeyboardEvent('keydown',{key:'Escape',bubbles:true}));await sleep(40);
+          record(label+': Escape closes the same menu',!api.state.actionMenu&&panel.hidden);
+          await sleep(350);
+          record(label+': closing settles the deferred inventory without leaving a hold',!api.state.actionMenu&&api.state.inventoryDirty===false);
+        }
+      }
+      record(prefix+': no uncaught script/console failures',fx.errors.length===beforeErrors);
+    }
+    record('all transport stayed GET; no seal, star, card, note or program mutation',fx.calls.every(([,method])=>method==='GET'));
+  }catch(e){checks.push({name:'fixture exception',passed:false,error:String(e.stack||e)});}
+  document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks,traces},null,2);
+  document.body.dataset.testPassed=String(checks.length>0&&checks.every(c=>c.passed));
+})();
+</script>
