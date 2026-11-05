@@ -400,3 +400,118 @@ def test_usage_log_independent_of_summary_switch_original_effort_and_no_usage_in
     assert usage["status"] == 200 and usage["time"].endswith("Z") and usage["reasoning"] == {"effort": "medium"}
     assert records[0]["effort_after"] == "xhigh" and records[0]["effort_before"] == "medium"
     assert "usage" not in usage and "cancelled_before_end" not in usage and "body_head" not in usage
+
+
+def test_real_worker_death_discards_offers_without_changing_relay_bytes_or_end(monkeypatch, tmp_path, capsys):
+    """OS-15: kill the actual _run loop, not just a synchronous drain helper."""
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    entered, release = threading.Event(), threading.Event()
+    def fatal_tick():
+        entered.set()
+        assert release.wait(5)
+        raise RuntimeError("SENTINEL_SECRET arbitrary exception/body/native-event text")
+    monkeypatch.setattr(store, "_tail_native", fatal_tick)
+    store.start()
+    try:
+        assert entered.wait(5)
+        store.offer("request", ("pending", b"ephemeral request", {}, "/openai/v1/responses"))
+        store.offer("chunk", (("pending", 1), b"ephemeral forwarded bytes"))
+        assert store.jobs.qsize() == 2
+        release.set(); store.worker.join(5)
+        assert not store.worker.is_alive() and store.health["worker_state"] == "failed"
+        chunks = [b'data: {"type":"response.in_progress"}\n\n'] * 4096 + [b'data: {"type":"response.completed"}\n\n']
+        relay, upstream, records = memory_relay(monkeypatch, store, chunks=chunks)
+        relay._forward()
+        assert relay.wfile.writes == [f"{len(b):X}\r\n".encode() + b + b"\r\n" for b in chunks] + [b"0\r\n\r\n"]
+        assert relay.wfile.flushes == len(chunks) + 1 and upstream.closed
+        assert store.jobs.qsize() == 0 and not store.parsers
+        state = store.snapshot("ses_memory")
+        fact = state["streams"][0]
+        assert fact["relay_phase"] == "normal_end" and fact["upstream_eof"] and fact["terminator_flushed"]
+        assert fact["upstream_bytes"] == fact["downstream_bytes"] == sum(map(len, chunks))
+        assert fact["exchange_id"] == records[0]["exchange_id"] and fact["unresolved"]
+        assert "observer_worker_error" in fact["coverage"] and state["observation"]["worker_state"] == "failed"
+        failure = store.health["worker_failure"]
+        assert failure["exception_type"] == "RuntimeError" and failure["location"] == "_run.native_read"
+        assert isinstance(failure["failed_at_ms"], int)
+        logged = json.loads(capsys.readouterr().err)
+        assert logged["coverage_code"] == "observer_worker_error" and logged["proxy_epoch"] == store.epoch
+        assert logged["exception_type"] == "RuntimeError" and logged["location"] == "_run.native_read"
+        assert "SENTINEL_SECRET" not in json.dumps(logged) and "traceback" not in logged
+        assert state["observation"]["worker_failure"] == failure
+        # A later invocation is accepted normally too; only enrichment offers stop.
+        later, _, _ = memory_relay(monkeypatch, store)
+        later._forward()
+        assert len(store.snapshot()["streams"]) == 2 and store.jobs.qsize() == 0
+    finally:
+        release.set(); store.stop(); store.worker.join(5)
+
+
+@pytest.mark.parametrize("method,location", [("_load", "_run.load"), ("_reduce", "_run.native_reduce"),
+    ("_persist", "_run.persist"), ("_prune", "_run.prune")])
+def test_worker_failure_reports_content_free_type_location_and_clock(monkeypatch, tmp_path, capsys, method, location):
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    def fatal(*args):
+        raise TypeError("SENTINEL_SECRET body/event/exception text must not be logged")
+    monkeypatch.setattr(store, method, fatal)
+    store.start(); store.worker.join(5)
+    assert not store.worker.is_alive() and store.health["worker_state"] == "failed"
+    failure = store.snapshot()["observation"]["worker_failure"]
+    assert failure["exception_type"] == "TypeError" and failure["location"] == location
+    assert isinstance(failure["failed_at_ms"], int)
+    captured = capsys.readouterr()
+    assert captured.out == "" and "SENTINEL_SECRET" not in captured.err
+    logged = json.loads(captured.err)
+    assert set(logged) == {"schema", "source", "proxy_epoch", "proxy_pid", "coverage_code",
+                           "exception_type", "location", "failed_at_ms"}
+    for _ in range(100):
+        store.offer("chunk", (("failed", 1), b"ephemeral"))
+    assert store.jobs.qsize() == 0
+
+
+def test_retention_reader_lease_never_holds_up_relay_or_physical_status(monkeypatch, tmp_path):
+    import fcntl
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    store.native_root.mkdir(parents=True)
+    lease = (store.native_root / ".observation-readers.lock").open("a+b")
+    original = fcntl.flock
+    original(lease, fcntl.LOCK_EX)
+    entered, returned = threading.Event(), threading.Event()
+    def observed_lock(file, operation):
+        if operation == fcntl.LOCK_SH:
+            entered.set()
+        return original(file, operation)
+    monkeypatch.setattr(fcntl, "flock", observed_lock)
+    store.start()
+    assert entered.wait(5), "hold the actual worker at the collector's exclusion lease"
+    relay, upstream, _ = memory_relay(monkeypatch, store)
+    writer = relay.wfile
+    def forward():
+        relay._forward(); returned.set()
+    thread = threading.Thread(target=forward)
+    thread.start()
+    try:
+        assert returned.wait(5), "neither completion nor status may join a cleanup/reader lease"
+        fact = store.snapshot("ses_memory")["streams"][0]
+        assert fact["relay_phase"] == "normal_end" and fact["upstream_eof"] and fact["terminator_flushed"]
+        assert fact["unresolved"] and store.health["worker_state"] == "starting"
+        assert writer.writes[-1] == b"0\r\n\r\n" and upstream.closed
+    finally:
+        store.stop(); lease.close(); thread.join(5); store.worker.join(5)
+    assert not thread.is_alive() and not store.worker.is_alive()
+
+
+def test_normal_observer_start_tick_and_stop_print_nothing(monkeypatch, tmp_path, capsys):
+    store = proxy.ObservationStore(tmp_path / "proxy")
+    ticked = threading.Event()
+    original = store._tail_native
+    def tick():
+        original(); ticked.set()
+    monkeypatch.setattr(store, "_tail_native", tick)
+    store.start()
+    try:
+        assert ticked.wait(5)
+    finally:
+        store.stop(); store.worker.join(5)
+    captured = capsys.readouterr()
+    assert captured.out == captured.err == "" and store.health["worker_state"] == "retired"

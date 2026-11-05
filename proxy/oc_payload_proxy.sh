@@ -15,6 +15,10 @@ alive() { [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; }
 case "${1:-status}" in
   restart)
     if alive; then kill "$(cat "$PIDF")"; for _ in $(seq 1 20); do alive || break; sleep 0.25; done; fi
+    # Only this immediately-before-restart boundary collects finished native
+    # epochs. Keep proxy.pid until after collection: a still-draining/legacy
+    # proxy is an active reader, never evidence made collectible by its age.
+    python3 "$HERE/stream_observation.py" --collect-before-restart || echo '[proxy] native retention unavailable · observation only' >&2
     rm -f "$PIDF"
     exec bash "${BASH_SOURCE[0]}" start ;;
   start)

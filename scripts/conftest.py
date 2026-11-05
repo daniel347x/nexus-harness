@@ -9,6 +9,12 @@ import json
 
 
 @pytest.fixture(autouse=True)
+def _private_stream_native_root(tmp_path, monkeypatch):
+    """Keep native facts private per test, including runs with an explicit native-root override."""
+    monkeypatch.setenv("OC_STREAM_NATIVE_ROOT", str(tmp_path / "stream-native"))
+
+
+@pytest.fixture(autouse=True)
 def _scratch_history_settings(tmp_path, tmp_path_factory, monkeypatch):
     """Isolate marks/locks without adding the guard's config to a test's output directory."""
     import oc_history_settings

@@ -8,12 +8,14 @@ nor relay publication takes a parser/writer/native-reader lock. Schema: §6 of
 from __future__ import annotations
 
 import codecs
+import fcntl
 import hashlib
 import itertools
 import json
 import os
 import queue
 import re
+import sys
 import threading
 import time
 import uuid
@@ -32,6 +34,11 @@ NATIVE_TYPES = {"session.step." + t for t in ("started", "streamed", "ended", "f
     "session.reasoning.started", "session.reasoning.ended", "session.text.ended", "session.retry.scheduled",
 } | EXECUTION_ENDS
 FINGERPRINT = "sha256-python-json-sort-keys-utf8-v1"
+# Retention is lifecycle-only. Protect both UTC dates spanning the evidence night
+# permanently in this unit; its evidence adjudication/release is not U2's job.
+NATIVE_RETENTION_DAYS = 7
+EVIDENCE_START_MS = 1_793_836_800_000  # 2026-11-05T00:00:00Z
+EVIDENCE_END_MS = 1_794_009_600_000    # 2026-11-07T00:00:00Z (exclusive)
 KEEP_HEADERS = re.compile(r"^(x-ratelimit-|x-codex-(?!turn-state)|openai-processing-ms$|x-request-id$|openai-model$)", re.I)
 WIRE_TYPES = TERMINALS | {"response." + t for t in (
     "created", "in_progress", "queued", "output_item.added", "output_item.done", "content_part.added",
@@ -371,7 +378,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Off-path Responses observation resumes every epoch from atomic cursors and needed witnesses; only byte-derived file gap/invalid codes cross restart and absent cursors are dropped; outside-route/session-end resolution never controls work.,
+#   comment=Off-path observation checkpoints file-scoped qualifications and needed witnesses; failed workers discard offers and expose only type/location/clock while relay cells stay independent; restart retention preserves active and protected evidence.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -385,10 +392,11 @@ class ObservationStore:
     Native cursors and needed scalar witnesses are checkpointed atomically with
     the unresolved projection. Restart reads only appended/new native bytes in
     every epoch (one full read if no usable checkpoint), with no age-based read
-    filter and no native-file mutation. An old process may still append later.
-    Only byte-derived native file gap/invalid qualifications cross a restart.
-    Missing/replaced/read-error qualifications belong to the store that observes
-    them; vanished files' cursors are not restored in a fresh store.
+    filter. File anomalies qualify their generation, never unrelated work; lost
+    evidence remains qualified after its source disappears. Native-file retention
+    belongs only to the immediately-before-restart lifecycle, not this worker.
+    A shared reader lease excludes collection while a store may consume native
+    files. It does not serialize checkpoint writers or implement warm handoff.
     """
     def __init__(self, state_dir, usage_dir=None, native_root=None, *, clock=None, proxy_hash=None):
         self.state_dir = Path(state_dir)
@@ -422,6 +430,7 @@ class ObservationStore:
         self.attempt_cache = []
         self.native_index = {}
         self.execution_ends = {}
+        self.checkpoint_version = None
 
     def start(self):
         if self.worker is None:
@@ -436,6 +445,10 @@ class ObservationStore:
         self.offer("stop", None)
 
     def offer(self, kind, value):
+        # This is an observation hand-off, not admission/backpressure. A dead
+        # consumer must not retain every future request/body/chunk indefinitely.
+        if self.health["worker_state"] in ("failed", "retired"):
+            return
         try:
             self.jobs.put((kind, value))
         except Exception:
@@ -601,47 +614,99 @@ class ObservationStore:
             self.native_revision += 1
 
     def _tail_native(self):
+        """Tail each source independently; an unreadable old file cannot blind new work."""
         try:
             paths = list(self.native_root.glob("*/*.jsonl"))
-            for path in paths:
-                previous = dict(self.native_files.get(path, {"offset": 0, "seq": 0, "identity": None}))
+        except OSError:
+            self.health = {**self.health, "native_state": "unavailable"}
+            self._health_error("native_reader_error")
+            return
+        if "native_reader_error" in self.health["coverage"]:
+            self.health = {**self.health, "coverage": [c for c in self.health["coverage"] if c != "native_reader_error"]}
+            self.native_revision += 1
+        for path in paths:
+            previous = dict(self.native_files.get(path, {"offset": 0, "seq": 0, "identity": None, "coverage": []}))
+            self.native_files[path] = previous
+            try:
                 stat = path.stat()
                 identity = (stat.st_dev, stat.st_ino)
                 if ((previous["identity"] and identity != previous["identity"]) or stat.st_size < previous["offset"] or
                         (previous["offset"] and stat.st_size == previous["offset"] and
                          previous.get("mtime_ns", stat.st_mtime_ns) != stat.st_mtime_ns)):
-                    self._health_error("native_file_replaced")
-                    previous = {"offset": 0, "seq": 0, "identity": identity}
+                    self._file_error(path, "native_file_replaced")
+                    previous = {"offset": 0, "seq": 0, "identity": identity,
+                                "coverage": list(self.native_files[path]["coverage"])}
+                    self.native_files[path] = previous
+                previous["mtime_ns"] = stat.st_mtime_ns
                 if stat.st_size == previous["offset"]:
                     # A persisted EOF is not missing history and does not require an open/read.
                     self.native_files[path] = {**previous, "identity": identity, "mtime_ns": stat.st_mtime_ns}
-                    continue
-                with path.open("rb") as f:
-                    f.seek(previous["offset"])
-                    while True:
-                        line = f.readline()
-                        if not line or not line.endswith(b"\n"):
-                            break
-                        previous["offset"] = f.tell()
-                        try:
-                            fact = json.loads(line)
-                            seq = fact.get("observation_seq")
-                            if seq != previous["seq"] + 1:
-                                self._health_error("native_file_gap")
-                            previous["seq"] = seq if isinstance(seq, int) else previous["seq"]
-                            self.native_fact(fact)
-                        except (ValueError, AttributeError, TypeError):
-                            self._health_error("native_file_invalid")
-                    stat = os.fstat(f.fileno())  # include any appends consumed after the initial stat
-                previous["identity"] = identity
-                previous["mtime_ns"] = stat.st_mtime_ns
-                self.native_files[path] = previous
-            if any(path not in paths for path in self.native_files):
-                self._health_error("native_file_missing")
-            self.health = {**self.health, "native_state": "observed" if self.native_generations else "unavailable"}
-        except OSError:
-            self.health = {**self.health, "native_state": "unavailable"}
-            self._health_error("native_reader_error")
+                else:
+                    with path.open("rb") as f:
+                        f.seek(previous["offset"])
+                        while True:
+                            line = f.readline()
+                            if not line or not line.endswith(b"\n"):
+                                break
+                            previous["offset"] = f.tell()
+                            try:
+                                fact = json.loads(line)
+                                if (not isinstance(fact, dict) or fact.get("schema") != 2 or
+                                        fact.get("native_epoch") != path.parent.name or fact.get("plugin_generation") != path.stem):
+                                    raise ValueError("native_file_identity")
+                                seq = fact.get("observation_seq")
+                                if seq != previous["seq"] + 1:
+                                    self._file_error(path, "native_file_gap")
+                                previous["seq"] = seq if isinstance(seq, int) else previous["seq"]
+                                self.native_fact(fact)
+                            except (ValueError, AttributeError, TypeError):
+                                self._file_error(path, "native_file_invalid")
+                        stat = os.fstat(f.fileno())  # include appends consumed after the initial stat
+                    previous["identity"] = identity
+                    previous["mtime_ns"] = stat.st_mtime_ns
+                    self.native_files[path] = previous
+                # A failed read did not skip bytes. A successful retry recovers
+                # that I/O qualification; byte loss/replacement remains explicit.
+                if "native_reader_error" in previous["coverage"]:
+                    previous["coverage"].remove("native_reader_error")
+                    self.native_revision += 1
+            except OSError:
+                self._file_error(path, "native_reader_error")
+        for path in set(self.native_files) - set(paths):
+            self._forget_native_file(path)
+        self.health = {**self.health, "native_state": "observed" if self.native_generations else "unavailable"}
+
+    def _file_error(self, path, code):
+        """A source qualification belongs to its file, not global observer health."""
+        cursor = self.native_files[path]
+        if code not in cursor["coverage"]:
+            cursor["coverage"] = sorted(set(cursor["coverage"]) | {code})
+            self.native_revision += 1
+        if code == "native_file_replaced":
+            state = self.native_generations.setdefault((path.parent.name, path.stem),
+                {"state": "observing", "coverage": [], "as_of_ms": None})
+            state["evidence_gap"] = True
+
+    def _forget_native_file(self, path):
+        """Drop vanished cursors/codes, but never heal facts relying on lost evidence."""
+        self.native_files.pop(path, None)
+        generation = (path.parent.name, path.stem)
+        state = self.native_generations.setdefault(generation, {"state": "observing", "coverage": [], "as_of_ms": None})
+        state["evidence_gap"] = True
+        self.native_revision += 1
+
+    def _native_coverage(self, epoch, generations):
+        codes = set()
+        for generation in generations:
+            state = self.native_generations.get((epoch, generation), {})
+            codes.update(state.get("coverage", []))
+            if state.get("evidence_gap"):
+                codes.add("native_evidence_unavailable")
+            path = self.native_root / str(epoch) / (str(generation) + ".jsonl")
+            codes.update(self.native_files.get(path, {}).get("coverage", []))
+        if "native_reader_error" in self.health["coverage"]:
+            codes.add("native_reader_error")
+        return sorted(codes)
 
     def _native_attempts(self):
         grouped = {}
@@ -706,7 +771,7 @@ class ObservationStore:
         result = {}
         for key, cell in list(self.transport.items()):
             sem = semantic.get(key, {"coverage": "outside_route_coverage"})
-            coverage = []
+            coverage = self._native_coverage(cell["native_epoch"], {cell["plugin_generation"]})
             pairs = {(field, value) for plural, field in (("provider_call_ids", "provider_call_id"), ("item_ids", "item_id"), ("response_ids", "response_id")) for value in sem.get(plural, [])}
             candidates = list({id(a): a for field, value in pairs for a in self.native_index.get((cell["native_epoch"], cell["session_id"], field, value), [])}.values()) if cell["route"] == "openai" else []
             conflicts = [value for field, value in pairs if len(wire_index.get((cell["native_epoch"], cell["session_id"], cell["route"], field, value), ())) > 1]
@@ -717,14 +782,14 @@ class ObservationStore:
                 start = a["start"]
                 types = a["types"]
                 generations = [self.native_generations.get((cell["native_epoch"], e["plugin_generation"]), {}) for e in a["events"]]
-                native_coverage = sorted({code for gen in generations for code in gen.get("coverage", [])})
+                native_coverage = self._native_coverage(cell["native_epoch"],
+                    {cell["plugin_generation"]} | {e["plugin_generation"] for e in a["events"]})
                 coverage.extend(native_coverage)
                 retired = any(gen.get("state") == "retired" for gen in generations)
                 if retired:
                     coverage.append("native_generation_retired")
                 returned = bool(types & {"session.step.streamed", "session.step.ended", "session.step.failed"})
-                gap = bool(native_coverage or cell["native_state"] in ("writer_error", "subscriber_error") or
-                           any(c.startswith("native_file_") or c == "native_reader_error" for c in self.health["coverage"]))
+                gap = bool(native_coverage or cell["native_state"] in ("writer_error", "subscriber_error"))
                 uncertain = gap or retired
                 tools = {name: sum(s == name for s in a["tools"].values()) for name in ("streaming", "running", "completed", "error")}
                 tools["phase"] = "unknown" if uncertain else "pending" if tools["streaming"] + tools["running"] else "settled" if a["tools"] else "none"
@@ -765,9 +830,14 @@ class ObservationStore:
             attempt = row.get("native_attempt")
             if bound and attempt:
                 matching = [a for a in attempts if a["identity"] == (bound["native_epoch"], bound["session_id"], bound["assistant_message_id"]) and a["start"]["event_id"] == attempt["start_event_id"]]
-                file_gap = any(c.startswith("native_file_") or c == "native_reader_error" for c in self.health["coverage"])
+                qualifications = self._native_coverage(bound["native_epoch"],
+                    {row.get("plugin_generation")} | {e["plugin_generation"] for a in matching for e in a["events"]})
+                if qualifications:
+                    self.retained[key] = {**row, "coverage": sorted(set(row.get("coverage", [])) | set(qualifications) |
+                        {"native_binding_coverage_gap"}), "provider_phase": "unknown", "step_phase": "unknown",
+                        "tools": {**(row.get("tools") or {}), "phase": "unknown"}}
                 ended |= any(e["type"] in ("session.step.streamed", "session.step.ended", "session.step.failed")
-                             for a in matching if not file_gap and not any(self.native_generations.get((bound["native_epoch"], item["plugin_generation"]), {}).get("coverage") for item in a["events"])
+                             for a in matching if not qualifications
                              for e in a["events"])
             if ended:
                 self.retained.pop(key, None)
@@ -789,11 +859,10 @@ class ObservationStore:
                 if row.get("unresolved") and row.get("exchange_id") and row.get("proxy_attempt"):
                     self.retained[(row["exchange_id"], row["proxy_attempt"])] = {
                         **row, "provider_phase": "unknown", "step_phase": "unknown",
-                        "coverage": sorted((set(row.get("coverage", [])) - {
-                            "native_file_missing", "native_file_replaced", "native_reader_error"}) |
-                            {"proxy_restart", "native_generation_gap"})}
+                        "coverage": sorted(set(row.get("coverage", [])) | {"proxy_restart", "native_generation_gap"})}
             checkpoint = data.get("native_checkpoint")
-            if checkpoint and checkpoint.get("version") == 1 and checkpoint.get("root") == str(self.native_root):
+            if (checkpoint and checkpoint.get("version") in (1, 2) and checkpoint.get("root") == str(self.native_root) and
+                    not (checkpoint["version"] == 1 and set(checkpoint.get("coverage", [])) & {"native_file_gap", "native_file_invalid"})):
                 # Validate all cursors before installing any: a corrupt checkpoint gets
                 # the existing qualified full-read fallback, never a partial skip.
                 files = {}
@@ -806,20 +875,22 @@ class ObservationStore:
                         raise ValueError("native_cursor")
                     files[self.native_root / relative] = {k: item[k] for k in ("offset", "seq", "mtime_ns")}
                     files[self.native_root / relative]["identity"] = tuple(item["identity"])
+                    files[self.native_root / relative]["coverage"] = [code for code in item.get("coverage", [])
+                        if code in ("native_file_gap", "native_file_invalid")]
                 for fact in checkpoint["events"]:
                     self.native_fact(fact)  # the same scalar boundary as newly read facts
                 for epoch, generation, state in checkpoint["generations"]:
                     self.native_generations[(epoch, generation)] = state
-                for code in checkpoint["coverage"]:
-                    if code in ("native_file_gap", "native_file_invalid"):
-                        self._health_error(code)  # evidence in skipped bytes, not a prior store's I/O state
-                # Absence at startup is not a disappearance observed by this store.
-                # Live disappearances still take the existing _tail_native path.
-                self.native_files = {path: cursor for path, cursor in files.items() if path.exists()}
+                self.native_files = files
+                for path in list(files):
+                    if not path.exists():
+                        self._forget_native_file(path)
                 self.health = {**self.health, "native_state": "observed" if self.native_generations else "unavailable"}
                 self.native_revision += 1
+                self.checkpoint_version = checkpoint["version"]
             self.health = {**self.health, "persistence_state": "retained"}
-            self._health_error("proxy_restart_coverage_gap")
+            # Restart uncertainty belongs to retained rows above. An otherwise
+            # healthy new store/session must not print a permanent success warning.
         except FileNotFoundError:
             self.health = {**self.health, "persistence_state": "new"}
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
@@ -852,12 +923,14 @@ class ObservationStore:
         for key, event in self.native_events.items():
             if event["type"] in EXECUTION_ENDS and event["session_id"] in sessions:
                 events[key] = event
-        checkpoint = {"version": 1, "root": str(self.native_root),
-                      "files": [{"path": str(path.relative_to(self.native_root)), **cursor}
-                                for path, cursor in self.native_files.items()],
-                      "events": list(events.values()),
-                      "generations": [[*key, state] for key, state in self.native_generations.items()],
-                      "coverage": [c for c in self.health["coverage"] if c in ("native_file_gap", "native_file_invalid")]}
+        generations = {(path.parent.name, path.stem) for path in self.native_files}
+        generations.update((event["native_epoch"], event["plugin_generation"]) for event in events.values())
+        generations.update((r.get("native_epoch"), r.get("plugin_generation")) for r in needed)
+        checkpoint = {"version": 2, "root": str(self.native_root),
+                       "files": [{"path": str(path.relative_to(self.native_root)), **cursor}
+                                 for path, cursor in self.native_files.items() if cursor["identity"] is not None and "mtime_ns" in cursor],
+                       "events": list(events.values()),
+                       "generations": [[*key, state] for key, state in self.native_generations.items() if key in generations]}
         text = json.dumps({"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "streams": stable,
                            "native_checkpoint": checkpoint}, sort_keys=True)
         if text == self.last_persisted:
@@ -900,32 +973,221 @@ class ObservationStore:
         if old_events:
             self.native_revision += 1
 
-    def _run(self):
+    # @beacon[
+    #   id=opc-stream@collect_before_restart,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Lifecycle-only seven-day collection requires dead native owners a durable EOF checkpoint and no proxy reader; preserves the evidence-night epochs and never changes unresolved facts or work.,
+    # ]
+    def collect_before_restart(self, *, proxy_pids=(), process_alive=None):
+        """Collect finished epochs, not generations, immediately before a proxy restart.
+
+        The lifecycle calls this before replacing proxy.pid. Legacy proxies have
+        no reader lease, so that exact PID check also protects the first warm
+        handoff. Future/draining stores hold the shared root lease. Unproved
+        eligibility keeps evidence and reports fixed scalar codes, never blocks
+        a restart. No native scan/reduction or checkpoint rewrite happens here.
+        """
+        alive = process_alive or process_is_alive
+        result = {"deleted_epochs": 0, "deleted_files": 0, "deleted_bytes": 0,
+                  "kept_epochs": 0, "active_reader": False, "warnings": []}
+        warnings = set()
+        lease = None
         try:
+            pids = list(proxy_pids)
+            try:
+                pid = int((self.state_dir / "proxy.pid").read_text().strip())
+                if pid <= 0:
+                    raise ValueError("proxy_pid")
+                pids.append(pid)
+            except FileNotFoundError:
+                pass
+            except (OSError, ValueError):
+                warnings.add("native_retention_proxy_identity_unavailable")
+                return result
+            for pid in pids:
+                state = alive(pid)
+                if state is not False:
+                    result["active_reader"] = True
+                    if state is None:
+                        warnings.add("native_retention_proxy_identity_unavailable")
+                    return result
+            if not self.native_root.exists():
+                return result
+            lease = (self.native_root / ".observation-readers.lock").open("a+b")
+            try:
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                result["active_reader"] = True
+                return result
+            self._load()
+            cutoff_ns = (self.clock() - NATIVE_RETENTION_DAYS * 24 * 3600_000) * 1_000_000
+            for directory in self.native_root.iterdir():
+                if not uuid_id(directory.name):
+                    continue
+                try:
+                    if directory.is_symlink() or not directory.is_dir():
+                        warnings.add("native_retention_epoch_unavailable")
+                        continue
+                    paths = list(directory.iterdir())
+                    if not paths:
+                        continue
+                    if any(path.is_symlink() or not path.is_file() or path.suffix != ".jsonl" or
+                           not uuid_id(path.stem) for path in paths):
+                        warnings.add("native_retention_epoch_unavailable")
+                        result["kept_epochs"] += 1
+                        continue
+                    stats = {path: path.stat() for path in paths}
+                    if max(s.st_mtime_ns for s in stats.values()) >= cutoff_ns:
+                        result["kept_epochs"] += 1
+                        continue
+                    owners, starts = set(), []
+                    for path in paths:
+                        with path.open("rb") as file:
+                            line = file.readline()
+                        header = json.loads(line) if line.endswith(b"\n") else None
+                        if (not isinstance(header, dict) or header.get("schema") != 2 or
+                                header.get("type") != "observation.generation.started" or
+                                header.get("native_epoch") != directory.name or header.get("plugin_generation") != path.stem or
+                                type(header.get("pid")) is not int or header["pid"] <= 0 or
+                                number(header.get("observed_at_ms")) is None):
+                            raise ValueError("native_owner")
+                        # Select only the existing content-free ownership facts;
+                        # never copy a header/event object to retained state.
+                        owners.add(header["pid"])
+                        starts.append(header["observed_at_ms"])
+                    latest_ms = max(s.st_mtime_ns for s in stats.values()) / 1_000_000
+                    if min(starts) < EVIDENCE_END_MS and max(latest_ms, *starts) >= EVIDENCE_START_MS:
+                        result["kept_epochs"] += 1
+                        continue
+                    states = [alive(pid) for pid in owners]
+                    if any(state is not False for state in states):
+                        result["kept_epochs"] += 1
+                        if None in states:
+                            warnings.add("native_retention_native_identity_unavailable")
+                        continue
+                    # Collection must not discard native bytes the off-path
+                    # observer has not durably reduced. Needed witnesses and all
+                    # unresolved endings stay in the untouched atomic checkpoint.
+                    if self.checkpoint_version != 2 or any(
+                            not cursor_matches(self.native_files.get(path), stat) for path, stat in stats.items()):
+                        warnings.add("native_retention_checkpoint_incomplete")
+                        result["kept_epochs"] += 1
+                        continue
+                    if set(directory.iterdir()) != set(paths) or any(
+                            not cursor_matches(self.native_files.get(path), path.stat()) for path in paths):
+                        warnings.add("native_retention_epoch_changed")
+                        result["kept_epochs"] += 1
+                        continue
+                    for path in paths:
+                        path.unlink()
+                        result["deleted_files"] += 1
+                        result["deleted_bytes"] += stats[path].st_size
+                    directory.rmdir()
+                    result["deleted_epochs"] += 1
+                except (OSError, ValueError, TypeError):
+                    warnings.add("native_retention_epoch_unavailable")
+                    result["kept_epochs"] += 1
+        except OSError:
+            warnings.add("native_retention_unavailable")
+        finally:
+            if lease is not None:
+                lease.close()
+            result["warnings"] = sorted(warnings)
+        return result
+
+    def _run(self):
+        lease = None
+        location = "_run.reader_lease"
+        try:
+            self.native_root.mkdir(parents=True, exist_ok=True)
+            lease = (self.native_root / ".observation-readers.lock").open("a+b")
+            # Only this off-response-path worker can wait on collection. Relay
+            # acceptance, writes, completion and status never acquire this lease.
+            fcntl.flock(lease, fcntl.LOCK_SH)
+            location = "_run.load"
             self._load()
             self.health = {**self.health, "worker_state": "observing"}
             next_native = time.monotonic()
             while not self.stop_event.is_set():
                 try:
+                    location = "_run.queue"
                     kind, value = self.jobs.get(timeout=0.25)
                     if kind == "stop":
                         break
                     try:
+                        location = "_run.consume"
                         self._consume(kind, value)
                     except Exception:
                         self._health_error("observer_processing_error")
                 except queue.Empty:
                     pass
                 if time.monotonic() >= next_native:
+                    location = "_run.native_read"
                     self._tail_native()
                     next_native = time.monotonic() + 0.25  # display transport, never a silence detector
+                    location = "_run.native_reduce"
                     self._reduce()
+                    location = "_run.persist"
                     self._persist()
+                    location = "_run.prune"
                     self._prune()
+                location = "_run.job_reduce"
                 self._reduce()
-        except Exception:
-            self.health = {**self.health, "worker_state": "failed"}
+        except Exception as exc:
+            # Never stringify an exception or traceback: either may carry a
+            # request, native event, response body or local variable. These three
+            # facts identify a failing owner without retaining any such content.
+            failure = {"exception_type": type(exc).__name__, "location": location,
+                       "failed_at_ms": int(time.time() * 1000)}
+            self.health = {**self.health, "worker_state": "failed", "worker_failure": failure}
             self._health_error("observer_worker_error")
+            self.jobs = queue.SimpleQueue()  # release the dead consumer's ephemeral body/chunk backlog
+            try:
+                print(json.dumps({"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "proxy_pid": self.pid,
+                    "coverage_code": "observer_worker_error", **failure}), file=sys.stderr, flush=True)
+            except OSError:
+                pass  # status still carries the failure; replies never join this logger
         finally:
+            if lease is not None:
+                lease.close()
             if self.health["worker_state"] != "failed":
                 self.health = {**self.health, "worker_state": "retired"}
+
+
+def process_is_alive(pid):
+    """Absence is proof of finish on this one WSL host; PID reuse only retains more."""
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def cursor_matches(cursor, stat):
+    return bool(cursor and cursor.get("identity") and tuple(cursor["identity"]) == (stat.st_dev, stat.st_ino) and
+                cursor["offset"] == stat.st_size and cursor.get("mtime_ns") == stat.st_mtime_ns)
+
+
+# @beacon[
+#   id=opc-stream@retention_main,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The proxy restart shell invokes this quiet content-free collector before PID ownership changes; uncertainty prints one fixed-code observation warning and never refuses restart.,
+# ]
+def retention_main():
+    import argparse
+    parser = argparse.ArgumentParser(description="Lifecycle-only native observation retention")
+    parser.add_argument("--collect-before-restart", action="store_true", required=True)
+    parser.parse_args()
+    state = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state")))
+    result = ObservationStore(state / "opencode-payload-proxy", usage_dir=state / "opencode-companion").collect_before_restart()
+    if result["warnings"]:
+        print("[proxy] native retention incomplete · coverage " + ", ".join(result["warnings"]) + " · observation only", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(retention_main())

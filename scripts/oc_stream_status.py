@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 #   id=opc-stream@read_status,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One short read of the authoritative proxy status with explicit unavailable coverage; seat and boom share its exact-identity phase formatting without histories or work control.,
+#   comment=One short read of authoritative proxy status with explicit unavailable coverage; shared seat and boom formatting includes content-free worker-failure type/location but no histories or work control.,
 # ]
 def read_status(session=None, *, timeout=3):
     """One request, honoring OC_PROXY_URL for private probes; unavailable is not an empty/healthy inventory."""
@@ -126,7 +126,7 @@ def format_stream(stream):
 
 
 def observation_lines(payload, session):
-    """Only unresolved endings reach info/boom/wait; old ones have no age filter."""
+    """Unresolved endings and real observer failures reach info/boom/wait, never routine success."""
     payload = payload or {}
     result = [format_stream(s) for s in payload.get("streams", []) if isinstance(s, dict) and
               s.get("session_id") == session and s.get("unresolved") and s.get("relay_end_at_ms") is not None]
@@ -136,7 +136,11 @@ def observation_lines(payload, session):
     elif coverage.get("worker_state") not in ("observing", "starting") or coverage.get("coverage"):
         codes = coverage.get("coverage") or ["observer_" + str(coverage.get("worker_state") or "unavailable")]
         result.append("proxy observation unavailable/incomplete · coverage " + ", ".join(codes)
-                      + " · as of " + clock_text(coverage.get("as_of_ms")) + " · observation only")
+                       + " · as of " + clock_text(coverage.get("as_of_ms")) + " · observation only")
+        failure = coverage.get("worker_failure")
+        if isinstance(failure, dict):
+            result[-1] += (" · cause " + str(failure.get("exception_type", "unknown")) + " at " + str(failure.get("location", "unknown"))
+                           + " · failed " + clock_text(failure.get("failed_at_ms")))
     return result
 
 

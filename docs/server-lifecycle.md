@@ -85,12 +85,31 @@ This independent restart has no fleet-idle check. It can cut an in-flight stream
 an interrupted model response on its next step. It does not replace OpenCode or its sessions. There is no proxy
 overlap/drain protocol: proxy code activation is interruption-and-resume, not a seamless handoff.
 
+Immediately before that replacement starts, this lifecycle alone runs native-observation retention. It keeps seven
+days and the evidence-night epochs overlapping **2026-11-05T00:00Z–2026-11-07T00:00Z** (the whole epoch, permanently
+for this evidence review). An eligible epoch has only completed, durably checkpointed native files and every native
+writer PID is absent; a retired plugin generation, old mtime or “restart began” is not proof its process finished.
+The old `proxy.pid` stays in place until after this check, and active observer stores hold shared native-reader
+leases. Either a live old PID or any such reader prevents collection, including a proxy still draining. The lease
+only excludes collection: it does not serialize checkpoint writers or supply a warm-restart continuity protocol.
+No retention runs on ordinary start/stop or while an observer ticks. A missing/lagging checkpoint or uncertain
+owner leaves evidence alone and prints one fixed-code observation warning; restart still proceeds. Successful
+collection adds no output. Never clear native directories by hand while the proxy runs. Unresolved relay facts
+and their needed scalar witnesses are not aged out or rewritten by collection.
+
 For response observation, the Manager chooses a quiet moment with no model streams or proxy backoffs in flight:
 install the metadata-only tap with `--activate` first (unchanged config: no reload), then restart the proxy
 separately. No OpenCode process replacement or `--warm` is needed. Verify plugin/proxy hashes and the new native
 generation, one fresh call and a later prepared call of a settled existing session, usage and `/_proxy/status`.
 The proxy's relay alone reads responses; its off-path observer writes usage and exact relay-ending facts.
 Unbound exchanges say `native step binding unavailable`; observation never interrupts, retries or replays work.
+After activation, verify `observation.worker_state` is `observing`; normal post-restart success should add no
+observation line to info/boom/wait, while old unresolved endings retain their restart qualification. If the worker
+fails, `observation.worker_failure` and one proxy-log line give only exception type, fixed location and clock. The
+relay continues and stops feeding that failed consumer; persistence marked `written` describes its last successful
+write, not continued coverage. A legacy failure may have no recoverable cause/time. Do not count quiet after failure
+as a healthy no-failures window: begin a fresh evidence clock at the Manager's next chosen proxy activation after
+confirming the observer is running, and retain the earlier qualified evidence rather than claiming a stall cure.
 The historical stall's cause remains unproved until real post-activation evidence is reviewed. Rollback, if the
 Manager chooses it, restores known plugin/proxy file versions and uses these same separate installation boundaries;
 there is no automatic rollback or work replay.
