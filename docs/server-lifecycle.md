@@ -104,6 +104,15 @@ release; no lifetime persistence lock waits for an old drain. Checkpoint v3 bind
 their retained native witnesses. Birth-time immutable descriptors and conservative per-need cursor selection avoid
 inheriting somebody else's advanced EOF; a newly discovered foreign need may rewind, never advance, a cursor.
 Legacy uncertified needs require a qualified off-path read once; subsequent certified restarts skip unchanged bytes.
+Each living original epoch separately serves its current immutable physical/retry cells on a process-local Unix
+observation socket until its admitted calls finish. The answering successor polls these endpoints off-path, outside
+snapshot transactions, and publishes all drainers' exact current upstream attempts/backoffs through ordinary status
+and the shared info/boom/wait formatter. This observation-only channel reads no model socket, performs no native
+scan or disk transaction, and remains available when semantic/native enrichment blocks or its worker dies. It owns
+no foreign durable rows. Known duplicate typed provider witnesses participate in one ambiguity decision across
+original epochs, including reload; distinct witnesses and independent positive execution ends still resolve exactly.
+Proofs for live-discovered endings require an exact original-source acknowledgement, including through two-phase
+dead-owner compaction: an empty older snapshot may predate the admitted work and cannot release its positive proof.
 
 Immediately before that replacement starts, this lifecycle alone runs native-observation retention. It keeps seven
 days and the evidence-night epochs overlapping **2026-11-05T00:00Z–2026-11-07T00:00Z** (the whole epoch, permanently
@@ -131,7 +140,10 @@ Unbound exchanges say `native step binding unavailable`; observation never inter
 After activation, verify `observation.worker_state` is `observing`; normal post-restart success should add no
 observation line to info/boom/wait, while old unresolved endings retain their restart qualification. If the worker
 fails, `observation.worker_failure` and one proxy-log line give only exception type, fixed location and clock. The
-relay continues and stops feeding that failed consumer; a final failed-worker snapshot retains physical endings
+relay continues and stops feeding that failed consumer. Its live observation endpoint still exposes later exact
+physical endings through the successor while unrelated calls remain admitted; `observation.sources` and each
+affected row's `observer` attribute retain the failed source epoch/PID/type/location/clock. Unavailable observation
+IPC qualifies last facts rather than declaring healthy emptiness. A final failed-worker snapshot retains physical endings
 using only its last committed native cursor/witness bundle, never uncommitted native progress. Persistence marked
 `written` describes the last successful write, not continued parsing/native coverage. A legacy failure may have no
 recoverable cause/time. Do not count quiet after failure

@@ -60,11 +60,23 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   resolution proofs survive until acknowledgement, never re-owning stale rows or replaying work. Snapshots use
   epoch-unique temporary files and short off-path I/O transactions, not a lifetime handoff lock. Shutdown drains the
   FIFO before its final native tail/reduce/persist, with no arbitrary worker-join cutoff.
+  During overlap, each original process also serves its current immutable relay/retry cells on a separate local
+  observation socket. Successors poll all living original epochs off-path, outside snapshot transactions; ordinary
+  status/formatters keep every drainer's exact current upstream attempt and backoff. This channel is not a second
+  durable authority and never reads a model response. Known competing typed provider witnesses across the complete
+  authority union remain explicitly ambiguous, just as within one epoch; distinct witnesses still bind exactly and
+  an independent positive execution end can resolve ambiguous endings without resurrecting them on reload.
+  A positive resolution of a live-discovered ending stays durable until its original source explicitly acknowledges
+  that exact proof (or dead-owner compaction does so); an older empty snapshot may predate the admission, not resolve it.
   A failed observer stops accepting enrichment offers and releases its queued request/response bytes; relay writes,
-  endings and status publication remain independent. Failure status (`observation.worker_failure`) and one proxy-log
+  endings and status publication remain independent, including an ending after actual worker death while unrelated
+  old calls still drain. Failure status (`observation.worker_failure`, or source-attributed `observation.sources`
+  through a successor) and one proxy-log
   JSON line name only the exception type, fixed worker location and failure clock, never an exception message,
   traceback, body or event. A legacy failure without these facts has an unknown cause, not a recoverable traceback.
-  Quiet after a failed observer is not healthy-observer evidence. Healthy new work after a proxy restart prints no
+  An unavailable live observation channel retains qualified last facts, not a healthy-empty view; durable final
+  original authorities and positive acknowledgements supersede cached live projections. Quiet after a failed
+  observer is not healthy-observer evidence. Healthy new work after a proxy restart prints no
   observation line; retained unresolved rows keep their restart/evidence qualification, and genuine unavailability
   still prints. Native file anomalies qualify their source generation, not every new session. Vanished source
   cursors/codes clear, but facts relying on lost evidence stay qualified. Checkpoint v3 carries source qualifications

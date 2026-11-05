@@ -15,6 +15,9 @@ import json
 import os
 import queue
 import re
+import select
+import socket
+import struct
 import sys
 import threading
 import time
@@ -381,7 +384,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent epochs checkpoint exact current-file cursors and needed witnesses; off-path unions preserve positive resolutions without stale adoption; failed workers drop even racing offers and lifecycle retention preserves active evidence.,
+#   comment=Original epochs publish live physical facts independently of enrichment; off-path authority unions preserve global witness ambiguity and acknowledged resolutions alongside exact native checkpoints and lifecycle retention.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -404,6 +407,9 @@ class ObservationStore:
     later foreign snapshots can rewind, never advance, a consumer's cursors.
     Short snapshot I/O transactions give coherent foreign reads/resolution acks,
     not a lifetime handoff lock. Native read/checkpoint cycles exclude cleanup.
+    A process-local observation socket serves only this owner's immutable cells,
+    even after its enrichment worker dies. Successors poll it off-path; it is not
+    a second durable authority or a reader/controller of any model connection.
     """
     def __init__(self, state_dir, usage_dir=None, native_root=None, *, clock=None, proxy_hash=None):
         self.state_dir = Path(state_dir)
@@ -447,9 +453,15 @@ class ObservationStore:
         self.epoch_snapshots = {}
         self.snapshot_stamps = {}
         self.foreign_resolutions = {}
+        self.acknowledged_resolutions = {}
         self.settled = {}
         self.pending_native_needs = {}
         self.native_obligations = set()
+        self.foreign_live = {}
+        self.live_snapshots = {}
+        self.live_socket = None
+        self.live_thread = None
+        self.live_stopped = threading.Event()
         # main constructs the store only AFTER a successful listener bind and
         # BEFORE serving. Open, but do not parse/read, an immutable predecessor
         # inode now. A's later EOF must not become B's initial cursor after B has
@@ -469,6 +481,7 @@ class ObservationStore:
     def start(self):
         if self.worker is None:
             self.health = {**self.health, "worker_state": "starting"}
+            self._start_live()
             self.worker = threading.Thread(target=self._run, name="stream-observation", daemon=True)
             self.worker.start()
         return self
@@ -486,9 +499,63 @@ class ObservationStore:
             self.worker.join()
         if self.health["worker_state"] == "failed":
             self._persist_failed(final=True)
+        self.live_stopped.set()
+        if self.live_thread is not None:
+            self.live_thread.join()
+            self.live_thread = None
+        if self.live_socket is not None:
+            self.live_socket.close()
+            self.live_socket = None
         for seed in self.seed_files:
             seed.close()
         self.seed_files = []
+
+    # @beacon[
+    #   id=opc-stream@serve_live,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Independent local observation transport serves only original immutable relay/retry cells and published enrichment/failure facts throughout drain; no model socket parser native scan or persistence is involved.,
+    # ]
+    def _serve_live(self):
+        while not self.live_stopped.is_set():
+            try:
+                if not select.select([self.live_socket], [], [], .05)[0]:
+                    continue
+                channel, _ = self.live_socket.accept()
+                with channel:
+                    channel.settimeout(.25)  # observation IPC only, never a model/work timeout
+                    _, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                    if uid != os.getuid():
+                        continue
+                    now, reduced = self.clock(), self.enrichment
+                    payload = {"schema": 2, "proxy_epoch": self.epoch, "writer": self._writer(), "as_of_ms": now,
+                        "streams": [self._project(cell, reduced.get(key), now) for key, cell in list(self.transport.items())]}
+                    channel.sendall(json.dumps(payload).encode("utf-8"))
+            except (OSError, ValueError):
+                # A failed observation read is qualified by the consumer; it
+                # never retires this endpoint or affects a relay/backoff.
+                continue
+
+    def _start_live(self):
+        try:
+            self.live_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.live_socket.bind(live_observation_address(self.state_dir, self.epoch))
+            self.live_socket.listen()
+            self.live_thread = threading.Thread(target=self._serve_live, name="stream-physical-observation", daemon=True)
+            self.live_thread.start()
+        except OSError:
+            if self.live_socket is not None:
+                self.live_socket.close()
+                self.live_socket = None
+            self._health_error("live_observation_unavailable")
+
+    def _writer(self):
+        health = self.health
+        writer = {"pid": self.pid, "start_ticks": self.process_start, "state": health["worker_state"],
+                  "live_observation": self.live_socket is not None}
+        if "worker_failure" in health:
+            writer["failure"] = health["worker_failure"]
+        return writer
 
     def offer(self, kind, value):
         # This is an observation hand-off, not admission/backpressure. A dead
@@ -520,7 +587,8 @@ class ObservationStore:
     def legacy_sessions(self, session=None):
         groups = {}
         now = time.time()
-        for cell in list(self.transport.values()):
+        cells = {**self.retained, **self.foreign_live, **self.transport}
+        for cell in cells.values():
             state = cell.get("retry")
             sid = cell["session_id"]
             if not state or (session is not None and sid != session):
@@ -548,6 +616,7 @@ class ObservationStore:
         now = self.clock()
         reduced = self.enrichment
         rows = dict(self.retained)
+        rows.update(self.foreign_live)
         for key, cell in list(self.transport.items()):
             row = self._project(cell, reduced.get(key), now)
             if session is None or row["session_id"] == session:
@@ -812,12 +881,16 @@ class ObservationStore:
             if key in self.parsers:
                 self.semantic[key] = self.parsers[key].snapshot()
         semantic = self.semantic
-        # Uniqueness includes every exchange/attempt, including concurrent same-call exchanges.
+        # One authority union, not writer-local uniqueness. The same exact key
+        # seen via live and durable publication counts once; distinct exchanges
+        # remain competitors even when their prepared call/session are equal.
         wire_index = {}
-        for key, s in semantic.items():
-            cell = self.transport[key]
+        wire_rows = {key: (cell, semantic.get(key, {})) for key, cell in list(self.transport.items())}
+        wire_rows.update((key, (r, r.get("semantic", {}))) for key, r in {**self.retained, **self.foreign_live}.items()
+                         if key not in wire_rows)
+        for key, (cell, s) in wire_rows.items():
             for plural, field in (("provider_call_ids", "provider_call_id"), ("item_ids", "item_id"), ("response_ids", "response_id")):
-                for value in s[plural]:
+                for value in s.get(plural, []):
                     wire_index.setdefault((cell["native_epoch"], cell["session_id"], cell["route"], field, value), set()).add(key)
         result = {}
         for key, cell in list(self.transport.items()):
@@ -877,20 +950,37 @@ class ObservationStore:
                 self.settled[key] = resolved
             result[key] = {"semantic": sem, **native, "coverage": sorted(set(coverage)), "resolved_by": resolved}
         # Resolution (c) is session-only across native epochs, never a step/phase join.
-        for key, row in list(self.retained.items()):
+        for key, row in {**self.retained, **self.foreign_live}.items():
+            if not row.get("unresolved"):
+                continue
             execution = self.execution_witnesses.get((None, row["session_id"]), {})
             execution = execution if execution.get("created", 0) > row["started_at_ms"] else None
             returned = None
             bound = row.get("native_step")
             attempt = row.get("native_attempt")
-            if bound and attempt:
+            conflicts = any(len(wire_index.get((row.get("native_epoch"), row["session_id"], row["route"], field, value), ())) > 1
+                for plural, field in (("provider_call_ids", "provider_call_id"), ("item_ids", "item_id"), ("response_ids", "response_id"))
+                for value in row.get("semantic", {}).get(plural, []))
+            if conflicts:
+                row = {**row, "coverage": sorted(set(row.get("coverage", [])) | {"native_binding_ambiguous"}),
+                       "native_step": None, "native_attempt": None, "provider_phase": "unknown", "step_phase": "unknown",
+                       "tools": {"phase": "unknown"}}
+                if key in self.retained:
+                    self.retained[key] = row
+                if key in self.foreign_live:
+                    self.foreign_live[key] = row
+            if bound and attempt and not conflicts:
                 matching = [a for a in attempts if a["identity"] == (bound["native_epoch"], bound["session_id"], bound["assistant_message_id"]) and a["start"]["event_id"] == attempt["start_event_id"]]
                 qualifications = self._native_coverage(bound["native_epoch"],
                     {row.get("plugin_generation")} | {e["plugin_generation"] for a in matching for e in a["events"]})
                 if qualifications:
-                    self.retained[key] = {**row, "coverage": sorted(set(row.get("coverage", [])) | set(qualifications) |
+                    row = {**row, "coverage": sorted(set(row.get("coverage", [])) | set(qualifications) |
                         {"native_binding_coverage_gap"}), "provider_phase": "unknown", "step_phase": "unknown",
                         "tools": {**(row.get("tools") or {}), "phase": "unknown"}}
+                    if key in self.retained:
+                        self.retained[key] = row
+                    if key in self.foreign_live:
+                        self.foreign_live[key] = row
                 returned = next((e for a in matching if not qualifications for e in a["events"]
                     if e["type"] in ("session.step.streamed", "session.step.ended", "session.step.failed")), None)
             if execution or returned:
@@ -903,8 +993,14 @@ class ObservationStore:
                 if returned and not execution:
                     proof["native_step"] = native_step_identity(row["native_step"])
                     proof["native_attempt"] = native_attempt_identity(row["native_attempt"])
+                if key in self.foreign_live:
+                    # Live admission/end can precede the source's first durable
+                    # need. Absence in that older snapshot is NOT an ack.
+                    proof["requires_source_ack"] = True
                 self.foreign_resolutions[key] = proof
                 self.retained.pop(key, None)
+                if key in self.foreign_live:
+                    self.foreign_live[key] = {**row, "unresolved": False, "resolved_by": proof["resolved_by"]}
         self.enrichment = result
         self.dirty.clear()
         self.reduced_native_revision = self.native_revision
@@ -1037,7 +1133,7 @@ class ObservationStore:
     #   id=opc-stream@sync_epochs,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Off-path coherent snapshot union reads original epoch authorities and positive exact-key resolutions; foreign rows are never re-owned and foreign native cursors never advance this consumer.,
+    #   comment=Coherent durable authority/proof union then off-transaction live original-owner reads preserve current drainer facts without re-owning rows or advancing foreign native cursors.,
     # ]
     def _sync_epochs(self):
         unavailable = False
@@ -1106,7 +1202,20 @@ class ObservationStore:
             # Pruning a proof and reading its target's acknowledgement cannot
             # straddle another reader's snapshot union: all writes take EX and
             # this entire read takes SH on the same SHORT transaction lease.
-            self.foreign_resolutions = {key: proof for key, proof in self.foreign_resolutions.items() if key in rows}
+            # Carry an actual proof into any cached live view BEFORE releasing
+            # its acknowledged durable carrier. A failed next IPC read must not
+            # resurrect the stale unresolved view; this cache owns no disk rows.
+            for live in self.live_snapshots.values():
+                for row in live.get("streams", []):
+                    key = (row.get("exchange_id"), row.get("proxy_attempt"))
+                    proof = next((p for p in candidates.get(key, []) if resolution_applies(p, row)), None)
+                    if proof:
+                        row.update(unresolved=False, resolved_by=proof["resolved_by"])
+            self.foreign_resolutions = {key: proof for key, proof in self.foreign_resolutions.items()
+                if key in rows or key in pending or proof.get("requires_source_ack") is True and
+                not resolution_acknowledged(proof, self.epoch_snapshots.values())}
+            self.acknowledged_resolutions = {key: proof for key, proof in self.acknowledged_resolutions.items()
+                                            if proof in candidates.get(key, [])}
             proofs = {}
             for key, choices in candidates.items():
                 target = rows.get(key)
@@ -1118,6 +1227,8 @@ class ObservationStore:
             for key, proof in proofs.items():
                 if key in self.transport:
                     self.settled[key] = proof["resolved_by"]
+                    if proof.get("requires_source_ack") is True:
+                        self.acknowledged_resolutions[key] = proof
             retained = {key: row for key, row in rows.items() if key not in proofs and key not in self.transport}
             self.pending_native_needs = {key: need for key, need in pending.items() if key not in proofs}
             self._rewind_new_needs({key: data for key, data in sources.items() if key in retained or key in self.pending_native_needs})
@@ -1130,6 +1241,83 @@ class ObservationStore:
         if other_failed:
             coverage.add("other_observer_failed")
         self.health = {**self.health, "coverage": sorted(coverage)}
+        self._sync_live_epochs()
+
+    # @beacon[
+    #   id=opc-stream@sync_live_epochs,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Off-path exact-peer reads project each living original epoch's current physical/retry facts and source-attributed failure; durable final acknowledgements supersede cached live views without stale adoption.,
+    # ]
+    def _sync_live_epochs(self):
+        rows, sources = {}, []
+        for data in self.epoch_snapshots.values():
+            epoch, writer = data.get("proxy_epoch"), data.get("writer", {})
+            if epoch == self.epoch:
+                continue
+            alive = snapshot_owner_alive(data)
+            current = not data.get("final") and alive is True
+            live, unavailable = None, False
+            if current and writer.get("live_observation"):
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+                        channel.settimeout(.25)  # only this off-path observation read can expire
+                        channel.connect(live_observation_address(self.state_dir, epoch))
+                        pid, uid, _ = struct.unpack("3i", channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+                        if pid != writer["pid"] or uid != os.getuid() or process_start_ticks(pid) != writer.get("start_ticks"):
+                            raise ValueError("live_observation_peer")
+                        chunks = []
+                        while chunk := channel.recv(65536):
+                            chunks.append(chunk)
+                    live = json.loads(b"".join(chunks))
+                    if live.get("schema") != 2 or live.get("proxy_epoch") != epoch or live.get("writer", {}).get("pid") != writer["pid"]:
+                        raise ValueError("live_observation_identity")
+                    self.live_snapshots[epoch] = live
+                except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                    unavailable = True
+                    live = self.live_snapshots.get(epoch)
+            else:
+                self.live_snapshots.pop(epoch, None)  # final durable authority, not stale live adoption
+            owner = live.get("writer", writer) if live else writer
+            codes = ["observer_worker_error"] if owner.get("state") == "failed" else []
+            if unavailable:
+                codes.append("live_observation_unavailable")
+            source = {"proxy_epoch": epoch, "proxy_pid": owner.get("pid"), "worker_state": owner.get("state"),
+                      "as_of_ms": live.get("as_of_ms") if live else max((r.get("as_of_ms") or 0 for r in data.get("streams", [])), default=None),
+                      "coverage": codes}
+            if isinstance(owner.get("failure"), dict):
+                source["worker_failure"] = owner["failure"]
+            source["session_ids"] = sorted({r["session_id"] for r in (live or {}).get("streams", [])} |
+                                           {r["session_id"] for r in self.retained.values() if r.get("proxy_epoch") == epoch})
+            if current or source["session_ids"]:
+                sources.append(source)
+            if live:
+                for original in live.get("streams", []):
+                    key = need_key(original)
+                    if not key or original.get("proxy_epoch") != epoch or not key[0].startswith(str(epoch) + ":"):
+                        continue
+                    row = {**original, "observer": source,
+                           "coverage": sorted(set(original.get("coverage", [])) | {"proxy_other_epoch"} | set(codes))}
+                    proof = self.foreign_resolutions.get(key)
+                    if proof is None:
+                        proof = next((p for d in self.epoch_snapshots.values() for p in d.get("resolutions", [])
+                                      if resolution_applies(p, row)), None)
+                    if proof and resolution_applies(proof, row):
+                        row.update(unresolved=False, resolved_by=proof["resolved_by"])
+                    rows[key] = row
+            # Attribute durable failed-source endings too, including after exit.
+            for key, row in list(self.retained.items()):
+                if row.get("proxy_epoch") == epoch:
+                    self.retained[key] = {**row, "observer": source}
+        if rows != self.foreign_live:
+            self.foreign_live = rows
+            self.native_revision += 1
+        coverage = set(self.health["coverage"]) - {"other_observer_failed", "live_observation_unavailable"}
+        if any(s["worker_state"] == "failed" and s["proxy_epoch"] in self.live_snapshots for s in sources):
+            coverage.add("other_observer_failed")
+        if any("live_observation_unavailable" in s["coverage"] for s in sources) or (self.worker is not None and self.live_socket is None):
+            coverage.add("live_observation_unavailable")
+        self.health = {**self.health, "sources": sources, "coverage": sorted(coverage)}
 
     def _load(self):
         try:
@@ -1195,11 +1383,9 @@ class ObservationStore:
         # stale B later resurrect an entry A had already positively resolved.
         rows = [r for r in projected if r["unresolved"] and r.get("proxy_epoch") == self.epoch]
         stable = [{**r, "as_of_ms": max(r.get("observed_at_ms", 0), r.get("native_as_of_ms") or 0)} for r in rows]
-        writer = {"pid": self.pid, "start_ticks": self.process_start, "state": self.health["worker_state"]}
-        if "worker_failure" in self.health:
-            writer["failure"] = self.health["worker_failure"]
-        return {"schema": 2, "persistence": 3, "source": "proxy", "proxy_epoch": self.epoch, "writer": writer,
+        return {"schema": 2, "persistence": 3, "source": "proxy", "proxy_epoch": self.epoch, "writer": self._writer(),
                 "final": final, "streams": stable, "resolutions": list(self.foreign_resolutions.values()),
+                "acknowledgements": list(self.acknowledged_resolutions.values()),
                 "native_checkpoint": checkpoint}
 
     def _write_snapshot(self, payload):
@@ -1254,6 +1440,8 @@ class ObservationStore:
         for eid in removed - exchanges:
             self.requests.pop(eid, None)
         held_sessions = {(c.get("native_epoch"), c["session_id"]) for c in list(self.transport.values()) + list(self.retained.values())}
+        held_sessions.update((c.get("native_epoch"), c["session_id"]) for c in self.foreign_live.values()
+                             if c.get("unresolved") or c.get("relay_end_at_ms") is None)
         held_sessions.update((need.get("native_epoch"), need["session_id"]) for need in self.pending_native_needs.values())
         execution_sessions = {sid for _, sid in held_sessions}
         old_events = [key for key, event in self.native_events.items() if
@@ -1439,19 +1627,25 @@ class ObservationStore:
         for path, data in snapshots.items():
             if snapshot_owner_alive(data, alive) is not False:
                 continue
+            acknowledged = list(data.get("acknowledgements", []))
+            for row in data.get("streams", []):
+                for proof in proofs.get((row.get("exchange_id"), row.get("proxy_attempt")), []):
+                    if proof.get("requires_source_ack") is True and resolution_applies(proof, row) and proof not in acknowledged:
+                        acknowledged.append(proof)
             rows = [row for row in data.get("streams", []) if not any(resolution_applies(proof, row)
                 for proof in proofs.get((row.get("exchange_id"), row.get("proxy_attempt")), []))]
             if rows != data.get("streams", []):
                 # First durably apply every target acknowledgement while ALL
                 # proof carriers still exist. A crash between files cannot drop
                 # the only resolution before its stale source is corrected.
-                commit(path, {**data, "streams": rows})
+                commit(path, {**data, "streams": rows, "acknowledgements": acknowledged})
         remaining = {(row.get("exchange_id"), row.get("proxy_attempt")) for data in snapshots.values()
                      for row in data.get("streams", []) if row.get("unresolved")}
         for path, data in snapshots.items():
             if snapshot_owner_alive(data, alive) is not False:
                 continue
-            retained = [proof for proof in data.get("resolutions", []) if resolution_key(proof) in remaining]
+            retained = [proof for proof in data.get("resolutions", []) if resolution_key(proof) in remaining or
+                        proof.get("requires_source_ack") is True and not resolution_acknowledged(proof, snapshots.values())]
             if retained != data.get("resolutions", []):
                 commit(path, {**data, "resolutions": retained})
         return len(changed)
@@ -1537,6 +1731,11 @@ class ObservationStore:
             for seed in self.seed_files:
                 seed.close()
             self.seed_files = []
+
+
+def live_observation_address(state_dir, epoch):
+    identity = hashlib.sha256(str(Path(state_dir).resolve()).encode()).hexdigest()
+    return "\0oc-stream/" + identity[:32] + "/" + str(epoch)
 
 
 def process_is_alive(pid):
@@ -1628,6 +1827,13 @@ def resolution_applies(proof, row):
     return (proof.get("type") in ("session.step.streamed", "session.step.ended", "session.step.failed") and
             len(step) == 3 and len(attempt) == 2 and native_step_identity(proof.get("native_step")) == step and
             native_attempt_identity(proof.get("native_attempt")) == attempt)
+
+
+def resolution_acknowledged(proof, snapshots):
+    """Only the exact original authority can acknowledge a live-discovered proof."""
+    key = resolution_key(proof)
+    return bool(key and any(key[0].startswith(str(data.get("proxy_epoch")) + ":") and
+                            proof in data.get("acknowledgements", []) for data in snapshots))
 
 
 def native_step_identity(value):

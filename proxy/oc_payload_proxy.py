@@ -35,7 +35,10 @@ SO_REUSEPORT-enabled listening socket with its successor through a local Unix FD
 handoff. Keeping that socket alive preserves its accept queue even in the
 accept-EAGAIN/old-close race; two separately bound reuse-port queues do not.
 The retired process finishes every accepted stream/backoff without a deadline,
-then FIFO-flushes its independent observation epoch. No model timeout changes.
+then FIFO-flushes its independent observation epoch. Its separate content-free
+observation endpoint keeps current retry/physical facts visible through the
+successor even if enrichment blocks or dies; status never joins that reader.
+No model timeout changes.
 
 FEATURES (each independently switchable; defaults in FEATURES below, overridden by proxy/features.json):
   cache_ttl           "5m" (default since Manager-Session-064) | "1h" | "off": every cache_control block in
