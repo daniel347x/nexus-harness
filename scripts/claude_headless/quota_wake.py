@@ -119,7 +119,7 @@ class QuotaWake:
     #   id=opc@QuotaWake.control_episode,
     #   slice_labels=opc-claude-seats,
     #   kind=ast,
-    #   comment=Synchronously journals an exact alarm's operator defer/cancel and authority with its original deadline; blocks pre-admission notice tasks without cancelling reconnect or an admitted Send and returns the retained record/display/exact receipt.,
+    #   comment=Synchronously journals an exact notice's operator defer/cancel and authority with its original deadline; blocks pre-admission notice tasks without cancelling reconnect or an admitted Send and returns the retained record/display/exact receipt.,
     # ]
     def control_episode(self, episode: str, action: str, authority: str):
         """Stop this alarm, not its obligations or an already admitted Manager input.

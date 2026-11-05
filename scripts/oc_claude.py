@@ -852,7 +852,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under the seat/account quota admission; only exact pre-spawn ticket expiry may retry after UUID observation with a fresh check, while lost replies remain query-only. Announce fork/pipe warnings then observe readiness and one input, retaining Manager-fork and quota rules.,
+#   comment=Start under the seat/account weekly quota admission and existing cap; only exact pre-spawn ticket expiry may retry after UUID observation with a fresh check, while lost replies remain query-only. Announce fork/pipe warnings then observe readiness and one input, retaining Manager-fork and quota rules.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,

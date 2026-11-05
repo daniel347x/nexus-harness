@@ -37,11 +37,11 @@ QUOTA_HALT_INTERRUPT_ATTEMPTS = 3
 #   id=opc@usage_lockout,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The subscription lockout signature in one native rate_limit_info: status rejected, a usage-window rateLimitType, no overage in use or available, a reset still ahead. None for everything else, an ordinary capacity 429 included (it keeps its unbounded retry).,
+#   comment=The weekly subscription lockout signature in one native rate_limit_info: status rejected, a weekly/overage rateLimitType, no overage in use or available, a reset still ahead. None for everything else, an ordinary capacity 429 included (it keeps its unbounded retry).,
 # ]
 def usage_lockout(info, now):
     """``{'rate_limit_type', 'resets_at', 'overage_status', 'overage_disabled_reason'}`` when ``info`` says the account
-    is out of its usage window and nothing will pay for more until the reset, else None.
+    is out of its weekly usage window and nothing will pay for more until the reset, else None.
 
     Claude Code sends this ``rate_limit_event`` right before the 429 it then retries until ``resetsAt``. A capacity 429
     (an overloaded server, a short throttle) carries no rejected subscription window, so it never matches. A rejected

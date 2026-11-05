@@ -346,7 +346,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: validate required inline Purpose/Owed before writes; resolve maps and admit runtimes, then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager.,
+#   comment=`oc.sh quick`: validate required inline Purpose/Owed before writes; resolve maps and admit runtimes (Claude weekly quota and existing cap), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager.,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row."""

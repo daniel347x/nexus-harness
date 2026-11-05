@@ -2005,7 +2005,7 @@ class NativeSession:
 #   id=opc@ClaudeHost,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent native owner service with per-generation Workflowy readiness; adopts host.lock before reconstruction and publishes launch/bound receipts, then ordinary-endpoint factual readiness beside resumable forget, without semantic replay or independent process recovery.,
+#   comment=Independent native owner service with per-generation Workflowy readiness and restart/account-switch notice delivery; adopts host.lock before reconstruction and publishes launch/bound receipts, then ordinary-endpoint factual readiness beside resumable forget, without semantic replay or independent process recovery.,
 # ]
 class Host:
     # @beacon[

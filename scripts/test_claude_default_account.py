@@ -293,4 +293,3 @@ def test_cli_use_is_default_only_and_old_host_has_no_restart_fallback(tmp_path, 
 def test_credential_directory_override_cannot_escape_captured_account():
     env, removed = launch.sanitize_environment({'CLAUDE_SECURESTORAGE_CONFIG_DIR': '/wrong', 'PATH': '/usr/bin'})
     assert env == {'PATH': '/usr/bin'} and removed == ['CLAUDE_SECURESTORAGE_CONFIG_DIR']
-
