@@ -2563,10 +2563,10 @@ class Handler(BaseHTTPRequestHandler):
     #   id=opc-pane@Handler._item_stars_route,
     #   slice_labels=opc-pane,
     #   kind=ast,
-    #   comment=GET/POST /api/item-stars, GET /api/item-stars/resolve and GET /api/item-stars/note-context behind the /m origin guard, with /api/pins' envelopes: the active index plus the retained entries' notes (retainedNotes) and, additively, those noted retained entries whole (retainedNoted: the ★ list's 📝 group), one saved copy, capture by stamped ref, lossless restore/unstar and a multi-line note on an active or retained entry; resolve discovers the conversation or locates the exact key in an explicitly addressed destination reader; note-context (_item_note_context) reads the noted item and its own conversation for the Edit Note window's Refine. No cap, expiry, rate limit or confirmation.,
+    #   comment=The existing guarded item-star route and envelopes: active index retained notes saved bodies resolve and note-context. POST unstar optionally carries note:'' to clear the note in ItemStars.unstar's same locked publication; ordinary star restore unstar and note commands retain their semantics and origin checks. No second store transaction engine or per-entry list lookup.,
     # ]
     def _item_stars_route(self, path, query):
-        """☆ items: active index, one saved copy, star/unstar/note, and the read-only Show-in-conversation lookup."""
+        """☆ items: one saved copy and star/unstar/note (including atomic unstar + empty note), plus read-only lookup."""
         store = getattr(self.server, 'item_stars', None) or _item_stars
         try:
             self._claude_origin()
@@ -2624,8 +2624,10 @@ class Handler(BaseHTTPRequestHandler):
                         raise CaptureError(404, 'missing', 'that item is not in the ★ history; star it in its conversation')
                     entry, saved = store.star(args['key'], never_saved)
                     reply = {'entry': entry, 'saved': saved}
-                elif fields in ({'starred'}, {'ref', 'starred'}) and args['starred'] is False:
-                    store.unstar(args['key'])
+                elif fields in ({'starred'}, {'ref', 'starred'}, {'starred', 'note'}) and args['starred'] is False:
+                    if 'note' in fields and args['note'] != '':
+                        raise ValueError('combined unstar only takes an empty note')
+                    store.unstar(args['key'], delete_note='note' in fields)
                     reply = {'entry': None}
                 elif fields == {'note'}:
                     # An active or a retained (unstarred) entry; a key never saved needs its star first.
@@ -2634,7 +2636,7 @@ class Handler(BaseHTTPRequestHandler):
                     reply = {'entry': store.get(args['key'])[0]}
                 else:
                     raise ValueError('an item star is {key, ref, starred: true[, label]}, {key, starred: true} (restore), '
-                                     '{key, starred: false} or {key, note}')
+                                     '{key, starred: false[, note: ""]} or {key, note}')
             except ValueError as error:
                 raise ReaderError(400, 'schema', str(error)) from error
             return self._json(200, {'schemaVersion': 1, 'key': args['key'], **reply,
