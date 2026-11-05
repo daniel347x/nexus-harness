@@ -25,6 +25,8 @@ ROOT_BYTES = 16 * 1024
 ROOT_TOTAL_BYTES = 48 * 1024
 WORKFLOWY_SECONDS = 2.5
 VERIFY_PROCESS_SECONDS = 3.5
+ACTIVE_SECONDS = 30         # the active list: a loaded OpenCode answers slowly (6-7 s seen), not never; UNKNOWN past this
+INVENTORY_SECONDS = 30      # the API session listing's deadline when OpenCode's database cannot be read
 CONDUCTOR_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])-(\d{3})\b(?!\s*▸)", re.I)
 SEAT_RE = re.compile(r"^\s*(\[ap:[A-Z0-9]+\])(?:-\d{3})?\s*▸", re.I)
 MANAGER_RE = re.compile(r"^\s*Manager-Session-(\d+(?:-[a-z])?)\b", re.I)
@@ -477,11 +479,11 @@ def render_running(active, sessions, roots=None, proxy=None, notes=()):
 #   id=oc-running@run_running,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Server-wide one-line running jobs: omit identified Manager conversations only; bounded optional ownership verification, no histories or modal push.,
+#   comment=Server-wide one-line running jobs: omit identified Manager conversations only; patient reads (30 s active list; sessions from OpenCode's database, the API within 30 s as fallback) so a loaded server answers, UNKNOWN only when it does not; bounded optional ownership verification, no histories or modal push.,
 # ]
 async def run_running(no_workflowy=False, verify_programs=False):
     try:
-        active = oc_get("/api/session/active", timeout=3)
+        active = oc_get("/api/session/active", timeout=ACTIVE_SECONDS)
         if not isinstance(active, dict):
             raise ValueError("invalid active-session response")
     except Exception as error:
@@ -497,12 +499,15 @@ async def run_running(no_workflowy=False, verify_programs=False):
         return 0
     active = {**active, **{sid: {"type": token} for sid, token in claude["status"].items()}}
     result = 0
-    try:
-        sessions = oc_list("/api/session", timeout=4, deadline=time.monotonic() + 4)
-    except Exception as error:
-        sessions = []
-        notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
-        result = 2
+    from oc_view_now import db_sessions
+    sessions = db_sessions("1 = 1", ())  # OpenCode's own database, read-only: milliseconds under any load
+    if sessions is None:
+        try:
+            sessions = oc_list("/api/session", timeout=INVENTORY_SECONDS, deadline=time.monotonic() + INVENTORY_SECONDS)
+        except Exception as error:
+            sessions = []
+            notes.append(f"session inventory unavailable: {brief(error, 120)}; active SIDs retained")
+            result = 2
     sessions = sessions + claude["sessions"]
     owners = RunningOwners(sessions)
     roots = {}

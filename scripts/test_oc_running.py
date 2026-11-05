@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_client as C
 import oc_running as R
 import oc_view as V
+import oc_view_now
 from oc_view_entries import ViewEntries
 
 
@@ -268,12 +269,13 @@ class Lean(unittest.TestCase):
 
 
 class Reads(unittest.TestCase):
-    def run_mode(self, active, sessions, no_workflowy=False, inventory_error=None, verify_programs=False):
+    def run_mode(self, active, sessions, no_workflowy=False, inventory_error=None, verify_programs=False, db=None):
         buf = io.StringIO()
         with patch.object(R, "oc_get", return_value=active) as get, \
              patch.object(R, "oc_list", return_value=sessions, side_effect=inventory_error) as listing, \
              patch.object(R, "verify_running_roots", new_callable=AsyncMock, return_value=({}, [])) as roots, \
              patch.object(R, "proxy_states", return_value={}), \
+             patch.object(oc_view_now, "db_sessions", return_value=db), \
              patch.object(V, "oc_messages", side_effect=AssertionError("history forbidden")), \
              patch.object(V, "push_modal", side_effect=AssertionError("modal forbidden")), \
              contextlib.redirect_stdout(buf):
@@ -283,12 +285,20 @@ class Reads(unittest.TestCase):
     def test_all_directory_inventory_short_deadline_and_no_workflowy(self):
         code, out, get, listing, roots = self.run_mode({"c": {"type": "running"}}, [session("c", "[ap:PROG01]-001")], True)
         self.assertEqual(code, 0)
-        get.assert_called_once_with("/api/session/active", timeout=3)
+        get.assert_called_once_with("/api/session/active", timeout=R.ACTIVE_SECONDS)
         self.assertEqual(listing.call_args.args, ("/api/session",))
         self.assertNotIn("params", listing.call_args.kwargs)
         self.assertIn("deadline", listing.call_args.kwargs)
         roots.assert_not_called()
         self.assertIn("unverified", out)
+
+    def test_database_inventory_needs_no_server_listing(self):
+        code, out, _, listing, _ = self.run_mode({"c": {"type": "running"}}, [], True,
+                                                 db=[session("c", "[ap:PROG01]-001")])
+        self.assertEqual(code, 0)
+        listing.assert_not_called()
+        self.assertIn("[ap:PROG01]", out)
+        self.assertNotIn("session inventory unavailable", out)
 
     def test_zero_active_skips_everything_else(self):
         code, out, _, listing, roots = self.run_mode({}, [])
