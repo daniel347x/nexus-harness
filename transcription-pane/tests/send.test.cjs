@@ -36,6 +36,8 @@ function pane({ error, busy = false, confirm = () => true, mode = 'follow', sour
     setTimeout: () => {}, clearTimeout() {}, refreshContext: () => {},
     // No drafts.js here: the one box, as before (drafts.test.cjs covers several drafts).
     drafts: null, shownDraft: null, jobs: new Map(),
+    // The real Send closes over these two per-page sets (app.js); manual Send also consults replySends.
+    replySends: new Set(), replySendWaiters: new Set(),
   };
   // Lift the real persistence helpers too: the ordinary Send-time flush is not
   // a destructive clear, and clearSavedDraft must read the actual saved original.

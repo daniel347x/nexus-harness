@@ -332,10 +332,25 @@
     await until(()=>hd.querySelector('#sessions-list h3[data-anchor="h:folder:quick-worker"]'),'the quick worker section');
     hd.querySelector('#sessions-list h3[data-anchor="h:folder:quick-worker"]').click();
     await until(()=>hd.querySelector('#sessions-list')?.textContent.includes('[ap:SOCKQW]'),'the quick worker row');
-    const qwRow=[...hd.querySelectorAll('#sessions-list .session-open')].find(b=>b.textContent.includes('[ap:SOCKQW]'));
-    qwRow.scrollIntoView({block:'center'});await sleep(20);
+    const socketRow=()=>[...hd.querySelectorAll('#sessions-list .session-open')].find(b=>b.textContent.includes('[ap:SOCKQW]'));
+    const socketBeforeScroll=socketRow();socketBeforeScroll.scrollIntoView({block:'center'});
+    // Exercise the reported interleaving through the real sidebar painter, not a stale-node simulation.
+    api.inventory(true);
+    // A real inventory repaint may replace the row while scrolling settles. Measure the current mounted row,
+    // not the pre-scroll node, and require the handle's actual hit target on two settled observations.
+    let socketPoint=null,lastSocketPoint=null;
+    await until(()=>{
+      const current=socketRow();if(!current?.isConnected)return false;
+      const point=at(hd,current,'[ap:');
+      const hit=hd.elementFromPoint(point.x,point.y),matches=hit&&(hit===current||current.contains(hit));
+      const settled=matches&&lastSocketPoint&&Math.abs(lastSocketPoint.x-point.x)<1&&Math.abs(lastSocketPoint.y-point.y)<1;
+      lastSocketPoint=point;if(settled)socketPoint=point;return settled;
+    },'the actual socket row and visible handle settled');
     // The fourth row action leaves less name room: hit the handle's visible start, not its clipped midpoint.
-    press(hw,at(hd,qwRow,'[ap:'));
+    check('the socket-link measurement belongs to the fresh connected sidebar row after an intervening actual inventory repaint',
+      !socketBeforeScroll.isConnected&&socketRow()!==socketBeforeScroll&&socketRow()?.isConnected&&socketPoint&&
+      socketRow().contains(hd.elementFromPoint(socketPoint.x,socketPoint.y)));
+    press(hw,socketPoint);
     await until(()=>hist.root()?.handle==='[ap:SOCKQW]'&&hist.root().kind==='socket'&&!view.state.busy,'the socket root');
     check('a session row\'s socket in the sidebar: View shows a Programs root with that session active (⌂ [ap:SOCKQW] · Quick worker); the conversation untouched',
       viewOn()&&hist.root().from==='programs'&&hist.root().active===qw.executionId&&
