@@ -4,6 +4,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -134,6 +135,8 @@ def test_collector_holds_exclusive_lease_and_detects_a_late_append(tmp_path):
     checkpoint(store)
     checked = []
     def owner_finished(pid):
+        if pid != 12345:
+            return False  # separate snapshot-writer ownership census from the native writer interleaving
         checked.append(pid)
         # A second store cannot enter native reads while the collector decides.
         with (store.native_root / ".observation-readers.lock").open("a+b") as lease:
@@ -199,19 +202,29 @@ def test_lifecycle_collects_only_at_restart_boundary_and_normal_success_is_quiet
     bin_dir.mkdir()
     order = tmp_path / "order"
     (bin_dir / "python3").write_text('#!/bin/sh\nprintf "collect\\n" >> "$U2_ORDER"\nexec "$U2_PY" "$@"\n')
-    (bin_dir / "bash").write_text('#!/bin/sh\nprintf "start\\n" >> "$U2_ORDER"\nexit 0\n')
+    (bin_dir / "ss").write_text('#!/bin/sh\nexit 0\n')
     for file in bin_dir.iterdir():
         file.chmod(0o755)
     env = {**os.environ, "HOME": str(tmp_path / "home"), "XDG_STATE_HOME": str(state),
            "OC_STREAM_NATIVE_ROOT": str(store.native_root), "OC_PROXY_URL": "http://127.0.0.1:1",
+           "OC_PROXY_PORT": "29991",
            "PATH": str(bin_dir) + os.pathsep + os.environ["PATH"], "U2_ORDER": str(order), "U2_PY": sys.executable}
-    shell = root / "proxy/oc_payload_proxy.sh"
+    # Inject only process launch; execute the actual lifecycle/retention owner.
+    # No real listener/proxy, PID signal or live-port census can occur here.
+    code = tmp_path / "code"
+    code.mkdir()
+    (code / "stream_observation.py").write_bytes((root / "proxy/stream_observation.py").read_bytes())
+    source = (root / "proxy/oc_payload_proxy.sh").read_text()
+    source, count = re.subn(r"(?ms)^launch\(\) \{.*?^\}", lambda _: 'launch() {\n  printf "start\\n" >> "$U2_ORDER"\n  NEW=$$\n  return 0\n}', source)
+    assert count == 1
+    shell = code / "oc_payload_proxy.sh"
+    shell.write_text(source)
     status = subprocess.run(["/bin/bash", str(shell), "status"], env=env, capture_output=True, text=True, timeout=5)
     assert not order.exists() and path.exists() and "retention" not in status.stderr
     restarted = subprocess.run(["/bin/bash", str(shell), "restart"], env=env, capture_output=True, text=True, timeout=10)
     assert restarted.returncode == 0 and not path.exists(), restarted.stderr
     assert order.read_text().splitlines() == ["collect", "start"]
-    assert restarted.stdout == restarted.stderr == "", "normal collection adds no success line"
+    assert restarted.stderr == "" and "native retention" not in restarted.stdout, "only the lifecycle's one path line, no collection success line"
     # Genuine eligibility uncertainty is one fixed-code line, never a refusal or
     # a leaked header/error/body, and still reaches the same lifecycle start.
     bad = finished_epoch(store, at=at, pid=child.pid)

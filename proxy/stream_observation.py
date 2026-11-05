@@ -20,6 +20,7 @@ import threading
 import time
 import uuid
 import zlib
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,6 +34,8 @@ NATIVE_TYPES = {"session.step." + t for t in ("started", "streamed", "ended", "f
     "session.tool.input.started", "session.tool.called", "session.tool.success", "session.tool.failed",
     "session.reasoning.started", "session.reasoning.ended", "session.text.ended", "session.retry.scheduled",
 } | EXECUTION_ENDS
+NATIVE_COVERAGE_CODES = {"native_writer_error", "native_subscriber_error", "native_subscriber_ended",
+    "native_session_identity_unavailable", "native_event_gap", "native_observer_error"}
 FINGERPRINT = "sha256-python-json-sort-keys-utf8-v1"
 # Retention is lifecycle-only. Protect both UTC dates spanning the evidence night
 # permanently in this unit; its evidence adjudication/release is not U2's job.
@@ -378,7 +381,7 @@ class RelayWitness:
 #   id=opc-stream@ObservationStore,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Off-path observation checkpoints file-scoped qualifications and needed witnesses; failed workers discard offers and expose only type/location/clock while relay cells stay independent; restart retention preserves active and protected evidence.,
+#   comment=Independent serving epochs checkpoint their own rows and native witnesses; off-path snapshot unions carry positive foreign resolutions without stale adoption; failed workers stop feeds and lifecycle retention preserves active evidence.,
 # ]
 class ObservationStore:
     """Authoritative transport plus separately published semantic/native projection.
@@ -395,17 +398,24 @@ class ObservationStore:
     filter. File anomalies qualify their generation, never unrelated work; lost
     evidence remains qualified after its source disappears. Native-file retention
     belongs only to the immediately-before-restart lifecycle, not this worker.
-    A shared reader lease excludes collection while a store may consume native
-    files. It does not serialize checkpoint writers or implement warm handoff.
+    Each serving epoch owns one atomic snapshot, never another epoch's rows.
+    Birth-time immutable checkpoint descriptors seed independent cursors only
+    where their exact needed-key certificates carry the matching witnesses;
+    later foreign snapshots can rewind, never advance, a consumer's cursors.
+    Short snapshot I/O transactions give coherent foreign reads/resolution acks,
+    not a lifetime handoff lock. Native read/checkpoint cycles exclude cleanup.
     """
     def __init__(self, state_dir, usage_dir=None, native_root=None, *, clock=None, proxy_hash=None):
         self.state_dir = Path(state_dir)
         self.usage_dir = Path(usage_dir) if usage_dir else self.state_dir.parent / "opencode-companion"
         self.native_root = Path(native_root or os.environ.get("OC_STREAM_NATIVE_ROOT", self.usage_dir / "stream-native"))
-        self.persist_path = self.state_dir / "stream-unresolved.json"
         self.clock = clock or (lambda: int(time.time() * 1000))
         self.epoch = str(uuid.uuid4())
         self.pid = os.getpid()
+        self.process_start = process_start_ticks(self.pid)
+        self.epoch_dir = self.state_dir / "stream-epochs"
+        self.legacy_path = self.state_dir / "stream-unresolved.json"
+        self.persist_path = self.epoch_dir / (self.epoch + ".json")
         self.proxy_hash = proxy_hash
         self.exchange_sequence = itertools.count(1)
         self.sequence = itertools.count(1)
@@ -430,7 +440,31 @@ class ObservationStore:
         self.attempt_cache = []
         self.native_index = {}
         self.execution_ends = {}
+        self.execution_witnesses = {}
         self.checkpoint_version = None
+        self.committed_checkpoint = None
+        self.write_sequence = 0
+        self.epoch_snapshots = {}
+        self.snapshot_stamps = {}
+        self.foreign_resolutions = {}
+        self.settled = {}
+        self.pending_native_needs = {}
+        self.native_obligations = set()
+        # main constructs the store only AFTER a successful listener bind and
+        # BEFORE serving. Open, but do not parse/read, an immutable predecessor
+        # inode now. A's later EOF must not become B's initial cursor after B has
+        # already forwarded the very exchange whose closed witnesses A omitted.
+        self.seed_files = []
+        self.seed_error = False
+        try:
+            paths = self._snapshot_paths()
+            for path in paths:
+                try:
+                    self.seed_files.append(path.open("rb"))
+                except FileNotFoundError:
+                    continue
+        except OSError:
+            self.seed_error = True
 
     def start(self):
         if self.worker is None:
@@ -440,9 +474,21 @@ class ObservationStore:
         return self
 
     def stop(self):
-        """Retire only this observer; relay threads never call or join this method."""
-        self.stop_event.set()
-        self.offer("stop", None)
+        """Queue one FIFO stop after prior offers; never join or control a relay."""
+        if not self.stop_event.is_set():
+            self.stop_event.set()
+            self.offer("stop", None)
+
+    def finish(self):
+        """Process retirement only, AFTER all accepted relays drain; no join cutoff."""
+        self.stop()
+        if self.worker is not None:
+            self.worker.join()
+        if self.health["worker_state"] == "failed":
+            self._persist_failed(final=True)
+        for seed in self.seed_files:
+            seed.close()
+        self.seed_files = []
 
     def offer(self, kind, value):
         # This is an observation hand-off, not admission/backpressure. A dead
@@ -523,6 +569,7 @@ class ObservationStore:
         auxiliary = cell["kind"] in ("title", "generate", "compaction")
         ended = cell["relay_end_at_ms"] is not None
         resolved_by = "auxiliary_relay_end" if auxiliary and ended else extra.get("resolved_by")
+        resolved_by = resolved_by or self.settled.get((cell["exchange_id"], cell["proxy_attempt"]))
         if not responses_route(cell["route"], cell["path"]):
             coverage.add("outside_route_coverage")
             if ended:
@@ -749,13 +796,16 @@ class ObservationStore:
             self.attempt_cache = self._native_attempts()
             self.native_index = {}
             self.execution_ends = {}
+            self.execution_witnesses = {}
             for a in self.attempt_cache:
                 for field, value in a["witnesses"]:
                     self.native_index.setdefault((*a["identity"][:2], field, value), []).append(a)
             for e in self.native_events.values():
                 if e["type"] in EXECUTION_ENDS:
                     for identity in ((e["native_epoch"], e["session_id"]), (None, e["session_id"])):
-                        self.execution_ends[identity] = max(self.execution_ends.get(identity, 0), e.get("created", 0))
+                        if e.get("created", 0) >= self.execution_ends.get(identity, 0):
+                            self.execution_ends[identity] = e.get("created", 0)
+                            self.execution_witnesses[identity] = e
         attempts = self.attempt_cache
         for key in self.dirty:
             if key in self.parsers:
@@ -822,10 +872,14 @@ class ObservationStore:
                 resolved = "native_execution_end"
             if cell["relay_end_at_ms"] is not None and cell["kind"] in ("title", "generate", "compaction"):
                 resolved = "auxiliary_relay_end"
+            if resolved:
+                self.settled[key] = resolved
             result[key] = {"semantic": sem, **native, "coverage": sorted(set(coverage)), "resolved_by": resolved}
         # Resolution (c) is session-only across native epochs, never a step/phase join.
         for key, row in list(self.retained.items()):
-            ended = self.execution_ends.get((None, row["session_id"]), 0) > row["started_at_ms"]
+            execution = self.execution_witnesses.get((None, row["session_id"]), {})
+            execution = execution if execution.get("created", 0) > row["started_at_ms"] else None
+            returned = None
             bound = row.get("native_step")
             attempt = row.get("native_attempt")
             if bound and attempt:
@@ -836,76 +890,262 @@ class ObservationStore:
                     self.retained[key] = {**row, "coverage": sorted(set(row.get("coverage", [])) | set(qualifications) |
                         {"native_binding_coverage_gap"}), "provider_phase": "unknown", "step_phase": "unknown",
                         "tools": {**(row.get("tools") or {}), "phase": "unknown"}}
-                ended |= any(e["type"] in ("session.step.streamed", "session.step.ended", "session.step.failed")
-                             for a in matching if not qualifications
-                             for e in a["events"])
-            if ended:
+                returned = next((e for a in matching if not qualifications for e in a["events"]
+                    if e["type"] in ("session.step.streamed", "session.step.ended", "session.step.failed")), None)
+            if execution or returned:
+                witness = execution or returned
+                proof = {"exchange_id": key[0], "proxy_attempt": key[1],
+                    "resolved_by": "native_execution_end" if execution else "native_provider_return",
+                    "native_epoch": witness["native_epoch"], "plugin_generation": witness["plugin_generation"],
+                    "event_id": witness["event_id"], "session_id": witness["session_id"], "type": witness["type"]}
+                proof.update((name, witness[name]) for name in ("created", "observed_at_ms") if name in witness)
+                if returned and not execution:
+                    proof["native_step"] = native_step_identity(row["native_step"])
+                    proof["native_attempt"] = native_attempt_identity(row["native_attempt"])
+                self.foreign_resolutions[key] = proof
                 self.retained.pop(key, None)
         self.enrichment = result
         self.dirty.clear()
         self.reduced_native_revision = self.native_revision
 
+    def _snapshot_paths(self):
+        paths = list(self.epoch_dir.glob("*.json"))
+        if self.legacy_path.exists():
+            paths.append(self.legacy_path)
+        return paths
+
+    @contextmanager
+    def _state_transaction(self, *, exclusive=False):
+        """Short I/O transaction only: never held for a stream, drain or native scan."""
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        with (self.state_dir / "stream-snapshots.lock").open("a+b") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            yield
+
+    def _merge_checkpoint_facts(self, checkpoint):
+        if not checkpoint or checkpoint.get("root") != str(self.native_root):
+            return
+        if checkpoint.get("version") == 1 and set(checkpoint.get("coverage", [])) & {"native_file_gap", "native_file_invalid"}:
+            return  # unscoped legacy facts need our own qualified full read
+        for fact in checkpoint.get("events", []):
+            if (fact.get("native_epoch"), fact.get("event_id")) not in self.native_events:
+                self.native_fact(fact)
+        for epoch, generation, observed in checkpoint.get("generations", []):
+            if not scalar_id(epoch) or not scalar_id(generation) or not isinstance(observed, dict):
+                raise ValueError("native_generation")
+            state = self.native_generations.setdefault((epoch, generation), {"state": "observing", "coverage": [], "as_of_ms": None})
+            merged = {"state": "retired" if "retired" in (state.get("state"), observed.get("state")) else "observing",
+                "coverage": sorted((set(state.get("coverage", [])) | set(observed.get("coverage", []))) & NATIVE_COVERAGE_CODES),
+                "as_of_ms": max(state.get("as_of_ms") or 0, number(observed.get("as_of_ms")) or 0) or None}
+            if state.get("evidence_gap") or observed.get("evidence_gap"):
+                merged["evidence_gap"] = True
+            if merged != state:
+                self.native_generations[(epoch, generation)] = merged
+                self.native_revision += 1
+        # Import qualifications with witnesses, but never the foreign cursor.
+        # Otherwise a foreign gapped return could resolve queued local work in
+        # the interval before this consumer's next native tail.
+        for item in checkpoint.get("files", []):
+            relative = Path(item.get("path", ""))
+            if len(relative.parts) == 2 and set(item.get("coverage", [])) & {"native_file_gap", "native_file_invalid"}:
+                state = self.native_generations.setdefault((relative.parent.name, relative.stem),
+                    {"state": "observing", "coverage": [], "as_of_ms": None})
+                if not state.get("evidence_gap"):
+                    state["evidence_gap"] = True
+                    self.native_revision += 1
+
+    def _restore_checkpoint(self, snapshots):
+        """Choose birth cursors by exact obligation coverage, never newest-file/mtime guesses.
+
+        For each needed exchange, a candidate must retain its witnesses at that
+        cursor. Take its furthest certified cursor, then the minimum across ALL
+        obligations. An unrelated epoch's advanced EOF cannot donate a skip.
+        Older dead authorities do not force rereads once a newer consumer has
+        durably carried their exact needs/witnesses forward.
+        """
+        candidates = []
+        for data in snapshots:
+            checkpoint = data.get("native_checkpoint")
+            files = checkpoint_files(checkpoint, self.native_root)
+            if files is not None:
+                self._merge_checkpoint_facts(checkpoint)
+                candidates.append((checkpoint, files, {key for need in checkpoint.get("needs", []) if (key := need_key(need))}))
+        paths = {path for _, files, _ in candidates for path in files}
+        needs = {(r["exchange_id"], r["proxy_attempt"]) for r in self.retained.values()} | set(self.pending_native_needs)
+        certified = list(candidates)
+        # Current foreign witnesses can make an older suffix sufficient, but
+        # cannot move the birth frontier forward after local forwarding began.
+        for data in self.epoch_snapshots.values():
+            checkpoint = data.get("native_checkpoint", {})
+            cursors = checkpoint_files(checkpoint, self.native_root)
+            if cursors is not None and checkpoint.get("version") == 3:
+                certified.append((checkpoint, cursors, {key for need in checkpoint.get("needs", []) if (key := need_key(need))}))
+        files = {}
+        for path in paths:
+            available = [cursor for _, cursors, _ in candidates if (cursor := cursors.get(path))]
+            cursor = dict(max(available, key=lambda c: c["offset"]))
+            cursor["coverage"] = sorted({code for c in available for code in c["coverage"]})
+            if len({c["identity"] for c in available}) > 1:
+                cursor.update(offset=0, seq=0)
+                cursor["coverage"] = sorted(set(cursor["coverage"]) | {"native_file_replaced"})
+                state = self.native_generations.setdefault((path.parent.name, path.stem), {"state": "observing", "coverage": [], "as_of_ms": None})
+                state["evidence_gap"] = True
+            for key in needs:
+                covered = [cursors.get(path) for checkpoint, cursors, obligations in certified if checkpoint["version"] == 3 and key in obligations]
+                source = max((c for c in covered if c), key=lambda c: c["offset"], default=None)
+                limit = source["offset"] if source and source["identity"] == cursor["identity"] else 0
+                if cursor["offset"] > limit:
+                    cursor.update(offset=limit, seq=source["seq"] if limit else 0)
+            files[path] = cursor
+        self.native_files = files
+        for path in list(files):
+            if not path.exists():
+                self._forget_native_file(path)
+        self.health = {**self.health, "native_state": "observed" if self.native_generations else "unavailable"}
+        self.native_revision += 1
+        self.checkpoint_version = max((checkpoint["version"] for checkpoint, _, _ in candidates), default=None)
+        self.native_obligations = needs
+
+    def _rewind_new_needs(self, sources):
+        """New foreign obligations may recover an older suffix; never inherit a later cursor."""
+        for key, data in sources.items():
+            if key in self.native_obligations:
+                continue
+            checkpoint = data.get("native_checkpoint", {})
+            certified = checkpoint.get("version") == 3 and any(need_key(need) == key for need in checkpoint.get("needs", []))
+            files = checkpoint_files(checkpoint, self.native_root) if certified else None
+            for path, cursor in self.native_files.items():
+                prior = files.get(path) if files is not None else None
+                limit = prior["offset"] if prior and prior["identity"] == cursor["identity"] else 0
+                if cursor["offset"] > limit:
+                    self.native_files[path] = {**cursor, "offset": limit, "seq": prior["seq"] if limit else 0}
+                    self.native_revision += 1
+
+    # @beacon[
+    #   id=opc-stream@sync_epochs,
+    #   slice_labels=opc-basic,
+    #   kind=ast,
+    #   comment=Off-path coherent snapshot union reads original epoch authorities and positive exact-key resolutions; foreign rows are never re-owned and foreign native cursors never advance this consumer.,
+    # ]
+    def _sync_epochs(self):
+        unavailable = False
+        with self._state_transaction():
+            paths = set(self._snapshot_paths())
+            for path in paths:
+                if path == self.persist_path and self.last_persisted is not None:
+                    continue  # our in-memory owner already has this complete snapshot
+                try:
+                    stat = path.stat()
+                    stamp = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                    if stamp != self.snapshot_stamps.get(path):
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                        if not isinstance(data, dict) or data.get("schema") != 2:
+                            raise ValueError("snapshot_schema")
+                        if path == self.persist_path and data.get("persistence") == 3:
+                            continue
+                        self.epoch_snapshots[path] = data
+                        self.snapshot_stamps[path] = stamp
+                        self._merge_checkpoint_facts(data.get("native_checkpoint"))
+                except (OSError, ValueError, TypeError, AttributeError, KeyError):
+                    unavailable = True
+            if set(self.epoch_snapshots) - paths:
+                # No lifecycle code deletes a snapshot authority: compaction
+                # leaves a valid empty authority. Unexpected disappearance is
+                # unavailable evidence, never a resolution inferred from age.
+                unavailable = True
+            rows, sources, pending = {}, {}, {}
+            candidates = {key: [proof] for key, proof in self.foreign_resolutions.items()}
+            other_failed = False
+            for data in self.epoch_snapshots.values():
+                owner = data.get("writer", {})
+                continuous = (owner.get("state") == "observing" and not data.get("final") and
+                              snapshot_owner_alive(data) is True)
+                other_failed |= owner.get("state") == "failed" and not data.get("final") and snapshot_owner_alive(data) is True
+                if not data.get("final") and snapshot_owner_alive(data) is True:
+                    for need in data.get("native_checkpoint", {}).get("needs", []):
+                        key = need_key(need)
+                        if key and need.get("pending") is True and key[0].startswith(str(data.get("proxy_epoch")) + ":"):
+                            pending[key] = {"exchange_id": key[0], "proxy_attempt": key[1], "native_epoch": need.get("native_epoch"),
+                                "session_id": need["session_id"], "pending": True}
+                            sources[key] = data
+                for proof in data.get("resolutions", []):
+                    key = resolution_key(proof)
+                    if key:
+                        candidates.setdefault(key, []).append(proof)
+                for original in data.get("streams", []):
+                    path = original.get("path", "" if original.get("semantic", {}).get("coverage") == "outside_route_coverage" else "/openai/v1/responses")
+                    if not responses_route(original.get("route"), path):
+                        continue
+                    if not original.get("unresolved") or not scalar_id(original.get("exchange_id")) or type(original.get("proxy_attempt")) is not int:
+                        continue
+                    # Format 3 never adopts somebody else's original streams.
+                    if data.get("persistence") == 3 and original.get("proxy_epoch") != data.get("proxy_epoch"):
+                        unavailable = True
+                        continue
+                    key = (original["exchange_id"], original["proxy_attempt"])
+                    qualification = {"proxy_other_epoch"} if continuous else {"proxy_restart", "native_generation_gap"}
+                    if owner.get("state") == "failed":
+                        qualification.add("observer_worker_error")
+                    row = {**original, "coverage": sorted(set(original.get("coverage", [])) | qualification)}
+                    if not continuous:
+                        row.update(provider_phase="unknown", step_phase="unknown")
+                    rows[key] = row
+                    sources[key] = data
+            # Pruning a proof and reading its target's acknowledgement cannot
+            # straddle another reader's snapshot union: all writes take EX and
+            # this entire read takes SH on the same SHORT transaction lease.
+            self.foreign_resolutions = {key: proof for key, proof in self.foreign_resolutions.items() if key in rows}
+            proofs = {}
+            for key, choices in candidates.items():
+                target = rows.get(key)
+                if key in self.transport:
+                    target = {**self.transport[key], **self.enrichment.get(key, {})}
+                proof = next((proof for proof in choices if target is not None and resolution_applies(proof, target)), None)
+                if proof is not None:
+                    proofs[key] = proof
+            for key, proof in proofs.items():
+                if key in self.transport:
+                    self.settled[key] = proof["resolved_by"]
+            retained = {key: row for key, row in rows.items() if key not in proofs and key not in self.transport}
+            self.pending_native_needs = {key: need for key, need in pending.items() if key not in proofs}
+            self._rewind_new_needs({key: data for key, data in sources.items() if key in retained or key in self.pending_native_needs})
+            if retained != self.retained:
+                self.retained = retained
+                self.native_revision += 1
+        coverage = set(self.health["coverage"]) - {"epoch_snapshot_unavailable", "other_observer_failed"}
+        if unavailable:
+            coverage.add("epoch_snapshot_unavailable")
+        if other_failed:
+            coverage.add("other_observer_failed")
+        self.health = {**self.health, "coverage": sorted(coverage)}
+
     def _load(self):
         try:
-            data = json.loads(self.persist_path.read_text(encoding="utf-8"))
-            if data.get("schema") != 2:
-                raise ValueError("schema")
-            for row in data.get("streams", []):
-                # Pre-activation snapshots had no path. Keep a possible Responses
-                # ending conservatively, but never retain a known outside-route row.
-                path = row.get("path", "" if row.get("semantic", {}).get("coverage") == "outside_route_coverage" else "/openai/v1/responses")
-                if not responses_route(row.get("route"), path):
-                    continue
-                if row.get("unresolved") and row.get("exchange_id") and row.get("proxy_attempt"):
-                    self.retained[(row["exchange_id"], row["proxy_attempt"])] = {
-                        **row, "provider_phase": "unknown", "step_phase": "unknown",
-                        "coverage": sorted(set(row.get("coverage", [])) | {"proxy_restart", "native_generation_gap"})}
-            checkpoint = data.get("native_checkpoint")
-            if (checkpoint and checkpoint.get("version") in (1, 2) and checkpoint.get("root") == str(self.native_root) and
-                    not (checkpoint["version"] == 1 and set(checkpoint.get("coverage", [])) & {"native_file_gap", "native_file_invalid"})):
-                # Validate all cursors before installing any: a corrupt checkpoint gets
-                # the existing qualified full-read fallback, never a partial skip.
-                files = {}
-                for item in checkpoint["files"]:
-                    relative = Path(item["path"])
-                    if relative.is_absolute() or len(relative.parts) != 2 or ".." in relative.parts:
-                        raise ValueError("native_cursor_path")
-                    if (not all(isinstance(item[k], int) and item[k] >= 0 for k in ("offset", "seq", "mtime_ns")) or
-                            len(item["identity"]) != 2 or not all(isinstance(v, int) for v in item["identity"])):
-                        raise ValueError("native_cursor")
-                    files[self.native_root / relative] = {k: item[k] for k in ("offset", "seq", "mtime_ns")}
-                    files[self.native_root / relative]["identity"] = tuple(item["identity"])
-                    files[self.native_root / relative]["coverage"] = [code for code in item.get("coverage", [])
-                        if code in ("native_file_gap", "native_file_invalid")]
-                for fact in checkpoint["events"]:
-                    self.native_fact(fact)  # the same scalar boundary as newly read facts
-                for epoch, generation, state in checkpoint["generations"]:
-                    self.native_generations[(epoch, generation)] = state
-                self.native_files = files
-                for path in list(files):
-                    if not path.exists():
-                        self._forget_native_file(path)
-                self.health = {**self.health, "native_state": "observed" if self.native_generations else "unavailable"}
-                self.native_revision += 1
-                self.checkpoint_version = checkpoint["version"]
-            self.health = {**self.health, "persistence_state": "retained"}
-            # Restart uncertainty belongs to retained rows above. An otherwise
-            # healthy new store/session must not print a permanent success warning.
-        except FileNotFoundError:
-            self.health = {**self.health, "persistence_state": "new"}
+            if self.seed_error:
+                raise OSError("snapshot_seed")
+            snapshots = []
+            for seed in self.seed_files:
+                data = json.load(seed)
+                if not isinstance(data, dict) or data.get("schema") != 2:
+                    raise ValueError("schema")
+                snapshots.append(data)
+            self._sync_epochs()
+            self._restore_checkpoint(snapshots)
+            self.health = {**self.health, "persistence_state": "retained" if self.epoch_snapshots else "new"}
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
             self.health = {**self.health, "persistence_state": "unavailable"}
             self._health_error("persistence_read_error")
+        finally:
+            for seed in self.seed_files:
+                seed.close()
+            self.seed_files = []
 
-    def _persist(self):
-        # Cursors never get ahead of reduction in the same atomic checkpoint.
-        self._reduce()
-        projected = self.snapshot()["streams"]
-        rows = [r for r in projected if r["unresolved"]]
-        # Persist the last fact clock, not a fresh display clock or an invented current native phase.
-        stable = [{**r, "as_of_ms": max(r.get("observed_at_ms", 0), r.get("native_as_of_ms") or 0)} for r in rows]
+    def _checkpoint(self, projected):
         needed = [r for r in projected if r["unresolved"] or r.get("relay_end_at_ms") is None]
         sessions = {r["session_id"] for r in needed}
+        native_sessions = {(r.get("native_epoch"), r["session_id"]) for r in needed}
+        native_sessions.update((need.get("native_epoch"), need["session_id"]) for need in self.pending_native_needs.values())
+        sessions.update(need["session_id"] for need in self.pending_native_needs.values())
         starts = {(r["native_step"]["native_epoch"], r["native_step"]["session_id"], r["native_step"]["assistant_message_id"],
                    r["native_attempt"]["start_event_id"]) for r in needed if r.get("native_step") and r.get("native_attempt")}
         witnesses = {(r.get("native_epoch"), r["session_id"], field, value) for r in needed
@@ -916,33 +1156,72 @@ class ObservationStore:
             epoch, session, _ = attempt["identity"]
             open_step = (not attempt["types"] & {"session.step.ended", "session.step.failed"} and
                          self.execution_ends.get((None, session), 0) <= attempt["start"].get("created", 0))
-            if (open_step or (*attempt["identity"], attempt["start"]["event_id"]) in starts or
+            if (open_step or (epoch, session) in native_sessions or (*attempt["identity"], attempt["start"]["event_id"]) in starts or
                     any((epoch, session, field, value) in witnesses for field, value in attempt["witnesses"])):
                 for event in attempt["events"]:
                     events[(event["native_epoch"], event["event_id"])] = event
         for key, event in self.native_events.items():
-            if event["type"] in EXECUTION_ENDS and event["session_id"] in sessions:
+            if ((event["native_epoch"], event["session_id"]) in native_sessions or (None, event["session_id"]) in native_sessions or
+                    event["type"] in EXECUTION_ENDS and event["session_id"] in sessions):
                 events[key] = event
         generations = {(path.parent.name, path.stem) for path in self.native_files}
         generations.update((event["native_epoch"], event["plugin_generation"]) for event in events.values())
         generations.update((r.get("native_epoch"), r.get("plugin_generation")) for r in needed)
-        checkpoint = {"version": 2, "root": str(self.native_root),
+        needs = {(r["exchange_id"], r["proxy_attempt"]): {"exchange_id": r["exchange_id"], "proxy_attempt": r["proxy_attempt"],
+                 "native_epoch": r.get("native_epoch"), "session_id": r["session_id"], "pending": r.get("relay_end_at_ms") is None} for r in needed}
+        needs.update(self.pending_native_needs)
+        self.native_obligations = set(needs)
+        return {"version": 3, "root": str(self.native_root), "needs": list(needs.values()),
                        "files": [{"path": str(path.relative_to(self.native_root)), **cursor}
                                  for path, cursor in self.native_files.items() if cursor["identity"] is not None and "mtime_ns" in cursor],
                        "events": list(events.values()),
                        "generations": [[*key, state] for key, state in self.native_generations.items() if key in generations]}
-        text = json.dumps({"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "streams": stable,
-                           "native_checkpoint": checkpoint}, sort_keys=True)
-        if text == self.last_persisted:
+
+    def _snapshot_payload(self, projected, checkpoint, *, final=False):
+        # Only original transport rows belong to this writer. Foreign rows stay
+        # with their authority; copying them into B's stream set would let a
+        # stale B later resurrect an entry A had already positively resolved.
+        rows = [r for r in projected if r["unresolved"] and r.get("proxy_epoch") == self.epoch]
+        stable = [{**r, "as_of_ms": max(r.get("observed_at_ms", 0), r.get("native_as_of_ms") or 0)} for r in rows]
+        writer = {"pid": self.pid, "start_ticks": self.process_start, "state": self.health["worker_state"]}
+        if "worker_failure" in self.health:
+            writer["failure"] = self.health["worker_failure"]
+        return {"schema": 2, "persistence": 3, "source": "proxy", "proxy_epoch": self.epoch, "writer": writer,
+                "final": final, "streams": stable, "resolutions": list(self.foreign_resolutions.values()),
+                "native_checkpoint": checkpoint}
+
+    def _write_snapshot(self, payload):
+        """One epoch-unique atomic/fsynced write, under a short snapshot transaction."""
+        stable = json.dumps(payload, sort_keys=True)
+        if stable == self.last_persisted:
             return
+        temp = self.persist_path.with_suffix(".tmp")
         try:
-            self.state_dir.mkdir(parents=True, exist_ok=True)
-            temp = self.persist_path.with_suffix(".tmp")
-            temp.write_text(text, encoding="utf-8")
-            temp.replace(self.persist_path)
-            self.last_persisted = text
+            with self._state_transaction(exclusive=True):
+                self.epoch_dir.mkdir(parents=True, exist_ok=True)
+                self.write_sequence += 1
+                text = json.dumps({**payload, "write_seq": self.write_sequence}, sort_keys=True)
+                atomic_snapshot_write(self.persist_path, temp, text)
+            self.last_persisted = stable
+            self.committed_checkpoint = payload["native_checkpoint"]
             self.health = {**self.health, "persistence_state": "written"}
         except OSError:
+            self.health = {**self.health, "persistence_state": "unavailable"}
+            self._health_error("persistence_writer_error")
+
+    def _persist(self, *, final=False):
+        # Cursors never get ahead of reduction in the same atomic checkpoint.
+        self._reduce()
+        projected = self.snapshot()["streams"]
+        self._write_snapshot(self._snapshot_payload(projected, self._checkpoint(projected), final=final))
+
+    def _persist_failed(self, *, final=False):
+        """Keep physical endings without retrying a dead parser/reducer or saving uncommitted cursors."""
+        checkpoint = self.committed_checkpoint or {"version": 3, "root": str(self.native_root),
+            "files": [], "events": [], "generations": [], "needs": []}
+        try:
+            self._write_snapshot(self._snapshot_payload(self.snapshot()["streams"], checkpoint, final=final))
+        except Exception:
             self.health = {**self.health, "persistence_state": "unavailable"}
             self._health_error("persistence_writer_error")
 
@@ -957,11 +1236,13 @@ class ObservationStore:
                 self.parsers.pop(key, None)
                 self.semantic.pop(key, None)
                 self.response_headers.pop(key, None)
+                self.settled.pop(key, None)
                 removed.add(key[0])
         exchanges = {k[0] for k in self.transport}
         for eid in removed - exchanges:
             self.requests.pop(eid, None)
         held_sessions = {(c.get("native_epoch"), c["session_id"]) for c in list(self.transport.values()) + list(self.retained.values())}
+        held_sessions.update((need.get("native_epoch"), need["session_id"]) for need in self.pending_native_needs.values())
         execution_sessions = {sid for _, sid in held_sessions}
         old_events = [key for key, event in self.native_events.items() if
                        (event["native_epoch"], event["session_id"]) not in held_sessions and
@@ -977,40 +1258,35 @@ class ObservationStore:
     #   id=opc-stream@collect_before_restart,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Lifecycle-only seven-day collection requires dead native owners a durable EOF checkpoint and no proxy reader; preserves the evidence-night epochs and never changes unresolved facts or work.,
+    #   comment=Lifecycle-only collection compacts positively resolved dead snapshots and clears seven-day finished native epochs only with consuming checkpoints and exclusive read exclusion; active and evidence-night data stay intact.,
     # ]
     def collect_before_restart(self, *, proxy_pids=(), process_alive=None):
         """Collect finished epochs, not generations, immediately before a proxy restart.
 
-        The lifecycle calls this before replacing proxy.pid. Legacy proxies have
-        no reader lease, so that exact PID check also protects the first warm
-        handoff. Future/draining stores hold the shared root lease. Unproved
-        eligibility keeps evidence and reports fixed scalar codes, never blocks
-        a restart. No native scan/reduction or checkpoint rewrite happens here.
+        The lifecycle calls this before launching the replacement. Legacy/unknown
+        readers keep all evidence. Known epoch readers exclude collection during
+        native/checkpoint cycles; every consuming live epoch must have a matching
+        durable EOF. Dead snapshot compaction applies positive exact-key proofs,
+        never age. Unproved eligibility keeps evidence and never blocks restart.
         """
         alive = process_alive or process_is_alive
         result = {"deleted_epochs": 0, "deleted_files": 0, "deleted_bytes": 0,
-                  "kept_epochs": 0, "active_reader": False, "warnings": []}
+                  "kept_epochs": 0, "active_reader": False, "compacted_snapshots": 0, "warnings": []}
         warnings = set()
         lease = None
         try:
             pids = list(proxy_pids)
-            try:
-                pid = int((self.state_dir / "proxy.pid").read_text().strip())
-                if pid <= 0:
-                    raise ValueError("proxy_pid")
-                pids.append(pid)
-            except FileNotFoundError:
-                pass
-            except (OSError, ValueError):
-                warnings.add("native_retention_proxy_identity_unavailable")
-                return result
-            for pid in pids:
-                state = alive(pid)
-                if state is not False:
-                    result["active_reader"] = True
-                    if state is None:
-                        warnings.add("native_retention_proxy_identity_unavailable")
+            for name in ("proxy.pid", "proxy.draining.pid"):
+                try:
+                    for line in (self.state_dir / name).read_text().splitlines():
+                        pid = int(line)
+                        if pid <= 0:
+                            raise ValueError("proxy_pid")
+                        pids.append(pid)
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError):
+                    warnings.add("native_retention_proxy_identity_unavailable")
                     return result
             if not self.native_root.exists():
                 return result
@@ -1020,7 +1296,32 @@ class ObservationStore:
             except BlockingIOError:
                 result["active_reader"] = True
                 return result
-            self._load()
+            # Keep snapshot reads, proof application and dead-owner compaction
+            # coherent with all active writers' short I/O transactions.
+            with self._state_transaction(exclusive=True):
+                snapshots = {}
+                for path in self._snapshot_paths():
+                    try:
+                        data = json.loads(path.read_text(encoding="utf-8"))
+                        if not isinstance(data, dict) or data.get("schema") != 2:
+                            raise ValueError("snapshot_schema")
+                        snapshots[path] = data
+                    except (OSError, ValueError, TypeError):
+                        warnings.add("native_retention_checkpoint_incomplete")
+                        return result
+                for pid in set(pids):
+                    state = alive(pid)
+                    if state is not False and not any(data.get("persistence") == 3 and
+                            data.get("writer", {}).get("pid") == pid and snapshot_owner_alive(data, alive) is True
+                            for data in snapshots.values()):
+                        result["active_reader"] = True
+                        if state is None:
+                            warnings.add("native_retention_proxy_identity_unavailable")
+                        return result
+                result["compacted_snapshots"] = self._compact_dead_snapshots(snapshots, alive)
+                consumers = [data for data in snapshots.values() if data.get("persistence") == 3 and
+                    not data.get("final") and snapshot_owner_alive(data, alive) is not False]
+                durable = list(snapshots.values())
             cutoff_ns = (self.clock() - NATIVE_RETENTION_DAYS * 24 * 3600_000) * 1_000_000
             for directory in self.native_root.iterdir():
                 if not uuid_id(directory.name):
@@ -1067,15 +1368,19 @@ class ObservationStore:
                             warnings.add("native_retention_native_identity_unavailable")
                         continue
                     # Collection must not discard native bytes the off-path
-                    # observer has not durably reduced. Needed witnesses and all
-                    # unresolved endings stay in the untouched atomic checkpoint.
-                    if self.checkpoint_version != 2 or any(
-                            not cursor_matches(self.native_files.get(path), stat) for path, stat in stats.items()):
+                    # observer has not durably reduced. Every live consumer has
+                    # its own cursor/witness bundle; no inherited latest cursor
+                    # or restart-began claim can substitute for that evidence.
+                    if not durable or any(not any(cursor_matches(snapshot_cursor(data, self.native_root, path), stat)
+                            for data in durable) or any(not cursor_matches(snapshot_cursor(data, self.native_root, path), stat)
+                            for data in consumers) for path, stat in stats.items()):
                         warnings.add("native_retention_checkpoint_incomplete")
                         result["kept_epochs"] += 1
                         continue
+                    current = {path: path.stat() for path in paths}
                     if set(directory.iterdir()) != set(paths) or any(
-                            not cursor_matches(self.native_files.get(path), path.stat()) for path in paths):
+                            (current[path].st_dev, current[path].st_ino, current[path].st_size, current[path].st_mtime_ns) !=
+                            (stats[path].st_dev, stats[path].st_ino, stats[path].st_size, stats[path].st_mtime_ns) for path in paths):
                         warnings.add("native_retention_epoch_changed")
                         result["kept_epochs"] += 1
                         continue
@@ -1093,8 +1398,51 @@ class ObservationStore:
         finally:
             if lease is not None:
                 lease.close()
+            for seed in self.seed_files:
+                seed.close()
+            self.seed_files = []
             result["warnings"] = sorted(warnings)
         return result
+
+    def _compact_dead_snapshots(self, snapshots, alive):
+        """Apply durable positive foreign proofs only to finished owners, keeping empty authorities.
+
+        Caller holds the snapshot EX transaction. Active files are never rewritten;
+        they acknowledge proofs in their own next complete snapshot. Empty source
+        files remain explicit acknowledgements, not missing-file/age guesses.
+        """
+        proofs = {}
+        for data in snapshots.values():
+            for proof in data.get("resolutions", []):
+                key = resolution_key(proof)
+                if key:
+                    proofs.setdefault(key, []).append(proof)
+        changed = set()
+        def commit(path, data):
+            data = {**data, "compaction_seq": data.get("compaction_seq", 0) + 1}
+            temp = path.with_name(path.name + ".compact-" + self.epoch + ".tmp")
+            atomic_snapshot_write(path, temp, json.dumps(data, sort_keys=True))
+            snapshots[path] = data
+            changed.add(path)
+        for path, data in snapshots.items():
+            if snapshot_owner_alive(data, alive) is not False:
+                continue
+            rows = [row for row in data.get("streams", []) if not any(resolution_applies(proof, row)
+                for proof in proofs.get((row.get("exchange_id"), row.get("proxy_attempt")), []))]
+            if rows != data.get("streams", []):
+                # First durably apply every target acknowledgement while ALL
+                # proof carriers still exist. A crash between files cannot drop
+                # the only resolution before its stale source is corrected.
+                commit(path, {**data, "streams": rows})
+        remaining = {(row.get("exchange_id"), row.get("proxy_attempt")) for data in snapshots.values()
+                     for row in data.get("streams", []) if row.get("unresolved")}
+        for path, data in snapshots.items():
+            if snapshot_owner_alive(data, alive) is not False:
+                continue
+            retained = [proof for proof in data.get("resolutions", []) if resolution_key(proof) in remaining]
+            if retained != data.get("resolutions", []):
+                commit(path, {**data, "resolutions": retained})
+        return len(changed)
 
     def _run(self):
         lease = None
@@ -1102,14 +1450,15 @@ class ObservationStore:
         try:
             self.native_root.mkdir(parents=True, exist_ok=True)
             lease = (self.native_root / ".observation-readers.lock").open("a+b")
-            # Only this off-response-path worker can wait on collection. Relay
-            # acceptance, writes, completion and status never acquire this lease.
+            # Initial load and each native/checkpoint cycle exclude collection;
+            # no lifetime lock serializes serving proxy epochs behind a drain.
             fcntl.flock(lease, fcntl.LOCK_SH)
             location = "_run.load"
             self._load()
+            fcntl.flock(lease, fcntl.LOCK_UN)
             self.health = {**self.health, "worker_state": "observing"}
             next_native = time.monotonic()
-            while not self.stop_event.is_set():
+            while True:
                 try:
                     location = "_run.queue"
                     kind, value = self.jobs.get(timeout=0.25)
@@ -1123,17 +1472,36 @@ class ObservationStore:
                 except queue.Empty:
                     pass
                 if time.monotonic() >= next_native:
-                    location = "_run.native_read"
-                    self._tail_native()
+                    location = "_run.reader_lease"
+                    fcntl.flock(lease, fcntl.LOCK_SH)
+                    try:
+                        location = "_run.snapshots"
+                        self._sync_epochs()
+                        location = "_run.native_read"
+                        self._tail_native()
+                        location = "_run.native_reduce"
+                        self._reduce()
+                        location = "_run.persist"
+                        self._persist()
+                    finally:
+                        fcntl.flock(lease, fcntl.LOCK_UN)
                     next_native = time.monotonic() + 0.25  # display transport, never a silence detector
-                    location = "_run.native_reduce"
-                    self._reduce()
-                    location = "_run.persist"
-                    self._persist()
                     location = "_run.prune"
                     self._prune()
                 location = "_run.job_reduce"
                 self._reduce()
+            # A stop sentinel follows every earlier offer. Only process
+            # retirement joins this final cycle, with no arbitrary join timeout.
+            location = "_run.final_reader_lease"
+            fcntl.flock(lease, fcntl.LOCK_SH)
+            location = "_run.final_snapshots"
+            self._sync_epochs()
+            location = "_run.final_native_read"
+            self._tail_native()
+            location = "_run.final_reduce"
+            self._reduce()
+            location = "_run.final_persist"
+            self._persist(final=True)
         except Exception as exc:
             # Never stringify an exception or traceback: either may carry a
             # request, native event, response body or local variable. These three
@@ -1143,6 +1511,7 @@ class ObservationStore:
             self.health = {**self.health, "worker_state": "failed", "worker_failure": failure}
             self._health_error("observer_worker_error")
             self.jobs = queue.SimpleQueue()  # release the dead consumer's ephemeral body/chunk backlog
+            self._persist_failed()
             try:
                 print(json.dumps({"schema": 2, "source": "proxy", "proxy_epoch": self.epoch, "proxy_pid": self.pid,
                     "coverage_code": "observer_worker_error", **failure}), file=sys.stderr, flush=True)
@@ -1153,6 +1522,9 @@ class ObservationStore:
                 lease.close()
             if self.health["worker_state"] != "failed":
                 self.health = {**self.health, "worker_state": "retired"}
+            for seed in self.seed_files:
+                seed.close()
+            self.seed_files = []
 
 
 def process_is_alive(pid):
@@ -1164,6 +1536,119 @@ def process_is_alive(pid):
         return False
     except (OSError, ValueError, OverflowError):
         return None
+
+
+def process_start_ticks(pid):
+    try:
+        return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def snapshot_owner_alive(data, process_alive=None):
+    writer = data.get("writer", {})
+    pid = writer.get("pid")
+    if type(pid) is not int or pid <= 0:
+        pids = {r.get("proxy_pid") for r in data.get("streams", []) if type(r.get("proxy_pid")) is int}
+        if pids and all((process_alive or process_is_alive)(candidate) is False for candidate in pids):
+            return False
+        pid = next(iter(pids)) if len(pids) == 1 else None
+    if pid is None:
+        return None
+    alive = (process_alive or process_is_alive)(pid)
+    if alive is not True:
+        return alive
+    start = writer.get("start_ticks")
+    actual = process_start_ticks(pid)
+    if start is None or actual is None:
+        return None
+    return start == actual  # a recycled PID cannot keep an old owner alive
+
+
+def snapshot_cursor(data, root, path):
+    checkpoint = data.get("native_checkpoint", {})
+    if checkpoint.get("version") != 3 or checkpoint.get("root") != str(root):
+        return None
+    relative = str(path.relative_to(root))
+    return next((item for item in checkpoint.get("files", []) if item.get("path") == relative), None)
+
+
+def need_key(need):
+    if (isinstance(need, dict) and scalar_id(need.get("exchange_id")) and type(need.get("proxy_attempt")) is int and
+            need["proxy_attempt"] > 0 and scalar_id(need.get("session_id")) and
+            (need.get("native_epoch") is None or scalar_id(need.get("native_epoch")))):
+        return need["exchange_id"], need["proxy_attempt"]
+    return None
+
+
+def checkpoint_files(checkpoint, root):
+    if (not checkpoint or checkpoint.get("version") not in (1, 2, 3) or checkpoint.get("root") != str(root) or
+            checkpoint["version"] == 1 and set(checkpoint.get("coverage", [])) & {"native_file_gap", "native_file_invalid"}):
+        return None
+    files = {}
+    for item in checkpoint["files"]:
+        relative = Path(item["path"])
+        if relative.is_absolute() or len(relative.parts) != 2 or ".." in relative.parts:
+            raise ValueError("native_cursor_path")
+        if (not all(isinstance(item[k], int) and item[k] >= 0 for k in ("offset", "seq", "mtime_ns")) or
+                len(item["identity"]) != 2 or not all(isinstance(v, int) for v in item["identity"])):
+            raise ValueError("native_cursor")
+        files[root / relative] = {**{k: item[k] for k in ("offset", "seq", "mtime_ns")},
+            "identity": tuple(item["identity"]), "coverage": [code for code in item.get("coverage", [])
+                if code in ("native_file_gap", "native_file_invalid")]}
+    return files
+
+
+def resolution_key(proof):
+    if (isinstance(proof, dict) and scalar_id(proof.get("exchange_id")) and type(proof.get("proxy_attempt")) is int and
+            proof["proxy_attempt"] > 0 and scalar_id(proof.get("event_id")) and scalar_id(proof.get("native_epoch")) and
+            proof.get("resolved_by") in ("native_execution_end", "native_provider_return")):
+        return proof["exchange_id"], proof["proxy_attempt"]
+    return None
+
+
+def resolution_applies(proof, row):
+    if resolution_key(proof) != (row.get("exchange_id"), row.get("proxy_attempt")) or proof.get("session_id") != row.get("session_id"):
+        return False
+    if proof.get("resolved_by") == "native_execution_end":
+        return proof.get("type") in EXECUTION_ENDS and number(proof.get("created")) is not None and proof["created"] > row["started_at_ms"]
+    step, attempt = native_step_identity(row.get("native_step")), native_attempt_identity(row.get("native_attempt"))
+    return (proof.get("type") in ("session.step.streamed", "session.step.ended", "session.step.failed") and
+            len(step) == 3 and len(attempt) == 2 and native_step_identity(proof.get("native_step")) == step and
+            native_attempt_identity(proof.get("native_attempt")) == attempt)
+
+
+def native_step_identity(value):
+    if not isinstance(value, dict):
+        return {}
+    return {name: value[name] for name in ("native_epoch", "session_id", "assistant_message_id") if scalar_id(value.get(name))}
+
+
+def native_attempt_identity(value):
+    if not isinstance(value, dict):
+        return {}
+    return {**({"start_event_id": value["start_event_id"]} if scalar_id(value.get("start_event_id")) else {}),
+            **({"start_seq": value["start_seq"]} if number(value.get("start_seq")) is not None else {})}
+
+
+def atomic_snapshot_write(path, temp, text):
+    try:
+        with temp.open("w", encoding="utf-8") as file:
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        temp.replace(path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def cursor_matches(cursor, stat):

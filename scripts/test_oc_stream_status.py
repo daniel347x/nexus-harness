@@ -256,7 +256,8 @@ def test_restart_with_unreadable_checkpoint_is_explicit_even_without_retained_ro
     from stream_observation import ObservationStore
     store = ObservationStore(tmp_path / "proxy")
     store.state_dir.mkdir()
-    store.persist_path.write_text("{truncated")
-    store._load()
-    store.health = {**store.health, "worker_state": "observing"}
-    assert "persistence_read_error" in status.observation_lines(store.snapshot("ses_new"), "ses_new")[0]
+    store.legacy_path.write_text("{truncated")
+    restarted = ObservationStore(store.state_dir)
+    restarted._load()
+    restarted.health = {**restarted.health, "worker_state": "observing"}
+    assert "persistence_read_error" in status.observation_lines(restarted.snapshot("ses_new"), "ses_new")[0]

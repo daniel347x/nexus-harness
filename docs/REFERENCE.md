@@ -55,7 +55,11 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   `sha256-python-json-sort-keys-utf8-v1` (sorted compact Python JSON, UTF-8, full SHA-256), not comparable to legacy
   JS JSON.stringify/SHA-1 digests. The existing `per-tool` switch stays in that folder. Direct/bypassing provider
   calls still work without proxy accounting. Native scalar files live under `stream-native/<epoch>/<generation>.jsonl`;
-  the proxy persists qualified unresolved facts in `opencode-payload-proxy/stream-unresolved.json`, never replaying work.
+  each proxy epoch persists its original unresolved facts in `opencode-payload-proxy/stream-epochs/<proxy_epoch>.json`;
+  the legacy `stream-unresolved.json` remains readable. Foreign rows stay with their original authority; exact typed
+  resolution proofs survive until acknowledgement, never re-owning stale rows or replaying work. Snapshots use
+  epoch-unique temporary files and short off-path I/O transactions, not a lifetime handoff lock. Shutdown drains the
+  FIFO before its final native tail/reduce/persist, with no arbitrary worker-join cutoff.
   A failed observer stops accepting enrichment offers and releases its queued request/response bytes; relay writes,
   endings and status publication remain independent. Failure status (`observation.worker_failure`) and one proxy-log
   JSON line name only the exception type, fixed worker location and failure clock, never an exception message,
@@ -63,16 +67,22 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   Quiet after a failed observer is not healthy-observer evidence. Healthy new work after a proxy restart prints no
   observation line; retained unresolved rows keep their restart/evidence qualification, and genuine unavailability
   still prints. Native file anomalies qualify their source generation, not every new session. Vanished source
-  cursors/codes clear, but facts relying on lost evidence stay qualified. Checkpoint v2 carries this scope; a legacy
-  checkpoint with unscoped byte-gap/invalid codes gets one off-path full read to recover it, not a global sticky code.
+  cursors/codes clear, but facts relying on lost evidence stay qualified. Checkpoint v3 carries source qualifications
+  plus exact needed-key/witness certificates. Birth-time snapshot descriptors and conservative certified cursors
+  prevent another consumer's EOF from skipping needed closed steps; new foreign needs can rewind, never advance,
+  a cursor. Legacy uncertified needs/unscoped byte codes get a qualified off-path read, not global sticky coverage.
   Native retention runs **only immediately before `oc_payload_proxy.sh restart` starts its replacement**, never on
   an observer tick, ordinary start or stop: whole epochs older than seven days need dead native process owners,
-  matching durable EOF cursors and no active proxy/native reader. PID reuse/unknown ownership retains evidence.
+  matching durable EOF coverage for every live consuming proxy epoch, and exclusive native-read exclusion. Unknown
+  legacy readers/PID ownership retain evidence; a restart beginning does not prove a process/epoch finished.
   Epochs overlapping **2026-11-05T00:00Z through 2026-11-07T00:00Z** are pinned for the unresolved evidence night,
   even after seven days; long-lived epochs spanning it are kept whole. Unresolved relay facts and needed scalar
-  witnesses stay in the untouched checkpoint when eligible native files are collected. Normal collection is silent;
+  witnesses survive eligible native-file collection. Dead snapshot compaction durably applies positive resolutions
+  before releasing proof carriers; active snapshot files are untouched and missing files are not resolution. Normal collection is silent;
   unproved eligibility reports fixed observation-only codes without refusing restart. This is not a hard disk cap or
-  retention for usage/request logs, and the reader lease does not coordinate simultaneous checkpoint writers.
+  retention for usage/request logs. After one explicit installing `legacy stop/start`, proxy-only `restart` hands the
+  same kernel listener/accept queue to the successor and drains old streams/backoffs without a deadline; status adds
+  answering `pid` and stable `listener_inode`. Until Manager installation, old live behavior is unchanged.
 - `oc.sh session ledgers` shows each Ledger's held items as groups (name and count; an item joins a group with ` · group=‹name›` on its Curation line) and every open item still needing a fate; `items` lists a group's items by condition, `curate` appends fates or groups for chosen items or whole groups, `bundle` promotes any chosen items into one new AP. `--full` prints whole notes; repeatable `--program "[ap:X]"` scopes any of them. Details: `oc.sh session ledgers --help`.
   Ledger content, discovery and stamp checks read the daemon's existing in-memory cache, not the Workflowy API.
   For a multi-command pass, `oc.sh session ledgers batch --file curations.json --session 227` takes a JSON array of

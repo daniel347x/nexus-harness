@@ -434,7 +434,8 @@ def ensure_service_settings() -> None:
 
 def restart_proxy(cfg: dict) -> None:
     """The payload proxy ([ap:NN279Q]) must be up before the first model call of any provider routed through it.
-    Restarted, not just started, so it serves its current code; no session is running at this point."""
+    Restart activates current proxy code via the shell's warm handoff and unbounded accepted-call drain.
+    The one installing transition from a legacy listener is explicitly stop/start; no native session action here."""
     bases = [((p or {}).get('settings') or {}).get('baseURL', '') for p in (cfg.get('providers') or {}).values()]
     proxied = [b for b in bases if '127.0.0.1' in b or 'localhost' in b]
     if not proxied:

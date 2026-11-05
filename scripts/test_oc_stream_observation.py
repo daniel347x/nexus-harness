@@ -515,13 +515,15 @@ def test_load_excludes_known_outside_projection_but_retains_unstamped_openai_res
             r["semantic"] = {"coverage": "outside_route_coverage"}
         if legacy_without_path:
             r.pop("path", None)
-    store.persist_path.write_text(json.dumps({"schema": 2, "streams": rows}))
+    store.legacy_path.write_text(json.dumps({"schema": 2, "streams": rows}))
     fresh = ObservationStore(tmp_path / "proxy"); fresh._load()
     kept = fresh.snapshot()["streams"]
     assert len(kept) == 1 and kept[0]["exchange_id"] == supported.base["exchange_id"]
     assert kept[0]["unresolved"] and kept[0]["native_step"] is None and kept[0]["provider_phase"] == "unknown"
     fresh._persist()
-    assert len(json.loads(fresh.persist_path.read_text())["streams"]) == 1
+    assert json.loads(fresh.persist_path.read_text())["streams"] == [], "a new epoch must not re-own the old unresolved row"
+    again = ObservationStore(tmp_path / "proxy"); again._load()
+    assert len(again.snapshot()["streams"]) == 1 and again.snapshot()["streams"][0]["exchange_id"] == supported.base["exchange_id"]
 
 
 def native_file(store, epoch, generation, facts, *, append=False):
@@ -584,7 +586,7 @@ def test_native_checkpoint_reads_only_appended_or_new_bytes_and_matches_full_rea
     full = ObservationStore(tmp_path / "full", native_root=store.native_root, clock=lambda: now)
     # A full-read control starts with the same retained projection, no cursors.
     projection = json.loads(store.persist_path.read_text()); projection.pop("native_checkpoint", None)
-    full.state_dir.mkdir(); full.persist_path.write_text(json.dumps(projection))
+    full.state_dir.mkdir(); full.legacy_path.write_text(json.dumps(projection))
     full._load(); full._tail_native(); full._reduce()
     opened, reads = count_native_reads(monkeypatch, store.native_root)
     resumed = ObservationStore(tmp_path / "proxy", clock=lambda: now)
@@ -746,7 +748,7 @@ def test_restart_drops_prior_io_qualifications_and_missing_cursors_across_two_re
     # A projection-only full-read control uses the same exact native facts.
     full = ObservationStore(tmp_path / "full", native_root=root, clock=lambda: now)
     projection = json.loads(store.persist_path.read_text()); projection.pop("native_checkpoint")
-    full.state_dir.mkdir(); full.persist_path.write_text(json.dumps(projection))
+    full.state_dir.mkdir(); full.legacy_path.write_text(json.dumps(projection))
     full._load(); full._tail_native(); full._reduce()
     assert full.snapshot()["streams"] == resumed.snapshot()["streams"]
     for round_number, active in enumerate((resumed, None), 1):
@@ -796,7 +798,7 @@ def test_checkpoint_recovers_legacy_global_byte_codes_as_file_scoped_evidence(mo
     assert fresh.health["coverage"] == [] and fresh.native_files[path]["coverage"] == [code]
     assert fresh.native_files[healthy]["coverage"] == []
     checkpoint = json.loads(fresh.persist_path.read_text())["native_checkpoint"]
-    assert checkpoint["version"] == 2 and "coverage" not in checkpoint
+    assert checkpoint["version"] == 3 and "coverage" not in checkpoint
     opened.clear(); reads.clear()
     again = ObservationStore(tmp_path / "proxy"); again._load(); again._tail_native()
     assert not opened and not reads and again.native_files[path]["coverage"] == [code]
