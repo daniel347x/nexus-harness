@@ -372,7 +372,7 @@
       }finally{sample.requests=requestSummary(reader);for(const actor of actors)actor.dispose();}
     }
     availability.push({measurement:'MN1',status:'partial',performed:'Actual desktop and phone-style Chrome, all four sources at 531/965/1290 rows with 3k/10k Library entries; raw cold-page/model and warm-reopen UI timings, outline, Starred, note and Show.',
-      unperformed:'Native producer cold index/IO, real iPhone/WebKit and repeated settled edit/Send-generation retirement counts. Fixture IO is memory-only; asset cache is warm after first case. No real-device or end-to-end seconds assurance.'},
+      unperformed:'Native producer cold index/IO, real iPhone/WebKit and retirement eligibility proof. Raw repeated settled edit/choice/generation/Send key and byte counts are collected separately by conversation-local-state. Fixture IO is memory-only; asset cache is warm after first case. No real-device or end-to-end seconds assurance.'},
       {measurement:'MN3',status:'unperformed',why:'No real iPhone or representative WebKit attached; an hour of synthetic Following and phone memory/scroll cannot be inferred from Chrome.',collector:'Conductor / isolated WebKit or Dan session'},
       {measurement:'MN4',status:'unperformed',why:'Canonical future head and real iPhone normal/glare/keyboard/still-scroll geometry have not been measured; current Chrome markup cannot certify it.',collector:'Conductor with Dan before U25/U30'},
       {measurement:'MN10',status:'unperformed',why:'No iPhone/Wispr native input source attached; synthetic input cannot establish loss/queue/misplacement.',collector:'Dan / Conductor isolated-device session'});
