@@ -255,7 +255,13 @@ def test_stream_and_429_survive_handoff_with_final_observer_checkpoint(rig):
         # B persists independently while A still owns two held physical calls.
         with rig.open("ses_new", held=False) as response:
             assert response.read().count(b'"delta": "tick') == 12
-        eventually(lambda: any(row["session_id"] == "ses_new" for row in rig.persisted()["streams"]))
+        # A reader can now see current physical facts before their durable
+        # checkpoint. This assertion is specifically an independent-write
+        # barrier, so wait for the actual original snapshot, not its live view.
+        eventually(lambda: any(data["proxy_epoch"] != old_epoch and
+            any(row["session_id"] == "ses_new" for row in data["streams"])
+            for path in (rig.state / "stream-epochs").glob("*.json")
+            for data in [json.loads(path.read_text())]))
         assert alive(old)
         snapshots = [json.loads(path.read_text()) for path in (rig.state / "stream-epochs").glob("*.json")]
         assert any(data["proxy_epoch"] != old_epoch and any(row["session_id"] == "ses_new" for row in data["streams"]) for data in snapshots)
