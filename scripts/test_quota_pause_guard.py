@@ -1,6 +1,6 @@
 """The launch guard's weekly quota refusal, follow-up warning and tolerant window map; nothing arms a Manager check.
 
-Also the halt text: the plain follow-up line for a weekly halt, and no five-hour coordination for the retired window.
+Also the halt text: the plain follow-up line for a weekly halt.
 """
 import pytest
 
@@ -86,7 +86,7 @@ def test_without_a_live_secondary_figure_a_new_seat_starts_on_the_weekly_window(
     host, lines = Host(), []
     result = guard(host, records=[weekly_frame(windows)], out=lines.append)
     assert result["busy_seats"] == 0 and host.calls == []
-    assert "seven-day 40%" in lines[0] and "five-hour" not in lines[0]
+    assert "seven-day 40%" in lines[0]
 
 
 @pytest.mark.parametrize("unified", ["seven_day", [{"utilization": .99}], 7])
@@ -111,10 +111,3 @@ def test_a_weekly_halt_keeps_the_plain_no_automatic_action_line():
                                      {"rate_limit_type": "seven_day", "resets_at": RESET})
     assert "Nothing resumes it automatically." in text
     assert "oc.sh claude follow-up cc-x --prompt" in text
-
-
-def test_a_retired_five_hour_halt_gets_no_manager_coordination_line():
-    text = oc_claude.quota_halt_text({"execution_id": "cc-x"},
-                                     {"rate_limit_type": "five_hour", "resets_at": RESET})
-    assert "Nothing resumes it automatically." in text
-    assert "Manager coordinates five-hour recovery" not in text

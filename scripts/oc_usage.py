@@ -693,8 +693,6 @@ def _read_claude_usage(fetch: Fetch, path: Path, now: float, cli_version: str | 
         if not isinstance(lim, dict):
             continue
         kind = lim.get("kind")
-        if kind == "session":   # the retired five-hour window: never a quota row
-            continue
         if kind == "weekly_all":
             label = "weekly"
         elif kind == "weekly_scoped":

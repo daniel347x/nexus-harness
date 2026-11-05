@@ -193,7 +193,7 @@ def test_quota_snapshot_takes_the_freshest_frame_by_numeric_cursor_and_honours_r
                                              "reset_passed": True}
     assert B.quota_snapshot([rec(1), rec(2)], now=NOW)["known"] is False
     assert "unknown" in B.quota_line({"known": False})
-    assert "seven-day 10%" in B.quota_line(snap) and "five-hour" not in B.quota_line(snap)
+    assert "seven-day 10%" in B.quota_line(snap)
 
 
 def test_quota_snapshot_prefers_the_newest_frame_in_time_after_an_account_switch():

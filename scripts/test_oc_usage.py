@@ -66,29 +66,9 @@ def test_both_providers_render_fable_opus_and_astra(tmp_path):
     assert "c-tok" not in text and "xx." not in text  # tokens never printed
 
 
-# Anthropic's retired session (five-hour) window is never a quota row: whatever shape the endpoint gives it, the
-# seven-day windows stand.
-@pytest.mark.parametrize("session", [
-    {"kind": "session", "percent": 23, "resets_at": "2026-10-17T07:40:00+00:00"},
-    {"kind": "session", "percent": None, "resets_at": None},
-    {"kind": "session", "percent": "6", "resets_at": None},
-])
-def test_a_session_limit_is_never_shown_and_the_weekly_windows_stand(tmp_path, session):
+def test_the_older_payload_shape_reads_weekly_room(tmp_path):
     claude_path, _ = _files(tmp_path, NOW + 3600)
-    limits = [session, *CLAUDE_PAYLOAD["limits"]]
-    payload = {**CLAUDE_PAYLOAD, "limits": limits,
-               "weekly_scoped_shares": [{**CLAUDE_PAYLOAD["weekly_scoped_shares"][0], "limit_index": 2}]}
-    claude = oc_usage.claude_usage(lambda url, headers: payload, claude_path, now=NOW)
-    assert claude["ok"] and [w["label"] for w in claude["windows"]] == ["weekly", "Fable weekly"]
-    assert [w["percent"] for w in claude["windows"]] == [53, 9]
-    assert claude["windows"][1]["allowance_percent_of_weekly"] == 50
-    text = "\n".join(oc_usage.render(claude, None))
-    assert "five-hour" not in text and "session" not in text and "weekly" in text and "53%" in text
-
-
-def test_the_older_payload_shape_ignores_the_retired_session_key(tmp_path):
-    claude_path, _ = _files(tmp_path, NOW + 3600)
-    payload = {"five_hour": {"utilization": 99, "resets_at": None}, "seven_day": CLAUDE_PAYLOAD["seven_day"]}
+    payload = {"seven_day": CLAUDE_PAYLOAD["seven_day"]}
     claude = oc_usage.claude_usage(lambda url, headers: payload, claude_path, now=NOW)
     assert claude["ok"] and [w["label"] for w in claude["windows"]] == ["weekly"]
     assert claude["windows"][0]["percent"] == 53

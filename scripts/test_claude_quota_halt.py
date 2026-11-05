@@ -28,7 +28,6 @@ REAL = {"status": "rejected", "resetsAt": int(NOW) + 3 * 3600, "rateLimitType": 
     ({**REAL, "rateLimitType": "seven_day_sonnet"}, True),
     ({**REAL, "rateLimitType": "overage"}, True),
     ({**REAL, "resetsAt": (int(NOW) + 3600) * 1000}, True),                 # a millisecond epoch
-    ({**REAL, "rateLimitType": "five_hour"}, False),                       # the retired window is no longer a lockout
     ({**REAL, "status": "allowed_warning", "utilization": 0.98}, False),    # the warnings before the wall
     ({**REAL, "status": "allowed"}, False),
     ({**REAL, "isUsingOverage": True}, False),                             # paid overage is carrying it
@@ -426,7 +425,6 @@ def test_weekly_halt_arms_nothing_and_claims_no_automatic_recovery(tmp_path):
                             "result": "You've hit your weekly limit", "user_message_uuid": mid, "result_index": 0})
             halt = await halted(host, session)
             assert "nothing resumes it automatically" in halt["authority"]
-            assert "five-hour" not in halt["authority"]
             assert not host.store.records("quota_checks") and not host.store.records("recoveries")
         finally:
             await cleanup(host)

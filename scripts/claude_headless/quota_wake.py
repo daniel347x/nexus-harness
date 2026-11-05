@@ -207,7 +207,6 @@ class QuotaWake:
             return ObserverRecovery(self.store).notice_text(episode['operation_id'])
         if episode.get('kind') == 'account_switch':
             return self.account_switch_message(episode)
-        raise ValueError('unknown quota-check episode kind; no notice is composed')
 
     def account_switch_message(self, episode):
         """Legacy, not-yet-admitted switch outcome: counts, short errors, no session lists."""

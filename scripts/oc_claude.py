@@ -109,7 +109,7 @@ def released(receipt: dict) -> bool:
 #   id=oc-claude@seat_phase,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One host record (plus its pending recovery and last input's receipt) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back, plus a legacy record's recovery-check note when it carries one.,
+#   comment=One host record (plus its pending recovery and last input's receipt) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back, never an automatic continuation.,
 # ]
 def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
                now: float | None = None) -> tuple[str, list[str]]:
@@ -174,27 +174,12 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
 
 def quota_halt_text(record: dict, halt: dict) -> str:
     """The one line `wait`/`info`/`sessions` give a session halted for a usage-limit lockout (host quota_halt): the
-    reset, a legacy halt's Manager recovery check when the record carries `quota_recovery_check`, and the follow-up
-    that resumes it on a login with quota. Nothing resumes it automatically."""
+    reset and the follow-up that resumes it on a login with quota. Nothing resumes it automatically."""
     done = {"interrupting": "the host is ending its turn", "failed": "the host could not end its turn yet (see "
             "incidents)", "closing": "its turn ended; its process is closing", "closed": "its turn ended and its "
             "process closed"}.get(halt.get("status"), "its turn ended")
-    check = record.get("quota_recovery_check")
-    recovery_note = ""
-    if isinstance(check, dict) and check.get("status"):
-        status = str(check.get("status"))
-        due = check.get("due_at")
-        when = f" for {hhmm(due)}" if isinstance(due, (int, float)) else ""
-        if status == "delivery_problem":
-            failure = str(check.get("failure") or "").strip()
-            recovery_note = (" · ⚠️ the Manager's recovery check had a delivery problem"
-                             + (f": {failure[:160]}" if failure else ""))
-        elif status == "sent":
-            recovery_note = " · ⏰ the Manager's recovery check was sent"
-        else:
-            recovery_note = f" · ⏰ the Manager's recovery check is {status}{when}"
     return (f"⛔ HALTED: Max usage limit reached ({halt.get('rate_limit_type') or '?'}, resets "
-            f"{hhmm(halt.get('resets_at'))}); {done}. Nothing resumes it automatically.{recovery_note} Once a login with "
+            f"{hhmm(halt.get('resets_at'))}); {done}. Nothing resumes it automatically. Once a login with "
             f"quota is active, a follow-up (`oc.sh claude follow-up {record.get('execution_id')} --prompt \"…\" "
             "--no-wait`) continues the same conversation as a new generation on that login")
 
