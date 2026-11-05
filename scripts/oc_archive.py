@@ -115,11 +115,15 @@ def walk_files(paths, *, accept=None, exclude=None, child_bytes=None):
 
     Return observed totals, existence and failures. A vanished target contributes
     nothing; an unreadable subtree never masquerades as a measured whole.
+    Scandir's no-follow type bits avoid statting every directory; regular files
+    still use lstat-equivalent stat(follow_symlinks=False), once per file.
     """
     total, files, newest, exists, observed, errors = 0, 0, None, False, False, []
     stack = list(paths)
     while stack:
-        path = Path(stack.pop())
+        target = stack.pop()
+        entry = target if hasattr(target, 'path') else None
+        path = Path(entry.path) if entry is not None else Path(target)
         if exclude and exclude(path):
             continue
         child = None
@@ -130,13 +134,20 @@ def walk_files(paths, *, accept=None, exclude=None, child_bytes=None):
                 child = relative[0]
                 tally.setdefault(child, 0)
         try:
-            info = path.lstat()
-            if stat.S_ISLNK(info.st_mode):
-                continue
+            if entry is not None:
+                if entry.is_symlink():
+                    continue
+                is_dir = entry.is_dir(follow_symlinks=False)
+                info = None if is_dir else entry.stat(follow_symlinks=False)
+            else:
+                info = path.lstat()
+                if stat.S_ISLNK(info.st_mode):
+                    continue
+                is_dir = stat.S_ISDIR(info.st_mode)
             exists = True
-            if stat.S_ISDIR(info.st_mode):
+            if is_dir:
                 with os.scandir(path) as entries:
-                    children = [Path(entry.path) for entry in entries]
+                    children = list(entries)
                 observed = True
                 stack.extend(children)
             elif stat.S_ISREG(info.st_mode) and (accept is None or accept(path)):
@@ -492,18 +503,23 @@ def measure_watch(settings, runtime, owners):
     host, db, telemetry = owners
     home, state = Path.home(), Path.home() / '.local/state/opencode-companion'
     history, measure_dir = Path(settings.archive_path), Path(settings.measure_dir)
-    entries, covered = [], set()
+    entries, covered, timings = [], set(), {}
 
     def add(name, owner, paths, *, descriptions=None, accept=None, exclude=None, child_bytes=None, **extra):
+        started = time.monotonic()
         row = {'name': name, 'owner': owner, 'paths': descriptions or [str(p) for p in paths],
                **walk_files(paths, accept=accept, exclude=exclude, child_bytes=child_bytes), **extra}
         entries.append(row)
         covered.update(Path(p) for p in paths)
+        timings[name] = round(time.monotonic() - started, 6)
         return row
 
     def selected(name, owner, base, selector, predicate):
+        started = time.monotonic()
         try:
-            return add(name, owner, selected_paths(base, predicate, nofollow=True), descriptions=[str(base) + '/' + selector])
+            row = add(name, owner, selected_paths(base, predicate, nofollow=True), descriptions=[str(base) + '/' + selector])
+            timings[name] = round(time.monotonic() - started, 6)
+            return row
         except SourceError as error:
             row = {'name': name, 'owner': owner, 'paths': [str(base) + '/' + selector],
                    'status': error.status, 'detail': error.detail, 'bytes': None, 'files': None, 'newest_mtime': None}
@@ -608,7 +624,7 @@ def measure_watch(settings, runtime, owners):
     biggest = max(known, key=lambda row: row['bytes']) if known else None
     complete = all(row['status'] == 'ok' for row in entries[:20])
     observed_bytes = sum(r['bytes'] for r in known) if known else None
-    return section('watch', {'observed_at': iso(datetime.now(UTC))},
+    return section('watch', {'observed_at': iso(datetime.now(UTC)), 'row_seconds': timings},
                    status='partial' if any(r['status'] != 'ok' for r in entries) else 'ok',
                    detail='Some watch locations could not be measured' if any(r['status'] != 'ok' for r in entries) else None,
                    entries=entries, total_bytes=observed_bytes if complete else None,

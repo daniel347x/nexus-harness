@@ -195,12 +195,42 @@ def env(tmp_path, monkeypatch):
                 return Path(os.path.abspath(path))
             m.setattr(Path, 'resolve', resolve)
             for module, attr in ((builtins, 'open'), (io, 'open'), (os, 'open'),
-                                 (os, 'stat'), (os, 'lstat'), (os, 'scandir')):
+                                 (os, 'stat'), (os, 'lstat')):
                 original = getattr(module, attr)
                 def guarded(path, *args, _original=original, **kwargs):
                     check(path)
                     return _original(path, *args, **kwargs)
                 m.setattr(module, attr, guarded)
+            original_scandir = os.scandir
+            class Entry:
+                def __init__(self, entry):
+                    self.entry, self.name, self.path = entry, entry.name, entry.path
+                def is_dir(self, *, follow_symlinks=True):
+                    check(self.path)
+                    return self.entry.is_dir(follow_symlinks=follow_symlinks)
+                def is_symlink(self):
+                    check(self.path)
+                    return self.entry.is_symlink()
+                def stat(self, *, follow_symlinks=True):
+                    check(self.path)
+                    return Path(self.path).stat() if follow_symlinks else Path(self.path).lstat()
+            class Scan:
+                def __init__(self, path):
+                    self.stream = original_scandir(path)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    self.stream.close()
+                def __iter__(self):
+                    return self
+                def __next__(self):
+                    return Entry(next(self.stream))
+                def close(self):
+                    self.stream.close()
+            def scandir(path):
+                check(path)
+                return Scan(path)
+            m.setattr(os, 'scandir', scandir)
             def forbidden(*args, **kwargs):
                 pytest.fail('network/service/non-git subprocess forbidden')
             m.setattr(socket, 'create_connection', forbidden)
@@ -979,3 +1009,21 @@ def test_payload_physical_order_matches_without_rowid_tables_and_uses_no_temp_st
     assert value['db_bytes_total'] == 78 and value['db_bytes']['receipts'] == {'rows': 2, 'bytes': 6}
     assert any('SELECT _rowid_' in sql for sql in statements)
     assert not any('temp_store' in sql.lower() or 'order by' in sql.lower() for sql in statements)
+
+
+def test_watch_does_not_lstat_every_directory_when_scandir_knows_its_type(env):
+    e, a = env, env.a
+    import oc_history
+    # Guarded DirEntry.stat is also routed through this hook, so regular files
+    # are proven lstat'ed while already-typed nested directories are not.
+    original = Path.lstat
+    calls = []
+    def tracked(path, *args, **kwargs):
+        calls.append(path)
+        return original(path, *args, **kwargs)
+    e.monkeypatch.setattr(Path, 'lstat', tracked)
+    value = e.measure()
+    assert e.state / 'uncovered/data' in calls
+    assert e.host.STATE_ROOT / 'm1/g000001' not in calls
+    assert 'row_seconds' in value['watch']['source']
+    assert value['watch']['entries'][0]['bytes'] == 6
