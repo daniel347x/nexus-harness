@@ -439,8 +439,9 @@ class Parser(unittest.TestCase):
             seen.append(args)
             return 0
 
-        with patch.object(V, "run", run), contextlib.redirect_stderr(io.StringIO()), \
-                self.assertRaises(SystemExit) as exit:
+        import oc_view_now
+        with patch.object(V, "run", run), patch.object(oc_view_now, "run_now", run), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
             V.main(argv)
         return exit.exception.code, seen
 

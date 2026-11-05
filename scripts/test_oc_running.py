@@ -442,15 +442,21 @@ class Parser(unittest.TestCase):
         async def run(args):
             seen.append(args)
             return 0
-        with patch.object(V, "run", run), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
+        import oc_view_now
+        with patch.object(V, "run", run), patch.object(oc_view_now, "run_now", run), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exit:
             V.main(argv)
         return exit.exception.code, seen
 
     def test_bare_and_running_shortcuts_and_explicit_successful_selectors(self):
-        for argv in ([], ["--running"], ["--no-workflowy"], ["--running", "--no-modal"], ["--verify-programs"]):
+        for argv in (["--running"], ["--running", "--no-modal"], ["--verify-programs"]):
             code, seen = self.invoke(argv)
             self.assertEqual(code, 0)
             self.assertTrue(seen[0].running)
+        for argv in ([], ["--no-workflowy"]):  # bare is the NOW view (oc_view_now.run_now), not --running
+            code, seen = self.invoke(argv)
+            self.assertEqual(code, 0)
+            self.assertFalse(seen[0].running)
         for argv in (["[ap:PROG01]"], ["--title", "Onboarding"], ["--sid", "ses_abc"], ["--recent", "5"], ["--r", "5"],
                      ["[ap:PROG01]", "--full"], ["--sid", "child", "--workers", "all", "--no-workflowy"]):
             code, seen = self.invoke(argv)
