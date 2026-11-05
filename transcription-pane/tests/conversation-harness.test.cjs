@@ -67,6 +67,24 @@ test('C13 short/partial pages, epoch/generation, insertion/deletion/finalization
   assert.equal(f.events.length,120);assert.deepEqual(f.events.map(e=>e.seq),Array.from({length:120},(_,i)=>i));
 });
 
+test('C13 native transcript default starts at zero, while an explicit position and opaque cursor keep their native meaning', async () => {
+  // ClaudeReader.events starts at fromSeq or 0; host/OpenCode/History default tail reads are different.
+  const fixture=makeScaleFixture({source:'host-replay',rows:531}),reader=makeReader({fixtures:[fixture]}),
+    route='/api/claude/events?sessionRef='+fixture.descriptor.sessionRef+'&scopeRef='+fixture.descriptor.scopeRef;
+  const first=await(await reader.fetch(route)).json();
+  assert.deepEqual(first.events.map(e=>e.seq),Array.from({length:100},(_,i)=>i));
+  const next=await(await reader.fetch(route+'&cursor='+first.nextCursor)).json();
+  assert.equal(next.events[0].seq,100);
+  const positioned=await(await reader.fetch(route+'&fromSeq=431')).json();
+  assert.equal(positioned.events[0].seq,431);assert.equal(positioned.hasMore,false);
+  for(const source of ['host-stored','opencode','history']){
+    const f=makeScaleFixture({source,rows:531}),r=makeReader({fixtures:[f]});
+    const url=source==='history'?'/api/history/events?key='+f.sessionKey:source==='opencode'?'/api/opencode/events?id='+f.descriptor.id:
+      '/api/claude/events?sessionRef='+f.descriptor.sessionRef;
+    assert.equal((await(await r.fetch(url)).json()).events[0].seq,431,source+' keeps its existing tail default');
+  }
+});
+
 test('C13 ACK can be committed then lost; the next read sees exact captured-owner words', async () => {
   const fixture=makeScaleFixture(),library=await makeLibraryFixture({count:2,fixture}),reader=makeReader({fixtures:[fixture],library});
   const key=Object.keys(library.entries)[0];reader.plan({id:'lost',lane:'ack',hold:true});

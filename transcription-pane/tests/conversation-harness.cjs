@@ -66,7 +66,7 @@
   //   id=opc-pane-tests@makeScaleFixture,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Builds deterministic invented native-shaped rows and distinct per-source identities at measured accounting sizes; it supplies data not a second renderer or round/paging model.,
+  //   comment=Builds invented native-shaped rows and per-source identities at measured accounting sizes with independent cold-page oracles: native transcript starts at zero and the other readers default to the tail. Supplies data not a renderer or paging model.,
   // ]
   function makeScaleFixture({source = 'host-stored', rows = 531, accountedBytes, seed = 'conversation-u01-v1'} = {}) {
     if (!SOURCES.includes(source)) throw Error('unknown fixture source: ' + source);
@@ -117,9 +117,9 @@
     }
     // Explicit fixture oracle: slots 8/9 are metadata/boundaries, not mounted phone prose.
     // This is the declared input case, not a copy of either presenter's classifier or paging loop.
-    const tail=events.slice(-100),word=tail.find(e=>e.seq%10<8&&e.seq%10!==4),
-      oracles={cold:{desktop:tail.map(e=>e.uuid),phone:tail.filter(e=>e.seq%10<8).map(e=>e.uuid),
-        words:{[word.uuid]:word.text},paintedContains:{[word.uuid]:'fixture topic '+word.seq+'.'},lo:tail[0].seq,hi:tail.at(-1).seq}};
+    const cold=source==='host-replay'?events.slice(0,100):events.slice(-100),word=cold.find(e=>e.seq%10<8&&e.seq%10!==4),
+      oracles={cold:{desktop:cold.map(e=>e.uuid),phone:cold.filter(e=>e.seq%10<8).map(e=>e.uuid),
+        words:{[word.uuid]:word.text},paintedContains:{[word.uuid]:'fixture topic '+word.seq+'.'},lo:cold[0].seq,hi:cold.at(-1).seq}};
     return {schemaVersion:1, seed, source, viewId:source + ':' + sessionKey, sessionKey, descriptor,oracles,
       epoch:'fixture_epoch_' + number + '_1', revision:1, events,
       accountedBytes:events.reduce((n,e) => n + 2*bytes(e),0), requestedAccountedBytes:accountedBytes ?? null};
@@ -175,7 +175,7 @@
   //   id=opc-pane-tests@makeReader,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Isolated in-memory fixture Library and four native-shaped protocol readers with request-time snapshots held/reordered/failed by explicit schedules; unknown routes and nonfixture origins never fall through to network.,
+  //   comment=Isolated in-memory Library and four protocol readers with native transcript zero-start versus other readers tail-start defaults; request-time snapshots can be held/reordered/failed. Unknown routes and nonfixture origins never fall through to network.,
   // ]
   function makeReader({fixtures = SOURCES.map(source=>makeScaleFixture({source})), clock = {now:()=>Date.now()},
       origin = 'http://127.0.0.1:18001', library = {schemaVersion:1,entries:{},bodies:{}}} = {}) {
@@ -204,7 +204,7 @@
         if (q.fileEpoch && q.fileEpoch !== f.epoch) return response(env(d.backend,{status:'stale-epoch',error:'fixture epoch renewed'}),409);
         const c=q.cursor && cursors.get(q.cursor);
         if (q.cursor && (!c || c.source !== f.source || c.epoch !== f.epoch)) return response(env(d.backend,{status:'stale',error:'fixture cursor renewed'}),409);
-        const at=c ? c.at : q.fromSeq !== undefined ? Number(q.fromSeq) : Math.max(0,f.events.length-100);
+        const at=c ? c.at : q.fromSeq !== undefined ? Number(q.fromSeq) : f.source==='host-replay'?0:Math.max(0,f.events.length-100);
         if (!Number.isSafeInteger(at) || at<0) throw Error('invalid fixture position');
         // A protocol page is a slice of fixture records. The actual presenters alone decide what to retain/read next.
         const end=Math.min(f.events.length,at+(rule.short ?? 100)), events=clone(f.events.slice(at,end));

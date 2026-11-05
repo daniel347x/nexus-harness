@@ -226,7 +226,7 @@
   //   id=opc-pane-tests@measureConversationBaseline,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Records four-source real-scale actual-shell UI timings and known retention probes with fixture hashes and explicit environment limits; no latency threshold device substitution or future behavior is declared green.,
+  //   comment=Records four-source actual-shell timings and known retention probes with hashes and environment limits; native transcript first-screen uses its real zero-start and a real Show near the end prepares its unloaded bridge. No latency threshold or future behavior is declared green.,
   // ]
   async function measureConversationBaseline(manifest){
     const measurements=[],fixtureHashes=[],probes=[];
@@ -264,6 +264,16 @@
           const complete=actor.snapshot();sample.raw.push({actor:id,metric:'complete-outline-plus-resident',ms:performance.now()-outlineStart,observedPositions:coverage(complete).size,
             outline:complete.outline.map(({rows,...state})=>({...state,observedRows:rows.length}))});
           sample.observations.push({phase:'outline',actor:id,snapshot:complete});
+          if(source==='host-replay'){
+            // The native reader opens chronologically, unlike the other readers' tail defaults.
+            // Use the presenter's real Show to establish a far unloaded target, never fabricated state/rows.
+            const target=fixture.events.findLast(event=>event.kind==='assistant'&&event.text),start=performance.now();
+            sample.phase=device+':bridge-preparation';await actor.dispatch({type:'show',rowId:target.uuid});
+            const prepared=actor.snapshot();
+            sample.raw.push({actor:id,metric:'unloaded-bridge-preparation',ms:performance.now()-start,targetRowId:target.uuid,targetSeq:target.seq,
+              targetObserved:prepared.rows.some(row=>row.rowId===target.uuid),coverage:prepared.coverage});
+            sample.observations.push({phase:'bridge-preparation',actor:id,snapshot:prepared});
+          }
           if(source==='host-stored'){
             reader.plan({id:'authority-'+id,lane:'validation',path:'/api/claude/target',tab:id,hold:true});
             if(device==='desktop'){

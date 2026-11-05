@@ -31,6 +31,12 @@ no production source text is rewritten. Optional C13 dependencies are supplied a
 these as its second argument. With no dependencies the shipped browser clocks, transport,
 2,000-row/16-MiB desktop window and 80-prose phone tail remain unchanged.
 
+The native transcript (`host-replay`) protocol starts a no-cursor read at row 0, matching
+`ClaudeReader.events`; the other three readers default to their tail. Its scale baseline
+records that first useful chronological page, then uses the actual presenter's Show near
+the end to prepare the unloaded return bridge. It never fabricates a tail response for a
+native first-page request or counts a Show that did not land as retained-load success.
+
 `conversation-harness` and `conversation-faults` are registered in the existing browser
 runner. `conversation-baseline-SOURCE-ROWS` runs one source/scale measurement in its own
 fresh Chrome profile (SOURCE: host-stored, host-replay, opencode, history; ROWS: 531, 965,
