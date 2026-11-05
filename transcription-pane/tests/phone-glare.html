@@ -56,7 +56,7 @@
     check('without glare the page keeps its own colours and sizes',normal.view==='rgb(184, 194, 212)'&&normal.lines==='13px'&&normal.caption==='13px'&&
       cs(':root','color')==='rgb(228, 232, 239)');
     // Chat's ⛔ usage-limit halt banner (m.js fills it; shown here by hand): its red frame, light red text.
-    const halt=$('m-halt');halt.textContent='⛔ Halted: Max usage limit reached (five-hour), resets 14:50. Nothing resumes by itself.';halt.hidden=false;
+    const halt=$('m-halt');halt.textContent='⛔ Halted: Max usage limit reached (weekly), resets 14:50. Nothing resumes by itself.';halt.hidden=false;
     check('the ⛔ halt banner: a red frame on a dark red ground, light red text',halt.checkVisibility()&&cs(halt,'borderTopColor')==='rgb(255, 92, 92)'&&
       cs(halt,'color')==='rgb(255, 201, 201)'&&cs(halt,'backgroundColor')==='rgb(58, 21, 24)');
     // The Rounds pill's accent "N new ↓" (seen-latest.js sets data-unseen; m.js is not loaded here).
@@ -133,7 +133,7 @@
      item(star).querySelector('.opc-stars-more').click();await sleep(5);
      const menu=item(star).querySelector('.opc-stars-menu');
      check('★ ⋯ in glare: Copy and Delete note are visible thumb-sized menu actions, not extra buttons in the row',menu.matches(':popover-open')&&
-       [...menu.children].map(b=>b.textContent).join('|')==='Copy|Delete note'&&[...menu.children].every(b=>b.getBoundingClientRect().height>=44)&&cs(menu,'color')==='rgb(255, 255, 255)');
+        [...menu.children].map(b=>b.textContent).join('|')==='Copy|Delete note|Remove star and delete note'&&[...menu.children].every(b=>b.getBoundingClientRect().height>=44)&&cs(menu,'color')==='rgb(255, 255, 255)');
      w.opcItemStars.closeList();
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);

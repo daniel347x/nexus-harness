@@ -96,6 +96,24 @@ test('Programs cached visible Claude facts reach program aggregates before the t
   f.api.state.claudeTurns.set(row.uuid,{generation:row.generation,data:{status:'complete',firstAt:100,lastAt:150}});f.api.inventory();
   assert.equal(f.api.state.tree.programs[0].facts.duration,50);
 });
+test('Programs menu: a hover-exit redraw during the opening click cannot bypass the existing menu hold',()=>{
+  const f=fixture(),row=cond(1,'OLDER1',1);f.api.state.inventory=[row];f.api.inventory();
+  const home=f.doc.createElement('span'),button=f.doc.createElement('span'),panel=f.doc.createElement('div');
+  home.append(button);panel.hidden=false;
+  const menu={home,button,panel};f.api.state.actionMenu=menu;
+  // A bottom-of-list portal covers its opener before the click's zero-delay listHint cleanup. pointerleave calls
+  // setSidebarHover(false) -> inventory() right here: the click hint must not exempt THAT background repaint.
+  f.api.state.listHint={row:null};f.api.setSidebarHover(false);
+  assert.equal(f.api.state.actionMenu,menu,'the same opened menu remains owned');
+  assert.equal(panel.hidden,false,'no invisible open/close flash');
+  assert.equal(f.api.state.inventoryDirty,true,'the hover-exit redraw is retained for menu close');
+  f.api.state.listHint=null;f.api.inventory();
+  assert.equal(f.api.state.actionMenu,menu,'subsequent background inventory still waits');
+  f.api.inventory(true);
+  assert.equal(f.api.state.actionMenu,null,'an explicit action/source redraw can still close the menu');
+  assert.equal(panel.hidden,true);assert.equal(f.api.state.inventoryDirty,false);
+  assert.ok([...f.pinRequests,...f.showcaseRequests].every(([,opts])=>!opts?.method||opts.method==='GET'),'no mark writes');
+});
 test('Programs optional details have two slots, newest active work leads, collapsed/offscreen work is not read, and activity bypasses them',async()=>{
   const f=fixture(undefined,{opencode:url=>url==='/api/opencode/activity'?{schemaVersion:1,backend:'opencode',status:'complete',observedAt:100,active:[],sessions:[]}:undefined});
   f.setNow(100000);const started=[],release=[];

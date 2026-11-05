@@ -3,7 +3,7 @@ const {webcrypto}=require('node:crypto');
 const source=fs.readFileSync(path.join(__dirname,'../static/opencode-manager.js'),'utf8');
 const A={backend:'opencode',sessionId:'ses_managerAAAA',witness:'a'.repeat(64)}, B={...A,sessionId:'ses_managerBBBB',witness:'b'.repeat(64)};
 const native='msg_123456789abcABCDEFGHIJKLMN';
-function setup({store=new Map(),lose=false,conflict=false}={}) {
+function setup({store=new Map(),lose=false,conflict=false,receiptReply=null}={}) {
   const calls=[],records=new Map(); let fail=false;
   const storage={get length(){return store.size},key:i=>[...store.keys()][i],getItem:k=>store.get(k)??null,
     setItem:(k,v)=>{if(fail)throw Error('quota');store.set(k,v)}};
@@ -20,7 +20,10 @@ function setup({store=new Map(),lose=false,conflict=false}={}) {
       assert.equal(saved.nativeId,native); assert.equal(saved.phase,'posting');
       data={...records.get(body.operationId),state:conflict?'conflict':'pending',acknowledged:!conflict}; records.set(body.operationId,data);
       if(lose)throw Error('lost reply after native admission');
-    } else if (url.includes('/receipt?')) data=records.get(new URL(url,'http://fixture').searchParams.get('operationId'));
+    } else if (url.includes('/receipt?')) {
+      if(receiptReply)return receiptReply();
+      data=records.get(new URL(url,'http://fixture').searchParams.get('operationId'));
+    }
     else throw Error('unexpected route '+url);
     return {ok:true,status:200,json:async()=>data};
   };
@@ -69,4 +72,45 @@ test('receipt target/body/id mismatch is uncertainty, never ACK or a resend',asy
   const result=await f.api.poll(r);
   assert.equal(result.phase,'uncertain'); assert.equal(f.api.acknowledged(result),false);
   assert.match(result.error,/exact intent/); assert.equal(f.calls.filter(c=>c.url.endsWith('/send')).length,0);
+});
+
+test('U52 absent launch observation is durable across stale saves/reload/execute without changing receipt evidence',async()=>{
+  const absent=()=>({ok:false,status:404,json:async()=>({schemaVersion:1,backend:'opencode',status:'missing',error:'No pane receipt'})}),
+    f=setup({receiptReply:absent}),operationId='missing-launch-operation',intent={schemaVersion:1,backend:'opencode',operationId,kind:'launch',name:'Saved',agent:'manager',model:{providerID:'openai',id:'fixture'}},
+    old={operationId,kind:'launch',intent,nativeId:'ses_123456789abcABCDEFGHIJKLMN',phase:'prepared',opening:'Full original 雪',receipt:{state:'accepted',acknowledged:false}};
+  f.api.save(old);const result=await f.api.poll(old);
+  assert.ok(result.receiptMissingAt);assert.equal(result.phase,'receipt-missing');assert.equal(f.api.acknowledged(result),false);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.receipt)),old.receipt);assert.equal(result.opening,old.opening);
+  f.api.save({...result,handledLaunch:true});f.api.save(old);
+  await f.api.poll(old);await f.create().execute(old);
+  const saved=f.create().entries('launch')[0];assert.equal(saved.handledLaunch,true);assert.ok(saved.receiptMissingAt);
+  assert.equal(f.calls.length,1);assert.ok(f.calls[0].url.includes('/receipt?'));
+});
+test('U52 a missing Send/control is still uncertain and a retained known launch outcome is never replaced',async()=>{
+  for(const kind of ['send','control','launch'])for(const state of ['accepted','created','failed','conflict']) {
+    if(kind==='launch'&&state==='accepted')continue;
+    const f=setup({receiptReply:()=>({ok:false,status:404,json:async()=>({schemaVersion:1,backend:'opencode',status:'missing',error:'No pane receipt'})})}),
+      operationId='retained-'+kind+'-'+state,intent={schemaVersion:1,backend:'opencode',operationId,kind,...(kind==='launch'?{}:fields())},
+      record={operationId,kind,intent,nativeId:native,phase:'observed',receipt:{state,acknowledged:state==='created',nativeId:native,intentRef:operationId}};
+    f.api.save(record);const out=await f.api.poll(record);
+    assert.equal(out.receiptMissingAt,undefined,kind+'/'+state);assert.equal(out.receipt.state,state);assert.equal(out.phase,'uncertain');
+  }
+});
+test('U52 native missing evidence is a 200 uncertain receipt, not a missing pane journal',async()=>{
+  const f=setup(),record=await f.api.begin('send',fields());
+  f.records.set(record.operationId,{...f.records.get(record.operationId),state:'uncertain',detail:'Native receipt missing; never permission to resend'});
+  const out=await f.api.poll(record);assert.equal(out.receipt.state,'uncertain');assert.equal(out.receiptMissingAt,undefined);
+  assert.equal(f.api.pending(A).operationId,record.operationId);
+});
+test('U52 a late missing read retains another tab\'s known created evidence and disposition',async()=>{
+  let release;
+  const f=setup({receiptReply:()=>new Promise(resolve=>release=()=>resolve({ok:false,status:404,
+      json:async()=>({schemaVersion:1,backend:'opencode',status:'missing',error:'No pane receipt'})}))}),
+    operationId='late-missing-launch',record={operationId,kind:'launch',phase:'uncertain',nativeId:'ses_123456789abcABCDEFGHIJKLMN',
+      intent:{schemaVersion:1,backend:'opencode',operationId,kind:'launch'},opening:'Words kept'};
+  f.api.save(record);const reading=f.api.poll(record);
+  f.create().save({...record,adopted:true,receipt:{state:'created',acknowledged:true,intentRef:operationId,nativeId:record.nativeId}});
+  release();const out=await reading;
+  assert.equal(out.receipt.state,'created');assert.equal(f.api.acknowledged(out),true);assert.equal(out.adopted,true);
+  assert.equal(out.receiptMissingAt,undefined);assert.equal(out.opening,record.opening);assert.equal(f.calls.length,1);
 });

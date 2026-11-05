@@ -191,9 +191,9 @@
     // ---- usage-limit halt (host quota_halt) on the viewed Conductor: Chat's ⛔ banner with its Conductor advice, and
     // the ⛔ on its Programs row; both gone once the halt clears.
     const hm=t=>{const at=new Date(t*1000);return String(at.getHours()).padStart(2,'0')+':'+String(at.getMinutes()).padStart(2,'0');};
-    const haltAt=Date.now()/1000+1800;fx.conductorHalt={status:'halted',generation:1,halt_id:'h1',rate_limit_type:'five_hour',resets_at:haltAt};
+    const haltAt=Date.now()/1000+1800;fx.conductorHalt={status:'halted',generation:1,halt_id:'h1',rate_limit_type:'seven_day',resets_at:haltAt};
     api.state.viewing.chat.delta=null;await api.readChat();await fx.programs.list();
-    const conductorLine=new RegExp('^⛔ Halted: Max usage limit reached \\(five-hour\\), resets (?:[A-Z][a-z]{2} )?'+hm(haltAt)+'\\. Nothing resumes by itself; its Conductor \\(or the Manager\\) resumes it\\.$');
+    const conductorLine=new RegExp('^⛔ Halted: Max usage limit reached \\(weekly\\), resets (?:[A-Z][a-z]{2} )?'+hm(haltAt)+'\\. Nothing resumes by itself; its Conductor \\(or the Manager\\) resumes it\\.$');
     check('usage-limit halt: the viewed Conductor\'s Chat shows the ⛔ banner with its Conductor advice, within the phone width',
       conductorLine.test(el('halt').textContent)&&!el('halt').hidden&&el('halt').checkVisibility()&&el('halt').getBoundingClientRect().right<=w.innerWidth+1);
     const haltFlag=()=>item('Conductor:')?.querySelector('.halt-flag');

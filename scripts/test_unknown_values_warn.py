@@ -46,8 +46,8 @@ def test_what_would_bill_the_api_still_refuses(status, problem):
 
 def frame(status, util=0.10, overage=False):
     return {"execution_id": "cc-x", "last_rate_limit_cursor": "x:1", "last_rate_limit_info": {
-        "status": status, "rateLimitType": "five_hour", "resetsAt": NOW + 3600, "isUsingOverage": overage,
-        "unifiedWindows": {"five_hour": {"utilization": util, "resetsAt": NOW + 3600}}}}
+        "status": status, "rateLimitType": "seven_day", "resetsAt": NOW + 3600, "isUsingOverage": overage,
+        "unifiedWindows": {"seven_day": {"utilization": util, "resetsAt": NOW + 3600}}}}
 
 
 class Host:
@@ -81,7 +81,7 @@ def test_a_known_exhausted_status_and_the_utilization_lines_still_refuse_a_new_s
                                out=lambda _: None)
     assert e.value.exit_code == oc_backend.EXIT_QUOTA
     with pytest.raises(oc_backend.SeatError, match="utilization"):
-        oc_backend.quota_guard(Host([frame("allowed_later", util=0.95)]), role="worker", settings=settings(),
+        oc_backend.quota_guard(Host([frame("allowed_later", util=0.97)]), role="worker", settings=settings(),
                                now=NOW, out=lambda _: None)
 
 

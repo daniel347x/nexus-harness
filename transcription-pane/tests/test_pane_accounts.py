@@ -670,7 +670,7 @@ class HttpTests(SwitchFixture):
         self.httpd.claude_accounts = self.accts
         self.httpd.usage_readings = server.UsageReadings(
             account_reader=lambda: {'label': 'personal', 'identity': 'personal-secret', 'epoch': 4},
-            run_account=lambda label: {'claude': {'ok': True, 'windows': [{'label': 'five-hour', 'percent': 23}],
+            run_account=lambda label: {'claude': {'ok': True, 'windows': [{'label': 'weekly', 'percent': 23}],
                                                      'account': {'label': label, 'identity': label + '-secret'}},
                                       'chatgpt': None},
             label_reader=lambda label: {'label': label, 'identity': label + '-secret'},
@@ -915,7 +915,7 @@ class NamedUsageTests(unittest.TestCase):
     @staticmethod
     def reading(label, percent):
         return {'claude': {'ok': True, 'account': {'label': label, 'identity': label + '-private', 'epoch': 4},
-                           'windows': [{'label': 'five-hour', 'percent': percent, 'resets_at': '2026-10-26T00:00:00Z'}]},
+                           'windows': [{'label': 'weekly', 'percent': percent, 'resets_at': '2026-10-26T00:00:00Z'}]},
                 'chatgpt': None}
 
     def test_both_view_caches_are_labelled_separate_and_age_independently(self):
@@ -1052,7 +1052,7 @@ class NamedUsageTests(unittest.TestCase):
 
         def limited(label):
             return {'claude': {'ok': False, 'stale': True,
-                               'windows': [{'label': 'five-hour', 'percent': 77, 'resets_at': '2026-10-26T00:00:00Z'}],
+                               'windows': [{'label': 'weekly', 'percent': 77, 'resets_at': '2026-10-26T00:00:00Z'}],
                                'error': 'HTTP 429', 'note': 'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
                                'rate_limited': True, 'retry_at': now[0] + 600,
                                'observed_at': now[0] - 400, 'age_seconds': 400,

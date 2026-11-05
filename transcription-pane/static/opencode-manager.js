@@ -10,7 +10,7 @@
     const response=await fetcher('/api/opencode/'+path,{method:body === undefined ? 'GET' : 'POST',cache:'no-store',signal,
       ...(body === undefined ? {} : {headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});
     const data=await response.json();
-    if (!response.ok) { const e=new Error(data.error || 'OpenCode HTTP '+response.status); e.status=response.status; throw e; }
+    if (!response.ok) { const e=new Error(data.error || 'OpenCode HTTP '+response.status); e.status=response.status; e.data=data; throw e; }
     if (data?.schemaVersion !== 1 || data.backend !== 'opencode') throw new Error('OpenCode response schema/backend mismatch');
     return data;
   }
@@ -18,18 +18,24 @@
   //   id=opc-pane@createOpenCodeManagerJournal,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Shared device-local OpenCode intent journal: unique backend/target/operation slots retain full originals; persist/read back before preparation and the one execute POST; reload/lost replies only query the same native id. UI and draft revisions stay in the existing device adapters.,
+  //   comment=Shared device-local OpenCode intent journal: full originals and one execute POST; reload/lost replies only query the same native id. An explicit missing pane launch receipt retires observation durably without claiming creation failed; device adapters hand back its opening and keep target/draft ownership.,
   // ]
   function createOpenCodeManagerJournal({prefix,storage=root.localStorage,fetch:fetcher=root.fetch.bind(root)}={}) {
     const base=prefix+':opencode:', req=(path,body,signal)=>request(path,body,signal,fetcher);
     const executable=new Set(); // Only this page's successful begin may make its one execute POST.
     function key(record) { return base+record.kind+':'+(record.intent.target?.sessionId || 'new')+':'+record.operationId; }
+    function current(record) {
+      const raw=storage.getItem(key(record)), saved=raw ? JSON.parse(raw) : record;
+      if (canonical(saved.intent) !== canonical(record.intent)) throw new Error('OpenCode journal intent conflict; original retained');
+      return saved;
+    }
     function save(record) {
       const name=key(record), old=storage.getItem(name), prior=old ? JSON.parse(old) : null;
       if (prior) {
         if (canonical(prior.intent) !== canonical(record.intent)) throw new Error('OpenCode journal intent conflict; original retained');
         record={...record,...(prior.releasedAt ? {releasedAt:prior.releasedAt} : {}),
-          ...(prior.handledAck ? {handledAck:true} : {}),...(prior.adopted ? {adopted:true} : {})};
+          ...(prior.handledAck ? {handledAck:true} : {}),...(prior.adopted ? {adopted:true} : {}),
+          ...(prior.handledLaunch ? {handledLaunch:true} : {}),...(prior.receiptMissingAt ? {receiptMissingAt:prior.receiptMissingAt} : {})};
       }
       const raw=JSON.stringify(record);
       storage.setItem(name,raw);
@@ -79,12 +85,21 @@
       return record;
     }
     async function poll(record) {
+      record=current(record);
+      if (record.receiptMissingAt) return record;
       try { return observed(record,await req('receipt?'+new URLSearchParams({operationId:record.operationId}))); }
-      catch (e) { return save({...record,error:e.message,phase:'uncertain'}); }
+      catch (e) {
+        record=current(record); // retain another tab's receipt/disposition that arrived while this GET was in flight
+        // This is the pane journal's absence, NOT proof that the native create never happened.
+        const missing=record.kind === 'launch' && !acknowledged(record) && !['failed','conflict'].includes(record.receipt?.state) &&
+          e.status === 404 && e.data?.schemaVersion === 1 && e.data.backend === 'opencode' && e.data.status === 'missing';
+        return save({...record,error:e.message,phase:missing ? 'receipt-missing' : 'uncertain',...(missing ? {receiptMissingAt:Date.now()} : {})});
+      }
     }
     async function execute(record) {
+      record=current(record);
       // A recovered/observed prepared record never executes automatically. Only this begin's caller may do it.
-      if (record.phase !== 'prepared' || !executable.has(record.operationId)) return poll(record);
+      if (record.receiptMissingAt || record.phase !== 'prepared' || !executable.has(record.operationId)) return poll(record);
       executable.delete(record.operationId);
       record=save({...record,phase:'posting'});
       try {

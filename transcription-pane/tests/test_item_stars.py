@@ -192,7 +192,7 @@ class Store(unittest.TestCase):
 
         with patch.object(Path, 'read_text', denied):
             for operation in (lambda: self.store.star(self.key, self.capture()), lambda: self.store.unstar(self.key),
-                              lambda: self.store.note(self.key, 'Changed')):
+                              lambda: self.store.note(self.key, 'Changed'), lambda: self.store.unstar(self.key, delete_note=True)):
                 self.store._stamp = None
                 with self.assertRaises(PermissionError):
                     operation()
@@ -249,6 +249,50 @@ class Store(unittest.TestCase):
         self.assertFalse((self.root / 'library' / 'item-favorites' / 'index.json').exists())
         with self.assertRaises(ValueError):
             self.store.star('session:' + OC, self.capture())
+
+    def test_combined_unstar_clears_note_in_one_publication_and_keeps_exact_evidence(self):
+        self.store.star(self.key, self.capture('whole saved evidence'))
+        self.store.note(self.key, 'first line\nsecond line')
+        original = self.store.get(self.key)[0]
+        bodies = {p.name: p.read_bytes() for p in self.store.bodies.iterdir()}
+        with patch.object(self.store, '_publish', wraps=self.store._publish) as publish:
+            self.assertTrue(self.store.unstar(self.key, delete_note=True))
+        self.assertEqual(publish.call_count, 1)
+        self.assertEqual(publish.call_args.args[0], self.store.index_path)
+        expected = {k: v for k, v in original.items() if k not in ('note', 'noted')}
+        self.assertEqual(self.store.get(self.key), (expected, 'retained'))
+        self.assertEqual(self.store.all(), {})
+        self.assertEqual(self.store.retained_notes(), {})
+        self.assertEqual(self.store.retained_noted(), {})
+        self.assertEqual({p.name: p.read_bytes() for p in self.store.bodies.iterdir()}, bodies)
+        self.assertEqual(self.store.star(self.key, self.capture('never recapture')), (expected, 'restored'))
+        self.assertEqual(self.captures, 1)
+
+    def test_combined_unstar_also_clears_retained_note_and_is_idempotent(self):
+        self.store.star(self.key, self.capture())
+        self.store.note(self.key, 'retained task')
+        self.store.unstar(self.key)
+        self.assertTrue(self.store.unstar(self.key, delete_note=True))
+        before = self.store.index_path.read_bytes()
+        with patch.object(self.store, '_publish', wraps=self.store._publish) as publish:
+            self.assertFalse(self.store.unstar(self.key, delete_note=True))
+            self.assertFalse(self.store.unstar('item:' + OC + '@msg_other', delete_note=True))
+        publish.assert_not_called()
+        self.assertEqual(self.store.index_path.read_bytes(), before)
+
+    def test_combined_unstar_publication_failure_keeps_both_and_other_entries(self):
+        self.store.star(self.key, self.capture())
+        self.store.note(self.key, 'do not lose on failure')
+        other = 'item:' + OC + '@msg_other'
+        self.store.star(other, self.capture('other saved body'))
+        self.store.note(other, 'unrelated note')
+        before = self.store.index_path.read_bytes()
+        with patch.object(self.store, '_publish', side_effect=OSError('fixture cannot publish')):
+            with self.assertRaises(OSError):
+                self.store.unstar(self.key, delete_note=True)
+        self.assertEqual(self.store.index_path.read_bytes(), before)
+        self.assertEqual(self.store.all()[self.key]['note'], 'do not lose on failure')
+        self.assertEqual(self.store.all()[other]['note'], 'unrelated note')
 
     def test_a_note_is_multi_line_and_outlives_the_star(self):
         self.store.star(self.key, self.capture())
@@ -570,6 +614,36 @@ class Routes(unittest.TestCase):
         self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': True})
         code, where = self.request('/api/item-stars/resolve?key=' + star['key'])
         self.assertEqual((code, where['live'], where['history'], where['session']), (200, {'backend': 'opencode', 'id': SID}, None, OC))
+
+    def test_combined_unstar_and_note_route_uses_the_one_store_change(self):
+        star = self.star_of('Please check the build')
+        self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})
+        self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'note': 'task\nwith detail'})
+        original = self.store.get(star['key'])[0]
+        body = self.store.body(star['key'])
+        with patch.object(self.store, '_publish', wraps=self.store._publish) as publish:
+            code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False, 'note': ''})
+        self.assertEqual((code, reply['entry'], reply['stars'], reply['retainedNotes'], reply['retainedNoted']), (200, None, {}, {}, {}))
+        self.assertEqual(publish.call_count, 1)
+        self.assertEqual(self.store.get(star['key']), ({k: v for k, v in original.items() if k not in ('note', 'noted')}, 'retained'))
+        self.assertEqual(self.store.body(star['key']), body)
+        self.assertEqual(self.reads, [('opencode', 0)])  # no recapture or per-entry lookup
+        self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'note': 'retained task'})
+        self.assertEqual(self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False, 'note': ''})[0], 200)
+        self.assertEqual(self.store.retained_notes(), {})
+
+    def test_combined_route_failure_or_invalid_note_never_partially_unstars(self):
+        star = self.star_of('Please check the build')
+        self.request('/api/item-stars', 'POST', {'schemaVersion': 1, **star, 'starred': True})
+        self.store.note(star['key'], 'keep it')
+        before = self.store.index_path.read_bytes()
+        for note in ('not empty', None, False):
+            self.assertEqual(self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False, 'note': note})[0], 400)
+        with patch.object(self.store, '_publish', side_effect=OSError('fixture write failure')):
+            code, reply = self.request('/api/item-stars', 'POST', {'schemaVersion': 1, 'key': star['key'], 'starred': False, 'note': ''})
+        self.assertEqual((code, reply['status']), (502, 'read-failure'))
+        self.assertEqual(self.store.index_path.read_bytes(), before)
+        self.assertEqual(self.store.all()[star['key']]['note'], 'keep it')
 
     def test_refusals_keep_the_store_untouched(self):
         star = self.star_of('Please check the build')

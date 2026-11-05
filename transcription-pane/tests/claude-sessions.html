@@ -327,10 +327,10 @@
     // glance), the conversation banner for a halted Manager, both gone when the halt clears or names an older generation.
     const hm=t=>{const at=new Date(t*1000);return String(at.getHours()).padStart(2,'0')+':'+String(at.getMinutes()).padStart(2,'0');};
     const resets=Date.now()/1000+600,when='(?:[A-Z][a-z]{2} )?'+hm(resets);
-    const halt=(over={})=>({status:'halted',generation:1,halt_id:'h1',rate_limit_type:'five_hour',resets_at:resets,authority:'usage-limit lockout: five_hour',...over});
+    const halt=(over={})=>({status:'halted',generation:1,halt_id:'h1',rate_limit_type:'seven_day',resets_at:resets,authority:'usage-limit lockout: seven_day',...over});
     lead.quota_halt=halt();api.inventory();
     const flag=()=>leadItem().querySelector('.halt-flag');
-    const workerLine=new RegExp('^⛔ Halted: Max usage limit reached \\(five-hour\\), resets '+when+'\\. Nothing resumes by itself; its Conductor \\(or the Manager\\) resumes it\\.$');
+    const workerLine=new RegExp('^⛔ Halted: Max usage limit reached \\(weekly\\), resets '+when+'\\. Nothing resumes by itself; its Conductor \\(or the Manager\\) resumes it\\.$');
     check('usage-limit halt: a halted worker\'s row carries ⛔ after its name, the whole line on hover',
       flag()?.textContent==='⛔'&&workerLine.test(flag().title)&&leadItem().querySelector('.session-name').contains(flag())&&
       leadItem().querySelector('.session-open').title.split('\n')[0]===flag().title&&leadItem().classList.contains('halted'));
@@ -353,7 +353,7 @@
       getComputedStyle(banner).borderTopColor==='rgb(255, 92, 92)');
     check('usage-limit halt: the Managers section row carries the ⛔ too',[...d.querySelectorAll('.session-item.halted')].some(i=>i.textContent.includes('Manager-Session-208')));
     manager.liveState.quota_halt=halt({generation:3,resets_at:Date.now()/1000-120});api.activity();
-    check('usage-limit halt: a reset already passed reads "reset since"',new RegExp('\\(five-hour\\), reset since '+'(?:[A-Z][a-z]{2} )?'+hm(Date.now()/1000-120)+'\\. ').test(banner.textContent));
+    check('usage-limit halt: a reset already passed reads "reset since"',new RegExp('\\(weekly\\), reset since '+'(?:[A-Z][a-z]{2} )?'+hm(Date.now()/1000-120)+'\\. ').test(banner.textContent));
     api.state.liveState={state:'ready',quota_halt:null,last_quota_halt:halt({generation:3})};api.state.liveStateAt=Date.now()+1000;api.activity();api.inventory();
     check('usage-limit halt: the next accepted input clears it (the newer state read wins): banner hidden, row marker gone',
       banner.hidden&&!banner.checkVisibility()&&banner.textContent===''&&![...d.querySelectorAll('.session-item.halted')].length);

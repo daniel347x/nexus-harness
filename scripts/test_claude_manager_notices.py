@@ -104,10 +104,9 @@ def test_long_multibyte_errors_keep_critical_outcome_index_and_footer():
     assert len(text.encode()) <= MAX_NOTICE_BYTES and '�' not in text
 
 
-@pytest.mark.parametrize('kind', ['five_hour', 'account_switch'])
-def test_large_quota_and_legacy_switch_episodes_use_counts_and_local_pointer(kind):
+def test_large_quota_and_legacy_switch_episode_uses_counts_and_local_pointer():
     wake = QuotaWake(SimpleNamespace(store=None), clock=lambda: 1800000300)
-    episode = {'episode_id': 'episode-1', 'kind': kind, 'detected_at': 1799999900,
+    episode = {'episode_id': 'episode-1', 'kind': 'account_switch', 'detected_at': 1799999900,
         'resets_at': 1800000000, 'due_at': 1800000300, 'outcome': 'failed', 'requested_account': 'third',
         'account': {'label': 'personal', 'epoch': 4}, 'switch_failure': 'Auth failed ' + '🌍' * 10000,
         'quota': {'ok': True, 'windows': [{'label': 'weekly', 'percent': 99}] * 3000},
@@ -117,13 +116,9 @@ def test_large_quota_and_legacy_switch_episodes_use_counts_and_local_pointer(kin
     text = wake.message(episode)
     assert len(text.encode()) <= MAX_NOTICE_BYTES and MARKER not in text
     assert 'Episode: episode-1' in text and 'bash scripts/oc.sh claude_notices list --json' in text
-    if kind == 'five_hour':
-        assert 'Affected: 3000 entries; quota halts: 3000' in text
-        assert '[ap:T1TNT3]' in text and '[ap:TEUN9Y]' in text
-    else:
-        assert 'AUTOMATED ACCOUNT SWITCH FAILED' in text and 'Auth failed' in text
-        assert 'Closed idle Claude sessions: 3000' in text and "process-tree proof: 3000" in text
-        assert '2997 more windows' in text and '[ap:4Y02WI]' in text
+    assert 'AUTOMATED ACCOUNT SWITCH FAILED' in text and 'Auth failed' in text
+    assert 'Closed idle Claude sessions: 3000' in text and "process-tree proof: 3000" in text
+    assert '2997 more windows' in text and '[ap:4Y02WI]' in text
 
 
 def test_utf8_ceiling_reserves_pointers_and_never_stringifies_nested_values():

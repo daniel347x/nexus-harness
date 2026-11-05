@@ -10,17 +10,16 @@
   'use strict';
   const POLL_MS = 60000, PENDING_MS = 5000, RETRY_MS = 20000, TIMEOUT_MS = 12000, STALE_SECONDS = 300;
   // Shown as grey "?" in place while a provider has no reading, so the row keeps its shape.
-  const EXPECTED = {claude: ['five-hour', 'weekly', 'Fable weekly'], chatgpt: ['weekly']};
+  const EXPECTED = {claude: ['weekly', 'Fable weekly'], chatgpt: ['weekly']};
   const PROVIDERS = {claude: 'Claude', chatgpt: 'GPT'};
 
   const finite = value => typeof value === 'number' && Number.isFinite(value);
   const percentText = value => Math.round(value) + '%';
-  // "five-hour" -> 5h, "weekly" -> wk, "Fable weekly" -> Fable, anything else keeps its own words.
+  // "weekly" -> wk, "Fable weekly" -> Fable, anything else keeps its own words.
   function shortLabel(label) {
     const text = String(label || '').trim();
-    if (/^five-hour$/i.test(text)) return '5h';
     if (/^weekly$/i.test(text)) return 'wk';
-    return text.replace(/\s+weekly$/i, '').replace(/^five-hour\b/i, '5h') || '?';
+    return text.replace(/\s+weekly$/i, '') || '?';
   }
   function planLabel(plan) { const max = /max_(\d+)x/i.exec(plan || ''); return max ? 'Max ' + max[1] + '×' : String(plan || ''); }
   function ago(seconds) {
@@ -52,7 +51,7 @@
   //   id=opc-pane@quotaGauges,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Sidebar quota gauges retain provider age stale/reset-passed unknown and backoff semantics; GPT tooltips name the current native/mapped login and distinguish the legacy UNVERIFIED Codex reading from active-subscription proof. Viewing or refresh never selects.,
+  //   comment=Sidebar quota gauges use weekly Claude placeholders and retain provider age stale/reset-passed unknown and backoff semantics; GPT tooltips name the current native/mapped login and distinguish the legacy UNVERIFIED Codex reading from active-subscription proof. Viewing or refresh never selects.,
   // ]
   function quotaGauges(u, now, fetchError = null) {
     const age = u && finite(u.ageSeconds) ? u.ageSeconds : null;

@@ -123,8 +123,8 @@ function operation(phase, account = 'work', detail = '') {
 
 function quota(label, percent = label === 'work' ? 12 : 76) {
   return { schemaVersion: 1, backend: 'usage', now: Date.now()/1000, ageSeconds: 120, refreshing: false,
-    claude: { ok:true, account:{label}, windows:[{label:'five-hour',percent,resets_at:Date.now()/1000+7200},
-      {label:'weekly',percent:34,resets_at:Date.now()/1000+172800},{label:'Fable weekly',percent:56,resets_at:Date.now()/1000+172800}] } };
+    claude: { ok:true, account:{label}, windows:[{label:'weekly',percent,resets_at:Date.now()/1000+7200},
+      {label:'Fable weekly',percent:56,resets_at:Date.now()/1000+172800}] } };
 }
 
 function quotaLimited(label) {
@@ -133,7 +133,7 @@ function quotaLimited(label) {
     claude: { ok:false, stale:true, rate_limited:true, retry_at: now + 600, observed_at: now - 700,
       note:'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
       error:'usage endpoint: HTTP 429', account:{label},
-      windows:[{label:'five-hour',percent:88,resets_at:now+3600},{label:'weekly',percent:12,resets_at:now+86400}] } };
+      windows:[{label:'weekly',percent:88,resets_at:now+3600},{label:'Fable weekly',percent:12,resets_at:now+86400}] } };
 }
 
 function quotaNoGood(label) {
@@ -517,17 +517,20 @@ test('a foreign quota label is never displayed and a passed reset never shows it
   assert.ok(String(passed.children[2].className).split(' ').includes('account-quota-reset-passed'),'a passed reset uses the orange inline marker');
 });
 
-test('a reading without a five-hour window shows the weekly windows alone; a missing weekly stays unknown', async () => {
-  // Anthropic retires Max's five-hour window (2026-10-30): no unknown 5-hour row once the reading drops it.
+test('weekly-only readings show both weekly windows; either missing weekly stays unknown', async () => {
   const without=(label,keep)=>{const q=quota(label);q.claude.windows=q.claude.windows.filter(w=>keep.includes(w.label));return q;};
   const page=boot({quotaRoute:label=>({status:200,body:without(label,['weekly','Fable weekly'])})});
   await tick();
   assert.doesNotMatch(page.ui.quotas.outerHTML,/5-hour|— used/);
-  assert.match(page.ui.quotas.outerHTML,/Weekly.*34% used.*Fable weekly.*56% used/);
+  assert.match(page.ui.quotas.outerHTML,/Weekly.*76% used.*Fable weekly.*56% used/);
   const weeklyOnly=boot({quotaRoute:label=>({status:200,body:without(label,['weekly'])})});
   await tick();
   assert.doesNotMatch(weeklyOnly.ui.quotas.outerHTML,/5-hour/);
   assert.match(weeklyOnly.ui.quotas.outerHTML,/Fable weekly.*— used.*Reset time unknown/);
+  const scopedOnly=boot({quotaRoute:label=>({status:200,body:without(label,['Fable weekly'])})});
+  await tick();
+  assert.match(scopedOnly.ui.quotas.outerHTML,/Weekly.*— used.*Reset time unknown.*Fable weekly.*56% used/);
+  assert.doesNotMatch(scopedOnly.ui.quotas.outerHTML,/5-hour/);
 });
 
 test('Cancel while waiting is terminal, leaves Personal ringed and immediately re-enables Switch', async () => {

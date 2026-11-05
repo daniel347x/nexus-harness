@@ -17,8 +17,7 @@ from claude_headless.restart_state import read_operations
 
 
 ACCOUNT = {'label': 'work', 'identity': 'work-id', 'epoch': 2, 'config_dir': None}
-QUOTA = {'ok': True, 'windows': [{'label': 'weekly', 'percent': 12, 'resets_at': '2026-11-01'},
-                                {'label': 'five-hour', 'percent': 3, 'resets_at': '2026-10-25T12:00Z'}]}
+QUOTA = {'ok': True, 'windows': [{'label': 'weekly', 'percent': 12, 'resets_at': '2026-11-01'}]}
 ARGS = ['--account', 'work', '--close-idle', '--resume', CANONICAL, '--notify-manager']
 
 
@@ -173,7 +172,7 @@ def test_switch_notice_reconnects_same_uuid_after_host_restart_once(tmp_path, ou
             [notice] = input_lines(host, sid, 2)
             text = notice['message']['content']
             assert text.startswith('AUTOMATED ACCOUNT SWITCH ' + outcome.upper())
-            assert 'Active account: work' in text and 'weekly 12%' in text and 'five-hour 3%' in text
+            assert 'Active account: work' in text and 'weekly 12%' in text
             assert 'Closed idle Claude sessions: 1' in text and 'process-tree proof: 1' in text
             assert 'cc-worker' not in text and 'cc-helper' not in text
             assert sent['closed'] == ['cc-worker (generation 1, role worker)'] and sent['stopped'] == ['cc-helper']
@@ -350,7 +349,10 @@ def test_current_manager_unavailable_and_episode_controls_survive_recovery(tmp_p
         host = AlarmHost(tmp_path / 'state')
         try:
             wake, key, finalize = lifecycle_alarm(host, monkeypatch)
-            separate = wake.arm(rate_limit_type='five_hour', resets_at=2000000300, program='[ap:SEPARATE]')
+            record_account_switch_notice(host.store, notice_id='separate-switch',
+                recipient=host.manager['execution_id'], requested_account='separate', clock=lambda: 2000000300)
+            separate = record_account_switch_notice(host.store, notice_id='separate-switch', outcome='complete',
+                account={'label': 'separate'}, quota={'ok': False}, clock=lambda: 2000000300)
             separate_before = host.store.get('quota_checks', '', separate['episode_id'])
             if mode == 'missing':
                 host.manager['role'] = 'worker'

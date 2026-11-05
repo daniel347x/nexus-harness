@@ -88,7 +88,7 @@ still use contained JSONL history through `claude_reader.py`. Source, role,
 generation and capabilities are explicit, with honest incidents,
 native retries, silence, background tasks and unknown ownership—not inferred
 busy/idle or task acceptance. Browsing cannot launch/resume/control a process; only an
-Send reconnects a collected/ended registered Manager conversation (including the host's scheduled five-hour recovery notice).
+Send reconnects a collected/ended registered Manager conversation.
 The desktop ribbon names the **conversation being viewed** immediately after its context pie,
 in blue, with a maximum width, ellipsis and the whole name on hover. A Manager's name is a drop-down
 of that conversation's family (primary and sub-sessions, both backends, older families too), in Programs'
@@ -109,7 +109,7 @@ chips and is unchanged. A page reload activates this browser-only change.
 It is the only status line always shown: the
 session details, scope/leaf, target, paging controls, Tools only, preview lines, status
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
-means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (five-hour), resets 14:50.* The host's five-hour `quota_recovery_check` adds one line: *Manager recovery check due at … / sent / delivery problem …*. The current Manager receives one labelled notice at the structured reset + 5 min and coordinates Conductors; no interrupted turn is replayed. Manual Send/account switching and resume remain available. Other windows have no automatic notice. The row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that text on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
+means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (weekly), resets 14:50.* No interrupted turn is replayed; recovery is manual. Send/account switching and resume remain available. The row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that text on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
 the **Following / Paused** toggle, **⤒ First** (the conversation's very first message), jumps
 between your messages and between final answers, a thinking open/close switch, Tools only, Subagents,
 **★ Starred**, then **Reload** (the same newest-turn reload) and, at its right end,
@@ -955,7 +955,8 @@ items: **🔒 Seal** (recorded `stopped`), **✓ Seal and accept** (`completed`,
 owed), **🔒 Seal again** for a reopened program, or **🔓 Unseal** for a sealed one (*Sealing from the Manager App*,
 under Cards below). The same menus work on desktop
 and phone; phone targets are at least 44 px high. Choices close the menu; Escape or a tap outside dismisses
-it, arrow keys move between its actions, and background list replacement waits while it is open.
+it, arrow keys move between its actions, and background list replacement waits while it is open,
+including a hover exit when a menu near the list's bottom fits upward over its own button.
 **⊟** closes every expander and quiet bar; reopening shows only the first level. **⊞** opens every descendant
 and bar without a cap or confirmation, paging native lists through the existing detail queue. In-page choices
 remain exact beyond the unchanged 1,000-key remembered-preference store.
@@ -1182,7 +1183,9 @@ handling; no cross-origin OPTIONS grant; no-store):
   ACK) and answers the index; an already starred key keeps its first copy, a retained one is restored exactly.
   `{schemaVersion:1,key,starred:true}` with no `ref` (the ★ list's Star again) only restores a retained star (404
   `missing` for a key never saved; nothing is read). `{schemaVersion:1,key,starred:false}` moves the entry and body to
-  `retained`; `{schemaVersion:1,key,note}` sets the note of an active or a retained entry (multi-line, CRLF stored as LF,
+  `retained`; adding `note:""` to that unstar clears its note and `noted` in the same locked index publication, including
+  when already retained. Its saved body, original star time and other metadata stay; this is one request, not two calls.
+  `{schemaVersion:1,key,note}` sets the note of an active or a retained entry (multi-line, CRLF stored as LF,
   outer whitespace trimmed, at most 16,000 characters; `""` clears; 404 `missing` for a key never starred; the entry's
   `noted` is stamped whenever the note's text changes and goes with it). Every index reply (GET and POST) carries `stars`,
   `retainedNotes` and, additively, `retainedNoted`: the retained entries that carry a note, whole index entries as
@@ -1506,8 +1509,14 @@ without body equality.
 The receipt keeps **pane accepted**, **durable inbox pending**, **history delivered**, native turn
 **completed/failed**, and **uncertain/conflict** distinct. A pending inbox is not yet history delivery;
 a completed turn is not task acceptance or proof that every background effect stopped. Reply loss,
-page reload or pane restart only queries that same intent/id, never posts it again. A missing receipt
-stays uncertain. **I checked — release it** records your deliberate disposition after looking at the
+page reload or pane restart only queries that same intent/id, never posts it again. A missing native
+receipt stays uncertain. If the pane's own journal explicitly answers that a **launch** receipt is absent
+(HTTP 404 `missing`), the browser stops watching that operation, including after reload. Creation is
+still unknown, not failed: its saved opening returns to the empty editor or a separate draft chip,
+with one nonpersistent note to check Manager Sessions before sending it or starting another Manager.
+The full launch record and any earlier evidence stay retained; no create or Send is repeated.
+Offline, authentication and server/read errors keep the same query-only observation.
+**I checked — release it** records your deliberate Send disposition after looking at the
 conversation; it keeps the original and never resends it. Exact native evidence can clear only the
 unchanged same target/draft and persisted original. Desktop reload keeps its draft; the phone retains
 its existing exact-restored-draft recovery rule. Edits, retargets and away-and-back changes invalidate
@@ -1743,8 +1752,7 @@ current behavior only.
   two taps, and its row has no room: `/m` is unchanged.
 * **Quota row** (desktop sidebar only, under ＋ New Manager, above the Show filter; `static/sessions-quota.js`,
   never loaded by `/m` or `/m-programs.html`): one small gauge per allotment window the phone's Context
-  view shows (Claude five-hour `5h` while Anthropic still reports it, `wk`, `Fable`; every ChatGPT window; the
-  usage reading leaves out a five-hour window with no figure or a reset over an hour old), each a pie, short label and
+  view shows (Claude `wk`, `Fable`; every ChatGPT window), each a pie, short label and
   the share **used** with the time until that window resets in brackets (`(4h 50m)` under a day,
   `(5d 3h)` beyond; nothing once passed or unknown), turning green → orange → red (`--quota-*` thresholds in the `sessions.css`
   theme block); hover gives left/used, reset time, freshness (Fable's weekly share, ChatGPT model
@@ -1902,7 +1910,7 @@ label → folder mapping and the selector (its `status --json` supplies the acti
 public identity). The app offers every label that status reports and one durable operation:
 
 - **Phone → Context → Claude Max:** tap any enrolled label (**Personal**, **Work**, a third label …) to
-  view that account's own 5-hour (only while the reading carries it), weekly and Fable-weekly percentages
+  view that account's own weekly and Fable-weekly percentages
   used (a missing weekly window shows as unknown) and the countdown/time to each
   reset. The **green ring** stays on the default for new work. Viewing another account gives its
   button an **orange outline** and a large orange **NOT the default for new work** heading above its quota.
@@ -1994,9 +2002,6 @@ endpoint attempts, account label, parent caller and status only (bounded 1 MiB, 
 Activation: guarded pane-only restart, then reload desktop and phone pages. No Claude host restart
 is needed for view/cancel controls alone. Observer retirement/recovery notices require a separately authorized
 guarded Claude-host restart to load the new host Python; these repository changes do not activate it themselves.
-The independent five-hour notice can be controlled exactly with `oc.sh claude_notices defer EPISODE` or
-`cancel EPISODE` (inspect with `list --json`); the halt display says **not armed**, retaining any already admitted
-notice receipt honestly. Other episodes keep reset+five-minutes behavior; same-episode halts/restarts do not rearm it.
 
 ## Teams message breaks (Ctrl+M)
 
@@ -2523,9 +2528,16 @@ program ★ and trimming: a starred item never keeps its program or conversation
   conversation starts at the list's top). This conversation names it on a very small second line under its smaller label
   (the page's `here().title`: the ribbon's name, Chat's title), elided in the middle so its start and end always show
   (`paintHere`). **★ Starred · 📝 Noted**, two switches: both lit is the stars
-  then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list, newest note first;
-  tapping the one lit switch hands over to the other. The scope and switches are remembered per device
-  (`pane_stars_list_v1`). A text filter, newest star first. Each entry's top row, desktop and phone: **its conversation**,
+  then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list;
+  the switches are independent, so turning the last one off leaves an empty list (both off), never lights the other.
+  A deliberate ★ or 📝 way in may light only the filter it promises. The scope and switches are remembered per device
+  (`pane_stars_list_v1`). A text filter and a small **Manager session / Date · newest** sort selector, remembered in that
+  same device preference: by default numbered Manager families come first, highest number first, each primary before
+  its lettered sub-sessions (256, 256-a, 256-b), each session's items earliest to latest by message time, then star time.
+  Other items follow by newest star date (noted lists: last note change); Date puts newest stars first and noted lists
+  newest note change first, falling back to star then message time. Unknown dates use stable key order. Sorting uses only
+  saved metadata and the shared `manager-order.js`, never per-entry lookups; a worker's launching Manager is not its own
+  conversation. Each entry's top row, desktop and phone: **its conversation**,
   **date and time** (today included), **(sent)** for a message or **(called)** for a tool call, then
   **Show ↗** and, on the desktop, **⋯** at the far right. **The entry's ⋯** (every entry, opened or not, starred or 📝;
   on the phone, whose one-line row has no room for it, a press and hold on the entry's head: `holdEntries`, the rounds
@@ -2533,6 +2545,11 @@ program ★ and trimming: a starred item never keeps its program or conversation
   and its text selection are not part of it) holds what needs no opening: **Edit note** (or **Add note**: the Edit Note
   window at once), **Remove star** (**☆ Star again** on an unstarred entry), **↩ Reply**, **Copy**, **⤢ Large view**
   (the saved copy in the large reader, read first if need be; the entry stays closed) and, with a note, **Delete note**.
+  Every entry's top/phone-hold and bottom **⋯** also offers **Remove star and delete note**, even if one is already absent:
+  one confirmation, **Remove this star and delete its note?**, then one exact-key request through the existing star/note
+  queue. Both changes share the store's existing unstar transaction; a failure restores the displayed star and note,
+  says the action was not confirmed and reads back the store (a lost reply may still have landed). No second prompt,
+  new store or saved-body deletion. Ordinary separate actions keep their own behaviour.
   They are the bottom row's own actions (one handler each), and the same menu is every conversation entry's and rounds-list
   row's ⋯ (`itemMenu`, above and below). Remove star asks first unless the list shows This
   conversation (This program and All ask, naming the entry; `unstarAsked`), then behaves as ★ Unstar; Delete note always
@@ -2573,13 +2590,16 @@ program ★ and trimming: a starred item never keeps its program or conversation
   open; other entries, their readers, the list's scroll, filter and scope stay as they were. Notes edited from elsewhere
   do not open or close a list entry. **★ Unstar** keeps the entry listed, dimmed, until you
   leave the pane (hide it, or go to another phone tab: `listShown`), its note shown and its Note still there, and **☆ Star** restores it exactly (saved copy and note as last
-  edited). **▴** closes the entry from the bottom and brings its head near the list's top, with the following entries below,
+  edited). The head's **🧹** clears currently greyed-out rows **from this view now**, including grey retained-note rows,
+  with no question and no star, note, saved-copy or stored-preference write. Reads and repaints keep them cleared until
+  the pane is left; returning lists any retained notes again, and re-starring a cleared item brings it back at once.
+  Automatic grey-until-pane-leave behaviour otherwise stays. **▴** closes the entry from the bottom and brings its head near the list's top, with the following entries below,
   so reading can continue down the list; the head's own toggle still closes in place. The menu is a native top-layer
   popover, not clipped by the list: a tap outside, Escape or a repaint that rebuilds its row closes it. Arrow keys move
   between its actions. Narrow desktop columns still wrap the row. These button changes need only a page reload.
   A never-starred call still needs its ☆ first; re-starring brings its note back. **An unstarred item that
   still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
-  `retainedNoted`, newest note first by its `noted` time, else its star's), in the same scope and text filter; it opens
+  `retainedNoted`, in the selected Manager-session or date order), in the same scope and text filter; it opens
   its saved copy as any entry, with Show ↗, Note, ☆ Star (restoring it exactly), ⋯ (Copy and Delete note) and ▴, never Unstar.
   **Tap the entry's heading or plain note text first** for the saved copy and bottom buttons; its top-right Show and ⋯ (the phone: press and hold) are already there. Deleting its note removes that unstarred
   entry from the group at once. The count line says "N starred · M noted".
@@ -3879,7 +3899,7 @@ and API* above), and keeps refreshing. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
 *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
 the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
-minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its limits, the same for every chip of a model family: top half the weekly window (crimson), bottom half the five-hour window (orange-red), fading in from 65% used to full at 95%; Claude Code chips from the Claude reading, OpenCode `openai/*` chips from the ChatGPT plan's, any other model none. It takes the same cached `GET /api/usage` reading the Context view uses: Chat reads it itself once on load and then every 90 s while the page is visible (`STRIP_USAGE_MS`; Context reads it every 15 s), one request per read and never one per chip, and never `refresh=1`. That costs no provider calls of its own: the pane's one shared cache per login (`ReadingCache`) lets an ordinary read start a provider read only once its reading is 2 minutes old, one at a time, and none inside a 429 backoff, and `oc_usage.py`'s cross-process snapshot, shared with `oc.sh usage`, gates it again. The selected chip is the
+minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its weekly limit: the top half fades in crimson from 65% used to full at 95%; Claude Code chips use their actual generation's login reading, OpenCode `openai/*` chips use the ChatGPT plan's, any other model none. It takes the same cached `GET /api/usage` reading the Context view uses: Chat reads it itself once on load and then every 90 s while the page is visible (`STRIP_USAGE_MS`; Context reads it every 15 s), one request per read and never one per chip, and never `refresh=1`. That costs no provider calls of its own: the pane's one shared cache per login (`ReadingCache`) lets an ordinary read start a provider read only once its reading is 2 minutes old, one at a time, and none inside a 429 backoff, and `oc_usage.py`'s cross-process snapshot, shared with `oc.sh usage`, gates it again. The selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
 conversation filling the middle, and the text box with its five buttons at the bottom, under every view
 (*The text box under every view* below). One scroll below, **Refine setup** and **Last original** share one
@@ -4263,7 +4283,7 @@ the text box under it), as for Programs. On a
 **Context** shows four sections, in this order. **Manager context**: one line each, the desktop's
 context gauge, percent and `current / allowed` (e.g. `412K / 1M`) for every live Claude Manager and
 the selected one (marked). Then Dan's subscription allotments, each window with its percent and when
-it resets: **Claude Max** (five-hour while Anthropic still reports it, weekly and Fable weekly windows, with Fable's share of the
+it resets: **Claude Max** (weekly and Fable weekly windows, with Fable's share of the
 weekly total) and **ChatGPT** (its windows and model availability, Astra). Each provider's block
 carries its own banked resets at its bottom: Claude's are the active account's, followed by the
 allotment reading's age and its **Refresh**; ChatGPT's belong to its viewed login. Last, **OpenCode
@@ -4272,7 +4292,7 @@ reading's `reset_credits` (Anthropic's limit resets from `/api/oauth/usage?cedar
 Claude Code's CLI User-Agent, and GPT's `wham/rate-limit-reset-credits`) shows how many are available and one
 line each, soonest first, with its expiry in the phone's local time to the minute (`Thu 10-22
 15:24`) and a countdown (`in 21h 40m`); one expiring within 24 h turns red with *use it within
-24 h or lose it*. A Claude grant also names what it clears (`clears 5-hour + weekly`), its count
+24 h or lose it*. A Claude grant also names what it clears (`clears weekly`), its count
 when it holds several (`2× …`) and *held · not usable right now* when paused. A failed read says
 so, with its reason (never zero): for Claude, only `no_grant` is a verified *none banked*; a
 `surface` refusal or a missing block is *could not be read*. A stale reading's list is marked *as
@@ -4637,6 +4657,10 @@ API transport, isolated Chrome profiles, never production 9911):
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns), or it uses a real-frame CDP driver. `claude-follow` uses real frames for its row-end observations and full Following/paused/finished-round-marks/reload sequence, rather than cutting that sequence off at the virtual-time budget. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
+`starred-todo` runs the same shared list in desktop and phone styles: Manager/date order, saved rename/worker attribution,
+independent filters and remembered both-off, scoped/filter reads, top/phone-hold and bottom combined removal (one prompt,
+one request, cancellation, failure and the existing per-key note queue), retained evidence and view-only grey-row clear.
+`test_item_stars.py` checks the combined request's single locked publication, retained entry/body preservation and failure.
 `phone-table-widths` measures real rendered three- and four-column Markdown tables with long identifiers beside prose
 at phone/tablet widths, plus a wide table's own horizontal scroll, in chat, tool, Starred/whole-message and note styles.
 
@@ -4768,6 +4792,11 @@ uses real headless CDP mouse-down/up across a forced background redraw on a
 header, session, a row's ⋯ and the sticky Manager's ⋯ (each then choosing 💬 in its menu with a real click, the
 glance staying open); it also checks release outside the list,
 cancellation, blur and keyboard activation. Both named browser runners use its trusted-input driver.
+`old-program-menus` uses that same real-mouse driver on both shared sidebar presentations, with the two nominated older
+programs' title/card/launch shapes (done with Owed; one promoted from quick), an ordinary neighbor and a long favorites
+list. Top/bottom clicks and moving onto the body portal retain the menu and every enabled ordinary/card/seal action;
+Escape settles the held redraw. The transport permits GET only: no seal or mark is pressed. The focused
+`Programs menu:` Node case pins the hover-exit redraw during the opening click's anchoring hint.
 `claude-live-sessions.test.cjs` adds unpaged mixed roots and toggle races; `test_showcase_routes.py`
 checks independent-file persistence and `/m` guards; the focused visual-pin tests in
 `test_universe.py` / `test_universe_inventory.py` keep old done units visible without starring.
