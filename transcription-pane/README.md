@@ -2523,9 +2523,15 @@ program ★ and trimming: a starred item never keeps its program or conversation
   conversation starts at the list's top). This conversation names it on a very small second line under its smaller label
   (the page's `here().title`: the ribbon's name, Chat's title), elided in the middle so its start and end always show
   (`paintHere`). **★ Starred · 📝 Noted**, two switches: both lit is the stars
-  then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list, newest note first;
+  then the 📝 group below; ★ alone the stars; 📝 alone every item with a note, starred or not, one list;
   tapping the one lit switch hands over to the other. The scope and switches are remembered per device
-  (`pane_stars_list_v1`). A text filter, newest star first. Each entry's top row, desktop and phone: **its conversation**,
+  (`pane_stars_list_v1`). A text filter and a small **Manager session / Date · newest** sort selector, remembered in that
+  same device preference: by default numbered Manager families come first, highest number first, each primary before
+  its lettered sub-sessions (256, 256-a, 256-b), each session's items earliest to latest by message time, then star time.
+  Other items follow by newest star date (noted lists: last note change); Date puts newest stars first and noted lists
+  newest note change first, falling back to star then message time. Unknown dates use stable key order. Sorting uses only
+  saved metadata and the shared `manager-order.js`, never per-entry lookups; a worker's launching Manager is not its own
+  conversation. Each entry's top row, desktop and phone: **its conversation**,
   **date and time** (today included), **(sent)** for a message or **(called)** for a tool call, then
   **Show ↗** and, on the desktop, **⋯** at the far right. **The entry's ⋯** (every entry, opened or not, starred or 📝;
   on the phone, whose one-line row has no room for it, a press and hold on the entry's head: `holdEntries`, the rounds
@@ -2579,7 +2585,7 @@ program ★ and trimming: a starred item never keeps its program or conversation
   between its actions. Narrow desktop columns still wrap the row. These button changes need only a page reload.
   A never-starred call still needs its ☆ first; re-starring brings its note back. **An unstarred item that
   still carries a note stays in the list:** after the stars, under **📝 Noted, not starred · N** (the reply's
-  `retainedNoted`, newest note first by its `noted` time, else its star's), in the same scope and text filter; it opens
+  `retainedNoted`, in the selected Manager-session or date order), in the same scope and text filter; it opens
   its saved copy as any entry, with Show ↗, Note, ☆ Star (restoring it exactly), ⋯ (Copy and Delete note) and ▴, never Unstar.
   **Tap the entry's heading or plain note text first** for the saved copy and bottom buttons; its top-right Show and ⋯ (the phone: press and hold) are already there. Deleting its note removes that unstarred
   entry from the group at once. The count line says "N starred · M noted".

@@ -456,7 +456,7 @@
   const SCOPES = [['conversation', 'This conversation'], ['program', 'This program'], ['all', 'All']];
   // The two switches that say what is listed; list.kinds is 'both', 'starred' or 'noted'.
   const KINDS = [['starred', '★ Starred', 'Show starred items. With 📝 Noted off, only these'], ['noted', '📝 Noted', 'Show items with a note, starred or not. With ★ Starred off, only these']];
-  // Which scope and kinds the pane shows, per device (a display preference, like the pane toggles).
+  // Which scope, kinds and sort the pane shows, per device (display preferences, like the pane toggles).
   const LIST_KEY = 'pane_stars_list_v1';
   const SAVED = {partial: 'Saved while it ran: its output (or input) was not final yet.', preview: 'Archived: only its one-line preview was kept.',
     oversize: 'Too large to save whole: what the reader allowed is kept.'};
@@ -793,16 +793,35 @@
   // on screen, kept in place), newest star first, and the 📝 group, the unstarred entries that still carry a note, newest
   // note first (noted, else their star's time). ★ alone: the starred entries. 📝 alone: every entry with a note, starred
   // or not, one list, newest note first.
+  // @beacon[
+  //   id=opc-pane@itemOrder,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Orders the shared ★ list from saved facts only: Manager families through opcManagerOrder.compare (highest number then primary then letters) and each session's items earliest first; non-Managers follow by newest date. Date mode keeps newest star or note-change first with message-time fallback; stable key ties and no per-entry reads.,
+  // ]
+  function itemOrder(a, b, noting = false) {
+    const stamp = entry => (noting && Number.isFinite(entry.noted) ? entry.noted :
+      Number.isFinite(entry.pinned_at) ? entry.pinned_at : Number.isFinite(entry.time) ? entry.time : 0);
+    if (list.sort === 'manager') {
+      const x = managerIndex(a[1]), y = managerIndex(b[1]), order = globalThis.opcManagerOrder;
+      const family = order?.compare({names: x ? ['Manager-Session-' + x] : []}, {names: y ? ['Manager-Session-' + y] : []}) || 0;
+      if (family) return family;
+      if (x && y) {
+        const time = entry => Number.isFinite(entry.time) ? entry.time : Number.isFinite(entry.pinned_at) ? entry.pinned_at : Infinity;
+        return (time(a[1]) - time(b[1])) || a[0].localeCompare(b[0]);
+      }
+    }
+    return stamp(b[1]) - stamp(a[1]) || a[0].localeCompare(b[0]);
+  }
   function scoped(here, scope) {
     const filter = list.filter.trim().toLowerCase(), rows = new Map([...list.gone, ...entries()]);
     const fits = ([key, e]) => (scope === 'all' || (scope === 'conversation' ? e.session === here.session :
       !!here.program && e.label?.program === here.program)) && (!filter || [what(e), e.excerpt, noteOf(key, e.note), e.label?.title, e.label?.role,
       e.label?.program, e.session].filter(Boolean).join(' ').toLowerCase().includes(filter));
-    const newestNote = (a, b) => (b[1].noted || b[1].pinned_at || 0) - (a[1].noted || a[1].pinned_at || 0);
     const kept = [...retainedNoted].filter(([key]) => !rows.has(key) && !isStarred(key) && !!noteOf(key)).filter(fits);
-    if (list.kinds === 'noted') return {starred: [], noted: [...[...rows].filter(([key, e]) => !!noteOf(key, e.note)).filter(fits), ...kept].sort(newestNote)};
-    const starred = [...rows].filter(fits).sort((a, b) => (b[1].pinned_at || 0) - (a[1].pinned_at || 0));
-    return {starred, noted: list.kinds === 'both' ? kept.sort(newestNote) : []};
+    if (list.kinds === 'noted') return {starred: [], noted: [...[...rows].filter(([key, e]) => !!noteOf(key, e.note)).filter(fits), ...kept].sort((a, b) => itemOrder(a, b, true))};
+    const starred = [...rows].filter(fits).sort(itemOrder);
+    return {starred, noted: list.kinds === 'both' ? kept.sort((a, b) => itemOrder(a, b, true)) : []};
   }
   // An entry's saved copy, read once per mounted list (an opened entry, or ⤢ Large view from a closed one's ⋯); answers
   // when it is in list.bodies (data or error).
@@ -1200,19 +1219,19 @@
     try { const kept = JSON.parse(localStorage.getItem(LIST_KEY)); return kept && typeof kept === 'object' ? kept : {}; } catch (_) { return {}; }
   }
   function rememberList() {
-    try { localStorage.setItem(LIST_KEY, JSON.stringify({scope: list.scope, kinds: list.kinds})); } catch (_) { /* display preference only */ }
+    try { localStorage.setItem(LIST_KEY, JSON.stringify({scope: list.scope, kinds: list.kinds, sort: list.sort})); } catch (_) { /* display preference only */ }
   }
   // @beacon[
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one ★ Starred list, mounted once in the desktop's #stars-pane or phone's #m-starred and left mounted while hidden. Remembered conversation/program/all scope and ★ Starred/📝 Noted switches, text filter, stars then retained noted items (noted-only: every note newest first). This conversation is whatever conversation the page says is on screen (here(): {session, program, title}); its button names it on a very small second line, elided in the middle (paintHere). Head/plain-note taps keep the head in place through saved-copy loads and repaints; bottom ▴ places it near the top before collapsing. savedReader keeps each reader and its choices/scroll, with Expand over the page. Every entry's top row ends in ⋯ (desktop) with the entry's actions without opening it (listItem: Edit note, Remove star, ↩ Reply, Copy, ⤢ Large view, Delete note); on the phone a press-and-hold on the head opens that menu (holdEntries, wired per mount). Remove star asks first unless the list shows This conversation (unstarAsked); Delete note always asks. The bottom row: Show ↗ read-only, Note (successful Save folds this entry; RA&S at once), ★ Unstar/☆ Star, ⋯ (↩ Reply on a message or tool call, Copy for a Manager with toast feedback, Delete note with the existing confirm), ▴. Notes stay whole Markdown; links open and text selects. Unstarred entries stay dimmed until the pane is left; retained notes remain listed. Repaints wait under a press/selection or while hidden; menu popovers belong to the rebuilt row and close with it. corner sits at the head's right end.,
+  //   comment=The one mounted ★ list for desktop and phone: remembered scope switches and Manager-session/date sort (itemOrder) from saved metadata only; stars then retained notes and noted-only every note. The conversation scope follows and names the viewed conversation. Head/plain-note taps and bottom collapse preserve the keyed head and cached readers with their choices and scroll; Expand stays over the page. Every top menu (phone head hold) and opened bottom menu uses the entry's existing actions. Remove star asks except in This conversation; Delete note always asks. Notes stay whole Markdown; unstarred entries stay dimmed until pane leave. Repaints defer under a press or selection or while hidden; row-owned popovers close with their row. corner sits at the head's right end.,
   // ]
   function openList({host, overlay = null, corner = null, scope = null, here = null, show = null} = {}) {
     if (!host) return false;
     closeList();
     const doc = host.ownerDocument, el = maker(doc), kept = rememberedList();
-    list = {host, overlay, corner, scope: scope || (SCOPES.some(([value]) => value === kept.scope) ? kept.scope : 'all'), kinds: ['starred', 'noted'].includes(kept.kinds) ? kept.kinds : 'both',
+    list = {host, overlay, corner, scope: scope || (SCOPES.some(([value]) => value === kept.scope) ? kept.scope : 'all'), kinds: ['starred', 'noted'].includes(kept.kinds) ? kept.kinds : 'both', sort: kept.sort === 'date' ? 'date' : 'manager',
       filter: '', here, show, open: new Set(), bodies: new Map(), reading: new Map(), boxes: new Map(), gone: new Map(), dirty: false, pressed: false, anchor: null, where: null};
     const panel = el('div', undefined, 'opc-stars-panel'), top = el('div', undefined, 'opc-stars-top');
     const scopes = el('div', undefined, 'opc-stars-scopes'), kinds = el('div', undefined, 'opc-stars-kinds'), filter = el('input', undefined, 'opc-stars-filter');
@@ -1240,8 +1259,13 @@
     }
     filter.type = 'search'; filter.placeholder = 'Filter'; filter.autocomplete = 'off'; filter.spellcheck = false; filter.setAttribute('aria-label', 'Filter the starred items');
     filter.addEventListener('input', () => { list.filter = filter.value; list.anchor = null; paintList(); });
+    const sort = el('select', undefined, 'opc-stars-sort'); sort.setAttribute('aria-label', 'Sort Starred');
+    sort.title = 'Manager session: newest family first, primary then letters, items earliest first. Date: newest star first; noted lists use the note’s last change. Missing dates fall back to the message time.';
+    for (const [value, label] of [['manager', 'Manager session'], ['date', 'Date · newest']]) { const option = el('option', label); option.value = value; sort.append(option); }
+    sort.value = list.sort;
+    sort.addEventListener('change', () => { list.sort = sort.value; list.anchor = null; rememberList(); paintList(true); });
     const items = el('ol', undefined, 'opc-stars-items'), empty = el('p', '', 'opc-stars-empty'), count = el('span', '', 'opc-stars-count');
-    top.append(el('strong', '★ Starred', 'opc-stars-title'), count, ...(corner ? [corner] : []), scopes, kinds, filter);
+    top.append(el('strong', '★ Starred', 'opc-stars-title'), count, ...(corner ? [corner] : []), scopes, kinds, sort, filter);
     panel.append(top, items, empty);
     Object.assign(list, {count, scopes, kindBox: kinds, filterBox: filter, items, empty});
     host.replaceChildren(panel);
