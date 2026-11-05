@@ -134,33 +134,34 @@
   //   id=opc-pane@opcItemStars.set,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one ☆ setter every page and the rounds pop-up call with a stamped star {key, ref}: optimistic (subscribers and painted ☆ change at once), idempotent, serialized per key with that key's note saves (queues); its reply is settled (settle: newest write wins on screen); starring sends the conversation's display hints (setContext); a star with no ref (the ★ list's Star again) only restores a retained one; a server failure reverts, notifies again, shows its own short note and resolves false. No confirmation.,
+  //   comment=The shared optimistic ☆ setter and per-key queue with note saves; settle orders replies. Optional deleteNote on unstar sends one combined request and rolls back both projections on failure; ordinary unstar retains the note. A row ref captures saved display hints; Star again restores retained evidence without rereading. Failures notify and resolve false; confirmation belongs to the caller.,
   // ]
-  function set(star, on) {
+  function set(star, on, {deleteNote = false} = {}) {
     if (!validStar(star) || typeof on !== 'boolean' || !api.available) return Promise.resolve(false);
-    const key = star.key, before = queues.get(key) || Promise.resolve();
+    const key = star.key, clearNote = !on && deleteNote, before = queues.get(key) || Promise.resolve();
     const run = before.then(async () => {
-      if (isStarred(key) === on) return true;
+      if (isStarred(key) === on && (!clearNote || !noteOf(key))) return true;
       const previous = stars.get(key), keptNote = retainedNotes.get(key), keptEntry = retainedNoted.get(key);
       if (on) { stars.set(key, {pending: true, kind: key.includes('/', key.indexOf('@')) ? 'call' : 'message'}); retainedNoted.delete(key); }
       // An unstarred item's note stays on screen, and a noted one stays in the ★ list (its 📝 group).
       else { stars.delete(key); if (previous?.note) { retainedNotes.set(key, previous.note); if (!previous.pending) retainedNoted.set(key, previous); } }
+      if (clearNote) { retainedNotes.set(key, ''); retainedNoted.delete(key); }
       emit(new Set([key]));
       try {
         // A row's star carries its ref (read again and saved); the ★ list's Star again has none (a retained star restored).
         const fresh = on && typeof star.ref === 'string';
-        const body = on ? {schemaVersion: 1, key, ...(fresh ? {ref: star.ref} : {}), starred: true} : {schemaVersion: 1, key, starred: false};
+        const body = on ? {schemaVersion: 1, key, ...(fresh ? {ref: star.ref} : {}), starred: true} : {schemaVersion: 1, key, starred: false, ...(clearNote ? {note: ''} : {})};
         const label = fresh && contextOf ? safeLabel(contextOf()) : null;
         if (label) body.label = label;
         emit(await write(key, body));
-        showNote(on ? 'Starred · saved' : 'Unstarred · kept in the ★ list’s history', false);
+        showNote(clearNote ? 'Star removed and note deleted · saved copy kept' : on ? 'Starred · saved' : 'Unstarred · kept in the ★ list’s history', false);
         return true;
       } catch (e) {
         if (previous) stars.set(key, previous); else stars.delete(key);
         if (keptNote === undefined) retainedNotes.delete(key); else retainedNotes.set(key, keptNote);
         if (keptEntry === undefined) retainedNoted.delete(key); else retainedNoted.set(key, keptEntry);
         emit(new Set([key]));
-        showNote((on ? 'Star not saved: ' : 'Unstar not saved: ') + (e.message || 'unknown error'), true);
+        showNote((clearNote ? 'Remove star and delete note not confirmed: ' : on ? 'Star not saved: ' : 'Unstar not saved: ') + (e.message || 'unknown error'), true);
         return false;
       }
     });
@@ -454,9 +455,9 @@
   // read-only reveal (show); the list reads the index only (a saved copy once an entry is opened), never pages through
   // Programs.
   const SCOPES = [['conversation', 'This conversation'], ['program', 'This program'], ['all', 'All']];
-  // The two switches that say what is listed; list.kinds is 'both', 'starred' or 'noted'.
+  // Independent switches: list.kinds is 'both', 'starred', 'noted' or 'none' (both off).
   const KINDS = [['starred', '★ Starred', 'Show starred items. With 📝 Noted off, only these'], ['noted', '📝 Noted', 'Show items with a note, starred or not. With ★ Starred off, only these']];
-  // Which scope and kinds the pane shows, per device (a display preference, like the pane toggles).
+  // Which scope, kinds and sort the pane shows, per device (display preferences, like the pane toggles).
   const LIST_KEY = 'pane_stars_list_v1';
   const SAVED = {partial: 'Saved while it ran: its output (or input) was not final yet.', preview: 'Archived: only its one-line preview was kept.',
     oversize: 'Too large to save whole: what the reader allowed is kept.'};
@@ -790,19 +791,39 @@
     return true;
   }
   // The list's rows under its scope, kinds and filter. Both: the starred entries (with any unstarred while this pane is
-  // on screen, kept in place), newest star first, and the 📝 group, the unstarred entries that still carry a note, newest
-  // note first (noted, else their star's time). ★ alone: the starred entries. 📝 alone: every entry with a note, starred
-  // or not, one list, newest note first.
+  // on screen, kept in place), and the 📝 group of retained notes. ★ alone: stars; 📝 alone: every note in one list;
+  // both off: empty. Each group uses the selected order below, from saved index facts only.
+  // @beacon[
+  //   id=opc-pane@itemOrder,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Orders the shared ★ list from saved facts only: Manager families through opcManagerOrder.compare (highest number then primary then letters) and each session's items earliest first; non-Managers follow by newest date. Date mode keeps newest star or note-change first with message-time fallback; stable key ties and no per-entry reads.,
+  // ]
+  function itemOrder(a, b, noting = false) {
+    const stamp = entry => (noting && Number.isFinite(entry.noted) ? entry.noted :
+      Number.isFinite(entry.pinned_at) ? entry.pinned_at : Number.isFinite(entry.time) ? entry.time : 0);
+    if (list.sort === 'manager') {
+      const x = managerIndex(a[1]), y = managerIndex(b[1]), order = globalThis.opcManagerOrder;
+      const family = order?.compare({names: x ? ['Manager-Session-' + x] : []}, {names: y ? ['Manager-Session-' + y] : []}) || 0;
+      if (family) return family;
+      if (x && y) {
+        const time = entry => Number.isFinite(entry.time) ? entry.time : Number.isFinite(entry.pinned_at) ? entry.pinned_at : Infinity;
+        return (time(a[1]) - time(b[1])) || a[0].localeCompare(b[0]);
+      }
+    }
+    return stamp(b[1]) - stamp(a[1]) || a[0].localeCompare(b[0]);
+  }
   function scoped(here, scope) {
+    if (list.kinds === 'none') return {starred: [], noted: []};
     const filter = list.filter.trim().toLowerCase(), rows = new Map([...list.gone, ...entries()]);
-    const fits = ([key, e]) => (scope === 'all' || (scope === 'conversation' ? e.session === here.session :
+    // A null in gone is a view-only cleared row. An active star overrides it; leaving the pane forgets it.
+    const fits = ([key, e]) => !!e && (scope === 'all' || (scope === 'conversation' ? e.session === here.session :
       !!here.program && e.label?.program === here.program)) && (!filter || [what(e), e.excerpt, noteOf(key, e.note), e.label?.title, e.label?.role,
       e.label?.program, e.session].filter(Boolean).join(' ').toLowerCase().includes(filter));
-    const newestNote = (a, b) => (b[1].noted || b[1].pinned_at || 0) - (a[1].noted || a[1].pinned_at || 0);
     const kept = [...retainedNoted].filter(([key]) => !rows.has(key) && !isStarred(key) && !!noteOf(key)).filter(fits);
-    if (list.kinds === 'noted') return {starred: [], noted: [...[...rows].filter(([key, e]) => !!noteOf(key, e.note)).filter(fits), ...kept].sort(newestNote)};
-    const starred = [...rows].filter(fits).sort((a, b) => (b[1].pinned_at || 0) - (a[1].pinned_at || 0));
-    return {starred, noted: list.kinds === 'both' ? kept.sort(newestNote) : []};
+    if (list.kinds === 'noted') return {starred: [], noted: [...[...rows].filter(([key, e]) => !!e && !!noteOf(key, e.note)).filter(fits), ...kept].sort((a, b) => itemOrder(a, b, true))};
+    const starred = [...rows].filter(fits).sort(itemOrder);
+    return {starred, noted: list.kinds === 'both' ? kept.sort((a, b) => itemOrder(a, b, true)) : []};
   }
   // An entry's saved copy, read once per mounted list (an opened entry, or ⤢ Large view from a closed one's ⋯); answers
   // when it is in list.bodies (data or error).
@@ -865,7 +886,7 @@
     const noting = list.kinds === 'noted';
     list.count.textContent = list.filter.trim() ? rows + ' shown' : noting ? noted.length + ' noted' : starred.length + ' starred' + (noted.length ? ' · ' + noted.length + ' noted' : '');
     list.empty.hidden = rows > 0;
-    list.empty.textContent = list.filter.trim() ? 'Nothing here matches the filter.' : (noting ? 'No notes' : 'Nothing starred') +
+    list.empty.textContent = list.kinds === 'none' ? 'Both filters are off. Choose ★ Starred or 📝 Noted to show items.' : list.filter.trim() ? 'Nothing here matches the filter.' : (noting ? 'No notes' : 'Nothing starred') +
       {conversation: ' in this conversation', program: ' in this program', all: ''}[scope] + ' yet.' +
       (scope === 'program' ? '' : noting ? ' Star a message or tool bar, then tap its 📝.' : ' Tap ☆ on a message or tool bar to star it.');
     if (anchor) {
@@ -911,7 +932,7 @@
   const MENU_TITLES = {copy: 'Copy a Markdown block for pasting into a Manager: what, where, when, the note, key and excerpt; nothing is sent',
     reply: call => call ? 'Reply to this tool call: say what you are answering, and the Manager gets it with a summary of this call'
       : 'Reply to this message: say what you are answering, and the Manager gets it with a summary of this turn',
-    remove: 'Delete this note after confirmation; its star and saved copy stay as they are', again: 'Star it again: its saved copy and note come back exactly',
+    remove: 'Delete this note after confirmation; its star and saved copy stay as they are', both: 'Remove the star and delete its note with one confirmation; the saved copy is kept', again: 'Star it again: its saved copy and note come back exactly',
     star: 'Star this: one tap saves it whole in the ★ Starred list', unstar: 'Remove the star: the saved copy stays in the ★ list’s history, and ☆ Star brings it back'};
   async function copyItem(key, entry, doc) { const ok = await copyText(forManager(key, entry), doc); showNote(ok ? '✓ Copied for a Manager' : 'Copy failed', !ok); }
   // Delete note: always asked (Delete this note?), then the note's own empty-text save; a failure keeps the note and says why.
@@ -921,6 +942,16 @@
     try { await saveNote(key, ''); }
     catch (e) { showNote('Note not deleted: ' + (e.message || 'unknown error'), true); }
     finally { if (button) button.disabled = false; }
+  }
+  // The combined list action asks once, then uses the same setter/queue as ☆ and the same store transaction as unstar.
+  async function removeStarAndNote(key, entry) {
+    if (!globalThis.confirm('Remove this star and delete its note?\n\n' + what(entry) + '\n\nThe saved copy is kept.')) return;
+    const opened = list, previous = opened?.gone.get(key), had = opened?.gone.has(key);
+    if (opened) opened.gone.set(key, entry);
+    const ok = await set({key}, false, {deleteNote: true});
+    if (list !== opened || !opened) return;
+    if (!ok) { if (had) opened.gone.set(key, previous); else opened.gone.delete(key); }
+    paintList();
   }
   // ↩ Reply from an item's record (reply.js, the page's or the page around it): star {key[, ref]}; text, when the caller
   // holds the message whole, else reply.js reads it.
@@ -933,9 +964,9 @@
   //   id=opc-pane@opcItemStars.menuControls,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The ⋯ menu's actions for one item, in one order wherever the menu is (a ★ list entry's top row, a conversation entry, a rounds-list row): Edit note (Add note), Remove star (☆ Star, ☆ Star again in the ★ list), ↩ Reply (gold while a reply waits), Copy, ⤢ Large view, then Delete note only with a note. Each is the caller's ONE handler for it, the same its row's own button calls; a handler not given leaves its action out (no editor, no reply view, nothing to show large). titles overrides an action's hover text where it stands.,
+  //   comment=Builds the shared item menu from caller-owned handlers: Edit/Add note star Reply Copy Large view Delete note. The ★ list alone supplies removeBoth for its one-confirmation combined action; conversation and rounds menus keep their existing actions. Missing handlers omit actions and titles overrides hover text.,
   // ]
-  function menuControls(el, {note = '', starred = true, again = false, call = false, edit = null, star = null, reply = null, waiting = false, copy = null, large = null, remove = null, titles = {}} = {}) {
+  function menuControls(el, {note = '', starred = true, again = false, call = false, edit = null, star = null, reply = null, waiting = false, copy = null, large = null, remove = null, removeBoth = null, titles = {}} = {}) {
     const act = (label, cls, fn, title) => { const b = el('button', label, 'opc-stars-action ' + cls); b.type = 'button'; b.title = title; b.addEventListener('click', fn); return b; };
     const out = [];
     if (edit) out.push(act(note ? 'Edit note' : 'Add note', 'opc-stars-menu-note', edit, (note ? 'Edit your note' : 'Add a note') + ' in the Edit Note window'));
@@ -945,6 +976,7 @@
     if (copy) out.push(act('Copy', 'opc-stars-menu-copy', copy, MENU_TITLES.copy));
     if (large) out.push(act('⤢ Large view', 'opc-stars-menu-large', large, titles.large || 'Read it in the large reader; Close or Escape comes back here'));
     if (remove && note) out.push(act('Delete note', 'opc-stars-menu-delete', remove, MENU_TITLES.remove));
+    if (removeBoth) out.push(act('Remove star and delete note', 'opc-stars-menu-both', removeBoth, MENU_TITLES.both));
     return out;
   }
   let menuSerial = 0;
@@ -952,7 +984,7 @@
   //   id=opc-pane@opcItemStars.entryMenu,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one ⋯ menu, a native auto popover in the top layer, for both of listItem's ⋯ (the top row's: every action valid on a closed entry; an opened entry's bottom row: ↩ Reply on a saved message or tool call, Copy and only with a note Delete note) and every itemMenu (a conversation entry, a rounds-list row). controls: its buttons, or a function building them afresh at each opening (an item's note and star as they are then). Kept inside its row (mount puts it there at its first opening) so removing that row closes it without changing the list's lifecycle; outside taps dismiss natively, and Escape is heard first while it is open, closing only the menu (a rounds panel or sheet under it stays). Opens and measures synchronously to fit above or below its button before paint (panel.showFrom(anchor): the same menu opened at another element, the phone's press-and-hold); arrow keys navigate its actions.,
+  //   comment=The one native top-layer ⋯ popover for list top/bottom menus and conversation/rounds itemMenu. The caller supplies its action buttons (the list includes combined removal) or rebuilds them at opening. Row-owned mounting retires it with its row; native outside dismissal and first-heard Escape close only the menu. Synchronous placement fits the button or phone hold anchor before paint; arrow keys navigate.,
   // ]
   function entryMenu(button, controls, doc, {mount = null} = {}) {
     const panel = maker(doc)('div', undefined, 'opc-stars-menu'), win = doc.defaultView;
@@ -1037,7 +1069,7 @@
   //   id=opc-pane@opcItemStars.listItem,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=One starred or 📝 retained entry: its top row names its saved conversation (Manager-Session-N; phone Session N with the number never elided, You kept on Dan's messages), the conversation date/time (sent or called; missing there, starred), then Show ↗ and ⋯, siblings of the head button, never nested or toggling the entry. That ⋯ (desktop; the phone's top row has no room, so a press-and-hold on the head opens the same menu: holdEntries, li.openMenu) is on every entry, opened or not, with what is valid without opening it: Edit note (Add note), Remove star (☆ Star again on an unstarred entry), ↩ Reply, Copy, ⤢ Large view (expandSaved, reading the saved copy first) and, only with a note, Delete note, built by menuControls, the conversation's and the rounds list's ⋯ (itemMenu) too. Each action has ONE handler, shared with the bottom row and its ⋯ (Copy, ↩ Reply and Delete note are copyItem, replyTo and deleteItemNote, every ⋯'s): Edit note is Note (editNote; a successful Save folds an opened entry), Remove star is ★ Unstar (kept listed, dimmed, through list.gone until the pane is left; ☆ Star restores it) but asks first (unstarAsked) unless the list shows This conversation, and Delete note always asks Delete this note? before its empty-text save. Head/plain-note taps and the cached saved reader are unchanged. An opened entry's bottom row keeps its Show, Note, ★ Unstar or ☆ Star (never asked), ⋯ (↩ Reply on a message or a tool call: reply.js with the saved copy in hand, a call named by its tool; Copy and confirmed Delete note) and ▴ (collapse from the bottom with its head near the list's top). The top menu's popover is the row's last child, so a repaint that removes the row closes it. No lookup, store, order, mounting or repaint policy change.,
+  //   comment=One shared starred or retained-note row: saved conversation identity and time with sibling Show and top menu (phone head hold), whole note and cached reader. Both menus share removeStarAndNote (one confirmation and one queued store request); separate note/star actions keep their prompts and retention. Unstars stay in list.gone until pane leave or view-only clear. Head/plain-note toggles preserve the reading anchor; successful Note folds this entry and bottom collapse places its head. Saved readers choices and scroll survive repaint; top popovers belong to their row.,
   // ]
   function listItem(key, entry, el, doc, noted = false) {
     const li = el('li', undefined, 'opc-stars-item'), off = (noted || list.gone.has(key)) && !isStarred(key), open = list.open.has(key), pending = noteStatus(key);
@@ -1080,12 +1112,12 @@
       list.gone.set(key, entry); void set({key}, false);
     };
     // Copy, ↩ Reply and Delete note are every ⋯'s own (copyItem, replyTo, deleteItemNote).
-    const copyIt = () => void copyItem(key, entry, doc), replyIt = () => replyTo({key}, entry, kept), deleteIt = event => void deleteItemNote(key, event);
+    const copyIt = () => void copyItem(key, entry, doc), replyIt = () => replyTo({key}, entry, kept), deleteIt = event => void deleteItemNote(key, event), removeBoth = () => void removeStarAndNote(key, entry);
     // ↩ Reply in the bottom row's ⋯, gold while it has a reply waiting.
     const reply = cls => { const b = act('↩ Reply', cls, replyIt, MENU_TITLES.reply(call), null); b.dataset.waiting = String(!!replies.waiting(key)); return b; };
     // The top row's ⋯ (desktop; the phone opens it by press-and-hold): every action valid without opening the entry.
     const top = menuControls(el, {note, starred: !off, again: true, call, edit: editor ? editIt : null, star: () => starIt(true),
-      reply: replies ? replyIt : null, waiting: !!replies?.waiting(key), copy: copyIt, large: event => expandSaved(key, entry, event.detail === 0), remove: deleteIt,
+      reply: replies ? replyIt : null, waiting: !!replies?.waiting(key), copy: copyIt, large: event => expandSaved(key, entry, event.detail === 0), remove: deleteIt, removeBoth,
       titles: {star: off ? MENU_TITLES.again : 'Remove the star (asked first unless the list shows This conversation): it stays here, dimmed, until you leave ★ Starred, and ☆ Star again restores it',
         large: 'Read its saved copy in a large view over the list; Close or Escape comes back here'}});
     const topMore = act('⋯', 'opc-stars-entry-more', null, 'This entry\'s actions: ' + top.map(b => b.textContent).join(', '), heading);
@@ -1120,9 +1152,10 @@
       (note ? 'Edit your note' : 'Add a note') + ': as many lines as you like, shown on this entry' + (off ? '; it is kept while unstarred' : ''));
     act(off ? '☆ Star' : '★ Unstar', 'opc-stars-toggle', () => starIt(), off ? MENU_TITLES.again : 'Unstar: it stays here until you leave this pane, and its saved copy is kept');
     // ↩ Reply on a saved message or tool call, as on the conversation's heads and tool bars, in ⋯ so the phone's row stays one line.
-    const more = act('⋯', 'opc-stars-more', null, 'More entry actions: ' + (replies ? 'Reply, ' : '') + 'Copy' + (note ? ' and Delete note' : ''));
+    const more = act('⋯', 'opc-stars-more', null, 'More entry actions: ' + (replies ? 'Reply, ' : '') + 'Copy' + (note ? ', Delete note' : '') + ', Remove star and delete note');
     const controls = [...(replies ? [reply('opc-stars-reply')] : []), act('Copy', 'opc-stars-copy', copyIt, MENU_TITLES.copy, null),
-      ...(note ? [act('Delete note', 'opc-stars-note-delete', deleteIt, MENU_TITLES.remove, null)] : [])];
+      ...(note ? [act('Delete note', 'opc-stars-note-delete', deleteIt, MENU_TITLES.remove, null)] : []),
+      act('Remove star and delete note', 'opc-stars-menu-both', removeBoth, MENU_TITLES.both, null)];
     actions.append(entryMenu(more, controls, doc));
     const collapse = act('▴', 'opc-stars-collapse', event => {
       // From a long entry's bottom its head is off screen. Bring it to the top BEFORE the existing toggle takes its
@@ -1200,19 +1233,19 @@
     try { const kept = JSON.parse(localStorage.getItem(LIST_KEY)); return kept && typeof kept === 'object' ? kept : {}; } catch (_) { return {}; }
   }
   function rememberList() {
-    try { localStorage.setItem(LIST_KEY, JSON.stringify({scope: list.scope, kinds: list.kinds})); } catch (_) { /* display preference only */ }
+    try { localStorage.setItem(LIST_KEY, JSON.stringify({scope: list.scope, kinds: list.kinds, sort: list.sort})); } catch (_) { /* display preference only */ }
   }
   // @beacon[
   //   id=opc-pane@opcItemStars.openList,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The one ★ Starred list, mounted once in the desktop's #stars-pane or phone's #m-starred and left mounted while hidden. Remembered conversation/program/all scope and ★ Starred/📝 Noted switches, text filter, stars then retained noted items (noted-only: every note newest first). This conversation is whatever conversation the page says is on screen (here(): {session, program, title}); its button names it on a very small second line, elided in the middle (paintHere). Head/plain-note taps keep the head in place through saved-copy loads and repaints; bottom ▴ places it near the top before collapsing. savedReader keeps each reader and its choices/scroll, with Expand over the page. Every entry's top row ends in ⋯ (desktop) with the entry's actions without opening it (listItem: Edit note, Remove star, ↩ Reply, Copy, ⤢ Large view, Delete note); on the phone a press-and-hold on the head opens that menu (holdEntries, wired per mount). Remove star asks first unless the list shows This conversation (unstarAsked); Delete note always asks. The bottom row: Show ↗ read-only, Note (successful Save folds this entry; RA&S at once), ★ Unstar/☆ Star, ⋯ (↩ Reply on a message or tool call, Copy for a Manager with toast feedback, Delete note with the existing confirm), ▴. Notes stay whole Markdown; links open and text selects. Unstarred entries stay dimmed until the pane is left; retained notes remain listed. Repaints wait under a press/selection or while hidden; menu popovers belong to the rebuilt row and close with it. corner sits at the head's right end.,
+  //   comment=The one mounted ★ list for desktop and phone: remembered independent ★/📝 switches (both off empty) scope and Manager-session/date sort; stars then retained notes. The head's 🧹 clears currently grey rows through list.gone view tombstones only with no store write or question; pane leave forgets them. Every top menu (phone head hold) and bottom menu offers the one-confirmation combined removal through the existing setter/queue. Saved readers head anchors scroll and whole notes keep their lifecycle; repaints defer under a press selection or while hidden. The conversation scope follows and names the viewed conversation; corner stays at the head's right.,
   // ]
   function openList({host, overlay = null, corner = null, scope = null, here = null, show = null} = {}) {
     if (!host) return false;
     closeList();
     const doc = host.ownerDocument, el = maker(doc), kept = rememberedList();
-    list = {host, overlay, corner, scope: scope || (SCOPES.some(([value]) => value === kept.scope) ? kept.scope : 'all'), kinds: ['starred', 'noted'].includes(kept.kinds) ? kept.kinds : 'both',
+    list = {host, overlay, corner, scope: scope || (SCOPES.some(([value]) => value === kept.scope) ? kept.scope : 'all'), kinds: ['starred', 'noted', 'none'].includes(kept.kinds) ? kept.kinds : 'both', sort: kept.sort === 'date' ? 'date' : 'manager',
       filter: '', here, show, open: new Set(), bodies: new Map(), reading: new Map(), boxes: new Map(), gone: new Map(), dirty: false, pressed: false, anchor: null, where: null};
     const panel = el('div', undefined, 'opc-stars-panel'), top = el('div', undefined, 'opc-stars-top');
     const scopes = el('div', undefined, 'opc-stars-scopes'), kinds = el('div', undefined, 'opc-stars-kinds'), filter = el('input', undefined, 'opc-stars-filter');
@@ -1228,20 +1261,31 @@
       }
       b.addEventListener('click', () => { list.scope = value; list.anchor = null; rememberList(); paintList(true); }); scopes.append(b);
     }
-    kinds.setAttribute('role', 'group'); kinds.setAttribute('aria-label', 'Show starred items, noted items, or both');
+    kinds.setAttribute('role', 'group'); kinds.setAttribute('aria-label', 'Independent starred and noted filters; both off shows nothing');
     for (const [value, label, title] of KINDS) {
       const b = el('button', label); b.type = 'button'; b.dataset.kind = value; b.title = title;
       b.addEventListener('click', () => {
         const other = value === 'starred' ? 'noted' : 'starred';
-        list.kinds = list.kinds === 'both' || list.kinds === value ? other : 'both';
+        list.kinds = list.kinds === 'both' ? other : list.kinds === value ? 'none' : list.kinds === 'none' ? value : 'both';
         list.anchor = null; rememberList(); paintList(true);
       });
       kinds.append(b);
     }
     filter.type = 'search'; filter.placeholder = 'Filter'; filter.autocomplete = 'off'; filter.spellcheck = false; filter.setAttribute('aria-label', 'Filter the starred items');
     filter.addEventListener('input', () => { list.filter = filter.value; list.anchor = null; paintList(); });
+    const sort = el('select', undefined, 'opc-stars-sort'); sort.setAttribute('aria-label', 'Sort Starred');
+    sort.title = 'Manager session: newest family first, primary then letters, items earliest first. Date: newest star first; noted lists use the note’s last change. Missing dates fall back to the message time.';
+    for (const [value, label] of [['manager', 'Manager session'], ['date', 'Date · newest']]) { const option = el('option', label); option.value = value; sort.append(option); }
+    sort.value = list.sort;
+    sort.addEventListener('change', () => { list.sort = sort.value; list.anchor = null; rememberList(); paintList(true); });
+    const clear = el('button', '🧹', 'opc-stars-clear'); clear.type = 'button';
+    clear.title = 'Clear greyed-out entries from this view now; no stars, notes or saved copies change'; clear.setAttribute('aria-label', 'Clear greyed-out entries');
+    clear.addEventListener('click', () => {
+      for (const row of list.items.querySelectorAll('.opc-stars-item[data-unstarred="true"]')) list.gone.set(row.dataset.key, null);
+      paintList(true);
+    });
     const items = el('ol', undefined, 'opc-stars-items'), empty = el('p', '', 'opc-stars-empty'), count = el('span', '', 'opc-stars-count');
-    top.append(el('strong', '★ Starred', 'opc-stars-title'), count, ...(corner ? [corner] : []), scopes, kinds, filter);
+    top.append(el('strong', '★ Starred', 'opc-stars-title'), count, clear, ...(corner ? [corner] : []), scopes, kinds, sort, filter);
     panel.append(top, items, empty);
     Object.assign(list, {count, scopes, kindBox: kinds, filterBox: filter, items, empty});
     host.replaceChildren(panel);
@@ -1270,7 +1314,7 @@
     if (!list) return false;
     const before = list.scope + list.kinds + list.filter;
     if (scope) list.scope = scope;
-    if (kind && list.kinds !== kind) list.kinds = 'both';
+    if (kind && list.kinds !== kind && list.kinds !== 'both') list.kinds = list.kinds === 'none' ? kind : 'both';
     if (list.filter) list.filter = list.filterBox.value = '';
     if (list.scope + list.kinds + list.filter !== before) { list.anchor = null; rememberList(); paintList(true); }
     return true;
@@ -1279,7 +1323,7 @@
   //   id=opc-pane@opcItemStars.listShown,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=The page says its pane left or came back on screen. Leaving is when an entry unstarred here finally leaves the list (it stayed, dimmed, to be starred again); the pane's scroll positions are the page's to keep, as every hidden pane's are. Coming back, the list catches up with what it did not paint while hidden, reads the store once and takes the conversation on screen now.,
+  //   comment=The shared pane visibility boundary: leaving clears list.gone (transient unstars and view-only cleared-row tombstones) without a store write. On return repaint the mounted list from current marks and viewed conversation and refresh once; the page retains pane scroll as before.,
   // ]
   function listShown(on) {
     if (!list) return;

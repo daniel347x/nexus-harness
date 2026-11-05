@@ -133,7 +133,7 @@
      item(star).querySelector('.opc-stars-more').click();await sleep(5);
      const menu=item(star).querySelector('.opc-stars-menu');
      check('★ ⋯ in glare: Copy and Delete note are visible thumb-sized menu actions, not extra buttons in the row',menu.matches(':popover-open')&&
-       [...menu.children].map(b=>b.textContent).join('|')==='Copy|Delete note'&&[...menu.children].every(b=>b.getBoundingClientRect().height>=44)&&cs(menu,'color')==='rgb(255, 255, 255)');
+        [...menu.children].map(b=>b.textContent).join('|')==='Copy|Delete note|Remove star and delete note'&&[...menu.children].every(b=>b.getBoundingClientRect().height>=44)&&cs(menu,'color')==='rgb(255, 255, 255)');
      w.opcItemStars.closeList();
   } catch(e) { if(!checks.some(c=>!c.passed))checks.push({name:'fixture: '+e.message,passed:false}); }
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(x=>x.passed).length,failed:checks.filter(x=>!x.passed).length,checks},null,2);
