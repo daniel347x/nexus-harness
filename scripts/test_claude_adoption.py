@@ -581,7 +581,7 @@ def test_a_quota_interrupt_lost_with_the_host_is_retried_by_the_next_retry_frame
         scratch.stop_host()
         record = host_store_record(scratch, row)
         record['quota_halt'] = {'status': 'interrupting', 'generation': 1, 'halt_id': 'h', 'interrupt_state': None,
-                                'rate_limit_type': 'five_hour', 'resets_at': None, 'attempts': 1, 'incident_id': None}
+                                'rate_limit_type': 'seven_day', 'resets_at': None, 'attempts': 1, 'incident_id': None}
         write_record(scratch, record)
         async def scenario():
             async with serving(scratch) as host:

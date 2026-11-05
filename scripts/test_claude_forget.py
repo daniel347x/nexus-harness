@@ -163,7 +163,7 @@ def test_reinstate_live_is_read_only_and_overlay_pin_health(tmp_path):
             assert host.store.db.total_changes == before
             state = await call(host, 'state', execution_id=rec['execution_id'])
             assert set(state) - set(rec) == STATE_OVERLAY_KEYS == {
-                'reconnect_policy', 'supervision_attention', 'quota_recovery_check', 'last_synthetic_result'}
+                'reconnect_policy', 'supervision_attention', 'last_synthetic_result'}
             assert 'reinstate' in (await call(host, 'health'))['implemented']
     asyncio.run(scenario())
 

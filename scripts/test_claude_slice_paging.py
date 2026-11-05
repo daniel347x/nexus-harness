@@ -92,7 +92,7 @@ class SliceHost:
 
 def quota_rows():
     rows = [record(n, first_launched_at=NOW, labels={'padding': 'x' * 900}) for n in range(1, 8)]
-    rows[-1].update(last_rate_limit_info=frame(.2, .1), last_rate_limit_at=NOW, account=PERSONAL)
+    rows[-1].update(last_rate_limit_info=frame(seven=.1), last_rate_limit_at=NOW, account=PERSONAL)
     return rows
 
 
@@ -109,7 +109,7 @@ def test_slice_consumers_reach_the_final_page_and_keep_old_array_fallback(consum
         result = oc_backend.quota_guard(host, role='worker', settings=S(), now=NOW, out=lambda _: None)
         assert result['quota']['source'] == rows[-1]['execution_id']
     elif consumer == 'quota-line':
-        assert 'five-hour 20%' in oc_claude._quota(host, rows[-1])
+        assert 'seven-day 10%' in oc_claude._quota(host, rows[-1])
     elif consumer == 'socket-guard':
         rows[-1].update(socket='[ap:SOCKET]', owner='host', state='ready', exit_code=None,
                         native_session_state='running')
@@ -117,11 +117,11 @@ def test_slice_consumers_reach_the_final_page_and_keep_old_array_fallback(consum
         assert known and [row['id'] for row in busy] == [rows[-1]['execution_id']]
     elif consumer == 'quota-cli':
         assert oc_claude.main(['quota']) == 0
-        assert 'five-hour 20%' in capsys.readouterr().out
+        assert 'seven-day 10%' in capsys.readouterr().out
     elif consumer == 'steer':
-        assert 'five-hour 20%' in oc_steer.claude_quota(host, rows[-1])
+        assert 'seven-day 10%' in oc_steer.claude_quota(host, rows[-1])
     elif consumer == 'usage':
-        assert 'five-hour 20%' in oc_usage.claude_frame_line(account=PERSONAL)
+        assert 'seven-day 10%' in oc_usage.claude_frame_line(account=PERSONAL)
     else:
         for row in rows:
             row['program'] = '[ap:PROGRM]'
