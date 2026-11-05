@@ -458,6 +458,8 @@ The original input, rewritten input, key and exact permission response live toge
 permission receipt; a replay of the same request ID returns that exact UTF-8 response and key plus its newline,
 with no second durable decision. Before redelivery, the observer merges that decision's original tool-use/agent
 association, even across the existing generation-cache lookup, without resetting live/newer or resolved calls.
+Warm host adoption retains those explicitly redelivered associations and their committed outcomes, not unrelated
+calls from old generations; a daemon restart alone is not a native generation change.
 The root-search PreToolUse hook stays registered; no second invocation injector is registered.
 
 The host observes native tool results without changing them and rechecks/reconnects the native

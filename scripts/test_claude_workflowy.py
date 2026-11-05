@@ -13,7 +13,7 @@ from types import MethodType, SimpleNamespace
 
 import pytest
 
-from claude_headless import controls, workflowy
+from claude_headless import adoption, controls, workflowy
 from claude_headless.host import ROOT_SEARCH_HOOK, INITIALIZE_HOOKS
 from claude_headless.host import NativeSession
 from claude_headless.store import Store
@@ -218,6 +218,45 @@ def test_cached_pending_decision_never_resets_newer_or_conclusive_observer(tmp_p
             assert session.workflowy_invocations.calls[identity] == value
         fresh = prepare_call(session.workflowy_invocations, 'after-cache', agent='original-agent')
         assert (fresh['invocation_id'] == key) is (state == 'live')
+    finally:
+        store.db.close()
+
+
+@pytest.mark.parametrize('outcome', ['pending', 'ambiguous', 'resolved'])
+def test_redelivered_cached_association_survives_warm_adoption_without_old_generation_bulk_restore(tmp_path, outcome):
+    store = Store(tmp_path / 'cache-warm')
+    sid = str(uuid.uuid4())
+    old, _, _ = permission_session(store, sid, 1)
+    text = permission_text()
+    try:
+        cursor = store.event(sid, 1, 'fixture_request')
+        old.permission(json.loads(text), text, cursor, workflowy_capability=CAPABLE)
+        original = store.permission(sid, 1, 'cached')
+        key = original['workflowy_invocation']['invocation_id']
+        unrelated = permission_text('unrelated-old-rid', 'unrelated-old-tool')
+        old.permission(json.loads(unrelated), unrelated, store.event(sid, 1, 'fixture_request'), workflowy_capability=CAPABLE)
+        current, _, sends = permission_session(store, sid, 2)
+        current.event = lambda kind, detail=None: store.event(sid, 2, kind, detail)
+        current.permission(json.loads(text), text, store.event(sid, 2, 'fixture_redelivery'))
+        current_text = permission_text('current-rid', 'current-tool', raw='{}')
+        current.permission(json.loads(current_text), current_text, store.event(sid, 2, 'fixture_request'),
+                           workflowy_capability=CAPABLE)
+        current_key = store.permission(sid, 2, 'current-rid')['workflowy_invocation']['invocation_id']
+        if outcome != 'pending':
+            project_loss(current, content='done' if outcome == 'resolved' else 'lost', failed=outcome != 'resolved')
+        restored = workflowy.WorkflowyInvocations()
+        restored.restore(*adoption.invocation_facts(store, sid, 2))
+        assert list(restored.calls) == [('original-agent', 'original'), ('original-agent', 'current-tool')]
+        assert restored.calls[('original-agent', 'original')]['invocation_id'] == key
+        assert restored.calls[('original-agent', 'current-tool')]['invocation_id'] == current_key != key
+        assert sends[0] == (original['response_raw'] + '\n').encode()
+        assert store.db.execute('SELECT count(*) FROM permissions WHERE rid="cached"').fetchone()[0] == 1
+        if outcome == 'pending':
+            restored.observe({'tool_use_id': 'original', 'is_error': True, 'content': 'lost after warm adoption'})
+        retry = prepare_call(restored, 'after-warm', agent='original-agent')
+        assert (retry['invocation_id'] == key) is (outcome != 'resolved')
+        if outcome != 'resolved':
+            assert retry['intent'] == 'recover'
     finally:
         store.db.close()
 
