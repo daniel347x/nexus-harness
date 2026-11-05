@@ -27,7 +27,8 @@ import tempfile
 import threading
 import time
 import unittest
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -1450,12 +1451,44 @@ class RouteTest(ManagerTest):
                 self.assertNoUpstream()
 
     def test_oc_proxy_and_options_stay_loopback_and_grant_no_preflight(self):
-        self.httpd.remote_origin_policy = pane.RemoteOriginPolicy(
-            "https://pane.example.ts.net", "pane.example.ts.net", "dan@example.com")
-        code, _, _ = self.request("POST", "/oc/api/session/x/prompt", b"{}",
-                                  host="pane.example.ts.net", origin="https://pane.example.ts.net",
-                                  login="dan@example.com")
-        self.assertEqual(code, 403)
+        # Legacy test name: /oc now shares the configured Serve policy. Keep the
+        # remote-OFF refusal, and prove the allowed case against an ephemeral stub,
+        # with auth mocked before any request (never service.json or the real service).
+        received = []
+        class OfflineProxy(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                received.append((self.path, self.rfile.read(int(self.headers['Content-Length'])),
+                                 self.headers.get('Authorization')))
+                body = b'{"data":{"id":"fixture-only"}}'
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        upstream = ThreadingHTTPServer(('127.0.0.1', 0), OfflineProxy)
+        thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        with patch.object(pane, 'OPENCODE_BASE', f'http://127.0.0.1:{upstream.server_port}'), \
+                patch.object(pane, 'auth_header', return_value='Basic fixture-only') as auth:
+            code, _, _ = self.request('POST', '/oc/api/session/x/prompt', b'{}',
+                                      host='pane.example.ts.net', origin='https://pane.example.ts.net',
+                                      login='dan@example.com')
+            self.assertEqual(code, 403)
+            auth.assert_not_called()
+            self.assertEqual(received, [])
+            self.httpd.remote_origin_policy = pane.RemoteOriginPolicy(
+                'https://pane.example.ts.net', 'pane.example.ts.net', 'dan@example.com')
+            code, reply, _ = self.request('POST', '/oc/api/session/x/prompt', b'{}',
+                                          host='pane.example.ts.net', origin='https://pane.example.ts.net',
+                                          login='dan@example.com')
+            self.assertEqual((code, reply['data']['id']), (200, 'fixture-only'))
+            self.assertEqual(received, [('/api/session/x/prompt', b'{}', 'Basic fixture-only')])
+            auth.assert_called_once_with()
         self.assertNoUpstream()
         code, _, _ = self.request("OPTIONS", "/api/opencode/intent")
         self.assertEqual(code, 403)

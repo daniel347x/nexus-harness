@@ -2,11 +2,11 @@
 // scripted one does not). The page asks with window.tapAt = {x, y} (page pixels); this clicks there and sets
 // window.tapped. Called by run_browser_checks.py; all page IO is the inert fixture server.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
-const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=9400+Math.floor(Math.random()*500);
+const [url,receipt,profile,chromePath,suite,observerMs]=process.argv.slice(2),debug=9400+Math.floor(Math.random()*499); // never production 9899
 const chrome=spawn(chromePath,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check',
   '--user-data-dir='+profile,'--remote-debugging-port='+debug,'--window-size=1400,1000','about:blank'],{stdio:'ignore'});
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));let ws,seq=0;const pending=new Map();
-async function until(test){const end=Date.now()+30000;while(Date.now()<end){const value=await test();if(value)return value;await sleep(50);}throw Error('fixture observer timeout');}
+async function until(test,ms=30000){const end=Date.now()+ms;while(Date.now()<end){const value=await test();if(value)return value;await sleep(50);}throw Error('fixture observer timeout');}
 function call(method,params={}){return new Promise((resolve,reject)=>{const id=++seq;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}));});}
 async function evaluate(expression){const r=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value;}
 (async()=>{
@@ -24,11 +24,18 @@ async function evaluate(expression){const r=await call('Runtime.evaluate',{expre
         await evaluate('window.tapped=true');
       }
       return false;
-    });
+    },Number(observerMs)||30000);
     const dom=await evaluate('document.documentElement.outerHTML'),checks=await evaluate('JSON.parse(document.getElementById("results").textContent)');
     fs.writeFileSync(path.join(receipt,suite+'.dom'),dom);
     fs.writeFileSync(path.join(receipt,suite+'.json'),JSON.stringify(checks,null,2)+'\n');
     console.log(JSON.stringify(checks));if(checks.failed!==0)process.exitCode=1;
-  }catch(e){console.error(e.stack);process.exitCode=1;}
+  }catch(e){
+    console.error(e.stack);process.exitCode=1;
+    // A measurement that outlives the observer is not a pass, but its completed raw observations must not disappear.
+    if(ws)try{
+      const partial=await evaluate('({evidence:window.conversationFixtureEvidence||null,results:document.getElementById("results")?.textContent||null})');
+      fs.writeFileSync(path.join(receipt,suite+'-partial.json'),JSON.stringify({error:String(e.stack||e),...partial},null,2)+'\n');
+    }catch(readError){console.error('partial fixture evidence unavailable: '+readError);}
+  }
   finally{try{if(ws)await call('Browser.close');else chrome.kill();}catch{chrome.kill();}ws?.close();}
 })();

@@ -46,7 +46,7 @@ class InventoryHasNoRecordCap(unittest.TestCase):
         self.assertTrue(all(r['targetRef'] for r in host_rows))
         self.assertLessEqual(pages, count // claude_live.HOST_INVENTORY_PAGE + 2)
         lists = [p for m, p in host.calls if m == 'list']
-        self.assertEqual(lists[0], {'summary': True, 'window_days': 7})
+        self.assertEqual(lists[0], {'summary': True, 'window_days': 7, 'paged': True, 'cursor': None})
         self.assertTrue(all(p.get('summary') and not p.get('all') and
                             any(key in p for key in ('window_days', 'execution_ids', 'programs')) for p in lists))
 

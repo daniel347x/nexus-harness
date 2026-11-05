@@ -4,6 +4,7 @@
   // The conversation window: what is loaded stays loaded while the conversation is open. WINDOW_EVENTS rows or
   // WINDOW_BYTES of view accounting only stop a runaway (real Manager conversations: about 500–1,300 rows, ≤2.2 MiB).
   const PAGE_BYTES = 8 * 1024 * 1024, WINDOW_BYTES = 16 * 1024 * 1024, WINDOW_EVENTS = 2000, BOOKMARKS = 256;
+  const DEFAULT_CONVERSATION_LIMITS = Object.freeze({pageBytes:PAGE_BYTES,maxWindowBytes:WINDOW_BYTES,maxResidentRows:WINDOW_EVENTS});
   // Sidebar: host summaries are paged independently of on-demand native history. Each group lists
   // GROUP_PAGE sessions at a time behind its own "show more"; optional row details are viewport-only.
   const GROUP_PAGE = 30;
@@ -77,9 +78,22 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Shared viewer/sidebar owner: fresh loads and ten-minute returns start Programs collapsed through foldTree; short trips keep folds. History shares canonical stars notes and bookmarks while guarding live-work writes and placement; the desktop rounds list re-hosts between pop-up and pane without a second feeder or painter.,
+  //   comment=Shared viewer/sidebar owner with optional C13 reader clock and limits injection; default IO and scheduling delegate to current browser methods and the existing bootstrap is preserved. Programs returns use foldTree; History guards live writes and placement; desktop rounds re-host with one feeder/painter.,
   // ]
-  function createClaudeHistory(doc = document) {
+  function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
+    // C13 dependencies only: default IO/scheduling keep the original late browser lookup.
+    // Explicit fixture dependencies stay owned by their reader/clock, not later window substitutions.
+    const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
+    const fetch=reader ? reader.fetch.bind(reader) : (...args)=>globalThis.fetch(...args);
+    const setTimeout=timers ? timers.setTimeout?.bind(timers) : (...args)=>globalThis.setTimeout(...args),
+      clearTimeout=timers ? timers.clearTimeout?.bind(timers) : (...args)=>globalThis.clearTimeout(...args),
+      setInterval=timers ? timers.setInterval?.bind(timers) : (...args)=>globalThis.setInterval(...args),
+      clearInterval=timers ? timers.clearInterval?.bind(timers) : (...args)=>globalThis.clearInterval(...args);
+    const requestAnimationFrame=timers ? timers.requestAnimationFrame?.bind(timers) : (...args)=>globalThis.requestAnimationFrame(...args),
+      cancelAnimationFrame=timers ? timers.cancelAnimationFrame?.bind(timers) : (...args)=>globalThis.cancelAnimationFrame(...args);
+    const PAGE_BYTES=limits.pageBytes ?? DEFAULT_CONVERSATION_LIMITS.pageBytes,
+      WINDOW_BYTES=limits.maxWindowBytes ?? DEFAULT_CONVERSATION_LIMITS.maxWindowBytes,
+      WINDOW_EVENTS=Object.hasOwn(limits,'maxResidentRows') ? (limits.maxResidentRows ?? Infinity) : DEFAULT_CONVERSATION_LIMITS.maxResidentRows;
     const $ = name => doc.getElementById(name), clientId = id();
     const sidebarOnly=doc.body?.dataset?.view === 'programs';
     // Retain these actual controls when a redraw moves them out of the empty child footer into row metadata.
@@ -6947,7 +6961,8 @@
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
     if(globalThis.frameElement?.id==='claude-sessions-frame' || new URLSearchParams(globalThis.location?.search || '').get('embedded')==='1')document.body.classList.add('embedded');
-    const history=createClaudeHistory();void history.list();setInterval(()=>void history.poll(),600);
+    const history=createClaudeHistory();document.currentScript?.conversationDependencies?.observe?.(history);void history.list();
+    (document.currentScript?.conversationDependencies?.clock || globalThis).setInterval(()=>void history.poll(),600);
     // View's root widget asks this list where a socket sits and to show a session (through /m, or the desktop pane);
     // the editor's ↳ New sub-session asks it for the listed Managers' names.
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,

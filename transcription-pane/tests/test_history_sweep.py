@@ -224,14 +224,19 @@ class HistorySweepTests(unittest.TestCase):
                 type(self).starts += 1
                 return True
 
+        previous_queue, previous_scan = server._seal_queue, server._seal_scan
         with patch.object(server, "ThreadingHTTPServer", FakeHTTP), \
                 patch.object(server, "load_glimpse_settings", lambda: None), \
                 patch.object(server, "load_remote_policy", lambda: {"origins": []}), \
                 patch.object(server, "SealQueue"), \
                 patch.object(server, "SealScan"), \
+                patch.object(server, "_seal_queue", None), \
+                patch.object(server, "_seal_scan", None), \
                 patch.object(server, "HistorySweep", FakeSweep):
             self.assertEqual(server.main(), 0)
         self.assertEqual((FakeSweep.created, FakeSweep.starts), (1, 1), "main() starts the sweep once")
+        self.assertIs(server._seal_queue, previous_queue, "lifecycle fixture restores the queue instance")
+        self.assertIs(server._seal_scan, previous_scan, "lifecycle fixture restores the scan instance")
 
 
 if __name__ == "__main__":

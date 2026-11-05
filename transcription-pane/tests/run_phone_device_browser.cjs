@@ -10,7 +10,7 @@
 // No screenshots (the headless surface lagged a state); numbered JSON
 // checks are the receipt. Called by run_browser_checks.py; all page IO is the inert fixture server.
 const fs=require('node:fs'),path=require('node:path'),{spawn}=require('node:child_process');
-const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=9900+Math.floor(Math.random()*400);
+const [url,receipt,profile,chromePath,suite]=process.argv.slice(2),debug=10000+Math.floor(Math.random()*400); // never production 9911/9899
 const chrome=spawn(chromePath,['--headless=new','--disable-gpu','--no-first-run','--no-default-browser-check',
   '--user-data-dir='+profile,'--remote-debugging-port='+debug,'--window-size=1400,1000','about:blank'],{stdio:'ignore'});
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));let ws,seq=0;const pending=new Map();

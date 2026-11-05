@@ -19,6 +19,8 @@ from urllib.parse import unquote, urlsplit
 
 from browser_scratch import chrome_profile, receipt_dir, sweep_profiles
 
+BASELINE_SUITES = {f'conversation-baseline-{source}-{rows}': f'conversation-baseline.html?source={source}&rows={rows}'
+                   for source in ('host-stored', 'host-replay', 'opencode', 'history') for rows in (531, 965, 1290)}
 SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-mode',
           'claude-voice', 'tool-inspector', 'claude-target-stability', 'message-markdown', 'phone-table-widths',
           'claude-follow', 'refine-context', 'chatgpt-accounts', 'phone-manager', 'phone-programs', 'phone-viewer', 'phone-paging', 'phone-paging-fling', 'phone-thinking', 'phone-glare', 'opencode-conversations',
@@ -27,14 +29,24 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'session-family-dropdown', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
           'refine-and-send', 'rounds-pill', 'rounds-map', 'rounds-pane', 'round-reads', 'rounds-list', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'starred-todo', 'item-stars-hold', 'item-stars-wheel', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'reply-send-hosts', 'reply-send-activity', 'message-in-view', 'conversation-notes', 'conversation-width',
-          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'view-size-source', 'old-program-menus')
+          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'view-size-source', 'old-program-menus', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device') + tuple(BASELINE_SUITES)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
 # Pane width changes are restored by ResizeObserver before paint; virtual time supplies no reliable observer frame.
 # Following observes row ends; round-reads measures the same row before and after a marks repaint, not before a queued
 # browser layout restore. Real frames settle those effects without relaxing either fixture's strict pixel assertions.
-CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads')
+CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'conversation-harness', 'conversation-faults', 'conversation-local-state') + tuple(BASELINE_SUITES)
+# Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
+# traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
+# Give those cases collection room; this is not an application timeout or latency pass threshold.
+CDP_OBSERVER_MS = {suite: 240000 if suite.endswith('-1290') else 120000 for suite in BASELINE_SUITES}
+# With the real chronological native start, three Following presenters still made native-outline
+# progress at the former 30 s cut (retained phase/requests/timings). Collect the unchanged fault trace.
+CDP_OBSERVER_MS['conversation-faults'] = 90000
+# This native 10k-item case already approached the old horizon before its previously
+# unobserved phone Following-to-end leg; collect that leg, not a faster API-return sample.
+CDP_OBSERVER_MS['conversation-baseline-host-replay-965'] = 180000
 # Suites with their own trusted-input CDP driver (a real mouse press held across a background redraw; a real divider drag
 # with real frames, which a ResizeObserver needs and virtual time does not give).
 CDP_DRIVERS = {'sidebar-click-press': 'run_sidebar_click_browser.cjs', 'empty-manager-offer': 'run_sidebar_click_browser.cjs', 'new-session-buttons': 'run_sidebar_click_browser.cjs', 'session-family-dropdown': 'run_sidebar_click_browser.cjs', 'conversation-width': 'run_sidebar_click_browser.cjs', 'rounds-pane': 'run_sidebar_click_browser.cjs', 'old-program-menus': 'run_sidebar_click_browser.cjs'}
@@ -47,7 +59,7 @@ VIRTUAL_MS = {'read-aloud-next': 200000, 'older-manager': 150000,
 # Suites that need REAL device metrics / touch emulation run through Windows Node + Chrome CDP: run_phone_device_browser.cjs.
 DEVICE_SUITES = ('phone-composer', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'phone-thinking', 'phone-programs-max',
                  'phone-paging-fling', 'refine-and-send', 'phone-send-reading', 'phone-send-state', 'phone-older-manager', 'message-in-view', 'phone-rotation',
-                 'item-stars-hold', 'item-stars-wheel')
+                  'item-stars-hold', 'item-stars-wheel', 'conversation-device')
 
 
 def nexus_md_root():
@@ -111,7 +123,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual-markup suites on ephemeral HTTP with external receipts and a finally-cleaned Chrome profile per suite; pane-width and read/Following checks use real CDP frames while trusted-input suites including older program-menu probes keep their shared mouse driver. Sweeps day-old crash leftovers.,
+#   comment=Runs actual-markup suites including C13 source/scale and settled origin-local baselines on ephemeral HTTP with external receipts and finally-cleaned profiles; observer budgets are not product thresholds. Layout/read checks use real frames; trusted-input suites including older program-menu probes keep their shared mouse driver. Sweeps day-old crash leftovers.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -133,12 +145,13 @@ def main():
     results = []
     try:
         for suite in suites:
+            fixture = BASELINE_SUITES.get(suite, suite + '.html')
             with chrome_profile('chrome-pane-check-') as profile:
                 if suite in DEVICE_SUITES:
                     windows = lambda p: str(p).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/')
                     process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
                         windows(repo / 'transcription-pane/tests' / 'run_phone_device_browser.cjs'),
-                        f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
+                        f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}',
                         windows(receipt), windows(profile), windows(args.chrome), suite], capture_output=True, timeout=150)
                     (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                     checks_file = receipt / (suite + '.json')
@@ -156,8 +169,10 @@ def main():
                     driver = CDP_DRIVERS.get(suite) or ('run_tap_browser.cjs' if suite in CDP_SUITES else 'run_markdown_browser.cjs')
                     process = subprocess.run(['/mnt/c/Program Files/nodejs/node.exe',
                         windows(repo / 'transcription-pane/tests' / driver),
-                        f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html',
-                        windows(receipt), windows(profile), windows(args.chrome), suite], capture_output=True, timeout=45)
+                        f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}',
+                        windows(receipt), windows(profile), windows(args.chrome), suite,
+                        str(CDP_OBSERVER_MS.get(suite, 30000))], capture_output=True,
+                        timeout=CDP_OBSERVER_MS.get(suite, 30000) / 1000 + 15)
                     (receipt / (suite + '.stderr')).write_bytes(process.stderr)
                     checks_file = receipt / (suite + '.json')
                     _raw = checks_file.read_text().strip() if checks_file.is_file() else ''
@@ -173,7 +188,7 @@ def main():
                 process = subprocess.run([args.chrome, '--headless=new', '--disable-gpu', '--no-first-run',
                     '--no-default-browser-check', f'--virtual-time-budget={VIRTUAL_MS.get(suite, 16000)}', '--window-size=1400,1000',
                     '--user-data-dir=' + str(profile).replace('/mnt/e/', 'E:/').replace('/mnt/c/', 'C:/'), '--dump-dom',
-                    f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{suite}.html'],
+                    f'http://127.0.0.1:{server.server_port}/transcription-pane/tests/{fixture}'],
                     capture_output=True, timeout=45)
                 (receipt / (suite + '.dom')).write_bytes(process.stdout)
                 (receipt / (suite + '.stderr')).write_bytes(process.stderr)
