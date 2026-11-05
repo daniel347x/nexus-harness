@@ -137,7 +137,7 @@ Toolkit and initiative applies unchanged; this section adapts the harness.
   title and `cc-…` id as creator, and its receipt lists every AP it created. Residue, curation,
   other steering and the rest of the Board remain yours. Both fork kinds read 🚦 PARALLEL PROGRAMS
   [ap:8TRTVQ] and route by it before launching or editing code/shared documentation: fresh
-  `oc.sh view --running --records`, `oc.sh view --recent 30 --records` and git, not copied observations.
+  `oc.sh view --records` (every program and Manager job active in the last 48 hours) and git, not copied observations.
   The records line gives SkyView, current Briefs, StageConfiguration, quick job and seal from the cached
   root note; when routing/conflict is doubtful, the fork reads the related SkyView/Brief and job/config
   as needed. Spending its throwaway context is intended. Small independent

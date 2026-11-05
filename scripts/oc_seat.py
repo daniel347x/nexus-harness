@@ -2008,7 +2008,7 @@ def manager_fork_prompt(*, sid: str, manager: str, session: str, model: str, eff
     }[bell]
     routing = (
         "Before you launch or edit code/shared documentation, read 🚦 PARALLEL PROGRAMS [ap:8TRTVQ] and route by it. "
-        "Before deciding, run `oc.sh view --running --records`, `oc.sh view --recent 30 --records` and the git overview yourself, fresh; "
+        "Before deciding, run `oc.sh view --records` (every program and Manager job active in the last 48 hours, running first, each program with its records line) and the git overview yourself, fresh; "
         "never reuse copies from the conversation, which are as old as the Manager's last look and blind to other "
         "sessions. Each program's records line gives its SkyView, current Briefs, StageConfiguration, quick job and "
         "seal state from the cached root note. Whenever routing or a conflict is doubtful, read the related "

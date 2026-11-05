@@ -131,7 +131,24 @@ until the normal idle-only restart, then need post-activation certification.
 
 ## The boom
 
-`oc.sh view` (or `oc.sh view --running`) lists server-wide active jobs/sessions once, omitting only
+`oc.sh view` alone is the NOW view (`scripts/oc_view_now.py`): every program and Manager job with activity in
+the last 48 hours (`--since 6h`, `2d`, `90m`), one line each. Running programs come first, then the programs
+that need Dan (their 📇 card says halted, stuck or kept), then the ten newest finished, each with its card's
+first Owed item; idle Manager jobs collapse into one count line (`--all` lists everything), and starred programs
+halted beyond the window get one line. Sessions and messages come from OpenCode's own database read-only (the
+API when it cannot be read); cards, seals and stars from their local stores; no Workflowy call. `--records`
+adds each listed program's cache-only records line. `-v` expands every running or needs-you program (or each
+`oc.sh view "[ap:PROG]" -v`, whatever its age) into the card's Purpose | Result | Owed, the records pointers,
+the current Conductor's newest five assistant messages and latest tool call, the previous Conductor's last
+three ending with its handoff-turn final, the busy sessions, and an LLM summary (`scripts/oc_view_summary.py`:
+FOR and STATUS, written by one sealed Claude Code call per program on the Max subscription through the pane's
+`note_writer`, from the card, SkyView, Brief or job, the last ten Conductors' newest messages and the Anchor
+Points cited in the previous three finals, read from the node cache; an unchanged context reuses a local cache
+in `~/.local/state/opencode-companion/view-summaries/`; overage or exhaustion sends nothing). `--no-summary`
+skips it; `--summary-model MODEL[:EFFORT]` or `OC_VIEW_SUMMARY_MODEL` picks the model (default
+`claude-opus-5-5:medium`).
+
+`oc.sh view --running` lists server-wide active jobs/sessions once, omitting only
 positively identified Manager conversations, grouped by
 program/Manager ownership with task, agent and model/thinking. It reads no conversation histories or reports
 and pushes no modal. By default it makes no Workflowy calls; `--verify-programs` opts into bounded
