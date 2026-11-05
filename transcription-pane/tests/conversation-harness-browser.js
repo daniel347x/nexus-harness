@@ -281,7 +281,7 @@
   //   id=opc-pane-tests@measureConversationBaseline,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Records four-source actual-shell timings and known retention probes with hashes and limits; captures the initial native zero-start page before later Following and uses real Show to prepare its bridge. Retains requests even on failure; no latency threshold or future behavior is declared green.,
+  //   comment=Records actual-shell timings with held selected-source inventory and raw retention probes; OpenCode includes the actual phone Programs frame, native captures its zero-start page then real Show prepares its bridge. Retains requests on failure; no latency threshold or future behavior is declared green.,
   // ]
   async function measureConversationBaseline(manifest){
     const measurements=[],fixtureHashes=[],probes=[];
@@ -304,15 +304,19 @@
         for(const device of ['desktop','phone']){
           const id='baseline-'+device,started=performance.now();
           sample.phase=device+':mount';
-          reader.plan({id:'inventory-'+id,lane:'inventory',path:'/api/claude/sessions',tab:id,hold:true});
-          const actor=await mountConversationShell({device,id,reader});actors.push(actor);
+          const inventoryPath=source==='opencode'?'/api/opencode/programs':'/api/claude/sessions',
+            inventoryHost=source==='opencode'?(device==='phone'?'phone-programs':device):null;
+          reader.plan({id:'inventory-'+id,lane:'inventory',path:inventoryPath,host:inventoryHost,tab:id,hold:true});
+          const actor=await mountConversationShell({device,id,reader,programs:source==='opencode'&&device==='phone'});actors.push(actor);
           const boot=performance.now()-started,openStart=performance.now(),initial=await actor.dispatch({type:'open',source,captureFirstPage:source==='host-replay'});
           const first=initial || actor.snapshot();sample.raw.push({actor:id,metric:'first-useful-selected-screen',kind:'cold-page-and-model',bootMs:boot,openMs:performance.now()-openStart,totalMs:performance.now()-started,
-            rows:first.rows.length,inventoryStillHeld:[...reader.pending.values()].some(p=>p.request.rule==='inventory-'+id),heap:performance.memory?.usedJSHeapSize ?? null});
+            rows:first.rows.length,inventoryStillHeld:[...reader.pending.values()].some(p=>p.request.rule==='inventory-'+id),inventoryPath,inventoryHost,heap:performance.memory?.usedJSHeapSize ?? null});
           sample.observations.push({phase:'first-screen',actor:id,snapshot:first});
           check(source+' '+scale.rows+' '+device+': cold rows match the independent fixture oracle',H.observePresenter({id,snapshot:()=>first},
             {viewId:fixture.viewId,rowIds:fixture.oracles.cold[device],words:fixture.oracles.cold.words,paintedContains:fixture.oracles.cold.paintedContains,
               coverage:{lo:fixture.oracles.cold.lo,hi:fixture.oracles.cold.hi}}).passed);
+          if(source==='opencode')check(source+' '+scale.rows+' '+device+': selected rows publish while actual OpenCode inventory is held',
+            first.rows.length>0&&[...reader.pending.values()].some(p=>p.request.rule==='inventory-'+id&&p.request.path===inventoryPath&&p.request.host===inventoryHost));
           if([...reader.pending.values()].some(p=>p.request.rule==='inventory-'+id))reader.release('inventory-'+id);
           sample.phase=device+':outline';const outlineStart=performance.now();await actor.dispatch({type:'rounds'});
           await until(()=>coverage(actor.snapshot()).size===fixture.events.length,'observed full outline plus resident coverage');
@@ -516,7 +520,11 @@
       window.conversationFixtureEvidence.phase='faults:native-outline';
       for(const actor of actors)reader.plan({id:'outline-fail-'+actor.id,lane:'read',tab:actor.id,source:'host-replay',lean:true,
         match:r=>r.query.fromSeq==='100',error:'fixture outline failed after real progress'});
-      await drive([{type:'open',source:'host-replay'},{type:'rounds'}]);
+      await drive([{type:'open',source:'host-replay'}]);
+      // A chronological phone open already knows its prefix: real Show must create the unloaded
+      // prefix before this outline-failure schedule can exercise that read on all three hosts.
+      const outlineTarget=reader.datasets.get('host-replay').events.findLast(event=>event.kind==='assistant'&&event.text);
+      await drive([{type:'show',rowId:outlineTarget.uuid},{type:'rounds'}]);
       await until(()=>actors.every(a=>a.snapshot().outline.some(o=>o.failed)),'actual outline failures after progress');
       const failedOutlines=actors.map(a=>a.snapshot());
       await drive([{type:'rounds',reopen:true}]);
