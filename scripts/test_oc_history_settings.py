@@ -32,7 +32,7 @@ def test_defaults_and_repository_file(tmp_path, monkeypatch):
     assert loaded == {**expanded_defaults(tmp_path), 'trim_enabled': True,
                       'library_dir': repository['library_dir'],
                       'lock_dir': str(tmp_path / '.local/state/opencode-companion/transcription-pane')}
-    assert len(loaded) == 18
+    assert len(loaded) == 20
     library = settings.load()
     assert library.item_favorites_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/item-favorites'
     assert library.app_marks_dir == '/mnt/e/__daniel347x/__Files/ManagerLibrary/app-marks'
@@ -89,7 +89,8 @@ def test_unknown_key_ignored_and_no_range_gate(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize('key,value', [('view_window_days', '7'), ('sweep_idle_hours', True),
-                                     ('trim_enabled', 1), ('lock_dir', None), ('export_grain', [])])
+                                     ('trim_enabled', 1), ('lock_dir', None), ('export_grain', []),
+                                     ('measure_dir', 30), ('measure_keep', True), ('measure_keep', '30')])
 def test_wrong_type_defaults_and_records_problem(tmp_path, monkeypatch, capsys, key, value):
     config = tmp_path / 'settings.json'
     config.write_text(json.dumps(scratch_config(tmp_path, **{key: value})))
@@ -172,3 +173,15 @@ def test_removed_mark_paths_have_no_surface():
     for name in ('pins_path', 'seal_ledger_path', 'marks_dir'):
         assert not hasattr(loaded, name)
         assert name not in settings.DEFAULTS and name not in settings._PATH_KEYS and name not in repository
+
+
+def test_measure_settings_share_expansion_and_no_range_gates(tmp_path, monkeypatch):
+    config = tmp_path / 'measure-settings.json'
+    config.write_text(json.dumps(scratch_config(tmp_path, measure_dir='~/measure', measure_keep=0.25)))
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setenv('OC_SESSION_HISTORY_CONFIG', str(config))
+    loaded = settings.load()
+    assert loaded.measure_dir == str(tmp_path / 'measure')
+    assert loaded.measure_keep == 0.25
+    assert not loaded.problems
+    assert 'measure_dir' in settings._PATH_KEYS and 'measure_keep' not in settings._PATH_KEYS
