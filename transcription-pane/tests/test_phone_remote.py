@@ -353,7 +353,7 @@ class PhoneRemoteTests(unittest.TestCase):
 
         def claude():
             runs.append('claude')
-            return {'claude': {'ok': True, 'plan': 'max', 'windows': [{'label': 'five-hour', 'kind': 'session', 'percent': 23, 'resets_at': '2026-10-19T03:00:00Z'}],
+            return {'claude': {'ok': True, 'plan': 'max', 'windows': [{'label': 'weekly', 'kind': 'weekly_all', 'percent': 23, 'resets_at': '2026-10-19T03:00:00Z'}],
                                'reset_credits': [], 'reset_credits_error': None, 'observed_at': 1000.0, 'age_seconds': 0, 'stale': False},
                     'claude_frame_line': None}
 

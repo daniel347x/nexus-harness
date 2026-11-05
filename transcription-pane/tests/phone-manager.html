@@ -128,7 +128,6 @@
             const work=q.account==='work',at=s=>new Date(fixture.now+s*1000).toISOString();
             data={schemaVersion:1,backend:'usage',ageSeconds:fixture.accountUsage[q.account]?.age_seconds ?? 70,refreshing:false,now:fixture.now/1000,
               claude:fixture.accountUsage[q.account]||{ok:true,account:{label:q.account},windows:[
-                {label:'five-hour',percent:work?72:41,resets_at:at(work?3600:9060)},
                 {label:'weekly',percent:work?81:45,resets_at:at(work?172800:50400)},
                 {label:'Fable weekly',percent:work?63:40,resets_at:at(work?259200:50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}]}};
             return new Response(JSON.stringify(data));
@@ -926,10 +925,10 @@
     phoneFixture.readouts[A.executionId]={state:'measured',occupancy_tokens:412345,window_tokens:1000000,measured_at:nowSeconds()-40};
     phoneFixture.readouts[B.executionId]={state:'measured',occupancy_tokens:5000,window_tokens:1000000,measured_at:nowSeconds()-9000};
     phoneFixture.usage={schemaVersion:1,backend:'usage',status:'ready',refreshing:false,observedAt:nowSeconds()-70,ageSeconds:70,error:null,chatgptAgeSeconds:70,
-      claude:{ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[{label:'five-hour',kind:'session',percent:41,resets_at:iso(9060)},
+      claude:{ok:true,plan:'default_claude_max_20x',opus_separate:false,extra_usage_enabled:false,windows:[
         {label:'weekly',kind:'weekly_all',percent:45,resets_at:iso(50400)},
         {label:'Fable weekly',kind:'weekly_scoped',percent:40,resets_at:iso(50400),allowance_percent_of_weekly:50,used_percent_of_weekly:20}],
-        reset_credits:[{expires_at:nowSeconds()+3*86400+7200,granted_at:nowSeconds()-27*86400,title:'Opus launch',count:2,clears:['five_hour','seven_day'],usable_now:true,paused:false}]},
+        reset_credits:[{expires_at:nowSeconds()+3*86400+7200,granted_at:nowSeconds()-27*86400,title:'Opus launch',count:2,clears:['seven_day'],usable_now:true,paused:false}]},
       chatgpt:{ok:true,plan:'promax',windows:[{label:'weekly',percent:39,resets_at:nowSeconds()+4.5*86400}],models:{'gpt-6-astra':{available:true,available_at:null}},
         limit_reached:false,stale:false,age_seconds:0,observed_at:nowSeconds()-70,notes:[],
         reset_credits:[{expires_at:nowSeconds()+8*86400+3600,granted_at:nowSeconds()-22*86400,title:'Rate limit reset'},
@@ -938,7 +937,7 @@
     phoneFixture.gptReading={...phoneFixture.usage.chatgpt};
     const ctxBefore=[phoneFixture.posts.length,phoneFixture.controls.length,phoneFixture.reconnects.length].join('|');
     el('view-context').click();
-    await settle('context view: reads ['+JSON.stringify({ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads})+']',()=>phoneFixture.contextReads.length>=1&&el('context-managers').querySelector('.m-meter-percent')?.textContent==='41%'&&meters('claude').length===3&&el('chatgpt').querySelector('.account-quota-percent')?.textContent==='39% used');
+    await settle('context view: reads ['+JSON.stringify({ctx:phoneFixture.contextReads.length,usage:phoneFixture.usageReads})+']',()=>phoneFixture.contextReads.length>=1&&el('context-managers').querySelector('.m-meter-percent')?.textContent==='41%'&&meters('claude').length===2&&el('chatgpt').querySelector('.account-quota-percent')?.textContent==='39% used');
     const managerLine=meters('context-managers')[0];
     check('Context opens its own view: one line per live or selected Manager with the desktop gauge, percent and current / allowed; no Send, control or reconnect',
       api.state.view==='context'&&!el('context').hidden&&el('chat-view').hidden&&el('programs').hidden&&!el('extras').hidden&&
@@ -951,12 +950,11 @@
       phoneFixture.contextReads.length===1&&phoneFixture.contextReads[0].sessionRef===A.sessionRef&&phoneFixture.contextReads[0].scopeRef===A.scopes[0].scopeRef&&
       phoneFixture.contextReads[0].fromSeq==='9007199254740991'&&!phoneFixture.contextReads[0].targetRef&&!phoneFixture.contextReads[0].cursor);
     const claudeText=meters('claude').map(n=>n.querySelector('.m-meter-label').textContent+' '+n.querySelector('.m-meter-percent').textContent).join('|');
-    check('Claude shows one shared account-labelled set of five-hour, weekly and Fable quotas, percent used and reset countdowns ['+claudeText+']',
-      claudeText==='5-hour 41% used|Weekly 45% used|Fable weekly 40% used'&&!el('claude-plan')&&phoneFixture.usageReads[0]===''&&
+    check('Claude shows one shared account-labelled set of weekly and Fable quotas, percent used and reset countdowns ['+claudeText+']',
+      claudeText==='Weekly 45% used|Fable weekly 40% used'&&!el('claude-plan')&&phoneFixture.usageReads[0]===''&&
       el('account').contains(el('claude'))&&el('claude').matches('[data-account-quotas]')&&
-      meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 2h 31m · ')&&
-      meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 14h 0m · ')&&
-      meters('claude')[2].querySelectorAll('.account-quota-reset')[1]?.textContent==='Up to 50% of weekly · 20% of weekly used');
+      meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 14h 0m · ')&&
+      meters('claude')[1].querySelectorAll('.account-quota-reset')[1]?.textContent==='Up to 50% of weekly · 20% of weekly used');
     const sectionOrder=[...el('context').querySelectorAll('.m-section')].map(h=>h.textContent).join('|');
     check('Context sections run Manager context, Claude Max (its banked resets and reading foot inside), ChatGPT, OpenCode Managers ['+sectionOrder+']',
       sectionOrder==='Manager context|Claude Max|ChatGPT|OpenCode Managers'&&el('account').contains(el('banked'))&&el('account').contains(el('usage-status'))&&
@@ -967,12 +965,11 @@
       const personalRing=w.getComputedStyle(personal).outlineColor;
       check('phone: Personal starts active with a visible green ring; viewing has its own pressed state',personal.dataset.active==='true'&&work.dataset.active==='false'&&
         w.getComputedStyle(personal).outlineStyle==='solid'&&personalRing==='rgb(95, 208, 111)'&&personal.getAttribute('aria-pressed')==='true'&&phoneFixture.accountPosts.length===0);
-      work.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='72% used');
-      check('phone: tapping Work shows its own three quotas and resets, not Personal; its name sends no POST and the active green ring stays Personal',
-        meters('claude').map(n=>n.querySelector('.m-meter-percent').textContent).join('|')==='72% used|81% used|63% used'&&
-        meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 1h 0m · ')&&
-        meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 2d 0h · ')&&
-        meters('claude')[2].querySelector('.m-meter-sub').textContent.startsWith('Resets in 3d 0h · ')&&
+      work.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='81% used');
+      check('phone: tapping Work shows its own weekly quotas and resets, not Personal; its name sends no POST and the active green ring stays Personal',
+        meters('claude').map(n=>n.querySelector('.m-meter-percent').textContent).join('|')==='81% used|63% used'&&
+        meters('claude')[0].querySelector('.m-meter-sub').textContent.startsWith('Resets in 2d 0h · ')&&
+        meters('claude')[1].querySelector('.m-meter-sub').textContent.startsWith('Resets in 3d 0h · ')&&
         a('[data-account-viewing]').textContent==='Viewing Work quota\nNOT the default for new work · Personal is default for new work'&&work.getAttribute('aria-pressed')==='true'&&personal.getAttribute('aria-pressed')==='false'&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&w.getComputedStyle(personal).outlineColor===personalRing&&
         w.getComputedStyle(work).outlineStyle==='solid'&&w.getComputedStyle(work).outlineColor==='rgb(255, 180, 84)'&&phoneFixture.accountPosts.length===0&&phoneFixture.accountCancels.length===0&&
@@ -984,8 +981,8 @@
         posted.account==='work'&&posted.backend==='claude'&&posted.schemaVersion===1&&typeof posted.operationId==='string'&&posted.operationId.length>10&&
         JSON.parse(w.sessionStorage.getItem('pane_claude_account_switch_v1')).id===posted.operationId&&switcher.disabled&&!cancel.hidden&&
         /Running sessions keep their original login; Manager readiness will be reported separately/.test(a('[data-account-status]').textContent));
-      personal.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='41% used');
-      work.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='72% used');
+      personal.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='45% used');
+      work.click();await until(()=>meters('claude')[0].querySelector('.m-meter-percent').textContent==='81% used');
       check('phone: either quota remains viewable while waiting; viewing never queues another switch',!personal.disabled&&!work.disabled&&phoneFixture.accountPosts.length===1&&
         personal.dataset.active==='true'&&!cancel.hidden&&switcher.disabled);
       cancel.click();await until(()=>root.dataset.phase==='cancelled'&&!switcher.disabled);
@@ -1030,13 +1027,13 @@
     const bankedSubs=i=>[...meters('banked')[i].querySelectorAll('.m-meter-sub')].map(n=>n.textContent).join('|');
     check('Banked resets stay provider/account-owned: default poll keeps Claude grant counts and cleared limits; GPT owner sorts its own grants, drops expired and marks within 24h urgent ['+bankedNotes()+' · '+bankedText()+']',
       bankedNotes()==='Claude (active account) · 2 available'&&
-      bankedText()==='2× '+stamp(nowSeconds()+3*86400+7200)+' in 3d 2h -'&&bankedSubs(0)==='clears 5-hour + weekly'&&
+      bankedText()==='2× '+stamp(nowSeconds()+3*86400+7200)+' in 3d 2h -'&&bankedSubs(0)==='clears weekly'&&
       gptBanked().textContent.includes('Banked resets · Fixture GPT')&&gptBanked().textContent.includes('2 available')&&
       gptBanked().querySelectorAll('[data-urgent="true"]').length===1&&gptBanked().querySelector('[data-urgent="true"]').textContent.endsWith('in 21h 40m · use within 24h or lose it')&&
       [...gptBanked().querySelectorAll('.account-quota-note')].at(-1).textContent.endsWith('in 8d 1h'));
     const gptBeforeDefault=[el('chatgpt').textContent,el('chatgpt-plan').textContent,gptBanked().textContent].join('|');
     phoneFixture.usage={...phoneFixture.usage,ageSeconds:900,error:'usage tool exited 1 without a JSON reading',chatgptAgeSeconds:10800,
-      claude:{ok:false,error:'usage endpoint: HTTP 500'},claudeFrameLine:'5h 41% · 7d 45%',
+      claude:{ok:false,error:'usage endpoint: HTTP 500'},claudeFrameLine:'7d 45%',
       chatgpt:{...phoneFixture.usage.chatgpt,ok:false,stale:true,error:'usage endpoint returned no rate-limit object',age_seconds:10730,
         models:{'gpt-6-astra':{available:false,available_at:nowSeconds()+3600}}}};
     const usageReads=phoneFixture.usageReads.length;
@@ -1058,7 +1055,7 @@
     phoneFixture.accountUsage.personal={ok:false,stale:true,account:{label:'personal'},rate_limited:true,
       retry_at:nowSeconds()+600,note:'Claude quota refresh is waiting for the provider\'s retry time; last reading kept.',
       observed_at:nowSeconds()-700,age_seconds:700,
-      windows:[{label:'five-hour',percent:88,resets_at:nowSeconds()+3600},{label:'weekly',percent:12,resets_at:nowSeconds()+86400}]};
+      windows:[{label:'weekly',percent:88,resets_at:nowSeconds()+3600},{label:'Fable weekly',percent:12,resets_at:nowSeconds()+86400}]};
     el('account').querySelector('[data-account-refresh]').click();
     await settle('stale account quota',()=>el('claude').textContent.includes('88% used'));
     check('phone: a rate-limited Claude quota keeps its stale windows and provider as-of age, says why and waits instead of a red unknown ['+el('claude').textContent+']',
@@ -1684,12 +1681,12 @@
     // ---- usage-limit halt (host quota_halt): Chat's ⛔ banner under the state line and the ⛔ on the Manager's chip,
     // both gone when the next accepted input clears it or the halt names an older generation.
     const hm=t=>{const at=new Date(t*1000);return String(at.getHours()).padStart(2,'0')+':'+String(at.getMinutes()).padStart(2,'0');};
-    const haltRec=(over={})=>({status:'halted',generation:api.state.target.generation,halt_id:'h1',rate_limit_type:'five_hour',resets_at:phoneFixture.now/1000+900,...over});
+    const haltRec=(over={})=>({status:'halted',generation:api.state.target.generation,halt_id:'h1',rate_limit_type:'seven_day',resets_at:phoneFixture.now/1000+900,...over});
     const liveBefore=phoneFixture.live,chipOf=()=>el('managers').querySelector('[data-execution-id="'+api.state.target.executionId+'"]');
     phoneFixture.live={native_session_state:'idle',primary_turn_open:false,quota_halt:haltRec()};await api.observeState();
     check('usage-limit halt: a halted Manager\'s Chat shows the ⛔ banner under its state line, with its Send advice, within the phone width',
       !el('halt').hidden&&el('halt').checkVisibility()&&el('halt').previousElementSibling.classList.contains('m-lines')&&el('halt').getBoundingClientRect().right<=w.innerWidth+1&&
-      el('halt').textContent==='⛔ Halted: Max usage limit reached (five-hour), resets '+(new Date((phoneFixture.now/1000+900)*1000).toDateString()===new Date(phoneFixture.now).toDateString()?'':new Date((phoneFixture.now/1000+900)*1000).toLocaleDateString('en-US',{weekday:'short'})+' ')+hm(phoneFixture.now/1000+900)+
+      el('halt').textContent==='⛔ Halted: Max usage limit reached (weekly), resets '+(new Date((phoneFixture.now/1000+900)*1000).toDateString()===new Date(phoneFixture.now).toDateString()?'':new Date((phoneFixture.now/1000+900)*1000).toLocaleDateString('en-US',{weekday:'short'})+' ')+hm(phoneFixture.now/1000+900)+
         '. Nothing resumes by itself. Switch accounts or wait for the reset, then Send: it reconnects on the current login.'&&
       w.getComputedStyle(el('halt')).borderTopColor==='rgb(255, 92, 92)');
     check('usage-limit halt: its chip carries ⛔ (the line on hover); the other Managers\' chips stay plain',
@@ -1742,7 +1739,7 @@
       ['01','06'].every(id=>gaugeOf(id).dataset.open==='false'&&gaugeOf(id).dataset.known==='false'&&gaugeOf(id).title==='closed'&&
         w.getComputedStyle(gaugeOf(id)).backgroundImage==='none'&&w.getComputedStyle(gaugeOf(id)).boxShadow.includes('inset'))&&
       !phoneFixture.requests.some(([url])=>url.includes('3333333333')));
-    // ---- Quota shading: from the existing usage reading only; top half weekly, bottom half five-hour, per model family.
+    // ---- Weekly quota shading: from the existing usage reading only, per model family and actual login.
     const usageBefore=phoneFixture.usage,shadeChip=()=>strip('05'),cs=node=>w.getComputedStyle(node);
     api.state.stripUsageNext=Infinity; // only this block's explicit reads, never Chat's own cadence
     const shadeAccounts=w.OCAccounts.get(el('account')).state.quotas,shadeCacheBefore=new Map(shadeAccounts);
@@ -1750,35 +1747,37 @@
     check('quota shading: no reading yet, no shading',!shadeChip().dataset.quota&&cs(shadeChip()).backgroundImage==='none');
     const shadeUsage=(claude,gpt)=>({...usageBefore,claude:{...usageBefore.claude,account:{label:'personal'},ok:true,stale:false,windows:claude},chatgpt:{...usageBefore.chatgpt,ok:true,stale:false,windows:gpt}});
     const shadeAt=s=>new Date(phoneFixture.now+s*1000).toISOString();
-    phoneFixture.usage=shadeUsage([{label:'five-hour',kind:'session',percent:80,resets_at:shadeAt(3600)},{label:'weekly',kind:'weekly_all',percent:50,resets_at:shadeAt(86400)}],
+    phoneFixture.usage=shadeUsage([{label:'weekly',kind:'weekly_all',percent:80,resets_at:shadeAt(86400)}],
       [{label:'weekly',percent:90,resets_at:phoneFixture.now/1000+86400}]);
     const shadeReads=phoneFixture.requests.filter(([url])=>url.startsWith('/api/usage')).length;await api.readUsage(true);
-    check('quota shading: mid five-hour (80%) shades the bottom half halfway, a 50% weekly leaves the top clear; one usage read, no per-chip request',
-      shadeChip().dataset.quota==='claude'&&shadeChip().style.getPropertyValue('--quota-five')==='0.500'&&shadeChip().style.getPropertyValue('--quota-week')===''&&
+    check('quota shading: mid weekly (80%) shades halfway with no session window; one usage read, no per-chip request',
+      shadeChip().dataset.quota==='claude'&&shadeChip().style.getPropertyValue('--quota-week')==='0.500'&&
       cs(shadeChip()).backgroundImage.includes('linear-gradient')&&phoneFixture.requests.filter(([url])=>url.startsWith('/api/usage')).length===shadeReads+1);
-    check('quota shading: every Claude chip, open or closed, carries the same shading',['01','03','06','07'].every(id=>strip(id).dataset.quota==='claude'&&strip(id).style.getPropertyValue('--quota-five')==='0.500'));
-    phoneFixture.usage=shadeUsage([{label:'five-hour',kind:'session',percent:96,resets_at:shadeAt(3600)},{label:'weekly',kind:'weekly_all',percent:97,resets_at:shadeAt(86400)}],
+    check('quota shading: every Claude chip, open or closed, carries the same shading',['01','03','06','07'].every(id=>strip(id).dataset.quota==='claude'&&strip(id).style.getPropertyValue('--quota-week')==='0.500'));
+    check('quota shading: no retired lower-half color or level remains',shadeChip().style.getPropertyValue('--quota-five')===''&&cs(shadeChip()).getPropertyValue('--quota-five-color')==='');
+    phoneFixture.usage=shadeUsage([{label:'weekly',kind:'weekly_all',percent:97,resets_at:shadeAt(86400)}],
       [{label:'weekly',percent:90,resets_at:phoneFixture.now/1000+86400}]);
     await api.readUsage(true);const selectedChip=el('managers').querySelector('.m-manager[aria-pressed="true"]');
-    check('quota shading: near both limits both halves are full, and the selected chip keeps its own background, text and gauge',
-      shadeChip().style.getPropertyValue('--quota-five')==='1.000'&&shadeChip().style.getPropertyValue('--quota-week')==='1.000'&&
+    check('quota shading: near the weekly limit the shade is full, and the selected chip keeps its own background, text and gauge',
+      shadeChip().style.getPropertyValue('--quota-week')==='1.000'&&
       selectedChip?.dataset.quota==='claude'&&cs(selectedChip).backgroundColor==='rgb(40, 61, 91)'&&cs(selectedChip).backgroundImage.includes('linear-gradient')&&
       cs(selectedChip.querySelector('.m-name')).color===cs(strip('01').querySelector('.m-name')).color&&gaugeOf('05').checkVisibility());
     const gpt=api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:'openai/gpt-6.1-sol-fast#xhigh'});
-    check('quota shading: a GPT (openai/*) Manager takes the ChatGPT reading, weekly only when it has no five-hour window; any other model none',
-      gpt?.family==='chatgpt'&&Math.abs(gpt.weekly-25/30)<1e-9&&gpt.fiveHour===null&&
+    check('quota shading: a GPT (openai/*) Manager takes the ChatGPT weekly reading; any other model none',
+      gpt?.family==='chatgpt'&&Math.abs(gpt.weekly-25/30)<1e-9&&Object.keys(gpt).sort().join('|')==='family|weekly'&&
       api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:{providerID:'openai',id:'gpt-6.1'}})?.family==='chatgpt'&&
       api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26),model:'deepseek/deepseek-v4.1-flash'})===null&&
       api.quotaShade({backend:'opencode',sessionId:'ses_'+'g'.repeat(26)})===null);
-    phoneFixture.usage=shadeUsage([{label:'five-hour',kind:'session',percent:99,resets_at:shadeAt(-60)},{label:'weekly',kind:'weekly_all',percent:70,resets_at:shadeAt(86400)}],[]);await api.readUsage(true);
-    check('quota shading: a window that reset since the reading shades nothing; 70% weekly is a faint top',
-      shadeChip().style.getPropertyValue('--quota-five')===''&&shadeChip().style.getPropertyValue('--quota-week')==='0.167');
-    const actualReading={ok:true,account:{label:'personal'},windows:[{kind:'session',percent:80,resets_at:shadeAt(3600)}]};
+    phoneFixture.usage=shadeUsage([{label:'weekly',kind:'weekly_all',percent:70,resets_at:shadeAt(86400)}],[]);await api.readUsage(true);
+    check('quota shading: 70% weekly is a faint top',shadeChip().style.getPropertyValue('--quota-week')==='0.167');
+    phoneFixture.usage=shadeUsage([{label:'weekly',kind:'weekly_all',percent:99,resets_at:shadeAt(-60)}],[]);await api.readUsage(true);
+    check('quota shading: a weekly window that reset since the reading shades nothing',shadeChip().style.getPropertyValue('--quota-week')==='');
+    const actualReading={ok:true,account:{label:'personal'},windows:[{kind:'weekly_all',percent:80,resets_at:shadeAt(3600)}]};
     shadeAccounts.set('personal',{claude:actualReading});
-    api.state.usage.claude={ok:true,account:{label:'work'},windows:[{kind:'session',percent:99,resets_at:shadeAt(3600)}]};
+    api.state.usage.claude={ok:true,account:{label:'work'},windows:[{kind:'weekly_all',percent:99,resets_at:shadeAt(3600)}]};
     const mixedReads=phoneFixture.requests.length;
     check('mixed accounts: actual Personal generation uses cached Personal 80%, not new-default Work 99%; display makes no request',
-      api.quotaShade(A)?.fiveHour===0.5&&phoneFixture.requests.length===mixedReads);
+      api.quotaShade(A)?.weekly===0.5&&phoneFixture.requests.length===mixedReads);
     shadeAccounts.delete('personal');
     check('mixed accounts: no actual-account reading or no actual login never borrows the default',
       api.quotaShade(A)===null&&api.quotaShade({...A,account:null})===null);

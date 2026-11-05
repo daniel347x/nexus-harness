@@ -505,13 +505,13 @@ const phoneManager = (() => {
     return {tokens,percent:Number.isSafeInteger(window) && window > 0 ? Math.min(100,100*tokens/window) : null};
   }
   // Claude chips use their actual generation's login, never the new-work default's quota. GPT retains its plan reading.
-  // Each window is 0 below QUOTA_SHADE_FROM % used, rising smoothly to 1 at QUOTA_SHADE_FULL %.
+  // The weekly window is 0 below QUOTA_SHADE_FROM % used, rising smoothly to 1 at QUOTA_SHADE_FULL %.
   const QUOTA_SHADE_FROM=65, QUOTA_SHADE_FULL=95;
   // @beacon[
   //   id=opc-pane@phoneQuotaShade,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Display-only quota shading from cached readings: Claude uses its actual generation account's named OCAccounts cache or a matching-labelled default usage reading; unknown login never borrows the default. OpenCode openai/* retains the ChatGPT plan reading. No per-chip request; missing unavailable or reset windows shade nothing.,
+  //   comment=Display-only weekly quota shading from cached readings: Claude uses the actual generation login in OCAccounts or a matching-labelled default reading; unknown login never borrows the default. OpenCode openai models use ChatGPT. No per-chip request; missing unavailable or reset windows shade nothing.,
   // ]
   function quotaShade(row) {
     const model=typeof row?.model === 'string' ? row.model : row?.model ? [row.model.providerID,row.model.id].join('/') : '';
@@ -529,14 +529,13 @@ const phoneManager = (() => {
       return Math.max(0,Math.min(1,(w.percent-QUOTA_SHADE_FROM)/(QUOTA_SHADE_FULL-QUOTA_SHADE_FROM)));
     };
     const weekly=level(windows.find(w=>w?.kind === 'weekly_all') || windows.find(w=>/^weekly$/i.test(String(w?.label || ''))));
-    const fiveHour=level(windows.find(w=>w?.kind === 'session') || windows.find(w=>/^(five-hour|5h)$/i.test(String(w?.label || ''))));
-    return weekly === null && fiveHour === null ? null : {family,weekly,fiveHour};
+    return weekly === null ? null : {family,weekly};
   }
   // @beacon[
   //   id=opc-pane@phoneMarkManager,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Manager chip context gauge index quota shading name and halt with its actual generation login on hover; never infer login from the new-work default. Existing live/closed context and quota shading remain display only.,
+  //   comment=Manager chip context gauge index weekly quota shading name and halt with its actual generation login on hover; never infer login from the new-work default. Existing live/closed context and quota shading remain display only.,
   // ]
   function markManager(button,row) {
     const opencode=backendOf(row) === 'opencode';
@@ -551,8 +550,7 @@ const phoneManager = (() => {
     gauge.title=words; gauge.setAttribute('role','img'); gauge.setAttribute('aria-label',words);
     const shade=quotaShade(row);
     if (shade) button.dataset.quota=shade.family; else delete button.dataset.quota;
-    for (const [name,value] of [['--quota-week',shade?.weekly],['--quota-five',shade?.fiveHour]])
-      if (value) button.style.setProperty(name,value.toFixed(3)); else button.style.removeProperty(name);
+    if (shade?.weekly) button.style.setProperty('--quota-week',shade.weekly.toFixed(3)); else button.style.removeProperty('--quota-week');
     // The Manager-Session index, drawn by CSS beside the gauge and never elided (on an iPhone the name's end, where the
     // number is, is what elides); the name itself stays the chip's text and accessible name.
     const index=globalThis.opcManagerOrder?.index?.(...managerNames(row)) || null, flag=button.querySelector('.m-halt-flag');
@@ -4544,7 +4542,7 @@ const phoneManager = (() => {
       {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});
     return (recorded ? 'recorded reset ' : 'resets ')+when+(at > now ? ' · in '+span(at-now) : '');
   }
-  function windowLabel(label) { const text=String(label || 'window').replace(/^five-hour\b/,'5-hour'); return text[0].toUpperCase()+text.slice(1); }
+  function windowLabel(label) { const text=String(label || 'window'); return text[0].toUpperCase()+text.slice(1); }
   function planLabel(plan) { const max=/max_(\d+)x/i.exec(plan || ''); return max ? 'Max '+max[1]+'×' : plan || ''; }
   function meterNode({fill=null,known='true',dot=null,label,sub='',percent='',amount='',selected=false,flag='',title=''}) {
     const node=element('div',undefined,'m-meter'), main=element('span',undefined,'m-meter-main'), figures=element('span',undefined,'m-meter-figures');
@@ -4576,7 +4574,7 @@ const phoneManager = (() => {
   // GPT banked resets belong to the viewed native account in OCChatGPTAccounts, not this default poll.
   const BANKED_SOURCES=[{name:'Claude (active account)',reading:u=>u?.claude}];
   const WEEKDAYS=['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
-  const CLEARS={five_hour:'5-hour',seven_day:'weekly'};
+  const CLEARS={seven_day:'weekly'};
   // "Thu 10-22 15:24": the phone's local time, to the minute.
   function minuteStamp(seconds) {
     const d=new Date(seconds*1000), two=n=>String(n).padStart(2,'0');

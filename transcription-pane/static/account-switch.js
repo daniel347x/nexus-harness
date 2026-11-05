@@ -48,7 +48,7 @@
   //   id=opc-pane@mountAccountSwitch,
   //   slice_labels=opc-pane,opc-claude-restart,
   //   kind=ast,
-  //   comment=Claude quota follows changed new-work defaults; comparisons and historical readings have separate prominent orange notices, with historical numbers retained even when a login needs renewal. Only explicit Refresh carries renew=1 and an in-flight passive read queues it once. Use never waits on restart receipts or quota; full restart/cancel and lost replies retain same-ID read-only recovery and latest-status ordering.,
+  //   comment=Claude weekly quota follows changed new-work defaults; missing weekly windows stay unknown. Comparisons and historical readings have separate prominent orange notices, with historical numbers retained even when a login needs renewal. Only explicit Refresh carries renew=1 and an in-flight passive read queues it once. Use never waits on restart receipts or quota; full restart/cancel and lost replies retain same-ID read-only recovery and latest-status ordering.,
   // ]
   function mount(root) {
     if (!root || mounted.has(root)) return null;
@@ -235,15 +235,13 @@
         (retryAt ? ' · next read in ' + untilText(retryAt - Date.now()) : ''));
       else {
         const windows = Array.isArray(reading.windows) ? reading.windows : [];
-        // Keep missing weekly windows visible as unknown, never as zero or another account's data. Anthropic is
-        // retiring the five-hour window: a reading without one shows the weekly windows alone, no unknown 5-hour row.
-        const names = ['5-hour', 'Weekly', 'Fable weekly'];
-        const matches = [/^(five[- ]hour|5[- ]hour|5h)$/i, /^(weekly|seven[- ]day)$/i, /fable/i];
+        // Keep missing weekly windows visible as unknown, never as zero or another account's data.
+        const names = ['Weekly', 'Fable weekly'];
+        const matches = [/^(weekly|seven[- ]day)$/i, /fable/i];
         const used = new Set();
         names.forEach((name, i) => {
           const index = windows.findIndex((w, n) => !used.has(n) && matches[i].test(String(w.label)));
           if (index >= 0) used.add(index);
-          else if (i === 0) return;
           quotaRow(name, index >= 0 ? windows[index] : {}, now, rows);
         });
         windows.forEach((w, i) => { if (!used.has(i)) quotaRow(String(w.label || 'Window'), w, now, rows); });

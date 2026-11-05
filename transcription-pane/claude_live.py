@@ -476,7 +476,7 @@ def shared_history_read(fn):
 #   id=opc-pane@ClaudeFacade,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=History (including the Inspector) and Manager controls have independent lanes and operation-local observers; inventory and target metadata hold neither lane across host reads, and short maps sections never cover IPC. Exact-generation Send/receipts and archived Refine authority stay unchanged.,
+#   comment=History (including the Inspector) and Manager controls have independent lanes and operation-local observers; inventory and target metadata hold neither lane across host reads, and short maps sections never cover IPC. Live state retains quota halts without the retired quota check. Exact-generation Send/receipts and archived Refine authority stay unchanged.,
 # ]
 class ClaudeFacade:
     _deadline = _operation_field('deadline')
@@ -659,7 +659,7 @@ class ClaudeFacade:
                 'setting_control_request_id', 'close_reason', 'settled_age_seconds',
                 'collected_settled_age_seconds', 'native_session_state', 'native_state_required',
                 'native_queued_turns', 'pending_native_requests', 'collection_threshold_seconds',
-                'quota_halt', 'last_quota_halt', 'quota_recovery_check')
+                'quota_halt', 'last_quota_halt')
         result, used = {}, 0
         for key in keys:
             if key not in record:

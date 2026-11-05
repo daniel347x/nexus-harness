@@ -48,7 +48,7 @@
         const label=q.get('account'),work=label==='work',now=Date.now()/1000;
         if(!['personal','work'].includes(label))throw new Error('quota read must name its account');
         return response({schemaVersion:1,backend:'usage',ageSeconds:20,now,refreshing:false,claude:{ok:true,account:{label},windows:[
-          {label:'five-hour',percent:work?72:41,resets_at:now+3600},{label:'weekly',percent:work?81:45,resets_at:now+172800},
+          {label:'weekly',percent:work?81:45,resets_at:now+172800},
           {label:'Fable weekly',percent:work?63:40,resets_at:now+259200}]}});
       }
       if(path==='/api/claude/events' || path==='/api/claude/target')return response(env({...t,targetInfo:t,status:'complete',events:[],branches:[],diagnostics:[]}));
@@ -133,13 +133,13 @@
       // new-work default and separate full restart"); the fixture opens Usage first, as a reader does.
       const usageCollapsed=el('account-usage').hidden;el('usage-toggle').click();await sleep(20);
       const quota=()=>root.querySelector('.account-quota-percent');
-      await until(()=>quota()?.textContent==='41% used');draft('Account viewing leaves Manager dictation alone.');work.click();
-      await until(()=>quota()?.textContent==='72% used');
+      await until(()=>quota()?.textContent==='45% used');draft('Account viewing leaves Manager dictation alone.');work.click();
+      await until(()=>quota()?.textContent==='81% used');
       check('Manager pane integrates the actual shared account module and CSS: Usage reveals the collapsed group, Work is read-only, its sheet opens, Personal stays active and dictation is untouched',
         usageCollapsed&&!el('account-usage').hidden&&root.querySelector('[data-account-details]').open&&
         personal.dataset.active==='true'&&work.dataset.active==='false'&&work.getAttribute('aria-pressed')==='true'&&
         w.getComputedStyle(personal).outlineStyle==='solid'&&w.getComputedStyle(personal).outlineColor==='rgb(76, 217, 100)'&&
-        root.querySelector('[data-account-quotas]').querySelectorAll('.account-quota').length===3&&
+        root.querySelector('[data-account-quotas]').querySelectorAll('.account-quota').length===2&&
         w.getComputedStyle(quota().parentNode).display==='grid'&&box.value==='Account viewing leaves Manager dictation alone.'&&
         !inert.requests.some(r=>r.method==='POST')&&inert.confirmations.length===0);
       check('viewing an account that is not the new-work default is an orange read-only comparison that says so in words',

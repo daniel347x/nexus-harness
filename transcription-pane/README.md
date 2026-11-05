@@ -88,7 +88,7 @@ still use contained JSONL history through `claude_reader.py`. Source, role,
 generation and capabilities are explicit, with honest incidents,
 native retries, silence, background tasks and unknown ownership—not inferred
 busy/idle or task acceptance. Browsing cannot launch/resume/control a process; only an
-Send reconnects a collected/ended registered Manager conversation (including the host's scheduled five-hour recovery notice).
+Send reconnects a collected/ended registered Manager conversation.
 The desktop ribbon names the **conversation being viewed** immediately after its context pie,
 in blue, with a maximum width, ellipsis and the whole name on hover. A Manager's name is a drop-down
 of that conversation's family (primary and sub-sessions, both backends, older families too), in Programs'
@@ -109,7 +109,7 @@ chips and is unchanged. A page reload activates this browser-only change.
 It is the only status line always shown: the
 session details, scope/leaf, target, paging controls, Tools only, preview lines, status
 lines and evidence sit under the tiny **more info & options** expander (a red dot on it
-means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (five-hour), resets 14:50.* The host's five-hour `quota_recovery_check` adds one line: *Manager recovery check due at … / sent / delivery problem …*. The current Manager receives one labelled notice at the structured reset + 5 min and coordinates Conductors; no interrupted turn is replayed. Manual Send/account switching and resume remain available. Other windows have no automatic notice. The row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that text on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
+means one of those lines reports a problem). **⛔ Usage-limit halt** (`static/quota-halt.js`, the host's `quota_halt` of the session's own generation): a red line under that banner (and under the phone Chat's state line) reads *⛔ Halted: Max usage limit reached (weekly), resets 14:50.* No interrupted turn is replayed; recovery is manual. Send/account switching and resume remain available. The row (desktop sidebar, phone Programs, the phone's Manager chips) carries a ⛔ with that text on hover and in its glance; the next accepted input clears it. A thin ribbon above the conversation holds
 the **Following / Paused** toggle, **⤒ First** (the conversation's very first message), jumps
 between your messages and between final answers, a thinking open/close switch, Tools only, Subagents,
 **★ Starred**, then **Reload** (the same newest-turn reload) and, at its right end,
@@ -1746,8 +1746,7 @@ current behavior only.
   two taps, and its row has no room: `/m` is unchanged.
 * **Quota row** (desktop sidebar only, under ＋ New Manager, above the Show filter; `static/sessions-quota.js`,
   never loaded by `/m` or `/m-programs.html`): one small gauge per allotment window the phone's Context
-  view shows (Claude five-hour `5h` while Anthropic still reports it, `wk`, `Fable`; every ChatGPT window; the
-  usage reading leaves out a five-hour window with no figure or a reset over an hour old), each a pie, short label and
+  view shows (Claude `wk`, `Fable`; every ChatGPT window), each a pie, short label and
   the share **used** with the time until that window resets in brackets (`(4h 50m)` under a day,
   `(5d 3h)` beyond; nothing once passed or unknown), turning green → orange → red (`--quota-*` thresholds in the `sessions.css`
   theme block); hover gives left/used, reset time, freshness (Fable's weekly share, ChatGPT model
@@ -1905,7 +1904,7 @@ label → folder mapping and the selector (its `status --json` supplies the acti
 public identity). The app offers every label that status reports and one durable operation:
 
 - **Phone → Context → Claude Max:** tap any enrolled label (**Personal**, **Work**, a third label …) to
-  view that account's own 5-hour (only while the reading carries it), weekly and Fable-weekly percentages
+  view that account's own weekly and Fable-weekly percentages
   used (a missing weekly window shows as unknown) and the countdown/time to each
   reset. The **green ring** stays on the default for new work. Viewing another account gives its
   button an **orange outline** and a large orange **NOT the default for new work** heading above its quota.
@@ -1997,9 +1996,6 @@ endpoint attempts, account label, parent caller and status only (bounded 1 MiB, 
 Activation: guarded pane-only restart, then reload desktop and phone pages. No Claude host restart
 is needed for view/cancel controls alone. Observer retirement/recovery notices require a separately authorized
 guarded Claude-host restart to load the new host Python; these repository changes do not activate it themselves.
-The independent five-hour notice can be controlled exactly with `oc.sh claude_notices defer EPISODE` or
-`cancel EPISODE` (inspect with `list --json`); the halt display says **not armed**, retaining any already admitted
-notice receipt honestly. Other episodes keep reset+five-minutes behavior; same-episode halts/restarts do not rearm it.
 
 ## Teams message breaks (Ctrl+M)
 
@@ -3897,7 +3893,7 @@ and API* above), and keeps refreshing. Other sessions (Conductors,
 seats, workers, helpers and subagents on either backend) open read-only from **Programs** (see
 *Reading other sessions* below). It is one screen: **Chat · Programs · Context · View** at
 the top (on a phone the four shrink to their words, so all four are in view; wider, each keeps a thumb-sized
-minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its limits, the same for every chip of a model family: top half the weekly window (crimson), bottom half the five-hour window (orange-red), fading in from 65% used to full at 95%; Claude Code chips from the Claude reading, OpenCode `openai/*` chips from the ChatGPT plan's, any other model none. It takes the same cached `GET /api/usage` reading the Context view uses: Chat reads it itself once on load and then every 90 s while the page is visible (`STRIP_USAGE_MS`; Context reads it every 15 s), one request per read and never one per chip, and never `refresh=1`. That costs no provider calls of its own: the pane's one shared cache per login (`ReadingCache`) lets an ordinary read start a provider read only once its reading is 2 minutes old, one at a time, and none inside a 429 backoff, and `oc_usage.py`'s cross-process snapshot, shared with `oc.sh usage`, gates it again. The selected chip is the
+minimum width and the row may slide sideways) with the **☀** outdoor glare switch at the row's end, a one-line strip of Manager chips (the last week only: a chip whose last activity is older than seven days (`STRIP_DAYS`, `manager-order.js recent`) leaves the strip unless it is open, selected, or carries the newest Manager-Session number; a closed recent one stays, so selecting it and pressing Send reopens it. Right after the gauge each chip shows its Manager-Session index in bold (`219`, `219-a`; `manager-order.js index`), never elided, so on an iPhone the number survives and the name after it elides instead; a name without a number shows no index. Each chip's small context gauge says open or closed and how full: live, the Context view's pie in a green ring, "live · 42% context" on hover; closed, a gray ring, filled gray with the last share when the list carries it, "closed · last 42%" or "closed". Its background shades as the subscription nears its weekly limit: the top half fades in crimson from 65% used to full at 95%; Claude Code chips use their actual generation's login reading, OpenCode `openai/*` chips use the ChatGPT plan's, any other model none. It takes the same cached `GET /api/usage` reading the Context view uses: Chat reads it itself once on load and then every 90 s while the page is visible (`STRIP_USAGE_MS`; Context reads it every 15 s), one request per read and never one per chip, and never `refresh=1`. That costs no provider calls of its own: the pane's one shared cache per login (`ReadingCache`) lets an ordinary read start a provider read only once its reading is 2 minutes old, one at a time, and none inside a 429 backoff, and `oc_usage.py`'s cross-process snapshot, shared with `oc.sh usage`, gates it again. The selected chip is the
 conversation's title, and the line under it says *Live · idle*, *Working* or *Sleeping*), the
 conversation filling the middle, and the text box with its five buttons at the bottom, under every view
 (*The text box under every view* below). One scroll below, **Refine setup** and **Last original** share one
@@ -4281,7 +4277,7 @@ the text box under it), as for Programs. On a
 **Context** shows four sections, in this order. **Manager context**: one line each, the desktop's
 context gauge, percent and `current / allowed` (e.g. `412K / 1M`) for every live Claude Manager and
 the selected one (marked). Then Dan's subscription allotments, each window with its percent and when
-it resets: **Claude Max** (five-hour while Anthropic still reports it, weekly and Fable weekly windows, with Fable's share of the
+it resets: **Claude Max** (weekly and Fable weekly windows, with Fable's share of the
 weekly total) and **ChatGPT** (its windows and model availability, Astra). Each provider's block
 carries its own banked resets at its bottom: Claude's are the active account's, followed by the
 allotment reading's age and its **Refresh**; ChatGPT's belong to its viewed login. Last, **OpenCode
@@ -4290,7 +4286,7 @@ reading's `reset_credits` (Anthropic's limit resets from `/api/oauth/usage?cedar
 Claude Code's CLI User-Agent, and GPT's `wham/rate-limit-reset-credits`) shows how many are available and one
 line each, soonest first, with its expiry in the phone's local time to the minute (`Thu 10-22
 15:24`) and a countdown (`in 21h 40m`); one expiring within 24 h turns red with *use it within
-24 h or lose it*. A Claude grant also names what it clears (`clears 5-hour + weekly`), its count
+24 h or lose it*. A Claude grant also names what it clears (`clears weekly`), its count
 when it holds several (`2× …`) and *held · not usable right now* when paused. A failed read says
 so, with its reason (never zero): for Claude, only `no_grant` is a verified *none banked*; a
 `surface` refusal or a missing block is *could not be read*. A stale reading's list is marked *as

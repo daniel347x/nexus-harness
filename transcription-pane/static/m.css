@@ -97,13 +97,12 @@ button:disabled { opacity: .5; cursor: default; }
 .m-viewer-role { flex: none; font-size: 12px; font-weight: 650; color: var(--tool-title); }
 .m-viewer-close { flex: none; width: 30px; height: 28px; padding: 0; border: 0; border-radius: 999px; background: transparent; color: var(--dim); font-size: 15px; }
 .m-manager[data-held="true"] { border-style: dashed; border-color: #91baff; }
-/* Quota shading (m.js quotaShade): the top half is the weekly window in crimson, the bottom half the five-hour window in
-   orange-red, each fading in with its 0–1 level and blending across the middle; laid over the chip's own (selected or
-   not) background, so text and gauge stay on top and legible. */
-.m-manager[data-quota] { --quota-week-color: #e0245e; --quota-five-color: #ff6a1f;
+/* Quota shading (m.js quotaShade): the weekly window in crimson fades across the middle, over the chip's own
+   (selected or not) background, so text and gauge stay on top and legible. */
+.m-manager[data-quota] { --quota-week-color: #e0245e;
   background-image: linear-gradient(to bottom,
     color-mix(in srgb, var(--quota-week-color) calc(var(--quota-week, 0) * 60%), transparent) 0 38%,
-    color-mix(in srgb, var(--quota-five-color) calc(var(--quota-five, 0) * 60%), transparent) 62% 100%); }
+    transparent 62% 100%); }
 /* The chip row's right end: ⤒ First, ⋯ and maximize, always in view. ⋯ holds ＋ New Manager, ↳ new sub-session and the
    two thinking switches; the menu and the launch forms drop down over the conversation, so nothing below them moves. */
 #m-chat > .m-bar { position: relative; }
