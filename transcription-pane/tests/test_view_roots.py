@@ -160,6 +160,93 @@ class StoreTests(unittest.TestCase):
         self.store.apply(change('note', key='node:ap:NOTED1', note='   '))
         self.assertNotIn('node:ap:NOTED1', [r['key'] for r in self.store.read()['roots']], 'a cleared note no longer keeps it')
 
+    def test_root_note_4001_and_16000_exact(self):
+        key = 'node:ap:NOTED1'
+        self.visit(key, '[ap:NOTED1]')
+        for length in (4001, 16000):
+            with self.subTest(length=length):
+                text = 'First words\n' + '界' * (length - 23) + '\nLast words'
+                self.assertEqual(len(text), length)
+                reply = self.store.apply(change('note', key=key, note=text))
+                self.assertEqual(reply['roots'][0]['note'], text)
+                fresh = ViewRoots(self.path)
+                self.assertEqual(fresh.read(key)['opened']['note'], text)
+                self.assertEqual(json.loads(self.path.read_text())['roots'][0]['note'], text)
+        before = self.path.read_bytes()
+        with self.assertRaises(ValueError):
+            self.store.apply(change('note', key=key, note='x' * 16001))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def noted_fixture(self):
+        """Invented older noted roots plus ordinary recent roots, never live Library data."""
+        noted = [{'key': f'node:ap:NOTE{i:03}', 'entries': [node(f'[ap:NOTE{i:03}]'), entry('[ap:DIG001]')],
+                  'cursor': 1, 'note': f'Words on older root {i}', 'visited': i + 1} for i in range(125)]
+        plain = [{'key': f'node:ap:PLAIN{i:03}', 'entries': [node(f'[ap:PLAIN{i:03}]')],
+                  'cursor': 0, 'note': '', 'visited': 200 + i} for i in range(15)]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps({'schemaVersion': 1, 'limit': 10, 'roots': noted + plain}))
+        return {r['key']: r['note'] for r in noted}
+
+    def test_noted_roots_beyond_100_survive_every_apply(self):
+        cases = [change('visit', key='node:ap:NEW001', root=node('[ap:NEW001]')),
+                 change('visit', key='node:ap:NOTE000', root=node('[ap:NOTE000]')),
+                 change('save', key='node:ap:NEW001', entries=[node('[ap:NEW001]')], cursor=0),
+                 change('save', key='node:ap:NOTE000', entries=[node('[ap:NOTE000]'), entry('[ap:NEW001]')], cursor=1),
+                 change('open', key='node:ap:NOTE000'),
+                 change('note', key='node:ap:NOTE000', note='Updated oldest words'),
+                 change('remove', key='node:ap:PLAIN014')]
+        cases += [change('limit', limit=limit) for limit in LIMITS]
+        cases += [change('describe', keys=['node:ap:NOTE000'])]
+        for args in cases:
+            with self.subTest(op=args):
+                expected = self.noted_fixture()
+                if args['op'] == 'note':
+                    expected[args['key']] = args['note']
+                reply = (self.store.describe(args, lambda *_: ('Known name', 'Description')) if args['op'] == 'describe'
+                         else self.store.apply(args))
+                listed = {r['key']: r for r in reply['roots']}
+                self.assertEqual({key: listed.get(key, {}).get('note') for key in expected}, expected)
+                fresh = ViewRoots(self.path)
+                for key, text in expected.items():
+                    self.assertEqual(fresh.read(key)['opened']['note'], text)
+                # The first ten most recent still displace ordinary unnoted roots; notes don't change that policy.
+                if args['op'] not in ('describe', 'limit'):
+                    self.assertNotIn('node:ap:PLAIN000', listed)
+                self.assertEqual(reply['notedMax'], None, 'legacy envelope explicitly denotes no noted-root cap')
+
+    def test_noted_roots_failed_publication_and_incomplete_read_never_evict(self):
+        expected = self.noted_fixture()
+        before = self.path.read_bytes()
+        for args in (change('note', key='node:ap:NOTE000', note='x' * 16000),
+                     change('visit', key='node:ap:NEW001', root=node('[ap:NEW001]')),
+                     change('save', key='node:ap:NOTE000', entries=[node('[ap:NOTE000]')], cursor=0),
+                     change('limit', limit=10)):
+            with self.subTest(op=args['op']), patch('view_roots.mark_files.publish', side_effect=OSError('publication failed')):
+                with self.assertRaisesRegex(OSError, 'publication failed'):
+                    self.store.apply(args)
+            self.assertEqual(self.path.read_bytes(), before)
+        with patch('view_roots.mark_files.read_document', return_value=('unreadable', None, PermissionError('incomplete read'))):
+            with self.assertRaisesRegex(PermissionError, 'incomplete read'):
+                self.store.apply(change('limit', limit=10))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual({r['key']: r['note'] for r in ViewRoots(self.path).read()['roots'] if r['note']}, expected)
+
+    def test_note_then_other_device_visit_before_refresh_keeps_words_and_older_roots(self):
+        expected = self.noted_fixture()
+        other = ViewRoots(self.path, clock=self.clock)
+        other.read()  # A phone/tab with an older cached list.
+        text = 'begin ' + 'n' * 15990 + ' end'
+        self.store.apply(change('note', key='node:ap:NOTE000', note=text))
+        other.apply(change('visit', key='node:ap:NEW001', root=node('[ap:NEW001]'), device='desktop'))
+        expected['node:ap:NOTE000'] = text
+        self.assertEqual({r['key']: r['note'] for r in self.store.read()['roots'] if r['note']}, expected)
+        from test_claude_launch import interleaved_writes
+        interleaved_writes(self, self.path,
+            lambda: self.store.apply(change('note', key='node:ap:NOTE001', note=text)),
+            lambda: other.apply(change('visit', key='node:ap:NEW002', root=node('[ap:NEW002]'), device='phone')))
+        expected['node:ap:NOTE001'] = text
+        self.assertEqual({r['key']: r['note'] for r in ViewRoots(self.path).read()['roots'] if r['note']}, expected)
+
     def test_remove_and_limit(self):
         for i in range(3):
             self.visit(f'node:ap:ROOT0{i}', f'[ap:ROOT0{i}]')
@@ -193,7 +280,7 @@ class StoreTests(unittest.TestCase):
                change('save', key='node:ap:ROOT01', entries=[node('[ap:ROOT01]')], cursor=1),
                change('save', key='node:ap:ROOT01', entries=[node('[ap:ROOT01]')] + [entry('[ap:LINKA1]')] * ENTRIES_MAX, cursor=0),
                change('save', key='node:ap:ROOT01', entries=[node('[ap:ROOT01]', 'x' * 100_000)], cursor=0),
-               change('note', key='node:ap:ROOT01', note='x' * 4001), change('limit', limit=25)]
+               change('note', key='node:ap:ROOT01', note='x' * 16001), change('limit', limit=25)]
         for args in bad:
             with self.subTest(args=str(args)[:80]):
                 with self.assertRaises(ValueError):

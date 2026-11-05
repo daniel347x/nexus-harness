@@ -3485,8 +3485,9 @@ The **inner history**, browser-style:
   opened on the other device shows up in an open list; `GET|POST /api/view/roots`, the same store, stays for `oc.sh human`
   and a page without `marks.js`; `?key=<root key>` also answers that root's whole inner history without a visit, for a
   saved view's ★), most recently used first (shown, or dug into):
-  the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); a root with a note stays past that (up to
-  100 more). Each change is one op (visit, open, save, note, remove, limit, or metadata-only describe) answered with the list.
+  the last 30 by default (**Keep the last** 10/20/30/50/100 at the list's foot); every root with a note stays past that,
+  without a count cap. Recency trims only unnoted roots, never notes. Each change is one op (visit, open, save, note,
+  remove, limit, or metadata-only describe) answered with the list (`notedMax: null` in both route envelopes means uncapped).
 - **Every fresh root is listed.** Opening a listed root again (a chat link, a pick) shows the root with its earlier digging
   back **ahead** of it (› walks it); a **card picked from the list** goes back to where that root stood (its whole inner
   history at its cursor). Each change to the inner history is saved there (after a pause, in order; before a new root and
@@ -3504,7 +3505,8 @@ The **inner history**, browser-style:
   *↳ at 3/7 · ‹the entry›* (or where the digging went on to), when and device share **one truncated line beside the buttons**,
   with its full text on hover; opening the root still gives its existing source/pop-up. The root on screen comes first. **📝 Note** edits the note in the card on desktop (Save,
   Cancel; Ctrl/Cmd+Enter, Escape); on the phone it opens the same whole-screen Edit Note window as a saved view, with **⌨**,
-  Refine and unsaved-text recovery, and saves through this root's unchanged writer. **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
+  Refine and unsaved-text recovery, and saves through this root's unchanged writer. Both editors accept **16,000 characters**;
+  Save sends the whole text, and the card and reopened editor keep it whole. **✕** takes a root off the list (never the node), **Filter** matches names, descriptions,
   sources and notes, including the stored text omitted by the display cut (stored names remain 2,048 characters and
   description metadata 320; no migration). Inner-history sheet cards share the caps, wrapping names and one-line
   description/source; strip rows stay their old height, name first, with description/source secondary and details on hover.

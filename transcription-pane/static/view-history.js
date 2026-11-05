@@ -18,7 +18,7 @@ const opcViewHistory = (() => {
   const VERSION = 1, MAX_ENTRIES = 50, NAME_MAX = 2048, TITLE_MAX = 256, DESC_MAX = 256, LINE_MAX = 300, CARDS_MAX = 12, STORE_MAX = 96 * 1024;
   // Presentation is shorter than stored metadata: filtering still sees the whole available name/description.
   const METADATA_DESC_MAX = 320;
-  const OUTER_BYTES = 120 * 1024, NOTE_MAX = 4000, SAVE_MS = 700, SAVED_NOTE_MAX = 16000, UNDO_MS = 10000;
+  const OUTER_BYTES = 120 * 1024, NOTE_MAX = 16000, SAVE_MS = 700, SAVED_NOTE_MAX = NOTE_MAX, UNDO_MS = 10000;
   const AP = /^\[ap:([A-Za-z0-9]{3,16})\]$/, HEX = /^([0-9a-f]{8})(?:-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$/i;
   const PICK = Object.freeze({dock: 'Dock', group: 'Slice group', parcel: 'Parcel', estate: 'Estate'});
   const HOW = Object.freeze({node: 'Node', subtree: 'Subtree', dock: 'Dock'});
@@ -298,7 +298,7 @@ const opcViewHistory = (() => {
     // layer's view-roots kind, whose cadence also brings the other device's changes). Every write goes out in order (one
     // chain), each answered with the list; a root becoming current is a visit, a change to its inner history a save
     // (debounced), a card picked from the list an open whose inner history is adopted.
-    const outer = {status: roots ? 'loading' : 'off', list: [], limit: 30, limits: [10, 20, 30, 50, 100], notedMax: 100, error: '', note: '',
+    const outer = {status: roots ? 'loading' : 'off', list: [], limit: 30, limits: [10, 20, 30, 50, 100], notedMax: null, error: '', note: '',
       chain: Promise.resolve(), gen: 0, reads: 0, timer: null, pending: false, visiting: null, dirty: false, opening: null, filter: '', editing: null};
     // A card from the list, checked as the inner history checks its own root.
     function cleanCard(c) {
@@ -309,7 +309,7 @@ const opcViewHistory = (() => {
       const brief = e => e && typeof e === 'object' && typeof e.handle === 'string' && e.handle.trim() ? {handle: e.handle.slice(0, 200), how: HOW[e.how] ? e.how : 'node', name: str(e.name, NAME_MAX)} : null;
       const time = v => Number.isFinite(v) ? v : null;
       return {key: c.key, root: first, count, cursor: Number.isSafeInteger(c.cursor) ? Math.min(Math.max(0, c.cursor), count - 1) : 0, at: brief(c.at), last: brief(c.last),
-        note: typeof c.note === 'string' ? c.note.slice(0, NOTE_MAX) : '', device: DEVICE[c.device] ? c.device : null,
+        note: typeof c.note === 'string' ? c.note : '', device: DEVICE[c.device] ? c.device : null,
         created: time(c.created), visited: time(c.visited), saved: time(c.saved)};
     }
     // One reply from the store: the list (a change's answer, or a read), the route missing (a pane server from before it:
@@ -325,7 +325,7 @@ const opcViewHistory = (() => {
         if (fresh) enriched = mergeMetadata(root(), fresh);
         if (Array.isArray(data.limits) && data.limits.length && data.limits.every(Number.isSafeInteger)) outer.limits = data.limits;
         if (Number.isSafeInteger(data.limit)) outer.limit = data.limit;
-        if (Number.isSafeInteger(data.notedMax)) outer.notedMax = data.notedMax;
+        if (data.notedMax === null || Number.isSafeInteger(data.notedMax)) outer.notedMax = data.notedMax;
         outer.status = 'ready'; outer.error = reply.ok === false && data.status !== 'missing' ? String(data.error || 'HTTP ' + reply.status) : '';
         if (data.status === 'missing') outer.note = 'That root is no longer in the list (removed, or past the limit on another device).';
       } else if (!data && (reply?.status === 404 || reply?.status === 405)) {
@@ -449,13 +449,14 @@ const opcViewHistory = (() => {
     //   id=opc-pane@viewRootNote,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=A Recent-root note on the phone opens the page's shared Edit Note window so it has the same ⌨ Refine and recovery as every other note. Save uses saveNote with this root's captured key through the existing roots writer. Desktop or no editor retains the inline card box and its native focus. Saved-view notes remain independent.,
+    //   comment=A Recent-root note on the phone opens the page's shared 16000-character Edit Note window with the same ⌨ Refine and recovery as every other note. Save and background RA&S pass full text to saveNote with this root's captured key through the existing roots writer. Desktop or no editor retains the equally sized inline card box and native focus. Saved-view notes remain independent.,
     // ]
     function startNote(key) {
       const card = cards().find(c => c.key === key); if (!card) return;
       const ed = device === 'phone' ? (() => { try { return editor?.() || null; } catch (_) { return null; } })() : null;
       if (ed?.open) {
         const t = rootText(card.root || {handle: key}, false);
+        // The editor (including background RA&S) keeps this key and passes its whole buffer, not the later current root.
         return ed.open({title: '📝 Note · ' + t.title, subtitle: 'Recent root · ' + t.source, text: card.note || '', key: 'recent-root:' + key,
           save: text => saveNote({key, text})});
       }
@@ -473,7 +474,7 @@ const opcViewHistory = (() => {
       }
       // A note on the root on screen before its visit was answered: listed first, then noted.
       if (!outer.list.some(c => c.key === editing.key)) { const snap = snapshot(); if (snap?.key === editing.key) await writeOuter({op: 'save', ...snap, ...(device ? {device} : {})}); }
-      const reply = await writeOuter({op: 'note', key: editing.key, note: editing.text.slice(0, NOTE_MAX)});
+      const reply = await writeOuter({op: 'note', key: editing.key, note: editing.text});
       if (reply?.ok !== false && reply?.data?.schemaVersion === 1) { if (outer.editing === editing) outer.editing = null; paintPanel(true); return true; }
       paintPanel(); return false;
     }
@@ -729,7 +730,7 @@ const opcViewHistory = (() => {
     }
     function noteEditor() {
       const box = el('div', 'g-rnote'), area = el('textarea', 'g-rnote-text'), row = el('div', 'g-rnote-row');
-      area.rows = 3; area.maxLength = outer.editing.saved ? SAVED_NOTE_MAX : NOTE_MAX; area.value = outer.editing.text;
+      area.rows = 3; area.maxLength = NOTE_MAX; area.value = outer.editing.text;
       area.setAttribute('aria-label', outer.editing.saved ? 'Your note on this saved view' : 'Your note on this root');
       area.placeholder = 'Why this root matters (the grouped screenshots, the bake-off, …)';
       area.addEventListener('input', () => { if (outer.editing) outer.editing.text = area.value; });
@@ -821,7 +822,7 @@ const opcViewHistory = (() => {
         select.dataset.limits = outer.limits.join();
       }
       if (select) select.value = String(outer.limit);
-      $('roots-keep').textContent = 'roots · a root with a note stays (up to ' + outer.notedMax + ' more)';
+      $('roots-keep').textContent = 'roots · every root with a note stays';
     }
     function openRoots(show = null) {
       if (show === 'saved' ? !savedOn() : outer.status === 'off') return;

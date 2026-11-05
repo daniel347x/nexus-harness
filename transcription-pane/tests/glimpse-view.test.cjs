@@ -1220,6 +1220,37 @@ test('Recent roots: a note on the root on screen lists it first if needed, shows
   assert.equal((await h.saveNote()),true,'the root on screen is listed again first, then noted');
 });
 
+test('Recent roots: root_note_4001_and_16000_exact uses the existing full-text saver and card reader',async()=>{
+  const roots=viewRootsFake(),p=page({roots,narrow:false});await flush();const h=p.api.history(),key='node:ap:SHOTS1';
+  await p.api.openHandle('[ap:SHOTS1]');await h.settled();
+  for(const length of [4001,16000]){
+    const text='first\n'+'界'.repeat(length-11)+'\nlast';
+    h.startNote(key);h.outer.editing.text=text;
+    assert.equal(await h.saveNote(),true);await h.settled();
+    assert.equal(roots.log.filter(b=>b.op==='note').at(-1).note,text,'POST has every character');
+    const reload=page({roots,narrow:false});await flush();const fresh=reload.api.history();
+    assert.equal(fresh.cards().find(c=>c.key===key).note,text,'fresh page reads every character');
+    fresh.startNote(key);assert.equal(fresh.outer.editing.text,text,'editing uses the same exact source');
+  }
+});
+
+test('Recent roots: slow/failed full-text save keeps its buffer, and a visit before refresh cannot change its key or words',async()=>{
+  const roots=viewRootsFake(),held=[];
+  const p=page({narrow:false,roots:(m,b)=>b?.op==='note'?new Promise(resolve=>held.push({b,resolve})):roots.handle(m,b)});
+  await flush();const h=p.api.history(),key='node:ap:SHOTS1',text='f'+'界'.repeat(15998)+'z';
+  await p.api.openHandle('[ap:SHOTS1]');await h.settled();h.startNote(key);h.outer.editing.text=text;
+  const editing=h.outer.editing,pending=h.saveNote();await flush();
+  assert.equal(h.outer.editing,editing);assert.equal(h.outer.editing.text,text);
+  held.shift().resolve({status:502,body:{schemaVersion:1,status:'write-failure',error:'publication failed'}});
+  assert.equal(await pending,false);assert.equal(h.outer.editing,editing);assert.equal(h.outer.editing.text,text);
+  const retry=h.saveNote();await flush();const note=held.shift();assert.equal(note.b.key,key);assert.equal(note.b.note,text);
+  const reply=roots.handle('POST',note.b);
+  roots.handle('POST',{schemaVersion:1,op:'visit',key:'node:ap:OTHER1',root:{handle:'[ap:OTHER1]',how:'node'}});
+  note.resolve(reply);assert.equal(await retry,true);await h.readOuter();
+  assert.equal(h.cards().find(c=>c.key===key).note,text);
+  assert.equal(roots.db.roots.find(r=>r.key==='node:ap:OTHER1').note,'');
+});
+
 test('Recent roots: a pane server from before the list (its 404, a 405 for a change) says so once; the inner history works as before',async()=>{
   const calls=[],p=page({narrow:false,roots:(method,body)=>{calls.push(method+(body?':'+body.op:''));return method==='GET'?{status:404,body:{error:'not found'}}:{status:405,body:{error:'method not allowed'}};}});await flush();
   const h=p.api.history();

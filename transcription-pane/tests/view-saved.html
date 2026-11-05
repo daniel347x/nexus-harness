@@ -13,11 +13,11 @@
 // /api/marks/view-saved (below: the store's own rules, a frozen value per view:‹root key›, saved/noted stamped when the
 // trail or the note changes; test_marks_route.py checks the real one). Each frame keeps its own localStorage.
 (async()=>{
-  const checks=[],check=(name,ok)=>{checks.push({name,passed:!!ok});if(!ok)throw new Error(name);};
+  const checks=[],record=(name,ok)=>checks.push({name,passed:!!ok}),check=(name,ok)=>{record(name,ok);if(!ok)throw new Error(name);};
   const sleep=ms=>new Promise(r=>setTimeout(r,ms));
   const until=async(fn,what='fixture wait')=>{for(let i=0;i<600;i++){try{if(fn())return true;}catch(_){}await sleep(5);}throw new Error(what+' did not settle');};
   const copy=v=>JSON.parse(JSON.stringify(v)),same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-  const fx=window.viewSavedFixture={renders:[],stores:{phone:new Map(),desktop:new Map()},errors:[],clock:5000,roots:viewRootsFake(),
+  const fx=window.viewSavedFixture={renders:[],stores:{phone:new Map(),desktop:new Map()},errors:[],clock:5000,roots:viewRootsFake(),rootNotes:[],heldRootNotes:[],
     saved:{entries:{},rev:0,status:200,log:[]}};
   fx.savedHandle=(method,body,query)=>{
     const S=fx.saved;S.log.push({method,body:body&&copy(body),rev:query.get('rev')});
@@ -55,7 +55,14 @@
       if(u.pathname==='/api/glimpse/render'){fx.renders.push({embed,body});const markdown=fx.md(body);
         return json(200,{schemaVersion:1,markdown,bytes:new TextEncoder().encode(markdown).length,renderedAt:'2026-11-01T22:00:00Z',request:body});}
       if(u.pathname==='/api/view/roots'){const r=fx.roots.handle(method,body,u.searchParams.get('key'));return json(r.status,r.body);}
-      if(u.pathname==='/api/marks/view-roots'){const r=fx.roots.mark(method,u.searchParams,body);return json(r.status,r.body);}
+      if(u.pathname==='/api/marks/view-roots'){
+        if(method==='POST'&&body?.op==='note'){
+          fx.rootNotes.push({embed,body:JSON.parse(JSON.stringify(body))});
+          if(fx.holdRootNotes)await new Promise(resolve=>fx.heldRootNotes.push({embed,body,resolve}));
+          if(fx.failRootNotes)return json(502,{schemaVersion:1,status:'write-failure',error:'fixture publication failed'});
+        }
+        const r=fx.roots.mark(method,u.searchParams,body);return json(r.status,r.body);
+      }
       if(u.pathname==='/api/marks/view-saved'){const r=fx.savedHandle(method,body,u.searchParams);return json(r.status,r.body);}
       throw new Error('No real transport permitted: '+url);
     };`;
@@ -293,6 +300,86 @@
     const Reload=await load('desktop');Reload.hist.openRoots();
     check('a reload after a direct Saved opening retains the explicit All choice, never its opening override',
       !onlySaved(Reload)&&Reload.g('roots-title').textContent.startsWith('Recent roots')&&Reload.w.localStorage.getItem(showKey(Reload))==='all');
+    // U02: actual phone shared window and desktop inline editor, unmodified production assets. Only IO is held/failed.
+    // Continue after a length mismatch so old-byte evidence distinguishes both callers, the payload and the read cut.
+    const longNote=(length,label)=>label+' '+('界 word '.repeat(length)).slice(0,length-label.length-6)+' LAST';
+    const recent=async embed=>{
+      const v=await load(embed);v.hist.saved.show('all');await v.hist.readOuter();
+      v.hist.openRoots();await until(()=>cardOf(v,A),embed+' U02 root');return v;
+    };
+    const beginNote=v=>{
+      act(cardOf(v,A),'note').click();
+      const phone=v.d.documentElement.dataset.viewEmbed==='phone',host=phone?document:v.d;
+      return {host,box:host.querySelector(phone?'.opc-note-editor textarea':'.g-rnote textarea'),
+        save:()=>host.querySelector(phone?'.opc-note-save':'[data-act="save"]').click(),
+        cancel:()=>host.querySelector(phone?'.opc-note-cancel':'[data-act="cancel"]').click()};
+    };
+    for(const embed of ['phone','desktop']){
+      for(const length of [4001,16000]){
+        let v=await recent(embed),ed=beginNote(v),text=longNote(length,embed+length);
+        record('root_note_4001_and_16000_exact: '+embed+' '+length+' editor allows 16000',ed.box.maxLength===16000&&text.length===length);
+        ed.box.value=text;ed.box.dispatchEvent(new v.w.Event('input',{bubbles:true}));
+        if(embed==='desktop'&&length===16000)ed.box.dispatchEvent(new v.w.KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true}));
+        else ed.save();
+        await until(()=>!ed.host.querySelector(embed==='phone'?'.opc-note-editor':'.g-rnote textarea'),embed+' long Save');
+        await v.hist.settled();
+        const posted=fx.rootNotes.filter(r=>r.embed===embed).at(-1)?.body;
+        record('root_note_4001_and_16000_exact: '+embed+' '+length+' exact POST and store',posted?.key===A&&posted.note===text&&fx.roots.db.roots.find(r=>r.key===A)?.note===text);
+        v=await recent(embed);
+        const renderer=v.w.opcMessageMarkdown;v.w.opcMessageMarkdown=undefined;
+        v.g('roots-filter').dispatchEvent(new v.w.Event('input'));
+        record('root_note_4001_and_16000_exact: '+embed+' '+length+' reload displays every source character',cardOf(v,A).querySelector('.g-rcard-note-text')?.textContent===text);
+        v.w.opcMessageMarkdown=renderer;v.g('roots-filter').dispatchEvent(new v.w.Event('input'));
+        record('root_note_4001_and_16000_exact: '+embed+' '+length+' Markdown includes the final words',cardOf(v,A).querySelector('.g-rcard-note-text')?.textContent.includes('LAST'));
+        ed=beginNote(v);
+        record('root_note_4001_and_16000_exact: '+embed+' '+length+' re-edit exact source',ed.box.value===text);
+        ed.cancel();
+      }
+      const v=await recent(embed),ed=beginNote(v),text=longNote(16000,embed+'failed'),before=fx.roots.db.roots.find(r=>r.key===A).note;
+      fx.holdRootNotes=true;ed.box.value=text;ed.box.dispatchEvent(new v.w.Event('input',{bubbles:true}));ed.save();
+      await until(()=>fx.heldRootNotes.length,embed+' held Save');
+      check(embed+': slow Recent-root Save keeps its buffer, no saved state before ACK',ed.box.isConnected&&ed.box.value===text&&fx.roots.db.roots.find(r=>r.key===A).note===before);
+      fx.failRootNotes=true;fx.holdRootNotes=false;fx.heldRootNotes.shift().resolve();
+      await until(()=>/publication failed|Not saved/.test((embed==='phone'?document.querySelector('.opc-note-status'):v.g('roots-status'))?.textContent),embed+' failed Save');
+      check(embed+': failed Recent-root Save keeps all 16000 characters and does not claim success',ed.box.isConnected&&ed.box.value===text&&fx.roots.db.roots.find(r=>r.key===A).note===before);
+      fx.failRootNotes=false;ed.save();await v.hist.settled();
+      await until(()=>fx.roots.db.roots.find(r=>r.key===A).note===text,embed+' retry saved');
+      if(embed==='phone')await until(()=>!document.querySelector('.opc-note-editor'),'retry closed');
+      check(embed+': retry uses the same full-text saver',fx.rootNotes.at(-1).body.note===text);
+    }
+    // Captured root/key survives a pane/generation change while the shared editor is open, including background RA&S.
+    {
+      const v=await recent('phone'),ed=beginNote(v),text=longNote(16000,'background'),realCore=window.opcRefineCore,held=[];
+      localStorage.setItem('refine_anthropic_api_key','sk-test');
+      window.opcRefineCore={...realCore,callWithRetry:options=>new Promise(resolve=>held.push({options,resolve}))};
+      try{
+        ed.box.value='begun root note';ed.box.dispatchEvent(new Event('input',{bubbles:true}));
+        document.querySelector('.opc-note-ras').click();document.querySelector('.opc-note-ras-refine').click();
+        await until(()=>held.length&&!document.querySelector('.opc-note-editor'),'root RA&S away');
+        await v.api.openHandle('[ap:OTHER1]');await settled(v);await flushed(v);
+        held[0].resolve({text});
+        await until(()=>fx.rootNotes.at(-1)?.body.note===text&&fx.roots.db.roots.find(r=>r.key===A)?.note===text,'root background saved');
+        check('root background RA&S saves all 16000 to its captured key after pane/generation changes',fx.rootNotes.at(-1).body.key===A&&fx.roots.db.roots.find(r=>r.key==='node:ap:OTHER1').note==='');
+      }finally{window.opcRefineCore=realCore;localStorage.removeItem('refine_anthropic_api_key');}
+    }
+    const savedBefore=copy(fx.saved.entries);
+    for(let i=0;i<125;i++){
+      const key='node:ap:NOTED'+String(i).padStart(3,'0');
+      fx.roots.handle('POST',{op:'visit',key,root:{handle:'[ap:NOTED'+String(i).padStart(3,'0')+']',how:'node'}});
+      fx.roots.handle('POST',{op:'note',key,note:'older words '+i});
+    }
+    for(let i=0;i<15;i++)fx.roots.handle('POST',{op:'visit',key:'node:ap:PLAIN'+i,root:{handle:'[ap:PLAIN'+i+']',how:'node'}});
+    for(const embed of ['phone','desktop']){
+      const v=await load(embed);v.hist.saved.show('all');await v.hist.readOuter();v.hist.openRoots();
+      v.g('roots-limit').value='10';v.g('roots-limit').dispatchEvent(new v.w.Event('change'));await v.hist.settled();
+      const expected=Array.from({length:125},(_,i)=>'node:ap:NOTED'+String(i).padStart(3,'0'));
+      check('noted_roots_beyond_100_survive_every_apply: '+embed+' lists and filters 125 older noted roots after visits and limit change',
+        expected.every(key=>cardOf(v,key)?.querySelector('.g-rcard-note-text')?.textContent.includes('older words'))&&!cardOf(v,'node:ap:PLAIN0')&&
+        !v.g('roots-keep').textContent.includes('up to'));
+      v.g('roots-filter').value='older words 0';v.g('roots-filter').dispatchEvent(new v.w.Event('input'));
+      check(embed+': oldest noted root stays accessible by its words',!!cardOf(v,expected[0]));
+    }
+    check('U02 root length/retention never changes independent saved-view notes or trails',same(fx.saved.entries,savedBefore));
     // --- an older pane server (404): no ★, no switch, no ⋯ item; the list shows Recent roots
     fx.saved.status=404;
     const O=await load('phone');
