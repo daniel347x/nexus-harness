@@ -2,7 +2,7 @@
 # Bring everything back after a computer restart: the payload proxy (127.0.0.1:4097, in front of every
 # OpenCode model provider), CodeNomad (127.0.0.1:9899), the transcription pane (127.0.0.1:9911) and the
 # Claude host behind the pane's Claude Manager view. The OpenCode service (127.0.0.1:4096) starts on its own.
-# The Workflowy MCP daemon runs on Windows and is started there; this script only checks it. Runs from any folder.
+# The Windows Workflowy daemon uses the selected installation's maintained Start under pwsh when dark. Runs from any folder.
 # From PowerShell:
 #   wsl bash -lc "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/start_after_reboot.sh"
 # Judges each server by its port, not its pid file: after a reboot a stale pid can belong to another process.
@@ -11,21 +11,23 @@ HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 up() { curl -s -o /dev/null --max-time 3 "http://127.0.0.1:$1/"; }
 
-# The Workflowy MCP daemon (Windows side, port 8766 on the Windows host as WSL sees it). When it is dark, open the
-# Windows MCP connector in its own PowerShell window (it spawns the daemon) and wait for 8766. The connector command
-# carries a private token, so it lives outside git, in ~/.config/opencode-companion/windows_mcp_connector_command
-# (one line, e.g. `npx @typingmind/mcp <token>`). Run this script before Docker Desktop: Docker can take the connector's port.
+# The Workflowy daemon (Windows side, port 8766 as WSL sees it). Start owns selected-installation/process identity;
+# an already-answering port is only a no-op, not proof of selection. No private connector command is read or run.
+# This retires this block's implicit connector launch, not the TypingMind bridge or its separately owned settings.
 WIN_HOST="$(ip route show default 2>/dev/null | awk '{print $3; exit}')"
 daemon_up() { [ -n "$WIN_HOST" ] && curl -s -o /dev/null --max-time 3 "http://$WIN_HOST:8766/"; }
-CONNECTOR_FILE="$HOME/.config/opencode-companion/windows_mcp_connector_command"
+NEXUS_START="$HERE/../../workflowy-nexus-mcp-tools/scripts/Start-WorkflowyNexusDaemon.ps1"
 if daemon_up; then echo "Workflowy daemon: reachable ($WIN_HOST:8766)"
-elif [ -s "$CONNECTOR_FILE" ] && command -v cmd.exe >/dev/null; then
-  echo "Workflowy daemon: dark; opening the MCP connector in a Windows PowerShell window"
-  (cd /mnt/c && cmd.exe /c start "MCP connector" powershell.exe -NoExit -Command "$(head -n1 "$CONNECTOR_FILE")") >/dev/null 2>&1
+elif command -v pwsh.exe >/dev/null && command -v wslpath >/dev/null && [ -f "$NEXUS_START" ] &&
+     WINDOWS_START="$(wslpath -w "$NEXUS_START")"; then
+  echo "Workflowy daemon: dark; requesting selected Start under pwsh"
+  # Direct argv (not a PowerShell command string) preserves path quoting across WSL interop. Start continues
+  # independently after this script's existing observation; nothing here cancels or deadlines daemon work.
+  (pwsh.exe -NoProfile -File "$WINDOWS_START" </dev/null >/dev/null || echo "Workflowy daemon: selected Start failed" >&2) &
   for _ in $(seq 1 45); do daemon_up && break; sleep 2; done
   if daemon_up; then echo "Workflowy daemon: reachable ($WIN_HOST:8766)"
-  else echo "Workflowy daemon: still NOT reachable after 90 s; check the connector window (port conflict? Docker?)"; fi
-else echo "Workflowy daemon: NOT reachable at ${WIN_HOST:-?}:8766 and no connector command in $CONNECTOR_FILE; start it on Windows first"; fi
+  else echo "Workflowy daemon: still NOT reachable after 90 s of observation; selected Start may still be running"; fi
+else echo "Workflowy daemon: NOT reachable at ${WIN_HOST:-?}:8766; selected Start unavailable (pwsh.exe, wslpath or $NEXUS_START)"; fi
 
 # The payload proxy: every OpenCode provider's baseURL points at it, so without it every OpenCode model call fails.
 # Nothing starts it at boot (the OpenCode restart script restarts it; a reboot does not run that script).
