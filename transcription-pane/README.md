@@ -4667,6 +4667,9 @@ The `conversation-baseline-SOURCE-ROWS` selections (four sources × 531/965/1290
 timings and known failing retention probes separately. `conversation-device` loads the real phone page at
 top level with isolated storage/IO for a privately hosted native-device session; its Fixture disclosure
 holds/releases an inert Refine and exports raw geometry/input evidence, never a paid provider request.
+`conversation-local-state` records total origin-local keys/serialized bytes after three settled note-save,
+view/Manager-choice, generation and inert-Send cycles per actual shell; it checks protected unsent words
+and rejects corrupted counts/word snapshots. Raw counts are not a claim of zero eligible resolved residue.
 `starred-todo` runs the same shared list in desktop and phone styles: Manager/date order, saved rename/worker attribution,
 independent filters and remembered both-off, scoped/filter reads, top/phone-hold and bottom combined removal (one prompt,
 one request, cancellation, failure and the existing per-key note queue), retained evidence and view-only grey-row clear.

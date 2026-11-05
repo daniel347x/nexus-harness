@@ -63,7 +63,7 @@
   //   id=opc-pane-tests@mountConversationShell,
   //   slice_labels=opc-pane,opc-conversation,
   //   kind=ast,
-  //   comment=Mounts the real editor with its actual sessions frame or the actual phone page and its Programs frame; injects only fixture IO clocks storage and test limits while retaining same-origin direct-parent wiring.,
+  //   comment=Mounts real editor/sessions or phone/Programs pages with fixture IO clocks storage and limits and actual direct-parent wiring; the trace adapter waits for the exact validated destination generation before a scheduled Manager Send.,
   // ]
   async function mountConversationShell({device,id,reader,storage=H.makeStorage(),limits={},programs=false}) {
     const frame=document.createElement('iframe');frame.className='fixture-shell'+(device==='phone'?' fixture-phone':'');frame.title='Actual '+device+' fixture '+id;document.body.append(frame);
@@ -171,7 +171,8 @@
         else if(action.type==='inventory'){await(device==='desktop'?api.list():api.loadManagers());}
         else if(action.type==='validate'){await(device==='desktop'?api.useTarget():api.observeState());await sleep(10);}
         else if(action.type==='chooseManager'){
-          if(device==='desktop'){api.useTarget();await until(()=>editor.w.eval('state.claudeTarget?.executionId')===selected.descriptor.executionId,'actual validated Send destination');}
+          if(device==='desktop'){api.useTarget();await until(()=>editor.w.eval('state.claudeTarget?.executionId')===selected.descriptor.executionId&&
+            editor.w.eval('state.claudeTarget?.generation')===selected.descriptor.generation,'actual validated Send destination and generation');}
           else await api.selectManager(selected.descriptor.executionId);
         }
         else if(action.type==='send'){await(device==='phone'?api.send():editor.w.eval('send()'));await sleep(10);}
@@ -221,6 +222,55 @@
     return adapter;
   }
   function HClone(value){return JSON.parse(JSON.stringify(value));}
+
+  // @beacon[
+  //   id=opc-pane-tests@measureOriginLocalBaseline,
+  //   slice_labels=opc-pane,opc-conversation,
+  //   kind=ast,
+  //   comment=Records total origin-local keys and serialized bytes after repeated actual note saves view choices generation renewals and inert journalled Sends on both shells; exact unsent words and corrupted-snapshot sensitivity are checked without pruning or inventing retirement eligibility.,
+  // ]
+  async function measureOriginLocalBaseline(){
+    const fixtures=H.SOURCES.map(source=>H.makeScaleFixture({source,rows:120})),library=await H.makeLibraryFixture({count:8,fixture:fixtures[0]}),
+      reader=H.makeReader({fixtures,library,origin:location.origin}),samples=[],actors=[];
+    const valid=sample=>sample.keys===Object.keys(sample.entries).length&&sample.serializedBytes===H.bytes(Object.entries(sample.entries))&&
+      sample.protectedWords.every(words=>Object.values(sample.entries).some(value=>value.includes(words)));
+    const capture=(actor,phase,cycle,protectedWords=[])=>{
+      const state=actor.storage.snapshot(),sample={actor:actor.id,phase,cycle,...state,protectedWords,
+        protectedKeys:Object.keys(state.entries).filter(key=>protectedWords.some(words=>state.entries[key].includes(words))),
+        eligibleResolvedCount:null,eligibility:'unclassified raw baseline; owning U06/U07/U23/U41/U35 transition semantics decide eligibility, never prune to improve this count'};
+      samples.push(sample);check(actor.id+' '+phase+' '+cycle+': exact total keys/bytes and protected words are observed',valid(sample));return sample;
+    };
+    try{
+      for(const device of ['desktop','phone'])actors.push(await mountConversationShell({device,id:'local-'+device,reader}));
+      for(const actor of actors)capture(actor,'boot',0);
+      for(let cycle=1;cycle<=3;cycle++){
+        if(cycle>1)reader.renew('host-stored',{generation:cycle});
+        for(const actor of actors){
+          // All view choices remain read-only; only the explicit Manager choice grants Send authority.
+          const trace=H.SOURCES.map(source=>({type:'open',source}));trace.push({type:'open',source:'host-stored'},{type:'inventory'},{type:'chooseManager'});
+          runs.push(await H.runTrace({trace,presenters:[actor],reader,clock:actor.clock}));
+          const key=fixtures[0].events[1].star.key,note='Settled origin-count note '+cycle+' '+actor.id;
+          await actor.dispatch({type:'noteOpen',key,text:note});await actor.dispatch({type:'noteSave'});
+          await until(()=>reader.library.entries[key].note===note&&!actor.snapshot().noteEditor.open,'local-count note save');
+          const submitted='Settled inert Send '+cycle+' '+actor.id,before=reader.requests.filter(r=>r.tab===actor.id&&r.path==='/api/claude/send').length;
+          await actor.dispatch({type:'draft',text:submitted});await actor.dispatch({type:'send'});
+          const posts=reader.requests.filter(r=>r.tab===actor.id&&r.path==='/api/claude/send');
+          check(actor.id+' '+cycle+': ordinary Send made one exact inert POST',posts.length===before+1&&posts.at(-1).body.original===submitted&&posts.at(-1).status===200);
+          const words='Protected unsent origin-count words '+cycle+' '+actor.id;await actor.dispatch({type:'draft',text:words});
+          capture(actor,'settled-save-choice-generation-send',cycle,[words]);
+        }
+      }
+      for(const actor of actors){
+        const sample=samples.findLast(sample=>sample.actor===actor.id),badCount={...sample,keys:0},badWords={...sample,
+          entries:Object.fromEntries(Object.entries(sample.entries).map(([key,value])=>[key,value.replaceAll(sample.protectedWords[0],'lost fixture words')]))};
+        badWords.serializedBytes=H.bytes(Object.entries(badWords.entries));
+        check(actor.id+': origin observer rejects counterfeit zero counts and missing protected words',!valid(badCount)&&!valid(badWords));
+      }
+      check('origin-count baseline reported no uncaught actual-page errors',errors.length===0,errors);
+      return {samples,requests:reader.requests.map(r=>({id:r.id,tab:r.tab,path:r.path,method:r.method,status:r.status,body:r.body})),
+        limitations:'Three settled cycles per shell over separate fixture stores; raw total keys/bytes, not zero-eligible-residue proof or a durability claim. Uncertain ACK/original schedules remain the separate fault probes.'};
+    }finally{for(const actor of actors)actor.dispose();}
+  }
 
   // @beacon[
   //   id=opc-pane-tests@measureConversationBaseline,
@@ -331,6 +381,10 @@
       const baseline=await measureConversationBaseline(manifest);
       window.conversationFixtureEvidence={...baseline,timings,availability,errors,environment:{userAgent:navigator.userAgent,origin:location.origin,
         engine:'headless desktop Chrome',phoneEvidence:'phone-style Chrome only, not iPhone/WebKit',transport:'in-memory fixture Library and protocol slices',acceptanceThreshold:null}};
+    }else if(scenario==='local-state'){
+      const localState=await measureOriginLocalBaseline();
+      window.conversationFixtureEvidence={localState,runs,timings,availability,errors,environment:{userAgent:navigator.userAgent,origin:location.origin,
+        engine:'headless desktop Chrome',transport:'in-memory fixture Library; separate desktop/phone origin-store adapters',acceptanceThreshold:null}};
     }else if(scenario==='faults'){
       const fixtures=H.SOURCES.map(source=>H.makeScaleFixture({source,rows:120})),library=await H.makeLibraryFixture({count:8,fixture:fixtures[0]}),
         reader=H.makeReader({fixtures,library,origin:location.origin}),settings={refine_provider:'openrouter',refine_openrouter_api_key:'inert',refine_openrouter_model:'anthropic/claude-opus-5.5'},

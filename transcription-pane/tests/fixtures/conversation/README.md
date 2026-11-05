@@ -51,6 +51,13 @@ python3 transcription-pane/tests/run_browser_checks.py --real-time-markdown --re
 node --test transcription-pane/tests/conversation-harness.test.cjs
 ```
 
+`conversation-local-state` records all local keys/serialized bytes after three settled
+note-save, four-source view choice, explicit Manager choice, generation and inert-Send
+cycles on both actual shells. It preserves a fresh unsent phrase at each checkpoint and
+rejects counterfeit zero counts/missing words. Eligibility is explicitly unclassified:
+these raw baseline counts do not assert the later owners' zero-resolved-residue contract,
+prune protected data or substitute for the separate uncertain-ACK/original fault schedules.
+
 The Node tests test the fixture scheduler/transport/observer and action dispatch; they do
 **not** stand in for the actual-presenter browser checks. The four older Node fixtures
 (`claude-history-gap`, `claude-sessions`, `claude-live-sessions`, `opencode-conversations`)

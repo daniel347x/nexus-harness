@@ -29,14 +29,14 @@ SUITES = ('claude-live-sessions', 'claude-manager', 'claude-sessions', 'claude-m
           'opencode-managers', 'phone-opencode-managers', 'phone-keyboard-reading', 'phone-wispr-first-tap', 'phone-shell-lifetime', 'history', 'ribbon-sidebar', 'phone-programs-max',
           'pane-toggles', 'programs-return', 'empty-manager-offer', 'new-session-buttons', 'session-family-dropdown', 'sidebar-folds', 'sidebar-shell-waits', 'sidebar-pinned', 'sidebar-manager-rows', 'sidebar-sections', 'sidebar-compact-header', 'sidebar-favorites', 'history-marks', 'history-paths', 'sidebar-click-press', 'program-cards', 'phone-program-cards',
           'refine-and-send', 'rounds-pill', 'rounds-map', 'rounds-pane', 'round-reads', 'rounds-list', 'read-aloud-next', 'desktop-item-stars', 'item-stars', 'starred-todo', 'item-stars-hold', 'item-stars-wheel', 'note-editor', 'note-writer', 'reply', 'reply-desktop', 'reply-send-hosts', 'reply-send-activity', 'message-in-view', 'conversation-notes', 'conversation-width',
-          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'view-size-source', 'conversation-harness', 'conversation-faults', 'conversation-device') + tuple(BASELINE_SUITES)
+          'phone-send-reading', 'phone-send-state', 'older-manager', 'phone-older-manager', 'phone-rotation', 'view-size-source', 'conversation-harness', 'conversation-faults', 'conversation-local-state', 'conversation-device') + tuple(BASELINE_SUITES)
 # Suites that need real frames or trusted events run through Windows Node + Chrome CDP: run_tap_browser.cjs.
 # Conversation notes also measures scrolling immediately after focus/close and a star's layout change. Real frames
 # settle those browser effects; virtual time can run the next scroll before Chrome has finished the preceding one.
 # Pane width changes are restored by ResizeObserver before paint; virtual time supplies no reliable observer frame.
 # Following observes row ends; round-reads measures the same row before and after a marks repaint, not before a queued
 # browser layout restore. Real frames settle those effects without relaxing either fixture's strict pixel assertions.
-CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'conversation-harness', 'conversation-faults') + tuple(BASELINE_SUITES)
+CDP_SUITES = ('phone-caret', 'desktop-toast', 'conversation-notes', 'desktop-view', 'pane-toggles', 'claude-follow', 'round-reads', 'conversation-harness', 'conversation-faults', 'conversation-local-state') + tuple(BASELINE_SUITES)
 # Each case runs both shells, including 10k-item repaint and First/Latest probes. Retained 1290-row
 # traces spent 86–88 s in desktop Latest alone and were still progressing at the old 120 s cut.
 # Give those cases collection room; this is not an application timeout or latency pass threshold.
@@ -117,7 +117,7 @@ class FixtureFiles(NexusMdAlias, http.server.SimpleHTTPRequestHandler):
 #   id=opc-pane-tests@run_browser_checks.main,
 #   slice_labels=opc-pane,
 #   kind=ast,
-#   comment=Runs actual-markup suites including C13 on ephemeral HTTP with external receipts and finally-cleaned Chrome profiles; measured per-case observer budgets collect scale probes without imposing product latency thresholds. Layout/read checks use real CDP frames and trusted-input suites retain their drivers.,
+#   comment=Runs actual-markup suites including C13 source/scale and settled origin-local baselines on ephemeral HTTP with external receipts and finally-cleaned profiles; measured observer budgets collect probes without product latency thresholds. Layout/read checks use real frames and trusted-input suites retain their drivers.,
 # ]
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
