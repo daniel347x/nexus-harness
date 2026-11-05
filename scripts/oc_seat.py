@@ -1623,24 +1623,20 @@ def start_quick_claude(*, agent: str, socket: str, program: str | None = None, t
 #   id=oc-seat@validate_claude_quick,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=oc_quick's admission for a Claude quick worker before any write: model/level, the composed prompt (doctrine drift warns), the host and the Max quota guard + seat cap; a dry run reports what a real launch would refuse. `actual_launch` is passed only by main's real (non-dry) quick-program request, so its five-hour refusal arms the host's durable Manager recovery check before the program root is created; direct/read-only calls default to None and arm nothing.,
+#   comment=oc_quick's admission for a Claude quick worker before any write: model/level, the composed prompt (doctrine drift warns), the host and the Max quota guard + seat cap; a dry run reports what a real launch would refuse.,
 # ]
-def validate_claude_quick(agent: str, *, dry_run: bool = False,
-                          actual_launch: dict | None = None) -> dict:
+def validate_claude_quick(agent: str, *, dry_run: bool = False) -> dict:
     """Read-only checks for a Claude quick worker, run before a quick program writes anything (oc_quick): the agent's
     model and level, its composed prompt, a usable host and the Max quota guard and seat cap (the real start repeats
-    the guard under its lock). A dry run prints what a real launch would refuse instead of stopping. `actual_launch`
-    is passed only by oc_quick.main for a real (non-dry) request: a five-hour refusal then arms the host's durable
-    Manager recovery check before any program root exists. Direct/read-only calls and a dry run leave it None and arm
-    nothing. → the launch choice. Raises oc_backend.SeatError or SystemExit."""
+    the guard under its lock). A dry run prints what a real launch would refuse instead of stopping. → the launch
+    choice. Raises oc_backend.SeatError or SystemExit."""
     if not re.fullmatch(r"quick-[a-zA-Z0-9-]+", agent or ""):
         raise SystemExit("❌ fresh quick workers require a quick-* agent, not a dispatched cast agent")
     choice = oc_backend.claude_launch_choice(agent=agent)
     compose_quick_prompt(agent)
     try:
         host = oc_claude.connect()
-        context = None if dry_run else actual_launch
-        oc_backend.quota_guard(host, role="worker", **({} if context is None else {"actual_launch": context}))
+        oc_backend.quota_guard(host, role="worker")
     except oc_backend.SeatError as e:
         if not dry_run:
             raise

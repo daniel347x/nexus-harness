@@ -6,7 +6,7 @@ oc.sh claude_notices defer EXACT_EPISODE [--authority TEXT] [--json]
 oc.sh claude_notices cancel EXACT_EPISODE [--authority TEXT] [--json]
 
 No session/task stop, account change, Send or alarm re-arm. A retained admitted input remains
-admitted even when its alarm is deferred. Other episodes keep the standing five-hour behavior.
+admitted even when its alarm is deferred.
 """
 import argparse
 import json
