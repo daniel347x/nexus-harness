@@ -42,7 +42,10 @@
         } else {r.state=r.intent.operation==='interrupt'?'accepted':'applied';r.acknowledged=r.state==='applied';if(r.intent.model)inert.states.get(r.intent.target.sessionId).model=r.intent.model;}
         if(inert.lose)throw TypeError('reply lost after native admission');return response(r);
       }
-      if(path==='/api/opencode/receipt')return inert.missing?response({error:'native receipt unreadable'},502):response(inert.records.get(q.get('operationId')));
+      if(path==='/api/opencode/receipt'){
+        if(q.get('operationId')===inert.orphanId)return response(env({status:'missing',error:'No pane receipt for this intent; never resend it automatically'}),404);
+        return inert.missing?response({error:'native receipt unreadable'},502):response(inert.records.get(q.get('operationId')));
+      }
       if(path==='/api/claude/launch-defaults')return response({schemaVersion:1,backend:'claude',name:'Manager fixture',model:'claude-opus-5-5',effort:'xhigh'});
       // Pane-served like launch-defaults (no host); the host's own routes answer as a stopped host does.
       if(path==='/api/claude/first-messages'&&inert.firstMessages)return response({schemaVersion:1,backend:'claude',...inert.firstMessages,defaults:{},custom:{}});
@@ -62,7 +65,7 @@
         Object.defineProperty(window,'localStorage',{value:{get length(){return top.inert.store.size},key:i=>[...top.inert.store.keys()][i],getItem:k=>top.inert.store.get(k)??null,setItem:(k,v)=>top.inert.store.set(k,String(v)),removeItem:k=>top.inert.store.delete(k)}});
         Object.defineProperty(navigator,'clipboard',{value:{writeText:async()=>{}}});window.confirm=()=>{throw Error('OpenCode must not confirm')};
         window.BroadcastChannel=class{postMessage(){}close(){}};`;
-      const exposed=app.replace(/main\(\);\s*$/,'')+`\nfixture.api={state,wire,send,refine,showRefineView,buildContext,freezeRefineTarget,acceptOpenCodeManager,pollOpenCodeManager,controlOpenCodeManager,openCodeManagerApi,saveDraft,draftChanged,newManagerRuntime,launchNewManager,openNewManager,openNewSub,launchNewSub};wire();`;
+      const exposed=app.replace(/main\(\);\s*$/,'')+`\nfixture.api={state,wire,send,refine,showRefineView,buildContext,freezeRefineTarget,acceptOpenCodeManager,pollOpenCodeManager,controlOpenCodeManager,openCodeManagerApi,saveDraft,draftChanged,newManagerRuntime,launchNewManager,openNewManager,openNewSub,launchNewSub,adoptOpenCodeLaunch};wire();`;
       frame.srcdoc=html.replace('<head>',`<head><base href="${base.href}"><style>${sessionsCss}</style>`).replace(/<script\b[^>]*src="[^"]+"><\/script>/g,'')
         .replace('<section id="target-row"',form+'<section id="target-row"').replace('</body>',()=>[mock,defaults,core,view,shared,managerOrder,exposed].map(s=>'<script>'+safe(s)+'<\/script>').join('')+'</body>');
       await ready;await sleep(20);w=frame.contentWindow;d=w.document;api=w.fixture.api;box=d.getElementById('transcript');
@@ -159,7 +162,24 @@
          !form.contains(d.getElementById('claude-new-status'))&&!other.contains(d.getElementById('claude-new-status')));
        inert.launchGate=null;inert.launchOutcome=null;
      }
-     check('browser fixture has no hidden script errors',inert.errors.length===0);
+      // U52: the actual desktop recovery owner re-enumerates the persisted operation, not a new launch.
+      inert.orphanId='0e6dec7c-926a-4e85-930f-1706a4bbda06';
+      const orphanKey='pane_manager_v1:opencode:launch:new:'+inert.orphanId,words='Saved missing launch opening 😀 Ω',
+        missingLaunch={operationId:inert.orphanId,kind:'launch',phase:'uncertain',createdAt:Date.now(),opening:words,
+          intent:{schemaVersion:1,backend:'opencode',kind:'launch',operationId:inert.orphanId,name:'Missing launch',agent:'manager',model},
+          launchSelection:inert.store.get('pane_manager_target_v1'),launchPage:'previous-page'};
+      inert.store.set(orphanKey,JSON.stringify(missingLaunch));draft('Current desktop words');
+      const count404=()=>inert.calls.filter(c=>c.path==='/api/opencode/receipt'&&c.url.includes(inert.orphanId)).length,
+        mutationCount=inert.calls.filter(c=>c.body).length;
+      for(let i=0;i<3;i++)await api.adoptOpenCodeLaunch();
+      check('U52 desktop: explicit missing launch is read once, its pending pointer retired and words retained',count404()===1&&
+        JSON.parse(inert.store.get(orphanKey)).adopted&&JSON.parse(inert.store.get(orphanKey)).opening===words&&box.value==='Current desktop words'&&
+        d.getElementById('claude-new-sub-text').value.includes(words)&&/creation is unknown/.test(d.getElementById('status').textContent)&&
+        !d.getElementById('status').classList.contains('err'));
+      await mount();await api.adoptOpenCodeLaunch();await api.adoptOpenCodeLaunch();
+      check('U52 desktop reload: no missing read, repeated hand-back/notice or semantic POST',count404()===1&&
+        inert.calls.filter(c=>c.body).length===mutationCount&&!/creation is unknown/.test(d.getElementById('status').textContent)&&box.value==='Current desktop words');
+      check('browser fixture has no hidden script errors',inert.errors.length===0);
     document.body.dataset.testPassed='true';
   } catch(e) {checks.push({name:e.stack||String(e),passed:false});document.body.dataset.testPassed='false'}
   document.getElementById('results').textContent=JSON.stringify({passed:checks.filter(c=>c.passed).length,failed:checks.filter(c=>!c.passed).length,checks});

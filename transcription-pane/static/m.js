@@ -4138,6 +4138,12 @@ const phoneManager = (() => {
     else ocApi.save({...selectedRecord,handledLaunch:true});
     if (state.launch === launch) state.launch=null; renderNewManager(); $('new-name').value='';
   }
+  // @beacon[
+  //   id=opc-pane@adoptOcLaunched,
+  //   slice_labels=opc-pane,
+  //   kind=ast,
+  //   comment=Phone query-only OpenCode launch observer: created receipts use existing adoption; explicit absent pane receipts retire this watch with creation unknown and hand back its opening once. Transient reads retain the same watch; no create or Send replay.,
+  // ]
   async function adoptOcLaunched() {
     const launch=state.launch;
     if (!launch || launch.runtime !== 'opencode' || launch.phase === 'launching' || launch.polling) return;
@@ -4147,7 +4153,17 @@ const phoneManager = (() => {
       if (!record) return;
       const out=await ocApi.poll(record);
       launch.record=out;
+      if (out.handledLaunch || out.releasedAt) {
+        if (state.launch === launch) state.launch=null; renderNewManager(); return;
+      }
       if (out.receipt?.state === 'created') await adoptOpenCodeLaunch(out);
+      else if (out.receiptMissingAt) {
+        ocApi.save({...out,handledLaunch:true});
+        if (state.launch === launch) state.launch=null; renderNewManager();
+        const why='the pane launch receipt is missing; creation is unknown. Check Manager Sessions before sending';
+        if (out.opening || launch.opening) openingNotSent(out.nativeId,out.opening || launch.opening,why,false,'Saved first message');
+        else notice('OpenCode launch receipt missing · stopped checking this saved launch; creation is unknown. Check Manager Sessions before starting another.');
+      }
        else if (['failed','conflict'].includes(out.receipt?.state)) {
         if (out.opening || launch.opening) openingNotSent(null,out.opening || launch.opening,'the OpenCode launch failed');
         ocApi.save({...out,handledLaunch:true});
@@ -4301,7 +4317,7 @@ const phoneManager = (() => {
       subStatus('Not started.'+($('status').dataset.error === 'true' && $('status').textContent ? ' '+$('status').textContent : ''),true);
   }
   // A first message that could not go out: a Sendable draft, never over Dan's existing words.
-  function openingNotSent(id, text, why) {
+  function openingNotSent(id, text, why, error=true, label='First message not sent') {
     const box=$('draft'); let where;
     if (!box.value.trim()) { box.value=text; changedDraft(); where='it is in the text box: tap Send'; }
     else {
@@ -4313,7 +4329,7 @@ const phoneManager = (() => {
         where='it is in the reopened ↳ Sub-session box; your draft is kept';
       }
     }
-    notice('First message not sent: '+why+' · '+where,true);
+    notice(label+': '+why+' · '+where,error);
   }
   // @beacon[
   //   id=opc-pane@phoneSendOpening,

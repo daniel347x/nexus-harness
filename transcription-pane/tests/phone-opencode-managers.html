@@ -186,6 +186,7 @@
           }
           data=enrich(addLaunched(rec));
         }else if(u.pathname==='/api/opencode/receipt'){
+          if(q.operationId===fx.orphanId)return json(env({status:'missing',error:'No pane receipt for this intent; never resend it automatically'}),404);
           fx.receiptReads=(fx.receiptReads||[]);fx.receiptReads.push(q.operationId);
           let rec=fx.ops.get(q.operationId);
           if(rec&&fx.pendingLaunch===rec&&fx.completeLaunchOnReceipt)data=env(enrich(addLaunched(rec)));
@@ -585,6 +586,26 @@
       Object.defineProperty(w,'crypto',{configurable:true,value:crypto});
     }
 
+    // U52: actual phone restore/adoption owns the same terminal observation, without replaying create or Send.
+    fx.orphanId='0e6dec7c-926a-4e85-930f-1706a4bbda06';
+    const orphanKey='pane_m_v1:manager:opencode:launch:new:'+fx.orphanId,words='Saved missing phone opening 😀 Ω',
+      missingLaunch={operationId:fx.orphanId,kind:'launch',phase:'uncertain',createdAt:fx.now+1,opening:words,
+        intent:{schemaVersion:1,backend:'opencode',kind:'launch',operationId:fx.orphanId,name:'Missing launch',agent:'manager',model:{providerID:'openai',id:'gpt-6.1-sol-fast'}},
+        selected:api.state.selected,selectionEpoch:api.state.selectionEpoch,selectionMarker:api.state.selectionMarker};
+    fx.store.set(orphanKey,JSON.stringify(missingLaunch));
+    const count404=()=>fx.requests.filter(([u])=>u.includes('/api/opencode/receipt?')&&u.includes(fx.orphanId)).length,
+      beforePosts=fx.intentPosts.length+fx.sendPosts.length+fx.launches.length+fx.controlPosts.length,
+      oldSelected=api.state.selected,draftsBefore=api.drafts().list().filter(r=>r.text===words).length;
+    await mount();box=el('draft');await sleep(20);
+    await api.loadManagers();await api.loadManagers();
+    check('U52 phone: explicit missing launch is read once, watch retired and full opening handed back once',count404()===1&&api.state.launch===null&&
+      JSON.parse(fx.store.get(orphanKey)).handledLaunch&&JSON.parse(fx.store.get(orphanKey)).opening===words&&
+      api.drafts().list().filter(r=>r.text===words).length===draftsBefore+1&&box.value==='Phone crisis draft.'&&api.state.selected===oldSelected&&
+      /creation is unknown/.test(el('status').textContent)&&el('status').dataset.error!=='true');
+    await mount();box=el('draft');await api.loadManagers();
+    check('U52 phone reload: no repeated missing read, hand-back, notice or semantic POST',count404()===1&&
+      api.drafts().list().filter(r=>r.text===words).length===draftsBefore+1&&box.value==='Phone crisis draft.'&&
+      !/creation is unknown/.test(el('status').textContent)&&beforePosts===fx.intentPosts.length+fx.sendPosts.length+fx.launches.length+fx.controlPosts.length);
     check('no fixture/script error escaped during the run',fx.postErrors.length===0);
     const passed=checks.filter(c=>c.passed).length;
     document.body.dataset.testPassed=String(checks.every(c=>c.passed));
