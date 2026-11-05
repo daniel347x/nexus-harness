@@ -4,6 +4,7 @@
   // The conversation window: what is loaded stays loaded while the conversation is open. WINDOW_EVENTS rows or
   // WINDOW_BYTES of view accounting only stop a runaway (real Manager conversations: about 500–1,300 rows, ≤2.2 MiB).
   const PAGE_BYTES = 8 * 1024 * 1024, WINDOW_BYTES = 16 * 1024 * 1024, WINDOW_EVENTS = 2000, BOOKMARKS = 256;
+  const DEFAULT_CONVERSATION_LIMITS = Object.freeze({pageBytes:PAGE_BYTES,maxWindowBytes:WINDOW_BYTES,maxResidentRows:WINDOW_EVENTS});
   // Sidebar: host summaries are paged independently of on-demand native history. Each group lists
   // GROUP_PAGE sessions at a time behind its own "show more"; optional row details are viewport-only.
   const GROUP_PAGE = 30;
@@ -77,9 +78,18 @@
   //   id=opc-pane@createClaudeHistory,
   //   slice_labels=opc-pane,opc-codenomad-tools,
   //   kind=ast,
-    //   comment=Shared viewer/sidebar owner: fresh loads and ten-minute returns start Programs collapsed through foldTree; short trips keep folds. History shares canonical stars notes and bookmarks while guarding live-work writes and placement; the desktop rounds list re-hosts between pop-up and pane without a second feeder or painter.,
+    //   comment=Shared viewer/sidebar owner with optional C13 reader clock and limits injection and the existing bootstrap call preserved; shipped defaults and authority are unchanged. Programs returns use foldTree; History shares canonical marks while guarding live writes and placement; desktop rounds re-host with one feeder/painter.,
   // ]
-  function createClaudeHistory(doc = document) {
+  function createClaudeHistory(doc = document, {reader,clock:timers,limits={}} = doc.currentScript?.conversationDependencies || {}) {
+    // C13 dependencies only: ordinary page startup uses the same browser IO, clocks and bounds as before.
+    const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
+    const fetch=reader ? reader.fetch.bind(reader) : globalThis.fetch.bind(globalThis);
+    const setTimeout=hostClock.setTimeout?.bind(hostClock), clearTimeout=hostClock.clearTimeout?.bind(hostClock),
+      setInterval=hostClock.setInterval?.bind(hostClock), clearInterval=hostClock.clearInterval?.bind(hostClock);
+    const requestAnimationFrame=hostClock.requestAnimationFrame?.bind(hostClock), cancelAnimationFrame=hostClock.cancelAnimationFrame?.bind(hostClock);
+    const PAGE_BYTES=limits.pageBytes ?? DEFAULT_CONVERSATION_LIMITS.pageBytes,
+      WINDOW_BYTES=limits.maxWindowBytes ?? DEFAULT_CONVERSATION_LIMITS.maxWindowBytes,
+      WINDOW_EVENTS=Object.hasOwn(limits,'maxResidentRows') ? (limits.maxResidentRows ?? Infinity) : DEFAULT_CONVERSATION_LIMITS.maxResidentRows;
     const $ = name => doc.getElementById(name), clientId = id();
     const sidebarOnly=doc.body?.dataset?.view === 'programs';
     // Retain these actual controls when a redraw moves them out of the empty child footer into row metadata.
@@ -6945,7 +6955,8 @@
   globalThis.opcClaudeHistory=Object.freeze({create:createClaudeHistory,limits:{PAGE_BYTES,WINDOW_BYTES,WINDOW_EVENTS,BOOKMARKS}});
   if(typeof document!=='undefined' && document.getElementById('sessions-list')) {
     if(globalThis.frameElement?.id==='claude-sessions-frame' || new URLSearchParams(globalThis.location?.search || '').get('embedded')==='1')document.body.classList.add('embedded');
-    const history=createClaudeHistory();void history.list();setInterval(()=>void history.poll(),600);
+    const history=createClaudeHistory();document.currentScript?.conversationDependencies?.observe?.(history);void history.list();
+    (document.currentScript?.conversationDependencies?.clock || globalThis).setInterval(()=>void history.poll(),600);
     // View's root widget asks this list where a socket sits and to show a session (through /m, or the desktop pane);
     // the editor's ↳ New sub-session asks it for the listed Managers' names.
     globalThis.opcSidebar=Object.freeze({position:history.programPosition,positionWhenReady:history.positionWhenReady,reveal:history.revealInList,

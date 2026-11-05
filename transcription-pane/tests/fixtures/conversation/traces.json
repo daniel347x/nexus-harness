@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "common": [
+    {"type": "open"},
+    {"type": "draft", "text": "Unsent fixture words — not a Send."},
+    {"type": "showResident"},
+    {"type": "first"},
+    {"type": "later"},
+    {"type": "latest"}
+  ],
+  "matrix": [
+    "two-tabs-and-two-device-hosts", "held-inventory", "held-validation",
+    "inert-background-ras", "pane-reset", "generation-and-epoch-renewal",
+    "insert-delete-finalize", "slow-page", "error-page", "short-page", "partial-page",
+    "lost-ack", "quota-failing-storage"
+  ],
+  "baselineProbes": ["MN2-far-bridge", "MN5-owned-words-and-marks", "MN9-row-and-outline", "MN10-wispr-readonly-note"]
+}

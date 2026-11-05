@@ -1,6 +1,18 @@
 'use strict';
 
-const phoneManager = (() => {
+// @beacon[
+//   id=opc-pane@phoneManager,
+//   slice_labels=opc-pane,opc-conversation,
+//   kind=ast,
+//   comment=Actual phone page owner with optional C13 reader clock and limit dependencies supplied on its script element; ordinary startup retains all existing paging retention target and Send policy.,
+// ]
+const phoneManager = (({reader,clock:timers,limits={}} = {}) => {
+  const hostClock=timers || globalThis, Date=hostClock.Date || globalThis.Date, performance=hostClock.performance || globalThis.performance;
+  const fetch=reader ? reader.fetch.bind(reader) : globalThis.fetch.bind(globalThis);
+  const setTimeout=hostClock.setTimeout?.bind(hostClock), clearTimeout=hostClock.clearTimeout?.bind(hostClock),
+    setInterval=hostClock.setInterval?.bind(hostClock), clearInterval=hostClock.clearInterval?.bind(hostClock);
+  const requestAnimationFrame=hostClock.requestAnimationFrame?.bind(hostClock), cancelAnimationFrame=hostClock.cancelAnimationFrame?.bind(hostClock);
+  const TAIL_PROSE=limits.tailProse ?? 80;
   const $ = id => document.getElementById('m-' + id);
   const runningStrip=globalThis.opcToolReading?.runningTools?.($('running-tools'),document);
   const NS = 'pane_m_v1:', KEYS = {draft:NS+'draft', target:NS+'target', original:NS+'original', send:NS+'send:', control:NS+'control:', launch:NS+'launch', noContext:NS+'no_context', selectionEpoch:NS+'selection_epoch', selectionMarker:NS+'selection_marker', ocTarget:NS+'target:opencode:', claudeNames:NS+'claude_manager_names', thinkingRound:NS+'thinking_current_round', thinkingFull:NS+'thinking_full_height', olderMoved:NS+'older_moved'};
@@ -1938,12 +1950,12 @@ const phoneManager = (() => {
     }
     for (const row of changed) { toolViews(chat,row,row.event); touched.add(row); }
     const ordered=[...chat.rows.values()].sort((a,b)=>a.event.seq-b.event.seq);
-    // The live tail keeps its recent-prose window, including the tools between its turns; a tool-only
+    // The live tail keeps its recent-prose window (80 by default), including the tools between its turns; a tool-only
     // tail must not evict the latest readable exchange. Nothing at or after keep goes (earlier pages Dan
     // loaded, or the window he is reading above the newest), and ⤒ First's pages keep everything read:
     // what he loaded stays while this conversation is open (only a fresh chat starts the trim again).
     const proseRows=ordered.filter(row=>prose(row.event));
-    let cutoff=chat.start ? undefined : proseRows.at(-80)?.event.seq;
+    let cutoff=chat.start ? undefined : proseRows.at(-TAIL_PROSE)?.event.seq;
     if (cutoff !== undefined && chat.keep !== null) cutoff=Math.min(cutoff,chat.keep);
     for (const row of ordered) if (cutoff !== undefined && row.event.seq < cutoff) { row.node.remove(); chat.rows.delete(row.key); }
     for (const [key,mark] of chat.marks || []) if (cutoff !== undefined && mark.seq < cutoff) chat.marks.delete(key);
@@ -2032,7 +2044,7 @@ const phoneManager = (() => {
     chat.damaged=data.rowsUnreadable===true; paintDamaged(); // the same per-read witness, on a paging read
     return data;
   }
-  const PAGE_ROWS=100;  // the readers' page bound
+  const PAGE_ROWS=limits.pageRows ?? 100;  // C13 can inject a smaller page; the shipped readers' bound stays 100.
   // The rows just above position `end`, read whole (a page can stop short of its bound), so the window never has a gap:
   // {from, events}; null once the conversation on screen changed. Rows that do not come back whole throw (the history
   // changed under it: no gap, never spin).
@@ -5662,7 +5674,8 @@ const phoneManager = (() => {
     starred:phoneStarred,showItem:phoneShowItem,conversationKey,pillUnread,drafts:()=>drafts,switchDraft,
     // Pure rules for the targeted Node checks: backend identity, the draft-clear evidence rule and control evidence.
     rules:{backendOf,mid,ocTarget,ocDraftClearable,ocSendNote,ocControlNote,ocControlSettled,ocPendingControl,ocTuneChange,noContext,createdMs,managerOrder,managerNames,viewerSession,READERS}};
-})();
+})(document.currentScript?.conversationDependencies);
+document.currentScript?.conversationDependencies?.observe?.(phoneManager);
 // handle-links.js: a handle tapped here (Chat) opens in the View tab, its conversation turn the root; the Programs frame
 // passes its own origin.
 globalThis.opcOpenInView=(handle,origin)=>phoneManager.openInView(handle,origin?.from ? origin :

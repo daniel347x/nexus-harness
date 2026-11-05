@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "seed": "conversation-u01-v1",
+  "time": 1792400000,
+  "sources": ["host-stored", "host-replay", "opencode", "history"],
+  "scales": [
+    {"rows": 531, "accountedBytes": 1363148},
+    {"rows": 965, "accountedBytes": 1835008},
+    {"rows": 1290, "accountedBytes": 2306866}
+  ],
+  "libraryCounts": [3000, 10000],
+  "memoryScales": [{"rows": 5000, "accountedBytes": 16777216}, {"rows": 10000, "accountedBytes": 16777216}],
+  "measurementPolicy": "Raw observations, not latency thresholds. Chrome phone layout is not WebKit/iPhone evidence."
+}

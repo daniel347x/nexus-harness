@@ -4654,6 +4654,17 @@ API transport, isolated Chrome profiles, never production 9911):
 `--suite NAME` (repeatable) runs only those suites, for a targeted check. A suite runs in 16 s of virtual time unless `VIRTUAL_MS` gives it more (`read-aloud-next`, which waits out auto-play's real countdowns), or it uses a real-frame CDP driver. `claude-follow` uses real frames for its row-end observations and full Following/paused/finished-round-marks/reload sequence, rather than cutting that sequence off at the virtual-time budget. The receipt retains every `SUITES` Chrome exit code, per-suite check counts and full DOM/
 stderr. `phone-caret` always runs through Windows Node and Chrome CDP (`run_tap_browser.cjs`): only a real click places a caret. `claude-mode.html` and `claude-target-stability.html` require HTTP rather
 than a `file://` opaque origin for their direct parent handshake.
+`conversation-harness` drives the actual editor/sessions frame and phone page with one source/action trace;
+`conversation-faults` schedules held/reordered/error reads and ACKs, two tabs, note/draft/marks overlap,
+inert background Refine, storage failure and renewal on those actual shells. The C13 transport, deterministic
+clock, observation schema and generated scale/Library inputs are maintained under `tests/fixtures/conversation/`
+and `tests/conversation-harness.cjs`; `conversation-harness.test.cjs` checks the fixture machinery and corruption
+detection, not a substitute presenter. Production scripts are not text-patched on this new path. Raw baseline
+probes and unavailable iPhone/WebKit measurements are labelled separately from passing regression assertions.
+The `conversation-baseline-SOURCE-ROWS` selections (four sources × 531/965/1290 rows) retain actual-shell
+timings and known failing retention probes separately. `conversation-device` loads the real phone page at
+top level with isolated storage/IO for a privately hosted native-device session; its Fixture disclosure
+holds/releases an inert Refine and exports raw geometry/input evidence, never a paid provider request.
 `starred-todo` runs the same shared list in desktop and phone styles: Manager/date order, saved rename/worker attribution,
 independent filters and remembered both-off, scoped/filter reads, top/phone-hold and bottom combined removal (one prompt,
 one request, cancellation, failure and the existing per-key note queue), retained evidence and view-only grey-row clear.
@@ -5429,12 +5440,14 @@ transport fixtures; Dan's actual forty-input scanning/dictation ergonomics and
 production activation remain unperformed.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
+    python_site=$(python3 -m site --user-site)              # keep installed test dependencies visible after isolating HOME
     scratch=$(mktemp -d /tmp/opencode/pane-offline.XXXXXX)   # fresh short isolated HOME for the test run
-    HOME="$scratch" python3 -m unittest discover -s transcription-pane/tests -p 'test_*.py' -v
+    HOME="$scratch" PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$python_site" python3 -m pytest transcription-pane/tests -q
     python3 -m unittest discover -s ../manager-sessions/claude/tests -p 'test_*.py' -v   # independent launcher tests: text/composition only
 
 Use a fresh, short isolated HOME so test writes to private state stay out of a real
 user's paths and cannot overlap anything live; delete that isolated HOME after the run.
+Use pytest: unittest discovery does not collect the pane's pytest-style tests.
 Inspector and route tests create their own parents under external `fixtures/` and clean their temporary children. The launcher suite
 needs no HOME, no native launch and no inference.
 

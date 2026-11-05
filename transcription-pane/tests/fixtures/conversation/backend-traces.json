@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "noteKinds": ["item", "session", "saved-view"],
+  "scenarios": ["disjoint", "overlap", "delete"],
+  "schedule": ["both-clients-read-base", "A-post-publishes", "hold-A-http-reply", "B-post-publishes-and-acks", "release-A-http-reply", "read-canonical-and-durable-versions"],
+  "futureRequirement": "Both exact versions remain durable; these are baseline probes, not current green no-loss regressions."
+}
