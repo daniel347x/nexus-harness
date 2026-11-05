@@ -42,7 +42,10 @@ def test_live_only_resolution_waits_for_exact_source_ack_and_cached_view_cannot_
         reader.native_fact(end); reader._reduce(); reader._persist()
         proof = read_snapshot(reader)["resolutions"][0]
         assert proof["requires_source_ack"] is True and proof["event_id"] == end["event_id"]
-        reader._sync_epochs(); reader._persist()
+        reader._sync_epochs()
+        assert list(reader.foreign_resolutions.values()) == [proof], "sync must not release a proof against a pre-admission empty snapshot"
+        assert not live_row(reader, witness)["unresolved"], "do not let native re-reduction mask a transient resurrection"
+        reader._persist()
         assert read_snapshot(reader)["resolutions"] == [proof], "the old empty snapshot predates admission, not an acknowledgement"
         fresh = ObservationStore(source.state_dir, native_root=source.native_root)
         fresh._load()
@@ -57,10 +60,12 @@ def test_live_only_resolution_waits_for_exact_source_ack_and_cached_view_cannot_
         source.live_stopped.set(); source.live_thread.join(5)
         assert not source.live_thread.is_alive()
         source.live_socket.close()
-        reader._sync_epochs(); reader._persist()
+        reader._sync_epochs()
         cached = live_row(reader, witness)
         assert cached is not None and not cached["unresolved"]
         assert "live_observation_unavailable" in cached["coverage"]
+        assert reader.foreign_resolutions == {}, "exact original acknowledgement releases the proof before another reduction"
+        reader._persist()
         assert read_snapshot(reader)["resolutions"] == [], "only exact original acknowledgement releases the proof"
         assert read_snapshot(reader)["streams"] == []
         again = ObservationStore(source.state_dir, native_root=source.native_root)
@@ -94,7 +99,10 @@ def test_live_only_end_after_worker_death_retains_resolution_through_final_snaps
         reader.native_fact(native(witness, "execution.succeeded", 10)); reader._reduce(); reader._persist()
         proof = read_snapshot(reader)["resolutions"][0]
         assert proof["requires_source_ack"] is True
-        reader._sync_epochs(); reader._persist()
+        reader._sync_epochs()
+        assert list(reader.foreign_resolutions.values()) == [proof], "a failed source's empty pre-admission snapshot is not an acknowledgement"
+        assert not live_row(reader, witness)["unresolved"]
+        reader._persist()
         assert read_snapshot(reader)["resolutions"] == [proof]
         source.finish()
         source_finished = True
