@@ -70,10 +70,10 @@ def test_concurrent_retries_are_not_a_session_slot_or_an_old_attempt():
 
 
 @pytest.mark.parametrize("phase,code", [("running", 2), ("unknown", 5), ("done", 0), ("superseded", 9), ("manager_failed", 4)])
-def test_wait_every_return_prints_old_unresolved_fact_without_changing_codes_or_sleep(monkeypatch, capsys, phase, code):
+def test_wait_open_returns_print_one_marker_for_an_old_fact_without_changing_codes_or_sleep(monkeypatch, capsys, phase, code):
     sleeps, proxy_reads, phase_reads = [], [], []
     monkeypatch.setattr(seat.time, "sleep", sleeps.append)
-    monkeypatch.setattr(seat, "proxy_retry_state", lambda sid: proxy_reads.append(sid) or payload(stream()))
+    monkeypatch.setattr(seat, "proxy_retry_state", lambda sid: proxy_reads.append(sid) or payload(stream(), now=10_000))
     messages = [{"type": "assistant", "id": "msg", "time": {"created": 200, "completed": 300},
                  "tokens": {"input": 1, "output": 1, "cache": {"read": 0, "write": 0}}, "cost": 0},
                 {"type": "idle", "outcome": "failed" if phase == "manager_failed" else "succeeded"}]
@@ -88,18 +88,22 @@ def test_wait_every_return_prints_old_unresolved_fact_without_changing_codes_or_
     assert sleeps == [3] and proxy_reads == ["ses_test"]
     assert len(phase_reads) == (0 if phase == "superseded" else 1)
     out = capsys.readouterr().out
-    assert status.format_stream(stream()) in out
+    assert "relay ended" not in out and "observation only" not in out
     if phase not in ("done", "manager_failed"):
         assert "✅" not in out
+        assert out.count("turn still open") == 1 and "⚠ reply reached proxy 2h46m ago, turn still open" in out
+    else:
+        assert "turn still open" not in out
 
 
-def test_wait_gone_and_accounting_error_also_deliver_fact(monkeypatch, capsys):
+def test_wait_gone_prints_no_relay_line(monkeypatch, capsys):
     monkeypatch.setattr(seat.time, "sleep", lambda _: None)
-    monkeypatch.setattr(seat, "proxy_retry_state", lambda _: payload(stream()))
+    monkeypatch.setattr(seat, "proxy_retry_state", lambda _: payload(stream(), now=10_000))
     monkeypatch.setattr(seat, "wait_phase", lambda _: ("gone", [], "fixture gone"))
     with pytest.raises(SystemExit):
         seat.do_wait("ses_test", 5)
-    assert status.format_stream(stream()) in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "relay ended" not in out and "turn still open" not in out
 
 
 def test_busy_healthy_tool_phase_is_not_a_relay_ending_or_an_early_return(monkeypatch, capsys):
@@ -123,7 +127,7 @@ def test_info_prints_shared_fact_before_native_session_or_history_can_block(monk
     monkeypatch.setattr(seat, "oc_status", lambda: (True, {"ses_test": "busy"}))
     monkeypatch.setattr(seat, "oc_messages", lambda _: [])
     def run():
-        seat.cmd_info(SimpleNamespace(sid="ses_test", tail=10)); finished.set()
+        seat.cmd_info(SimpleNamespace(sid="ses_test", tail=10, relay=True)); finished.set()
     thread = threading.Thread(target=run)
     thread.start()
     try:
@@ -148,27 +152,33 @@ def test_info_prints_before_native_resolver_inventory_and_rereads_only_a_correct
     monkeypatch.setattr(seat, "resolve_sid", resolver)
     monkeypatch.setattr(seat, "oc_request", lambda *a, **k: (404, {}))
     with pytest.raises(SystemExit):
-        seat.cmd_info(SimpleNamespace(sid="ses_test", tail=1))
+        seat.cmd_info(SimpleNamespace(sid="ses_test", tail=1, relay=True))
     assert calls == ["ses_test"]
     monkeypatch.setattr(seat, "resolve_sid", lambda _: "ses_test")
     with pytest.raises(SystemExit):
-        seat.cmd_info(SimpleNamespace(sid="ses_prefix", tail=1))
+        seat.cmd_info(SimpleNamespace(sid="ses_prefix", tail=1, relay=True))
     assert calls[-2:] == ["ses_prefix", "ses_test"]
 
 
-def test_boom_running_and_shared_recent_rows_use_formatter_without_histories(monkeypatch):
+def test_boom_running_and_shared_recent_rows_carry_one_marker_without_histories(monkeypatch):
     session = {"id": "ses_test", "agent": "test", "model": {"providerID": "openai", "id": "gpt-test"},
                "metadata": {"kind": "seat"}, "time": {"created": 1, "updated": 2}, "title": "fixture"}
     from oc_view_entries import ViewEntries
     inventory = ViewEntries([session])
     entry = next(iter(inventory.groups.values()))
     monkeypatch.setattr(seat, "oc_messages", lambda *a: pytest.fail("lean view must not read history"))
-    fact = payload(stream())
-    recent = "\n".join(running.render_lean_entry(inventory, entry, True, {}, proxy=fact))
+    fact = payload(*[stream(exchange_id=f"epoch:{n}", relay_end_at_ms=1000 + n) for n in range(40)], now=10_000)
+    recent = running.render_lean_entry(inventory, entry, True, {"ses_test": "busy"}, proxy=fact)
     active = running.render_running({"ses_test": {"type": "running"}}, [session], proxy=fact)
-    assert status.format_stream(stream()) in recent and status.format_stream(stream()) in active
-    unavailable = running.render_running({"ses_test": {}}, [session], proxy=None)
-    assert "proxy observation unavailable" in unavailable
+    assert len(recent) == 2 and recent[1].count("turn still open") == 1 and "relay ended" not in recent[1]
+    assert active.count("turn still open") == 1 and active.count("seat info SID --relay") == 1  # marker, then its key
+    assert "relay ended" not in active and "observation only" not in active
+    idle = running.render_lean_entry(inventory, entry, True, {}, proxy=fact)
+    assert "turn still open" not in idle[1]
+    down = {"schema": 2, "streams": [], "sessions": {},
+            "observation": {"worker_state": "unavailable", "coverage": ["proxy_unavailable"]}}
+    unavailable = running.render_running({"ses_test": {}, "ses_other": {}}, [session], proxy=down)
+    assert unavailable.count("proxy observation unavailable (proxy_unavailable)") == 1
 
 
 def test_relay_status_and_info_do_not_wait_for_parser_or_native_enrichment_barriers(monkeypatch, tmp_path, capsys):
@@ -205,7 +215,7 @@ def test_relay_status_and_info_do_not_wait_for_parser_or_native_enrichment_barri
     monkeypatch.setattr(seat, "oc_status", lambda: (True, {"ses_memory":"busy"}))
     monkeypatch.setattr(seat, "oc_messages", lambda _: [])
     def info():
-        seat.cmd_info(SimpleNamespace(sid="ses_memory", tail=1)); info_returned.set()
+        seat.cmd_info(SimpleNamespace(sid="ses_memory", tail=1, relay=True)); info_returned.set()
     forwarder, reader = threading.Thread(target=forward), threading.Thread(target=info)
     forwarder.start()
     try:

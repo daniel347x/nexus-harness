@@ -3073,22 +3073,24 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Unchanged native active/inbox/paged-idle wait and exit codes with own-spend and frozen fork accounting; one shared proxy read per lap prints exact unresolved relay facts at every return without a wake or an age filter.,
+#   comment=Unchanged native active/inbox/paged-idle wait and exit codes with own-spend and frozen fork accounting; one shared proxy read per lap; every return but done prints the one relay marker when it says something, never the relay list, and adds no wake.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
     `after` own turns, so only the follow-up's turns/cost/text are reported. Any cache account remains explicitly
     the original fork's first NEW call, derived before slicing, not a follow-up warmth claim.
-    While busy, prints the proxy's retry state whenever it changes; every return prints unresolved relay facts
-    from that lap's independent short proxy read, regardless of age. Observation adds no wake or native done proof.
+    While busy, prints the proxy's retry state whenever it changes; every return but done prints the one relay
+    marker (oc_relay_marker) from that lap's short proxy read when it says something; `seat info SID --relay` has
+    the exact list. Observation adds no wake or native done proof.
     The exit codes
     are the Claude wait's where they mean the same: a server that cannot be read is UNKNOWN (5 at --max, observed
     again until then: a restarting server comes back), never "still running"; `superseded` as in oc_claude.wait.
     `tail` is the result budget on either runtime; Manager forks signal failed/interrupted work with exit 4."""
-    from oc_stream_status import observation_lines, retry_lines
+    from oc_relay_marker import relay_marker
+    from oc_stream_status import retry_lines
     t0 = time.time()
     time.sleep(3)
-    seen, said, rs = None, None, None
+    seen, said, rs, phase = None, None, None, None
     try:
         while True:
             rs = proxy_retry_state(sid)  # still one short read per lap, also available on handover/gone returns
@@ -3157,8 +3159,9 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
             return oc_backend.EXIT_ATTENTION
         return 0
     finally:
-        for line in observation_lines(rs, sid):
-            print(line, flush=True)
+        marker = relay_marker(rs, sid) if phase not in ("done", "gone") else None
+        if marker:
+            print(marker, flush=True)
 
 
 # @beacon[
@@ -3497,25 +3500,27 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 #   role=cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only seat info prints exact proxy observations before even native session resolution, then preserves native status and frozen first-NEW-call accounting; corrected handles get an exact status reread and cc keeps its native owner.,
+#   comment=Read-only seat info prints its proxy lines before even native session resolution (default: live backoff, the one relay marker, an observer note; --relay: the exact relay list), then native status and frozen first-NEW-call accounting; corrected handles get an exact status reread and cc keeps its native owner.,
 # ]
 def cmd_info(a) -> int:
     """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,
     [ap:V0616D]: a raw curl with a mistyped id said 'Session not found' and a live seat was declared dead).
-    Print the independent relay facts before even the native resolver's inventory can block.
+    Print the independent proxy lines (oc_relay_marker.info_lines; `--relay` for the exact list) before even the
+    native resolver's inventory can block.
     A corrected/prefix handle is reread under the resolver's canonical ID, never guessed from a stream."""
     if oc_backend.is_claude_handle(a.sid):
         with claude_hints():
             oc_claude.info(a.sid, tail=a.tail)
         return 0
-    from oc_stream_status import status_lines
+    from oc_relay_marker import info_lines
+    full = bool(getattr(a, "relay", False))
     rs = proxy_retry_state(a.sid)
-    for line in status_lines(rs, a.sid):
+    for line in info_lines(rs, a.sid, full=full):
         print("   " + line, flush=True)
     sid = resolve_sid(a.sid)
     if sid != a.sid:
         rs = proxy_retry_state(sid)
-        for line in status_lines(rs, sid):
+        for line in info_lines(rs, sid, full=full):
             print("   " + line, flush=True)
     code, s = oc_request("GET", f"/api/session/{sid}")
     if code != 200 or not isinstance(s, dict):
@@ -3868,9 +3873,12 @@ def main() -> int:
     w.add_argument("--tail", type=int, default=1500, help="Final-message characters (default 1500; a quick fork "
                     "worker's re-arm uses 20000); applies to either backend, --forklift always uses 20000")
     w.set_defaults(fn=cmd_wait)
-    i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, last words); "
-                       "use instead of raw curl on /api/session/…")
-    i.add_argument("sid"); i.add_argument("--tail", type=int, default=1500); i.set_defaults(fn=cmd_info)
+    i = sub.add_parser("info", help="look at any session (status, socket, model, last error, proxy backoff, relay "
+                       "marker, last words); use instead of raw curl on /api/session/…")
+    i.add_argument("sid"); i.add_argument("--tail", type=int, default=1500)
+    i.add_argument("--relay", action="store_true", help="the exact proxy relay list instead of the one marker: every "
+                   "relay end still awaiting a native turn end, and every observer coverage line")
+    i.set_defaults(fn=cmd_info)
     r = sub.add_parser("resume", help="a follow-up to an idle seat in its own session (context check first)")
     r.add_argument("sid"); r.add_argument("--socket", required=True, help="this run's instruction socket: a further job, a new flat leg, or the same interrupted piece")
     r.add_argument("--check-only", action="store_true", help="print the seat's context and exit (0 ok · 3 too full)")

@@ -42,8 +42,13 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   only the record, never delivery. `card` recovers its Workflowy write and heals a failed local projection separately.
   `seat wait` still distinguishes UNKNOWN from done and prints its existing re-arm instruction.
 - **Response observation:** `/_proxy/status[?session=ses_…]` adds exact `streams` and qualified `observation`
-  coverage beside the legacy `sessions` retry projection. `seat info` prints unresolved relay endings before slow
-  native/history reads; every ordinary `seat wait` return prints them too, even hours-old ones. Exit codes and
+  coverage beside the legacy `sessions` retry projection. A busy session holds one unresolved relay ending per
+  model call of its open turn, so the lean surfaces condense them (`scripts/oc_relay_marker.py`): the boom's
+  running/recent rows, every `seat wait` return but done, and `seat info` by default show at most one marker per
+  session, `⚠ final reply reached proxy 3m ago, turn still open`, only when the newest reply reached the proxy,
+  nothing streams since and the turn stayed open past its kind's threshold (final text 2 min, unparsed 5 min,
+  tool call 15 min, a bad relay end 1 min). `seat info SID --relay` prints the exact list (every unresolved
+  ending and coverage line) before slow native/history reads. Exit codes and
   polling remain unchanged: 0 needs native run-ended proof, 2 still running at `--max`, 5 UNKNOWN, 1 gone,
   9 superseded (and existing Manager-fork outcomes). Relay/provider/tool/step phases are independent facts,
   never a hang verdict or an early wake. Missing shared provider IDs say `native step binding unavailable`;
@@ -147,7 +152,8 @@ Running and recent share a lean entry header and one line per selected session: 
 role/agent, model/thinking and title. Recent shows active sessions, or the newest conductor/lead and
 up to two newest workers when none are active. It fetches no histories. Program headers use the
 same ownership/verification grammar in every mode; unavailable evidence stays unverified. Both lean views add
-the same exact unresolved relay/phase line from one proxy status batch, without acquiring history reads.
+at most one relay marker per busy session from one proxy status batch (a footer line explains it), without
+acquiring history reads; `seat info SID --relay` has the exact relay list.
 `oc.sh view "[ap:PROG]"` retains program state, registry, Ledger count and the modal, and shows
 the last three registry conductors (`--conductors N`), without an always-shown -001 or ignition.
 An older conductor's final is the last assistant text of the turn spanning successor creation:
