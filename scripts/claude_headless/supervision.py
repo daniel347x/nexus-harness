@@ -24,10 +24,10 @@ def user_origin(origin):
     return origin is None or origin == 'user' or isinstance(origin, dict) and origin.get('kind') in ('user', 'user-message')
 
 
-USAGE_LIMIT_TYPES = ('five_hour', 'seven_day', 'seven_day_opus', 'seven_day_sonnet',
+USAGE_LIMIT_TYPES = ('seven_day', 'seven_day_opus', 'seven_day_sonnet',
                      'seven_day_overage_included', 'overage')
 """Claude Code's own ``rate_limit_info.rateLimitType`` values (2.1.300 schema): the subscription usage windows. A newer
-``five_hour…``/``seven_day…`` window counts too; anything else is not a lockout."""
+``seven_day…`` window counts too; anything else is not a lockout."""
 
 QUOTA_HALT_INTERRUPT_ATTEMPTS = 3
 """How many host interrupts one lockout gets (each on a later retry frame) before it is left to the operator."""
@@ -37,11 +37,11 @@ QUOTA_HALT_INTERRUPT_ATTEMPTS = 3
 #   id=opc@usage_lockout,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The subscription lockout signature in one native rate_limit_info: status rejected, a usage-window rateLimitType, no overage in use or available, a reset still ahead. None for everything else, an ordinary capacity 429 included (it keeps its unbounded retry).,
+#   comment=The weekly subscription lockout signature in one native rate_limit_info: status rejected, a weekly/overage rateLimitType, no overage in use or available, a reset still ahead. None for everything else, an ordinary capacity 429 included (it keeps its unbounded retry).,
 # ]
 def usage_lockout(info, now):
     """``{'rate_limit_type', 'resets_at', 'overage_status', 'overage_disabled_reason'}`` when ``info`` says the account
-    is out of its usage window and nothing will pay for more until the reset, else None.
+    is out of its weekly usage window and nothing will pay for more until the reset, else None.
 
     Claude Code sends this ``rate_limit_event`` right before the 429 it then retries until ``resetsAt``. A capacity 429
     (an overloaded server, a short throttle) carries no rejected subscription window, so it never matches. A rejected
@@ -49,7 +49,7 @@ def usage_lockout(info, now):
     if not isinstance(info, dict) or info.get('status') != 'rejected':
         return None
     kind = info.get('rateLimitType')
-    if not isinstance(kind, str) or not (kind in USAGE_LIMIT_TYPES or kind.startswith(('five_hour', 'seven_day'))):
+    if not isinstance(kind, str) or not (kind in USAGE_LIMIT_TYPES or kind.startswith('seven_day')):
         return None
     if info.get('isUsingOverage') is True or info.get('overageStatus') in ('allowed', 'allowed_warning'):
         return None
@@ -219,7 +219,7 @@ def escalation(record, category):
 #   id=opc@ClaudeSupervisor,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One incident feed and journaled single continuations after terminal errors or proved exits; usage limits halt cleanly, with a separate five-hour Manager notification alarm (never a session recovery); silence only observes.,
+#   comment=One incident feed and journaled single continuations after terminal errors or proved exits; usage limits halt cleanly with no session continuation or Manager alarm; silence only observes.,
 # ]
 class Supervisor:
     def __init__(self, host, clock=time.time, silence_threshold=600):
@@ -283,7 +283,7 @@ class Supervisor:
     #   id=opc@Supervisor.result,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Classifies one native result and clears an ended retry; usage-limit results halt rather than continue (five-hour Manager checks are separate), while an ordinary capacity error schedules its one eligible continue.,
+    #   comment=Classifies one native result and clears an ended retry; usage-limit results halt rather than continue, while an ordinary capacity error schedules its one eligible continue.,
     # ]
     def result(self, session, event, cursor, mids, summary):
         interrupted = bool(session.record.get('interrupt_authorized'))
@@ -310,7 +310,7 @@ class Supervisor:
         lockout = (usage_lockout(event.get('rate_limit_info') or session.record.get('last_rate_limit_info'),
                                  self.clock()) if handler == 'wait_continue_once' else None)
         if lockout:
-            # A usage-limit turn halts; the separate five-hour Manager notice is not a continuation of it.
+            # A usage-limit turn halts; nothing continues it.
             self.quota_halt(session, lockout, cursor, mids=mids, interrupt=False)
             return
         if handler == 'wait_continue_once' and not background and mids and all(self.store.get('receipts', session.sid, m) for m in mids):
@@ -331,15 +331,13 @@ class Supervisor:
     #   id=opc@Supervisor.quota_halt,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Records a usage-limit halt and alert, cancels generic recovery and interrupts the retry; five_hour also arms the independent reset+300s Manager check. No session continuation or native alarm; operator Send/close/resume/restart remain open.,
+    #   comment=Records a usage-limit halt and alert, cancels generic recovery and interrupts the retry. No session continuation or native alarm; operator Send/close/resume/restart remain open.,
     # ]
     def quota_halt(self, session, lockout, cursor, *, mids=None, interrupt=True):
         """Halt this session for a usage-limit lockout. ``interrupt`` (the native retry is sleeping toward the reset):
         the host's authorized interrupt ends the turn, and ``result`` then marks it halted. Otherwise the turn already
-        ended (a terminal error) and it is halted now. No continuation is scheduled for this session. A five-hour
-        halt arms a separate Manager recovery-check notice, which coordinates current work rather than replaying it."""
+        ended (a terminal error) and it is halted now. No continuation is scheduled for this session."""
         record = session.record
-        self.quota_wake.arm(rate_limit_type=lockout['rate_limit_type'], resets_at=lockout.get('resets_at'), record=record)
         halt = quota_halt_active(record)
         status = (halt or {}).get('status')
         unfinished = status == 'failed' or status == 'interrupting'
@@ -360,17 +358,14 @@ class Supervisor:
         resets = lockout.get('resets_at')
         when = (datetime.fromtimestamp(resets).astimezone().isoformat(timespec='minutes')
                 if resets is not None else 'unknown')
-        five_hour = str(lockout['rate_limit_type']).startswith('five_hour')
-        next_action = ('the Manager coordinates five-hour recovery after reset + five minutes' if five_hour
-                       else 'nothing resumes it automatically')
+        next_action = 'nothing resumes it automatically'
         authority = (f"usage-limit lockout: {lockout['rate_limit_type']}, resets {when} (host quota halt: the turn "
                      f'ends now; {next_action})')
         incident = (self.store.get('incidents', session.sid, retry_halt['incident_id'])
                     if retry_halt and retry_halt.get('incident_id') else None)
         if incident is None:
             incident = self.incident(record, 'quota_halt', 'alert_no_retry', cursor, mids, {
-                **lockout, 'reason': authority, 'automatic_continuation': (
-                    'none for this session; separate five-hour Manager check' if five_hour else 'none: no recovery, no timer at the reset'),
+                **lockout, 'reason': authority, 'automatic_continuation': 'none: no recovery, no timer at the reset',
                 'queued_inputs': 'cancelled with the turn (their texts stay in the receipts)' if interrupt else None,
                 'way_back': 'a Send, oc_seat resume or a pane reconnect starts a new generation on the current login'},
                 attention=True)

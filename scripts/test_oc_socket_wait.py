@@ -139,7 +139,7 @@ def test_the_opencode_manager_quick_child_is_found_by_its_first_prompt():
 # ------------------------------------------------------------------------------------ the note watch (case 3)
 
 def test_done_needs_a_result_unchanged_across_two_reads_and_prints_the_tail():
-    code, out, clk = watch(reads(RESULT), quota=lambda: "🔋 Max quota: 5h 12% · 7d 40%")
+    code, out, clk = watch(reads(RESULT), quota=lambda: "🔋 Max quota: 7d 40%")
     assert code == 0 and clk.t - 1000.0 >= 90                # the confirming read came one poll later
     assert "✅ [ap:SOCK] done · Result landed" in out and "🔋 Max quota" in out
     assert out.rstrip().endswith("## Result\n\nBuilt it; tests pass.") and W.RULE in out

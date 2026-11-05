@@ -1736,7 +1736,7 @@
     //   id=opc-pane@setSidebarHover,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Holds running placements while the pointer is inside the list; leaving immediately rebuilds from current activity without the hold. The phone page wires it for a mouse only (a touch lift is a pointerleave, and that rebuild swallowed iOS taps).,
+    //   comment=Holds running placements while the pointer is inside the list; leaving releases that hold and requests a rebuild through inventory, which waits for an open actions menu. The phone page wires it for a mouse only so a touch lift cannot swallow its tap.,
     // ]
     function setSidebarHover(on) { state.sidebarHover=!!on;if(!on)inventory(); }
     function childButton(row,parent) {
@@ -3646,7 +3646,7 @@
     //   id=opc-pane@renderClaudeInventory,
     //   slice_labels=opc-pane,
     //   kind=ast,
-    //   comment=Rebuild shared sidebar trees: seed arriving roots/sections with foldTree's collapsed fresh-view default before explicit reveal or auto; repaint the empty conversation's newest-Manager offer. Programs' inventory order and host-UUID native-twin rule are shared with the desktop family menu without changing sidebar output. History retains read-only cards and live overlap markers while hiding live-work actions. Filters menus marks reading anchors and independent detail lanes stay shared.,
+    //   comment=Rebuild shared sidebar trees with collapsed fresh-view defaults and shared family order, filters, marks, anchors and detail lanes. An open actions menu holds background replacements even during its opening click: a viewport-fitted body portal can cause pointerleave before the click's list hint clears. Explicit actions and History authority stay unchanged.,
     // ]
     function inventory(now=false) {
       state.fallbackManager=null; // one fallback choice per render, shared by every family's membership test
@@ -3688,7 +3688,9 @@
       if(state.renaming){state.inventoryDirty=true;return;} // never rebuild the DOM under a rename in progress
       // Nor under a finger on the list or a moving scroll (a tap is never held back): settleList redraws once it rests,
       // or once it has been held LIST_HOLD_MS.
-      if(now!==true && !state.listHint && listBusy()){state.inventoryDirty=true;if(!state.listHeldAt)state.listHeldAt=Date.now();settleList();return;}
+      // A portal fitted over its opener can trigger pointerleave during that SAME click. The click's anchoring hint
+      // permits its own deliberate redraw, not a hover-exit redraw that would immediately tear down the open menu.
+      if(now!==true && (state.actionMenu || !state.listHint && listBusy())){state.inventoryDirty=true;if(!state.listHeldAt)state.listHeldAt=Date.now();settleList();return;}
       closeActionMenu();
       state.inventoryDirty=false;state.listHeldAt=0;state.teleWanted=new Map();state.detailWanted=new Map();
       autoFold(tree); // before the runs and the open states are read for this draw

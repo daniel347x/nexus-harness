@@ -203,25 +203,22 @@ def reply_ap(j: dict) -> str | None:
 #   id=oc-quick@check_runtimes,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Before any write: the worker and the Conductor, each on its own backend — OpenCode's live catalog (+ installed agent), or the Claude host: a quick-opus55 worker (model, prompt, Max quota guard, seat cap) and an anthropic/* Conductor (level, composed Conductor prompt, Max quota guard). `actual_launch` is passed only by main's real (non-dry) quick-program request, so a five-hour refusal arms the host's durable Manager recovery check before the program root is created; direct calls default to None and arm nothing.,
+#   comment=Before any write: the worker and the Conductor, each on its own backend — OpenCode's live catalog (+ installed agent), or the Claude host: a quick-opus55 worker (model, prompt, Max quota guard, seat cap) and an anthropic/* Conductor (level, composed Conductor prompt, Max quota guard).,
 # ]
-def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = False,
-                   actual_launch: dict | None = None) -> str:
+def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = False) -> str:
     """Admission of the worker and the Conductor before anything is written → the worker's backend. A Claude worker
     (quick-opus55-‹level›) is checked against the Claude host (oc_seat.validate_claude_quick); every other worker against
     OpenCode's live catalog and installed agents. An anthropic/* Conductor --model is a Claude Code Conductor on Max
     (oc_launch's Claude path; the switch OC_CLAUDE_BACKEND=opencode sends it to OpenCode, on the API, deliberately):
-    validate_claude_conductor checks it; any other Conductor model is checked against OpenCode's catalog. `actual_launch`
-    is passed by main only for a real (non-dry) quick-program request: a five-hour refusal then arms the host's durable
-    Manager recovery check before any program root exists. Direct calls leave it None and arm nothing. Raises
+    validate_claude_conductor checks it; any other Conductor model is checked against OpenCode's catalog. Raises
     SystemExit, with the Claude exit code on that side."""
     try:
         backend = oc_seat.seat_backend(worker, None)
         if backend == "claude":
-            oc_seat.validate_claude_quick(worker, dry_run=dry_run, actual_launch=actual_launch)
+            oc_seat.validate_claude_quick(worker, dry_run=dry_run)
         conductor_backend = oc_backend.backend_for(model)
         if conductor_backend == "claude":
-            validate_claude_conductor(model, variant, dry_run=dry_run, actual_launch=actual_launch)
+            validate_claude_conductor(model, variant, dry_run=dry_run)
     except oc_backend.SeatError as e:
         raise SystemExit(oc_backend.report(e)) from None
     if backend != "claude":
@@ -234,14 +231,11 @@ def check_runtimes(worker: str, model: str, variant: str, *, dry_run: bool = Fal
     return backend
 
 
-def validate_claude_conductor(model: str, variant: str, *, dry_run: bool = False,
-                              actual_launch: dict | None = None) -> dict:
+def validate_claude_conductor(model: str, variant: str, *, dry_run: bool = False) -> dict:
     """Admission of a Claude Code Conductor before a quick program writes anything: its model and level, the composed
     Conductor prompt (doctrine drift warns loudly, never refuses), a usable host and the Max quota guard (oc_launch
-    repeats every check before it reserves the row). A dry run prints what a real launch would refuse. `actual_launch`
-    is passed only by oc_quick.main for a real (non-dry) request: a five-hour refusal then arms the host's durable
-    Manager recovery check before any program root exists. Direct/read-only calls and a dry run leave it None and arm
-    nothing. → the launch choice."""
+    repeats every check before it reserves the row). A dry run prints what a real launch would refuse. → the launch
+    choice."""
     from claude_headless.seat_prompt import compose_conductor_prompt
     choice = oc_backend.claude_launch_choice(model=model, variant=variant)
     try:
@@ -249,9 +243,7 @@ def validate_claude_conductor(model: str, variant: str, *, dry_run: bool = False
     except ValueError as e:
         raise oc_backend.SeatError(f"❌ {e}") from None
     try:
-        context = None if dry_run else actual_launch
-        oc_backend.quota_guard(oc_claude.connect(), role="conductor",
-                               **({} if context is None else {"actual_launch": context}))
+        oc_backend.quota_guard(oc_claude.connect(), role="conductor")
     except oc_backend.SeatError as e:
         if not dry_run:
             raise
@@ -354,7 +346,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: validate required inline Purpose/Owed before writes; resolve maps and admit runtimes, then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager.,
+#   comment=`oc.sh quick`: validate required inline Purpose/Owed before writes; resolve maps and admit runtimes (Claude weekly quota and existing cap), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager.,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row."""
@@ -451,9 +443,7 @@ def main() -> int:
     parent = found["parent"]["uuid"]
     map_handles = found["maps"]
 
-    # Resolve all handles first: even quota admission can write a durable recovery check on a real launch.
-    check_runtimes(a.worker, a.model, a.variant, dry_run=a.dry_run,
-                   actual_launch=None if a.dry_run else {})
+    check_runtimes(a.worker, a.model, a.variant, dry_run=a.dry_run)
 
     day, now = today(), datetime.now().strftime("%Y-%m-%d %H:%M")
     print(RULE)

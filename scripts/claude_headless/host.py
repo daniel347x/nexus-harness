@@ -37,8 +37,7 @@ from .stdio_probe import probe as stdio_probe_check, PROBE_BUDGET_SECONDS as STD
 STATE_ROOT = Path.home() / '.local/state/opencode-companion/claude-headless'
 SOCKET_PATH = Path(f'/tmp/opencode/cc-{os.getuid()}/host.sock')
 # Stored-record state/dispatch overlays only (not the extra live-process fields).
-STATE_OVERLAY_KEYS = frozenset({'reconnect_policy', 'supervision_attention',
-                                'quota_recovery_check', 'last_synthetic_result'})
+STATE_OVERLAY_KEYS = frozenset({'reconnect_policy', 'supervision_attention', 'last_synthetic_result'})
 ROW_SLICE_MS = 20
 ROW_COMMIT_HEADROOM_MS = 10  # FULL-sync commits/checkpoints are part of the measured page, not free work.
 ROW_YIELD_TURNS = 8  # Let socket accept/read/dispatch/write finish before another projection slice.
@@ -2006,7 +2005,7 @@ class NativeSession:
 #   id=opc@ClaudeHost,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Independent native owner service with per-generation Workflowy readiness; adopts host.lock before reconstruction and publishes launch/bound receipts, then ordinary-endpoint factual readiness beside resumable forget, without semantic replay or independent process recovery.,
+#   comment=Independent native owner service with per-generation Workflowy readiness and restart/account-switch notice delivery; adopts host.lock before reconstruction and publishes launch/bound receipts, then ordinary-endpoint factual readiness beside resumable forget, without semantic replay or independent process recovery.,
 # ]
 class Host:
     # @beacon[
@@ -3613,10 +3612,9 @@ class Host:
                 'flagged': flagged, 'extra_roots': extra_roots}
 
     def attention_fields(self, sid, record):
-        """Current supervision and read-only five-hour notice metadata of the record in hand (a live session's own
-        record, or the stored one its caller read; never read again), never session settlement holds."""
-        return {'supervision_attention': self.supervisor.attention_for(sid) or None,
-                'quota_recovery_check': self.supervisor.quota_wake.for_record(record)}
+        """Current supervision metadata of the record in hand (a live session's own record, or the stored one its
+        caller read; never read again), never session settlement holds."""
+        return {'supervision_attention': self.supervisor.attention_for(sid) or None}
 
     # @beacon[
     #   id=opc@Host.input_hold,
@@ -3918,14 +3916,13 @@ class Host:
                           'mcp_status', 'mcp_reconnect',
                         'incidents', 'incident', 'resolve_incident', 'recoveries', 'resolve_recovery',
                          'release_input', 'clear_infrastructure_error', 'rows', 'rows_changed', 'row_witnesses', 'row_diagnostics',
-                            'quota_pause', 'quota_checks', 'quota_check_control', 'forget', 'reinstate',
+                            'quota_checks', 'quota_check_control', 'forget', 'reinstate',
                             'use_account', 'account_status', 'admit_account', 'release_account_admission'],
                     'account_admission': 1, 'default_account_switch': 1,
                     'workflowy_readiness': 1, 'workflowy_invocation': 1,
                     'forget': self.forget_health(),
                     # What this start found: cc- ID lists, each generation in one of them, read by the warm restart.
                     'warm': {key: list(ids) for key, ids in self.warm.items()},
-                    'five_hour_recovery_check': 1,
                     'row_schema': 1, 'rows_backfill': self.rows_health(),
                     'load': self.load_health(),
                     # `list` answers the last two weeks plus anything live or busy unless `all`/`window_days`.
@@ -3993,8 +3990,6 @@ class Host:
             return await self.forget(params)
         if method == 'reinstate':
             return self.reinstate(params)
-        if method == 'quota_pause':
-            return self.supervisor.quota_wake.arm(**params)
         if method == 'quota_checks':
             return self.store.records('quota_checks')
         if method == 'quota_check_control':

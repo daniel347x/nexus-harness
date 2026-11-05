@@ -109,7 +109,7 @@ def released(receipt: dict) -> bool:
 #   id=oc-claude@seat_phase,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=One host record (plus its pending recovery and last input's receipt) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset, the Manager recovery check when the host reports one, and the way back.,
+#   comment=One host record (plus its pending recovery and last input's receipt) → starting · running · recovering · done · attention · unknown with plain reasons; unknown ownership or durability is never done; a usage-limit halt (quota_halt) is attention with one line naming the reset and the way back, never an automatic continuation.,
 # ]
 def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | None = None,
                now: float | None = None) -> tuple[str, list[str]]:
@@ -174,34 +174,14 @@ def seat_phase(record: dict, *, recovery: dict | None = None, receipt: dict | No
 
 def quota_halt_text(record: dict, halt: dict) -> str:
     """The one line `wait`/`info`/`sessions` give a session halted for a usage-limit lockout (host quota_halt): the
-    reset, the host's Manager recovery check when the record carries `quota_recovery_check`, and the follow-up that
-    resumes it on a login with quota. A five_hour-family halt says no interrupted turn is replayed and the Manager
-    coordinates recovery; a weekly halt keeps the plain "nothing resumes it automatically"."""
+    reset and the follow-up that resumes it on a login with quota. Nothing resumes it automatically."""
     done = {"interrupting": "the host is ending its turn", "failed": "the host could not end its turn yet (see "
             "incidents)", "closing": "its turn ended; its process is closing", "closed": "its turn ended and its "
             "process closed"}.get(halt.get("status"), "its turn ended")
-    check = record.get("quota_recovery_check")
-    recovery_note = ""
-    if isinstance(check, dict) and check.get("status"):
-        status = str(check.get("status"))
-        due = check.get("due_at")
-        when = f" for {hhmm(due)}" if isinstance(due, (int, float)) else ""
-        if status == "delivery_problem":
-            failure = str(check.get("failure") or "").strip()
-            recovery_note = (" · ⚠️ the Manager's recovery check had a delivery problem"
-                             + (f": {failure[:160]}" if failure else ""))
-        elif status == "sent":
-            recovery_note = " · ⏰ the Manager's recovery check was sent"
-        else:
-            recovery_note = f" · ⏰ the Manager's recovery check is {status}{when}"
-    if str(halt.get("rate_limit_type") or "").startswith("five_hour"):
-        resume = "No interrupted turn is replayed; the Manager coordinates five-hour recovery."
-    else:
-        resume = "Nothing resumes it automatically."
     return (f"⛔ HALTED: Max usage limit reached ({halt.get('rate_limit_type') or '?'}, resets "
-            f"{hhmm(halt.get('resets_at'))}); {done}. {resume}{recovery_note} Once a login with quota is active, a "
-            f"follow-up (`oc.sh claude follow-up {record.get('execution_id')} --prompt \"…\" --no-wait`) continues "
-            "the same conversation as a new generation on that login")
+            f"{hhmm(halt.get('resets_at'))}); {done}. Nothing resumes it automatically. Once a login with "
+            f"quota is active, a follow-up (`oc.sh claude follow-up {record.get('execution_id')} --prompt \"…\" "
+            "--no-wait`) continues the same conversation as a new generation on that login")
 
 
 def recovery_text(recovery: dict | None, record: dict) -> str:
@@ -872,7 +852,7 @@ def _admission_after_gap(host, eid, method, attempt, *, previous_generation=None
 #   id=oc-claude@start,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Start under the seat/account quota admission; only exact pre-spawn ticket expiry may retry after UUID observation with a fresh check, while lost replies remain query-only. Announce fork/pipe warnings then observe readiness and one input, retaining Manager-fork and quota rules.,
+#   comment=Start under the seat/account weekly quota admission and existing cap; only exact pre-spawn ticket expiry may retry after UUID observation with a fresh check, while lost replies remain query-only. Announce fork/pipe warnings then observe readiness and one input, retaining Manager-fork and quota rules.,
 # ]
 def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, role: str, cwd: str,
           socket: str | None = None, program: str | None = None, parent: str | None = None, agent: str | None = None,
@@ -888,8 +868,7 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
     the host has registered it, before the first message is sent, so a later failure still leaves it on screen.
     `fork_from` (a base's cc- id) starts a FORK of that base: a new session holding its whole conversation, in the
     base's cwd and role, from its stored snapshot (system_prompt None = the base's; the host checks the rest). The
-    quota guard and the seat cap apply exactly as to any start; a real five-hour quota refusal is recorded with the
-    host's durable Manager recovery check (program/socket carried along) before the unchanged refusal is raised.
+    quota guard and the seat cap apply exactly as to any start.
     `fork_self_binding` (with fork_from = the caller's own Manager id) is its CC_CONTEXT_BINDING: the proof that a
     Manager forks itself from inside its own turn (oc_seat quick --fork-self); never logged or printed. `precheck`
     (called with the host inside the start lock, before the quota guard) is the caller's own admission check counted
@@ -929,7 +908,6 @@ def start(*, model: str, effort: str, system_prompt: str | None, prompt: str, ro
                 prechecked = True
             if enforce_quota:
                 quota_guard(host, role=role, settings=settings, out=out,
-                            actual_launch={"program": program, "socket_handle": socket},
                             **({'account': admission['account']} if admission else {}))
             return host.call("launch", native_uuid=sid, cwd=cwd, model=model, effort=effort,
                              system_prompt=system_prompt, role=role, agent=agent, program=program,
@@ -1667,8 +1645,7 @@ def main(argv: list[str] | None = None) -> int:
             busy = [r for r in rows if r.get("role") != "Manager" and seat_busy(r)]
             settings = load_settings()
             print(f"   busy Claude sessions (non-Manager): {len(busy)} · seat cap {settings['claude_max_seats']} · "
-                  f"refuse at five-hour ≥ {settings['claude_quota_five_hour']:.0%} or seven-day ≥ "
-                  f"{settings['claude_quota_seven_day']:.0%}")
+                  f"refuse at seven-day ≥ {settings['claude_quota_seven_day']:.0%}")
             for row in busy:
                 print(f"   {row.get('execution_id')} · {row.get('role')} · {row.get('socket') or '—'}")
             return EXIT_DONE

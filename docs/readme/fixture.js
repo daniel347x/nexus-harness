@@ -85,7 +85,7 @@
       segments:[{key:s.executionId+'#0',segment:0,kind:'fresh',label:'fresh',full:short,short,line:short,flags:[],notes:[],live}]}];
   }));
   const usage={schemaVersion:1,backend:'usage',now,status:'ready',refreshing:false,observedAt:now-40,ageSeconds:40,
-    claude:{ok:true,windows:[{label:'five-hour',kind:'session',percent:34,resets_at:now+10800},{label:'weekly',kind:'weekly_all',percent:52,resets_at:now+3*86400},{label:'Fable weekly',kind:'weekly_scoped',percent:23,resets_at:now+3*86400}]},
+    claude:{ok:true,windows:[{label:'weekly',kind:'weekly_all',percent:52,resets_at:now+3*86400},{label:'Fable weekly',kind:'weekly_scoped',percent:23,resets_at:now+3*86400}]},
     chatgpt:{ok:true,windows:[{label:'weekly',percent:39,resets_at:now+4*86400}],stale:false,observed_at:now-40,age_seconds:40}};
   const store=new Map([['pane_backend_v1','claude'],['pane_main_split_v1','28'],['pane_tool_split_v1','48'],['pane_sidebar_width','47'],
     ['pane_draft','Reader first sounds right. Keep the two audit results separate and let me know when both are complete.'],

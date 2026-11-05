@@ -417,7 +417,7 @@ print(json.dumps(paths))
                 'mtime_ns': p.stat().st_mtime_ns, 'mode': p.stat().st_mode & 0o777, 'sha256': digest(p)} for _, p, _ in self.targets() if p.exists()}
             state = self.host.call('state', execution_id=self.cc_key.removeprefix('claude:'))
             result['host_record'] = {k: v for k, v in state.items() if k not in (
-                'reconnect_policy', 'supervision_attention', 'quota_recovery_check', 'last_synthetic_result')}
+                'reconnect_policy', 'supervision_attention', 'last_synthetic_result')}
         else:
             result['sessions'] = {key: {'updated': oc_client.oc_session(key.split(':')[1])['time']['updated'],
                 'messages': len(oc_client.oc_messages(key.split(':')[1]))} for key in keys}

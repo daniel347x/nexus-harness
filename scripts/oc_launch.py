@@ -476,12 +476,13 @@ def opencode_conductor_metadata(*, program: str, n: int, quick: bool, target: fl
 #   role=run,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Seat either Conductor backend; before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints. The reading session closes before the create-and-ignite wait; the bind runs on fresh sessions (bind_row) and a failed one prints the one way to finish; a reservation whose Claude Conductor an earlier attempt created and ignited is adopted (bound, never a second). Registry/title/one-active/ignition rules stay unchanged.,
+#   comment=Seat either Conductor backend; Claude admission checks weekly quota and the existing cap. Before any birth write require/validate Purpose and Owed, then claim/star/write the first full seeded card best-effort with exact repair. Quick births belong to oc_quick; successful resume/self-resume binds stamp the local card; a resume/self-resume of a program sealed now (oc_seal_status.sealed_now, never the pointer's presence) refuses before any write, unknown warns; dry-run only prints. The reading session closes before the create-and-ignite wait; the bind runs on fresh sessions (bind_row) and a failed one prints the one way to finish; a reservation whose Claude Conductor an earlier attempt created and ignited is adopted (bound, never a second). Registry/title/one-active/ignition rules stay unchanged.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Reserve/adopt, verify, ignite and bind; validate/card only the unclaimed first full seeded birth,
     and stamp the local resume only after a successful resume/self-resume bind. A reservation whose Claude Conductor
-    an earlier attempt created and ignited is adopted: bound, nothing created or sent."""
+    an earlier attempt created and ignited is adopted: bound, nothing created or sent. Claude admission checks
+    weekly quota and the existing cap, including read-only dry-run reporting."""
     program = args.program
     core = ap_core(program)
     if not core:
@@ -629,8 +630,7 @@ async def run(args: argparse.Namespace) -> int:
                                                                   model_id=choice["model"], variant=choice["effort"])
                 try:
                     if earlier is None or earlier_problems:   # binding an earlier attempt's Conductor launches nothing
-                        oc_backend.quota_guard(host, role="conductor", records=list(records.values()),
-                                               actual_launch=None if args.dry_run else {"program": program})
+                        oc_backend.quota_guard(host, role="conductor", records=list(records.values()))
                 except oc_backend.SeatError as e:
                     if not args.dry_run:
                         raise

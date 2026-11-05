@@ -140,7 +140,7 @@ primary persona, open a fresh Manager. No manual setup or home-directory copy is
 | `bashOutputMaxChars:128000`, `MAX_MCP_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_FILE_READ_MAX_OUTPUT_TOKENS:"200000"`, `CLAUDE_CODE_MAX_OUTPUT_TOKENS:"128000"` | Settings profile, larger useful deliveries. Native 500K-character/transport/model ceilings remain; NEXUS's catalog metadata is a separate server prerequisite. | Remove/change values in profile for future fresh launches; use windows/artifacts, never pretend limits disappear. |
 | `API_TIMEOUT_MS`, `CLAUDE_STREAM_IDLE_TIMEOUT_MS`, `MCP_TIMEOUT`, `MCP_CONNECT_TIMEOUT_MS`, `CLAUDE_CODE_MCP_STARTUP_WAIT_MS`, `MCP_TOOL_TIMEOUT`, `CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT`, `BASH_DEFAULT_TIMEOUT_MS`, `BASH_MAX_TIMEOUT_MS`, `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS`, `CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS`, `CLAUDE_CODE_WEBFETCH_DEADLINE_MS`, `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS`, `CLAUDE_CODE_USER_DIALOG_TIMEOUT_MS` all `"3600000"`; `CLAUDE_CODE_GLOB_TIMEOUT_SECONDS:"3600"` | Profile env hour clocks. Native Bash background commands **do have their own timeout** (default1h/max2h on2.1.299); bounded `seat wait --max 540` exits2 and can be waited again. Host silence never kills/interrupts/resends. | Remove/change individual profile values for fresh launches; do not confuse native limits with host execution policy. |
 | `API_FORCE_IDLE_TIMEOUT:"0"`, `CLAUDE_ENABLE_BYTE_WATCHDOG:"0"`, `CLAUDE_ENABLE_STREAM_WATCHDOG:"1"`, `CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS:"0"` | Profile: separate body-idle/byte clocks off, parsed-event clock on, MCP auto-background off. **Bash** background stays on. | Remove/change individual profile values, retaining truthful deadline/output documentation. |
-| `CLAUDE_CODE_RETRY_WATCHDOG:"1"`, `CLAUDE_CODE_MAX_RETRIES:"15"`; positive `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` absent/stripped | Profile + validation/sanitization; unbounded native capacity waiting, not infinite retry of auth/malformed/unknown errors. A usage-limit lockout (a rejected five-hour/weekly window) is never waited out: the host ends that turn and halts the session (host doc, *Usage-limit lockout*); a five-hour halt also arms the one Manager recovery check (*Five-hour recovery check*), while weekly windows arm nothing. | Positive wait cap or watchdog off requires explicit ruling and validation/sanitization change, not an inherited variable. |
+| `CLAUDE_CODE_RETRY_WATCHDOG:"1"`, `CLAUDE_CODE_MAX_RETRIES:"15"`; positive `CLAUDE_CODE_RETRY_WATCHDOG_MAX_WAIT_MS` absent/stripped | Profile + validation/sanitization; unbounded native capacity waiting, not infinite retry of auth/malformed/unknown errors. A usage-limit lockout (a rejected weekly window) is never waited out: the host ends that turn and halts the session (host doc, *Usage-limit lockout*), with no scheduled wake. | Positive wait cap or watchdog off requires explicit ruling and validation/sanitization change, not an inherited variable. |
 | Native context qualification guard, shared role targets; silence threshold600s; one incident feed and one terminal recovery lineage | `context.py` + bound `claude_context_mcp.py`, `supervision.py`, `controls.py`; targets from `plugins/context-status.ts`. Exact tool-time occupancy UNKNOWN on2.1.299; every role reads the previous completed call (Dan's ruling D2, OpenCode parity), so seats are enabled. Silence is observation-only. | Silence threshold is operator configurable; changing context/financial/recovery/permission doctrine is a separate decision, not a cosmetic toggle. |
 
 **Applying launch changes:** a fresh Manager uses today's prompt and role policy:
@@ -287,7 +287,7 @@ effects, service state and status/recover commands. The refused request's empty 
 that the old host was never signalled or replaced.
 
 Check any enrolled account's room without selecting it: `oc.sh usage --account ‹label› --json`
-(for example, `third`). This resolves the actual enrolled login, reads its own five-hour/weekly/model-specific
+(for example, `third`). This resolves the actual enrolled login, reads its own weekly/model-specific
 quota and labels it; no ChatGPT/Codex read or renewal is made. Unknown room stays unknown.
 
 For a deliberate full restart, keep the affected program/current-Conductor and in-flight/wait list in its
@@ -326,12 +326,12 @@ or operation dumps. Full evidence stays in the local operation record, available
 optional, not a recovery dependency. Scheduled/pending is not delivered; ACK is
 transport delivery, never program success. The Manager reconciles actual work through current
 Conductors on either backend, re-arms only wanted obligations and respects unrelated human HALTs.
-No leaf, original turn or uncertain mutation is automatically replayed. Five-hour reset+300s
-episodes remain separate with their exact defer/cancel controls.
+No leaf, original turn or uncertain mutation is automatically replayed. Notice episodes retain their
+exact defer/cancel controls.
 
 The next queued restart/switch loads the updated code in its fresh restart job and replacement host;
 default-only selection needs the installation restart above. An already-running host keeps its loaded notice code until its
-next normal restart, including five-hour and legacy switch notices. Previously retained/admitted notice
+next normal restart, including legacy switch notices. Previously retained/admitted notice
 bytes are not rewritten or replayed by this cap.
 
 #### Login folder is not cwd
@@ -938,7 +938,7 @@ arbitrary detached/external work. Do not widen it without qualification.
 | Explicit `close_input` | Shared settlement predicate under the Send gate; journaled `end_session` on channels or EOF on pipes. | Ended, reconnects on Send; input_close_queued alone is not exit proof. |
 | Guarded host restart | Explicit operator quiescence; shared predicate, optionally authorized idle EOFs, all owner/witness checks, one witness-checked host SIGTERM/start. | Stopped conversations reconnect lazily on Send. Script is not a global concurrent-use maintenance lock. |
 | Warm host restart, after installation | Host-only SIGTERM, writer drain, replacement and adoption from committed offsets. Channel generations keep native PID/UUID/generation/account/binding; pipes are interrupted, never adopted. | Adopted work carries on; required callers wait. No Manager end-turn requirement, continue or notice turn. Pipe recovery waits for proved exit. |
-| Usage-limit lockout (five-hour or weekly window rejected, overage refused) | The host ends the turn sleeping in its 429 retry with its own authorized interrupt (`cancel_queued`: queued messages are cancelled, their texts stay in the receipts), records `quota_halt` and one `quota_halt` incident for Dan, schedules no blind session continuation, and closes the process (old login) once it is provably idle. A five-hour halt also arms one independent host-level Manager recovery check at the structured reset + 5 min (host doc, *Five-hour recovery check*); weekly windows arm nothing. | Manual Send/account switching and `oc_seat resume` remain available. For a five-hour window the current Manager receives one labelled automated notice due at reset + 5 min, carrying [ap:T1TNT3] and Dan's standing quota-only recovery authorization [ap:TEUN9Y]. The host reconnects that Manager if needed; the Manager coordinates Conductors and workers, never the timer independently. Generic Manager crash, interrupt and restart continuation stays banned. |
+| Usage-limit lockout (weekly window rejected, overage refused) | The host ends the turn sleeping in its 429 retry with its own authorized interrupt (`cancel_queued`: queued messages are cancelled, their texts stay in the receipts), records `quota_halt` and one `quota_halt` incident for Dan, schedules no session continuation, and closes the process (old login) once it is provably idle. | Manual Send/account switching and `oc_seat resume` remain available. Nothing resumes by itself. Generic Manager crash, interrupt and restart continuation stays banned. |
 | Host loss while a channel owner lives | Every new host attempts adoption, whether departure was planned or a crash. | Same process and turn if adoptable; otherwise uncertain, no second writer. An undecodable row stays untouched and omitted, named in health/escalation; exact lookup raises. A good host can adopt once the row is repaired, or `kill <exact pid>` ends the child; readable records take the orphan recheck's ended path. |
 | Host loss while a pipe owner lives | Pipes cannot be reattached; inherited UUID lock/PID witness may survive. Raw gaps and incomplete receipts remain uncertain. | Ownership unknown until proved exit and free lock; eligible workers then recover, but a Manager waits for deliberate Send. |
 | Host loss with owners gone | Reconstruct exited records; retain raw reconciliation gaps and recovery lineage. | Idle conversations reconnect on Send. Eligible unfinished-input crash recovery is separate, uses one new generic continue, never the original text. |
@@ -948,21 +948,6 @@ arbitrary detached/external work. Do not widen it without qualification.
 | Workflowy daemon restart | Native MCP can disconnect/retry; active remote mutations can have unknown effects. | Reconnection/tool availability is not proof a prior write did not happen; inspect before repeating. |
 | Native binary change | Existing processes keep their binary; the next generation triggers a credential-free identity-based stdio check, with no version pin or human step. | Pass selects channels; failure warns and uses pipes, never refuses launch. Existing channel generations remain adoptable. Collection still uses each process's separate capability proof. |
 | Two programs / alternate state roots | Canonical host root + inherited UUID flock protect supported entry points. | Manual native resume/another state root is outside that namespace: never use it to bypass ownership guards. |
-
-**The five-hour recovery check is addressed to the current Manager, not Dan.** It arrives after the
-structured reset + 5 min as an ordinary user line beginning `AUTOMATED FIVE-HOUR RECOVERY CHECK — not a
-new message from Dan.` — exactly once per five-hour episode, coalescing every session that hit the same
-reset, and only for five-hour windows. Read the on-demand page it carries, **[ap:T1TNT3]**, then and not at
-startup: inspect each affected program's *current* registry and ConductorState plus newer rulings, steer
-each current quota-paused Conductor once to reconcile every in-flight assignment, recover Manager-direct
-unfinished seats the same way, re-arm waits, and report what resumed and what still needs Dan. The notice is
-a request to inspect current work: it replays no interrupted turn, grants no new cast, model or authority,
-and lifts no unrelated human HALT. The pending alarm is delivery bookkeeping, not session work: it never marks
-a session busy or blocks close, collection or the guarded restart. Once delivered, the Manager's new turn has
-the ordinary busy/settlement rules; a lost Send reply is reconciled by
-the notice's one durable message UUID, never sent twice. A real five-hour pause at the 95% launch guard arms
-it too; preflight, dry runs and read-only usage checks do not. A weekly window, a Manager crash, an interrupt
-and a host restart still get no automatic continuation.
 
 **After reboot/host loss:** save the draft; try normal pane observation. For a recorded stopped
 restart/switch, use `claude_restart.sh --operations`, `--status ID`, then `--recover ID` first.
