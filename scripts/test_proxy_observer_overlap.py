@@ -91,6 +91,16 @@ def test_closed_successor_only_native_step_is_not_lost_to_predecessors_later_eof
     try:
         wait_for(lambda: read_snapshot(old).get("native_checkpoint", {}).get("files"))
         assert read_snapshot(old)["native_checkpoint"]["files"][0]["seq"] == 1
+        # Freeze A's foreign read at the pre-B union, then let its native tail
+        # and durable EOF advance. Birth publication/live visibility would now
+        # let A discover B and retain/rescue its witnesses, masking this separate
+        # birth-cursor regression. The barrier models A-sync -> B-birth/relay ->
+        # A-tail/persist, not a source that already knows B's obligation.
+        discovery_frozen = threading.Event()
+        def freeze_old_discovery():
+            discovery_frozen.set()
+        monkeypatch.setattr(old, "_sync_epochs", freeze_old_discovery)
+        assert discovery_frozen.wait(5)
         # Birth freezes the old seq-1 checkpoint inode before B serves.
         new = ObservationStore(tmp_path / "state")
         original_load = new._load
@@ -108,8 +118,8 @@ def test_closed_successor_only_native_step_is_not_lost_to_predecessors_later_eof
         native_file(old, epoch, generation, [{**fact, "observation_seq": n} for n, fact in enumerate(facts, 2)], append=True)
         wait_for(lambda: read_snapshot(old).get("native_checkpoint", {}).get("files", [{}])[0].get("seq") == 5)
         assert read_snapshot(old)["native_checkpoint"]["events"] == [], "A correctly has no need for B's closed step"
-        # Retire A before B loads: otherwise A's next tick can discover B's row
-        # and republish its still-in-memory witnesses, masking a broken birth seed.
+        # Retire A before B loads, still at its pre-B discovery frontier: no
+        # surviving predecessor can republish/rescue B's closed witnesses.
         old.finish()
         assert not old.worker.is_alive()
         release.set()
