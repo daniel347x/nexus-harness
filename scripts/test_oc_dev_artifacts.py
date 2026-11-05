@@ -1,12 +1,15 @@
 """Only private listed roots and the seal fake: no live paths, Workflowy or Library."""
+import json
+import re
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 import oc_dev_artifacts as dev
 import oc_seal
-from test_oc_seal import CORE, env, index, reply  # shared isolated seal daemon/runner
+from test_oc_seal import CORE, env, index, reply, root_note  # shared isolated seal daemon/runner
 
 
 def lab(tmp_path, name="lab"):
@@ -238,3 +241,288 @@ def test_parent_release_never_overrides_listed_child_handoff(env, tmp_path, caps
     result = reply(capsys)
     assert [p["status"] for p in result["development_artifacts"]["paths"]] == ["kept", "handed_on"]
     assert child.exists()
+
+
+@pytest.fixture
+def clone(repo, tmp_path):
+    root = lab(tmp_path)
+    path = root / "clone"
+    git(root, "clone", str(repo), str(path))
+    git(path, "config", "user.email", "test@example.invalid")
+    git(path, "config", "user.name", "Test")
+    return path
+
+
+def evidence(path, **changes):
+    return {"roots": [dev.path_key(path.parent)], "shared": [], "live": [], "mapped": set(),
+            "checked": {dev.path_key(path)}, **changes}
+
+
+@pytest.mark.parametrize("container", [False, True])
+def test_qualifying_clone_removed_or_previewed_without_requiring_upstream(clone, container):
+    git(clone, "branch", "--unset-upstream")
+    git(clone, "branch", "another-local-branch")
+    target = clone.parent if container else clone
+    before = (clone / ".git/index").read_bytes(), (clone / ".git/index").stat().st_mtime_ns
+    clones = []
+    assert dev.remove_root(str(target), dry_run=True, evidence=evidence(clone), clones=clones)[0] == "would_remove"
+    assert clones[0]["status"] == "would_remove"
+    assert ((clone / ".git/index").read_bytes(), (clone / ".git/index").stat().st_mtime_ns) == before
+    clones = []
+    result = dev.remove_root(str(target), evidence=evidence(clone), clones=clones)
+    assert result[0] == "removed", result
+    assert clones[0]["status"] == "removed" and not target.exists()
+
+
+@pytest.mark.parametrize("condition,reason", [
+    ("unlisted", "outside this program"), ("no_evidence", "not established"),
+    ("unknown", "not established"), ("shared", "shared with unsealed"),
+    ("shared_parent", "shared with unsealed"), ("live", "live session"),
+    ("live_child", "live session"), ("primary_container", "directly under __repos"),
+    ("map", "named by a Project Map"), ("worktrees", "registered worktrees"),
+    ("modified", "dirty clone"), ("staged", "dirty clone"), ("untracked", "dirty clone"),
+    ("stash", "has a stash"), ("branch", "not on any remote"),
+    ("detached", "not on any remote"), ("reflog", "not on any remote"),
+    ("new_clone", "appeared after"),
+])
+def test_each_failed_clone_condition_keeps_entire_root(clone, tmp_path, monkeypatch, condition, reason):
+    proof = evidence(clone)
+    if condition == "unlisted":
+        proof["roots"] = [dev.path_key(tmp_path / "other")]
+    elif condition == "no_evidence":
+        proof = None
+    elif condition == "unknown":
+        proof["error"] = "program lists unavailable"
+    elif condition in ("shared", "shared_parent"):
+        proof["shared"] = [(dev.path_key(clone if condition == "shared" else clone.parent), "[ap:OTHER1]")]
+    elif condition in ("live", "live_child"):
+        proof["live"] = [(dev.path_key(clone if condition == "live" else clone / "src"), "ses_live")]
+    elif condition == "primary_container":
+        monkeypatch.setattr(dev, "REPOS_ROOT", clone.parent)
+    elif condition == "map":
+        proof["mapped"] = {dev.path_key(clone)}
+    elif condition == "worktrees":
+        git(clone, "worktree", "add", "--detach", str(tmp_path / "linked"))
+    elif condition in ("modified", "staged", "untracked"):
+        (clone / ("new-file" if condition == "untracked" else "source")).write_text("unfinished")
+        if condition == "staged":
+            git(clone, "add", "source")
+    elif condition == "stash":
+        # Private fixture ref/reflog, not git stash: workers never touch the shared stash stack.
+        git(clone, "update-ref", "--create-reflog", "-m", "fixture stash", "refs/stash", "HEAD")
+    elif condition in ("branch", "detached", "reflog"):
+        git(clone, "checkout", "--detach" if condition == "detached" else "-b", *([] if condition == "detached" else ["unpublished"]))
+        git(clone, "commit", "--allow-empty", "-m", "local-only")
+        if condition == "branch":
+            git(clone, "checkout", "main")
+        elif condition == "reflog":
+            git(clone, "reset", "--hard", "origin/main")
+    elif condition == "new_clone":
+        proof["checked"] = set()
+    clones = []
+    status, detail = dev.remove_root(str(clone.parent), evidence=proof, clones=clones)
+    assert status == "failed" and reason in detail
+    assert clone.exists() and (clone.parent / "receipt.txt").exists()
+    assert clones[0]["path"] == str(clone) and clones[0]["status"] == "kept"
+    assert reason in clones[0]["detail"]
+
+
+def test_every_clone_is_accounted_even_when_one_prevents_parent_removal(clone):
+    second = clone.parent / "second"
+    git(clone.parent, "clone", str(clone), str(second))
+    (clone / "unfinished").write_text("not committed")
+    proof = evidence(clone, checked={dev.path_key(clone), dev.path_key(second)})
+    clones = []
+    assert dev.remove_root(str(clone.parent), evidence=proof, clones=clones)[0] == "failed"
+    assert {r["path"] for r in clones} == {str(clone), str(second)}
+    assert all(r["status"] == "kept" and "enclosing root kept" in r["detail"] for r in clones)
+
+
+@pytest.fixture
+def clone_env(env, monkeypatch):
+    """Exercise actual evidence loading against the seal fake; never real Workflowy/hosts/Library."""
+    import oc_seal_status
+    monkeypatch.setattr(oc_seal_status, "known_cores", lambda: set(env.state.get("known", [])))
+    monkeypatch.setattr(dev, "live_directories", lambda: env.state.get("live", []))
+    original = env.wf.call
+    calls = []
+
+    async def call(family, verb, params):
+        calls.append((family, verb, params))
+        if (family, verb) == ("anchor", "dock.list"):
+            assert params == {"detail": "full", "favorites_only": False, "include_local": True, "include_archives": True}
+            return json.dumps({"success": True, "docks": [
+                {"name": h + " " + n["name"], "description": n["note"]} for h, n in env.wf.nodes.items()
+                if n["parent"] is None and not n["archived"]]})
+        if (family, verb) == ("system", "config.get"):
+            if env.state.get("evidence_error"):
+                raise RuntimeError(env.state["evidence_error"])
+            return json.dumps({"project_maps_location": "[ap:MAPS00]"})
+        if (family, verb) == ("node", "search"):
+            assert params["root_handle"] == "[ap:MAPS00]" and params["include_completed"]
+            count = int(bool(re.search(params["query"], env.state.get("map_text", ""),
+                                       0 if params["case_sensitive"] else re.I)))
+            return f"Pagination: offset=0; returned_matches={count}; has_more=false; next_offset=null."
+        return await original(family, verb, params)
+
+    monkeypatch.setattr(env.wf, "call", call)
+    return SimpleNamespace(**vars(env), calls=calls)
+
+
+@pytest.mark.parametrize("via", ["manager", "app:phone", "app:desktop"])
+def test_seal_removes_qualifying_clone_and_accounts_for_it(clone_env, clone, capsys, via):
+    register(clone_env, f"{clone.parent} · clone lab · at seal")
+    args = oc_seal.parser().parse_args([CORE, "--via", via, "--authority", "Dan: seal it", "--json"])
+    assert clone_env.guarded(args) == 0
+    result = reply(capsys)
+    row = result["development_artifacts"]["paths"][0]
+    assert row["status"] == "removed" and row["clones"][0]["status"] == "removed"
+    assert not clone.exists()
+    assert f"Clone `{clone}` · removed" in clone_env.wf.nodes[result["seal"]]["note"]
+
+
+@pytest.mark.parametrize("claim", ["exact", "parent", "alias"])
+@pytest.mark.parametrize("sealed", [False, True])
+def test_other_program_claims_are_read_not_inferred_from_release(clone_env, clone, tmp_path, capsys, claim, sealed):
+    import oc_seal_ledger
+    other = clone_env.wf.add("[ap:OTHER1]", "Other program", root_note())
+    path = clone if claim != "parent" else clone.parent
+    if claim == "alias":
+        path = tmp_path / "alias"
+        path.symlink_to(clone, target_is_directory=True)
+    clone_env.wf.add("[ap:OTHDEV]", dev.LIST_NAME, f"{path} · another lab · released", parent=other)
+    if sealed:
+        oc_seal_ledger.append("OTHER1", 1, "[ap:OTHSEA]", "oc_seal")
+    register(clone_env, f"{clone.parent} · lab · at seal")
+    assert clone_env.run() == 0
+    result = reply(capsys)
+    row = result["development_artifacts"]["paths"][0]
+    assert row["status"] == ("removed" if sealed else "failed")
+    assert clone.exists() is not sealed
+    if not sealed:
+        assert "OTHER1" in row["clones"][0]["detail"]
+        assert "state: sealed" in clone_env.wf.nodes[result["seal"]]["note"]
+
+
+def test_archived_unsealed_claim_found_through_library(clone_env, clone, capsys):
+    other = clone_env.wf.add("[ap:OTHER1]", "Archived program", root_note(), archived=True)
+    clone_env.wf.add("[ap:OTHDEV]", dev.LIST_NAME, str(clone), parent=other, archived=True)
+    clone_env.state["known"] = {"OTHER1"}
+    register(clone_env, str(clone.parent))
+    assert clone_env.run() == 0
+    row = reply(capsys)["development_artifacts"]["paths"][0]
+    assert row["status"] == "failed" and "OTHER1" in row["clones"][0]["detail"] and clone.exists()
+
+
+@pytest.mark.parametrize("condition", ["live", "map", "unavailable"])
+def test_external_clone_condition_keeps_then_repeat_seal_retries(clone_env, clone, capsys, condition):
+    register(clone_env, str(clone.parent))
+    if condition == "live":
+        clone_env.state["live"] = [(dev.path_key(clone / "src"), "cc-live")]
+    elif condition == "map":
+        clone_env.state["map_text"] = f"Repository: `{clone}`"
+    else:
+        clone_env.state["evidence_error"] = "Project Maps unreadable"
+    assert clone_env.run() == 0
+    first = reply(capsys)
+    row = first["development_artifacts"]["paths"][0]
+    assert row["status"] == "failed" and row["clones"][0]["status"] == "kept" and clone.exists()
+    assert f"Clone `{clone}` · kept" in clone_env.wf.nodes[first["seal"]]["note"]
+    clone_env.state.update(live=[], map_text="", evidence_error=None)
+    assert clone_env.run() == 0
+    second = reply(capsys)
+    assert second["result"] == "already_sealed" and second["seal"] == first["seal"]
+    assert second["development_artifacts"]["paths"][0]["clones"][0]["status"] == "removed"
+    assert not clone.exists() and "capture" not in second["writes"]
+
+
+def test_clone_dry_run_and_retained_clone_accounts(clone_env, clone, capsys):
+    listed = register(clone_env, str(clone.parent))
+    args = oc_seal.parser().parse_args([CORE, "--via", "manager", "--authority", "Dan: seal it", "--json", "--dry-run"])
+    assert clone_env.guarded(args) == 0
+    result = reply(capsys)
+    assert result["development_artifacts"]["paths"][0]["clones"][0]["status"] == "would_remove"
+    assert not clone_env.wf.writes and clone.exists()
+    clone_env.wf.nodes[listed]["note"] = f"{clone.parent} · lab · after review"
+    assert clone_env.run() == 0
+    result = reply(capsys)
+    assert result["development_artifacts"]["paths"][0]["clones"][0]["status"] == "kept"
+    assert f"Clone `{clone}` · kept" in clone_env.wf.nodes[result["seal"]]["note"]
+
+
+def test_live_directories_reads_current_runners_and_all_claude_pages(monkeypatch, tmp_path):
+    import oc_client
+    import oc_claude
+    monkeypatch.setattr(oc_client, "oc_sessions", lambda: [
+        {"id": "ses_live", "directory": str(tmp_path / "oc")},
+        {"id": "ses_idle", "directory": str(tmp_path / "historical")}])
+    monkeypatch.setattr(oc_client, "oc_status", lambda: (True, {"ses_live": "busy"}))
+    calls = []
+
+    def call(method, **params):
+        calls.append(params)
+        assert method == "list" and params["all"] and params["summary"] and params["wait"] is False
+        if params["cursor"] is None:
+            return {"records": [{"execution_id": "cc-gone", "owner": "gone", "state": "exited"}],
+                    "has_more": True, "cursor": "next"}
+        return {"records": [{"execution_id": "cc-live", "owner": "host", "state": "ready",
+                             "cwd": str(tmp_path / "claude")},
+                            {"execution_id": "cc-recovery", "owner": "gone", "state": "exited",
+                             "pending_recovery": {"scheduled": True}, "cwd": str(tmp_path / "recovery")}],
+                "has_more": False, "cursor": None}
+
+    monkeypatch.setattr(oc_claude, "connect", lambda **kw: SimpleNamespace(call=call))
+    assert dev.live_directories() == [(dev.path_key(tmp_path / "oc"), "ses_live"),
+                                      (dev.path_key(tmp_path / "claude"), "cc-live"),
+                                      (dev.path_key(tmp_path / "recovery"), "cc-recovery")]
+    assert len(calls) == 2
+
+
+def test_live_directory_inventory_failure_is_not_empty(monkeypatch):
+    import oc_client
+    monkeypatch.setattr(oc_client, "oc_sessions", lambda: [])
+    monkeypatch.setattr(oc_client, "oc_status", lambda: (False, {}))
+    with pytest.raises(ValueError, match="unavailable"):
+        dev.live_directories()
+
+
+@pytest.mark.parametrize("form", ["windows", "windows_upper", "trailing_slash", "subpath", "similar_name"])
+def test_project_map_paths_are_exact_and_accept_windows_spellings(clone_env, clone, capsys, form):
+    value = str(clone)
+    if form.startswith("windows"):
+        value = value[5].upper() + ":\\" + value[7:].replace("/", "\\")
+        if form == "windows_upper":
+            value = value.upper()
+    elif form == "trailing_slash":
+        value += "/"
+    elif form == "subpath":
+        value += "/source"
+    else:
+        value += "-another"
+    clone_env.state["map_text"] = f"Repository: `{value}`"
+    register(clone_env, str(clone.parent))
+    assert clone_env.run() == 0
+    row = reply(capsys)["development_artifacts"]["paths"][0]
+    protected = form not in ("subpath", "similar_name")
+    assert row["clones"][0]["status"] == ("kept" if protected else "removed")
+    assert clone.exists() is protected
+
+
+def test_completed_other_program_artifact_list_still_claims_clone(clone_env, clone, capsys, monkeypatch):
+    other = clone_env.wf.add("[ap:OTHER1]", "Other program", root_note())
+    clone_env.wf.add("[ap:OTHDEV]", dev.LIST_NAME, str(clone), parent=other)
+    original = clone_env.wf.call
+
+    async def call(family, verb, params):
+        text = await original(family, verb, params)
+        if (family, verb) == ("node", "scry") and params["root_handle"] == other:
+            value = json.loads(text)
+            value["children"][0]["completed"] = True
+            return json.dumps(value)
+        return text
+
+    monkeypatch.setattr(clone_env.wf, "call", call)
+    register(clone_env, str(clone.parent))
+    assert clone_env.run() == 0
+    row = reply(capsys)["development_artifacts"]["paths"][0]
+    assert row["clones"][0]["status"] == "kept" and "OTHER1" in row["clones"][0]["detail"]

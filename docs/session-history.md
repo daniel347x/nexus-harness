@@ -265,14 +265,25 @@ A line marked `handed on to …` stays and names the receiving program.
 No list is reported as **unaccounted**, never reconstructed from filenames or age.
 
 Each seal reply also carries `development_artifacts: {status, list, paths,
-dry_run}`; each path has `path`, `need`, `release`, `status` and `detail`. Outcomes
+dry_run}`; each path has `path`, `need`, `release`, `status` and `detail`, plus
+`clones: [{path, status, detail}]` when it contains standalone clones. Outcomes
 are `removed`, `already_gone`, `handed_on`, `kept`, `failed` (or `would_remove`
 in a dry run). The command prints each outcome and appends the list's account
 to the seal note, preserving earlier accounts. Clean merged worktrees use
 `git worktree remove`, never `--force`; dirty or unmerged ones stay. Primary
-checkouts, repository containers, homes, filesystem roots and the top-level
-temp/cache directories themselves never go; symlinks are never followed out of
-a listed root. Cleanup failures warn and never undo a seal; sealing an already
+checkouts (directly under `__repos`, named by a Project Map, or with registered
+worktrees), repository containers, homes, filesystem roots and the top-level
+temp/cache directories themselves never go. A standalone clone inside a released
+listed root is removed only when no other unsealed program's artifact list claims
+it or an enclosing folder, no live session has a working directory inside it,
+its tree is clean (including staged and untracked files), it has no stash, and
+every local branch, HEAD and reflog commit is contained in remote-tracking refs.
+No upstream is required; remote ancestry is read locally, without fetches.
+Other-program claims include archived program records; current OpenCode runners
+and live/busy Claude owners supply session directories. Unavailable evidence
+keeps the clone with a reason. Each removed or kept clone is recorded in the
+seal account. Symlinks are never followed out of a listed root.
+Cleanup failures warn and never undo a seal; sealing an already
 sealed program retries cleanup through the same hook. Unseal does no cleanup.
 
 **Refusal classes:** `running` (nothing written) · `unreadable` (root in no

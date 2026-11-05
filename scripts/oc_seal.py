@@ -46,8 +46,9 @@ JSON reply (seal and reopen; schema 1):
           finished = an existing seal completed (missing pointer and/or index line added) · already_sealed =
           the seal was complete (cleanup still runs) · already_open = nothing to unseal · reopened = Unseal done ·
           refused = see refusal.
-  A seal reply also carries development_artifacts: {status, list, paths: [{path, need, release, status, detail}],
-           dry_run}; cleanup failures warn without undoing the seal. Already sealed retries cleanup too.
+  A seal reply also carries development_artifacts: {status, list, paths: [{path, need, release, status, detail,
+           clones?: [{path, status, detail}]}], dry_run}; cleanup failures warn without undoing the seal.
+  Already sealed retries cleanup too.
   writes, in the order they landed: capture (under the root) · capture_dock · note_edit · pointer · index ·
           archive_child · board · star · development_artifacts_account.
 JSON reply (--unsealed; schema 1): {"schema": 1, "action": "list", "ok": true, "as_of": epoch s, "programs": [status
@@ -460,14 +461,14 @@ async def read_node(wf, handle: str) -> dict:
     return {"error": None, "detail": None, "archived": archived, "name": name, "note": note}
 
 
-async def root_children(wf, core: str) -> list[dict]:
-    """The root's direct children with their notes: one cache-only node.scry depth 1 (archived roots too)."""
+async def root_children(wf, core: str, *, include_completed=False) -> list[dict]:
+    """Direct children and notes, archived roots too; cleanup also reads completed artifact lists."""
     txt = await wf.call("node", "scry", {"root_handle": f"[ap:{core}]", "depth": 1, "size_limit": 2 ** 63 - 1,
                                          "allow_anchor_dock": True})
     j = note_json(txt)
     if not j or j.get("error") or j.get("success") is False or not isinstance(j.get("root"), dict):
         raise RuntimeError(f"child read of [ap:{core}] failed: {str(txt)[:200]}")
-    return [c for c in (j.get("children") or []) if isinstance(c, dict) and not c.get("completed")]
+    return [c for c in (j.get("children") or []) if isinstance(c, dict) and (include_completed or not c.get("completed"))]
 
 
 async def dock_children(wf, dock: str) -> list[dict]:
