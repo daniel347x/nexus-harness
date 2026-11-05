@@ -13,8 +13,7 @@ import pytest
 import oc_usage as usage
 
 NOW = 1792909000.0
-PAYLOAD = {"five_hour": {"utilization": 12, "resets_at": NOW + 18000},
-           "seven_day": {"utilization": 70, "resets_at": NOW + 86400}}
+PAYLOAD = {"seven_day": {"utilization": 12, "resets_at": NOW + 86400}}
 BANKED = {"cedar_ember": {"eligible": False, "ineligible_reason": "no_grant", "grants": []}}
 
 
