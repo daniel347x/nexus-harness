@@ -110,7 +110,7 @@ def runtime_path():
     return None
 
 
-def walk_files(paths, *, accept=None, exclude=None):
+def walk_files(paths, *, accept=None, exclude=None, child_bytes=None):
     """Iterative lstat/scandir walk; no symlink roots, files or directories followed.
 
     Return observed totals, existence and failures. A vanished target contributes
@@ -122,6 +122,13 @@ def walk_files(paths, *, accept=None, exclude=None):
         path = Path(stack.pop())
         if exclude and exclude(path):
             continue
+        child = None
+        if child_bytes is not None:
+            root, tally = child_bytes
+            relative = path.relative_to(root).parts
+            if relative:
+                child = relative[0]
+                tally.setdefault(child, 0)
         try:
             info = path.lstat()
             if stat.S_ISLNK(info.st_mode):
@@ -135,6 +142,8 @@ def walk_files(paths, *, accept=None, exclude=None):
             elif stat.S_ISREG(info.st_mode) and (accept is None or accept(path)):
                 observed = True
                 total += info.st_size
+                if child is not None:
+                    tally[child] += info.st_size
                 files += 1
                 newest = info.st_mtime if newest is None else max(newest, info.st_mtime)
         except FileNotFoundError:
@@ -485,9 +494,9 @@ def measure_watch(settings, runtime, owners):
     history, measure_dir = Path(settings.archive_path), Path(settings.measure_dir)
     entries, covered = [], set()
 
-    def add(name, owner, paths, *, descriptions=None, accept=None, exclude=None, **extra):
+    def add(name, owner, paths, *, descriptions=None, accept=None, exclude=None, child_bytes=None, **extra):
         row = {'name': name, 'owner': owner, 'paths': descriptions or [str(p) for p in paths],
-               **walk_files(paths, accept=accept, exclude=exclude), **extra}
+               **walk_files(paths, accept=accept, exclude=exclude, child_bytes=child_bytes), **extra}
         entries.append(row)
         covered.update(Path(p) for p in paths)
         return row
@@ -533,19 +542,19 @@ def measure_watch(settings, runtime, owners):
     # proxy/stream_observation.py: usage_dir default, not a second usage writer.
     add('openai_usage_log', 'proxy.stream_observation usage_dir default', [state / 'openai-usage.jsonl'])
     add('measure_results', 'oc_archive.write_result', [measure_dir])
-    excluded = tuple(covered)
-    is_covered = lambda p: any(p == root or root in p.parents for root in excluded)
+    # Lexical containment is enough for a no-follow walk. Do not construct every
+    # path's ancestors once per excluded root (or rescan for largest children).
+    excluded = {os.path.abspath(p) for p in covered}
+    prefixes = tuple(root.rstrip(os.sep) + os.sep for root in excluded)
+    def is_covered(path):
+        value = os.path.abspath(path)
+        return value in excluded or value.startswith(prefixes)
+    uncovered = {}
     row = add('companion_state_other', 'existing companion state owners', [state],
-              descriptions=[str(state) + ' minus watch rows 1–15 paths inside it'], exclude=is_covered)
-    uncovered = []
-    try:
-        for path in selected_paths(state, lambda n: True, nofollow=True):
-            values = walk_files([path], exclude=is_covered)
-            if values['bytes'] is not None and not is_covered(path):
-                uncovered.append({'name': path.name, 'bytes': values['bytes']})
-    except SourceError:
-        pass  # The primary walk already reports this failure.
-    row['largest_uncovered'] = sorted(uncovered, key=lambda v: (-v['bytes'], v['name']))[:3]
+              descriptions=[str(state) + ' minus watch rows 1–15 paths inside it'],
+              exclude=is_covered, child_bytes=(state, uncovered))
+    row['largest_uncovered'] = [{'name': name, 'bytes': size}
+        for name, size in sorted(uncovered.items(), key=lambda v: (-v[1], v[0]))[:3]]
     runtime_row('daemon_invocations', 'NEXUS invocation records', 'cartographer_jobs/.invocations')
     runtime_row('daemon_generic_jobs', 'NEXUS generic jobs', 'cartographer_jobs/.generic-jobs')
     env_root = home / '.claude/session-env'
@@ -620,7 +629,6 @@ def require_columns(con, table, needed):
 
 def host_records(con):
     require_columns(con, 'sessions', ('sid', 'record'))
-    result = []
     for sid, text in con.execute('SELECT sid, record FROM sessions'):
         try:
             record = json.loads(text)
@@ -628,8 +636,7 @@ def host_records(con):
             raise SourceError('malformed', 'Undecodable host session record: ' + str(error)) from error
         if not isinstance(record, dict):
             raise SourceError('unexpected_format', 'Host session record is not an object')
-        result.append((sid, record))
-    return result
+        yield sid, record
 
 
 def table_totals(con, sids, *, payload):
@@ -643,12 +650,31 @@ def table_totals(con, sids, *, payload):
         col = 'detail' if table == 'events' else 'body' if table not in ('stream_ends', 'task_inputs') else None
         require_columns(con, table, ('sid', col) if payload and col else ('sid',))
         count, size = 0, 0
+        schema = con.execute('SELECT sql FROM sqlite_master WHERE type=\'table\' AND name=?', (table,)).fetchone()
+        physical_order = payload and col and schema and not re.search(r'\bWITHOUT\s+ROWID\b', schema[0] or '', re.I)
+        row_ids = []
         for offset in range(0, len(sids), 500):
             batch = sids[offset:offset + 500]
+            if physical_order:
+                row_ids.extend(row[0] for row in con.execute(
+                    f'SELECT _rowid_ FROM "{table}" WHERE sid IN ({",".join("?" for _ in batch)})', batch))
+                continue
             expression = f',coalesce(sum(length(CAST("{col}" AS BLOB))),0)' if payload and col else ''
             row = con.execute(f'SELECT count(*){expression} FROM "{table}" WHERE sid IN ({",".join("?" for _ in batch)})', batch).fetchone()
             count += row[0]
             if payload and col:
+                size += row[1]
+        if physical_order:
+            # The sid index locates exactly the same rows; visit their payloads
+            # in physical order rather than rereading interleaved pages per sid.
+            # Sort in Python, not an unbounded SQLite temp btree that may spill
+            # to disk. Each SQL IN list stays small; no temp-store PRAGMA/write.
+            row_ids.sort()
+            for offset in range(0, len(row_ids), 500):
+                batch = row_ids[offset:offset + 500]
+                row = con.execute(f'SELECT count(*),coalesce(sum(length(CAST("{col}" AS BLOB))),0) '
+                    f'FROM "{table}" WHERE _rowid_ IN ({",".join("?" for _ in batch)})', batch).fetchone()
+                count += row[0]
                 size += row[1]
         totals[table] = {'rows': count, 'bytes': size if col else None} if payload else count
     return totals, missing
@@ -736,6 +762,7 @@ def read_db_part(path, query, defaults, *, history=False):
     finally:
         if con:
             con.close()  # releases this part's read transaction before the next
+        result['source']['finished_at'] = iso(datetime.now(UTC))
     return result
 
 
@@ -807,7 +834,11 @@ def number(value, divisor=None):
 
 
 def summary_line(result, path):
-    """The stable one-line surface; path=None supplies the JSON's pathless line."""
+    """Stable line; an overlong absolute path uses its name relative to measure_dir.
+
+    path=None supplies the JSON's pathless line. No measurement or publication
+    is refused because a configured directory makes its displayed path long.
+    """
     cache, downloads, archive, watch = (result[k] for k in ('cache', 'downloads', 'archive', 'watch'))
     mb = lambda v: number(v, 10**6)
     kinds = cache['kinds']
@@ -818,20 +849,26 @@ def summary_line(result, path):
             f"({number(downloads['timed'])} timed) · archive {number(archive['files'])} files {mb(archive['bytes'])} MB · "
             f"watch {number(watch['total_bytes'], 10**9)} GB, largest {watch['largest']['name'] or '?'} "
             f"{number(watch['largest']['bytes'], 10**9)} GB · {number(len(result['problems']))} problems")
-    return line + (' · ' + str(path) if path is not None else '')
+    if path is None:
+        return line
+    shown = str(path)
+    if len((line + ' · ' + shown).encode('utf-8')) > 600:
+        shown = Path(path).name  # relative to result.settings.measure_dir
+    return line + ' · ' + shown
 
 
 # @beacon[
 #   id=opc-archive@oc_archive.measure,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only gate-a census of the manifest base cache, whole refresh cycles, archive files, fixed 21-row disk watch and four WAL-aware trimming facts; missing or corrupt sources remain independent data and no source is refreshed or cleaned.,
+#   comment=Read-only gate-a census with per-section costs: manifest base cache, whole refresh cycles, archive files, a single-pass fixed 21-row disk watch and four WAL-aware trimming facts; source failures remain independent data and no source is refreshed or cleaned.,
 # ]
 def measure(settings=None, *, runtime_dir=None, now=None) -> dict:
     """Measure original local sources without writing (SQLite's read index excepted).
 
     runtime_dir and now are import/test seams, not CLI flags. Reuse the settings,
     host path, table list, History reader and log markers owned by existing code.
+    Section timings expose the real cost without sampling or caching any source.
     """
     started = time.monotonic()
     now = (now or datetime.now(UTC)).astimezone(UTC)
@@ -857,10 +894,16 @@ def measure(settings=None, *, runtime_dir=None, now=None) -> dict:
               'finished_at': None, 'line': None, 'code': code,
               'zone': {'name': local.tzname(), 'utc_offset_seconds': int(local.utcoffset().total_seconds())},
               'cost': {}, 'settings': {k: getattr(settings, k) for k in ('measure_dir', 'measure_keep', 'archive_path', 'export_dir')},
-              'problems': problems,
-              'cache': measure_cache(runtime), 'downloads': measure_downloads(runtime, now),
-              'archive': measure_archive(runtime), 'watch': measure_watch(settings, runtime, owners),
-              'trimming': measure_trimming(settings, owners[0])}
+              'problems': problems}
+    timings = {}
+    for key, read in (('cache', lambda: measure_cache(runtime)),
+                      ('downloads', lambda: measure_downloads(runtime, now)),
+                      ('archive', lambda: measure_archive(runtime)),
+                      ('watch', lambda: measure_watch(settings, runtime, owners)),
+                      ('trimming', lambda: measure_trimming(settings, owners[0]))):
+        part_started = time.monotonic()
+        result[key] = read()
+        timings[key] = round(time.monotonic() - part_started, 6)
     for key in ('cache', 'downloads', 'archive', 'watch', 'trimming'):
         value = result[key]
         if value['status'] != 'ok':
@@ -878,7 +921,8 @@ def measure(settings=None, *, runtime_dir=None, now=None) -> dict:
     result['line'] = summary_line(result, None)
     result['finished_at'] = iso(datetime.now(UTC))
     result['cost'] = {'seconds': round(time.monotonic() - started, 6),
-                      'max_rss_bytes': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024}
+                      'max_rss_bytes': resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+                      'sections_seconds': timings}
     return result
 
 

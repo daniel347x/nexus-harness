@@ -935,3 +935,47 @@ def test_needed_record_values_wrong_shape_are_not_invented_zeroes(env, fault):
         value = e.measure()['trimming']
         assert value['history']['status'] == 'unexpected_format' and value['history']['conversations'] is None
         assert value['managers']['status'] == 'ok'
+
+
+def test_uncovered_watch_and_largest_children_share_one_walk_and_costs_are_observed(env):
+    e = env
+    original = os.scandir
+    scans = []
+    def counted(path):
+        scans.append(Path(path))
+        return original(path)
+    e.monkeypatch.setattr(os, 'scandir', counted)
+    value = e.measure()
+    assert scans.count(e.state / 'uncovered') == 1
+    assert set(value['cost']['sections_seconds']) == {'cache', 'downloads', 'archive', 'watch', 'trimming'}
+    assert all(v >= 0 for v in value['cost']['sections_seconds'].values())
+    assert sum(value['cost']['sections_seconds'].values()) <= value['cost']['seconds']
+    assert all('finished_at' in value['trimming'][key]['source'] for key in ('host_db', 'forget_check', 'managers', 'history'))
+
+
+def test_long_output_path_uses_result_name_relative_to_recorded_measure_dir(env):
+    value = env.measure()
+    path = Path('/' + 'long-directory/' * 100 + 'measure-20261105T180000.000000Z.json')
+    line = env.a.summary_line(value, path)
+    assert line.endswith(' · ' + path.name) and len(line.encode('utf-8')) <= 600
+
+
+def test_payload_physical_order_matches_without_rowid_tables_and_uses_no_temp_store(env):
+    e, a = env, env.a
+    # Equivalent owner-shaped payload tables, including the uncommon WITHOUT
+    # ROWID spelling: no new schema constraint or extra read transaction.
+    with sqlite3.connect(e.host_db) as con:
+        con.execute('DROP TABLE receipts')
+        con.execute('CREATE TABLE receipts(sid TEXT PRIMARY KEY, body TEXT) WITHOUT ROWID')
+        con.executemany('INSERT INTO receipts VALUES (?,?)', [('m1', 'é'), ('m2', '🧪'), ('gone', 'z')])
+    statements = []
+    original = sqlite3.connect
+    def traced(*args, **kwargs):
+        con = original(*args, **kwargs)
+        con.set_trace_callback(statements.append)
+        return con
+    e.monkeypatch.setattr(sqlite3, 'connect', traced)
+    value = e.measure()['trimming']['managers']
+    assert value['db_bytes_total'] == 78 and value['db_bytes']['receipts'] == {'rows': 2, 'bytes': 6}
+    assert any('SELECT _rowid_' in sql for sql in statements)
+    assert not any('temp_store' in sql.lower() or 'order by' in sql.lower() for sql in statements)
