@@ -1,12 +1,12 @@
 /** One optional Workflowy write hook: a permanent tap and an independently switchable cleanup. */
 import { spawn } from "node:child_process"
-import { appendFile, readFile } from "node:fs/promises"
+import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { basename, join, parse } from "node:path"
 
 // The only two switches. Omit this file from a release to omit the entire feature.
 export const TAP_ENABLED = true       // Permanent watch: detect and notify, never rewrite or refuse.
-export const CLEANUP_ENABLED = true   // Leg 5 live qualification; commit/push, then --activate.
+export const CLEANUP_ENABLED = true   // Validated sparse repairs on a detection. Toggle false to disable; commit/push, then --activate.
 
 const REPOSITORY = "/mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion"
 const VOCABULARY = join(homedir(), ".local/share/opencode-companion/runon-vocabulary.json")
@@ -14,6 +14,7 @@ const ALERT_PARENT = "[ap:ELHX6D]"
 export const CLEANUP_MODEL = { providerID: "openrouter", id: "deepseek/deepseek-v4.1-flash-1017" }
 const CLEANUP_DEADLINE_MS = 30_000
 const DECISIONS = Symbol.for("opencode-companion.runon-cleanup-decisions")
+const INVOCATION_OWNER = Symbol.for("opencode-companion.mcp-fetch-timeout")
 
 type Field = { path: string; text: string; set: (text: string) => void }
 type Selection = { fields: Field[]; context: any; apply: (texts: string[]) => any }
@@ -32,6 +33,25 @@ function retainedInput(stored: any, current: any): any {
   params._nexus = invocation(current)
   copy.params = typeof copy.params === "string" ? JSON.stringify(params) : params
   return copy
+}
+
+// @beacon[
+//   id=opc-runon@forwardInput,
+//   slice_labels=opc-basic,
+//   kind=ast,
+//   comment=Commits the chosen payload to the existing Workflowy invocation record and core input; the transport retains its key original adoption signature and current carrier ownership without a second send or repair path.,
+// ]
+function forwardInput(event: any, input: any): void {
+  const owner = (globalThis as any)[INVOCATION_OWNER]?.invocations?.get(invocation(input)?.invocation_id)
+  if (owner) {
+    // The fetch owner sends its retained payload, not core's hook argument. Keep
+    // that one record in sync before execution; only it adds the current carrier.
+    const copy = structuredClone(input), params = parsed(copy.params)
+    delete params._nexus
+    copy.params = typeof copy.params === "string" ? JSON.stringify(params) : params
+    owner.input = copy
+  }
+  event.input = input
 }
 
 function parsed(value: any): any {
@@ -254,7 +274,7 @@ async function alert(payload: any): Promise<any> {
 //   id=opc-runon@setupSafeguard,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Permanent Workflowy tap plus switchable independently checked sparse space repairs under one deadline; keyed decisions survive hot loads and recovery; a temporary labelled Leg 5 TEST trace records the live decision.,
+//   comment=Permanent Workflowy tap plus independently checked sparse space repairs under one deadline; commits each decision to the existing invocation transport payload and retains it across hot loads and recovery without another model call.,
 // ]
 export async function setupSafeguard(ctx: any, options: any = {}): Promise<void> {
   const tap = options.tap ?? TAP_ENABLED, cleanup = options.cleanup ?? CLEANUP_ENABLED
@@ -269,27 +289,16 @@ export async function setupSafeguard(ctx: any, options: any = {}): Promise<void>
   })
   await ctx.tool.hook("execute.before", async (event: any) => {
     if (!/^workflowy_(?:node|anchor)$/.test(event.tool)) return
-    // Temporary bounded diagnostic, removed once the cause is known. Never normal-success logging.
-    const tracing = event.sessionID === "ses_e4f7b3467ffev7sb2IcBGbKxQH"
-      && JSON.stringify(event.input).includes("TEST — Run-on safeguard Leg 5")
-    const trace = async (stage: string, data: any = {}) => {
-      if (tracing) await appendFile("/mnt/e/__daniel347x/__Dan_Root/__repos/oc-scratch/opencode-companion/runon-safeguard/leg5/receipts/live-trace.jsonl",
-        JSON.stringify({ time: new Date().toISOString(), call: event.id, stage, ...data }) + "\n").catch(() => {})
-    }
-    await trace("hook", { tap, cleanup, input: event.input })
     try {
       const key = invocation(event.input)?.invocation_id
       if (typeof key === "string" && decisions.has(key)) {
-        event.input = retainedInput(decisions.get(key), event.input)
-        await trace("retained", { key, input: event.input })
+        forwardInput(event, retainedInput(decisions.get(key), event.input))
         return  // This logical write was already checked and alerted; never retry cleanup.
       }
       if (!tap && !cleanup) return
       const selection = await selectWrite(event.tool, event.input, options.readText ?? readText)
-      await trace("selection", { fields: selection?.fields.map(({ path, text }) => ({ path, text })) })
       if (!selection) return
       const { results } = await detect({ texts: selection.fields.map((field) => field.text) })
-      await trace("detected", { results })
       if (!Array.isArray(results) || results.length !== selection.fields.length) throw new Error("Invalid detector response")
       const hits = results.map((result: Findings, i: number) => ({ ...result, field: selection.fields[i].path }))
         .filter((result: Findings) => result.triggered)
@@ -311,25 +320,20 @@ export async function setupSafeguard(ctx: any, options: any = {}): Promise<void>
       }
       if (!cleanup) return
       const texts = selection.fields.map((field) => field.text)
-      await trace("cleanup-start", { key })
       if (typeof key === "string") decisions.set(key, structuredClone(event.input))
       const controller = new AbortController()
       let repaired: string[] | undefined
       try {
         repaired = await deadline(async () => {
           const response = await (options.generate ?? ((prompt: string, signal: AbortSignal) => cleanupText(ctx, prompt, signal)))(cleanupPrompt(selection), controller.signal)
-          await trace("provider-response", { response })
           const checked = await detect({ texts, replacements: JSON.parse(response.text) })
-          await trace("checked", { checked })
           return checked.valid === true && Array.isArray(checked.texts) && checked.texts.length === texts.length
             && checked.texts.every((text: any) => typeof text === "string") ? checked.texts as string[] : undefined
         }, options.cleanupDeadlineMs ?? CLEANUP_DEADLINE_MS)
       } finally { controller.abort() }
-      if (repaired && repaired.some((text, i) => text !== texts[i])) event.input = selection.apply(repaired)
+      if (repaired && repaired.some((text, i) => text !== texts[i])) forwardInput(event, selection.apply(repaired))
       if (typeof key === "string") decisions.set(key, structuredClone(event.input))
-      await trace("forwarded", { repaired, input: event.input })
     } catch (error: any) {
-      await trace("error", { message: error?.message ?? String(error), stack: error?.stack })
       warn(`Run-on safeguard failed open; original write proceeds: ${error?.message ?? error}`)
     }
   })

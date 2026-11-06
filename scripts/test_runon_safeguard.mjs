@@ -8,6 +8,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import Plugin, { TAP_ENABLED, CLEANUP_ENABLED, CLEANUP_MODEL, CLEANUP_INSTRUCTION, selectWrite, localPath, cleanupPrompt, cleanupText, setupSafeguard } from "../plugins/runon-safeguard.ts"
+import InvocationPlugin from "../plugins/mcp-fetch-timeout.ts"
 
 const input = (verb, params) => ({ verb, params })
 const event = (value, tool = "workflowy_node") => ({ tool, input: value, sessionID: "ses_test", messageID: "msg_one", id: "call_one", agent: "quick-sol61-fast-max" })
@@ -295,4 +296,96 @@ test("actual Python bridge and validator, with Unicode offsets and fenced YAML",
     assert.equal(protectedOnly.texts[0], "`scheduleddesktop`")
     assert.equal(protectedOnly.dropped.length, 1)
   } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
+test("the real invocation transport sends the validated payload and keeps it across 404 and hot-load recovery", async () => {
+  const stateKey = Symbol.for("opencode-companion.mcp-fetch-timeout")
+  const originalFetch = globalThis.fetch, previousState = globalThis[stateKey]
+  const root = mkdtempSync(join(tmpdir(), "runon-owner-test-"))
+  try {
+    const vocabulary = join(root, "words.json")
+    writeFileSync(vocabulary, JSON.stringify({ the: 20, check: 20, ran: 20, on: 20, follow: 20 }))
+    const detector = fileURLToPath(new URL("./runon_detector.py", import.meta.url))
+    const bridge = async (payload) => JSON.parse(execFileSync("python3", [detector, "--bridge", "--vocabulary", vocabulary],
+      { input: JSON.stringify(payload), encoding: "utf8", timeout: 5000 }))
+    const bad = "The check ran at20:51:35 on main2fad9b4; follow to-do[ap:MC2MWN]."
+    const good = "The check ran at 20:51:35 on main 2fad9b4; follow to-do [ap:MC2MWN]."
+    const answer = [{ field: 0, run: "at20:51:35", spaced: "at 20:51:35" },
+      { field: 0, run: "main2fad9b4", spaced: "main 2fad9b4" },
+      { field: 0, run: "to-do[ap:MC2MWN]", spaced: "to-do [ap:MC2MWN]" }]
+    for (const capable of [true, false]) for (const stringParams of [false, true]) {
+      delete globalThis[stateKey]
+      const sent = [], hooks = { "execute.before": [], "execute.after": [] }, decisions = new Map()
+      const url = "http://127.0.0.1:18987/mcp", warnings = []
+      let calls = 0
+      globalThis.fetch = async (_url, init) => {
+        const frame = JSON.parse(init.body)
+        if (frame.method === "initialize") return Response.json({ jsonrpc: "2.0", id: frame.id, result: {
+          ...(capable ? { _meta: { "workflowy-nexus/invocation": { protocol: 1 } } } : {}),
+        } }, { headers: { "mcp-session-id": "test-session" } })
+        sent.push(frame.params.arguments)
+        if (sent.length === 1) return new Response("Session not found", { status: 404 })
+        return Response.json({ jsonrpc: "2.0", id: frame.id, result: { content: [{ type: "text", text: "one effect" }] } })
+      }
+      const ctx = {
+        tool: { hook: async (name, callback) => { hooks[name].push(callback) } },
+        session: { hook: async () => {}, context: async () => ({ data: [] }) },
+        mcp: { transform: async (callback) => callback({ list: () => [["workflowy", { type: "remote", url }]] }) },
+      }
+      await InvocationPlugin.setup(ctx)
+      const capturedFetch = globalThis.fetch
+      await capturedFetch(url, { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize" }) })
+      const options = { cleanup: true, bridge, decisions, alert: async () => {}, warn: (message) => warnings.push(message),
+        generate: async () => { calls++; return { text: JSON.stringify(answer) } } }
+      await setupSafeguard(ctx, options)
+      const params = { node_handle: "target", text: bad, separator: "EXACT" }
+      const raw = input("append_note", stringParams ? JSON.stringify(params) : params)
+      const first = event(raw)
+      for (const before of hooks["execute.before"]) await before(first)
+      const readParams = (value) => typeof value.params === "string" ? JSON.parse(value.params) : value.params
+      const key = readParams(first.input)._nexus.invocation_id
+      const owner = globalThis[stateKey].invocations.get(key)
+      assert.equal(readParams(first.input).text, good)
+      assert.equal(readParams(raw).text, bad, "do not mutate the model's saved input")
+      assert.equal(readParams(owner.input).text, good, "the fetch owner must retain the chosen payload, not its old snapshot")
+      assert.equal(readParams(owner.input)._nexus, undefined, "the transport alone supplies the current carrier")
+      assert.equal(owner.match, JSON.stringify([first.sessionID, first.tool, raw]), "adoption still matches the model's original call")
+      const send = (e, id) => capturedFetch(url, { method: "POST",
+        headers: { "mcp-protocol-version": "2025-11-25", "mcp-session-id": "test-session" },
+        body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: e.tool, arguments: e.input } }) })
+      assert.equal((await send(first, 1)).status, 404)
+      assert.equal((await send(first, 2)).status, 200)
+      assert.equal(calls, 1)
+      for (const value of sent) {
+        assert.equal(readParams(value).text, good)
+        assert.equal(readParams(value).separator, "EXACT")
+        assert.equal(readParams(value)._nexus?.invocation_id, capable ? key : undefined)
+      }
+      if (capable) {
+        for (const after of hooks["execute.after"]) await after({ ...first, status: "error", error: { message: "SDK lost the answer" } })
+        hooks["execute.before"].splice(1)
+        hooks["execute.after"].splice(1)
+        await setupSafeguard(ctx, { ...options, cleanup: false })
+        const recovery = { ...event(raw), messageID: "msg_reissue", id: "call_reissue" }
+        for (const before of hooks["execute.before"]) await before(recovery)
+        assert.equal(readParams(recovery.input)._nexus.invocation_id, key)
+        assert.equal(readParams(recovery.input)._nexus.intent, "recover")
+        assert.equal((await send(recovery, 3)).status, 200)
+        assert.equal(readParams(sent.at(-1)).text, good)
+        assert.equal(readParams(sent.at(-1))._nexus.intent, "recover")
+        assert.equal(calls, 1, "recovery and a hot load never run cleanup again")
+        for (const after of hooks["execute.after"]) await after({ ...recovery, status: "completed" })
+        assert.equal(decisions.size, 0)
+      } else {
+        for (const after of hooks["execute.after"]) await after({ ...first, status: "completed" })
+      }
+      assert.equal(globalThis[stateKey].invocations.size, 0)
+      assert.equal(warnings.length, 0)
+    }
+  } finally {
+    globalThis.fetch = originalFetch
+    if (previousState === undefined) delete globalThis[stateKey]
+    else globalThis[stateKey] = previousState
+    rmSync(root, { recursive: true, force: true })
+  }
 })
