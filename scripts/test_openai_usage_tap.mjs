@@ -17,6 +17,14 @@ async function fixture(t, root) {
   }
   const inventory = []
   const cleanup = await Plugin.setup({
+    rpc: { async register(definition, handlers) {
+      assert.deepEqual(definition.methods, {})
+      assert.deepEqual(handlers, {})
+      return { events: { async emit(name, data) {
+        const event = { id: "rpc_single_boundary", type: `rpc.${definition.id}.${name}`, created: 1001, data }
+        if (waiting.length) waiting.shift()({ done: false, value: event }); else queued.push(event)
+      } }, async dispose() {} }
+    } },
     session: {
       hook: async (name, fn, filter) => { inventory.push({ name, fn, filter }) },
       get: async () => { lookup++; return { data: { model: { providerID: "openai" } } } },

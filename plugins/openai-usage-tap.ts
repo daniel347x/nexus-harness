@@ -12,7 +12,8 @@
  * One reference-owned global subscriber selects IDs, enums and clocks BEFORE serialization;
  * its generation-owned serialized writer never holds up a model or publisher.
  * Intake admits selected scalars independently of pending identity lookups, so
- * disposing a subscriber scope cannot strand another ending behind that lookup.
+ * disposing a subscriber scope first admits its received backlog through an
+ * exact ephemeral in-process handoff marker, never a quiet/count/time guess.
  * Native item/call/response IDs permit exact joins; no latest-step/time guess.
  * Activation reaches the next prepared call, not an already wrapped old body.
  */
@@ -35,6 +36,18 @@ const SELECTED = new Set([
   "session.reasoning.started", "session.reasoning.ended", "session.text.ended", "session.retry.scheduled",
   ...EXECUTION_ENDS,
 ])
+// Event-only private lifecycle fence. The public RPC publisher sends this into
+// the same volatile bus as native facts; it has no methods or durable event log.
+const HANDOFF_RPC = {
+  id: "opencode-companion.stream-native-observer",
+  methods: {},
+  events: { handoff: { schema: {
+    type: "object", properties: {
+      native_epoch: { type: "string" }, plugin_generation: { type: "string" }, boundary_id: { type: "string" },
+    }, required: ["native_epoch", "plugin_generation", "boundary_id"], additionalProperties: false,
+  } } },
+} as const
+const HANDOFF_TYPE = `rpc.${HANDOFF_RPC.id}.handoff`
 
 function scalarID(value: unknown): string | undefined {
   return typeof value === "string" && /^[\w.\-:/@#+]+$/.test(value) ? value : undefined
@@ -115,7 +128,7 @@ function nativeAdmission(event: any) {
 //   id=opc-stream@subscribeNative,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=One process observer drains scalar intake independently of serialized identity lookup; scoped handoff preserves queued endings and exact overlap dedup while shared writer provenance survives until final release.,
+//   comment=One process observer drains scalar intake independently of identity lookup and consumes an exact ephemeral bus fence before scope return; received backlog and overlap dedup retain one writer provenance through retirement.,
 // ]
 function subscribeNative(generation: string, pluginHash: string) {
   const directory = join(NATIVE_ROOT, nativeEpoch)
@@ -194,7 +207,7 @@ function subscribeNative(generation: string, pluginHash: string) {
         try {
           // Use a currently attached context, preferring exact structural
           // location identity. No path/string normalization or time affinity.
-          const contexts = [...owners.values()]
+          const contexts = [...owners.values()].map(owner => owner.context)
           const selected = contexts.find(c => admission.location && c.location?.directory === admission.location.directory &&
             c.location?.workspaceID === admission.location.workspaceID) ?? contexts[0] ?? admittedContext
           const result = await selected.session.get({ sessionID: sid })
@@ -210,29 +223,50 @@ function subscribeNative(generation: string, pluginHash: string) {
       processingID = undefined
     }
   }
-  const subscribe = (token: object, context: any) => {
+  const subscribe = (token: object, context: any, publisher: any, after = Promise.resolve()) => {
     const controller = new AbortController()
     const iterator = context.event.subscribe({ signal: controller.signal })[Symbol.asyncIterator]()
-    const current = { token, controller, iterator, retired: false, done: Promise.resolve() }
+    let intakeEnded!: () => void
+    const intakeDone = new Promise<void>(resolve => { intakeEnded = resolve })
+    const current = { token, publisher, controller, iterator, retired: false, done: Promise.resolve(),
+      intakeDone, ended: false, boundary: undefined as { id: string, reached: () => void } | undefined,
+      closing: undefined as Promise<void> | undefined }
     feeds.add(current)
     const loop = (async () => {
       let admitted = Promise.resolve()
+      let queued = after
       try {
         while (!stopped && !current.retired) {
           const item = await iterator.next()
           if (item.done) break
+          const event = item.value
+          if (event?.type === HANDOFF_TYPE && current.boundary &&
+              event.data?.native_epoch === nativeEpoch && event.data?.plugin_generation === generation &&
+              event.data?.boundary_id === current.boundary.id) {
+            // FIFO receipt positively covers every earlier item in this old
+            // subscription, including items not selected at cleanup entry.
+            await queued
+            current.retired = true
+            current.boundary.reached()
+            break
+          }
           // Keep taking the volatile subscription while identity enrichment waits.
           // Only selected scalars enter the existing shared processing chain; a
           // scope transfer cannot discard a distinct ending behind an old lookup.
-          const admission = nativeAdmission(item.value)
+          const admission = nativeAdmission(event)
           if (!admission) continue
-          processing = processing.then(() => observe(admission, context)).catch(() => {
-            if (!stopped) {
-              state = "subscriber_error"
-              emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
-            }
+          // A successor can receive newer facts before the old feed has read
+          // its prefix. Commit its selected admissions only after that prefix's
+          // positive boundary, without pausing either subscription's intake.
+          queued = queued.then(() => {
+            processing = processing.then(() => observe(admission, context)).catch(() => {
+              if (!stopped) {
+                state = "subscriber_error"
+                emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+              }
+            })
+            admitted = processing
           })
-          admitted = processing
         }
         if (!stopped && !current.retired) {
           state = "subscriber_error"
@@ -244,9 +278,12 @@ function subscribeNative(generation: string, pluginHash: string) {
           emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
         }
       } finally {
+        current.ended = true
+        intakeEnded()
         // This feed's admitted scalars, not its iterator, own their lifetime now.
         // Keep its overlap fence until they cross serialized processing, even if
         // intake fails; setup cleanup joins neither this lookup nor the writer.
+        await queued
         await admitted
       }
     })().finally(() => {
@@ -257,21 +294,47 @@ function subscribeNative(generation: string, pluginHash: string) {
     void loop
     return current
   }
-  const close = async (current: any) => {
-    current.retired = true
-    current.controller.abort()
-    try { await current.iterator.return?.() } catch { /* observer resources only */ }
+  // @beacon[
+  //   id=opc-stream@closeNativeFeed,
+  //   slice_labels=opc-basic,
+  //   kind=ast,
+  //   comment=Before returning a scoped iterator publish and consume its exact ephemeral FIFO fence so all received backlog becomes scalar admission; waits on neither identity enrichment nor model work or writer I/O.,
+  // ]
+  const closeNativeFeed = (current: ReturnType<typeof subscribe>) => {
+    if (current.closing) return current.closing
+    current.closing = (async () => {
+      try {
+        if (!current.ended) {
+          const id = randomUUID()
+          const reached = new Promise<void>(resolve => { current.boundary = { id, reached: resolve } })
+          await current.publisher.events.emit("handoff", {
+            native_epoch: nativeEpoch, plugin_generation: generation, boundary_id: id,
+          })
+          // A genuine ended/failed iterator is already qualified by its feed;
+          // a live one must positively consume our marker, never infer emptiness.
+          await Promise.race([reached, current.intakeDone])
+        }
+      } catch {
+        state = "subscriber_error"
+        emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
+      } finally {
+        current.retired = true
+        current.controller.abort()
+        try { await current.iterator.return?.() } catch { /* observer resources only */ }
+      }
+    })()
+    return current.closing
   }
   const observer = {
     generation, pluginHash,
     state: () => state,
     known: (sid: string) => { if (scalarID(sid)) knownSessions.add(sid) },
-    attach(context: any) {
+    attach(context: any, publisher: any) {
       const token = {}
-      owners.set(token, context)
+      owners.set(token, { context, publisher })
       if (!feed) {
         try {
-          feed = subscribe(token, context)
+          feed = subscribe(token, context, publisher)
           emit({ type: "observation.generation.started" })
         } catch {
           owners.delete(token)
@@ -290,18 +353,20 @@ function subscribeNative(generation: string, pluginHash: string) {
           retiring.add(old)
           overlap ??= new Set<string>()
           if (processingID) overlap.add(processingID)
-          const [next, context] = owners.entries().next().value!
-          try { feed = subscribe(next, context) } catch {
+          const [next, owner] = owners.entries().next().value!
+          let release!: () => void
+          const prefix = new Promise<void>(resolve => { release = resolve })
+          try { feed = subscribe(next, owner.context, owner.publisher, prefix) } catch {
             state = "subscriber_error"
             emit({ type: "observation.generation.error", coverage_code: "native_subscriber_error" })
           }
-          await close(old)
+          try { await closeNativeFeed(old) } finally { release() }
           return
         }
+        if (globalState[OBSERVER] === observer) delete globalState[OBSERVER]
+        await closeNativeFeed(feed)
         stopped = true
         state = writerFailed ? "writer_error" : "retired"
-        if (globalState[OBSERVER] === observer) delete globalState[OBSERVER]
-        await close(feed)
         // Final observer retirement follows admitted scalar processing without
         // making setup disposal (or any model callback) join the writer/lookup.
         void Promise.all([...feeds].map(f => f.done)).then(() => emit({ type: "observation.generation.retired" }))
@@ -317,15 +382,22 @@ function subscribeNative(generation: string, pluginHash: string) {
 //   role=OpenAIUsageTapPlugin,
 //   slice_labels=opc-basic,
 //   kind=ast,
-//   comment=Each location registers only its metadata hook and a reference to the process native observer; stamps name that actual shared generation/hash/state while proxy response/accounting ownership stays unchanged.,
+//   comment=Each location owns a synchronous metadata hook and event-only lifecycle publisher for the shared observer; actual generation/hash/state remain truthful and no model callback emits or waits on the private drain fence.,
 // ]
 const OpenAIUsageTapPlugin = {
   id: "opencode-companion.openai-usage-tap",
   async setup(ctx: any) {
     let pluginHash = "unknown"
     try { pluginHash = createHash("sha256").update(await readFile(new URL(import.meta.url))).digest("hex") } catch { /* coverage stays unknown */ }
+    // Acquire while setup's scope is open; cleanup must not acquire a resource
+    // from an already-closing scope. This publisher outlives our cleanup fence.
+    const publisher = await ctx.rpc.register(HANDOFF_RPC, {})
     const native = globalState[OBSERVER] ?? (globalState[OBSERVER] = subscribeNative(randomUUID(), pluginHash))
-    const cleanup = native.attach(ctx)
+    let cleanup: () => Promise<void>
+    try { cleanup = native.attach(ctx, publisher) } catch {
+      await publisher.dispose()
+      throw new Error("openai observation native subscription failed")
+    }
     try {
       await ctx.session.hook("model.request", (event: any) => {
         try {
@@ -343,9 +415,10 @@ const OpenAIUsageTapPlugin = {
       }, { providerID: "openai" })
     } catch {
       await cleanup()
+      await publisher.dispose()
       throw new Error("openai observation model.request registration failed")
     }
-    return cleanup
+    return async () => { await cleanup(); await publisher.dispose() }
   },
 }
 

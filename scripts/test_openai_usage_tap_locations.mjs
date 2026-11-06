@@ -16,19 +16,47 @@ async function tapLocationsEventually(check) {
 }
 
 function tapBroadcastBus() {
-  const active = new Set(), received = [], closedQueued = []
-  let subscriptions = 0
-  return {
+  const active = new Set(), received = [], closedQueued = [], handoffs = []
+  let subscriptions = 0, rpcSequence = 0, rpcRegistrations = 0
+  const bus = {
     get active() { return active.size },
     get subscriptions() { return subscriptions },
-    received, closedQueued,
+    get rpcRegistrations() { return rpcRegistrations },
+    received, closedQueued, handoffs, beforeHandoff: undefined,
     publish(event) { for (const sub of active) sub.push(event) },
     end() { for (const sub of [...active]) sub.close() },
+    async registerRPC(definition, handlers, location) {
+      assert.deepEqual(definition.methods, {}, "private drain fence exposes no work-control method")
+      assert.deepEqual(handlers, {})
+      assert.deepEqual(Object.keys(definition.events), ["handoff"])
+      const schema = definition.events.handoff.schema
+      assert.equal(schema.type, "object")
+      assert.equal(schema.additionalProperties, false)
+      assert.deepEqual(schema.required, ["native_epoch", "plugin_generation", "boundary_id"])
+      assert.ok(schema.required.every(key => schema.properties[key].type === "string"))
+      rpcRegistrations++
+      let disposed = false
+      return {
+        events: { async emit(name, data) {
+          assert.equal(disposed, false)
+          assert.equal(name, "handoff")
+          assert.deepEqual(Object.keys(data).sort(), schema.required.slice().sort())
+          assert.ok(Object.values(data).every(value => typeof value === "string" && /^[a-f0-9-]{36}$/.test(value)))
+          const marker = { id: `rpc_boundary_${++rpcSequence}`, type: `rpc.${definition.id}.${name}`,
+            created: 1001, location, data: structuredClone(data) }
+          await bus.beforeHandoff?.(marker)
+          handoffs.push(marker)
+          bus.publish(marker) // same FIFO volatile broadcast as native facts
+        } },
+        async dispose() { if (!disposed) { disposed = true; rpcRegistrations-- } },
+      }
+    },
     subscribe(signal, scoped) {
       subscriptions++
       const queue = [], waiting = []
       const sub = {
         closed: false,
+        queuedIDs() { return queue.map(event => event.id) },
         push(event) {
           received.push({ subscription: sub, eventID: event.id })
           if (waiting.length) waiting.shift()({ done: false, value: event }); else queue.push(event)
@@ -54,6 +82,7 @@ function tapBroadcastBus() {
       }) }
     },
   }
+  return bus
 }
 
 async function tapLocationsFixture(t, { brokenWriter = false } = {}) {
@@ -77,7 +106,7 @@ async function tapLocationsFixture(t, { brokenWriter = false } = {}) {
     const url = source || new URL("../plugins/openai-usage-tap.ts", import.meta.url)
     const { default: Plugin } = await import(`${url}?locations=${module}`)
     const hooks = [], scoped = new Set(), lookups = []
-    const ctx = { location, session: {
+    const ctx = { location, rpc: { register: (definition, handlers) => bus.registerRPC(definition, handlers, location) }, session: {
       hook: async (name, fn, filter) => {
         if (failHook) throw new Error("synthetic registration failure")
         hooks.push({ name, fn, filter })
@@ -87,10 +116,12 @@ async function tapLocationsFixture(t, { brokenWriter = false } = {}) {
     const cleanup = await Plugin.setup(ctx)
     const result = { hooks, lookups,
       request(sid = "ses_locations") {
+        const beforeRPC = bus.rpcRegistrations
         const event = { sessionID: sid, model: { providerID: "openai", id: "test" },
           baseURL: "http://127.0.0.1:49991/openai/v1", headers: { "session-id": "cache-parent" }, agent: "test", kind: "primary" }
         for (const field of ["request", "response", "body"]) Object.defineProperty(event, field, { get() { throw Error("no body access") } })
         assert.equal(hooks[0].fn(event), undefined, "no async callback or observer I/O wait")
+        assert.equal(bus.rpcRegistrations, beforeRPC, "model.request does no lifecycle RPC I/O")
         return event.headers
       },
       async dispose() {
@@ -105,6 +136,7 @@ async function tapLocationsFixture(t, { brokenWriter = false } = {}) {
   }
   t.after(async () => {
     for (const setup of setups) await setup.dispose()
+    assert.equal(bus.rpcRegistrations, 0, "setup-scoped private publishers are released")
     if (!brokenWriter) await tapLocationsEventually(async () => (await rows()).some(r => r.type === "observation.generation.retired"))
     await rm(home, { recursive: true, force: true })
   })
@@ -265,6 +297,118 @@ async function testTapQueuedEndingOwnerDisposal(t) {
   await testTapQueuedDistinctEndingAcrossOwnerDisposal(t, true)
 }
 test("distinct native ending received behind a lookup survives subscriber-owner disposal", testTapQueuedEndingOwnerDisposal)
+
+async function testTapReceivedBacklogSurvivesOwnerDisposal(t, disposeOwner) {
+  let release, entered = false
+  const gate = new Promise(resolve => { release = resolve })
+  t.after(() => release())
+  const f = await tapLocationsFixture(t)
+  const a = await f.setup(A), b = await f.setup(B, { get: async ({ sessionID }) => {
+    if (sessionID === "ses_backlog_lookup") { entered = true; await gate }
+    return { data: { model: { providerID: "openai" } } }
+  } })
+  const header = b.request("ses_backlog_metadata")
+  const ending = (id, sessionID) => ({ id, type: "session.execution.succeeded", created: 1001,
+    location: { ...B }, durable: { aggregateID: sessionID, seq: 1 }, data: { sessionID } })
+  const held = ending("evt_backlog_lookup", "ses_backlog_lookup")
+  const first = ending("evt_backlog_first_needed", "ses_backlog_first")
+  const second = ending("evt_backlog_second_needed", "ses_backlog_second")
+  const marker = ending("evt_backlog_marker", "ses_backlog_marker")
+  f.bus.publish(held)
+  await tapLocationsEventually(() => entered)
+  assert.equal(f.bus.active, 1)
+  // No replay or yield: both different endings reach the original subscription;
+  // the second is positively witnessed still buffered when disposal starts.
+  f.bus.publish(first)
+  f.bus.publish(second)
+  const receipts = f.bus.received.slice()
+  assert.deepEqual(receipts.map(r => r.eventID), [held.id, first.id, second.id])
+  assert.ok(receipts.every(r => r.subscription === receipts[0].subscription))
+  const oldQueue = receipts[0].subscription.queuedIDs()
+  assert.ok(oldQueue.includes(second.id), "a different received ending remains in the old iterator queue")
+  assert.deepEqual(b.lookups.map(r => r.sessionID), [held.data.sessionID])
+  assert.equal(f.bus.closedQueued.length, 0)
+  if (disposeOwner) await a.dispose()
+  assert.equal(f.bus.active, 1)
+  assert.deepEqual(b.lookups.map(r => r.sessionID), [held.data.sessionID], "cleanup does not wait for pending identity enrichment")
+  release()
+  f.bus.publish(marker)
+  const final = await f.until(rows => rows.some(r => r.event_id === marker.id))
+  const ids = [held.id, first.id, second.id, marker.id]
+  assert.deepEqual(final.filter(r => r.event_id).map(r => r.event_id), ids,
+    "every received ending must precede the durable later marker exactly once")
+  for (const id of ids) assert.equal(final.filter(r => r.event_id === id).length, 1)
+  assert.deepEqual(f.bus.closedQueued, [], "no received needed fact can be discarded on scope return")
+  assert.deepEqual(final.map(r => r.observation_seq), final.map((_, i) => i + 1))
+  assert.equal(final.filter(r => r.coverage_code).length, 0)
+  assert.equal(final.filter(r => r.type === "observation.generation.started").length, 1)
+  assert.equal(final.filter(r => r.type === "observation.generation.retired").length, 0)
+  for (const row of final) {
+    assert.equal(row.native_epoch, header["x-oc-observe-native-epoch"])
+    assert.equal(row.plugin_generation, header["x-oc-observe-plugin-generation"])
+    assert.equal(row.plugin_hash, header["x-oc-observe-plugin-hash"])
+  }
+  for (const row of final.filter(r => r.event_id)) {
+    assert.equal(row.type, "session.execution.succeeded")
+    assert.equal(row.created, 1001)
+    assert.equal(row.aggregate_id, row.session_id)
+    assert.equal(row.aggregate_seq, 1)
+  }
+  const after = b.request("ses_backlog_metadata")
+  assert.equal(after["x-oc-observe-native-state"], "observing")
+  assert.equal(after["x-oc-observe-plugin-generation"], header["x-oc-observe-plugin-generation"])
+  assert.equal(after["x-oc-observe-plugin-hash"], header["x-oc-observe-plugin-hash"])
+  assert.doesNotMatch(JSON.stringify(final), /rpc_boundary_|boundary_id|stream-native-observer/)
+}
+
+async function testTapReceivedBacklogNoDisposal(t) {
+  await testTapReceivedBacklogSurvivesOwnerDisposal(t, false)
+}
+test("two distinct endings already received before immediate disposal survive without disposal", testTapReceivedBacklogNoDisposal)
+
+async function testTapReceivedBacklogOwnerDisposal(t) {
+  await testTapReceivedBacklogSurvivesOwnerDisposal(t, true)
+}
+test("two distinct endings already received before immediate disposal survive owner disposal", testTapReceivedBacklogOwnerDisposal)
+
+async function testTapHandoffRequiresExactPositiveBoundary(t) {
+  let release, boundary
+  const gate = new Promise(resolve => { release = resolve })
+  t.after(() => release())
+  const f = await tapLocationsFixture(t)
+  const a = await f.setup(A), b = await f.setup(B)
+  const header = b.request()
+  f.bus.beforeHandoff = async marker => {
+    boundary = marker
+    // The survivor can receive a newer fact before the old feed reads its
+    // buffered prefix; it must not overtake that prefix in shared processing.
+    f.bus.publish(tapLocationEvent(3, "session.step.streamed", B))
+    f.bus.publish({ ...marker, id: "rpc_unrelated_boundary", data: {
+      ...marker.data, boundary_id: "00000000-0000-0000-0000-000000000000",
+    } })
+    await gate
+  }
+  f.bus.publish(tapLocationEvent(1, "session.step.started", B, { model: { providerID: "openai", id: "test" } }))
+  f.bus.publish(tapLocationEvent(2, "session.reasoning.started", B, { state: { itemId: "item_prefix" } }))
+  let returned = false
+  const disposal = a.dispose().then(() => { returned = true })
+  await tapLocationsEventually(() => boundary)
+  // Positively observe another valid native fact during the pending boundary;
+  // an unrelated marker must not retire that still-draining old subscription.
+  const before = await f.until(rows => rows.some(r => r.event_id === "evt_locations_3"))
+  assert.equal(returned, false)
+  assert.equal(f.bus.active, 2, "old scope is retained until its exact own boundary, not a guessed empty turn")
+  assert.deepEqual(before.filter(r => r.event_id).map(r => r.event_id), ["evt_locations_1", "evt_locations_2", "evt_locations_3"])
+  assert.equal(before.filter(r => r.coverage_code).length, 0, "successor intake cannot create a false sequence gap by overtaking the prefix")
+  release()
+  await disposal
+  f.bus.beforeHandoff = undefined
+  assert.equal(f.bus.active, 1)
+  assert.equal(f.bus.rpcRegistrations, 1, "only B's setup-scoped publisher remains")
+  assert.equal(b.request()["x-oc-observe-plugin-generation"], header["x-oc-observe-plugin-generation"])
+  assert.doesNotMatch(JSON.stringify(await f.rows()), /rpc_boundary_|rpc_unrelated_boundary|boundary_id/)
+}
+test("subscriber scope return requires its exact ephemeral FIFO boundary, not an unrelated marker", testTapHandoffRequiresExactPositiveBoundary)
 
 async function testTapModuleReloadReportsActualObserver(t) {
   const f = await tapLocationsFixture(t)
