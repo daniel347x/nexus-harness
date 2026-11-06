@@ -1,13 +1,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {pane} = require('./pane-fixture.cjs');
+const vm = require('node:vm');
 const ref = c=>c.repeat(32);
 const uuid='11111111-1111-4111-8111-111111111111';
 const target=()=>({schemaVersion:1,backend:'claude',targetRef:ref('T'),storeRef:ref('S'),sessionRef:ref('J'),scopeRef:ref('M'),
   leafRef:ref('L'),fileEpoch:ref('E'),uuid,leafUuid:null,source:'host',scope:'main',title:'Registered Manager',
   executionId:'cc-'+uuid,generation:1,role:'Manager',capabilities:{nativeInput:true,controls:true}});
-function setup() {
-  const f=pane(), t=target();f.api.state.backend='claude';f.api.state.claudeTarget=t;
+function setup({storage}={}) {
+  const f=pane({storage}), t=target();f.api.state.backend='claude';f.api.state.claudeTarget=t;
   const live={state:'ready',owner:'live',controls_effective:{model:'claude-sonnet-5-5',effort:'high'},pending_message_uuids:[]};
   const receipts=new Map(), controls=new Map(), calls=[];
   const env=body=>({schemaVersion:1,backend:'claude',targetRef:t.targetRef,executionId:t.executionId,generation:t.generation,uuid:t.uuid,...body});
@@ -210,10 +211,46 @@ test('audit #3: a scheduled recovery no longer refuses Send: busy, it goes as on
   await f.api.controlClaude('interrupt');assert.equal(controlPosts(f).length,1);assert.equal(controlPosts(f)[0].body.operation,'interrupt');
   assert.equal(posts(f).length,1);
 });
-test('target/draft mutation during state check refuses before POST',async()=>{
-  for(const change of [f=>f.api.invalidateTarget(),f=>{f.api.draftChanged();f.box.value='new';},f=>f.api.state.backend='opencode']){
-    const f=setup();f.box.value='original';f.server.beforeState=()=>change(f);await f.api.send();assert.equal(posts(f).length,0);
+test('U53 target/draft revision movement after preflight journals not-sent, preserves exact words and restores no hold',async()=>{
+  for(const change of [f=>f.api.invalidateTarget(),f=>{f.box.value='new dictation 雪\n';f.api.draftChanged();f.api.saveDraft();},f=>{f.api.invalidateTarget();f.api.invalidateTarget();}]){
+    const f=setup(),original='  original 😀\nsecond paragraph  ';f.box.value=original;f.api.draftChanged();f.api.saveDraft();
+    f.server.beforeState=()=>change(f);await f.api.send();assert.equal(posts(f).length,0);
+    const op=f.api.state.claudeSend, current=f.box.value;
+    assert.ok(op,'the failure is AFTER journal preparation, not an earlier return');
+    assert.equal(op.refused,true);assert.equal(op.notSent,true);assert.equal(op.uncertain,false);
+    assert.match(op.note,/Not sent before transport: target\/draft changed/);
+    assert.equal(op.original,original);assert.equal(op.submitted,original.trim());
+    assert.ok(f.api.readOriginals().some(r=>r.text===original));
+    assert.equal(f.api.pendingConversationSend(),null);assert.equal(f.el('send-btn').disabled,false);
+    const saved=JSON.parse(f.storage.get(f.api.K.claudeSend+':'+f.t.executionId+'/1'));
+    assert.equal(saved.notSent,true);assert.equal(saved.original,original);
+    const reload=setup({storage:f.storage});reload.box.value=reload.storage.get(reload.api.K.draft);
+    reload.api.initializeClaudeJournal();await reload.api.pollClaudeManager();
+    assert.equal(reload.box.value,current);assert.equal(reload.api.pendingConversationSend(),null);assert.equal(reload.el('send-btn').disabled,false);
+    assert.equal(reload.server.calls.filter(c=>c.url.includes('/receipt?')).length,0,'a proven non-send needs no host receipt');
+    assert.match(reload.el('claude-send-receipt').textContent,/not sent: target\/draft changed/);
+    await reload.api.send();assert.equal(posts(reload).length,1,'a later deliberate Send is free to use a new ID');
+    assert.notEqual(posts(reload)[0].body.messageUuid,op.messageUuid);assert.equal(posts(reload)[0].body.original,current);
   }
+});
+test('U53 request serialization is pre-transport, whereas a synchronous transport failure stays query-only through reload',async()=>{
+  const local=setup();local.box.value='  local preparation Ω\n ';local.api.saveDraft();
+  vm.runInContext(`const realStringify=JSON.stringify; JSON.stringify=function(value,...args) {
+    if (value?.messageUuid && value.targetRef) throw new Error('scheduled Send serialization failure');
+    return realStringify(value,...args);
+  };`,local.ctx);
+  await local.api.send();assert.equal(posts(local).length,0);assert.equal(local.api.state.claudeSend.notSent,true);
+  assert.match(local.el('status').textContent,/not submitted.*scheduled Send serialization failure/);
+  const restored=setup({storage:local.storage});restored.box.value=restored.storage.get(restored.api.K.draft);
+  restored.api.initializeClaudeJournal();await restored.api.pollClaudeManager();
+  assert.equal(restored.api.pendingConversationSend(),null);assert.equal(restored.box.value,'  local preparation Ω\n ');
+  const lost=setup();lost.box.value='  transport invoked, no reply Ω\n ';lost.api.saveDraft();const transport=lost.ctx.fetch;
+  lost.ctx.fetch=(url,opts)=>{if(url==='/api/claude/send'){lost.server.calls.push({url,body:JSON.parse(opts.body)});throw new Error('synchronous transport loss');}return transport(url,opts);};
+  await lost.api.send();const op=lost.api.state.claudeSend;assert.equal(posts(lost).length,1);assert.equal(op.notSent,false);assert.equal(op.uncertain,true);
+  const reload=setup({storage:lost.storage});reload.box.value=reload.storage.get(reload.api.K.draft);reload.api.initializeClaudeJournal();
+  await reload.api.pollClaudeManager();await reload.api.send();
+  assert.equal(posts(reload).length,0);assert.equal(reload.api.pendingConversationSend().messageUuid,op.messageUuid);
+  assert.equal(reload.box.value,op.original);assert.ok(reload.server.calls.some(c=>c.url.includes('messageUuid='+op.messageUuid)));
 });
 test('server busy rejection does not strand Send button; subsequent fresh explicit Send can proceed',async()=>{
   const f=setup();f.box.value='original';f.server.sendStatus=409;await f.api.send();assert.equal(f.api.state.claudeSend.refused,true);

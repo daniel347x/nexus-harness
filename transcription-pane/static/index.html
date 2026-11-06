@@ -95,7 +95,6 @@
     <div id="claude-manager-observation" class="fold" role="status"></div>
     <div id="claude-incidents" class="incidents" role="status" hidden></div>
     <div id="claude-way-out" class="row" role="status" hidden><span id="claude-way-out-text"></span>
-      <button id="claude-send-release" class="mini" title="After checking the conversation: release a Send whose delivery was never confirmed, so Send opens. It is never resent; its text stays in originals and in its receipt." hidden>I checked — release it</button>
       <button id="claude-journal-export" class="mini" title="Download the unreadable Send/control journal (originals included), keep a copy here when there is room, record the disposition, then clear it so Send opens. Nothing is resent." hidden>Export &amp; clear journal</button></div>
     <div class="row claude-choices">
       <label>Manager model <select id="claude-model"><option value="claude-haiku-5-5">Haiku 5.5</option><option value="claude-sonnet-5-5">Sonnet 5.5</option><option value="claude-opus-5-5">Opus 5.5</option><option value="claude-fable-5-1">Fable 5.1</option></select></label>
@@ -123,7 +122,6 @@
       <button id="opencode-model-apply" class="mini">Apply model / thinking</button>
       <button id="opencode-refresh" class="mini">Refresh state / receipts</button>
     </div>
-    <button id="opencode-send-release" class="mini" hidden>I checked — release it</button>
     <pre id="opencode-receipts" class="fold" role="status"></pre>
   </section>
 
@@ -152,6 +150,8 @@
   <section class="row buttons">
     <span id="refine-slot"><button id="refine-btn" class="btn btn-refine">✨ Refine</button></span>
     <button id="send-btn" class="btn btn-send">📤 Send</button>
+    <button id="claude-send-release" type="button" class="btn btn-quiet" aria-haspopup="dialog" title="Explain this held Send and its local release; no cancellation or resend" hidden>Release held Send…</button>
+    <button id="opencode-send-release" type="button" class="btn btn-quiet" aria-haspopup="dialog" title="Explain this held OpenCode Send and its local release; no cancellation or resend" hidden>Release held Send…</button>
     <span id="ras-slot"><button id="refine-send-btn" class="btn btn-send" aria-haspopup="menu" aria-expanded="false" aria-controls="ras-menu" aria-label="Refine or After ---, then Send" title="Refine or After ---, then Send: refines, and once Refine has applied its result sends the whole box; nothing is sent if Refine fails, is canceled, or the target or text changes">✨📤 RA&amp;S</button>
       <span id="ras-menu" role="menu" aria-label="Refine or After ---, then Send" hidden>
         <button id="ras-refine" type="button" role="menuitem">Refine, then Send<small>The selection, else everything</small></button>

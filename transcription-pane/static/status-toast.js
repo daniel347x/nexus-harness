@@ -133,6 +133,32 @@ function createSendCue(box, win=box.ownerDocument?.defaultView || globalThis) {
   };
 }
 
-globalThis.opcStatusToast={create:createStatusToast,sendCue:createSendCue};
+// @beacon[
+//   id=opc-pane@confirmHeldSend,
+//   slice_labels=opc-pane,
+//   kind=ast,
+//   comment=Presentation-only held-Send explanation shared by desktop and phone: exact identity and reason, local-release consequences, then Dan's I checked disposition or Keep waiting. Native modal focus/Escape and thumb-sized buttons; no timer, transport, receipt mutation or ordinary-Send confirmation.,
+// ]
+function confirmHeldSend({identity,reason}, doc=document) {
+  const dialog=doc.createElement('dialog'); dialog.className='pane-held-send-dialog';
+  const title=doc.createElement('h2'), who=doc.createElement('p'), why=doc.createElement('p'), consequence=doc.createElement('p'), actions=doc.createElement('div');
+  title.id='pane-held-send-title'; title.textContent='Release held Send?';
+  who.textContent=identity; why.textContent='Why it is held: '+reason;
+  consequence.id='pane-held-send-consequence';
+  consequence.textContent='Check the conversation to see whether this message arrived. Release removes only this browser’s hold: it does not cancel host work or resend this message. The exact original and any receipts stay retained. Your next deliberate Send is a new message.';
+  const keep=doc.createElement('button'), release=doc.createElement('button');
+  keep.type=release.type='button'; keep.textContent='Keep waiting'; release.textContent='I checked — release it';
+  keep.onclick=()=>dialog.close(''); release.onclick=()=>dialog.close('release');
+  actions.append(keep,release); dialog.append(title,who,why,consequence,actions);
+  dialog.setAttribute('aria-labelledby',title.id); dialog.setAttribute('aria-describedby',consequence.id);
+  return new Promise(resolve=>{
+    dialog.addEventListener('close',()=>{ const checked=dialog.returnValue === 'release'; dialog.remove(); resolve(checked); },{once:true});
+    // Send shortcuts belong to this dialog while it is open, never to the draft underneath it.
+    dialog.addEventListener('keydown',event=>event.stopPropagation());
+    doc.body.append(dialog); dialog.showModal(); keep.focus({preventScroll:true});
+  });
+}
+
+globalThis.opcStatusToast={create:createStatusToast,sendCue:createSendCue,confirmHeldSend};
 const paneStatus=document.getElementById('m-status') || document.getElementById('status');
 if (paneStatus) createStatusToast(paneStatus);

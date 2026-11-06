@@ -46,3 +46,15 @@
 :root[data-glare="on"] .pane-status-log { color: #fff; font-size: 15px; }
 :root[data-glare="on"] .pane-status-entry time { color: #f1f4f9; font-size: 13px; }
 @media (prefers-reduced-motion: reduce) { .pane-toast { transition: none; } }
+/* The deliberate held-Send explanation only; ordinary Send never opens it. Native dialog supplies
+   focus containment and Escape. Long exact identities wrap instead of pushing phone controls offscreen. */
+.pane-held-send-dialog { box-sizing: border-box; width: min(560px, calc(100% - 24px)); max-height: calc(100dvh - 24px);
+  overflow: auto; padding: 18px; border: 1px solid #8193b4; border-radius: 12px; background: #151d2b; color: #e3ecfc;
+  font: 15px/1.45 system-ui, -apple-system, sans-serif; overflow-wrap: anywhere; }
+.pane-held-send-dialog::backdrop { background: #0009; }
+.pane-held-send-dialog h2 { margin: 0 0 12px; font-size: 19px; }
+.pane-held-send-dialog > div { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; }
+.pane-held-send-dialog button { min-height: 44px; padding: 8px 12px; border: 1px solid #8193b4; border-radius: 8px;
+  background: #202c40; color: inherit; font: inherit; cursor: pointer; touch-action: manipulation; }
+.pane-held-send-dialog button:focus-visible { outline: 2px solid #91baff; outline-offset: 2px; }
+:root[data-glare="on"] .pane-held-send-dialog { color: #fff; }

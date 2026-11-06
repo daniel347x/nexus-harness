@@ -1516,8 +1516,14 @@ still unknown, not failed: its saved opening returns to the empty editor or a se
 with one nonpersistent note to check Manager Sessions before sending it or starting another Manager.
 The full launch record and any earlier evidence stay retained; no create or Send is repeated.
 Offline, authentication and server/read errors keep the same query-only observation.
-**I checked — release it** records your deliberate Send disposition after looking at the
-conversation; it keeps the original and never resends it. Exact native evidence can clear only the
+While a Send is held, **Release held Send…** is immediately clickable beside Send (on the phone,
+directly below its action row), including after reload. It opens an explanation naming the exact
+operation/message, why it is held, and what release means; **I checked — release it** records your
+deliberate disposition after looking at the conversation. It removes only this browser's hold, does
+not cancel host work or resend anything, and keeps the exact original and receipts. A proven local
+failure before the execute transport is invoked is instead recorded as **not sent**, with its reason;
+the draft/original stay and no unresolved hold returns on reload. Preparation's `/intent` request is
+not a Send. Exact native evidence can clear only the
 unchanged same target/draft and persisted original. Desktop reload keeps its draft; the phone retains
 its existing exact-restored-draft recovery rule. Edits, retargets and away-and-back changes invalidate
 older work monotonically. Another target's receipt cannot clear or hold the current draft.
@@ -1641,13 +1647,19 @@ Send flushes this tab's pending draft save before journaling; a failed flush ret
 Draft clear requires the stored draft still to equal the sent original, and is itself persisted/read back before clearing the visible box. Completion is a turn
 receipt, not task acceptance or proof that background tools stopped.
 
+A failure proven before the Send transport is invoked (including a changed final draft/target
+witness after journal preparation, draft marking or request serialization) is recorded as **not sent**
+with its reason. It keeps the current draft and exact original and does not hold Send through reload.
+Transport invocation is only a possibly-posted boundary, never proof that the host received it.
 A lost response, invalid reply or observation timeout queries the **same receipt** only, never
 repeats Send. Reload recovers its UUID, but cannot clear the new page's draft. A missing receipt
-stays uncertain for that execution+generation, not permission to resend it. A Send still unconfirmed
-after 30 s holds the conversation's next Send with that reason in view and the way through,
-**I checked — release it**: your deliberate disposition after looking at the conversation, recorded on
-the journal entry (`released`); the original stays in ↩ originals and its receipt line, it is never
-resent, and the next Send is a new message. Old-target receipts
+stays uncertain for that execution+generation, not permission to resend it. While it holds the next
+Send, **Release held Send…** is immediately clickable beside Send, without waiting for a timer or the
+outstanding request to finish. Its pop-up names the exact message/Manager, reason and consequence,
+then offers **I checked — release it**: your deliberate disposition after looking at the conversation,
+recorded on the journal entry (`released`). It removes only the local hold, never cancels host work
+or resends; the original stays in ↩ originals and its receipt line, and the next deliberate Send is a
+new message. Late receipt evidence stays retained without clearing a released draft. Old-target receipts
 remain visible and query-only, but never block a deliberate Send or Interrupt to a new Manager.
 Use the host receipt/incident/raw log review in
 `docs/claude-headless-manager.md`. Preserve browser keys; no blanket storage clear or blind resend.
@@ -4551,9 +4563,12 @@ settings**, **Teams message break**, **Strip diagnostics** and **Status messages
   the same Manager; exact delivered text restored after a reload can clear too. The button stays
   disabled from the press until that Send is settled (its exact ACK, a busy Manager's steer
   delivered, a refusal, or a failure before the POST), so a second tap can never send it twice; a
-  reload restores the lock from the journal. If still stuck after about 30 seconds, look at the
-  conversation, then use **I checked — release it** below the action row, the lock's way out.
-  This conditional link records your disposition and preserves the original, making no POST; any
+  reload restores a genuinely unresolved hold from the journal. A proven local pre-transport failure
+  records **not sent** with its reason, preserves the current draft and exact original, and restores
+  no hold. While held, **Release held Send…** is immediately available as a thumb-sized button just
+  below the action row. It opens the exact identity/reason and explains the consequence, then offers
+  **I checked — release it** after you look at the conversation. This records only your local
+  disposition, preserving the original and receipts without cancelling host work or making a POST; any
   later press of Send is a genuinely new message. Unreadable journal records are shown as
   copyable raw text and set aside without holding Send.
 - **RA&S** (Refine or After ---, then Send) is for when you will send as soon as Refine returns: tap it,

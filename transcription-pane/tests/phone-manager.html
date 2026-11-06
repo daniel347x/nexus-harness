@@ -1427,9 +1427,12 @@
       phoneFixture.requests.some(([u])=>u.includes('/receipt?')&&u.includes(uncertain.messageUuid))&&el('send').disabled);
     phoneFixture.receiptMode='mismatch';await api.pollReceipts();
     check('mismatched receipt never clears or permits resend',box.value==='  Uncertain exact original.\n'&&api.state.journals.get(uncertain.messageUuid).state!=='settled');
-    phoneFixture.receiptMode='null';phoneFixture.now+=31000;await api.pollReceipts();
-    const release=el('release').querySelector('a');check('stuck Send gets contextual release, not an extra normal button',!!release&&release.textContent==='I checked — release it'&&el('actions').children.length===5);
-    release.click();check('release preserves text/original and makes no POST/control; it is the lock’s way out: Send opens',box.value==='  Uncertain exact original.\n'&&phoneFixture.posts.length===sendsBefore+1&&
+    phoneFixture.receiptMode='null';await api.pollReceipts();
+    const release=el('release').querySelector('button');check('held Send immediately gets an enabled explanatory release button beside the ordinary action row',!!release&&!release.disabled&&release.textContent==='Release held Send…'&&el('actions').children.length===5);
+    release.click();await until(()=>d.querySelector('.pane-held-send-dialog')?.open);
+    check('held-Send explanation names its exact ID and says local release is not host cancellation or resend',d.querySelector('.pane-held-send-dialog').textContent.includes(uncertain.messageUuid)&&d.querySelector('.pane-held-send-dialog').textContent.includes('does not cancel host work or resend'));
+    d.querySelector('.pane-held-send-dialog button:last-child').click();await until(()=>api.state.journals.get(uncertain.messageUuid).state==='released');
+    check('release preserves text/original and makes no POST/control; it is the lock’s way out: Send opens',box.value==='  Uncertain exact original.\n'&&phoneFixture.posts.length===sendsBefore+1&&
       api.state.journals.get(uncertain.messageUuid).state==='released'&&phoneFixture.controls.length===0&&!el('send').disabled);
     phoneFixture.receiptMode='ack';await api.pollReceipts();
     check('late ACK after deliberate release cannot clear retained text',box.value==='  Uncertain exact original.\n'&&api.state.journals.get(uncertain.messageUuid).state==='released');

@@ -320,7 +320,7 @@ test('a live target with an unresolved Send on the same conversation refuses and
   assert.match(f.el('status').textContent,/Not sent — your previous message 00000000 to this conversation has no confirmed delivery yet .*I checked — release it.*never resent/);
   assert.equal(f.el('claude-send-release').hidden,false);
   // Dan's deliberate disposition: recorded on the journal entry, never a resend; the next Send is a new message.
-  f.api.releaseClaudeSend();
+  await f.api.releaseClaudeSend();
   const saved=JSON.parse(f.storage.get(f.api.K.claudeSend+':'+EX+'/1'));
   assert.equal(saved.released.by,'operator');
   assert.equal(saved.original,'unresolved live message');           // the original stays recoverable
@@ -331,16 +331,17 @@ test('a live target with an unresolved Send on the same conversation refuses and
   assert.equal(sends(f)[0].original,'must not repeat blindly');
 });
 
-test('audit #6: a fresh unconfirmed Send is not offered for release yet; an unreadable journal is exported, recorded and cleared',{timeout:20000},async()=>{
+test('U53 a fresh held Send immediately offers explanation/release; an unreadable journal keeps its export disposition',{timeout:20000},async()=>{
   const f=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
   const fresh={schemaVersion:1,target:liveSnapshot(),messageUuid:'00000000-0000-4000-8000-000000000003',at:Date.now(),
     original:'just sent',submitted:'just sent',frozen:{},acknowledged:false,uncertain:false,receipt:{durable:true}};
   f.storage.set(f.api.K.claudeSend,JSON.stringify(fresh));
   f.api.initializeClaudeJournal();
-  assert.equal(f.api.stuckClaudeSend(),null);
+  assert.equal(f.api.stuckClaudeSend().messageUuid,fresh.messageUuid);
   f.box.value='second';await f.api.send();
   assert.equal(sends(f).length,0);
-  assert.match(f.el('status').textContent,/still awaiting its delivery confirmation/);
+  assert.match(f.el('status').textContent,/I checked — release it/);
+  assert.equal(f.el('claude-send-release').hidden,false);assert.equal(f.el('claude-send-release').disabled,false);
 
   const g=setup({target:liveSnapshot(),readyFromStart:true,generation:1});
   g.storage.set(g.api.K.claudeSend,'{"schemaVersion":2,"slots":["not a slot"]}');
