@@ -339,7 +339,7 @@ class ResponseObserver:
 #   id=opc-stream@RelayWitness,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Relay-owned immutable transport cells publish actual EOF and successful terminator flush or the real error edge without a parser or disk lock.,
+#   comment=Relay-owned immutable transport cells publish actual ending or error edges independently of parsing; memory-only changed-key and terminal-input hand-offs preserve concurrent admission and queued enrichment lifetime.,
 # ]
 class RelayWitness:
     """Only Relay mutates these physical facts; all publication is memory-only."""
@@ -637,7 +637,7 @@ class ObservationStore:
     #   id=opc-stream@serve_live,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Independent local observation transport serves only original immutable relay/retry cells and published enrichment/failure facts throughout drain; no model socket parser native scan or persistence is involved.,
+    #   comment=Independent local transport serves original immutable relay/retry cells with revision reuse and fresh safe progress/failure scalars throughout drain; it reads no model socket and joins no parser native scan or persistence.,
     # ]
     def _serve_live(self):
         while not self.live_stopped.is_set():
@@ -2077,7 +2077,7 @@ class ObservationStore:
     #   id=opc-stream@collect_before_restart,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Lifecycle-only collection requires EOF plus current original-need certificates before clearing seven-day finished native epochs; exact proofs and exclusive read exclusion preserve evidence without blocking restart.,
+    #   comment=Lifecycle-only collection indexes each durable file/need certificate once then requires matching EOF from every live consumer and coverage of current original needs; exact proofs read exclusion seven-day retention and evidence-night pins stay intact.,
     # ]
     def collect_before_restart(self, *, proxy_pids=(), process_alive=None):
         """Collect finished epochs, not generations, immediately before a proxy restart.
@@ -2491,7 +2491,7 @@ def wire_identity_witness(row, semantic, previous=None):
 #   id=opc-stream@current_native_needs,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Selects coherent original unresolved and live pending native obligations minus exact positive proofs for collection certificates and competition-dependency release; unrelated routes and foreign adoptions cannot create needs.,
+#   comment=Selects coherent original unresolved and live pending needs through keyed exact positive proofs for collection and competition-dependency release; unrelated routes and foreign adoptions still create no authority.,
 # ]
 def current_native_needs(snapshots, alive):
     """Coherent original needs minus keyed exact proofs; byte EOF alone says nothing."""
