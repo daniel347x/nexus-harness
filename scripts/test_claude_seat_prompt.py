@@ -161,7 +161,9 @@ def test_conductor_runtime_carries_the_script_dispatch_and_background_wait_rules
                  "End your turn", "Never `cmd &`", "write-ahead", "4 needs attention and 5 UNKNOWN",
                  f"bash {sp.OC_SELF_RESUME}", "mcp__context__context_status", "mcp__workflowy__node",
                  "never writes code", "Every seat role now carries the same built-ins", "implementation authority",
-                 "a steer reaches a busy Claude\n  session at its next tool step", f"bash {sp.OC_SEAT} dispatch --agent ‹cast agent›",
+                 "A steer reaches a busy Claude session at its next tool step", "`Manager-Session-NNN asks:`",
+                 "`Manager-Session-NNN rules, under [ap:X]:`", "`Question from worker on [ap:S] (not Dan)`",
+                 f"bash {sp.OC_SEAT} dispatch --agent ‹cast agent›",
                  "the same command with `--lead`", "A Claude agent's lead seat is always fresh",
                  f"bash {sp.OC_SEAT} resume ‹id›", "a new flat leg, or the same interrupted piece",
                  "execution: {backend: claude", sp.ROOT_SEARCH_ENFORCEMENT):
