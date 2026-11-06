@@ -256,20 +256,51 @@ repair rate. Protected path-like glue and missed proposals still remain.
 On the 15 damaged requests, median added latency was **9.56 seconds**, maximum
 **30 seconds**. Reported cost for the 37 completed qualification calls was
 **$0.02741**; possible charges for the two aborted calls are unknown. The fixed
-08:53:40–09:53:40 UTC production cohort on November 6 had 203 natural selected
-write calls, one flagged write and five unavailable/invalid-input gaps, after
-excluding one labelled test: **one expected cleanup call/hour** at that observed
-workload, not a future ceiling. The current real short-join note's call cost
-$0.00122 and took 12.97 seconds offline. Clean unflagged writes make no model call.
+08:58:49–11:28:57 UTC cohort on November 6, after verification of all upstream
+fixes, had **642 natural selected GPT writes and two flagged writes** (0.31%),
+excluding four labelled tests and 15 historical-file/invalid-input gaps. Both
+flags match retained live tap alerts. That is **0.80 cleanup requests/hour** at
+the observed workload, not a future ceiling. The newer real short-join note's
+call cost $0.00122 and took 12.97 seconds offline. Clean unflagged writes make
+no model call.
 
 Dan authorized activation on significant real short-join reduction, near-zero
 clean alarms with no wrong clean-text spaces, and modest load. These offline results
 meet that incremental bar, **not a zero-junk guarantee**. The 140 frozen Claude controls
-still produce zero detector alarms; no scoring, vocabulary, field-selection or
-alert-path change was made. Fuller-context stronger-model comparisons are retained
-under `runon-safeguard/leg4/`; they did not establish a better qualified production
-route. No fallback or retry was added. Per-field answers, applied/dropped ledgers,
-remaining-join inventories, costs and latency receipts are retained there.
+still produce zero detector alarms. Apart from the narrow two-letter segment
+admission above, the detector, frozen vocabulary, field selection and alert path
+are unchanged. Per-field answers, applied/dropped ledgers, remaining-join
+inventories, costs and latency receipts are retained under
+`runon-safeguard/leg4/` and `leg5/`. No fallback or retry was added.
+
+The no-limit Claude trials reuse all 15 completed Opus damaged answers and add
+the 24 clean fields; Sonnet 5.5 high also ran on all 39 fields. Both used fuller
+preceding context and the existing Max host, not a per-token route. All final
+accepted insertions were inspected; detector silence was not treated as full repair.
+
+| Candidate | Damaged fields, full / partial / deadline original | Correct inserted spaces | Wrong clean changes | Median damaged delay |
+|---|---|---:|---|---:|
+| DeepSeek, production 30-second budget | 1 / 12 / 2 | 497 | 0 of 24 | 9.56 s |
+| Opus 5.5 high, no trial deadline | 1 / 14 / 0 | 1,177 | 0 of 24 | 58.49 s |
+| Sonnet 5.5 high, no trial deadline | 1 / 14 / 0 | 1,227 | 0 of 24 | 46.00 s |
+
+Claude improves partial coverage, not the full-repair rate: protected technical
+glue still remains. Opus took at least 481.37 seconds on one field; one earlier
+elapsed value is only a lower bound. Sonnet's maximum was 180.59 seconds. Clean
+no-op medians were 13.95 seconds for Opus and 12.39 seconds for Sonnet. These include
+native startup and fuller context, unlike DeepSeek's direct request. The shared
+Max meter stayed at a rounded 87%; that is not a per-model quota attribution.
+One Sonnet host input produced two native model generations (first thinking-only
+refusal, then a completed answer), not a resend by the trial. Exact final-receipt
+collection and real generation cost need qualification for a production bridge.
+
+**Production remains DeepSeek with its 30-second deadline.** Dan decides whether
+a future Claude route should wait inline without a repair deadline or edit after
+landing. Neither route is built. Inline fits the current invocation owner; an
+after-landing edit additionally needs the actual created target, an exact expected
+snapshot/conditional update and one owned follow-up receipt so newer work is not
+overwritten. Either would replace the cleanup route, not add a second model or
+fallback. The bounded samples do not establish a universal clean-error guarantee.
 
 The live-path qualification exposed a payload handoff bug, not a model or validator
 failure. A bounded TEST trace showed one DeepSeek response with all three correct
