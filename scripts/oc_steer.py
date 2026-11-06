@@ -900,8 +900,9 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
                            status: str, detail: str, *, worker_socket: str | None, is_worker: bool,
                            manager: dict | None = None, home: tuple[str, str] | None = None) -> int:
     """--record after a delivered steer, on either backend: capture it, print where it landed; a failed capture never
-    resends the steer. A Manager target's record goes to manager['record_parent'] (the target session's Dock, or a
-    non-Manager sender's program 📁 Working notes); a Conductor steer's to `home` (program_record_home)."""
+    resends the steer. A Manager target's record goes to manager['record_parent'] (from a worker, lead seat or helper:
+    its own socket; from a Conductor: its program's 📁 Working notes, else the root; otherwise the target session's
+    Dock); a Conductor steer's to `home` (program_record_home)."""
     try:
         if manager:
             reply = await record_steer(args.program, short, row, sid, message, status, detail,
@@ -939,7 +940,7 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
 #   role=record_steer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Record an already delivered steer under the worker socket or the parent its caller names (a Conductor steer: the program's 📁 Working notes, else the root; a Manager target: the target session's Dock, or a non-Manager sender's Working notes); name/body overrides carry oc_ask's 💬 Q&A record. The Workflowy client recovers only this capture under its invocation key and never resends the steer.,
+#   comment=Record an already delivered steer under the worker socket or the parent its caller names (a Conductor steer: the program's 📁 Working notes, else the root; a Manager target: from a worker, lead seat or helper its own socket, from a Conductor its program's 📁 Working notes else the root, otherwise the target session's Dock); name/body overrides carry oc_ask's 💬 Q&A record. The Workflowy client recovers only this capture under its invocation key and never resends the steer.,
 # ]
 async def record_steer(program: str | None, short: str, row: dict | None, sid: str, message: str, status: str,
                        delivered: str, *, worker_socket: str | None = None, is_worker: bool = False,
@@ -1302,7 +1303,7 @@ def main() -> None:
                                   "(exact, or cc- plus 8+ hex); overrides the registry lookup")
     ap.add_argument("--session", help="a Manager's stamp NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending. A session known not to be a Manager is labelled as itself: its --session is ignored (a program) or refused (a Manager)")
     ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
-    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: beside the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, in its program's Working notes)")
+    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: beside the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, a worker's, lead seat's or helper's under its own socket, a Conductor's in its program's Working notes, else the root)")
     ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")
     ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
     ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")
