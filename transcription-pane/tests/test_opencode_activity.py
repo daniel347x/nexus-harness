@@ -48,12 +48,14 @@ def user(mid="msg_user", created=NOW - 40):
 class FakeOpenCode:
     """A scripted OpenCode: one busy map, per-session newest-message pages and a per-path hook."""
 
-    def __init__(self, active=(), pages=None, active_answer=None, fail_active=None, shells=None):
+    def __init__(self, active=(), pages=None, active_answer=None, fail_active=None, shells=None, locations=None):
         self.active = list(active)
         self.pages = dict(pages or {})
         self.active_answer = active_answer
         self.fail_active = fail_active
         self.shells = shells or {}
+        self.locations = [{'directory': directory} for directory in
+                          (['/default'] if locations is None else locations)]
         self.calls = []
         self.hook = None
 
@@ -66,6 +68,10 @@ class FakeOpenCode:
                 raise Unavailable(self.fail_active)
             answer = self.active_answer if self.active_answer is not None else {
                 "data": {sid: {"type": "running"} for sid in self.active}}
+        elif path == '/api/debug/location':
+            if isinstance(self.locations, Exception):
+                raise self.locations
+            answer = self.locations
         elif urlsplit(path).path == '/api/shell':
             directory = parse_qs(urlsplit(path).query).get('location[directory]', ['/default'])[0]
             value = self.shells.get(directory, [])
@@ -102,7 +108,9 @@ class ActivityReader(unittest.TestCase):
             paths.append(path)
             if path == "/api/session/active":
                 return {"data": {SID_A: {"type": "running"}}}
-            if path == '/api/shell':
+            if path == '/api/debug/location':
+                return [{'directory': '/default'}]
+            if urlsplit(path).path == '/api/shell':
                 return {'data': []}
             answer = ({"data": [user("notification" + str(i)) for i in range(4)], "cursor": {"next": "older"}}
                       if "cursor=older" not in path else
@@ -287,20 +295,24 @@ class ActivityReader(unittest.TestCase):
         self.assertEqual(got["sessions"][0]["toolStatus"], "unavailable")
         self.assertIn("deadline", got["sessions"][0]["error"])
 
-    def test_idle_owner_shells_are_read_once_per_location_without_message_or_output_reads(self):
+    def test_idle_owner_shells_in_busy_locations_need_no_idle_message_or_output_reads(self):
         command = 'ssh a100 "while tmux has-session -t job; do sleep 30; done"'
         shell = {'id': 'sh_fixtureAAA1', 'status': 'running', 'command': command,
                  'metadata': {'sessionID': SID_A}, 'time': {'started': (NOW - 3600) * 1000},
                  'file': '/private/output', 'pid': 123}
         timer = {**shell, 'id': 'sh_fixtureBBB2', 'command': 'bash oc.sh timer 15m',
                  'metadata': {'sessionID': SID_B}}
-        fake = FakeOpenCode(shells={'/worker': [shell], '/conductor': [timer]})
+        active = ['ses_anotherAAA', 'ses_anotherBBB']
+        fake = FakeOpenCode(active=active, pages={sid: [idle()] for sid in active},
+                            shells={'/worker': [shell], '/conductor': [timer]},
+                            locations=['/default', '/worker', '/conductor'])
         reader = self.reader(fake)
         reader.sessions_by_id = {SID_A: {'id': SID_A, 'location': {'directory': '/worker'}},
                                  SID_B: {'id': SID_B, 'location': {'directory': '/conductor'}},
-                                 'ses_anotherAAA': {'id': 'ses_anotherAAA', 'location': {'directory': '/worker'}}}
+                                 'ses_anotherAAA': {'id': 'ses_anotherAAA', 'location': {'directory': '/worker'}},
+                                 'ses_anotherBBB': {'id': 'ses_anotherBBB', 'location': {'directory': '/conductor'}}}
         got = reader.activity()
-        self.assertEqual(got['active'], [])                    # no foreground turn at either owner
+        self.assertEqual(got['active'], active)                # both shell owners themselves remain idle
         by_id = {row['id']: row for row in got['sessions']}
         self.assertEqual(by_id[SID_A]['runningCalls'], [])
         self.assertEqual(by_id[SID_A]['runningShells'], [
@@ -309,9 +321,82 @@ class ActivityReader(unittest.TestCase):
         self.assertEqual(by_id[SID_A]['shellObservedAt'], NOW)
         self.assertEqual(len(got['shellLocations']), 3)
         self.assertTrue(all(row['status'] == 'complete' for row in got['shellLocations']))
-        self.assertEqual(len(fake.calls), 4)                  # busy + default + two distinct locations
-        self.assertEqual(fake.detail_reads(), [])
+        self.assertEqual(len(fake.calls), 7)                  # busy + loaded list + three locations + two active details
+        self.assertEqual({path.split('/api/session/')[1].split('/message')[0]
+                          for path in fake.detail_reads()}, set(active))
         self.assertFalse(any('output' in path for path in fake.calls))
+
+    def test_only_loaded_locations_are_scanned_not_hundreds_of_stored_directories(self):
+        active = [SID_A, SID_B, 'ses_activeCCC', 'ses_missingDDD', 'ses_nodirEEE']
+        fake = FakeOpenCode(active=active, pages={sid: [idle()] for sid in active},
+                            locations=['/default', '/worker', '/other', '/worker'])
+        reader = self.reader(fake)
+        reader.sessions_by_id = {
+            **{'ses_old%04d' % n: {'id': 'ses_old%04d' % n,
+                                  'location': {'directory': '/retired/job-%04d' % n}}
+               for n in range(500)},
+            SID_A: {'id': SID_A, 'location': {'directory': '/worker'}},
+            SID_B: {'id': SID_B, 'location': {'directory': '/worker'}},
+            'ses_activeCCC': {'id': 'ses_activeCCC', 'location': {'directory': '/other'}},
+            'ses_nodirEEE': {'id': 'ses_nodirEEE'}}
+        got = reader.activity()
+        shell_reads = [path for path in fake.calls if urlsplit(path).path == '/api/shell']
+        self.assertEqual(len(shell_reads), 3)                  # distinct loaded locations only, including idle ones
+        self.assertEqual(fake.calls.count('/api/debug/location'), 1)
+        self.assertTrue(all('location%5Bdirectory%5D=' in path for path in shell_reads))
+        self.assertEqual({parse_qs(urlsplit(path).query).get('location[directory]', ['/default'])[0]
+                          for path in shell_reads}, {'/default', '/worker', '/other'})
+        self.assertEqual(got['active'], sorted(active))
+        self.assertEqual(len(fake.detail_reads()), len(active))
+        self.assertEqual({row['directory'] for row in got['shellLocations']},
+                         {'/default', '/worker', '/other'})
+        self.assertTrue(all(row['toolStatus'] == 'complete' for row in got['sessions']))
+
+    def test_a_location_no_longer_loaded_is_not_probed_or_fabricated_empty(self):
+        shell = {'id': 'sh_fixtureAAA1', 'status': 'running', 'command': 'long watcher',
+                 'metadata': {'sessionID': SID_B}, 'time': {'started': NOW * 1000}}
+        fake = FakeOpenCode(active=[SID_A], pages={SID_A: [idle()]}, shells={'/worker': [shell]},
+                            locations=['/default', '/worker'])
+        clock = [NOW]
+        reader = self.reader(fake, clock=lambda: clock[0])
+        reader.sessions_by_id = {SID_A: {'id': SID_A, 'location': {'directory': '/worker'}}}
+        self.assertIn(SID_B, {row['id'] for row in reader.activity()['sessions']})
+        fake.calls.clear()
+        fake.active = []
+        fake.locations = [{'directory': '/default'}]
+        clock[0] += 2
+        reader.activity()                                     # stale cached answer while refresh runs
+        got = reader.activity()
+        self.assertEqual(fake.calls, ['/api/session/active', '/api/debug/location',
+                                     '/api/shell?location%5Bdirectory%5D=%2Fdefault'])
+        self.assertEqual(got['active'], [])
+        self.assertEqual(got['sessions'], [])
+        self.assertEqual({row['directory'] for row in got['shellLocations']}, {'/default'})
+
+    def test_loaded_idle_owner_needs_no_inventory_and_empty_loaded_list_has_no_default_fallback(self):
+        shell = {'id': 'sh_fixtureAAA1', 'status': 'running', 'command': 'long watcher',
+                 'metadata': {'sessionID': SID_A}, 'time': {'started': NOW * 1000}}
+        fake = FakeOpenCode(locations=['/not-in-inventory'], shells={'/not-in-inventory': [shell]})
+        got = self.reader(fake).activity()
+        self.assertEqual(got['sessions'][0]['id'], SID_A)
+        self.assertEqual(got['sessions'][0]['runningShells'][0]['command'], 'long watcher')
+        self.assertEqual(fake.detail_reads(), [])
+        empty = FakeOpenCode(locations=[])
+        got = self.reader(empty).activity()
+        self.assertEqual(got['shellLocations'], [])
+        self.assertEqual(empty.calls, ['/api/session/active', '/api/debug/location'])
+
+    def test_loaded_location_failure_is_unknown_without_a_cold_directory_fallback(self):
+        for value in (Unavailable('location list down'), {}, [{}], [{'directory': None}]):
+            with self.subTest(value=value):
+                fake = FakeOpenCode()
+                fake.locations = value
+                reader = self.reader(fake)
+                reader.sessions_by_id = {SID_A: {'id': SID_A, 'location': {'directory': '/cold'}}}
+                got = reader.activity()
+                self.assertEqual(got['status'], 'unavailable')
+                self.assertNotIn('active', got)
+                self.assertFalse(any(urlsplit(path).path == '/api/shell' for path in fake.calls))
 
     def test_shell_completion_and_location_failure_never_become_stale_waits_or_hide_busy(self):
         shell = {'id': 'sh_fixtureAAA1', 'status': 'running', 'command': 'bash oc.sh timer 15m',
@@ -338,11 +423,13 @@ class ActivityReader(unittest.TestCase):
     def test_default_location_and_explicit_location_do_not_duplicate_a_shell(self):
         shell = {'id': 'sh_fixtureAAA1', 'status': 'running', 'command': 'bash oc.sh timer 15m',
                  'metadata': {'sessionID': SID_A}, 'time': {'started': NOW * 1000}}
-        reader = self.reader(FakeOpenCode(shells={'/default': [shell]}))
+        fake = FakeOpenCode(active=[SID_A], pages={SID_A: [idle()]}, shells={'/default': [shell]})
+        reader = self.reader(fake)
         reader.sessions_by_id = {SID_A: {'id': SID_A, 'location': {'directory': '/default'}}}
         got = reader.activity()
         self.assertEqual(len(got['shellLocations']), 1)
         self.assertEqual(len(got['sessions'][0]['runningShells']), 1)
+        self.assertEqual(len([path for path in fake.calls if urlsplit(path).path == '/api/shell']), 1)
 
     def test_malformed_shell_list_and_entry_are_unknown_not_known_empty(self):
         for value in ('not a list', [{'id': 'sh_fixtureAAA1', 'status': 'running'}],

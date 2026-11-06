@@ -919,8 +919,12 @@ say not recorded / not listed. Commands begin with tasks started after the host'
 **OpenCode waits:** every two seconds while Programs is on screen (desktop pane shown, phone Programs view),
 `/api/opencode/activity` reads busy/idle, running
 tools and the live `/api/shell` registry independently of the slower inventory. Shell lists are
-location-scoped: one read per known session directory plus the server default, shared across rows,
-with the existing fanout/deadline and single-flight cache; newly discovered locations join the next cycle.
+location-scoped: `GET /api/debug/location` lists the locations currently loaded in OpenCode without
+booting an evicted folder, then each distinct loaded directory is read once, shared across rows,
+with the existing fanout/deadline and single-flight cache. Stored session directories are not scanned;
+there is no unconditional default-directory fallback. Idle shell owners in loaded locations remain
+visible even before the session inventory arrives. A failed/unreadable location list is activity unknown,
+not an empty scan or an inventory-wide retry.
 Hiding desktop Programs stops its scheduled activity reads, not the selected conversation or Send authority.
 Showing it resumes on the next poll tick; activity can be unknown/partial while the server warms old locations.
 Explicit Refresh still requests activity. Other shown tabs and phone OpenCode Chat can continue polling.
@@ -1103,7 +1107,7 @@ handling; no cross-origin OPTIONS grant; no-store):
 - `GET /api/opencode/activity` — no query; independent fast `active` session IDs, source `observedAt`
   (epoch seconds), and each active session's `runningCalls` plus `toolStatus`. `sessions` also includes
   idle shell owners with `runningShells` (`id`, `status`, full `command`, start `time` in seconds) and
-  `shellObservedAt`. `shellLocations` reports each known directory's separate observation clock/status;
+  `shellObservedAt`. `shellLocations` reports each currently loaded directory's separate observation clock/status;
   a failed directory is unavailable, not a verified empty shell list. No shell outputs or PIDs travel.
   One-second cache, single
   refresh in flight; cached replies disclose `refreshing`/`stale`, never reset the observation clock.
