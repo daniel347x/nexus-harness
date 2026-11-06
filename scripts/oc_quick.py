@@ -58,6 +58,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_seat  # noqa: E402  — the quick-worker and fork-worker starters live there
 import oc_backend  # noqa: E402  — which backend runs the worker (a quick-opus55 worker runs on Claude Code)
 import oc_claude  # noqa: E402  — the Claude host connection (the admission of a Claude Conductor)
+import oc_doorbell  # noqa: E402  — the one wake line on the Conductor it launched
 from oc_client import parse_model_ref  # noqa: E402
 from oc_pins import star_new_program  # noqa: E402
 from oc_card import validate_birth, write_birth  # noqa: E402
@@ -346,7 +347,7 @@ async def write_root(root: str, note: str):
 #   role=main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh quick`: validate required inline Purpose/Owed before writes; resolve maps and admit runtimes (Claude weekly quota and existing cap), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager.,
+#   comment=`oc.sh quick`: validate required inline Purpose/Owed before writes; resolve maps and admit runtimes (Claude weekly quota and existing cap), then root/star/card/job/worker/root note/Conductor, never a Board row. Birth card failure warns with repair and continues; dry-run prints the card without writes; forks inherit the Manager. Its summary ends with the one wake line on the Conductor it started (oc_launch's own copy is not repeated).,
 # ]
 def main() -> int:
     """Launch one quick program with a Purpose card and birth star, never a Board row."""
@@ -498,7 +499,8 @@ def main() -> int:
     print(f"🚀 starting the Conductor: oc_launch.py {root} --seeded --quick --model {a.model} --variant {a.variant}", flush=True)
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     out = (proc.stdout or "") + (proc.stderr or "")
-    print(out.rstrip())
+    # oc_launch's own wake line names the same Conductor: the summary below prints it once, last.
+    print("\n".join(line for line in out.rstrip().splitlines() if not line.startswith("🛎️")))
     conductor = printed_sid(out)
     created = None if conductor else created_sid(out)
 
@@ -515,6 +517,8 @@ def main() -> int:
               "attempt created and ignited (checked on the host), and otherwise refuses and writes nothing; it never "
               "starts a second Conductor. (An unbound OpenCode Conductor is bound by hand, as oc_launch printed above.)")
         print(f"     {relaunch_command(root, a.model, a.variant, a.authority, a.title)}")
+    if conductor or created:
+        print(oc_doorbell.seat_wake_line(conductor or created, oc_doorbell.NO_NOTICE))
     print(RULE)
     return 0 if (proc.returncode == 0 and conductor) else 1
 

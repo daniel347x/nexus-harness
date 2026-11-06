@@ -479,7 +479,7 @@ def render_running(active, sessions, roots=None, proxy=None, notes=()):
 #   id=oc-running@run_running,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Server-wide one-line running jobs: omit identified Manager conversations only; patient reads (30 s active list; sessions from OpenCode's database, the API within 30 s as fallback) so a loaded server answers, UNKNOWN only when it does not; bounded optional ownership verification, no histories or modal push.,
+#   comment=Server-wide one-line running jobs: omit identified Manager conversations only; patient reads (30 s active list; sessions from OpenCode's database, the API within 30 s as fallback) so a loaded server answers, UNKNOWN only when it does not; bounded optional ownership verification, no histories or modal push. Anything running ends with the one wake line.,
 # ]
 async def run_running(no_workflowy=False, verify_programs=False):
     try:
@@ -515,4 +515,6 @@ async def run_running(no_workflowy=False, verify_programs=False):
         roots, extra = await verify_running_roots(owners.candidates(active))
         notes.extend(extra)
     print(render_running(active, sessions, roots, proxy_states(), notes))
+    from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
+    print(wake_line("one of these stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))
     return result

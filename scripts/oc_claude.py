@@ -50,6 +50,7 @@ from oc_backend import (_CANONICAL, EXIT_ATTENTION, EXIT_CONTEXT, EXIT_DONE, EXI
                         claude_launch_choice, account_text, selected_account,
                         connect, cursor_seq, host_socket, hhmm, is_claude_handle, load_settings, quota_guard, quota_line,
                         quota_snapshot, report, resolve_claude_id, same_socket, seat_busy, start_lock)
+import oc_doorbell  # noqa: E402  (the one wake line; imports nothing of this module at load)
 
 HINT = "bash /mnt/e/__daniel347x/__Dan_Root/__repos/opencode-companion/scripts/oc.sh claude"
 """How messages name a follow-on command; a wrapping script (oc_seat, U1b) may set its own."""
@@ -1156,7 +1157,7 @@ def context_of(execution_id: str, *, host: HostConnection | None = None) -> dict
 #   id=oc-claude@info,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`info cc-…` stays a fast gap observer and reports phase/context, actual account versus new-work default, fork/recovery/result evidence and one generation-owned pipe warning; never relabel a live transport from a newer binary proof.,
+#   comment=`info cc-…` stays a fast gap observer and reports phase/context, actual account versus new-work default, fork/recovery/result evidence and one generation-owned pipe warning; a live phase gets the one wake line; never relabel a live transport from a newer binary proof.,
 # ]
 def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = None, out: Callable = print) -> dict:
     """Describe the conversation's actual process account separately from the future-start default."""
@@ -1170,6 +1171,8 @@ def info(execution_id: str, *, tail: int = 1500, host: HostConnection | None = N
     out(f"   socket={record.get('socket') or '—'} · program={record.get('program') or '—'} · parent="
         f"{record.get('parent') or '—'} · conductor={record.get('owning_conductor') or '—'} · launched "
         f"{hhmm(record.get('first_launched_at'))} · last input {hhmm(record.get('last_input_at'))}")
+    if s["phase"] in ("starting", "running", "recovering", "unknown"):
+        out(oc_doorbell.seat_wake_line(eid, oc_doorbell.ONLY_LOOKS))
     if fork := fork_cache(record):
         out("   " + fork["line"])
     if notice := fork_notice_line(record):
@@ -1560,6 +1563,13 @@ def _labels(items: list[str] | None) -> dict | None:
     return labels
 
 
+def _rang(eid: str, code: int) -> int:
+    """A return that leaves `eid` running (2 still running, 5 UNKNOWN): the one wake line, the code passed through."""
+    if code in (EXIT_RUNNING, EXIT_UNKNOWN):
+        print(oc_doorbell.seat_wake_line(eid, oc_doorbell.WAIT_ENDED))
+    return code
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1605,23 +1615,24 @@ def main(argv: list[str] | None = None) -> int:
                         owning_conductor=a.owning_conductor, context_target=a.target, labels=_labels(a.label))
             print(f"   message {res['message_uuid']} · {'acknowledged' if res['acknowledged'] else 'accepted'}")
             if a.no_wait:
-                print(f"   --no-wait: `{HINT} wait {res['execution_id']} --max 540` until it exits 0")
+                print(oc_doorbell.seat_wake_line(res["execution_id"], oc_doorbell.NO_NOTICE))
                 return EXIT_DONE
-            return wait(res["execution_id"], max_s=a.max)
+            return _rang(res["execution_id"], wait(res["execution_id"], max_s=a.max))
         if a.cmd == "status":
             s_ = status(a.id)
             print(json.dumps({k: v for k, v in s_.items() if k != "record"}, indent=2, default=str))
             return EXIT_DONE
         if a.cmd == "wait":
-            return wait(a.id, max_s=a.max)
+            return _rang(a.id, wait(a.id, max_s=a.max))
         if a.cmd == "info":
             info(a.id, tail=a.tail)
             return EXIT_DONE
         if a.cmd == "follow-up":
             res = follow_up(a.id, _text(a.prompt, a.prompt_file, "prompt") or "", force=a.force)
             if a.no_wait:
+                print(oc_doorbell.seat_wake_line(res["execution_id"], oc_doorbell.NO_NOTICE))
                 return EXIT_DONE
-            return wait(res["execution_id"], max_s=a.max)
+            return _rang(res["execution_id"], wait(res["execution_id"], max_s=a.max))
         if a.cmd == "socket":
             rows = sessions_on_socket(a.socket)
             if not rows:
@@ -1630,6 +1641,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{row['id']} · {'BUSY' if row['busy'] else 'idle'} · {row['kind'] or '?'}"
                       f"{' · quick' if row['quick'] else ''} · created {hhmm(row['created'])} · "
                       f"{(row['title'] or row['agent'] or '')[:90]}")
+            if any(row["busy"] for row in rows):
+                print(oc_doorbell.seat_wake_line(f"the job on {a.socket}", oc_doorbell.ONLY_LOOKS,
+                                                 wait=f'--socket "{a.socket}" --max {oc_doorbell.WAKE_MAX}'))
             return EXIT_DONE
         if a.cmd == "cancel":
             cancel(a.id, a.note)

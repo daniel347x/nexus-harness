@@ -80,7 +80,12 @@ Commands (the Manager: oc.sh seat …   ·   a conductor or lead seat: bash scri
                                                              its process ancestry, oc_doorbell.py) closes an earlier Manager
                                                              Session's waiter on the same target, which exits 9 HANDED OVER
                                                              (--keep-others: leave it); an earlier Manager is refused, 9
-                                                             (--force: arm anyway). Every other caller: unchanged
+                                                             (--force: arm anyway). Every other caller: unchanged.
+                                                             An idle OpenCode session whose own background shell still
+                                                             runs is still running (it is resumed when the shell ends).
+                                                             A return at 2 or 5, a --no-wait start and a look at a live
+                                                             session end with the one 🛎️ wake line (oc_doorbell): a
+                                                             top-level session never notifies whoever started it
   wait    --forklift SID [--doorbell program] [--max 3000] → a forklift's doorbell (never forks): the fork's launch by
                                                              default; with program, its quick program's one Conductor's
                                                              first stop; the one call's own codes (MANAGER FORKS)
@@ -1239,9 +1244,8 @@ def cmd_fork(a) -> int:
               if conversation else seat_prompt(sid=sid, base=base, role=role, program=program, socket=a.socket))
     send(sid, prompt)
     if a.no_wait:
-        print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
-        return 0
-    return do_wait(sid, a.timeout)
+        return no_doorbell(sid)
+    return rang(sid, do_wait(sid, a.timeout))
 
 
 def fork_claude_prompt(*, sid: str, base: str, base_socket: str | None, socket: str, program: str | None) -> str:
@@ -1324,9 +1328,8 @@ def fork_claude(a) -> int:
           + ("acknowledged by Claude" if res["acknowledged"] else "accepted and durable, not yet acknowledged"),
           flush=True)
     if a.no_wait:
-        print(f"   --no-wait: `oc_seat wait {eid} --max 540` until it exits 0 (its done line shows the cache HIT/MISS)")
-        return 0
-    return wait_any(eid, a.timeout)
+        return no_doorbell(eid)
+    return rang(eid, wait_any(eid, a.timeout))
 
 
 # ------------------------------------------------------------------------------------ quick workers
@@ -2641,7 +2644,7 @@ def root_policy_maps(root_note: str) -> list[str]:
 #   role=cmd_quick,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context. No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). start_manager_fork proves and starts it; none returns at start, foreground warns with re-arm, background is its own shared fork_doorbell or forklift_wait.,
+#   comment=`oc_seat quick`: fresh/socket forks retained; either runtime's Manager uses one socketless --fork-self call with title, optional forklift/bell/max/variant/allow-high-context. No stdin; its one Workflowy write is the fork's pre-created result AP. A fresh/fork start for a program warns once when it is sealed now (seal_warning, never a refusal). start_manager_fork proves and starts it; none and a foreground call return at start with the one wake line naming the re-arm, background is its own shared fork_doorbell or forklift_wait. A --no-wait start prints the wake line; a waited start prints it when it returns still running.,
 # ]
 def cmd_quick(a) -> int:
     """Start a fresh quick seat/OpenCode fork, or the Manager's one socketless, title-keyed fork call (P1).
@@ -2695,16 +2698,17 @@ def cmd_quick(a) -> int:
         fork = start_manager_fork(title=title, forklift=forklift, doorbell=doorbell, variant=variant,
                                   allow_high_context=allow_high_context)
         max_s = FORK_WAIT_MAX if maximum is None else maximum
+        rearm = (f"--forklift {fork.eid}{' --doorbell program' if doorbell == 'program' else ''} --max {max_s}"
+                 if forklift else f"{fork.eid} --max {max_s} --tail {FORK_RESULT_TAIL}")
         if doorbell == "none":
             print(f"{'🚜 FORKLIFT' if forklift else '🍴 QUICK FORK WORKER'} {fork.eid} · {title} started · no doorbell "
                   f"(--doorbell none): read its final message: oc.sh seat info {fork.eid} "
                   f"--tail {FORK_RESULT_TAIL}", flush=True)
+            print(oc_doorbell.seat_wake_line(fork.eid, "--doorbell none", wait=rearm), flush=True)
             return 0
         if not fork.background:
-            rearm = (f"--forklift {fork.eid}{' --doorbell program' if doorbell == 'program' else ''} --max {max_s}"
-                     if forklift else f"{fork.eid} --max {max_s} --tail {FORK_RESULT_TAIL}")
-            print(f"⚠️ this call ran in the foreground: no automatic doorbell; ring it with oc.sh seat wait "
-                  f"{rearm} (in the background)", flush=True)
+            print(oc_doorbell.seat_wake_line(fork.eid, "this call ran in the foreground, so it is no doorbell",
+                                             wait=rearm), flush=True)
             return 0
         caller, note = oc_doorbell.identify_caller(f"Manager-Session-{manager_session()}")
         if note:
@@ -2759,9 +2763,8 @@ def cmd_quick(a) -> int:
                           variant=variant, target=target, parent_seat=parent_seat, helper=helper, force=force,
                           map_handles=map_handles)
     if no_wait:
-        print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
-        return 0
-    return wait_any(sid, timeout)
+        return no_doorbell(sid)
+    return rang(sid, wait_any(sid, timeout))
 
 
 # ------------------------------------------------------------------------------------ fresh seats: dispatch
@@ -2936,7 +2939,7 @@ def start_dispatch_claude(*, agent: str, socket: str, program: str, lead: bool =
 #   id=oc-seat@cmd_dispatch,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat dispatch`: starts fresh program workers and lead pre-passes on either backend through start_dispatch, after one seal_warning line if the program is sealed now (never a refusal); then wait, or return with --no-wait; independent author jobs fork the completed pre-pass.,
+#   comment=`oc_seat dispatch`: starts fresh program workers and lead pre-passes on either backend through start_dispatch, after one seal_warning line if the program is sealed now (never a refusal); then wait, or return with --no-wait and the one wake line (a top-level seat sends no completion notice: the caller's own background wait is its doorbell); independent author jobs fork the completed pre-pass.,
 # ]
 def cmd_dispatch(a) -> int:
     seal_warning(a.program)
@@ -2944,9 +2947,8 @@ def cmd_dispatch(a) -> int:
                          variant=a.variant, target=a.target, force=a.force,
                          pre_pass=getattr(a, "pre_pass", False))
     if a.no_wait:
-        print(f"   --no-wait: `oc_seat wait {sid} --max 540` until it exits 0")
-        return 0
-    return wait_any(sid, a.timeout)
+        return no_doorbell(sid)
+    return rang(sid, wait_any(sid, a.timeout))
 
 
 # @beacon[
@@ -2966,6 +2968,10 @@ def cmd_socket(a) -> int:
         return 0
     for created, sid, state, kind, title in rows:
         print(f"{sid} · {state} · {kind} · created {hms(created)} · {title[:90]}")
+    if any(state in ("BUSY", "?") for _, _, state, _, _ in rows):
+        label = oc_socket_wait.canonical(a.socket)
+        print(oc_doorbell.seat_wake_line(f"the job on {label}", oc_doorbell.ONLY_LOOKS,
+                                         wait=f'--socket "{label}" --max {oc_doorbell.WAKE_MAX}'), flush=True)
     return 0
 
 
@@ -3049,10 +3055,44 @@ def outcome_of(msgs: list[dict]) -> str:
     return str(o.get("type") or o) if isinstance(o, dict) else str(o)
 
 
+def own_shells(sid: str, session: dict | None = None) -> list[dict]:
+    """The session's own RUNNING background shells (OpenCode's shell tool with `background: true`, which resumes the
+    session when one ends), read only in a folder OpenCode has loaded: `GET /api/debug/location` never boots an
+    evicted folder (the pane's rule), and an evicted folder runs no shell. [] when none; raises when unreadable."""
+    import urllib.parse
+    if session is None:
+        session = oc_get(f"/api/session/{sid}", timeout=20)
+    location = session.get("location") if isinstance(session, dict) else None
+    directory = location.get("directory") if isinstance(location, dict) else None
+    if not directory:
+        return []
+    loaded = oc_get("/api/debug/location", timeout=10)
+    loaded = loaded.get("data") if isinstance(loaded, dict) and "data" in loaded else loaded
+    if not isinstance(loaded, list):
+        raise ValueError("unexpected loaded-location list")
+    if directory not in {ref.get("directory") for ref in loaded if isinstance(ref, dict)}:
+        return []
+    shells = oc_get("/api/shell?" + urllib.parse.urlencode({"location[directory]": directory}), timeout=10)
+    if not isinstance(shells, list):
+        raise ValueError("unexpected shell list")
+    return [sh for sh in shells if isinstance(sh, dict) and sh.get("status") == "running"
+            and (sh.get("metadata") or {}).get("sessionID") == sid]
+
+
+def shell_reason(shells: list[dict]) -> str:
+    """One stable phrase (ids and command heads, no clock) naming an idle session's running background shells."""
+    named = "; ".join(f"{sh.get('id') or '?'} `{' '.join(str(sh.get('command') or '').split())[:80]}`"
+                      for sh in shells[:3])
+    more = f" (+{len(shells) - 3} more)" if len(shells) > 3 else ""
+    return f"idle, waiting on its own background shell{'s' if len(shells) > 1 else ''} {named}{more}"
+
+
 def wait_phase(sid: str) -> tuple[str, list[dict], str]:
     """One lap of `wait` on an OpenCode session → (phase, messages, reason): `done` (oc_pack.run_ended: not running,
-    inbox empty, the newest message the server's idle marker) · `running` · `unknown` (the server could not be read: a
-    restart, an outage) · `gone` (the server says the session does not exist: deleted)."""
+    inbox empty, the newest message the server's idle marker, and no background shell of its own still running) ·
+    `running` (an idle owner of a running shell too: OpenCode resumes it when the shell ends, as the Claude host's
+    bg-wait) · `unknown` (the server could not be read: a restart, an outage) · `gone` (the server says the session does
+    not exist: deleted). Unreadable shells leave the idle marker to decide, with a note as the reason."""
     try:
         active = oc_get("/api/session/active", timeout=20) or {}
         if sid in (active if isinstance(active, dict) else {}) or oc_inbox(sid):
@@ -3065,7 +3105,14 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
     except Exception as e:  # noqa: BLE001  — unreachable, timed out, refused: a restart or an outage
         why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
         return "unknown", [], f"the OpenCode server is unreachable ({why})"
-    return ("done" if msgs and msg_type(msgs[-1]) == "idle" else "running"), msgs, ""
+    if not (msgs and msg_type(msgs[-1]) == "idle"):
+        return "running", msgs, ""
+    try:
+        shells = own_shells(sid)
+    except Exception as e:  # noqa: BLE001 — never a new UNKNOWN: the idle marker decides, as before shells were read
+        why = str(e).splitlines()[0][:160] if str(e) else type(e).__name__
+        return "done", msgs, f"(its background shells could not be read: {why}; done by its idle marker)"
+    return ("running", msgs, shell_reason(shells)) if shells else ("done", msgs, "")
 
 
 # @beacon[
@@ -3073,7 +3120,7 @@ def wait_phase(sid: str) -> tuple[str, list[dict], str]:
 #   role=do_wait,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Unchanged native active/inbox/paged-idle wait and exit codes with own-spend and frozen fork accounting; one shared proxy read per lap; every return but done prints the one relay marker when it says something, never the relay list, and adds no wake.,
+#   comment=Native active/inbox/paged-idle wait and exit codes with own-spend and frozen fork accounting; an idle session still owning a running background shell is running (named once; one settle lap after it ends, to catch the resumed turn); one shared proxy read per lap; every return but done prints the one relay marker when it says something, never the relay list, and adds no wake.,
 # ]
 def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1500) -> int:
     """Poll to idle, then report the session's own new turns. `after` > 0 (a follow-up via `resume`) skips the first
@@ -3091,6 +3138,7 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
     t0 = time.time()
     time.sleep(3)
     seen, said, rs, phase = None, None, None, None
+    noted, settle = None, False
     try:
         while True:
             rs = proxy_retry_state(sid)  # still one short read per lap, also available on handover/gone returns
@@ -3103,13 +3151,20 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
                 raise SystemExit(f"❌ {sid}: {reason}")
             if phase == "unknown" and reason != said:
                 print(f"❓ {sid} unknown: {reason}", flush=True)
+            elif phase != "unknown" and reason and reason != noted:
+                print(f"{'⚙️ ' if phase == 'running' else '  '} {sid} {reason}", flush=True)
+            if phase != "unknown":
+                noted = reason
+            settle = settle or (phase == "running" and bool(reason))   # its own shell ran: confirm the end once
             said = reason if phase == "unknown" else None
             lines = tuple(retry_lines(rs, sid, since=t0 - 60))
             if lines and lines != seen:
                 for line in lines:
                     print(line, flush=True)
                 seen = lines
-            if phase == "done":
+            if phase == "done" and settle:
+                settle = False             # a shell that just ended resumes the session: one more lap sees that turn
+            elif phase == "done":
                 break
             if time.time() - t0 > max_s:
                 for line in retry_lines(rs, sid, only_backoff=True):
@@ -3118,7 +3173,8 @@ def do_wait(sid: str, max_s: int, after: int = 0, superseded=None, tail: int = 1
                     print(f"❓ {sid} UNKNOWN after {max_s}s: {reason}. Never treat it as done; read its socket for landed "
                           f"work, and call `{SEAT_HINT} wait {sid} --max {max_s}` again.")
                     return oc_backend.EXIT_UNKNOWN
-                print(f"⏳ {sid} still running after {max_s}s — call `{SEAT_HINT} wait {sid} --max {max_s}` again")
+                print(f"⏳ {sid} still running after {max_s}s" + (f" ({reason})" if reason else "")
+                      + f" — call `{SEAT_HINT} wait {sid} --max {max_s}` again")
                 return 2
             time.sleep(5)
         api_err = last_api_error(msgs)
@@ -3178,6 +3234,21 @@ def wait_any(sid: str, max_s: int, superseded=None, tail: int | None = None) -> 
     return do_wait(sid, max_s, superseded=superseded, **({"tail": tail} if tail is not None else {}))
 
 
+def rang(target: str, code: int, *, wait: str | None = None) -> int:
+    """A wait that returned while `target` still runs (2 still running, 5 UNKNOWN) leaves the caller no doorbell:
+    print the one wake line (oc_doorbell.seat_wake_line; `wait` = its re-arm arguments) and pass the code through."""
+    if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
+        print(oc_doorbell.seat_wake_line(target, oc_doorbell.WAIT_ENDED, wait=wait), flush=True)
+    return code
+
+
+def no_doorbell(sid: str) -> int:
+    """A `--no-wait` start returns while its session runs, and a top-level session never notifies its starter: the
+    one wake line, then 0."""
+    print(oc_doorbell.seat_wake_line(sid, oc_doorbell.NO_NOTICE), flush=True)
+    return 0
+
+
 def _ring_on(target: str, caller, *, keep_others: bool = False, force: bool = False):
     """A Manager's Bell on one target (oc_doorbell.arm), its lines printed; the caller checks `refused` (exit 9)."""
     bell = oc_doorbell.arm(target, caller, keep_others=keep_others, force=force)
@@ -3189,7 +3260,7 @@ def _ring_on(target: str, caller, *, keep_others: bool = False, force: bool = Fa
 def fork_doorbell(fork: str, *, max_s: int, caller) -> int:
     """The one call's doorbell on its quick fork worker (UnitSpec [ap:MAUHDF] P5): a Manager caller's Bell on
     `cc-‹fork›` (refused: exit 9), the wait (wait_any, its codes passed through), the Bell disarmed whatever happens;
-    its final message up to FORK_RESULT_TAIL characters; at exit 2 or 5 the exact re-arm with that same tail."""
+    its final message up to FORK_RESULT_TAIL characters; at exit 2 or 5 the one wake line, its re-arm with that tail."""
     bell = _ring_on(fork, caller) if caller else None
     try:
         if bell and bell.refused:
@@ -3198,10 +3269,7 @@ def fork_doorbell(fork: str, *, max_s: int, caller) -> int:
     finally:
         if bell:
             bell.disarm()
-    if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
-        print(f"   re-arm its doorbell (in the background): `oc.sh seat wait {fork} --max {max_s} "
-              f"--tail {FORK_RESULT_TAIL}`", flush=True)
-    return code
+    return rang(fork, code, wait=f"{fork} --max {max_s} --tail {FORK_RESULT_TAIL}")
 
 
 # @beacon[
@@ -3253,7 +3321,7 @@ def launched_conductors(fork: str, *, host=None) -> tuple[list[dict], str | None
 #   id=oc-seat@forklift_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=Either runtime's forklift doorbell: wait under its Bell with 20000-character final output (its receipt's AP-ID first, as a fork's result); 2/5 print exact rearm, recheck handover after every launch lookup. No or multiple ignited Conductors → 4; one → launched, 0. Missing backend evidence names the correct backend; an OpenCode forklift still works without Claude. Program mode moves to the quick Conductor's own Bell with remaining budget, full programs ring only at launch; no registry or successor.,
+#   comment=Either runtime's forklift doorbell: wait under its Bell with 20000-character final output (its receipt's AP-ID first, as a fork's result); 2/5 print the one wake line with the exact rearm, recheck handover after every launch lookup. No or multiple ignited Conductors → 4; one → launched, 0. Missing backend evidence names the correct backend; an OpenCode forklift still works without Claude. Program mode moves to the quick Conductor's own Bell with remaining budget, full programs ring only at launch; no registry or successor.,
 # ]
 def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                   keep_others: bool = False, force: bool = False, clock: Callable = time.monotonic) -> int:
@@ -3265,7 +3333,8 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
     Both waits print FORK_RESULT_TAIL; after either lookup, re-check handover before announcements or phase 2."""
     t0 = clock()
     doorbell = doorbell or "launch"
-    rearm = f"oc.sh seat wait --forklift {fork}{' --doorbell program' if doorbell == 'program' else ''} --max {max_s}"
+    rearm = f"--forklift {fork}{' --doorbell program' if doorbell == 'program' else ''} --max {max_s}"
+    forklift_form = f"{oc_doorbell.WAIT_ENDED}; a forklift's doorbell is this form, not the plain wait above"
     bell = None
     try:
         if caller:
@@ -3283,8 +3352,7 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
             if bell and (gone := bell.handed_over()):
                 print(gone, flush=True)
                 return oc_backend.EXIT_HANDED_OVER
-            print(f"   🚜 this is a forklift's doorbell: re-arm it (in the background) with `{rearm}`, not the plain "
-                  "wait above, which would not follow its program", flush=True)
+            print(oc_doorbell.seat_wake_line(fork, forklift_form, wait=rearm), flush=True)
             for c in running:
                 print(f"   its program is already running: {c['id']} · {c['root']} · "
                       f"{'quick' if c['quick'] else 'full'}; its own re-arm: `oc.sh seat wait {c['id']} --max {max_s}`",
@@ -3297,7 +3365,8 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
                 print(gone, flush=True)
                 return oc_backend.EXIT_HANDED_OVER
             print(f"❓ 🚜 forklift {fork} ended, but the Claude host could not be read to find its Conductor "
-                  f"({str(e).splitlines()[0][:160]}). Never treat it as done; re-arm: `{rearm}`", flush=True)
+                  f"({str(e).splitlines()[0][:160]}). Never treat it as done.", flush=True)
+            print(oc_doorbell.seat_wake_line(fork, forklift_form, wait=rearm), flush=True)
             return oc_backend.EXIT_UNKNOWN
         if bell and (gone := bell.handed_over()):
             print(gone, flush=True)
@@ -3349,10 +3418,7 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
         print(f"🔔 this doorbell now waits on its quick program's Conductor {cid}: it rings when it stops", flush=True)
         code = wait_any(cid, max(0, int(max_s - (clock() - t0))), bell.handed_over if bell else None,
                         tail=FORK_RESULT_TAIL)
-        if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
-            print(f"   🚜 re-arm its doorbell (in the background) with oc.sh seat wait {cid} --max {max_s}, "
-                  "not the plain wait above", flush=True)
-        return code
+        return rang(cid, code, wait=f"{cid} --max {max_s}")
     finally:
         if bell:
             bell.disarm()
@@ -3362,7 +3428,7 @@ def forklift_wait(fork: str, *, doorbell: str | None, max_s: int, caller,
 #   id=oc-seat@cmd_wait,
 #   slice_labels=opc-claude-seats,
 #   kind=ast,
-#   comment=`oc_seat wait SID | --socket | --forklift SID`: same doorbells for both runtimes, launch or quick-Conductor stop; never forks. Tail on either backend defaults 1500, fork bells 20000. Manager waiters retain handover/claim semantics and exact rearm targets; ordinary callers wait unregistered.,
+#   comment=`oc_seat wait SID | --socket | --forklift SID`: same doorbells for both runtimes, launch or quick-Conductor stop; never forks. Tail on either backend defaults 1500, fork bells 20000. Manager waiters retain handover/claim semantics and exact rearm targets; ordinary callers wait unregistered. A return still running (2) or UNKNOWN (5) prints the one wake line with its exact background re-arm.,
 # ]
 def cmd_wait(a) -> int:
     """Re-arm either runtime's session/socket/forklift bell. --tail applies to either backend;
@@ -3393,14 +3459,19 @@ def cmd_wait(a) -> int:
             print(line, flush=True)
         if bell.refused:
             return oc_backend.EXIT_HANDED_OVER
+    tail = getattr(a, "tail", 1500)
+    flags = (" --keep-others" if getattr(a, "keep_others", False) else "") + (" --force" if getattr(a, "force", False) else "")
     try:
         if a.socket:
-            return socket_wait(a.socket, a.max, superseded=bell.handed_over if bell else None)
+            label = oc_socket_wait.canonical(a.socket)
+            return rang(f"the job on {label}", socket_wait(a.socket, a.max, superseded=bell.handed_over if bell else None),
+                        wait=f'--socket "{label}" --max {oc_doorbell.WAKE_MAX}{flags}')
+        rearm = f"{sid} --max {oc_doorbell.WAKE_MAX}" + (f" --tail {tail}" if tail != 1500 else "") + flags
         if claude:
             with claude_hints():
-                return oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None,
-                                      tail=getattr(a, "tail", 1500))
-        return do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=getattr(a, "tail", 1500))
+                return rang(sid, oc_claude.wait(sid, max_s=a.max, superseded=bell.handed_over if bell else None,
+                                                tail=tail), wait=rearm)
+        return rang(sid, do_wait(sid, a.max, superseded=bell.handed_over if bell else None, tail=tail), wait=rearm)
     finally:
         if bell:
             bell.disarm()
@@ -3419,11 +3490,9 @@ def _socket_sessions(label: str) -> tuple[list[dict], bool, dict, str | None]:
 
 
 def _socket_delegate(label: str, sid: str, why: str, max_s: int, superseded) -> int:
+    """The id wait a socket doorbell delegates to; at 2 or 5 cmd_wait's wake line names the socket form."""
     print(f"🔔 {label}: {why}; waiting on {sid}", flush=True)
-    code = wait_any(sid, max_s, superseded=superseded)
-    if code in (oc_backend.EXIT_RUNNING, oc_backend.EXIT_UNKNOWN):
-        print(f"   (a socket doorbell: re-arm it as `{SEAT_HINT} wait --socket \"{label}\" --max {max_s}`)")
-    return code
+    return wait_any(sid, max_s, superseded=superseded)
 
 
 def _socket_pick(label: str, socket: str, listing: tuple, max_s: int, superseded) -> int | None:
@@ -3500,7 +3569,7 @@ def socket_wait(socket: str, max_s: int, superseded=None) -> int:
 #   role=cmd_info,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Read-only seat info prints its proxy lines before even native session resolution (default: live backoff, the one relay marker, an observer note; --relay: the exact relay list), then native status and frozen first-NEW-call accounting; corrected handles get an exact status reread and cc keeps its native owner.,
+#   comment=Read-only seat info prints its proxy lines before even native session resolution (default: live backoff, the one relay marker, an observer note; --relay: the exact relay list), then native status (an idle session's own running background shell named) and frozen first-NEW-call accounting; a live session gets the one wake line; corrected handles get an exact status reread and cc keeps its native owner.,
 # ]
 def cmd_info(a) -> int:
     """Everything a conductor used raw `curl /session/…` for, through the shared resolver (Manager-Session-110,
@@ -3534,6 +3603,16 @@ def cmd_info(a) -> int:
     print(f"   kind={md.get('kind') or '?'} · socket={md.get('socket') or '—'} · parent={s.get('parentID') or '—'} · "
           f"model={model_ref_str(s.get('model'))} · messages={len(msgs)}"
           + ("" if sid in status or not status_ok else f" · last outcome {outcome_of(msgs)}"))
+    shells = None
+    if status_ok and sid not in status:
+        try:
+            shells = own_shells(sid, s)
+        except Exception:  # noqa: BLE001 — a look: the doorbell (`wait`) says it when the shell list cannot be read
+            shells = None
+        if shells:
+            print(f"   ⚙️  {shell_reason(shells)}: it is resumed when that ends", flush=True)
+    if sid in status or not status_ok or shells:
+        print(oc_doorbell.seat_wake_line(sid, oc_doorbell.ONLY_LOOKS), flush=True)
     err = last_api_error(msgs)
     if err:
         print(f"   ❌ last turn ended on {err}")
@@ -3637,9 +3716,8 @@ def cmd_resume(a) -> int:
     level = level_label(variant, agent) if variant else "native default (no variant)"
     print(f"📨 FOLLOW-UP sent to {a.sid} · socket {a.socket} · {level} · clause {FOLLOW_UP_CLAUSE}")
     if a.no_wait:
-        print(f"   --no-wait: `oc_seat wait {a.sid} --max 540` until it exits 0 (it reports every own turn)")
-        return 0
-    return do_wait(a.sid, a.timeout, after=before)
+        return no_doorbell(a.sid)
+    return rang(a.sid, do_wait(a.sid, a.timeout, after=before))
 
 
 # @beacon[
@@ -3682,9 +3760,8 @@ def cmd_resume_claude(a) -> int:
                             switch=switch if (switch["model"] or switch["effort"]) else None)
         print(f"   socket {a.socket} · clause {FOLLOW_UP_CLAUSE}")
         if a.no_wait:
-            print(f"   --no-wait: `oc_seat wait {eid} --max 540` until it exits 0 (it reports the follow-up's result)")
-            return 0
-        return oc_claude.wait(eid, max_s=a.timeout)
+            return no_doorbell(eid)
+        return rang(eid, oc_claude.wait(eid, max_s=a.timeout))
 
 
 # ------------------------------------------------------------------------------------ Claude seats: cancel / resolve

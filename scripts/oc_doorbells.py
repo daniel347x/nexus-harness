@@ -737,6 +737,10 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
         lines.append(f"  {s['id']} · {item['kind']} · {status} · {identity(s)} · via {via} · {phase}")
         if not watching:
             lines.append("    re-arm: " + rearm(item))
+    if unwatched:
+        lines.append(oc_doorbell.wake_line(
+            f"the {unwatched} unwatched session{'s' if unwatched != 1 else ''} above "
+            f"stop{'s' if unwatched == 1 else ''}", oc_doorbell.ONLY_LOOKS, "each one's re-arm line above"))
     if any(item["kind"] == "quick seat" for item in started):
         notes.append("Fresh quick seats have only a Manager-Session stamp, not an exact creating-conversation id.")
     if any(not b["targets"] and b["kind"] == "background task" for b in coverage_bells):
@@ -751,7 +755,7 @@ def render(managers, scopes, bells, started, sessions, notes, now, coverage_bell
 #   id=oc-doorbells@main,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Read-only doorbell inventory for BOTH Manager kinds: explicitly all-time Claude summary pages (fast attempts, one array on old hosts; a restart never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing selectors and re-arm commands retain explicit unknowns; never registers waits or controls anything.,
+#   comment=Read-only doorbell inventory for BOTH Manager kinds: explicitly all-time Claude summary pages (fast attempts, one array on old hosts; a restart never hides OpenCode) and an OpenCode Manager's Location-scoped live shells; exact fork_call or unique title joins and lock-free registry proof. Existing selectors and re-arm commands retain explicit unknowns; unwatched starts end with the one wake line; never registers waits or controls anything.,
 # ]
 def main(argv=None, *, environ=None):
     parser = argparse.ArgumentParser(prog="oc.sh doorbells", description=__doc__)

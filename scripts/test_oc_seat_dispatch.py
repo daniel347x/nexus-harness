@@ -259,7 +259,8 @@ def test_dispatch_then_wait_info_and_socket_on_a_claude_seat(host, monkeypatch):
     code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", "[ap:JOB]", "--program", "[ap:PROG]",
                     "--no-wait")
     eid = next(e for e in host.records)
-    assert code == 0 and f"--no-wait: `oc_seat wait {eid} --max 540`" in out
+    assert code == 0 and f"🛎️ No doorbell: nothing will wake you when {eid} stops" in out
+    assert f"oc_seat.sh wait {eid} --max 3000`" in out                # its one background doorbell, id filled in
     done_receipt(host, eid, text="WORKER DONE")
     host.records[eid].update(state="ready", native_session_state="idle", pending_message_uuids=[],
                              native_state_required=True)
@@ -297,7 +298,7 @@ def test_a_sealed_program_warns_once_and_the_dispatch_proceeds(host, monkeypatch
         monkeypatch.setattr(oc_seat, "Workflowy", lambda: WF(notes))
         code, out = cli(monkeypatch, "dispatch", "--agent", "opus55", "--socket", f"[ap:JOB{i}]", "--program",
                         "[ap:PROG01]", "--no-wait")
-        assert code == 0 and "--no-wait" in out
+        assert code == 0 and "🛎️ No doorbell" in out
         assert out.count("is sealed") == (1 if warned else 0), out
         if warned:
             assert "the root points at seal [ap:SEAL01]" in out and "oc.sh seal [ap:PROG01] --reopen" in out

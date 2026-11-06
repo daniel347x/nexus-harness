@@ -234,3 +234,107 @@ def test_the_claude_identity_read_waits_out_a_host_restart(monkeypatch):
     c, note = D.identify_caller("Manager-Session-193", {"CC_CONTEXT_EXECUTION_ID": EID}, runtime="claude")
     assert c == D.Caller(EID, "claude", 1000.0, "Manager-Session-193") and note is None
     assert seen["require_seats"] is False and seen["wait"] is True and seen["method"] == "state"
+
+
+# ------------------------------------------------------------------------------------ the wake line
+
+def test_the_wake_line_says_nothing_will_wake_you_and_names_the_background_form_for_each_runtime():
+    claude = D.seat_wake_line("ses_W", D.NO_NOTICE, runtime="claude")
+    opencode = D.seat_wake_line("ses_W", D.NO_NOTICE, runtime="opencode")
+    terminal = D.seat_wake_line("ses_W", D.NO_NOTICE, runtime=None)
+    for line in (claude, opencode, terminal):
+        assert line.startswith("🛎️ No doorbell: nothing will wake you when ses_W stops (a top-level session sends no "
+                               "completion notice of its own). If you need to know, start ")
+        assert f"`{D.SEAT} wait ses_W --max 3000` before you end your turn" in line and "\n" not in line
+        assert line.endswith("exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never "
+                             "done · 9 handed over: stop")
+    assert "Bash run_in_background: true and timeout: 3600000" in claude and "shell tool" not in claude
+    assert "the shell tool's background: true" in opencode and "run_in_background" not in opencode
+    assert "Claude Code: Bash run_in_background: true" in terminal and "OpenCode: the shell tool's" in terminal
+    assert D.SEAT.endswith("/opencode-companion/scripts/oc_seat.sh") and D.SEAT == oc_seat.SEAT_HINT
+    socket = D.seat_wake_line("the job on [ap:S]", D.ONLY_LOOKS, wait='--socket "[ap:S]" --max 3000', runtime=None)
+    assert "when the job on [ap:S] stops (this call only looks)" in socket and 'wait --socket "[ap:S]" --max 3000`' in socket
+    assert "-016 (ses_N)" in D.handoff_line("-016 (ses_N)") and "you need none" in D.handoff_line("x")
+
+
+def test_rang_prints_the_wake_line_only_when_the_session_still_runs():
+    for code in (2, 5):
+        got, out = run(oc_seat.rang, "ses_R", code, wait="ses_R --max 60 --tail 20000")
+        assert got == code and out.count("🛎️") == 1 and "(this wait has ended)" in out
+        assert f"`{D.SEAT} wait ses_R --max 60 --tail 20000`" in out
+    for code in (0, 1, 4, 9):
+        assert run(oc_seat.rang, "ses_R", code) == (code, "")
+    got, out = run(oc_seat.no_doorbell, "ses_N")
+    assert got == 0 and "when ses_N stops (a top-level session sends no completion notice of its own)" in out
+
+
+# ------------------------------------------------------------------------------------ an idle owner of a running shell
+
+def shell_world(monkeypatch, *, shells, loaded=("/work",), directory="/work", fail=None):
+    """wait_phase on an idle session whose last message is the idle marker, with its folder's live shells."""
+    calls = []
+
+    def get(path, timeout=60):
+        calls.append(path)
+        if path == "/api/session/active":
+            return {}
+        if path.startswith("/api/session/"):
+            return {"id": "ses_I", "location": {"directory": directory} if directory else {}}
+        if path == "/api/debug/location":
+            return [{"directory": d} for d in loaded]
+        if path.startswith("/api/shell?"):
+            if fail:
+                raise urllib.error.URLError(fail)
+            return shells
+        raise AssertionError(path)
+    monkeypatch.setattr(oc_seat, "oc_get", get)
+    monkeypatch.setattr(oc_seat, "oc_inbox", lambda sid: [])
+    monkeypatch.setattr(oc_seat, "oc_messages", lambda sid: [{"type": "idle"}])
+    return calls
+
+
+def test_an_idle_session_owning_a_running_background_shell_is_still_running(monkeypatch):
+    mine = {"id": "sh_1", "status": "running", "command": "bash oc_seat.sh wait ses_W --max 3000",
+            "metadata": {"sessionID": "ses_I"}}
+    theirs = {"id": "sh_2", "status": "running", "command": "sleep 9", "metadata": {"sessionID": "ses_other"}}
+    ended = {"id": "sh_3", "status": "completed", "command": "pytest", "metadata": {"sessionID": "ses_I"}}
+    calls = shell_world(monkeypatch, shells=[mine, theirs, ended])
+    phase, _, why = oc_seat.wait_phase("ses_I")
+    assert phase == "running" and why == "idle, waiting on its own background shell sh_1 `bash oc_seat.sh wait ses_W --max 3000`"
+    assert "/api/shell?location%5Bdirectory%5D=%2Fwork" in calls
+    shell_world(monkeypatch, shells=[theirs, ended])
+    assert oc_seat.wait_phase("ses_I") == ("done", [{"type": "idle"}], "")
+
+
+def test_shells_are_read_only_in_a_loaded_folder_and_an_unreadable_list_leaves_the_idle_marker_to_decide(monkeypatch):
+    mine = {"id": "sh_1", "status": "running", "command": "x", "metadata": {"sessionID": "ses_I"}}
+    calls = shell_world(monkeypatch, shells=[mine], loaded=("/elsewhere",))
+    assert oc_seat.wait_phase("ses_I")[0] == "done" and not any(c.startswith("/api/shell") for c in calls)
+    calls = shell_world(monkeypatch, shells=[mine], directory=None)
+    assert oc_seat.wait_phase("ses_I")[0] == "done" and "/api/debug/location" not in calls
+    shell_world(monkeypatch, shells=[mine], fail="refused")
+    phase, _, why = oc_seat.wait_phase("ses_I")
+    assert phase == "done" and why.startswith("(its background shells could not be read:") and "idle marker" in why
+
+
+def test_do_wait_names_the_shell_once_and_takes_one_settle_lap_before_done(monkeypatch):
+    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
+    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
+    shell = "idle, waiting on its own background shell sh_1 `pytest -q`"
+    laps = iter([("running", [], shell), ("running", [], shell), ("done", [], ""), ("done", [], "")])
+    seen = []
+    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: seen.append(sid) or next(laps))
+    monkeypatch.setattr(oc_seat, "oc_request", lambda *a, **k: (503, None))
+    with pytest.raises(SystemExit, match="session accounting is unavailable"):
+        run(oc_seat.do_wait, "ses_S", 3000)
+    assert len(seen) == 4                                   # two shell laps, the settle lap, then done
+
+
+def test_do_wait_names_the_shell_on_a_still_running_return(monkeypatch):
+    monkeypatch.setattr(oc_seat.time, "sleep", lambda s: None)
+    monkeypatch.setattr(oc_seat, "proxy_retry_state", lambda sid: None)
+    shell = "idle, waiting on its own background shell sh_1 `pytest -q`"
+    monkeypatch.setattr(oc_seat, "wait_phase", lambda sid: ("running", [], shell))
+    code, out = run(oc_seat.do_wait, "ses_S", 0)
+    assert code == 2 and out.count(shell) == 2              # once when first seen, once on the ⏳ line
+    assert f"⏳ ses_S still running after 0s ({shell}) — call `{oc_seat.SEAT_HINT} wait ses_S --max 0` again" in out

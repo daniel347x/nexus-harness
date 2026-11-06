@@ -630,7 +630,7 @@ def _named_row(handle: str, cards) -> Row:
 #   id=oc-view-now@run_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=oc.sh view's NOW mode: the window (--since, default 48h), one row per program/job, compact lines or -v blocks for running and needs-you programs (--all: every program; named programs: just those, any age), running and expanded programs' Conductors read past the window (complete_rows), records pointers when asked or verbose, one proxy read for running rows' relay markers, LLM summaries in verbose unless --no-summary; exit 2 when status is unknown.,
+#   comment=oc.sh view's NOW mode: the window (--since, default 48h), one row per program/job, compact lines or -v blocks for running and needs-you programs (--all: every program; named programs: just those, any age), running and expanded programs' Conductors read past the window (complete_rows), records pointers when asked or verbose, one proxy read for running rows' relay markers, LLM summaries in verbose unless --no-summary; a running row ends the view with the one wake line; exit 2 when status is unknown.,
 # ]
 async def run_now(args) -> int:
     from program_cards import ProgramCards
@@ -676,4 +676,7 @@ async def run_now(args) -> int:
                            beyond=[] if programs else starred_beyond(rows, cards), expanded=expanded,
                            title=("PROGRAM VIEW · " + " ".join(programs)) if programs else None)
     print("\n".join(lines))
+    if any(r.group == "running" for r in rows):
+        from oc_doorbell import ONLY_LOOKS, SEAT, WAKE_MAX, wake_line
+        print(wake_line("a running row's session stops", ONLY_LOOKS, f"`{SEAT} wait ‹its id› --max {WAKE_MAX}`"))
     return 0 if window.status_ok else 2

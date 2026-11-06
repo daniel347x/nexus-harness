@@ -843,8 +843,9 @@ def test_a_native_quick_forks_doorbell_waits_with_the_full_20000_tail(monkeypatc
     assert oc_seat.fork_doorbell(NEW, max_s=60, caller=caller) == code
     assert [(w[0], w[1], w[3]) for w in waits] == [(NEW, 60, 20000)] and callable(waits[0][2])
     assert log == [("arm", NEW), ("disarm", NEW)]
-    assert f"re-arm its doorbell (in the background): `oc.sh seat wait {NEW} --max 60 --tail 20000`" \
-           in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert f"🛎️ No doorbell: nothing will wake you when {NEW} stops" in out
+    assert f"oc_seat.sh wait {NEW} --max 60 --tail 20000`" in out
 
 
 def test_wait_any_passes_an_explicit_tail_to_the_native_waiter_and_keeps_the_ordinary_default(monkeypatch):
@@ -877,7 +878,7 @@ def test_wait_cli_passes_the_tail_and_a_native_forklifts_own_id(monkeypatch, cap
 
 
 def rearm(doorbell):
-    return (f"oc.sh seat wait --forklift {NEW}" + (" --doorbell program" if doorbell == "program" else "")
+    return (f"oc_seat.sh wait --forklift {NEW}" + (" --doorbell program" if doorbell == "program" else "")
             + " --max 60")
 
 
@@ -890,7 +891,7 @@ def test_a_native_forklift_is_rearmed_with_its_own_id_and_bell(monkeypatch, caps
     assert oc_seat.forklift_wait(NEW, doorbell=doorbell, max_s=60, caller=None) == 2
     assert waits == [(NEW, 60, 20000)]
     out = capsys.readouterr().out
-    assert f"`{rearm(doorbell)}`" in out and "not the plain wait above" in out
+    assert f"{rearm(doorbell)}`" in out and "not the plain wait above" in out and "🛎️ No doorbell" in out
 
 
 def test_a_native_forklift_finds_its_opencode_conductor_with_the_claude_host_down(monkeypatch, capsys):

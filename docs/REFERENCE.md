@@ -254,13 +254,37 @@ to this process tree and its `shellID` to the exact history tool call (title and
 It waits for that background call's assistant step to settle, then uses OpenCode's own exclusive `before`
 boundary at the next message: no lost current-turn reads, no copied later Manager step, no source-history edits.
 An accidental foreground call copies the completed current-turn history before its still-running step and returns
-the ordinary manual re-arm warning; use background for the through-call snapshot and automatic bell.
+the wake line with the manual re-arm (*The wake line*, below); use background for the through-call snapshot and
+automatic bell.
 The Manager-only test, 65% context limit (`--allow-high-context` forks past it in an emergency, with one line naming
 the context) and 12-live-fork cap apply; a per-call receipt under
 `~/.local/state/opencode-companion/manager-forks/` prevents replay even if the native fork reply is lost.
 Claude's Max quota/seat guard stays on Claude launches; an OpenCode fork never requires a working Claude host.
 The older `--fork-from ses_… --socket "[ap:JOB]"` route remains for quick programs and manual boundary forks.
 Scripts and Workflowy instructions apply immediately; edited agent prompts activate at the next idle OpenCode restart.
+
+## The wake line: nothing wakes whoever started a session but its own wait
+
+A top-level session (every seat, quick worker, helper, fork and Conductor) never notifies whoever started it; only
+a background wait the caller started itself wakes it. So every script that leaves a session running prints one line
+(`oc_doorbell.wake_line`): a start with `--no-wait` (`seat dispatch|quick|fork|resume`, `oc.sh claude start|follow-up`),
+`oc.sh quick` and `oc.sh launch` (on the Conductor), a wait that returns at 2 or 5 (`seat wait`, a start's own wait,
+`oc.sh claude wait`, `ask`), a delivered `steer`, and a look at a live session (`seat info`, `seat socket`,
+`claude info|socket`, `view`, `view --running`, `doorbells` with an unwatched start):
+
+```
+🛎️ No doorbell: nothing will wake you when ses_… stops (a top-level session sends no completion notice of its own). If you need to know, start `bash …/oc_seat.sh wait ses_… --max 3000` before you end your turn, with Bash run_in_background: true and timeout: 3600000 · exit 0 done · 2 still running: start it again · 4 needs attention · 5 UNKNOWN: never done · 9 handed over: stop
+```
+
+The bracket says why nothing will wake the caller; the command is exact (the id, socket or forklift form, with the
+caller's `--tail`, `--keep-others` and `--force`); the background form is the caller's own runtime's, told by its
+nearest process ancestor (OpenCode: the shell tool's `background: true`, which has no timeout), and both forms when
+neither (a terminal). A self-resume prints the handoff form instead: no doorbell on the successor. A done prints none.
+
+An idle OpenCode session that still owns a running background shell (its end resumes the session) is still running
+for `seat wait` and `seat info`, as a Claude session's `bg-wait` is: the wait names the shell once and takes one settle
+lap after it ends, to catch the resumed turn. Shells are read only in a folder OpenCode has loaded
+(`/api/debug/location` never boots an evicted one); an unreadable list leaves the idle marker to decide, with a note.
 
 ## Manager doorbells
 
