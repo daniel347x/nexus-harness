@@ -5466,6 +5466,10 @@ row/label and the no-reconnect rows; the actual-markup `claude-manager.html` fix
 sleeping → reconnect → one new-generation Send, and `claude-sessions.html` the sleeping row. These are inert
 transport fixtures; Dan's actual forty-input scanning/dictation ergonomics and
 production activation remain unperformed.
+`held-send` exercises both actual shells and both Manager backends: post-preparation draft/target
+movement, draft-mark and serialization failures, non-holding reload, query-only reply loss, and
+trusted desktop clicks/phone taps through the held-Send explanation and checked release (including
+a late ACK). Its Chrome device metrics are not a native iPhone/WebKit measurement.
 
     node --test transcription-pane/tests/*.test.cjs   # from the repository root; no browser or server needed
     python_site=$(python3 -m site --user-site)              # keep installed test dependencies visible after isolating HOME
