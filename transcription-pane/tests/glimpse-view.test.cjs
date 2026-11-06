@@ -39,7 +39,7 @@ class El {
 }
 
 // One page load: elements by id, a transport whose replies the test controls, and a GlimpseMd stand-in.
-function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,list,roots=viewRootsFake(),viewEmbed=null}={}) {
+function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailures=[],catalog,search,storage,prep,lightbox,around,meta,list,roots=viewRootsFake(),viewEmbed=null,boom=null}={}) {
   const els=new Map(),el=id=>{if(!els.has(id))els.set(id,new El(id,/dock|group|sort|direction/.test(id)?'select':'div'));return els.get(id);};
   el('g-sort').value='saved';el('g-direction').value='desc';el('g-direction').hidden=true;el('g-roots-panel').hidden=true;
   const log={fetches:[],renders:[],clipboard:[],toHtml:[],marked:0,compile:[],rowLists:[],docks:[],ancestors:[],writers:[],meta:[],list:[],lb:[]},pending=[];
@@ -81,7 +81,7 @@ function page({narrow=true,embedded=false,shared=true,rowPainter=true,assetFailu
   const win={document,fetch,console,setTimeout,clearTimeout,performance,Promise,JSON,Number,Math,Date,Object,String,Array,RegExp,Error,Set,Map,
     navigator:{clipboard:{writeText:t=>{log.clipboard.push(t);return Promise.resolve();}}},
     matchMedia:()=>({matches:narrow}),glimpseAssetFailures:[...assetFailures],
-    marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{}),...(storage?{localStorage:storage}:{}),...(lightbox?{GlimpseLightbox:lightbox(log)}:{})};
+    marked:{parse:()=>{log.marked++;return '<p>pane marked</p>';}},...(shared?{GlimpseMd}:{}),...(search?{location:{search},URLSearchParams}:{}),...(storage?{localStorage:storage}:{}),...(lightbox?{GlimpseLightbox:lightbox(log)}:{}),...(boom?{opcBoom:boom(log)}:{})};
   win.window=win;win.globalThis=win;win.parent=embedded?(around||{}):win;
   prep?.(el);
   vm.createContext(win);vm.runInContext(historySource,win);vm.runInContext(pickersSource,win);vm.runInContext(source,win);
@@ -1376,4 +1376,48 @@ test('root metadata: an unavailable backfill is fail-soft and attempted only onc
   p.api.history().openRoots();await flush();assert.equal(p.el('g-roots-status').textContent,'');
   assert.equal(p.log.fetches.filter(([url,method])=>url==='/api/view/roots'&&method==='POST').length,1);
   assert.equal(p.el('g-roots-list').children[0].children[0].children[0].textContent,'[ap:MISSING]');
+});
+
+// ---- 💥 Boom's host: View's ⋯ and empty View mount boom.js's component once into its sheet; a handle it opens is a fresh
+// root (origin outside · where Boom) with the sheet closed; an outside handle closes it too. A recording stand-in here.
+function boomStub(log){log.boom=[];return {mount:(host,options)=>{log.boom.push(['mount',host.id,{dense:options.dense,open:typeof options.open,close:typeof options.close,transport:options.transport}]);
+  return {show:()=>{log.boom.push(['show']);return Promise.resolve(true);},hide:()=>log.boom.push(['hide']),options};}};}
+test('Boom: ⋯ and the empty View open one sheet, the component is mounted once, and Escape-free close keeps it',async()=>{
+  const p=page({boom:boomStub});await flush();
+  assert.equal(p.log.boom.length,0,'no component and no request before Boom opens');
+  assert.equal(p.log.fetches.some(([u])=>u==='/api/boom'),false);
+  p.el('g-boom').hidden=true;p.el('g-menu').hidden=false;
+  p.api.menuAct('boom');
+  assert.deepEqual(p.log.boom.slice(0,2),[['mount','g-boom-host',{dense:false,open:'function',close:'function',transport:undefined}],['show']]);
+  assert.equal(p.el('g-boom').hidden,false);assert.equal(p.el('g-menu').hidden,true,'the menu closed');assert.equal(p.api.boomOpen(),true);
+  p.api.closeBoom();assert.equal(p.el('g-boom').hidden,true);assert.deepEqual(p.log.boom.at(-1),['hide']);
+  p.el('g-empty-boom').click();
+  assert.equal(p.log.boom.filter(e=>e[0]==='mount').length,1,'mounted once; shown again');assert.deepEqual(p.log.boom.at(-1),['show']);
+  const desk=page({boom:boomStub,narrow:false,viewEmbed:'desktop'});await flush();
+  assert.equal(desk.api.openBoom(),true);
+});
+test('Boom: a handle it opens closes the sheet and roots View there, as a pick does; inner-document taps still add entries',async()=>{
+  const p=page({boom:boomStub});await flush();
+  p.api.openBoom();const open=p.api.boom().options.open;
+  await open('[ap:ABC123]',{from:'boom'});await flush();
+  assert.equal(p.el('g-boom').hidden,true,'the sheet closed so the document shows');
+  assert.equal(JSON.stringify(p.log.renders.at(-1).value),'{"node":"[ap:ABC123]"}');
+  const h=p.api.history(),root=h.root();
+  assert.deepEqual([root.handle,root.from,root.where,h.state.entries.length],['[ap:ABC123]','outside','Boom',1]);
+  // A handle tapped in a program's text inside the sheet (handle-links.js → opcOpenInView → openFromPage): the same fresh root.
+  p.api.openBoom();
+  await p.api.openFromPage('[ap:DEC001]',{node:{closest:sel=>sel==='#g-boom'?{}:null}});await flush();
+  assert.equal(p.el('g-boom').hidden,true);
+  assert.deepEqual([h.root().handle,h.root().where,h.state.entries.length],['[ap:DEC001]','Boom',1]);
+  await p.api.openFromPage('[ap:LINKA1]',{node:null});await flush();
+  assert.deepEqual([h.root().handle,h.state.entries.length,h.state.cursor],['[ap:DEC001]',2,1],'a tap in the document is still an entry');
+  // An outside handle (Chat, a session row) while Boom is open closes it before rendering.
+  p.api.openBoom();await p.api.openHandle('[ap:OUT001]','node',{from:'outside'});await flush();
+  assert.equal(p.el('g-boom').hidden,true);assert.equal(h.root().handle,'[ap:OUT001]');
+});
+test('Boom without boom.js: the sheet says so and nothing else breaks',async()=>{
+  const p=page();await flush();
+  assert.equal(p.api.openBoom(),false);
+  assert.match(p.el('g-boom-host').textContent,/^Boom did not load \(\/boom\.js\)/);
+  p.api.closeBoom();assert.equal(p.el('g-boom').hidden,true);
 });
