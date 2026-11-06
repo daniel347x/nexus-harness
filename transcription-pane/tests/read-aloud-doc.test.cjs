@@ -166,6 +166,9 @@ test('deterministic titles clean headings, name continuations and keep a real fi
   assert.equal(api.section('# [ap:ABC123] 🔊 **The** `plan` [a926e7b7] #topic\n\nWords.').sections[0].title, 'The plan');
   assert.equal(api.section('**The first point** is this.').sections[0].title, 'The first point');
   assert.equal(api.section('The opening sentence. More follows.').sections[0].title, 'The opening sentence.');
+  assert.equal(api.section('1. The first step. Another sentence.').sections[0].title, 'The first step.');
+  assert.equal(api.section('> A quoted opening. More follows.').sections[0].title, 'A quoted opening.');
+  assert.equal(api.section('> **The bold lead-in** is this.').sections[0].title, 'The bold lead-in');
   assert.ok(api.section('# ' + 'A long heading '.repeat(12) + '\n\nWords.').sections[0].title.length <= 70);
   const text = '# Book\n\n## Active topic\n\n' + Array.from({ length: 4 }, (_, i) => body(`**Point ${i + 1}** More words. `, 20000) + '\n\n').join('');
   const plan = api.section(text);
@@ -187,6 +190,30 @@ test('raw text is readable; empty, image-only and gathered-tags results explicit
   }
   assert.equal(api.section('# Gathered vocabulary\n\n#one 4 nodes', { gatheredTags: true }).empty, true);
   assert.equal(api.section('A raw text document.').empty, false);
+});
+
+test('Unicode tags are removed and long continuation titles retain their distinguishing suffix', () => {
+  const api = boot();
+  assert.equal(api.section('# The plan #日本語 #café\n\nWords.').sections[0].title, 'The plan');
+  assert.equal(api.section('- #日本語\n- #café').empty, true);
+  const prefix = '# ' + 'A descriptive heading '.repeat(5) + '\n\n';
+  const text = prefix + Array.from({ length: 4 }, (_, i) => body(`**Point ${i + 1}** More words. `, 20000) + '\n\n').join('');
+  const plan = api.section(text);
+  assert.match(plan.sections[1].title, / · Point 3$/);
+  assert.ok(plan.sections[1].title.length <= 70);
+  const continued = api.section(text.replace(/\*\*Point \d\*\*/g, 'Plain words'));
+  assert.match(continued.sections[1].title, / \(continued\)$/);
+  assert.ok(continued.sections[1].title.length <= 70);
+});
+
+test('image-only detection handles reference images and balanced/escaped image targets without hiding real prose', () => {
+  const api = boot();
+  for (const text of ['![Photo][p]\n\n[p]: image.png', '![Photo][]\n\n[Photo]: image.png',
+    '![Photo]\n\n[Photo]: image.png', '![](image(one).png)', '![](image(one(two)).png)', '![](image\\(one\\).png)']) {
+    assert.equal(api.section(text).empty, true, text);
+  }
+  assert.equal(api.section('A caption to read.\n\n![Photo][p]\n\n[p]: image.png').empty, false);
+  assert.equal(api.section('![Unfinished](image.png').empty, false);
 });
 
 test('section keys hash stable identity separately from canonical text, exactly matching the server View grammar', async () => {

@@ -91,7 +91,7 @@
   function cleanTitle(text, width = 70) {
     let s = text.replace(/\[ap:[A-Za-z0-9]+\]/g, '').replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
       .replace(/\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi, '')
-      .replace(/\[?\b[0-9a-f]{8,}\b\]?/gi, '').replace(/(^|\s)#[\w-]+/g, '$1')
+      .replace(/\[?\b[0-9a-f]{8,}\b\]?/gi, '').replace(/(^|\s)#[\p{L}\p{N}_-]+/gu, '$1')
       .replace(/[0-9#*]\ufe0f?\u20e3|\p{Extended_Pictographic}|\p{Regional_Indicator}|\p{Emoji_Modifier}|[\u200d\ufe0f\u20e3]/gu, '')
       .replace(/<[^>]*>/g, '').replace(/[*`_~#\[\]]/g, '').replace(/\s+/g, ' ').trim().replace(/^[ ·:—–-]+|[ ·:—–-]+$/g, '');
     if (s.length > width) {
@@ -107,17 +107,19 @@
 
   function titleOf(blocks, i, j, chain) {
     const first = blocks[i];
-    const bold = first.text.match(/^\s*(?:(?:[-*+]|\d{1,9}[.)])\s+)?(?:\*\*|__)(.+?)(?:\*\*|__)/)?.[1];
+    const opening = first.text.replace(/^\s*(?:>\s*)*(?:(?:[-*+]|\d{1,9}[.)])\s+)?/, '');
+    const bold = opening.match(/^(?:\*\*|__)(.+?)(?:\*\*|__)/)?.[1];
     // A continuation is named for its active heading, not a later heading that happens to be in this section.
     if (first.kind !== 'heading' && chain.length) {
-      return cleanTitle(bold ? `${chain.at(-1)} · ${bold}` : `${chain.at(-1)} (continued)`);
+      // Leave room for the distinguishing lead-in/continued marker even under a long source heading.
+      return bold ? `${cleanTitle(chain.at(-1), 35)} · ${cleanTitle(bold, 30)}` : `${cleanTitle(chain.at(-1), 58)} (continued)`;
     }
     const inside = blocks.slice(i, j).filter(u => u.kind === 'heading');
     if (inside.length) {
       const level = Math.min(...inside.map(u => u.level));
       return cleanTitle(headingText(inside.find(u => u.level === level)));
     }
-    return cleanTitle(bold || firstSentence(first.text.trim()));
+    return cleanTitle(bold || firstSentence(opening.trim()));
   }
 
   // Only an oversized prose unit gains internal cut points. Fences/tables remain indivisible, including
@@ -179,19 +181,49 @@
     return cuts.reverse();
   }
 
+  function withoutImages(text) {
+    const reference = s => s.trim().replace(/\s+/g, ' ').toLowerCase();
+    const definitions = new Set([...text.matchAll(/^ {0,3}\[([^\]]+)\]:[ \t]*\S.*$/gm)].map(m => reference(m[1])));
+    const used = new Set(), ranges = [];
+    const images = /!\[([^\]\n]*)\](?:\[([^\]\n]*)\])?/g;
+    for (let m; (m = images.exec(text));) {
+      let end = images.lastIndex;
+      if (text[end] === '(' && m[2] === undefined) {
+        let depth = 1, i = end + 1;
+        for (; i < text.length && depth; i++) {
+          if (text[i] === '\\') i++;
+          else if (text[i] === '(') depth++;
+          else if (text[i] === ')') depth--;
+        }
+        if (depth) break; // unfinished target is prose; later images cannot make this image-only
+        end = i;
+      } else {
+        const ref = reference(m[2] || m[1]);
+        if (!definitions.has(ref)) continue;
+        used.add(ref);
+      }
+      ranges.push([m.index, end]);
+      images.lastIndex = end;
+    }
+    let out = '', start = 0;
+    for (const [a, b] of ranges) { out += text.slice(start, a); start = b; }
+    return (out + text.slice(start)).replace(/<img\b[^>]*>/gi, '')
+      .replace(/^ {0,3}\[([^\]]+)\]:[ \t]*\S.*$/gm, (line, ref) => used.has(reference(ref)) ? '' : line);
+  }
+
   function nothingToRead(text, gatheredTags) {
     if (gatheredTags || !text.trim()) return true;
-    const noImages = text.replace(/!\[[^\]]*\]\([^\n)]*\)/g, '').replace(/<img\b[^>]*>/gi, '');
+    const noImages = withoutImages(text);
     if (noImages !== text && !noImages.replace(/^ {0,3}#{1,6}\s.*$/gm, '').replace(/^\s*[-*_]{3,}\s*$/gm, '').trim()) return true;
     return !text.replace(/^ {0,3}#{1,6}\s+(?:Gathered )?Tags\s*$/gim, '')
-      .replace(/(^|\s)#[\w-]+/g, '$1').replace(/[\s*+·,;|`\-\d()[\]]/g, '');
+      .replace(/(^|\s)#[\p{L}\p{N}_-]+/gu, '$1').replace(/[\s*+·,;|`\-\d()[\]]/g, '');
   }
 
   // @beacon[
   //   id=opc-pane@readAloudDoc.section,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Standalone View sectioner: exact LF Markdown units with top-level list items and intact fences/tables; oversized prose gains sentence cuts. Dynamic programming uses the written square-root target and costs (no prototype times-four multiplier). Deterministic cleaned titles and minute estimates are immediate; the only oversize exception is one indivisible unit. No player or page is loaded.,
+  //   comment=Standalone View sectioner: exact LF Markdown units with top-level list items and intact fences/tables; oversized prose gains sentence cuts. Dynamic programming uses the written square-root target and costs (no prototype times-four multiplier). Cleaned deterministic titles retain continuation labels under long headings; image-only and tag inventories are empty. The only oversize exception is one indivisible unit. No player or page is loaded.,
   // ]
   function section(input, { gatheredTags = false } = {}) {
     const text = canonical(input), plan = { text, chars: text.length, target: targetSize(text.length), sections: [],
