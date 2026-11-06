@@ -168,7 +168,7 @@
       await tap(dialog.querySelectorAll('button')[1]);
       await until(()=>!sendButton().disabled,'checked release');
       const released=last();
-      check(label+' · checked release preserves exact original/newest receipt and sends/cancels nothing',fx.posts.length===before+1&&box.value===text&&original(released)===text&&
+      check(label+' · checked release preserves exact original/newest receipt and sends/cancels nothing '+JSON.stringify({posts:fx.posts.length,expectedPosts:before+1,text:box.value,expectedText:text,record:released,controls:fx.requests.filter(r=>/interrupt|cancel|control$/.test(r.path))}),fx.posts.length===before+1&&box.value===text&&original(released)===text&&
         !!(backend==='claude'?released.released:released.releasedAt)&&
         (backend==='claude'?released.receipt.started:released.receipt.detail==='Newest receipt while explanation open')&&
         !fx.requests.some(r=>/interrupt|cancel|control$/.test(r.path)));
