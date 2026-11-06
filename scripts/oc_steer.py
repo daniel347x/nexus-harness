@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""oc_steer.py — send a `Dan rules:` / `Dan asks:` relay into a program's live Conductor session, or a message from
-one Manager session to another.
+"""oc_steer.py — send a message into a program's live Conductor or worker session, or into a Manager session,
+labelled with its true sender: Dan's ruling relayed by the Manager, the Manager's own words, a Conductor's, a worker's.
 
-    oc.sh steer "[ap:PROG]" --file steer.md (--rules | --asks)
+    oc.sh steer "[ap:PROG]" --file steer.md (--rules [--under "[ap:X]"] | --asks)
                                [--sid SID] [--session NNN [--remember]] [--record] [--dry-run]
                                [--model anthropic/M] [--variant LEVEL]   (Claude Code targets: switch first)
-    oc.sh steer --manager (NNN | NNN-x | cc-… | ses_…) --file steer.md (--asks | --rules) [--session NNN[-x]]
-                               [--record] [--queue] [--dry-run]
+    oc.sh steer --manager [NNN | NNN-x | cc-… | ses_… | current] --file steer.md (--asks | --rules [--under "[ap:X]"])
+                               [--session NNN[-x]] [--record] [--queue] [--dry-run]
 
 What it does (the mechanics the Manager used to re-write as a one-off .py every time):
   1. reads the steer text from --file (or `--file -` for stdin) — never JSON on the command line
@@ -14,14 +14,29 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
      live (an OpenCode `ses_…` on the server, or a Claude Code `cc-…` the host knows; --sid overrides; a unique sid
      prefix is accepted)
   3. prints its status: busy → 'read at the worker's return' · idle → 'read now'
-  4. composes  `Dan rules: ‹text›`  or  `Dan asks: ‹text›`  + ` (relayed by Manager-Session-NNN)`
-     NNN from --session, else scripts/.oc_config.json → manager_session, else a prompt (never a guess)
+  4. composes the message in the label grammar (LABEL_HEAD … LABEL_TAIL; the sender from the caller's own session,
+     oc_managers.caller_identity, never from a flag):
+       a Manager --rules             `Dan rules: ‹text› (relayed by Manager-Session-NNN)`  (an actual ruling of Dan's)
+       a Manager --rules --under X   `Manager-Session-NNN rules, under [ap:X]: ‹text› (from Manager-Session-NNN, not
+                                     Dan; reply with oc.sh steer --manager NNN)`  (its own, under that delegation)
+       a Manager --asks              `Manager-Session-NNN asks: ‹text› (from Manager-Session-NNN, not Dan; reply with …)`
+       a Conductor                   `Conductor -NNN of [ap:P] asks|rules: ‹text› (from Conductor -NNN of [ap:P], not
+                                     Dan; reply with oc.sh steer "[ap:P]")`  (--rules: its own program's sessions only)
+       a worker, lead seat, helper   `worker on [ap:S] asks: … (from worker on [ap:S], not Dan; reply with oc.sh steer
+                                     "[ap:P]" --sid cc-…)`  (--rules: only into its own helper)
+       a Manager's fork, other       `session ‹id› asks: …`; its --rules relays Dan's ruling as its Manager does
+       no session id (a terminal)    `Dan rules|asks: … (relayed by Manager-Session-NNN)`, as before
+     NNN from --session, else scripts/.oc_config.json → manager_session, else a prompt (never a guess). A worker
+     target's message gets no reply clause from a Manager (a worker reaches no Manager). A conversation known not to
+     be a Manager never borrows a Manager's stamp: --session is ignored (a program target) or refused (a Manager).
   5. POST /api/session/{sid}/prompt, delivery `steer`: taken at the session's next step boundary, so a busy conductor
      reads it when its running tool call (a worker, say) returns; --queue: only after its current turn ends
   6. confirms by the prompt's own msg_ id: in the history (delivered) or in the session's inbox (accepted, pending)
-  --record  also captures the steer as an AP under the program root:
-            `📨 Steer · ‹program› · for -NNN · ‹date›`, tagged #prog-steer--expand, so the ruling is not chat-only
-  --dry-run prints everything (resolved sid, status, the exact message) and sends/writes nothing
+  --record  also captures the steer as an AP in the program's `📁 Working notes` (the root's first child whose title
+            starts so; else the root): `📨 Steer · ‹program› · for -NNN · ‹date›`, tagged #prog-steer--expand, so the
+            ruling is not chat-only
+  --dry-run prints everything (resolved sid, status, the exact message, where a record would land) and sends/writes
+            nothing
 
   WORKER targets (direct steers — ruled Manager-Session-033 · doctrine [ap:UP7YVO] · [ap:Y4DHSH] check 14):
   when --sid resolves to a WORKER the steer is a direct steer into it. A worker is a seat the scripts started (session
@@ -56,19 +71,28 @@ What it does (the mechanics the Manager used to re-write as a one-off .py every 
       is sent (oc_claude.plan_switch / apply_switch: verified by the native readback, else nothing is sent). A switch
       needs its own turn closed: mid-turn it is refused unless --queue. On an OpenCode target: not implemented yet.
 
-  MANAGER targets (--manager, or a --sid that is a Manager conversation; either backend): one Manager session steering
-  another, under Dan's rules, enforced here by oc_managers.steer_rule on the state `oc.sh managers` prints:
+  MANAGER targets (--manager, or a --sid that is a Manager conversation; either backend): one session steering a
+  Manager, under Dan's rules, enforced here by oc_managers.steer_rule on the state `oc.sh managers` prints:
     · a sub-session, open or closed, may steer any OPEN sub-session of any number, and the CURRENT primary
     · the current primary may steer any open sub-session, and a CLOSED one: the message tells it to reopen first
     · the only lockout: one primary steering another (an older primary is still a primary)
-    · refused, nothing sent: a closed sub-session or an older primary steered by anyone else (a sub-session is shown the
-      exact command to steer the current Manager instead), a folded page, yourself, an unknown sender or target
-    The sender is the --session stamp (else .oc_config.json, which a sub-session or a non-Manager conversation must
-    not use: unknown, pass --session). The message is labelled as the sender's, never Dan's:
-    `Manager-Session-X asks: ‹text› (from Manager-Session-X, not Dan; reply with oc.sh steer --manager X)`; --rules
-    only relays an actual ruling of Dan's (`Dan rules: … (relayed by Manager-Session-X; …)`). A number takes its most
-    recently active conversation. Delivery and confirmation as above; --record lands in the target session's Dock (a
-    sub-session: its sub-Dock).
+    · a Conductor, or a known non-Manager with no program (a Manager's fork, a Manager-direct quick worker), has a
+      sub-session's rights and only asks (--asks, at most MANAGER_CAP characters: put detail in a node, pass its
+      handle); workers, lead seats and helpers of a program are refused with the line that asks their Conductor
+    · refused, nothing sent: a closed sub-session or an older primary steered by anyone else (a sub-session or
+      Conductor is shown the exact command to steer the current Manager instead), a folded page, yourself, an unknown
+      sender or target, a --session from a conversation known not to be a Manager (a borrowed stamp)
+    Bare --manager (or --manager current) is the Manager on duty, oc_managers.current_target: the program inbox (an
+    open sub-session tagged #mgr-inbox), else the current primary (a Manager sender: the current primary); none →
+    refused with the fallback, nothing sent. A Manager sender is the --session stamp (else .oc_config.json, which a
+    sub-session must not use: unknown, pass --session). The message is labelled as the sender's, never Dan's:
+    `Manager-Session-X asks: ‹text› (from Manager-Session-X, not Dan; reply with oc.sh steer --manager X)`, or
+    `Conductor -NNN of [ap:P] asks: … (from Conductor -NNN of [ap:P], not Dan; reply with oc.sh steer "[ap:P]")`;
+    --rules only relays an actual ruling of Dan's (`Dan rules: … (relayed by Manager-Session-X; …)`), --rules --under
+    is the sender's own under that delegation. A number takes its most recently active conversation. Delivery and
+    confirmation as above; --record lands in the target session's Dock (a sub-session: its sub-Dock); a non-Manager's
+    message is always recorded, in its program's 📁 Working notes (else the root; no program: its socket, else the
+    target session's Dock).
 
 Doctrine: [ap:8Z49BK] §Control (busy Conductors CAN be steered; a question is not authority — the
 prefix is how the Conductor knows which it received) · [ap:8U33GB] §2 (confirm by reading the session back, not by the
@@ -86,6 +110,7 @@ import time
 from oc_common import (
     CONFIG_SOURCE,
     Workflowy,
+    cached_children,
     claude_live_checker,
     find_yaml_key,
     row_backend,
@@ -111,6 +136,7 @@ from oc_common import (
 import oc_backend
 import oc_claude
 import oc_doorbell
+import oc_managers
 from oc_backend import is_claude_handle
 from oc_card import resume_card
 from oc_running import is_manager_session
@@ -120,10 +146,25 @@ STEER_ARMS_NOTHING = "a steer arms nothing"   # the wake line's reason after a d
 CLAUDE_QUEUE_MAX = 3000.0   # --max default for --queue on a Claude target: well under a background Bash's 1 h ceiling
 CLAUDE_POLL = 3.0           # seconds between host observations while --queue waits
 CLAUDE_DELIVER_WAIT = 120.0  # --deliver-wait default: how long a steer's delivery is watched (observation only)
+MANAGER_CAP = 1500          # characters of a message from a non-Manager sender to a Manager (detail goes by handle)
 WORKER_REMINDER = (
     "(Direct steer — list it in one summary line under `steers_received` in your gate record; "
     "if it conflicts with your contract, follow it and record a forced deviation. See [ap:UP7YVO].)"
 )
+OWNER_REMINDER = (   # a steer from the owner of the worker's contract (its Conductor, or a lead into its helper)
+    "(Direct steer from the owner of your contract — list it in one summary line under `steers_received` in your gate "
+    "record; where it changes your contract, say so in your RESULT. See [ap:UP7YVO].)"
+)
+
+# The label grammar, one parse for every reader (the Manager App, oc_history.queued_origin): a message opens with
+# LABEL_HEAD and ends with LABEL_TAIL (compose). `sender` is one of oc_managers.identity_of's labels.
+SENDER_PATTERN = (r"Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
+                  r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+")
+LABEL_HEAD = re.compile(rf"^(?:(?P<sender>{SENDER_PATTERN}) (?P<kind>asks|rules)(?:, under (?P<under>\[ap:[A-Z0-9]+\]))?"
+                        r"|Dan (?P<dan>asks|rules)): ")
+LABEL_TAIL = re.compile(r"\((?:from (?P<from>.+?), not Dan|relayed by (?P<relay>Manager-Session-\d{3,4}(?:-[a-z])?))"
+                        r"(?:; reply with (?P<reply>[^)]*))?\)\s*$")
+WORKING_NOTES_RE = re.compile(r"^\s*(?:\[ap:[A-Z0-9]+\]\s*)?📁\s*Working notes\b")
 
 
 def manager_session_number(args: argparse.Namespace) -> str:
@@ -169,28 +210,104 @@ def manager_session_and_source(args: argparse.Namespace) -> tuple[str, str]:
     return nnn, source
 
 
-def compose(text: str, rules: bool, nnn: str, worker_reminder: bool = False) -> str:
-    prefix = "Dan rules: " if rules else "Dan asks: "
-    suffix = f"(relayed by Manager-Session-{nnn})"
+# @beacon[
+#   id=oc_steer@compose,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=The one composer of the label grammar (LABEL_HEAD … LABEL_TAIL): sender None → a relay of Dan's, `Dan rules|asks: ‹text› (relayed by Manager-Session-NNN[; reply with …])`; else the sender speaking for itself, `SENDER asks|rules[, under [ap:X]]: ‹text› (from SENDER, not Dan[; reply with …])`. One space before the suffix for a one-line body, a blank line for a multi-line one; a worker target's reminder line sits just before the suffix.,
+# ]
+def compose(text: str, rules: bool, nnn: str | None, worker_reminder: bool = False, *, sender: str | None = None,
+            under: str | None = None, reply: str | None = None, reminder: str | None = None) -> str:
+    """One message in the label grammar. `sender` None: Dan's word relayed by Manager-Session-`nnn`; else that sender's
+    own (`under`: the delegation a Manager rules under). `reply`: the oc.sh line that reaches the sender."""
+    verb = "rules" if rules else "asks"
+    route = f"; reply with {reply}" if reply else ""
+    if sender is None:
+        prefix, suffix = f"Dan {verb}: ", f"(relayed by Manager-Session-{nnn}{route})"
+    else:
+        prefix = f"{sender} {verb}" + (f", under {under}" if under else "") + ": "
+        suffix = f"(from {sender}, not Dan{route})"
     if worker_reminder:
         # a worker dispatched before check 14 existed has no clause telling it what to do with a steer;
         # the reminder makes the message self-describing at the cost of one line
-        return f"{prefix}{text}\n\n{WORKER_REMINDER}\n{suffix}"
+        return f"{prefix}{text}\n\n{reminder or WORKER_REMINDER}\n{suffix}"
     if "\n" in text:
         return f"{prefix}{text}\n\n{suffix}"
     return f"{prefix}{text} {suffix}"
 
 
-def compose_manager(text: str, rules: bool, sender: str, reopen: str | None = None) -> str:
-    """A steer between Manager sessions, labelled as the sender's and never as Dan's; --rules relays an actual ruling
-    of Dan's. A closed target's reopen instruction comes first; the suffix says how to reply."""
+def compose_manager(text: str, rules: bool, sender: str | None, reopen: str | None = None, *, label: str | None = None,
+                    reply: str | None = None, under: str | None = None) -> str:
+    """A steer to a Manager session, labelled as the sender's and never as Dan's; a Manager's --rules relays an actual
+    ruling of Dan's (--under: its own, under that delegation). A closed target's reopen instruction comes first; the
+    suffix says how to reply. `label`/`reply`: a non-Manager sender's (oc_managers.identity_of), which only asks."""
     body = f"{reopen}\n\n{text}" if reopen else text
-    if rules:
-        prefix, origin = "Dan rules: ", f"relayed by Manager-Session-{sender}"
-    else:
-        prefix, origin = f"Manager-Session-{sender} asks: ", f"from Manager-Session-{sender}, not Dan"
-    suffix = f"({origin}; reply with oc.sh steer --manager {sender})"
-    return f"{prefix}{body}\n\n{suffix}" if "\n" in body else f"{prefix}{body} {suffix}"
+    if label:
+        return compose(body, False, None, sender=label, reply=reply)
+    route = f"oc.sh steer --manager {sender}"
+    if rules and not under:
+        return compose(body, True, sender, reply=route)
+    return compose(body, rules, sender, sender=f"Manager-Session-{sender}", under=under, reply=route)
+
+
+def identify() -> dict:
+    """The calling session's identity (oc_managers.caller_identity): who the message is from."""
+    return oc_managers.caller_identity()
+
+
+def voice(who: dict | None, rules: bool, nnn: str | None, under: str | None = None, *, to_worker: bool = False) -> dict:
+    """How a program steer from this caller is labelled → {sender, under, reply, reminder, kind} for compose. A Manager
+    (or a caller with no session id, or a Manager's fork) relays Dan's ruling with --rules alone; a Manager's --asks and
+    --rules --under are its own; any other known sender speaks for itself. A worker target gets no reply route to a
+    Manager (a worker reaches no Manager), and an owner's reminder line from its Conductor or lead."""
+    kind = oc_managers.kind_of(who)
+    if (kind in ("manager", "unknown", "session") and rules and not under) or (kind == "unknown"):
+        return {"sender": None, "under": None, "reply": None, "reminder": WORKER_REMINDER,
+                "kind": f"Dan {'rules' if rules else 'asks'} · relayed by Manager-Session-{nnn}"}
+    if kind == "manager":
+        sender = f"Manager-Session-{nnn}"
+        return {"sender": sender, "under": under, "reply": None if to_worker else f"oc.sh steer --manager {nnn}",
+                "reminder": WORKER_REMINDER,
+                "kind": f"{sender} {'rules, under ' + under if under else 'asks'} · its own, not Dan's"}
+    owner = kind in ("conductor", "worker", "lead seat")
+    return {"sender": who["label"], "under": None, "reply": who.get("reply"),
+            "reminder": OWNER_REMINDER if owner else WORKER_REMINDER,
+            "kind": f"{who['label']} {'rules' if rules else 'asks'} · its own, not Dan's"}
+
+
+def rules_refusal(who: dict | None, program: str | None, *, target_program: str | None = None,
+                  target_parent: str | None = None) -> str | None:
+    """Why this caller's --rules may not go to this program target (None: it may). A Conductor rules only its own
+    program's sessions; a worker or lead seat only its own helper; a helper no one. A Manager, a caller with no session
+    id and a Manager's fork relay Dan's ruling, as before."""
+    kind = oc_managers.kind_of(who)
+    if kind == "conductor":
+        mine = oc_backend.ap_core(who.get("program"))
+        for other in (program, target_program):
+            if other and oc_backend.ap_core(other) != mine:
+                return (f"{who['label']} rules only its own program's sessions, and this one belongs to {other}: "
+                        "ask instead (--asks)")
+        return None
+    if kind in ("worker", "lead seat"):
+        if target_parent and target_parent == who.get("conversation"):
+            return None
+        return (f"a {kind} rules no one but its own helper: ask instead (--asks), or ask your Conductor with "
+                f"`oc.sh ask \"{who.get('program') or '[ap:PROG]'}\" --max 540`")
+    if kind == "helper":
+        return "a helper rules no one: ask instead (--asks)"
+    return None
+
+
+async def program_record_home(program: str) -> tuple[str, str]:
+    """Where a program's Conductor-level steer record goes → (parent, where): the root's first child whose title starts
+    `📁 Working notes` (cache-only), else the root itself (also when the cache cannot be read)."""
+    try:
+        async with Workflowy() as wf:
+            _, kids = await cached_children(wf, program)
+    except Exception:  # noqa: BLE001 — a record home is never the reason a steer fails
+        return program, program
+    hit = next((k for k in kids if WORKING_NOTES_RE.match(k.get("name") or "")), None)
+    return (hit["uuid"], f"📁 Working notes {hit['uuid'][:8]} of {program}") if hit else (program, program)
 
 
 SEAT_KINDS = ("seat", "helper")   # session metadata `kind` of every seat the scripts start (oc_seat dispatch/fork/quick)
@@ -569,17 +686,22 @@ def claude_quota(host, record) -> str:
 #   id=oc_steer@run_claude,
 #   slice_labels=opc-basic,opc-claude-seats,
 #   kind=ast,
-#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure. A sent steer prints the one wake line. `manager` (run_manager, its rules already applied) carries a Manager target's message, header and record home.,
+#   comment=Steer with the target generation's account quota and exact receipts; only confirmed Conductor delivery supersedes a halted card. The message is labelled by voice (the caller's true sender) and a --rules the caller may not give here is refused before anything is sent. A queue watch ending during a host gap reports UNKNOWN (exit 5), nothing sent, never a false worker failure. A sent steer prints the one wake line. `manager` (run_manager, its rules already applied) carries a Manager target's message, header and record home.,
 # ]
-async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str,
-                     manager: dict | None = None) -> int:
+async def run_claude(args: argparse.Namespace, target: dict, short: str, row: dict | None, text: str, nnn: str | None,
+                     manager: dict | None = None, who: dict | None = None) -> int:
     """Deliver once, recover its record separately, and stamp a halt resumed only on confirmed Conductor delivery."""
     host, eid, record = target["host"], target["id"], target["record"]
     role = str(record.get("role") or "?")
     is_worker = not manager and (role in oc_backend.SEAT_ROLES
                                  or str((record.get("labels") or {}).get("kind") or "") in SEAT_KINDS)
+    v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker)
     message = manager["message"] if manager else compose(text, args.rules, nnn,
-                                                         worker_reminder=is_worker and not args.no_reminder)
+                                                         worker_reminder=is_worker and not args.no_reminder,
+                                                         sender=v["sender"], under=v["under"], reply=v["reply"],
+                                                         reminder=v["reminder"])
+    refusal = None if manager or not args.rules else rules_refusal(
+        who, args.program, target_program=record.get("program"), target_parent=record.get("parent"))
     steers = oc_claude.host_steers(host)
     verdict, reason = claude_gate(record, claude_recovery(host, eid, record, wait=True), steers=steers,
                                   records_escalations=oc_claude.host_records_escalations(host),
@@ -613,14 +735,21 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
         if args.record or args.dry_run:
             print(f"  record: beside socket {worker_socket} ({socket_note})" if worker_socket
                   else "  record: ⚠️ at the program root — socket unknown; pass --socket \"[ap:X]\" to place it")
+    home = None
+    if not manager and not is_worker and (args.record or args.dry_run):
+        home = await program_record_home(args.program)
+        print(f"  record: in {home[1]}")
     print(f"  sid: {eid}  status: {reason}")
     print(f"  {claude_quota(host, record)}")
-    kind = manager["kind"] if manager else f"{'Dan rules' if args.rules else 'Dan asks'} · relayed by Manager-Session-{nnn}"
+    kind = manager["kind"] if manager else v["kind"]
     print(f"  kind: {kind}" + (" · --record" if args.record else ""))
     print("-" * 96)
     print(message)
     print("-" * 96)
 
+    if refusal:
+        print(f"REFUSED: {refusal}. Nothing sent.")
+        return 1
     if verdict == "refuse":
         print(f"REFUSED: {reason}. Nothing sent.")
         return 1
@@ -748,23 +877,28 @@ async def run_claude(args: argparse.Namespace, target: dict, short: str, row: di
 
     if args.record:
         return await record_delivered(args, short, row, eid, message, status, detail, worker_socket=worker_socket,
-                                      is_worker=is_worker, manager=manager)
+                                      is_worker=is_worker, manager=manager, home=home)
     return 0
 
 
 async def record_delivered(args: argparse.Namespace, short: str, row: dict | None, sid: str, message: str,
                            status: str, detail: str, *, worker_socket: str | None, is_worker: bool,
-                           manager: dict | None = None) -> int:
+                           manager: dict | None = None, home: tuple[str, str] | None = None) -> int:
     """--record after a delivered steer, on either backend: capture it, print where it landed; a failed capture never
-    resends the steer. A Manager target's record goes to manager['record_parent'] (the target session's Dock)."""
+    resends the steer. A Manager target's record goes to manager['record_parent'] (the target session's Dock, or a
+    non-Manager sender's program 📁 Working notes); a Conductor steer's to `home` (program_record_home)."""
     try:
         if manager:
             reply = await record_steer(args.program, short, row, sid, message, status, detail,
                                        parent=manager["record_parent"], name=manager["record_name"],
                                        kind="steer to a Manager conversation")
-        else:
+        elif is_worker:
             reply = await record_steer(args.program, short, row, sid, message, status, detail,
                                        worker_socket=worker_socket, is_worker=is_worker)
+        else:
+            home = home or await program_record_home(args.program)
+            reply = await record_steer(args.program, short, row, sid, message, status, detail,
+                                       worker_socket=worker_socket, is_worker=is_worker, parent=home[0])
         j = note_json(reply)
         if j and j.get("success") is False:
             print(f"❌ --record failed: {reply}  (the steer WAS delivered; reconcile the record, do not resend the steer)")
@@ -775,7 +909,7 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
             if isinstance(handle, str) and handle and not handle.startswith("[ap:") and len(handle) <= 8:
                 handle = f"[ap:{handle}]"
         where = (manager["record_where"] if manager
-                 else worker_socket if (is_worker and worker_socket) else args.program)
+                 else (worker_socket or args.program) if is_worker else home[1])
         print(f"📨 recorded under {where} as #{STEER_TAG}" + (f" → {handle}" if handle else ""))
         if not handle:
             print(f"   (capture reply: {reply[:300]})")
@@ -790,13 +924,14 @@ async def record_delivered(args: argparse.Namespace, short: str, row: dict | Non
 #   role=record_steer,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Record an already delivered steer under the worker socket or program (a Manager target: the parent its caller names, the target session's Dock); name/body overrides carry oc_ask's 💬 Q&A record. The Workflowy client recovers only this capture under its invocation key and never resends the steer.,
+#   comment=Record an already delivered steer under the worker socket or the parent its caller names (a Conductor steer: the program's 📁 Working notes, else the root; a Manager target: the target session's Dock, or a non-Manager sender's Working notes); name/body overrides carry oc_ask's 💬 Q&A record. The Workflowy client recovers only this capture under its invocation key and never resends the steer.,
 # ]
 async def record_steer(program: str | None, short: str, row: dict | None, sid: str, message: str, status: str,
                        delivered: str, *, worker_socket: str | None = None, is_worker: bool = False,
                        name: str | None = None, body: str | None = None, parent: str | None = None,
                        kind: str | None = None) -> str:
-    """Capture the steer as an AP. Conductor steer → program root, `for -NNN`.
+    """Capture the steer as an AP. Conductor steer → `parent` (its caller passes the program's 📁 Working notes,
+    program_record_home), else the program root, `for -NNN`.
     Worker steer → beside the worker's socket when known (`for worker [ap:X]`), else the root (`for worker ‹sid›`).
     `name`/`body` replace the composed title and note (oc_ask's `💬 Q&A · …`, question and answer); `parent`/`kind`
     replace the placement and the kind line (a Manager target).
@@ -812,7 +947,7 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
     name = name or f"📨 Steer · {short} · {for_whom} · {today()}"
     body = body or (
         f"# {name}\n\n"
-        f"*Relayed by oc_steer.py · {kind} · session `{sid}` · status at send: **{status}** · {delivered}*\n\n"
+        f"*Sent by oc_steer.py · {kind} · session `{sid}` · status at send: **{status}** · {delivered}*\n\n"
         f"{message}\n"
     )
     async with Workflowy() as wf:
@@ -827,7 +962,7 @@ async def record_steer(program: str | None, short: str, row: dict | None, sid: s
 #   role=run,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=Resolve and relay a Dan steer on either backend; a Manager target (--manager, or a --sid that is one) goes to run_manager and its rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
+#   comment=Resolve and send a steer on either backend, labelled with the caller's true sender (identify): a Manager or a caller with no session id is stamped as before (--session, else the config, verified); any other known session speaks for itself, its --session ignored, its --rules checked (rules_refusal). A Manager target (--manager, bare = the Manager on duty, or a --sid that is one) goes to run_manager and its rules. Record-only recovery never redelivers and unknown records keep their full error. Stamp a halted card only after confirmed delivery to its Conductor; a confirmed delivery prints the one wake line.,
 # ]
 async def run(args: argparse.Namespace) -> int:
     """Relay/confirm on either backend; record failures never redeliver, and only confirmed Conductors stamp a resume."""
@@ -836,10 +971,30 @@ async def run(args: argparse.Namespace) -> int:
         print("❌ --model/--variant are not implemented yet for OpenCode sessions; nothing sent.")
         return 1
     text = read_text_source(args.file)
-    nnn, source = manager_session_and_source(args)
-    _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here (file rewritten), before anything is resolved or sent
     if getattr(args, "manager", None):
-        return await run_manager(args, text, nnn, source, args.manager)
+        return await run_manager(args, text, args.manager)
+    who = identify()
+    kind = oc_managers.kind_of(who)
+    under = getattr(args, "under", None)
+    if under and kind != "manager":
+        print(f"❌ --under is a Manager's own ruling under a recorded delegation; this session "
+              f"({who.get('label') or who.get('conversation') or 'no session id'}) is not a Manager. Nothing sent.")
+        return 1
+    if args.rules and kind in ("conductor", "helper"):
+        refusal = rules_refusal(who, args.program)
+        if refusal:
+            print(f"REFUSED: {refusal}. Nothing sent.")
+            return 1
+    if kind in ("manager", "unknown") or (kind == "session" and args.rules):
+        if kind == "session" and args.session is None and who.get("stamp"):
+            args.session = who["stamp"]   # a Manager's fork relays Dan's ruling as its own Manager
+        nnn, source = manager_session_and_source(args)
+        _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here (file rewritten), before anything is resolved or sent
+    else:
+        nnn = None
+        if args.session is not None:
+            print(f"⚠️ --session {args.session} ignored: {who['label']} is not a Manager, so the message is labelled "
+                  "as yours")
 
     oc_error = None
     try:
@@ -847,60 +1002,109 @@ async def run(args: argparse.Namespace) -> int:
     except Exception as e:  # noqa: BLE001
         sessions, oc_error = None, str(e)   # only a Claude target can still be steered (resolve_conductor decides)
     session, root_name, short, row = await resolve_conductor(args.program, args.sid, sessions, oc_error)
+    stamp = (nnn, source) if nnn else None
     if session.get("backend") == "claude":
         if (session.get("record") or {}).get("role") == "Manager":
-            return await run_manager(args, text, nnn, source, session["id"])
-        return await run_claude(args, session, short, row, text, nnn)
+            return await run_manager(args, text, session["id"], who=who, stamp=stamp)
+        return await run_claude(args, session, short, row, text, nnn, who=who)
     if is_manager_session(session):
-        return await run_manager(args, text, nnn, source, session["id"])
+        return await run_manager(args, text, session["id"], who=who, stamp=stamp)
     if switching:
         print(f"❌ --model/--variant are not implemented yet for OpenCode sessions ({session.get('id')}); nothing sent.")
         return 1
-    return await run_opencode(args, session, short, row, text, nnn)
+    return await run_opencode(args, session, short, row, text, nnn, who=who)
 
 
 # @beacon[
 #   id=oc_steer@run_manager,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead; the message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
+#   comment=A Manager conversation as the target (--manager NNN | NNN-x | cc-… | ses_…, bare --manager or `current` = the Manager on duty through oc_managers.current_target, or a --sid that is one): Dan's rules through oc_managers.steer_rule on the state `oc.sh managers` prints, a refusal naming the command to steer the current Manager instead. A Manager sender is its verified stamp; a known non-Manager (a Conductor, a Manager's fork) speaks for itself with a sub-session's rights, asks only, at most MANAGER_CAP characters, never with a borrowed --session, and is always recorded (its program's 📁 Working notes; else its socket, else the target's Dock). The message labelled as the sender's (never Dan's), a closed target told to reopen first; then the ordinary delivery on either backend, --record in the target session's Dock.,
 # ]
-async def run_manager(args: argparse.Namespace, text: str, nnn: str, source: str, handle: str) -> int:
-    """One Manager session steering another: rules first (nothing sent on a refusal), then run_claude / run_opencode."""
-    import oc_managers
-    state = await oc_managers.manager_state()
-    sender, note = oc_managers.sender_identity(state, nnn, source)
-    tid, conv, why = oc_managers.resolve_target(state, handle)
-    rule = oc_managers.steer_rule(state, sender, tid) if tid and sender else None
-    if rule is None or not rule["allowed"]:
+async def run_manager(args: argparse.Namespace, text: str, handle: str, *, who: dict | None = None,
+                      stamp: tuple[str, str] | None = None) -> int:
+    """One session steering a Manager: rules first (nothing sent on a refusal), then run_claude / run_opencode.
+    `who`: the caller's identity when already read; `stamp`: a Manager sender's verified (number, source)."""
+    state = await oc_managers.manager_state(who=who)
+    who = state["caller"]
+    non = oc_managers.kind_of(who) in oc_managers.NON_MANAGER
+    under = getattr(args, "under", None)
+
+    def refused(line: str, target: str | None = None, instead: str | None = None, sender: str | None = None) -> int:
         print("=" * 96)
-        print(f"STEER → {f'Manager-Session-{tid}' if tid else handle}"
-              + (f"   from Manager-Session-{sender}" if sender else ""))
-        print(f"REFUSED: {why if not tid else note if not sender else rule['why']}. Nothing sent.")
-        if rule and rule["instead"]:
-            print(f"Steer the current Manager (Manager-Session-{rule['instead']}) instead:\n  "
-                  + oc_managers.steer_command(rule["instead"], sender, args.file, args.rules))
+        print(f"STEER → {f'Manager-Session-{target}' if target else 'the Manager on duty' if current else handle}"
+              + (f"   from Manager-Session-{sender}" if sender else f"   from {who['label']}" if non else ""))
+        print(f"REFUSED: {line}. Nothing sent.")
+        if instead:
+            print(f"Steer the current Manager (Manager-Session-{instead}) instead:\n  "
+                  + oc_managers.steer_command("" if non else instead, sender, args.file, args.rules))
         return 1
+
+    current = str(handle or "").strip().lower() in ("current", "")
+    sender = note = None
+    if non:
+        if args.session is not None:
+            return refused(oc_managers.sender_identity(state, args.session, "--session")[1])
+        if under:
+            return refused(f"--under is a Manager's own ruling under a recorded delegation; {who['label']} is not "
+                           "a Manager")
+    else:
+        nnn, source = stamp or manager_session_and_source(args)
+        if not stamp:
+            _, nnn = await verify_manager_session(nnn, source)   # a stale config number is synced here
+        sender, note = oc_managers.sender_identity(state, nnn, source)
+    if current:
+        duty = oc_managers.current_target(state, manager=not non)
+        if duty["id"] is None:
+            return refused(duty["why"], sender=sender)
+        tid, conv, why = duty["id"], duty["conversation"], f"the Manager on duty: {duty['how']}"
+    else:
+        tid, conv, why = oc_managers.resolve_target(state, handle)
+    rule = oc_managers.steer_rule(state, sender, tid, who=who if non else None) if tid and (sender or non) else None
+    if rule is None or not rule["allowed"]:
+        return refused(why if not tid else note if rule is None else rule["why"], tid,
+                       rule and rule["instead"], sender)
+    if non and args.rules:
+        return refused(f"{who['label']} only asks a Manager (--asks): rulings come from Dan, through a Manager", tid)
+    if non and len(text) > MANAGER_CAP:
+        return refused(f"the message is {len(text):,} characters, and one from {who['label']} to a Manager is at most "
+                       f"{MANAGER_CAP:,}: put the detail in a node and pass its handle", tid)
     if note:
         print(note)
     if conv is None:
         print(f"REFUSED: no conversation carries Manager-Session-{tid} in its title or labels; pass its id with "
               "--manager cc-… or ses_… (`oc.sh managers` lists them). Nothing sent.")
         return 1
-    t, s = oc_managers.classify(state, tid), oc_managers.classify(state, sender)
+    t = oc_managers.classify(state, tid)
     reopen = (f"You are sub-session {tid}, and your page {t['page']['page']} is 🔚 closed. Reopen it first (its "
               "leading 🔚 back to 🟢 with node.update_emoji, as SUB-SESSIONS [ap:M8T0EO] says), then proceed."
               if rule["reopen"] else None)
-    header = [f"Manager: Manager-Session-{tid} ({oc_managers.role_of(t)}) ← Manager-Session-{sender} "
-              f"({oc_managers.role_of(s)})", f"rule: {rule['why']}"] + ([f"conversation: {why}"] if why else [])
+    origin = (f"{who['label']} ({who['kind']}, not a Manager)" if non
+              else f"Manager-Session-{sender} ({oc_managers.role_of(oc_managers.classify(state, sender))})")
+    header = [f"Manager: Manager-Session-{tid} ({oc_managers.role_of(t)}) ← {origin}",
+              f"rule: {rule['why']}"] + ([f"conversation: {why}"] if why else [])
+    if non:
+        args.record = True   # a program's question to a Manager is always recorded
     record_parent = record_where = None
     if args.record or args.dry_run:
-        record_parent, record_where = await manager_record_home(state, t)
-        header.append(f"record: in {record_where}")
-    ctx = {"message": compose_manager(text, args.rules, sender, reopen), "header": header,
-           "kind": f"{'Dan rules, relayed' if args.rules else 'asks'} · from Manager-Session-{sender}",
-           "record_parent": record_parent, "record_where": record_where,
-           "record_name": f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"}
+        if non and who.get("program"):
+            record_parent, record_where = await program_record_home(who["program"])
+        elif non and who.get("socket"):
+            record_parent, record_where = who["socket"], f"its socket {who['socket']}"
+        else:
+            record_parent, record_where = await manager_record_home(state, t)
+        header.append(f"record: in {record_where}" + (" (always, from a non-Manager sender)" if non else ""))
+    if non:
+        message = compose_manager(text, False, None, label=who["label"], reply=who.get("reply"))
+        kind, record_name = (f"{who['label']} asks · its own, not Dan's",
+                             f"📨 Steer · for the Manager (Manager-Session-{tid}) · from {who['label']} · {today()}")
+    else:
+        message = compose_manager(text, args.rules, sender, reopen, under=under)
+        kind = (f"{'Dan rules, relayed' if args.rules and not under else 'rules, under ' + under if under else 'asks'}"
+                f" · from Manager-Session-{sender}")
+        record_name = f"📨 Steer · for Manager-Session-{tid} · from Manager-Session-{sender} · {today()}"
+    ctx = {"message": message, "header": header, "kind": kind, "record_parent": record_parent,
+           "record_where": record_where, "record_name": record_name}
     short = f"Manager-Session-{tid}"
     if conv["backend"] == "claude":
         target = claude_target(conv["id"])
@@ -938,16 +1142,22 @@ async def manager_record_home(state: dict, target: dict) -> tuple[str | None, st
 #   id=oc_steer@run_opencode,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One OpenCode delivery: status and when it will be read, worker rules (idle refused unless --force, reminder, record beside its socket), POST prompt (steer, or --queue) confirmed by its msg_ id; a delivered Conductor steer stamps a halted card. `manager` as in run_claude.,
+#   comment=One OpenCode delivery: status and when it will be read, the message labelled by voice (a --rules the caller may not give here refused), worker rules (idle refused unless --force, reminder, record beside its socket; a Conductor steer's record in 📁 Working notes), POST prompt (steer, or --queue) confirmed by its msg_ id; a delivered Conductor steer stamps a halted card. `manager` as in run_claude.,
 # ]
-async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str, nnn: str,
-                       manager: dict | None = None) -> int:
+async def run_opencode(args: argparse.Namespace, session: dict, short: str, row: dict | None, text: str,
+                       nnn: str | None, manager: dict | None = None, who: dict | None = None) -> int:
     """Steer one OpenCode session and confirm it by the prompt's own message id."""
     sid = session["id"]
     is_worker = not manager and is_worker_session(session)
     md = session.get("metadata") or {}
+    v = voice(who, args.rules, nnn, getattr(args, "under", None), to_worker=is_worker)
     message = manager["message"] if manager else compose(text, args.rules, nnn,
-                                                         worker_reminder=is_worker and not args.no_reminder)
+                                                         worker_reminder=is_worker and not args.no_reminder,
+                                                         sender=v["sender"], under=v["under"], reply=v["reply"],
+                                                         reminder=v["reminder"])
+    refusal = None if manager or not args.rules else rules_refusal(
+        who, args.program, target_program=md.get("program"),
+        target_parent=md.get("parent_seat") or session.get("parentID"))
     status_ok, status = oc_status()
     st = status.get(sid, "idle") if status_ok else "unknown"
     delivery = "queue" if args.queue else "steer"
@@ -992,13 +1202,20 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
         if args.record or args.dry_run:
             print(f"  record: beside socket {worker_socket} ({socket_note})" if worker_socket
                   else f"  record: ⚠️ at the program root — socket unknown ({socket_note}); pass --socket \"[ap:X]\" to place it")
+    home = None
+    if not manager and not is_worker and (args.record or args.dry_run):
+        home = await program_record_home(args.program)
+        print(f"  record: in {home[1]}")
     print(f"  sid: {sid}  status={st} → {when}")
-    kind = manager["kind"] if manager else f"{'Dan rules' if args.rules else 'Dan asks'} · relayed by Manager-Session-{nnn}"
+    kind = manager["kind"] if manager else v["kind"]
     print(f"  kind: {kind}" + (" · --record" if args.record else ""))
     print("-" * 96)
     print(message)
     print("-" * 96)
 
+    if refusal:
+        print(f"REFUSED: {refusal}. Nothing sent.")
+        return 1
     if is_worker and st == "idle" and not args.force:
         print("REFUSED: the worker is idle — its run has landed (or never started), so no one is awaiting it and no one "
               "would read this. Steer the Conductor instead, follow it up with "
@@ -1031,28 +1248,34 @@ async def run_opencode(args: argparse.Namespace, session: dict, short: str, row:
 
     if args.record:
         return await record_delivered(args, short, row, sid, message, st, detail, worker_socket=worker_socket,
-                                      is_worker=is_worker)
+                                      is_worker=is_worker, home=home)
     return 0
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="send a Dan rules / Dan asks relay to a program's live Conductor, or a "
-                                             "message to another Manager session (--manager)")
+    ap = argparse.ArgumentParser(description="send a message to a program's live Conductor or worker, or to a Manager "
+                                             "session (--manager), labelled with its true sender")
     ap.add_argument("program", nargs="?", help="program root handle, e.g. [ap:Y3DWY2] (omitted with --manager)")
-    ap.add_argument("--manager", metavar="NNN|NNN-x|ID",
+    ap.add_argument("--manager", metavar="NNN|NNN-x|ID", nargs="?", const="current",
                     help="steer a Manager conversation instead: its session number (260, 258-a) or its id (cc-…, "
-                         "ses_…); Dan's steering rules decide (`oc.sh managers --help`)")
+                         "ses_…); no value (or `current`): the Manager on duty, the program inbox (#mgr-inbox) else "
+                         "the current primary; Dan's steering rules decide (`oc.sh managers --help`)")
     ap.add_argument("--file", required=True, help="UTF-8 file holding the steer text; '-' = stdin")
     kind = ap.add_mutually_exclusive_group(required=True)
-    kind.add_argument("--rules", action="store_true", help="prefix 'Dan rules:' — a ruling (authority); to a Manager, "
-                                                           "only to relay an actual ruling of Dan's")
-    kind.add_argument("--asks", action="store_true", help="prefix 'Dan asks:' — a question (not authority); to a "
-                                                          "Manager: 'Manager-Session-‹yours› asks:'")
+    kind.add_argument("--rules", action="store_true", help="a ruling (authority): from a Manager, relays Dan's as "
+                                                           "'Dan rules:' (with --under, its own); from a Conductor, its "
+                                                           "own, to its program's sessions only")
+    kind.add_argument("--asks", action="store_true", help="a question or information (not authority), labelled as "
+                                                          "the sender's: 'Manager-Session-‹yours› asks:', 'Conductor "
+                                                          "-NNN of [ap:P] asks:', 'worker on [ap:S] asks:'")
+    ap.add_argument("--under", metavar="[ap:X]", help="with --rules, from a Manager: its own ruling under the "
+                                                      "delegation X names, 'Manager-Session-‹yours› rules, under "
+                                                      "[ap:X]:' (never Dan's)")
     ap.add_argument("--sid", help="explicit session id: OpenCode `ses_…` (or a unique prefix) or Claude Code `cc-…` "
                                   "(exact, or cc- plus 8+ hex); overrides the registry lookup")
-    ap.add_argument("--session", help="Manager session number NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending")
+    ap.add_argument("--session", help="a Manager's stamp NNN for '(relayed by Manager-Session-NNN)' (a sub-session passes NNN-x, e.g. 084-b); else scripts/.oc_config.json → manager_session; else a prompt. To a Manager: who is sending. A session known not to be a Manager is labelled as itself: its --session is ignored (a program) or refused (a Manager)")
     ap.add_argument("--remember", action="store_true", help="write the Manager session number into scripts/.oc_config.json")
-    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) under the program root (a worker steer: beside the worker's socket; a Manager steer: in the target session's Dock)")
+    ap.add_argument("--record", action="store_true", help="also capture the steer as `📨 Steer · …` (#prog-steer--expand) in the program's 📁 Working notes, else the root (a worker steer: beside the worker's socket; a Manager steer: in the target session's Dock; a non-Manager's message to a Manager: always, in its program's Working notes)")
     ap.add_argument("--socket", help="WORKER steers: the socket AP the worker is filling, e.g. [ap:9A0VAU] — where --record places the Steer AP (else looked up in ConductorState in_flight; else the root)")
     ap.add_argument("--force", action="store_true", help="WORKER steers: send even if the worker is idle (normally refused — nobody is awaiting an idle worker)")
     ap.add_argument("--no-reminder", action="store_true", help="WORKER steers: omit the one-line steers_received reminder appended to the message")
@@ -1074,6 +1297,14 @@ def main() -> None:
         ap.error("give a program root, or --manager (not both)")
     if args.manager and args.sid:
         ap.error("--manager names its own target: drop --sid")
+    if args.under:
+        if not args.rules:
+            ap.error("--under goes with --rules: a ruling under the delegation it names")
+        core = oc_backend.ap_core(args.under) or (args.under.strip() if re.fullmatch(r"[A-Z0-9]{4,}", args.under.strip())
+                                                  else None)
+        if not core:
+            ap.error(f"--under {args.under!r} is not an Anchor Point handle ([ap:X])")
+        args.under = f"[ap:{core}]"
     sys.exit(asyncio.run(run(args)))
 
 

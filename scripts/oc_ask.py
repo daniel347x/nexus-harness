@@ -7,7 +7,11 @@
     (or --file F)
 
   who      an id as given (no Workflowy read before the send); a socket → its newest session (oc_seat.socket_rows); a
-           program root → its current Conductor (oc_common.current_conductor). A Manager conversation is refused.
+           program root → its current Conductor (oc_common.current_conductor). A Manager conversation is refused (a
+           Conductor asks the Manager with `oc.sh steer --manager --asks`). The question opens with who asks, from
+           the asker's own session (oc_managers.caller_identity): a Manager, or no session id, `Dan's question
+           (relayed by Manager-Session-NNN).`; anyone else `Question from ‹sender› (not Dan).` (a worker asking its
+           Conductor: `Question from worker on [ap:S] (not Dan).`). Both ask for the answer in the first reply text.
   send     ONCE, never resent, never an interrupt. Claude goes through the steer path's host gate (oc_steer.claude_gate):
            idle, or its process ended → oc_claude.follow_up (resume, quota, stale inputs; a context target is reported,
            never a refusal); its own turn closed while background tasks run (a Conductor in its wait) →
@@ -22,8 +26,10 @@
            SPILL_BYTES the answer goes to a file under oc-scratch/ and the call prints its start and the path.
   exit     0 answered · 2 not yet (one re-wait line, `--wait-on ‹receipt | msg_…›`: the same question, never resent) ·
            4 refused or needs attention · 5 UNKNOWN. A stalled OpenCode session is reported, never resent or interrupted.
-  record   when the target has a socket: one `💬 Q&A · ‹first words›` node under it, question and answer, through
-           oc_steer.record_steer; --no-record turns it off. No gate-record line: a question changes nothing.
+  record   one `💬 Q&A · ‹first words›` node, question and answer, through oc_steer.record_steer: under the ASKER's
+           socket (a worker asking its Conductor), else the target's socket, else (a program root asked) in that
+           program's 📁 Working notes, else its root; --no-record turns it off. No gate-record line: a question
+           changes nothing.
 
 Foreground for an idle agent (Bash timeout 600000 with --max 540); a busy one in a background call (--max 3000).
 Design and build: [ap:TKRX60] (the contract), [ap:WOUQP0]. Doctrine: [ap:UP7YVO] §2.
@@ -54,17 +60,34 @@ SPILL_BYTES = 40_000   # inside both callers' limits: a Claude Code Bash call 12
 SPILL_HEAD = 4_000     # how much of a spilled answer is printed
 POLL = 2.0
 RECENT = 40            # OpenCode messages read per look; the whole history only when the question lies further back
-WORDING = ("Dan's question (relayed by {by}). A question only: answer it here, in chat, in a few sentences, then carry "
-           "on exactly as before; it changes nothing in your job.")
+ANSWER = ("A question only: answer it here, in chat, in a few sentences. Your first reply text is read as the whole "
+          "answer, so look up what you need before you write. Then carry on exactly as before; it changes nothing in "
+          "your job.")
+WORDING = "Dan's question (relayed by {by}). " + ANSWER
+WORDING_FROM = "Question from {sender} (not Dan). " + ANSWER
+HEADS = ("Dan's question (relayed by", "Question from ")   # question_of reads both
 ENDED = ("uncertain", "cancelled", "stale", "withheld")   # receipt states no reply will ever follow
+MANAGER_HINT = ("to ask a Manager, steer it: `oc.sh steer --manager --asks --file q.md` (no number: the Manager on "
+                "duty; it answers by steering you back)")
 
 
 class Refused(Exception):
     """Nothing was sent, or nothing can be: exit 4."""
 
 
-def compose(question: str) -> str:
-    """The fixed wording (never the `Dan asks:` prefix), the caller's Manager-Session number where known, the question."""
+def asker() -> dict:
+    """Who is asking (oc_managers.caller_identity): the asker's own session, never a flag."""
+    import oc_managers
+    return oc_managers.caller_identity()
+
+
+def compose(question: str, who: dict | None = None) -> str:
+    """The fixed wording (never the `Dan asks:` prefix), then the question. A Manager asker, or one with no session id
+    (who None, unknown): Dan's question, relayed by the configured Manager-Session number where known; any other known
+    asker: `Question from ‹its label› (not Dan).`"""
+    import oc_managers
+    if oc_managers.kind_of(who) in oc_managers.NON_MANAGER:
+        return f"{WORDING_FROM.format(sender=who['label'])}\n\n{question}"
     raw = load_config().get("manager_session")
     try:
         by = f"Manager-Session-{normalize_session_id(raw)}" if raw else "the Manager"
@@ -74,17 +97,18 @@ def compose(question: str) -> str:
 
 
 def question_of(message: str) -> str:
-    """Dan's question out of a sent message (a re-wait reads it back off the receipt or the history)."""
+    """The question out of a sent message, under either head (a re-wait reads it back off the receipt or the
+    history)."""
     head, sep, rest = (message or "").partition("\n\n")
-    return rest.strip() if sep and head.startswith("Dan's question (relayed by") else (message or "").strip()
+    return rest.strip() if sep and head.startswith(HEADS) else (message or "").strip()
 
 
-def resolve(handle: str) -> tuple[str, str, str | None]:
-    """→ (session id, how it was found, the socket named). An id as given; a socket → its newest session; a program
-    root → its current Conductor (the newest live registry row)."""
+def resolve(handle: str) -> tuple[str, str, str | None, str | None]:
+    """→ (session id, how it was found, the socket named, the program root named). An id as given; a socket → its
+    newest session; a program root → its current Conductor (the newest live registry row)."""
     h = (handle or "").strip().strip("`'\"")
     if h.startswith(("cc-", "ses_")):
-        return h, "", None
+        return h, "", None, None
     import oc_seat   # the socket lookup, by import only (oc_seat.py belongs to the daemon-fixes program)
     try:
         ok, status = oc_status()
@@ -93,7 +117,7 @@ def resolve(handle: str) -> tuple[str, str, str | None]:
         ok, status, sessions = False, {}, []
     rows = oc_seat.socket_rows(h, sessions, ok, status)
     if rows:
-        return rows[0][1], f"the newest of {len(rows)} session(s) on {h}", h
+        return rows[0][1], f"the newest of {len(rows)} session(s) on {h}", h, None
     try:
         found = asyncio.run(current_conductor(h))
     except Exception as e:  # noqa: BLE001
@@ -101,7 +125,7 @@ def resolve(handle: str) -> tuple[str, str, str | None]:
                       f"({str(e)[:160]})") from None
     if not found:
         raise Refused(f"{h}: no session was started on it as a socket, and it names no program with a live Conductor")
-    return found[0], f"the current Conductor of {h} (registry row -{found[1]:03d})", None
+    return found[0], f"the current Conductor of {h} (registry row -{found[1]:03d})", None, h
 
 
 # ----------------------------------------------------------------------------- Claude Code
@@ -119,6 +143,8 @@ def send_claude(host, eid: str, message: str, *, deadline: float, clock=time.mon
             verdict, reason = oc_steer.claude_gate(record, oc_steer.claude_recovery(host, eid, record),
                                                    steers=oc_claude.host_steers(host),
                                                    records_escalations=oc_claude.host_records_escalations(host))
+        if verdict == "refuse" and (record or {}).get("role") == "Manager":
+            raise Refused(f"{eid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
         if verdict == "refuse":
             raise Refused(f"{eid}: {reason}")
         if verdict != "wait":
@@ -211,8 +237,7 @@ def send_opencode(sid: str, message: str) -> tuple[str, str, dict]:
     from oc_running import is_manager_session
     session = oc_session(sid)
     if is_manager_session(session):
-        raise Refused(f"{sid} is a Manager conversation: only `oc.sh steer --manager` reaches one, under the steering "
-                      "rules (`oc.sh managers`)")
+        raise Refused(f"{sid} is a Manager conversation, which `oc.sh ask` never asks: {MANAGER_HINT}")
     ok, status = oc_status()
     state = ("busy (read at its next step boundary)" if sid in status else "idle") if ok else "status unknown"
     code, item = oc_prompt(sid, message, delivery="steer")
@@ -303,12 +328,27 @@ def print_answer(text: str, sid: str, out=print) -> str | None:
     return str(path)
 
 
-def record_qa(socket: str, sid: str, question: str, answer: str, state: str, took: str) -> str:
-    """One `💬 Q&A · ‹first words›` node under the target's socket, question and answer, through record_steer → the
-    footer's words. A failed record never touches the answer, which is already in hand."""
+def qa_home(who: dict | None, target_socket: str | None, program: str | None) -> tuple[str | None, str]:
+    """Where the 💬 Q&A goes → (parent, where): the asker's socket (a worker asking its Conductor), else the target's
+    socket, else the asked program's 📁 Working notes (else its root); (None, why) when none of them is known."""
+    mine = (who or {}).get("socket")
+    if mine:
+        return mine, f"{mine} (the asker's socket)"
+    if target_socket:
+        return target_socket, target_socket
+    if program:
+        return asyncio.run(oc_steer.program_record_home(program))
+    return None, "no socket"
+
+
+def record_qa(socket: str, sid: str, question: str, answer: str, state: str, took: str, *, where: str | None = None,
+              asked_by: str | None = None) -> str:
+    """One `💬 Q&A · ‹first words›` node under `socket` (qa_home's parent), question and answer, through record_steer →
+    the footer's words. A failed record never touches the answer, which is already in hand."""
     words = " ".join(question.split())
     name = "💬 Q&A · " + (words if len(words) <= 60 else words[:59].rsplit(" ", 1)[0] + "…")
-    body = (f"# {name}\n\n*Asked through oc_ask.py · session `{sid}` · was {state} · answered in {took} · {today()}*\n\n"
+    body = (f"# {name}\n\n*Asked through oc_ask.py" + (f" by {asked_by}" if asked_by else "")
+            + f" · session `{sid}` · was {state} · answered in {took} · {today()}*\n\n"
             f"**Question:**\n\n{question}\n\n**Answer:**\n\n{answer}\n")
     try:
         reply = asyncio.run(oc_steer.record_steer(socket, "", None, sid, "", state, "", worker_socket=socket,
@@ -321,14 +361,14 @@ def record_qa(socket: str, sid: str, question: str, answer: str, state: str, too
     handle = (find_yaml_key(j, "ap_id") or find_yaml_key(j, "uuid") or "") if j else ""
     if isinstance(handle, str) and handle and not handle.startswith("[ap:") and len(handle) <= 8:
         handle = f"[ap:{handle}]"
-    return f"💬 Q&A recorded under {socket}" + (f" → {handle}" if handle else "")
+    return f"💬 Q&A recorded under {where or socket}" + (f" → {handle}" if handle else "")
 
 
 # @beacon[
 #   id=oc_ask@ask,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=`oc.sh ask`: one question to any agent and its answer printed whole. Resolves an id / socket / program root; sends ONCE (Claude through the steer path's host gate: follow-up · background Send · mid-turn steer; OpenCode a steer prompt); waits by the waiter rule; prints a header and footer around the whole answer (a file past 40 KB); records a 💬 Q&A under the socket. Exit 0 · 2 (re-wait line with --wait-on, then the one wake line) · 4 · 5 (re-wait and wake line).,
+#   comment=`oc.sh ask`: one question to any agent and its answer printed whole. Resolves an id / socket / program root; opens the question with who asks (asker: Dan's question relayed by the Manager, or `Question from ‹sender› (not Dan).`), asking for the answer in the first reply text; sends ONCE (Claude through the steer path's host gate: follow-up · background Send · mid-turn steer; OpenCode a steer prompt; a Manager refused with the steer to use instead); waits by the waiter rule; prints a header and footer around the whole answer (a file past 40 KB); records a 💬 Q&A under the asker's socket, else the target's, else the asked program's 📁 Working notes. Exit 0 · 2 (re-wait line with --wait-on, then the one wake line) · 4 · 5 (re-wait and wake line).,
 # ]
 def ask(a: argparse.Namespace) -> int:
     t0, asked = time.monotonic(), time.strftime("%H:%M:%S")
@@ -341,7 +381,8 @@ def ask(a: argparse.Namespace) -> int:
             question = read_text_source(a.file)
         except SystemExit as e:
             raise Refused(str(e)) from None
-    sid, how, named_socket = resolve(a.target)
+    sid, how, named_socket, program = resolve(a.target)
+    asking = asker()
     notes: list[str] = []
     if sid.startswith("cc-"):
         host = oc_claude.connect(require_seats=False, wait=True)
@@ -354,7 +395,7 @@ def ask(a: argparse.Namespace) -> int:
             state = "mid-turn" if receipt.get("kind") == "steer" else "asked in its own turn"
             record = host.call("state", execution_id=sid, wait=True)
         else:
-            mid, state, record, notes = send_claude(host, sid, compose(question), deadline=deadline)
+            mid, state, record, notes = send_claude(host, sid, compose(question, asking), deadline=deadline)
         verdict, text = wait_claude(host, sid, mid, deadline=deadline)
         title = str((record.get("labels") or {}).get("title") or "")
         who = f"{sid} · {oc_claude.describe(record)}" + (f" · {title[:60]}" if title else "")
@@ -366,7 +407,7 @@ def ask(a: argparse.Namespace) -> int:
             session, mid, state = oc_session(sid), a.wait_on, "asked earlier"
             question = question_of(msg_text(prompt_evidence(sid, mid)[1] or {}))
         else:
-            mid, state, session = send_opencode(sid, compose(question))
+            mid, state, session = send_opencode(sid, compose(question, asking))
         verdict, text, answer_msg = wait_opencode(sid, mid, deadline=deadline)
         who = " · ".join(str(bit) for bit in (sid, session.get("agent"), model_ref_str(session.get("model")),
                                               (session.get("title") or "")[:60]) if bit)
@@ -388,8 +429,9 @@ def ask(a: argparse.Namespace) -> int:
         print(f"💬 {who} answered · was {state} · {took}" + (f" · {ctx}" if ctx else "")
               + (f" · {how}" if how else ""))
         print_answer(text, sid)
-        kept = ("Q&A not recorded (--no-record)" if a.no_record else
-                "Q&A not recorded (no socket)" if not socket else record_qa(socket, sid, question, text, state, took))
+        parent, where = (None, "--no-record") if a.no_record else qa_home(asking, socket, program)
+        kept = (f"Q&A not recorded ({where})" if not parent else
+                record_qa(parent, sid, question, text, state, took, where=where, asked_by=asking.get("label")))
         print(f"── asked {asked} · {'receipt' if sid.startswith('cc-') else 'message'} {mid} · {kept}")
         return 0
     for note in notes:
@@ -418,7 +460,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--file", default="-", help="the question in a UTF-8 file (default: stdin, e.g. a heredoc)")
     ap.add_argument("--max", type=float, default=540.0,
                     help="seconds to wait for the answer (default 540; a busy agent: 3000, in a background call)")
-    ap.add_argument("--no-record", action="store_true", help="write no 💬 Q&A node beside the target's socket")
+    ap.add_argument("--no-record", action="store_true", help="write no 💬 Q&A node (under the asker's socket, else "
+                                                             "the target's, else the asked program's Working notes)")
     ap.add_argument("--wait-on", metavar="ID", help="what a not-yet line prints: wait again for the answer to the "
                                                     "question already sent (its receipt or msg_ id); sends nothing")
     a = ap.parse_args(argv)

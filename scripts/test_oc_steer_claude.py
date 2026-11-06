@@ -24,6 +24,7 @@ from test_oc_claude import FakeHost, eid_of, live
 from test_oc_launch_claude import PROG, env, launch, rows_of  # noqa: F401  (env is the shared fixture)
 
 STEER_TEXT = "Hold the second wave until the audit lands."
+UNKNOWN = {"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"}
 
 
 @pytest.fixture
@@ -33,6 +34,7 @@ def steer_env(env, tmp_path, monkeypatch):
     monkeypatch.setattr(oc_steer, "Workflowy", lambda: env.wf)
     monkeypatch.setattr(oc_steer, "oc_sessions", lambda: env.sessions)
     monkeypatch.setattr(oc_steer, "verify_manager_session", _verified)
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(UNKNOWN))   # never this test run's own session
     monkeypatch.setattr(oc_steer, "CLAUDE_POLL", 0.0)
     monkeypatch.setattr(oc_claude, "deliver", functools.partial(oc_claude.deliver, sleep=lambda s: None))
     monkeypatch.setattr(oc_claude, "steer", functools.partial(oc_claude.steer, sleep=lambda s: None))
@@ -137,7 +139,7 @@ def test_a_conductor_waiting_in_background_gets_the_steer_now_acknowledged(steer
     assert "acknowledged" in out
     (args, kwargs), = steer_env.recorded
     assert args[3] == eid and args[4] == MESSAGE and args[5] == "waiting in background"
-    assert kwargs == {"worker_socket": None, "is_worker": False}
+    assert kwargs == {"worker_socket": None, "is_worker": False, "parent": PROG}   # no 📁 Working notes: the root
     assert steer_env.resumed == [(PROG, {'halted_only': True})]
 
 
@@ -369,7 +371,7 @@ def managers(env, monkeypatch) -> dict[str, str]:
     state = oc_managers.assemble((260, {"uuid": "dock-260-0000"}), pages, convs, {"claude": True, "opencode": True},
                                  {"conversation": None, "backend": None, "manager": None, "numbers": []})
 
-    async def fixed():
+    async def fixed(**k):
         return state
     monkeypatch.setattr(oc_managers, "manager_state", fixed)
     real_read = env.wf.read_note

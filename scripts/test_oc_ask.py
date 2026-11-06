@@ -27,7 +27,8 @@ def done(text):
 
 @pytest.fixture
 def claude(monkeypatch, tmp_path):
-    env = SimpleNamespace(record=dict(IDLE), receipts={}, sent=[], recorded=[], transcript=[])
+    env = SimpleNamespace(record=dict(IDLE), receipts={}, sent=[], recorded=[], transcript=[],
+                          asker={"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"})
     host = SimpleNamespace(health={"implemented": ["steer"], "escalations_at_send": "recorded"},
                            call=lambda method, **p: env.record if method == "state" else env.receipts.get(p["message_uuid"]))
     monkeypatch.setattr(oc_claude, "connect", lambda **k: host)
@@ -39,6 +40,7 @@ def claude(monkeypatch, tmp_path):
     monkeypatch.setattr(oc_claude, "context_of", lambda eid, host: {"line": "context: 9,000 / 1,000,000 (1%) · measured: x"})
     monkeypatch.setattr(oc_claude_view, "messages", lambda eid: env.transcript)
     monkeypatch.setattr(oc_ask, "load_config", lambda: {"manager_session": "250"})
+    monkeypatch.setattr(oc_ask, "asker", lambda: dict(env.asker))   # never this test run's own session
     monkeypatch.setattr(oc_ask, "POLL", 0.0)
 
     async def record(*a, **k):
@@ -137,9 +139,57 @@ def test_resolves_a_socket_to_its_newest_session_and_a_program_root_to_its_condu
     async def conductor(program):
         return ("ses_cond", 3) if program == "[ap:PROG1]" else None
     monkeypatch.setattr(oc_ask, "current_conductor", conductor)
-    assert oc_ask.resolve("[ap:SOCK1]") == ("cc-new", "the newest of 2 session(s) on [ap:SOCK1]", "[ap:SOCK1]")
-    assert oc_ask.resolve("[ap:PROG1]") == ("ses_cond", "the current Conductor of [ap:PROG1] (registry row -003)", None)
-    assert oc_ask.resolve("ses_x") == ("ses_x", "", None)
+    assert oc_ask.resolve("[ap:SOCK1]") == ("cc-new", "the newest of 2 session(s) on [ap:SOCK1]", "[ap:SOCK1]", None)
+    assert oc_ask.resolve("[ap:PROG1]") == ("ses_cond", "the current Conductor of [ap:PROG1] (registry row -003)", None,
+                                            "[ap:PROG1]")
+    assert oc_ask.resolve("ses_x") == ("ses_x", "", None, None)
     with pytest.raises(oc_ask.Refused):
         oc_ask.resolve("[ap:NOTHING]")
     assert asyncio.run(conductor("[ap:NOTHING]")) is None
+
+
+# ------------------------------------------------------------------------------------ who asks, and where it is kept
+
+import oc_managers  # noqa: E402
+
+WORKER = oc_managers.identity_of({"conversation": "cc-0a0b0c0d-1111", "backend": "claude", "manager": False,
+                                  "numbers": []}, {"role": "worker", "program": "[ap:PROG1]", "socket": "[ap:ASKER1]"})
+
+
+def test_both_heads_ask_for_the_answer_first_and_read_back_whole():
+    dan, mine = oc_ask.compose("what is 17 times 23?"), oc_ask.compose("what is 17 times 23?", WORKER)
+    assert dan.startswith("Dan's question (relayed by Manager-Session-") or dan.startswith("Dan's question (relayed by the")
+    assert mine.startswith("Question from worker on [ap:ASKER1] (not Dan). A question only: answer it here")
+    for message in (dan, mine):
+        assert "Your first reply text is read as the whole answer" in message.split("\n\n")[0]
+        assert oc_ask.question_of(message) == "what is 17 times 23?"
+    assert oc_ask.question_of("Question from nobody, really") == "Question from nobody, really"
+
+
+def test_a_workers_question_is_labelled_as_its_own_and_kept_under_its_socket(claude, capsys):
+    claude.asker = dict(WORKER)
+    claude.receipts["m1"] = done("Yes: take reading B.")
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 0 and claude.sent[0][1].startswith("Question from worker on [ap:ASKER1] (not Dan).")
+    kept = claude.recorded[0]
+    assert kept["worker_socket"] == "[ap:ASKER1]" and "by worker on [ap:ASKER1]" in kept["body"]
+    assert "Q&A recorded under [ap:ASKER1] (the asker's socket)" in out
+
+
+def test_a_question_to_a_program_root_with_no_socket_is_kept_in_its_working_notes(claude, capsys, monkeypatch):
+    monkeypatch.setattr(oc_ask, "resolve", lambda h: ("cc-1", "the current Conductor of [ap:PROG1]", None, "[ap:PROG1]"))
+    claude.record = {**IDLE, "socket": None, "role": "conductor"}
+    claude.receipts["m1"] = done("Reading B.")
+
+    async def home(program):
+        return "wn-uuid", f"📁 Working notes of {program}"
+    monkeypatch.setattr(oc_steer, "program_record_home", home)
+    code, out = run(capsys, "[ap:PROG1]", "--file", claude.question)
+    assert code == 0 and claude.recorded[0]["worker_socket"] == "wn-uuid"
+    assert "Q&A recorded under 📁 Working notes of [ap:PROG1]" in out
+
+
+def test_a_manager_refusal_names_the_steer_that_asks_one(claude, capsys):
+    claude.record = {**IDLE, "role": "Manager"}
+    code, out = run(capsys, "cc-1", "--file", claude.question)
+    assert code == 4 and "oc.sh steer --manager --asks" in out and not claude.sent

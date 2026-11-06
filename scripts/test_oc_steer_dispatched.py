@@ -17,6 +17,7 @@ REAL_RECORD = oc_steer.record_steer
 
 PROG = "[ap:PROG01]"
 TEXT = "Hold the second wave until the audit lands."
+UNKNOWN = {"conversation": None, "backend": None, "manager": None, "numbers": [], "kind": "unknown"}
 
 
 class _NoWorkflowy:
@@ -55,6 +56,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(oc_steer, "oc_prompt", prompt)
     monkeypatch.setattr(oc_steer, "confirm_prompt", lambda sid, mid: ("delivered", f"{mid} in the history"))
     monkeypatch.setattr(oc_steer, "verify_manager_session", verified)
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(UNKNOWN))   # never this test run's own session
     monkeypatch.setattr(oc_steer, "record_steer", record)
     monkeypatch.setattr(oc_steer, "Workflowy", _NoWorkflowy)
     e.file = tmp_path / "steer.md"
@@ -122,7 +124,7 @@ def test_a_conductor_is_still_steered_as_a_conductor(env):
     code, out = steer(env, sid=c["id"], record=True)
     assert code == 0, out
     assert oc_steer.WORKER_REMINDER not in env.sent[0][1] and "WORKER" not in out
-    assert env.recorded[0][1] == {"worker_socket": None, "is_worker": False}
+    assert env.recorded[0][1] == {"worker_socket": None, "is_worker": False, "parent": PROG}   # Workflowy down: the root
     assert env.resumed == [(PROG, {'halted_only': True})]
 
 
@@ -139,7 +141,7 @@ def test_an_opencode_manager_is_steered_under_the_rules(env, monkeypatch):
                                  {"claude": True, "opencode": True},
                                  {"conversation": None, "backend": None, "manager": None, "numbers": []})
 
-    async def fixed():
+    async def fixed(**k):
         return state
     monkeypatch.setattr(oc_managers, "manager_state", fixed)
     code, out = steer(env, program=None, manager="260", session="260-a", rules=False, asks=True, record=True)
@@ -201,3 +203,172 @@ def test_delivered_steer_recovers_only_the_lost_record(env, adapter, monkeypatch
     assert first['_nexus']['invocation_id'] == second['_nexus']['invocation_id']
     assert second['_nexus']['intent'] == 'recover'
     assert len([e for e in peer.effects if e[:2] == ('anchor', 'point.capture')]) == 1
+
+
+# ------------------------------------------------------------------------------------ the true sender
+
+import oc_common  # noqa: E402
+import oc_managers  # noqa: E402
+
+ME = "cc-1234abcd-0000-4000-8000-000000000001"
+
+
+def identity(record):
+    return oc_managers.identity_of({"conversation": ME, "backend": "claude", "manager": False, "numbers": []}, record)
+
+
+CONDUCTOR = identity({"role": "conductor", "program": PROG, "labels": {"registry_n": 3}})
+WORKER = identity({"role": "worker", "program": PROG, "socket": "[ap:SOCK09]"})
+MANAGER = {"conversation": "cc-mgr", "backend": "claude", "manager": True, "numbers": ["183"], "kind": "manager"}
+
+
+def as_sender(monkeypatch, who):
+    monkeypatch.setattr(oc_steer, "identify", lambda: dict(who))
+
+
+def conductor_session(env):
+    c = {"id": "ses_cond0000000000000001", "title": "Conductor -003", "metadata": {"kind": "conductor"},
+         "time": {"created": 1, "updated": 1}}
+    env.sessions = [c]
+    return c
+
+
+def test_a_conductor_steers_its_worker_as_itself_and_its_session_flag_is_ignored(env, monkeypatch):
+    as_sender(monkeypatch, CONDUCTOR)
+    s = dispatched()
+    env.sessions, env.status = [s], {s["id"]: "busy"}
+    code, out = steer(env, sid=s["id"], session="261")
+    assert code == 0, out
+    message = env.sent[0][1]
+    assert message == (f"Conductor -003 of {PROG} rules: {TEXT}\n\n{oc_steer.OWNER_REMINDER}\n(from Conductor -003 of "
+                       f'{PROG}, not Dan; reply with oc.sh steer "{PROG}")')
+    assert "--session 261 ignored" in out and "Dan rules" not in out
+
+
+def test_a_conductor_rules_only_its_own_program(env, monkeypatch):
+    as_sender(monkeypatch, CONDUCTOR)
+    s = dispatched(program="[ap:OTHER1]")
+    env.sessions, env.status = [s], {s["id"]: "busy"}
+    code, out = steer(env, sid=s["id"])
+    assert code == 1 and "rules only its own program's sessions" in out and env.sent == []
+    code, out = steer(env, program="[ap:OTHER1]", sid=s["id"])
+    assert code == 1 and env.sent == []
+    code, out = steer(env, sid=s["id"], rules=False, asks=True)                 # asking is never refused
+    assert code == 0 and env.sent[0][1].startswith(f"Conductor -003 of {PROG} asks: ")
+
+
+def test_a_worker_asks_its_conductor_as_itself_and_never_rules_it(env, monkeypatch):
+    as_sender(monkeypatch, WORKER)
+    conductor_session(env)
+    code, out = steer(env, sid="ses_cond0000000000000001", rules=False, asks=True, record=True)
+    assert code == 0, out
+    assert env.sent[0][1] == (f"worker on [ap:SOCK09] asks: {TEXT} (from worker on [ap:SOCK09], not Dan; reply with "
+                              f'oc.sh steer "{PROG}" --sid cc-1234abcd)')
+    code, out = steer(env, sid="ses_cond0000000000000001")
+    assert code == 1 and "rules no one but its own helper" in out and len(env.sent) == 1
+
+
+def test_a_manager_s_own_words_and_its_ruling_under_a_delegation(env, monkeypatch):
+    as_sender(monkeypatch, MANAGER)
+    conductor_session(env)
+    code, out = steer(env, sid="ses_cond0000000000000001", rules=False, asks=True)
+    assert env.sent[-1][1] == (f"Manager-Session-183 asks: {TEXT} (from Manager-Session-183, not Dan; reply with oc.sh "
+                               "steer --manager 183)")
+    code, out = steer(env, sid="ses_cond0000000000000001", under="[ap:9YT8P2]")
+    assert code == 0 and env.sent[-1][1].startswith(f"Manager-Session-183 rules, under [ap:9YT8P2]: {TEXT} (from ")
+    code, out = steer(env, sid="ses_cond0000000000000001")
+    assert env.sent[-1][1] == f"Dan rules: {TEXT} (relayed by Manager-Session-183)"     # Dan's own ruling, unchanged
+    as_sender(monkeypatch, CONDUCTOR)
+    code, out = steer(env, sid="ses_cond0000000000000001", under="[ap:9YT8P2]")
+    assert code == 1 and "--under is a Manager's own ruling" in out and len(env.sent) == 3
+
+
+def test_a_conductor_steer_is_recorded_in_working_notes(env, monkeypatch):
+    conductor_session(env)
+
+    class WF:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def read_note(self, h): return PROG, ""
+
+    async def kids(wf, handle):
+        assert handle == PROG
+        return PROG, [{"name": "[ap:C0NSTA] ⚙️ ConductorState", "uuid": "u-cs"},
+                      {"name": "📁 Working notes · the program", "uuid": "wn000001-0000-4000-8000-000000000000"}]
+    monkeypatch.setattr(oc_steer, "Workflowy", WF)
+    monkeypatch.setattr(oc_steer, "cached_children", kids)
+    code, out = steer(env, sid="ses_cond0000000000000001", dry_run=True)
+    assert code == 0 and f"record: in 📁 Working notes wn000001 of {PROG}" in out and env.recorded == []
+    code, out = steer(env, sid="ses_cond0000000000000001", record=True)
+    assert code == 0 and env.recorded[0][1]["parent"] == "wn000001-0000-4000-8000-000000000000"
+    assert f"📨 recorded under 📁 Working notes wn000001 of {PROG}" in out
+
+
+# ------------------------------------------------------------------------------------ a program asking the Manager
+
+def manager_world(env, monkeypatch, who, inbox=True):
+    """OpenCode Manager conversations for 260 (the current primary) and 260-a (open; the inbox when `inbox`)."""
+    mgrs = {n: {"id": f"ses_mgr0000000000000{n.replace('-', '')}", "agent": "manager", "title": f"Manager-Session-{n}",
+                "time": {"created": 1, "updated": 2}} for n in ("260", "260-a")}
+    env.sessions = list(mgrs.values())
+    convs = {m["id"]: {"id": m["id"], "backend": "opencode", "numbers": [n], "title": m["title"], "status": "idle",
+                       "busy": False, "active_at": 2} for n, m in mgrs.items()}
+    page = "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board — halt watch" + (" #mgr-inbox" if inbox else "")
+    state = oc_managers.assemble((260, {"uuid": "dock-260"}), oc_managers.pages_of([{"name": page, "uuid": "u-a"}]),
+                                 convs, {"claude": True, "opencode": True}, who)
+
+    async def fixed(**k):
+        return state
+    monkeypatch.setattr(oc_managers, "manager_state", fixed)
+
+    async def home(program):
+        return "wn-uuid", f"📁 Working notes of {program}"
+    monkeypatch.setattr(oc_steer, "program_record_home", home)
+    return mgrs
+
+
+def ask_manager(env, **kw):
+    return steer(env, **{"program": None, "manager": "current", "rules": False, "asks": True, "session": None, **kw})
+
+
+def test_bare_manager_from_a_conductor_reaches_the_inbox_labelled_and_always_recorded(env, monkeypatch):
+    mgrs = manager_world(env, monkeypatch, CONDUCTOR)
+    code, out = ask_manager(env)
+    assert code == 0, out
+    sid, message, _ = env.sent[0]
+    assert sid == mgrs["260-a"]["id"]
+    assert message == (f"Conductor -003 of {PROG} asks: {TEXT} (from Conductor -003 of {PROG}, not Dan; reply with "
+                       f'oc.sh steer "{PROG}")')
+    assert "the Manager on duty: the program inbox, sub-session 260-a (#mgr-inbox)" in out
+    assert f"record: in 📁 Working notes of {PROG} (always, from a non-Manager sender)" in out
+    (args, kwargs), = env.recorded
+    assert kwargs["parent"] == "wn-uuid"
+    assert kwargs["name"].startswith(f"📨 Steer · for the Manager (Manager-Session-260-a) · from Conductor -003 of {PROG}")
+
+
+def test_with_no_inbox_a_conductor_reaches_the_primary_and_a_dry_run_sends_nothing(env, monkeypatch):
+    mgrs = manager_world(env, monkeypatch, CONDUCTOR, inbox=False)
+    code, out = ask_manager(env, dry_run=True)
+    assert code == 0 and "DRY RUN" in out and "the Manager on duty: the current primary, no inbox open" in out
+    assert env.sent == [] and env.recorded == []
+    code, out = steer(env, program=None, manager="260", rules=False, asks=True, session=None)
+    assert code == 0 and env.sent[0][0] == mgrs["260"]["id"]
+
+
+def test_what_a_program_may_not_send_a_manager(env, monkeypatch):
+    manager_world(env, monkeypatch, CONDUCTOR)
+    code, out = steer(env, program=None, manager="current", session=None)          # --rules
+    assert code == 1 and "only asks a Manager (--asks)" in out
+    code, out = ask_manager(env, session="260")                                    # a borrowed stamp (probes E, F)
+    assert code == 1 and "cannot borrow Manager-Session-260's stamp" in out
+    env.file.write_text("x" * (oc_steer.MANAGER_CAP + 1), encoding="utf-8")
+    code, out = ask_manager(env)
+    assert code == 1 and "put the detail in a node and pass its handle" in out
+    assert env.sent == [] and env.recorded == []
+
+
+def test_a_worker_is_pointed_at_its_conductor(env, monkeypatch):
+    manager_world(env, monkeypatch, WORKER)
+    code, out = ask_manager(env)
+    assert code == 1 and "a worker reaches no Manager" in out and f'ask "{PROG}" --max 540' in out
+    assert env.sent == []

@@ -125,7 +125,8 @@ def test_the_sender_is_the_stamp_checked_against_its_own_conversation():
     worker = state(caller=caller("cc-worker", [], manager=False))
     sender, line = oc_managers.sender_identity(worker, "260", cfg)
     assert sender is None and "not a Manager conversation" in line and "--session" in line
-    assert oc_managers.sender_identity(worker, "260-a", flag) == ("260-a", None)
+    sender, line = oc_managers.sender_identity(worker, "260-a", flag)    # a borrowed stamp (probes E and F)
+    assert sender is None and "never acts as a Manager" in line and "Drop --session" in line
     assert oc_managers.sender_identity(state(), "260", cfg) == ("260", None)   # a terminal: no conversation to check
     assert oc_managers.sender_identity(state(caller=caller("cc-0260", ["260"])), "260", cfg) == ("260", None)
 
@@ -219,3 +220,168 @@ def test_manager_state_reads_the_caller_by_its_runtime(monkeypatch):
     s = asyncio.run(oc_managers.manager_state(env={"CC_CONTEXT_EXECUTION_ID": "cc-0258b"}, runtime="claude"))
     assert s["current"] == "260" and s["caller"]["id"] == "258-b" and s["notes"] == ["n1"]
     assert s["may_steer"]["260"]["allowed"] and not s["may_steer"]["259-a"]["allowed"]
+
+
+# ------------------------------------------------------------------------------------ who is calling: identity
+
+def claude_caller(cid="cc-1234abcd-0000-4000-8000-000000000001"):
+    return {"conversation": cid, "backend": "claude", "manager": False, "numbers": []}
+
+
+def opencode_caller(sid="ses_abc123"):
+    return {"conversation": sid, "backend": "opencode", "manager": False, "numbers": []}
+
+
+def test_identity_from_a_claude_host_record():
+    ident = oc_managers.identity_of
+    c = claude_caller()
+    conductor = ident(c, {"role": "conductor", "program": "[ap:PROG01]",
+                          "labels": {"kind": "conductor", "registry_n": 20}})
+    assert (conductor["kind"], conductor["label"], conductor["reply"], conductor["conductor_n"]) == (
+        "conductor", "Conductor -020 of [ap:PROG01]", 'oc.sh steer "[ap:PROG01]"', 20)
+    worker = ident(c, {"role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]",
+                       "labels": {"kind": "seat", "conductor_n": 20}})
+    assert (worker["kind"], worker["label"], worker["program"], worker["socket"]) == (
+        "worker", "worker on [ap:SOCK01]", "[ap:PROG01]", "[ap:SOCK01]")
+    assert worker["reply"] == 'oc.sh steer "[ap:PROG01]" --sid cc-1234abcd'
+    lead = ident(c, {"role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK02]",
+                     "labels": {"kind": "seat", "seat_role": "lead"}})
+    assert (lead["kind"], lead["label"]) == ("lead seat", "lead seat on [ap:SOCK02]")
+    helper = ident(c, {"role": "helper", "program": None, "socket": "[ap:HELP01]", "parent": "cc-lead0001-x"})
+    assert (helper["kind"], helper["label"], helper["lead"]) == ("helper", "helper on [ap:HELP01]", "cc-lead0001-x")
+    fork = ident(c, {"role": "worker", "labels": {"kind": "fork", "fork_source": "manager", "manager_session": "261"}})
+    assert (fork["kind"], fork["label"], fork["stamp"], fork["reply"]) == ("session", "session cc-1234abcd", "261", None)
+    assert ident(c, {"role": "Manager"})["kind"] == "manager"
+    assert ident(c, None)["kind"] == "session"                   # known not to be a Manager, its record unread
+    assert ident({**c, "manager": None}, None)["kind"] == "unknown"   # nothing could be read
+    assert ident({"conversation": None, "backend": None, "manager": None, "numbers": []}, None)["kind"] == "unknown"
+
+
+def test_identity_from_an_opencode_session():
+    ident, c = oc_managers.identity_of, opencode_caller()
+    conductor = ident(c, {"id": "ses_abc123", "agent": "conductor", "title": "[ap:PROG01]-003 · the program",
+                          "metadata": {"kind": "conductor", "program": "[ap:PROG01]", "conductor_n": 3}})
+    assert conductor["label"] == "Conductor -003 of [ap:PROG01]"
+    legacy = ident(c, {"id": "ses_abc123", "agent": "conductor", "title": "[ap:PROG01]-002 · an old Conductor"})
+    assert legacy["label"] == "Conductor -002 of [ap:PROG01]"   # no metadata: the title
+    seat = ident(c, {"id": "ses_abc123", "title": "[ap:PROG01] ▸ worker · U3",
+                     "metadata": {"kind": "seat", "program": "[ap:PROG01]", "socket": "SOCK01"}})
+    assert (seat["kind"], seat["label"]) == ("worker", "worker on [ap:SOCK01]")
+    helper = ident(c, {"id": "ses_abc123", "metadata": {"kind": "helper", "socket": "[ap:H1]", "parent_seat": "cc-x"}})
+    assert (helper["kind"], helper["lead"]) == ("helper", "cc-x")
+    child = ident(c, {"id": "ses_abc123", "parentID": "ses_parent", "title": "Implement U7 (@qwen3-max subagent)"})
+    assert (child["kind"], child["label"]) == ("worker", "session ses_abc123")   # no socket: its id
+    assert ident(c, {"id": "ses_abc123", "agent": "manager"})["kind"] == "manager"
+    assert ident(c, {"id": "ses_abc123", "agent": "build"})["kind"] == "session"
+
+
+def test_caller_identity_reads_only_its_own_record_and_never_for_a_known_manager():
+    reads = []
+
+    def read(backend, cid):
+        reads.append((backend, cid))
+        return {"role": "conductor", "program": "[ap:PROG01]", "labels": {"registry_n": 1}}
+    who = oc_managers.caller_identity({"CC_CONTEXT_EXECUTION_ID": "cc-0c0d0001-aaaa"}, runtime="claude", read=read)
+    assert who["kind"] == "conductor" and reads == [("claude", "cc-0c0d0001-aaaa")]
+    who = oc_managers.caller_identity({"CC_CONTEXT_EXECUTION_ID": "cc-0260"}, runtime="claude", convs=CONVS,
+                                      ok={"claude": True}, read=read)
+    assert who["kind"] == "manager" and who["numbers"] == ["260"] and len(reads) == 1
+    assert oc_managers.caller_identity({}, runtime=None, read=read)["kind"] == "unknown" and len(reads) == 1
+
+
+# ------------------------------------------------------------------------------------ the rule table, non-Managers
+
+CONDUCTOR = oc_managers.identity_of(claude_caller(), {"role": "conductor", "program": "[ap:PROG01]",
+                                                      "labels": {"registry_n": 20}})
+WORKER = oc_managers.identity_of(claude_caller(), {"role": "worker", "program": "[ap:PROG01]", "socket": "[ap:SOCK01]"})
+HELPER = oc_managers.identity_of(claude_caller(), {"role": "helper", "socket": "[ap:H1]", "parent": "cc-lead0001-x"})
+DIRECT = oc_managers.identity_of(claude_caller(), {"role": "worker", "program": None, "socket": "[ap:JOB01]"})
+FORK = oc_managers.identity_of(claude_caller(), {"role": "worker", "labels": {"kind": "fork", "manager_session": "260"}})
+
+
+@pytest.mark.parametrize("who, target, allowed, short", [
+    (CONDUCTOR, "260", True, "current Manager"),        # the current primary
+    (CONDUCTOR, "260-a", True, "open"),                 # an open sub-session
+    (CONDUCTOR, "258-b", False, "closed"),              # a closed one: pointed at the current Manager
+    (CONDUCTOR, "259", False, "no longer current"),     # an older primary: the same
+    (CONDUCTOR, "257-z", False, "folded"),
+    (FORK, "260", True, "current Manager"),             # a Manager's fork: a sub-session's rights
+    (DIRECT, "260-a", True, "open"),                    # a Manager-direct quick worker (no program): the same
+    (WORKER, "260", False, "ask your Conductor"),       # a program's worker reaches no Manager
+    (WORKER, "260-a", False, "ask your Conductor"),
+    (HELPER, "260", False, "ask your lead"),
+])
+def test_the_rule_table_for_non_manager_senders(who, target, allowed, short):
+    rule = oc_managers.steer_rule(state(caller=who), None, target, who=who)
+    assert (rule["allowed"], rule["short"]) == (allowed, short), rule
+    if short in ("closed", "no longer current", "folded"):
+        assert rule["instead"] == "260"
+        assert oc_managers.steer_command("", None, "q.md").endswith("oc.sh steer --manager --file q.md --asks")
+    if who is WORKER:
+        assert 'ask "[ap:PROG01]" --max 540' in rule["why"]
+    if who is HELPER:
+        assert "ask cc-lead0001 --max 540" in rule["why"]
+
+
+def test_an_unknown_sender_keeps_todays_rule_and_a_non_manager_status_shows_its_label():
+    assert oc_managers.steer_rule(state(), None, "260")["short"] == "sender unknown"
+    s = state(caller=CONDUCTOR)
+    text = oc_managers.render(s)
+    assert "You: Conductor -020 of [ap:PROG01] (cc-1234abcd-0000-4000-8000-000000000001, not a Manager)" in text
+    assert s["may_steer"]["260"]["allowed"] and not s["may_steer"]["259-a"]["allowed"]
+    w = oc_managers.render(state(caller=WORKER))
+    assert "You: worker on [ap:SOCK01]" in w and "a worker reaches no Manager" in w
+
+
+# ------------------------------------------------------------------------------------ the Manager on duty
+
+INBOX = [{"name": "[ap:PG260A] 🟢 Sub-session 260-a · Residue + Board (written only by 260-a) — halt watch #mgr-inbox",
+          "uuid": "u-260a"}] + PAGES[1:]
+
+
+def duty_state(pages=INBOX, convs=None):
+    return oc_managers.assemble(oc_common.newest_session_row(DOCKS), oc_managers.pages_of(pages),
+                                CONVS if convs is None else convs, {"claude": True, "opencode": True},
+                                {"conversation": None, "backend": None, "manager": None, "numbers": []})
+
+
+def test_the_inbox_tag_is_read_off_the_page_name():
+    pages = oc_managers.pages_of(INBOX)
+    assert [p["id"] for p in pages if p["inbox"]] == ["260-a"]
+    assert next(p for p in pages if p["id"] == "260-a")["topic"] == "halt watch"   # the tag stays out of the topic
+    assert not any(p["inbox"] for p in oc_managers.pages_of(PAGES))
+    assert not oc_managers.pages_of([{"name": "🟢 Sub-session 261-a · x #mgr-inboxes", "uuid": "u"}])[0]["inbox"]
+
+
+def test_the_manager_on_duty_is_the_inbox_then_the_primary_then_nobody():
+    duty = oc_managers.current_target(duty_state())
+    assert duty["id"] == "260-a" and duty["conversation"]["id"] == "cc-0260a" and "#mgr-inbox" in duty["how"]
+    assert oc_managers.current_target(duty_state(), manager=True)["id"] == "260"     # a Manager: the primary
+    plain = oc_managers.current_target(duty_state(PAGES))
+    assert plain["id"] == "260" and plain["how"] == "the current primary, no inbox open"
+    closed = [{"name": "[ap:PG260A] 🔚 Sub-session 260-a · Residue + Board — halt watch #mgr-inbox", "uuid": "u-260a"}]
+    assert oc_managers.current_target(duty_state(closed + PAGES[1:]))["id"] == "260"   # a closed page is no inbox
+    gone = {k: v for k, v in CONVS.items() if k != "cc-0260a"}
+    skipped = oc_managers.current_target(duty_state(convs=gone))
+    assert skipped["id"] == "260" and "the inbox 260-a has no conversation" in skipped["how"]
+    opening = {k: v for k, v in CONVS.items() if k != "cc-0260"}                 # the newest Dock, no conversation yet
+    assert oc_managers.current_target(duty_state(convs=opening))["id"] == "260-a"     # the inbox still answers
+    nobody = oc_managers.current_target(duty_state(PAGES, convs=opening))
+    assert nobody["id"] is None and "no conversation carries Manager-Session-260" in nobody["why"]
+    assert nobody["why"].endswith("decide by your HALT table, or HALT as before; nothing was sent")
+    assert oc_managers.current_target(state(current=False))["id"] is None
+
+
+def test_several_inboxes_take_the_newest():
+    pages = INBOX + [{"name": "[ap:PG260B] 🟢 Sub-session 260-b · Residue + Board #mgr-inbox", "uuid": "u-260b"}]
+    convs = {**CONVS, "cc-0260b": conv("cc-0260b", "260-b", active=1)}
+    assert oc_managers.current_target(duty_state(pages, convs))["id"] == "260-b"
+
+
+def test_the_status_says_whom_programs_ask():
+    text = oc_managers.render(duty_state())
+    assert "260-a  of 260 · page [ap:PG260A] · cc-0260a (Claude Code) · idle — halt watch · 📥 inbox (#mgr-inbox)" in text
+    assert ("Programs ask: Manager-Session-260-a, the program inbox, sub-session 260-a (#mgr-inbox) · cc-0260a "
+            "(Claude Code) · idle (bare `oc.sh steer --manager`)") in text
+    assert "Programs ask: Manager-Session-260, the current primary, no inbox open" in oc_managers.render(state())
+    assert oc_managers.public(duty_state())["programs_ask"]["id"] == "260-a"

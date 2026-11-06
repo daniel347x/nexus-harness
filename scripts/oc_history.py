@@ -56,6 +56,11 @@ from opencode_programs import opencode_row, _core, SEAT_TITLE, SESSION_ID
 # valid_turns accepts every shape, so V1 and V2 bodies stay valid where no source is left.
 SCHEMA_VERSION, ARCHIVE_VERSION = 2, 3
 STEER_PREFIXES = ('Dan rules: ', 'Dan asks: ')   # oc_steer.compose's relay prefixes
+# Every head oc_steer.compose writes (its LABEL_HEAD, kept equal by test_oc_steer_labels): Dan's relay, a Manager's own
+# words, a Conductor's, a worker's, lead seat's or helper's, any other session's. Not imported: History stays light.
+STEER_HEAD = re.compile(r"^(?:(?:Manager-Session-\d{3,4}(?:-[a-z])?|Conductor -\d{3,} of \[ap:[A-Z0-9]+\]"
+                        r"|(?:worker|lead seat|helper) on \[ap:[A-Z0-9]+\]|session [0-9A-Za-z_-]+) (?:asks|rules)"
+                        r"(?:, under \[ap:[A-Z0-9]+\])?|Dan (?:asks|rules)): ")
 NOTICE_LABEL = 1000                              # characters of an OpenCode notice History keeps: its wake label
 SESSION_TYPES = (
     ('key', 'TEXT PRIMARY KEY NOT NULL'), ('unit_key', 'TEXT NOT NULL'),
@@ -271,14 +276,15 @@ def note_unknown(reduced, kind):
 def queued_origin(queued, text):
     """Who sent a Claude message delivered into a running turn, as far as the transcript tells: a queued task
     notification; a relay (an origin the transcript names, e.g. a coordinating agent's message to its subagent); an
-    oc_steer steer (its `Dan rules:` / `Dan asks:` prefix); else `queued`, a prompt sent while the agent was busy (on a
+    oc_steer steer (its label head: `Dan rules:` / `Dan asks:`, `Manager-Session-NNN asks:`, `Conductor -NNN of [ap:P]
+    asks:`, `worker on [ap:S] asks:` …, STEER_HEAD); else `queued`, a prompt sent while the agent was busy (on a
     Manager, Dan's own message)."""
     origin = queued.get('origin') if isinstance(queued.get('origin'), dict) else {}
     if queued.get('commandMode') == 'task-notification' or origin.get('kind') == 'task-notification':
         return 'task-notification'
     if origin.get('kind'):
         return 'relay'
-    return 'steer' if text.startswith(STEER_PREFIXES) else 'queued'
+    return 'steer' if text.startswith(STEER_PREFIXES) or STEER_HEAD.match(text) else 'queued'
 
 
 def notice_label(text):

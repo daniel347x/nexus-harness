@@ -11,7 +11,7 @@ bookkeeping. The judgment (what to carry, what to let go, what to fold into Resi
     oc.sh session resume 084-b              # a NEW chat continuing 084-b: confirm it exists and is valid (read-only)
     oc.sh session tail 084-b                # its uncurated tail (headings only; re-rooted)
     oc.sh session checkpoint 084-b          # a 🔖 subcurated mark inside its sub-Dock
-    oc.sh session close 084-b               # 🟢 → 🔚 at its FINAL curation (tail must be empty)
+    oc.sh session close 084-b               # 🟢 → 🔚 at its FINAL curation (tail must be empty); drops #mgr-inbox
     oc.sh session fold 084-b --merged       # the PRIMARY, after merging: complete the page
     oc.sh session ledgers [--program H]... [--full]     # curation peek: held groups (name · count) + items needing a fate
     oc.sh session ledgers items  [--program H]... [--group NAME]... [--ids LIST]... [--closed] [--unfated]
@@ -36,6 +36,8 @@ How it hangs together (all verified by the 083 tests in SCRATCH `8e46493e`):
     owns it); it passes `--session NNN-x` to oc_steer / oc_seal / oc_seat.
   * Sessions steer each other with `oc.sh steer --manager NNN[-x]`; `oc.sh managers` shows the current primary, the
     open and closed sub-sessions with their conversations, and the rules (oc_managers.py).
+  * The program inbox: a sub-session that takes the programs' questions (the halt watch) tags its page #mgr-inbox;
+    a Conductor's bare `oc.sh steer --manager` then reaches it instead of the primary. `close` removes the tag.
 
 Test overrides (point every command at a miniature Manager Sessions): --root, --primary-family, --sub-family,
 --group, --container; `sub` also takes --parent-dock. Run through the launcher, `oc.sh session …`.
@@ -76,6 +78,8 @@ CONTAINER_MARK = "🧩 SUB-SESSIONS"
 CONTAINER_TOPIC = ("🧩 SUB-SESSIONS — one page per sub-session (its Residue + Board, written only by it): "
                    "🟢 live · 🔚 closed · folded = completed")
 LIVE, CLOSED = "🟢", "🔚"
+INBOX_TAG = "mgr-inbox"   # a page that takes the programs' questions (oc_managers.current_target); close removes it
+_INBOX_TAG = re.compile(r"(?:^|\s)#mgr-inbox(?=\s|$)")
 
 _AP_PREFIX = re.compile(r"^\s*\[ap:[A-Z0-9]+\]\s*")
 _SESSION_DOCK = re.compile(r"^Manager-Session-(\d{1,4})(?![\d-])")
@@ -407,7 +411,14 @@ async def cmd_checkpoint(ctx: Ctx, a: argparse.Namespace) -> int:
     return 0
 
 
+# @beacon[
+#   id=oc-session@cmd_close,
+#   slice_labels=opc-basic,
+#   kind=ast,
+#   comment=`oc.sh session close NNN-x` at a sub-session's final curation: refuses a page that is not 🟢 or still has an uncurated tail (--force), turns its 🟢 into 🔚, then removes #mgr-inbox from the page when it carries it, so programs ask the current primary again (a failed removal is a warning: a closed page is never the inbox).,
+# ]
 async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
+    inbox = ""
     async with Workflowy() as wf:
         p = await ctx.page(wf, a.id)
         if p["state"] != LIVE and not a.force:
@@ -417,8 +428,15 @@ async def cmd_close(ctx: Ctx, a: argparse.Namespace) -> int:
             raise SystemExit(f"❌ {p['id']} still has {n} uncurated item(s): curate, `checkpoint`, then close "
                              f"(--force to close anyway)")
         await jcall(wf, "node", "update_emoji", {"node_handle": p["uuid"], "emoji": CLOSED})
-    print(f"✅ {p['id']} closed (🟢 → 🔚). The primary folds it at its next curation: merge the page's Residue and "
-          f"Board sections, then `oc_session.py fold {p['id']} --merged`.")
+        if _INBOX_TAG.search(p["name"]):
+            try:
+                await jcall(wf, "tag", "remove", {"node_handle": p["uuid"], "tags": [INBOX_TAG]})
+                inbox = f" #{INBOX_TAG} removed: programs ask the current primary again."
+            except SystemExit as e:
+                inbox = (f" ⚠️ #{INBOX_TAG} NOT removed ({str(e.code)[:200]}); a closed page is never the inbox, "
+                         "but take the tag off by hand (tag.remove on the page).")
+    print(f"✅ {p['id']} closed (🟢 → 🔚).{inbox} The primary folds it at its next curation: merge the page's Residue "
+          f"and Board sections, then `oc_session.py fold {p['id']} --merged`.")
     return 0
 
 
