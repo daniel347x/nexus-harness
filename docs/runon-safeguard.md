@@ -102,6 +102,9 @@ remain unscored. YAML indentation cannot dilute the value-text score. A malforme
 YAML region stays protected. The scanner and regular expressions are not an English
 oracle: unmarked lowercase identifiers and compounds remain ambiguous. Rare false
 alarms may reach cleanup; no larger deterministic language classifier was added.
+The frozen known-word set can itself contain historical glued tokens, which are
+then ignored as known words. An initial live proof using those familiar tokens
+missed; the successful labelled proof used locally verified unseen glued runs.
 
 The seven damaged Leg 1 fields and 100 native-Claude controls are byte-pinned.
 An additional 40 Claude YAML/state fields were selected deterministically, without
