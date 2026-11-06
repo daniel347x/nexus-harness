@@ -7,11 +7,14 @@ normal word spacing, not compressed strings of labels. Brevity means fewer words
 
 The rule explicitly keeps opaque identifiers, code, paths, schema keys, required
 verbatim quotations and search/match strings exact. It tells writers not to copy
-damaged spacing when restating facts. It does not instruct a repair pass over old
-records. The plugin never changes history, tool arguments or responses; it has no
+damaged spacing when carrying facts forward: all prose in a full replacement note
+is new output, including unchanged facts. This does not authorize a repair pass
+over other records. The plugin never changes history, tool arguments or responses; it has no
 HTTP, execution or completion hook, formatter, validator, refusal or logging.
-It appends a new system part without modifying the cached baseline and is
-idempotent if preparation sees the same list again. Other providers are unchanged.
+It appends a new system part without mutating the existing parts and is
+idempotent if preparation sees the same list again. Changing the rule changes the
+provider's instruction prefix and can cause one prompt-cache miss; the new prefix
+is stable afterwards. Other providers are unchanged.
 
 Install with `bash scripts/restart_oc_server.sh --activate`: the normal throwaway
 server check precedes installation. No OpenCode process restart is needed. The
