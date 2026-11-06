@@ -83,6 +83,8 @@ the Manager CLI, the seat machinery, the OpenCode layer and the Claude Code host
   an independent positive execution end can resolve ambiguous endings without resurrecting them on reload.
   Checkpoints retain sufficient typed wire-competition scalars for pending/unresolved decisions even after a
   competitor's resolved display row is pruned or its original retires; these dependencies own no foreign stream.
+  New admissions revisit their known competition scope. Retiring owners still transfer needed wire scalars for
+  later observed pending peers, without taking on their recovery/completion work or certifying their coverage.
   A positive resolution of a live-discovered ending stays durable until its original source explicitly acknowledges
   that exact proof (or dead-owner compaction does so); an older empty snapshot may predate the admission, not resolve it.
   A failed observer stops accepting enrichment offers and releases its queued request/response bytes; relay writes,

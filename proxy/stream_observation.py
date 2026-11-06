@@ -1140,7 +1140,7 @@ class ObservationStore:
     #   id=opc-stream@reduce,
     #   slice_labels=opc-basic,
     #   kind=ast,
-    #   comment=Joins only changed exchange keys and native assistant/session scopes through typed indexes; partial recovery stays qualified and positive resolutions retain exact proof and source acknowledgement semantics.,
+    #   comment=Joins changed keys and native scopes through typed indexes and revisits a known competition scope once on new admission; partial recovery stays qualified and exact proofs acknowledgements and transferable wire witnesses remain independent of retirement completion.,
     # ]
     def _reduce(self):
         changed = set(self.dirty) | self.foreign_dirty
@@ -1186,6 +1186,13 @@ class ObservationStore:
         # One authority union, not writer-local uniqueness. The same exact key
         # seen via live and durable publication counts once; distinct exchanges
         # remain competitors even when their prepared call/session are equal.
+        # A newly admitted decision can need a resolved row whose dependency-only
+        # wire index was legitimately released earlier. Revisit that known scope
+        # once on admission, not every historical row on every chunk.
+        for key in list(changed):
+            cell = self.transport.get(key) or self.foreign_live.get(key) or self.retained.get(key)
+            if cell is not None and key not in self.indexed_rows:
+                changed.update(self.row_scopes.get((cell.get("native_epoch"), cell["session_id"]), ()))
         for key in list(changed):
             cell = self.transport.get(key) or self.foreign_live.get(key) or self.retained.get(key)
             if cell is None:
@@ -1928,7 +1935,7 @@ class ObservationStore:
             self.seed_files = []
 
     def _checkpoint(self, projected):
-        """Version 3 certificates cover only completed needs; unfinished bounds transfer separately."""
+        """Certify completed needs separately from recovery bounds and transferable wire dependencies."""
         needed = [r for r in projected if (r["unresolved"] or r.get("relay_end_at_ms") is None) and
                   (r.get("proxy_epoch") == self.epoch or self.retirement_needs is None or need_key(r) in self.retirement_needs)]
         pending = {key: need for key, need in self.pending_native_needs.items()
@@ -1963,8 +1970,14 @@ class ObservationStore:
         needs = {(r["exchange_id"], r["proxy_attempt"]): {"exchange_id": r["exchange_id"], "proxy_attempt": r["proxy_attempt"],
                  "native_epoch": r.get("native_epoch"), "session_id": r["session_id"], "pending": r.get("relay_end_at_ms") is None} for r in needed}
         needs.update(pending)
+        # Completion obligations freeze at retirement; transferable competition
+        # witnesses do not. A later observed peer can need these scalars without
+        # making us recover its history, certify its need or wait for its work.
+        wire_scopes = native_sessions | {(r.get("native_epoch"), r["session_id"]) for r in projected
+            if r["unresolved"] or r.get("relay_end_at_ms") is None}
+        wire_scopes.update((need.get("native_epoch"), need["session_id"]) for need in self.pending_native_needs.values())
         for key, witness in list(self.wire_witnesses.items()):
-            if (witness["native_epoch"], witness["session_id"]) not in native_sessions and (None, witness["session_id"]) not in native_sessions:
+            if (witness["native_epoch"], witness["session_id"]) not in wire_scopes and (None, witness["session_id"]) not in wire_scopes:
                 self._index_wire(key, None)
         self.native_obligations.intersection_update(needs)
         return {"version": 3, "root": str(self.native_root),

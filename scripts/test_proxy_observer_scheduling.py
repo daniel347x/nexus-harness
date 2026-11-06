@@ -431,3 +431,81 @@ def test_successor_attributes_original_queue_progress_even_when_stream_revision_
         release.set(); source.finish()
         if reader is not None:
             reader.finish()
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["late_duplicate", "distinct_control"])
+def test_post_retirement_peer_gets_wire_witnesses_without_new_completion_obligations(tmp_path, shared):
+    when = [1_800_000_000_000]
+    state, root = tmp_path / "state", tmp_path / "native"
+    source = ObservationStore(state, native_root=root, clock=lambda: when[0])
+    headers = metadata()
+    first = exchange(source, headers, end=False)
+    source._persist()  # Birth frontier contains no typed wire identity yet.
+    source.retire()
+    peer = ObservationStore(state, native_root=root, clock=lambda: when[0])
+    peer.health = {**peer.health, "worker_state": "observing"}
+    peer._start_live(); peer._persist_failed()
+    second = peer.open_exchange(headers=headers, session=first.base["session_id"], route="openai", model="m",
+        original_body=b"{}", started_at_ms=when[0], path="/openai/v1/responses")
+    second.attempt(1); second.response(200, [("content-type", "text/event-stream")])
+    try:
+        first.chunk(frame("response.completed", response={"id": "resp_retiring"}), True)
+        drain(source)
+        native_file(source, first.base["native_epoch"], first.base["plugin_generation"], [
+            {**native(first, "step.started", 1), "observation_seq": 1},
+            {**native(first, "reasoning.started", 2, response_id="resp_retiring"), "observation_seq": 2},
+            {**native(first, "step.streamed", 3), "observation_seq": 3}])
+        source._tail_native(); source._reduce()
+        assert row(source, first)["provider_phase"] == "returned"
+        source._sync_epochs()  # B admitted AFTER A's retirement frontier.
+        first.end("normal_end", upstream_eof=True, terminator_written=True, terminator_flushed=True)
+        drain(source)
+        source._persist(final=True)
+        final = read_snapshot(source)
+        assert final["final"] and final["streams"] == []
+        checkpoint = final["native_checkpoint"]
+        assert checkpoint["needs"] == [] and checkpoint["recovering"] == [], "later peers do not join the retiring completion dependency"
+        assert any(w["exchange_id"] == first.base["exchange_id"] for w in checkpoint["wire_witnesses"]), "transferable competition evidence must still survive"
+        source.finish()  # B's delayed reader cannot rescue itself from A's live endpoint.
+        peer._load()
+        second.chunk(frame("response.completed", response={"id": "resp_retiring" if shared else "resp_distinct"}), True)
+        second.end("normal_end", upstream_eof=True, terminator_written=True, terminator_flushed=True)
+        drain(peer)
+        if not shared:
+            native_file(peer, first.base["native_epoch"], first.base["plugin_generation"], [
+                {**native(second, "step.started", 4, mid="msg_distinct"), "observation_seq": 4},
+                {**native(second, "reasoning.started", 5, mid="msg_distinct", response_id="resp_distinct"), "observation_seq": 5},
+                {**native(second, "step.streamed", 6, mid="msg_distinct"), "observation_seq": 6}], append=True)
+        peer._tail_native(); peer._reduce(); peer._persist()
+        value = row(peer, second)
+        if shared:
+            assert value["unresolved"] and value["native_step"] is None and "native_binding_ambiguous" in value["coverage"]
+        else:
+            assert not value["unresolved"] and value["native_step"]["assistant_message_id"] == "msg_distinct"
+    finally:
+        source.finish(); peer.finish()
+
+
+@pytest.mark.parametrize("shared", [True, False], ids=["rehydrate_competitor", "distinct_control"])
+def test_new_admission_revisits_a_resolved_known_scope_after_wire_index_release(tmp_path, shared):
+    store = ObservationStore(tmp_path / "state")
+    headers = metadata()
+    first = exchange(store, headers, data=frame("response.completed", response={"id": "resp_known"}))
+    store.native_fact(native(first, "step.started", 1))
+    store.native_fact(native(first, "reasoning.started", 2, response_id="resp_known"))
+    store.native_fact(native(first, "step.streamed", 3))
+    store._reduce(); store._persist()
+    assert not store.wire_witnesses, "there is no pending decision yet"
+    second = exchange(store, headers, data=frame("response.completed", response={"id": "resp_known" if shared else "resp_other"}))
+    if shared:
+        assert row(store, second)["unresolved"] and row(store, second)["native_step"] is None
+        assert "native_binding_ambiguous" in row(store, second)["coverage"]
+    else:
+        assert "native_binding_ambiguous" not in row(store, second)["coverage"]
+        store.native_fact(native(second, "step.started", 4, mid="msg_other"))
+        store.native_fact(native(second, "reasoning.started", 5, mid="msg_other", response_id="resp_other"))
+        store.native_fact(native(second, "step.streamed", 6, mid="msg_other"))
+        store._reduce()
+        assert row(store, second)["native_step"]["assistant_message_id"] == "msg_other"
+    assert not row(store, first)["unresolved"], "competition cannot resurrect the actual earlier return"
+    store.finish()

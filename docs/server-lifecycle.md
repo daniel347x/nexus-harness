@@ -128,6 +128,9 @@ Known duplicate typed provider witnesses participate in one ambiguity decision a
 original epochs, including reload; distinct witnesses and independent positive execution ends still resolve exactly.
 Checkpointed typed wire-competition dependencies outlive a resolved competitor's display row/final endpoint while
 an unresolved or pending decision needs them; they never re-own or resurrect that competitor's original stream.
+Retirement freezes foreign completion work, not this transfer: later observed pending scopes still retain needed
+wire scalars without adding recovery obligations, certificates or a wait for the peer. A newly admitted decision
+also revisits its known scope if an earlier resolved row's wire index was previously released.
 Proofs for live-discovered endings require an exact original-source acknowledgement, including through two-phase
 dead-owner compaction: an empty older snapshot may predate the admitted work and cannot release its positive proof.
 
