@@ -54,10 +54,10 @@ function ocServer(sessions) {
 const fixturePage=()=>({rows:clone(PAGE.events),epoch:EPOCH,busy:true,updates:[],title:PAGE.sessionInfo.title,agent:'quick-worker',model:'recorded-session-model',directory:'/fixture/workspace',parentId:'ses_parent00001'});
 const ocRow=(id,extra={})=>({id,program:null,kind:'seat',quick:true,title:'⚡ quick worker · '+id,busy:true,model:'openrouter/deepseek/deepseek-v4.1-flash',cost:0.01,agent:'quick-worker',directory:'/fixture/workspace',createdAt:1000,...extra});
 
-function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,script=source}={}) {
-  const elements=new Map(),requests=[],messages=[],timers=new Map();let time=100000,timerId=0;
+function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,script=source,observeReading=false}={}) {
+  const elements=new Map(),requests=[],messages=[],timers=new Map(),observers=[];let time=100000,timerId=0;
   class Node {
-    constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.scrollTop=0;this.clientHeight=100;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v,removeProperty:k=>delete this.attributes[k]};
+    constructor(tag='div'){this.tag=tag;this.children=[];this.parentNode=null;this.dataset={};this.attributes={};this.listeners=new Map();this.scrollTop=0;this.clientHeight=100;this.clientWidth=800;this.clientTop=0;this.hidden=false;this.value='';this.content='';this.style={setProperty:(k,v)=>this.attributes[k]=v,removeProperty:k=>delete this.attributes[k]};
       const classes=new Set();this.classes=classes;this.classList={add:k=>classes.add(k),contains:k=>classes.has(k),toggle:(k,v)=>{if(v===undefined)v=!classes.has(k);v?classes.add(k):classes.delete(k);}};}
     set className(v){this.classes.clear();for(const k of String(v).split(/\s+/).filter(Boolean))this.classes.add(k);}get className(){return [...this.classes].join(' ');}
     set textContent(v){this.content=v;this.replaceChildren();}get textContent(){return this.content+this.children.map(x=>x.textContent).join('');}
@@ -68,6 +68,10 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,
     remove(){if(this.parentNode){const i=this.parentNode.children.indexOf(this);this.parentNode.children.splice(i,1);this.parentNode=null;}}
     setAttribute(k,v){this.attributes[k]=v;}getAttribute(k){return this.attributes[k]??null;}removeAttribute(k){delete this.attributes[k];}
     hidePopover(){}matches(){return false;}
+    addEventListener(name,listener){if(!this.listeners.has(name))this.listeners.set(name,[]);this.listeners.get(name).push(listener);}
+    dispatchEvent(event){for(const listener of this.listeners.get(event.type)||[])listener(event);}
+    querySelectorAll(){return [];} // This DOM double holds the row itself; actual Markdown blocks are covered in conversation-width.html.
+    get isConnected(){let root=this;while(root.parentNode)root=root.parentNode;return elements.get(root.id)===root;}
     get scrollHeight(){return this.id==='history-viewport'?(elements.get('history-events')?.children.length||0)*100:100;}
     getBoundingClientRect(){let top=0;if(this.parentNode?.id==='history-events')top=this.parentNode.children.indexOf(this)*100-el('history-viewport').scrollTop;return {top,bottom:top+100,height:100};}
   }
@@ -77,6 +81,7 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,
   const parent={postMessage:m=>messages.push(m)},origin='http://127.0.0.1:9911';
   const doc={hidden:false,getElementById:el,createElement:t=>new Node(t),createDocumentFragment:()=>new Node('fragment'),body:phone?{dataset:{view:'programs'}}:undefined,
     defaultView:embedded?{frameElement:{id:'claude-sessions-frame'},parent,location:{origin},addEventListener(){}}:null};
+  if(observeReading)doc.defaultView.ResizeObserver=class{constructor(callback){observers.push(callback);}observe(){}};
   const ctx={TextEncoder,TextDecoder,AbortController,URLSearchParams,URL,Response,Date:class extends Date{static now(){return time;}},
     setTimeout:(f,ms)=>{if(ms===0){queueMicrotask(f);return 0;}timers.set(++timerId,f);return timerId;},clearTimeout:i=>timers.delete(i),setInterval(){},
     BroadcastChannel:class{postMessage(m){messages.push(m);}},fetch:async(url,options)=>{
@@ -96,6 +101,7 @@ function fixture({claude,oc,ocRows=[],phone=false,embedded=true,glance,activity,
   const api=ctx.opcClaudeHistory.create(doc);
   const flush=async(n=3)=>{for(let i=0;i<n;i++)await new Promise(r=>setImmediate(r));};
   return {api,ctx,el,requests,messages,timers,parent,origin,box:value=>box=value,advance:(ms=3001)=>time+=ms,now:()=>time,flush,
+    resize:()=>{for(const callback of observers)callback();},
     fireTimers:async()=>{for(const [k,f] of [...timers]){timers.delete(k);f();}await flush();}};
 }
 const find=(node,cls)=>{const out=[];const walk=n=>{if(n.classList?.contains(cls))out.push(n);for(const c of n.children||[])walk(c);};walk(node);return out;};
@@ -225,6 +231,54 @@ test('shipped window (2,000 rows): the same 737-row session read from ⤒ First 
   const before=ocReads(f).length;await f.api.toFirst();await f.flush();
   assert.equal(ocReads(f).length,before,'⤒ First with the first row loaded reads nothing');
   assert.equal(resident(f).length,N);assert.equal(f.api.atStart(),true);assert.equal(f.api.state.follow,false);
+});
+
+// Drive the callback installed by production wire(), not a copied restore algorithm. Scroll events are deliberately
+// delivered after navigation and ResizeObserver, as in the retained First trace; no timer or clock change hides the race.
+test('First ownership: a cold First supersedes the remembered tail before a pending resize callback',async()=>{
+  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(300)}}),f=fixture({oc:srv,script:shipped,observeReading:true});
+  await f.api.openOpenCode(SID);await f.flush();f.resize();
+  assert.equal(f.api.state.reading.end,true,'the old reading position is the tail');
+  const viewport=f.el('history-viewport');viewport.clientWidth=760;
+  await f.api.toFirst();
+  const landed=viewport.scrollTop,first=resident(f)[0];
+  assert.equal(first.seq,0);assert.ok(Math.abs(landed)<40,'First itself lands at the first prompt');
+  f.resize();viewport.dispatchEvent({type:'scroll'});
+  assert.equal(viewport.scrollTop,landed,'the pending observer cannot restore the old tail over First');
+  assert.equal(f.api.state.follow,false);assert.equal(f.api.state.followPaused,true);
+  assert.equal(resident(f)[0],first);assert.equal(ocReads(f).at(-1).fromSeq,'0');
+});
+
+test('First ownership: reset discards the old anchor and own-scroll token while the first page is still pending',async()=>{
+  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(300)}}),f=fixture({oc:srv,script:shipped,observeReading:true});
+  await f.api.openOpenCode(SID);await f.flush();f.resize();
+  f.api.state.readingOwnTop=1234;
+  const handle=srv.handle;let release;
+  srv.handle=(url,body)=>url.includes('fromSeq=0')?new Promise(resolve=>{release=()=>resolve(handle(url,body));}):handle(url,body);
+  const pending=f.api.fromStart();
+  try{
+    assert.equal(f.api.state.reading,null,'reset invalidates the old reading point before awaiting IO');
+    assert.equal(f.api.state.readingOwnTop,null,'an old restore write cannot own a new window scroll');
+  }finally{release();await pending;}
+  const viewport=f.el('history-viewport');viewport.clientWidth=720;f.resize();
+  assert.equal(viewport.scrollTop,0,'the new first page owns the top before First chooses its prompt');
+  assert.equal(f.api.state.follow,false);assert.equal(resident(f)[0].seq,0);
+});
+
+test('First ownership: in-place First and queued next/previous moves replace a pending resize anchor without rereading or replacing rows',async()=>{
+  const srv=ocServer({[SID]:{...fixturePage(),rows:rows(100)}}),f=fixture({oc:srv,script:shipped,observeReading:true});
+  await f.api.openOpenCode(SID);await f.flush();
+  const viewport=f.el('history-viewport'),before=resident(f),reads=ocReads(f).length;
+  f.api.setFollow(false,{byScroll:true});viewport.scrollTop=4000;f.resize();
+  assert.ok(f.api.state.reading.holds.length,'a paused row is remembered');
+  const users=before.filter(row=>row.node.classList.contains('turn-user')),moves=[];
+  const move=task=>f.api.navigate(async()=>{viewport.clientWidth-=10;await task();f.resize();viewport.dispatchEvent({type:'scroll'});moves.push(f.api.state.lastJump.key);});
+  await Promise.all([move(f.api.toFirst),move(()=>f.api.jumpLoading('turn-user',1)),move(()=>f.api.jumpLoading('turn-user',1)),move(()=>f.api.jumpLoading('turn-user',-1))]);
+  assert.deepEqual(moves,[users[0].key,users[1].key,users[2].key,users[1].key],'each queued click owns its landing, in order');
+  assert.equal(viewport.scrollTop,before.indexOf(users[1])*100-6,'the last move, not the older resize anchor, wins');
+  assert.equal(ocReads(f).length,reads,'First with row 0 loaded and these moves read nothing');
+  assert.deepEqual(resident(f),before,'every loaded row object and mounted node is retained');
+  assert.equal(f.api.state.follow,false);assert.equal(f.api.state.navPending,0);
 });
 
 test('an empty session has a delta cursor and grows by the poll; following stays pinned',async()=>{
