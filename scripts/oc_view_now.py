@@ -791,10 +791,10 @@ class NowSnapshot:
 #   id=oc-view-now@build_now,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The single production NOW snapshot builder extracted from run_now: existing inventory classification all-age completion named order display policy records relay markers and expanded program_detail plus structured summaries; text and JSON consume these same facts without a second collector.,
+#   comment=The single NOW snapshot builder: inventory, all-age program completion, selection, records, relay markers and expanded detail with optional hint-focused structured summaries; text and JSON consume the same facts and no hint changes the default observation.,
 # ]
 async def build_now(args) -> NowSnapshot:
-    """Build one logical NOW observation, including only the verbose material the existing options expand."""
+    """Build one NOW observation; a hint affects only summaries of the programs verbose mode expands."""
     from program_cards import ProgramCards
     spec = args.since or WINDOW
     seconds = window_seconds(spec)
@@ -824,7 +824,7 @@ async def build_now(args) -> NowSnapshot:
     if targets and getattr(args, "summary", True):
         from oc_view_summary import summarize_rows
         summaries = summarize_rows(targets, window, model=getattr(args, "summary_model", None), records=records,
-                                   structured=True)
+                                   structured=True, hint=getattr(args, "hint", None))
     elif targets:
         from oc_view_summary import model_choice, summary_result
         model, effort = model_choice(getattr(args, "summary_model", None))

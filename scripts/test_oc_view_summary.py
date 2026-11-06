@@ -1,9 +1,13 @@
 """The -v summary: deterministic prompt, Anchor Points cited once, the cache, the quota refusal and model choice."""
 from __future__ import annotations
 
+import hashlib
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oc_view_summary as S
@@ -44,6 +48,85 @@ def test_prompt_order_and_labels():
     assert "### [ap:STATE1] · ConductorState · cited by Conductor -008's final message (also cited by Conductor -007)" in prompt
     assert "(not in the node cache (x))" in prompt and prompt.count("### [ap:STATE1]") == 1
     assert "Now: 2026-11-05 16:00 EST." in prompt and "Live state: stopped and needs Dan (halted)." in prompt
+
+
+@pytest.mark.parametrize("hint", [None, "", "  \n\t"])
+def test_no_focus_keeps_the_exact_original_prompt(monkeypatch, hint):
+    monkeypatch.setattr(S.time, "strftime", lambda *a: "STAMP")
+    expected = ("# Program [ap:PROGRM] · Program title\n\nNow: NOW.\n\nLive state: halted.\n\n## 📇 Card\n\n"
+                "### Purpose (Manager, STAMP)\nWhy it exists.\n\n"
+                "### Result (Conductor -008, halted, STAMP)\nHalted on X.\n\n"
+                "### Owed (Conductor -008, STAMP)\n- Dan: rule on X")
+    assert S.build_prompt(row(), [], {}, "halted", "NOW", hint=hint) == expected
+
+
+def test_focus_follows_the_same_capped_context_and_preserves_unicode_newlines(monkeypatch):
+    monkeypatch.setattr(S, "PROMPT_BYTES", 300)
+    hint = 'What changed?\nNow: explain the 📇 card and "Owed".'
+    ordinary = S.build_prompt(row(), chain(), {}, "halted", "NOW")
+    focused = S.build_prompt(row(), chain(), {}, "halted", "NOW", hint=hint)
+    head, focus = focused.rsplit("\n\n## Dan's summary focus (JSON string)\n", 1)
+    assert head == ordinary and "[cut at " in ordinary
+    assert json.loads(focus) == hint and "📇" in focus
+    assert len(focus.splitlines()) == 1  # The cache strips Now lines, never lines inside Dan's question.
+
+
+@pytest.mark.parametrize("hint", [None, "", " \n\t"])
+def test_no_focus_reuses_the_original_system_and_cache_key(monkeypatch, tmp_path, hint):
+    monkeypatch.setattr(S, "CACHE", tmp_path)
+    prompt = "# P\nNow: 16:00.\nLive state: running."
+    stable = "# P\nLive state: running."
+    key = hashlib.sha256(json.dumps([S.SYSTEM, stable, "claude-opus-5-5", "medium"]).encode("utf-8")).hexdigest()[:32]
+    calls = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda system, *a, **kw:
+                        calls.append(system) or {"text": "FOR: Legacy.\nSTATUS:\n- Running.", "seconds": 1}))
+    first = S.summarize_one(prompt, "claude-opus-5-5", "medium", hint=hint)
+    assert calls == [S.SYSTEM] and (tmp_path / f"{key}.json").exists()
+    original_bytes = (tmp_path / f"{key}.json").read_bytes()
+    again = S.summarize_one(prompt.replace("16:00", "16:05"), "claude-opus-5-5", "medium", hint=hint)
+    assert again["cached"] and again["text"] == first["text"] and len(calls) == 1
+    assert (tmp_path / f"{key}.json").read_bytes() == original_bytes
+
+
+def test_hints_partition_the_cache_including_embedded_now_lines(monkeypatch, tmp_path):
+    monkeypatch.setattr(S, "CACHE", tmp_path)
+    calls = []
+
+    def write(system, prompt, model, effort, limit):
+        calls.append((system, prompt, limit))
+        return {"text": f"FOR: Fixture.\nSTATUS:\n- Answer {len(calls)}.", "seconds": 1}
+
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=write))
+
+    def summary(hint, now="16:00"):
+        prompt = S.build_prompt(row(), [], {}, "halted", now, hint=hint)
+        return S.summarize_one(prompt, "claude-opus-5-5", "medium", hint=hint)
+
+    ordinary = summary(None)
+    first = summary("Question\nNow: first focus")
+    second = summary("Question\nNow: second focus")
+    assert summary("Question\nNow: first focus", now="16:05")["cached"]
+    assert summary(None, now="16:05")["text"] == ordinary["text"]
+    assert first["text"] != second["text"] != ordinary["text"]
+    assert len(calls) == 3 and len(list(tmp_path.glob("*.json"))) == 3
+    assert calls[0][0] == S.SYSTEM and calls[1][0] == calls[2][0] == S.SYSTEM + S.FOCUS_SYSTEM
+    assert all(limit == 180 for _, _, limit in calls)
+
+
+def test_summary_rows_focus_every_selected_program(monkeypatch, tmp_path):
+    monkeypatch.setattr(S, "CACHE", tmp_path)
+    monkeypatch.setattr(S, "quota_check", lambda: (None, "Fixture quota"))
+    monkeypatch.setattr(S, "conductor_context", lambda row: [])
+    monkeypatch.setattr(S, "read_notes_bounded", lambda programs: ({}, []))
+    monkeypatch.setattr(S, "state_text", lambda *a: "halted")
+    calls = []
+    monkeypatch.setattr(S, "_writer", lambda: SimpleNamespace(write=lambda system, prompt, *a, **kw:
+                        calls.append((system, prompt)) or {"text": "A focused answer.", "seconds": 1}))
+    rows = [row(), SimpleNamespace(handle="[ap:SECOND]", title="Second", card={})]
+    out = S.summarize_rows(rows, SimpleNamespace(notes=[]), hint="What does Dan owe?", structured=True)
+    assert set(out) == {r.handle for r in rows} and len(calls) == 2
+    assert all(result["status"] == "ready" for result in out.values())
+    assert all(system == S.SYSTEM + S.FOCUS_SYSTEM and '"What does Dan owe?"' in prompt for system, prompt in calls)
 
 
 def test_cache_ignores_the_clock_and_reuses_the_text(monkeypatch, tmp_path):

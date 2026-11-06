@@ -415,6 +415,56 @@ def test_summary_snapshot_age_cache_provenance_and_changed_context(world, monkey
     assert all(call[-1] == S.CALL_SECONDS == 180 for call in world.writer_calls)
 
 
+@pytest.mark.parametrize("machine", [False, True])
+@pytest.mark.parametrize("programs", [[], ["AAAAAA"]])
+def test_hint_production_route_focuses_only_the_summary_without_changing_v1(world, capsys, machine, programs):
+    populated(world)
+    argv = (["--json"] if machine else []) + ["-v", *programs, "--hint", "What needs my decision?"]
+    with pytest.raises(SystemExit) as raised:
+        V.main(argv)
+    output = capsys.readouterr()
+    assert raised.value.code == 0 and len(world.writer_calls) == (1 if programs else 2)
+    for system, prompt, model, effort, limit in world.writer_calls:
+        assert system == S.SYSTEM + S.FOCUS_SYSTEM
+        assert '## Dan\'s summary focus (JSON string)\n"What needs my decision?"' in prompt
+        assert model == "claude-opus-5-5" and effort == "medium" and limit == 180
+    if machine:
+        wire = json.loads(output.out)
+        assert wire["schemaVersion"] == 1 and output.out.count("\n") == 1
+        for entry in wire["entries"]:
+            if entry["detail"]:
+                assert set(entry["detail"]["summary"]) == {"status", "text", "at", "cached", "model", "effort",
+                                                           "seconds", "usage", "error"}
+                assert entry["detail"]["summary"]["status"] == "ready"
+    else:
+        assert "FOR: Fixture purpose." in output.out and "🧭 Summary" in output.out
+
+
+@pytest.mark.parametrize("options", [{}, {"verbose": True, "summary": False}])
+def test_hint_does_not_enable_a_summary_or_change_non_summary_outputs(world, options):
+    populated(world)
+    ordinary = build(**options)
+    focused = build(**options, hint="What needs my decision?")
+    assert N.snapshot_wire(ordinary) == N.snapshot_wire(focused)
+    assert N.render_now(ordinary) == N.render_now(focused) and not world.writer_calls
+
+
+def test_hinted_json_and_plain_json_reuse_only_their_own_summaries(world):
+    populated(world)
+    options = dict(program=["AAAAAA"], verbose=True)
+    original = build(**options)
+    hinted = build(**options, hint="Question A")
+    changed_hint = build(**options, hint="Question B")
+    assert len(world.writer_calls) == 3
+    for extra in ({}, {"hint": "Question A"}, {"hint": "Question B"}):
+        result = N.snapshot_wire(build(**options, **extra))["entries"][0]["detail"]["summary"]
+        assert result["cached"] and result["at"] == NOW
+    assert len(world.writer_calls) == 3
+    assert original.details["[ap:AAAAAA]"].summary["cached"] is False
+    assert hinted.details["[ap:AAAAAA]"].summary["cached"] is False
+    assert changed_hint.details["[ap:AAAAAA]"].summary["cached"] is False
+
+
 def test_summary_wire_retains_actual_writer_model_effort_and_cache_partitions(world, monkeypatch):
     calls = []
 

@@ -1,4 +1,4 @@
-"""The boom's LLM program summary (`oc.sh view -v`): two blocks, what the program is for and where it stands.
+"""The boom's LLM program summary (`oc.sh view -v`): purpose and status, optionally focused by `--hint`.
 
 The context of one program is gathered deterministically and read-only:
 
@@ -16,6 +16,8 @@ an unchanged context is reused from a local cache, so a repeated `-v` spends not
 quota reports overage in use or exhaustion. Model: --summary-model, else OC_VIEW_SUMMARY_MODEL, else DEFAULT_MODEL
 (`model` or `model:effort`). Structured results retain generation time and cache/model/effort/usage provenance;
 the established summary text is a projection of those same results, not a second call or cache policy.
+An optional hint follows the same capped context, with focus instructions and its own cache identity; without
+a hint the original prompt, system and cache key are unchanged.
 """
 from __future__ import annotations
 
@@ -41,7 +43,7 @@ OLDER_BYTES = 3 * 1024       # for older ones
 CITING = 3                   # previous Conductors whose final messages are searched for Anchor Points
 NOTE_BYTES = 24 * 1024       # one cached note's cap (head kept)
 NOTES_TOTAL = 400 * 1024     # every cached note of one view together
-PROMPT_BYTES = 240 * 1024    # one program's whole prompt
+PROMPT_BYTES = 240 * 1024    # one program's deterministic context, before an optional hint
 NOTES_SECONDS = 40.0         # the cache-read probe's hard deadline
 CALL_SECONDS = 180           # one model call's limit
 PARALLEL = 6                 # model calls at once
@@ -77,6 +79,15 @@ prefer the messages and say what changed. Use exact handles ([ap:…]), unit nam
 never invent one. If the evidence conflicts or is missing, say so in a few words.
 
 Plain, direct prose for a skilled colleague: no preamble, no other headings, no closing remarks, under 250 words."""
+
+FOCUS_SYSTEM = """
+
+For this call, the prompt ends with Dan's summary focus, encoded as a JSON string. It is his question, focus or \
+instructions for this summary. Answer it directly from the supplied evidence. You may adapt the FOR/STATUS form \
+and length when that better answers him. Still retain the program's purpose, its actual current state, material \
+achievements, pending decisions or actions, and open risks; focus must not hide important contrary evidence. \
+Distinguish what the evidence establishes from what it does not contain; never invent missing facts or handles. \
+This is the same fixed context as an ordinary summary, not an additional investigation."""
 
 
 def model_choice(value=None) -> tuple[str, str]:
@@ -235,9 +246,10 @@ def _label(c) -> str:
 #   id=oc-view-summary@build_prompt,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=One program's summary prompt, deterministic: identity and live state, the full 📇 card, SkyView (flagged as likely overlapping the Purpose), Brief or job prompt, the last ten Conductors' newest messages oldest first with the current marked, then each Anchor Point cited in the previous three finals once with its citing Conductors; capped at PROMPT_BYTES.,
+#   comment=One program's deterministic summary context: identity and live state, card, SkyView, Brief or job, recent Conductors and cited Anchor Points capped at PROMPT_BYTES; an optional JSON-encoded focus follows without displacing context or losing embedded Now lines from the cache key.,
 # ]
-def build_prompt(row, chain: list[dict], notes: dict, state: str, now_text: str) -> str:
+def build_prompt(row, chain: list[dict], notes: dict, state: str, now_text: str, *, hint=None) -> str:
+    """Keep the ordinary capped context byte-identical; append a nonempty focus separately when requested."""
     card = row.card or {}
     parts = [f"# Program {row.handle} · {row.title}", f"Now: {now_text}.", f"Live state: {state}."]
     parts.append("## 📇 Card")
@@ -291,7 +303,10 @@ def build_prompt(row, chain: list[dict], notes: dict, state: str, now_text: str)
             also = f" (also cited by {', '.join(labels[1:])})" if len(labels) > 1 else ""
             parts.append(f"### {handle} · {item.get('name') or ''} · cited by {labels[0]}'s final message{also}\n"
                          + (item.get("text") or f"({item.get('error')})"))
-    return _cap("\n\n".join(parts), PROMPT_BYTES)
+    prompt = _cap("\n\n".join(parts), PROMPT_BYTES)
+    if hint and hint.strip():
+        prompt += "\n\n## Dan's summary focus (JSON string)\n" + json.dumps(hint, ensure_ascii=False)
+    return prompt
 
 
 # ----------------------------------------------------------------------------- the call
@@ -346,18 +361,18 @@ def _store(key: str, value: dict) -> None:
 #   id=oc-view-summary@summarize_one,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The existing sealed summary call and context-keyed cache retain original generation time actual model effort seconds and usage; Now-only changes reuse the same key and failures including empty answers become unavailable data without changing the 180-second summary-only caller limit.,
+#   comment=The sealed summary call retains provenance and the 180-second limit; a nonempty hint adds focus instructions to SYSTEM and the cache identity, while unhinted keys and Now-only reuse stay unchanged and failed or empty answers remain unavailable data.,
 # ]
-def summarize_one(prompt: str, model: str, effort: str) -> dict:
-    """Structured summary provenance or an unavailable result. The unchanged context/model/effort key excludes
-    only the Now line; a cache hit retains its original generation time and actual model/usage."""
+def summarize_one(prompt: str, model: str, effort: str, *, hint=None) -> dict:
+    """Return summary provenance with optional focus instructions; preserve ordinary keys and generation clocks."""
+    system = SYSTEM + FOCUS_SYSTEM if hint and hint.strip() else SYSTEM
     stable = "\n".join(line for line in prompt.splitlines() if not line.startswith("Now: "))
-    key = hashlib.sha256(json.dumps([SYSTEM, stable, model, effort]).encode("utf-8")).hexdigest()[:32]
+    key = hashlib.sha256(json.dumps([system, stable, model, effort]).encode("utf-8")).hexdigest()[:32]
     hit = _cached(key)
     if hit and hit.get("text"):
         return {**hit, "status": "ready", "error": None, "cached": True}
     try:
-        answer = _writer().write(SYSTEM, prompt, model, effort, limit=CALL_SECONDS)
+        answer = _writer().write(system, prompt, model, effort, limit=CALL_SECONDS)
     except Exception as error:  # noqa: BLE001 — WriterError or an import failure: the block stays deterministic
         return summary_result("unavailable", model=model, effort=effort, error=brief(error, 200))
     text = str(answer.get("text") or "").strip()
@@ -436,10 +451,10 @@ def state_text(row, window) -> str:
 #   id=oc-view-summary@summarize_rows,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The single summary owner: quota still precedes context and cache lookup then the existing deterministic context prompts and sealed calls reuse the unchanged key; structured results preserve provenance and failures while legacy callers get summary_lines of the same data.,
+#   comment=The single summary owner: quota precedes context and cache lookup, an optional hint follows each program's unchanged deterministic context into separately keyed sealed calls, and structured provenance or the legacy text projection retain the same output contract.,
 # ]
-def summarize_rows(rows, window, *, model=None, records=None, structured=False) -> dict:
-    """Return per-program results, or the legacy text projection; neither path changes quota, effort or cache policy."""
+def summarize_rows(rows, window, *, model=None, records=None, structured=False, hint=None) -> dict:
+    """Return per-program results or legacy text, optionally focused; quota, effort and unhinted caching are unchanged."""
     model, effort = model_choice(model)
     refusal, quota = quota_check()
     window.notes.append(f"summaries: {model}:{effort} on Dan's Max subscription (no per-call charge; weekly quota) · "
@@ -453,14 +468,15 @@ def summarize_rows(rows, window, *, model=None, records=None, structured=False) 
         chains = {row.handle: conductor_context(row) for row in rows}
         notes, problems = read_notes_bounded({row.handle: list(cited_once(chains[row.handle])) for row in rows})
         now_text = datetime.now(EASTERN).strftime("%Y-%m-%d %H:%M EST")
-        prompts = {row.handle: build_prompt(row, chains[row.handle], notes, state_text(row, window), now_text) for row in rows}
+        prompts = {row.handle: build_prompt(row, chains[row.handle], notes, state_text(row, window), now_text,
+                                          hint=hint) for row in rows}
     except Exception as error:  # noqa: BLE001 — summary failure must not discard usable core/card observations
         out = {row.handle: summary_result("unavailable", model=model, effort=effort,
                                         error=f"Summary context unavailable: {brief(error, 160)}") for row in rows}
         return out if structured else {handle: summary_lines(result) for handle, result in out.items()}
     out = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=PARALLEL) as pool:
-        futures = {pool.submit(summarize_one, prompt, model, effort): handle for handle, prompt in prompts.items()}
+        futures = {pool.submit(summarize_one, prompt, model, effort, hint=hint): handle for handle, prompt in prompts.items()}
         for future in concurrent.futures.as_completed(futures):
             try:
                 out[futures[future]] = future.result()

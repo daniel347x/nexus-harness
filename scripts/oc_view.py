@@ -33,6 +33,7 @@ Usage:
                                                 #   Conductor's last three, busy sessions and an LLM summary (oc_view_now,
                                                 #   oc_view_summary; --no-summary, --summary-model MODEL[:EFFORT], --all)
     oc.sh view "[ap:PROG]" -v                   # the same rich block for one program, whatever its age
+    oc.sh view "[ap:PROG]" -v --hint "What needs my decision?"  # focus its summary on a question
     oc.sh view --json                            # structured NOW list, same selection and no model call
     oc.sh view --json -v "[ap:PROG]"             # structured detail and truthful summary/cache provenance
     oc.sh view --records                        # NOW + one cache-only records pointer line under each program
@@ -1449,10 +1450,10 @@ async def run_selected(args: argparse.Namespace, wf=None, workflowy_err="") -> i
 #   id=oc-view@main,
 #   slice_labels=opc-basic,
 #   kind=ast,
-#   comment=The existing CLI router extended with NOW-only JSON: preserve bare and named verbose versus classic running recent and modal routes; reject incompatible selectors through argparse and send machine requests through the same run_now builder.,
+#   comment=The CLI router preserves NOW text and v1 JSON versus classic routes; --hint optionally focuses verbose summaries without enabling a model call in compact mode, and existing selector and modal compatibility rules remain in force.,
 # ]
 def main(argv: list[str] | None = None) -> None:
-    """Route existing views unchanged; --json is only another projection of the NOW view."""
+    """Route existing views unchanged; --json projects NOW and --hint focuses only its verbose summaries."""
     argv = list(sys.argv[1:] if argv is None else argv)
     ap = argparse.ArgumentParser(description="one boom: bare = NOW (every program and Manager job active in the last 48 h, one line each; "
                                              "-v rich per program); --running per session; --recent N; named-program conductors/reports + modal")
@@ -1467,6 +1468,9 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--no-summary", dest="summary", action="store_false", help="-v without the LLM summary")
     ap.add_argument("--summary-model", metavar="MODEL", default=None,
                     help="-v: the summary model (default: OC_VIEW_SUMMARY_MODEL, else the built-in default; see oc_view_summary)")
+    ap.add_argument("--hint", metavar="TEXT", default=None,
+                    help="focus the -v summary on a question or instructions, using the same context; also --json -v; "
+                         "no effect without a summary")
     ap.add_argument("--running", action="store_true", help="server-wide one-line-per-session active inventory; identified Manager conversations omitted; no histories or modal")
     ap.add_argument("--verify-programs", action="store_true", help="running mode only: optional size/count/time-bounded Workflowy registry/name verification; with --records it is NOT entered (the cache-only records read replaces its live enrichment)")
     ap.add_argument("--records", action="store_true",
@@ -1506,7 +1510,8 @@ def main(argv: list[str] | None = None) -> None:
     if args.tags and args.modal in ("navigator", "human"):
         args.modal = "tags"
     now_flags = [flag for flag, given in (("--since", args.since), ("-v", args.verbose), ("--all", args.all),
-                                         ("--no-summary", not args.summary), ("--summary-model", args.summary_model)) if given]
+                                         ("--no-summary", not args.summary), ("--summary-model", args.summary_model),
+                                         ("--hint", args.hint)) if given]
     now = not args.running and not (args.title or args.sid or args.recent) and (not args.program or args.verbose) \
         and not args.verify_programs
     if args.json:
@@ -1526,7 +1531,7 @@ def main(argv: list[str] | None = None) -> None:
             "--workers", "--show-tools")]
         if classic:
             ap.error(f"{classic[0]} belongs to the named-program/--recent views; the NOW view takes --since, -v, --all, "
-                     "--json, --records, --no-summary, --summary-model and --no-workflowy")
+                     "--json, --records, --no-summary, --summary-model, --hint and --no-workflowy")
         if args.records and args.no_workflowy:
             ap.error("--records reads the program root notes; it cannot be combined with --no-workflowy")
         from oc_view_now import run_now

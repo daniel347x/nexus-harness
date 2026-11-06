@@ -182,6 +182,8 @@ def test_database_unreadable_falls_back_to_the_api(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("argv,now", [([], True), (["--since", "6h"], True), (["-v"], True), (["[ap:AAAAAA]", "-v"], True),
+                                      (["-v", "--hint", "Question"], True), (["--hint", "Question"], True),
+                                      (["[ap:AAAAAA]", "-v", "--hint", "Question", "--no-summary"], True),
                                       (["--records"], True), (["--running"], False), (["[ap:AAAAAA]"], False),
                                       (["--recent", "5"], False), (["--verify-programs"], False)])
 def test_routing(monkeypatch, argv, now):
