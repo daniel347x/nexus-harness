@@ -122,26 +122,18 @@
     return cleanTitle(bold || firstSentence(opening.trim()));
   }
 
-  // Only an oversized prose unit gains internal cut points. Fences/tables remain indivisible, including
-  // fences nested in a list item. Abbreviations and introducing colons follow today's cutAt convention.
+  // Only oversized prose gains internal cut points. Like today's cutAt, a structured unit containing a
+  // fence/table/quote remains whole, including a fence opened on the list item's own first line.
   function sentenceUnits(block) {
     if (block.end - block.start <= SECTION_MAX || block.kind === 'code' || block.kind === 'table') return [block];
-    const protectedSpans = [];
-    let offset = 0, open = null, start = 0;
-    for (const line of block.text.split('\n')) {
-      const m = FENCE.exec(line);
-      if (open) {
-        if (closes(line, open)) { protectedSpans.push([start, offset + line.length + 1]); open = null; }
-      } else if (m) { open = m[2]; start = offset; }
-      offset += line.length + 1;
-    }
-    if (open) protectedSpans.push([start, block.text.length]);
+    if (block.text.split('\n').some(raw => {
+      const line = raw.replace(/^ *(?:[-*+]|\d{1,9}[.)])[ \t]+/, '').trimStart();
+      return FENCE.test(line) || /^[|>]/.test(line) || TABLE_SEP.test(line);
+    })) return [block];
     const out = [];
-    start = 0;
-    let lineStart = 0, nextLine = block.text.indexOf('\n');
+    let start = 0, lineStart = 0, nextLine = block.text.indexOf('\n');
     for (const m of block.text.matchAll(/[.!?…]['"”’)\]]*\s+/g)) {
       const cut = m.index + m[0].length;
-      if (protectedSpans.some(([a, b]) => cut > a && cut < b)) continue;
       const before = block.text.slice(Math.max(0, m.index - 12), m.index + 1);
       if (/(?:^|\s)(?:e\.g|i\.e|vs|etc|cf|Mr|Mrs|Ms|Dr|St|No)\.$/i.test(before)) continue;
       const end = m.index + m[0].trimEnd().length;
@@ -215,15 +207,19 @@
     if (gatheredTags || !text.trim()) return true;
     const noImages = withoutImages(text);
     if (noImages !== text && !noImages.replace(/^ {0,3}#{1,6}\s.*$/gm, '').replace(/^\s*[-*_]{3,}\s*$/gm, '').trim()) return true;
-    return !text.replace(/^ {0,3}#{1,6}\s+(?:Gathered )?Tags\s*$/gim, '')
-      .replace(/(^|\s)#[\p{L}\p{N}_-]+/gu, '$1').replace(/[\s*+·,;|`\-\d()[\]]/g, '');
+    const tagLines = text.replace(/^ {0,3}#{1,6}\s+(?:Gathered )?Tags\s*$/gim, '').split('\n').filter(line => line.trim());
+    return tagLines.length > 0 && tagLines.every(line => {
+      let hasTag = false;
+      const rest = line.replace(/(^|\s)#[\p{L}\p{N}_-]+/gu, (_, space) => { hasTag = true; return space; });
+      return hasTag && !rest.replace(/[\s*+·,;|`\-\d()[\]]/g, '');
+    });
   }
 
   // @beacon[
   //   id=opc-pane@readAloudDoc.section,
   //   slice_labels=opc-pane,
   //   kind=ast,
-  //   comment=Standalone View sectioner: exact LF Markdown units with top-level list items and intact fences/tables; oversized prose gains sentence cuts. Dynamic programming uses the written square-root target and costs (no prototype times-four multiplier). Cleaned deterministic titles retain continuation labels under long headings; image-only and tag inventories are empty. The only oversize exception is one indivisible unit. No player or page is loaded.,
+  //   comment=Standalone View sectioner: exact LF Markdown units with top-level list items and intact fences/tables, including oversized structured list items; plain oversized prose gains sentence cuts. Dynamic programming uses the written square-root target and costs (no prototype times-four multiplier). Cleaned titles retain continuation labels; image-only and tag inventories are empty, numeric prose is not. Only one indivisible unit may exceed the cap. No player or page is loaded.,
   // ]
   function section(input, { gatheredTags = false } = {}) {
     const text = canonical(input), plan = { text, chars: text.length, target: targetSize(text.length), sections: [],

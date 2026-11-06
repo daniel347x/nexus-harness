@@ -161,6 +161,27 @@ test('a single oversized fence/table/unbreakable sentence uses the explicit indi
   }
 });
 
+test('oversized list items never split their first-line fence or a nested table, including no-leading-pipe tables', () => {
+  const api = boot();
+  for (const prefix of ['- ', '1. ', '  + ']) {
+    const text = prefix + '```text\n' + 'Code sentence one. '.repeat(3500) + '\n```\n- tail\n';
+    const plan = api.section(text);
+    checkPlan(plan, text);
+    assert.ok(plan.sections[0].oversized);
+    assert.equal((plan.sections[0].text.match(/```/g) || []).length, 2);
+    assert.ok(plan.sections.every(s => (s.text.match(/```/g) || []).length !== 1));
+  }
+  for (const [heading, row] of [['  | A | B |\n  |---|---|\n', '  | cell one. cell two. | more. text. here. |\n'],
+    ['  A | B\n  ---|---\n', '  cell one. cell two. | more. text. here.\n']]) {
+    const text = '- Intro.\n' + heading + row.repeat(1400) + '- tail\n';
+    const plan = api.section(text);
+    checkPlan(plan, text);
+    assert.ok(plan.sections[0].oversized);
+    assert.ok(plan.sections[0].text.includes(row.repeat(1400)));
+    assert.equal(plan.sections[1].text, '- tail\n');
+  }
+});
+
 test('deterministic titles clean headings, name continuations and keep a real first bold lead-in or sentence', () => {
   const api = boot();
   assert.equal(api.section('# [ap:ABC123] 🔊 **The** `plan` [a926e7b7] #topic\n\nWords.').sections[0].title, 'The plan');
@@ -190,6 +211,16 @@ test('raw text is readable; empty, image-only and gathered-tags results explicit
   }
   assert.equal(api.section('# Gathered vocabulary\n\n#one 4 nodes', { gatheredTags: true }).empty, true);
   assert.equal(api.section('A raw text document.').empty, false);
+});
+
+test('numeric-only prose, dates and numeric list items remain readable, even beside a tag', () => {
+  const api = boot();
+  for (const text of ['42', '- 42\n- 7', '2026-11-06', '3.14159', '- #topic\n- 42']) {
+    const plan = api.section(text);
+    assert.equal(plan.empty, false, text);
+    checkPlan(plan, text);
+  }
+  assert.equal(api.section('- #first (42)\n- #second (7)').empty, true);
 });
 
 test('Unicode tags are removed and long continuation titles retain their distinguishing suffix', () => {

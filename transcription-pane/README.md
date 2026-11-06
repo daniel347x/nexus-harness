@@ -3129,11 +3129,13 @@ and read by ElevenLabs in a pop-over player.
   offsets and hashes use that same text. Each section has zero-based `index`, `start`, `end` (exclusive), exact `text`,
   `chars`, deterministic `title`, `covers` (initially empty), `minutes` (source characters / 1,200, rounded up) and
   `oversized`. `units(text)` exposes the same parser's `{kind, level, start, end, text}` slices for tests or consumers.
+  `constants` exports `SECTION_MAX` (48,000), `DOC_ONE` (24,000) and `TITLE_MS` (20,000).
   - Units are headings, paragraphs, tables, intact fenced blocks and top-level list items (nested items and loose
     continuations stay attached). The DP uses `T = clamp(sqrt(N * 4,000), 16,000, 40,000)`, `DOC_ONE = 24,000`,
     `SECTION_MAX = 48,000` and the written cut/section costs, without the study prototype's extra ×4 multiplier.
-    Oversized prose gains sentence-end cut points. A single indivisible fence, table or unbreakable prose unit stays
-    intact under the design's single-unit exception and is labelled `oversized: true`; it is never refused or silently split.
+    Oversized prose gains sentence-end cut points. Following the existing `cutAt` rule, a single structured unit
+    (including a list item containing a fence/table) or unbreakable prose stays intact under the design's single-unit
+    exception and is labelled `oversized: true`; it is never refused or silently split.
   - `await prepare({identity, text, gatheredTags: false}, options)` waits only for hashing/cache lookup, not Claude.
     `identity` is a stable string naming the document/render scope, **not its content hash**. The returned plan adds
     `hash` (the whole document's SHA-256), and each section adds `sourceHash` (its full SHA-256) and the View `key` above.
